@@ -953,6 +953,27 @@ def test_a_gate_that_fails_every_round_hands_the_job_to_a_person():
     assert pr["isDraft"] is False and "The gate failed in round" in pr["comments"][-1]["body"], pr
 
 
+def test_onboard_derives_the_name_and_reads_the_default_branch():
+    origin, seed = TMP / "Second-Demo.git", TMP / "second-seed"
+    git("init", "-q", "--bare", "-b", "trunk", str(origin))
+    git("clone", "-q", str(origin), str(seed))
+    (seed / "AGENTS.md").write_text("# Second demo project\n")
+    git("add", "-A", cwd=seed)
+    git("commit", "-q", "-m", "seed", cwd=seed)
+    git("push", "-q", "origin", "HEAD:trunk", cwd=seed)
+    source = origin.as_posix()
+    res = factory("onboard", source)
+    assert res.returncode == 0, res.stdout + res.stderr
+    path = HOME / "projects" / "second-demo" / "config.json"
+    assert path.exists(), "the name was not derived from the source"
+    c = json.loads(path.read_text())
+    assert c["base_branch"] == "trunk" and c["repo"] == source, c
+    assert "Project second-demo" in res.stdout and "branch protection on trunk" in res.stdout, res.stdout
+    path.write_text(json.dumps({**c, "base_branch": "release"}))  # the operator's edit survives a second onboard
+    assert factory("onboard", source).returncode == 0
+    assert json.loads(path.read_text())["base_branch"] == "release"
+
+
 def test_status_lists_every_job():
     # UTF-8 mode off: `factory status` starts `job summary`, which keeps the re-run in proc.setup() covered.
     out = factory("status", PYTHONUTF8="0").stdout
