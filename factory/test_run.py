@@ -2,7 +2,8 @@
 with stand-ins for gh and claude and a local bare repo as origin.
 
 Run from anywhere: python factory/test_run.py
-Needs git and bash. No GitHub access and no model calls. About a minute.
+Needs git and bash. No GitHub access and no model calls. A full run takes several
+minutes on Windows; the runner prints the seconds per test and in total.
 """
 
 import json
@@ -10,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -158,7 +160,8 @@ JOBS = HOME / "work" / "demo" / "jobs"
 
 
 def env(**extra):
-    return {**os.environ, "FACTORY_HOME": str(HOME), "GH_TOKEN": "secret", "FAKE_FAIL": "", "FAKE_UNAVAILABLE": "", "FAKE_STALL": "", "FAKE_FLAKY": "", "FAKE_TOUCH": "", "FAKE_SILENT": "", "FAKE_EDIT": "", "FAKE_SPEC": "", "FAKE_CHECKS": "", "FAKE_MERGEABLE": "",
+    # UTF-8 mode on, so proc.setup() starts each engine script once rather than twice on Windows.
+    return {**os.environ, "PYTHONUTF8": "1", "FACTORY_HOME": str(HOME), "GH_TOKEN": "secret", "FAKE_FAIL": "", "FAKE_UNAVAILABLE": "", "FAKE_STALL": "", "FAKE_FLAKY": "", "FAKE_TOUCH": "", "FAKE_SILENT": "", "FAKE_EDIT": "", "FAKE_SPEC": "", "FAKE_CHECKS": "", "FAKE_MERGEABLE": "",
             "FACTORY_GH": f"{PY} {(TMP / 'fake_gh.py').as_posix()}", "FACTORY_CLAUDE": f"{PY} {(TMP / 'fake_claude.py').as_posix()}", **extra}
 
 
@@ -609,14 +612,18 @@ def test_a_stage_loads_only_the_mcp_servers_granted_to_it():
 
 
 def test_status_lists_every_job():
-    out = factory("status").stdout
+    # UTF-8 mode off: `factory status` starts `job summary`, which keeps the re-run in proc.setup() covered.
+    out = factory("status", PYTHONUTF8="0").stdout
     assert "== demo" in out and "001-add-feature-1" in out and "005-add-feature-5" in out, out
 
 
 if __name__ == "__main__":
+    began = time.monotonic()
     set_up()
     for name, test in list(globals().items()):
         if name.startswith("test_"):
+            start = time.monotonic()
             test()
-            print(f"ok  {name}", flush=True)
+            print(f"ok  {name}  ({time.monotonic() - start:.0f}s)", flush=True)
+    print(f"total  {time.monotonic() - began:.0f}s")
     print("all passed")
