@@ -617,6 +617,9 @@ def test_onboard_refuses_a_name_that_is_not_a_plain_folder_name():
         res = factory("onboard", origin, "--name", bad)
         assert res.returncode != 0 and bad in res.stderr, (bad, res.stdout + res.stderr)
         assert tree() == before and not outside.exists(), bad
+    res = factory("onboard", origin, "--name", "")  # given but empty: refused, not replaced by a derived name
+    assert res.returncode != 0 and "--name cannot be empty" in res.stderr, res.stdout + res.stderr
+    assert tree() == before
     # A source whose last part has no letters or digits derives an empty name.
     git("clone", "-q", origin, str(TMP / "_"))
     res = factory("onboard", (TMP / "_").as_posix())

@@ -46,9 +46,11 @@ def in_project(name, script, *args):
 
 
 def onboard(source, name):
-    name = name or re.sub(r"[^a-z0-9]+", "-", Path(source.rstrip("/")).name.removesuffix(".git").lower()).strip("-")
+    given = name is not None  # only an omitted --name is derived: an empty one is refused, not replaced
+    if not given:
+        name = re.sub(r"[^a-z0-9]+", "-", Path(source.rstrip("/")).name.removesuffix(".git").lower()).strip("-")
     if not name:
-        die(f"cannot derive a project name from {source}; pass --name <project>")
+        die("--name cannot be empty" if given else f"cannot derive a project name from {source}; pass --name <project>")
     if not re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9_-])?", name):  # before any folder or clone
         die(f'project name "{name}" is not a plain folder name: use ASCII letters, digits, ".", "_" and "-", '
             'start with a letter or digit, and do not end with "."')
