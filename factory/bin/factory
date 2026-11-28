@@ -70,8 +70,9 @@ def onboard(source, name):
 
 def python_tests(repo):
     """Whether git tracks a test_*.py or *_test.py at any depth. Untracked and ignored files do not count."""
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
     try:
-        listed = subprocess.run(["git", "-C", str(repo), "ls-files", "-z"], capture_output=True)
+        listed = subprocess.run(["git", "-C", str(repo), "ls-files", "-z"], capture_output=True, env=env)
     except OSError:
         return False
     if listed.returncode != 0:

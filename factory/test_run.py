@@ -631,6 +631,9 @@ def test_readiness_counts_tracked_python_tests():
         clone = HOME / "work" / "loose-tests" / "repo"
         res = factory("onboard", loose, "--name", "loose-tests")
         assert res.returncode == 0 and row(res.stdout).startswith("NO "), res.stdout + res.stderr
+        other = HOME / "work" / "py-tests" / "repo" / ".git" / "index"  # an inherited index of another repo is ignored
+        res = factory("onboard", loose, "--name", "loose-tests", GIT_INDEX_FILE=str(other))
+        assert res.returncode == 0 and row(res.stdout).startswith("NO "), res.stdout + res.stderr
         (clone / "test_loose.py").write_text("assert True\n")  # untracked, like a file in a virtualenv
         (clone / "pkg").mkdir()
         (clone / "pkg" / "thing_test.py").write_text("assert True\n")
