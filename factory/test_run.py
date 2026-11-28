@@ -41,7 +41,7 @@ elif a[:2] == ["run", "rerun"]:
             p["checks"] = []
 elif a[:2] == ["pr", "merge"]:
     pr()["merge_args"] = a[3:]
-    if os.environ.get("FAKE_HEAD_MOVED", ""):  # someone pushed to the branch after the merge gate passed
+    if os.environ.get("FAKE_HEAD_MOVED"):  # someone pushed to the branch after the merge gate passed
         pr()["headRefOid"] = "f" * 40
         path.write_text(json.dumps(s, indent=1))
         sys.exit("GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)")
@@ -163,7 +163,7 @@ JOBS = HOME / "work" / "demo" / "jobs"
 
 
 def env(**extra):
-    return {**os.environ, "FACTORY_HOME": str(HOME), "GH_TOKEN": "secret", "FAKE_FAIL": "", "FAKE_UNAVAILABLE": "", "FAKE_STALL": "", "FAKE_FLAKY": "", "FAKE_TOUCH": "", "FAKE_SILENT": "", "FAKE_EDIT": "", "FAKE_SPEC": "", "FAKE_CHECKS": "", "FAKE_MERGEABLE": "",
+    return {**os.environ, "FACTORY_HOME": str(HOME), "GH_TOKEN": "secret", "FAKE_FAIL": "", "FAKE_UNAVAILABLE": "", "FAKE_STALL": "", "FAKE_FLAKY": "", "FAKE_TOUCH": "", "FAKE_SILENT": "", "FAKE_EDIT": "", "FAKE_SPEC": "", "FAKE_CHECKS": "", "FAKE_MERGEABLE": "", "FAKE_HEAD_MOVED": "",
             "FACTORY_GH": f"{PY} {(TMP / 'fake_gh.py').as_posix()}", "FACTORY_CLAUDE": f"{PY} {(TMP / 'fake_claude.py').as_posix()}", **extra}
 
 

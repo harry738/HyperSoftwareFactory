@@ -939,6 +939,10 @@ def cmd_merge(job):
         return fail(f"The gate failed after syncing with {BASE}. "
                     f"See round-{job['round']}/merge-checks.md.\n\n{gate.stdout.strip()}")
     gated = header(round_dir(job) / "merge-checks.md").get("COMMIT")  # GitHub merges this commit or nothing
+    head = git(job, "rev-parse", "HEAD").stdout.strip()
+    if not gated or gated != head:
+        return fail(f"The merge gate passed commit {gated or '(none recorded)'}, but the branch head is {head}, "
+                    "so nothing was merged.")
     try:
         git(job, "push", "origin", job["branch"])
         if gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
