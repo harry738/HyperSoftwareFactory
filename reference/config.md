@@ -54,9 +54,13 @@ The turn cap for one stage. Default: `300` (also `run`'s fallback). Read by `fac
 
 The wall-clock limit for one stage, in minutes. Default: `60` (also `run`'s fallback). Read by `factory/bin/run`.
 
+### `stage_command_timeout_minutes`
+
+The longest one shell command in a stage may run, in minutes, so a long test suite can run as one command. `factory/bin/run` passes it to the CLI as `BASH_MAX_TIMEOUT_MS` and `BASH_DEFAULT_TIMEOUT_MS`, over any inherited value, capped at `stage_timeout_minutes` and `stage_stall_minutes`. Default: `30` (also `run`'s fallback). Read by `factory/bin/run`.
+
 ### `stage_stall_minutes`
 
-How long a stage may produce no output before it is stopped, in minutes. Default: `20` (also `run`'s fallback). Read by `factory/bin/run`.
+How long a stage may produce no output before it is stopped, in minutes. The stall clock sees only the CLI's own events, and the CLI sends none while a shell command runs, so keep it above `stage_command_timeout_minutes`. Default: `35` (also `run`'s fallback). Read by `factory/bin/run`.
 
 ### `retry_waits_seconds`
 
