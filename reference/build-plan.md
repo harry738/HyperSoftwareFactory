@@ -63,8 +63,8 @@ Taken in v6.6. Each can be reversed by a reviewed change to this file, not by a 
 | R1.4 | P0 | Bounded gate and budgets (E2/E3/E5.2) | Gate/lock timeout and cancellation; atomic aggregate budget reservations; treat unknown usage conservatively. |
 | R1.5 | P0 | Runtime security (E6) | Trusted control plane; OS-enforced per-job/stage isolation, scoped mounts, explicit environment allowlists, independent reviewer/gate outputs, egress limits, no host credentials or Docker socket. Central container alone is packaging, not isolation. |
 | R1.6 | P0 | Flaky checks (E3.5) | Record both attempts and instability; no unconditional PASS after a rerun; explicit quarantine policy and follow-up ticket. |
-| R1.7 | P0 | PR policy | An ordered rule list per project in `config.json`; the first match wins. A rule is a condition and one action from a fixed set: `notify`, `label`, `rerun`, `update`, `round`, `merge`, `stop-line`. A script evaluates it at the start of every `factory run`, for every open PR in the project, not only factory jobs. No match means `notify`. `merge` applies only where the policy and the autonomy level both allow it. `rerun` applies only to failures R1.3 classifies as transient (a lost runner, a container that did not start); quota and billing failures pause. Depends on R1.3. |
-| R1.8 | P0 | Stop the line | When the same check fails on three or more open PRs, or the base branch is red, no build round starts for that check and the operator is told once. Depends on R1.7. |
+| R1.7 | P0 | PR policy | An ordered rule list per project in `config.json`; the first match wins. A rule is a condition and one action from a fixed set: `notify`, `label`, `rerun`, `update`, `round`, `merge`, `stop-line`. A script evaluates it at the start of every `factory run`, for every open PR in the project, not only factory jobs. No match means `notify`. `merge` applies only where the policy and the autonomy level both allow it. `rerun` applies only to failures R1.3 classifies as transient (a lost runner, a container that did not start); quota and billing failures pause. First slice done: `pr.rules` with `notify` and `label`, on the conditions `draft` and `factory`, run by `factory/bin/policy`. Left: `rerun`, `update`, `round`, `merge`, `stop-line` and conditions on CI, which still depend on R1.3. |
+| R1.8 | P0 | Stop the line | When the same check fails on three or more open PRs, or the base branch is red, no build round starts for that check and the operator is told once. Waits for R1.7's `stop-line` action and R1.3's per-check failures, not only R1.7's first slice. |
 | R1.9 | P0 | One PR at a time | Merging is serial: bring the PR up to date with the base branch, wait for green, merge, then re-check the next PR. Always-stop rules and the R1.7 policy outrank it. Depends on R1.2 and R1.3. |
 | R2.1 | P0 | Specification contract | Stable requirement/acceptance IDs, dependency and architecture/security constraints, out-of-scope and approved scope changes; no silently dropped criteria. Selectively adopt Spec Kit patterns. |
 | R2.2 | P0 | Independent assurance (E3/E4/F5) | Holdout tests from spec without diff, inaccessible to builder; regression, SAST, secrets/dependency scanning, architecture/complexity, UI/accessibility as relevant. Trace criteria to tests or justified evidence. |
@@ -98,7 +98,7 @@ names the field.
 ```json
 "schedule": {"windows": [{"start_day": "fri", "start": "22:00", "end_day": "mon", "end": "05:00"}]},
 "tests":    {"profile": "full", "flaky": "rerun-once-record-both"},
-"pr":       {"draft": true, "one_job_one_pr": true, "max_open": 3},
+"pr":       {"rules": [], "draft": true, "one_job_one_pr": true, "max_open": 3},
 "merge":    {"mode": "supervised", "ceiling": "LOW", "daily_cap": 0}
 ```
 
@@ -112,7 +112,7 @@ names the field.
   does (E5.2).
 - **Tests.** The project names its `checks.sh` profile. A red baseline never starts a
   window. There is no opt-out, and the schema has no baseline key. The flaky-test rule is R1.6.
-- **PRs.** The rule list is R1.7. `max_open` caps the open factory PRs. Every job opens one PR.
+- **PRs.** The rule list is R1.7's `pr.rules`, which is already in place. `max_open` caps the open factory PRs. Every job opens one PR.
 - **Merge.** `mode` is one of three values. `supervised` (the default) means a person
   merges. `unattended` means the approver's APPROVE merges after the gate and CI, as R1.2
   already allows. `unattended_merge: true` maps to this, and `unattended_merge` is removed
