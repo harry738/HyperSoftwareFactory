@@ -73,7 +73,7 @@ export FACTORY_HOME="$HOME/factory-home"
 python factory/bin/factory onboard your-org/project-alpha
 ```
 
-Onboarding creates a private clone and project configuration. Before running:
+Onboarding creates a private clone and project configuration, and prints a readiness checklist. It shows whether `gh` and the `claude` CLI are signed in (`claude auth status`; a signed-in desktop app does not sign in the CLI, so fix it with `claude auth login`) and which `claude --version` is installed. Before running:
 
 1. Implement the project's `checks.sh` under `$FACTORY_HOME/projects/project-alpha/` (the template deliberately fails).
 2. Review `config.json`, protected/sensitive paths, budgets and base branch; keep `unattended_merge: false`. An unattended merge needs the JSON boolean `true`: a missing key or any other value means a person merges, so a project that relied on the old default must set the key explicitly. `model_ladder` lists models best first: when a stage's model is unavailable (usage limit, no access, or a CLI too old for it), the stage moves to the next one down. A project onboarded before the key existed has no fallback until it adds it. `mcp` grants MCP servers stage by stage: each entry gives a `server` definition, a `why` and the `stages` that may use it (for example `builder`). No stage gets any other server, and the readiness checklist lists each grant and its reason. When `checks.sh` fails, the gate runs it once more; a fail then a pass is a flake, marked `FLAKY: yes` in `checks.md` and logged to `flakes.jsonl` in the jobs folder. `flaky_policy` decides it: `"fail"` (the default, and any value but `"pass"`) fails the gate, `"pass"` passes it.
