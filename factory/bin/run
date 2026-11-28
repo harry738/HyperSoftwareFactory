@@ -47,7 +47,10 @@ REPO, JOBS = LAYOUT["repo"], LAYOUT["jobs"]
 CONFIG = json.loads(LAYOUT["config"].read_text())
 CLAUDE = shlex.split(os.environ.get("FACTORY_CLAUDE", "claude"))  # tests point this at a stand-in
 TIMEOUT = CONFIG.get("stage_timeout_minutes", 60) * 60
-STALL = CONFIG.get("stage_stall_minutes", 20) * 60  # longer than the slowest single command an agent runs
+# The longest one shell command in a stage may run, in ms: the CLI stops it at 10 minutes otherwise.
+# Never longer than the stage itself, so a long test suite runs in one command, not in pieces.
+COMMAND_TIMEOUT_MS = str(int(min(CONFIG.get("stage_command_timeout_minutes", 30) * 60, TIMEOUT) * 1000))
+STALL = CONFIG.get("stage_stall_minutes", 20) * 60  # a silent command longer than this is killed as a stall
 MAX_TURNS = CONFIG.get("stage_max_turns", 300)
 STAGE_BUDGET = CONFIG.get("stage_budget_usd", 5)
 RETRY_WAITS = CONFIG.get("retry_waits_seconds", [30, 120, 480])
@@ -222,6 +225,7 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
         mcp.write_text(json.dumps({"mcpServers": servers}, indent=1), encoding="utf-8")
     exe = shutil.which(CLAUDE[0]) or CLAUDE[0]
     env = {k: v for k, v in os.environ.items() if k not in TOKENS}  # agents hold no GitHub token
+    env.update(BASH_MAX_TIMEOUT_MS=COMMAND_TIMEOUT_MS, BASH_DEFAULT_TIMEOUT_MS=COMMAND_TIMEOUT_MS)  # over any inherited value
     tried = models_to_try(model or definition["model"])
     for m in tried:
         definition["model"] = m

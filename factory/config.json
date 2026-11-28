@@ -9,6 +9,7 @@
   "stage_budget_usd": 5,
   "stage_max_turns": 300,
   "stage_timeout_minutes": 60,
+  "stage_command_timeout_minutes": 30,
   "stage_stall_minutes": 20,
   "retry_waits_seconds": [
     30,

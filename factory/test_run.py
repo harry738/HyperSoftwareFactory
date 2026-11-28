@@ -99,7 +99,8 @@ log = Path(__file__).with_name("claude-calls")
 log.mkdir(exist_ok=True)
 (log / ("%020d-%d.json" % (time.time_ns(), os.getpid()))).write_text(json.dumps(
     {"agent": agent, "cwd": Path.cwd().as_posix(), "args": a,
-     "token": bool(os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN"))}))
+     "token": bool(os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")),
+     "bash_timeouts": [os.environ.get("BASH_MAX_TIMEOUT_MS", ""), os.environ.get("BASH_DEFAULT_TIMEOUT_MS", "")]}))
 folder = Path(re.search(r"Job folder: (.+?)/\. ", prompt).group(1))
 worktree = Path(re.search(r"Worktree: (.+?)\. Branch", prompt).group(1))
 print(json.dumps({"type": "system", "subtype": "init"}), flush=True)
@@ -224,7 +225,7 @@ def set_up():
     (TMP / "fake_gh.py").write_text(FAKE_GH)
     (TMP / "fake_claude.py").write_text(FAKE_CLAUDE)
     issues = [{"number": n, "title": f"Add feature {n}", "body": "Please add feature.txt", "labels": [],
-               "state": "OPEN", "comments": []} for n in range(1, 20)]
+               "state": "OPEN", "comments": []} for n in range(1, 60)]
     (TMP / "gh-state.json").write_text(json.dumps({"issues": issues, "prs": []}))
     label(1)  # the other issues join the queue one test at a time
     git("init", "-q", "--bare", "-b", "main", str(TMP / "origin.git"))
@@ -605,6 +606,21 @@ def test_a_stage_loads_only_the_mcp_servers_granted_to_it():
             assert "--mcp-config" not in a and "mcp__docs" not in a, (c["agent"], a)
     used = {r["agent"]: r["mcp"] for r in map(json.loads, (JOBS / j["id"] / "usage.jsonl").read_text().splitlines())}
     assert used["builder"] == ["docs"] and used["intake"] == [], used
+
+
+def test_a_stage_command_may_run_as_long_as_the_project_allows():
+    # The default 30 minutes is capped at the tests' 2-minute stage limit.
+    first = [c for c in calls() if "Issue: #1." in c["args"][c["args"].index("-p") + 1]]
+    assert first and all(c["bash_timeouts"] == ["120000", "120000"] for c in first), [c["bash_timeouts"] for c in first]
+    config(stage_command_timeout_minutes=1)
+    try:
+        label(32)
+        res = factory("run", "demo", BASH_MAX_TIMEOUT_MS="5", BASH_DEFAULT_TIMEOUT_MS="5")  # inherited, overridden
+    finally:
+        config(stage_command_timeout_minutes=30)
+    assert res.returncode == 0, res.stdout + res.stderr
+    mine = [c for c in calls() if "Issue: #32." in c["args"][c["args"].index("-p") + 1]]
+    assert mine and all(c["bash_timeouts"] == ["60000", "60000"] for c in mine), [(c["agent"], c["bash_timeouts"]) for c in mine]
 
 
 def test_status_lists_every_job():
