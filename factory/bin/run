@@ -275,10 +275,10 @@ def build(j):
     message = f"Build round {n}. Port: {port(j, 0)}."
     if n > 1:
         prev = d / f"round-{n - 1}"
-        feedback = sorted(d.glob("feedback-*.md"))
+        feedback = max(d.glob("feedback-*.md"), key=lambda f: int(f.stem[9:]), default=None)  # feedback-10 after feedback-9
         newest = max((p.stat().st_mtime for p in prev.glob("*")), default=0)
-        if feedback and feedback[-1].stat().st_mtime > newest:
-            message += f" Feedback came in: read {feedback[-1].name} and address it, commit, and update build.md for round {n}."
+        if feedback and feedback.stat().st_mtime > newest:
+            message += f" Feedback came in: read {feedback.name} and address it, commit, and update build.md for round {n}."
         elif first_line(prev / "checks.md") == "GATE: FAIL":
             message += f" The gate failed: read round-{n - 1}/checks.md and checks.log, fix it, commit, and update build.md."
         else:
