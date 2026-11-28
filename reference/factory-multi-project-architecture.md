@@ -107,7 +107,7 @@ factory/bin/factory onboard <owner/repo | git URL | path> [--name <project>]
 
 It clones the repo into `$FACTORY_HOME/work/<project>/repo`, creates the config folder `projects/<project>/` with `config.json` and `checks.sh` from the templates, and prints a readiness checklist: GitHub access, Claude Code, `checks.sh`, tests, CI, branch protection, `AGENTS.md` and `CONTEXT.md`.
 
-A clone made from a local path has that path as `origin`, so `gh` cannot find the GitHub repo. Before `factory run`, point `origin` at GitHub (`git -C "$FACTORY_HOME/work/<project>/repo" remote set-url origin https://github.com/<owner>/<repo>.git`) or set `GH_REPO=<owner>/<repo>`.
+A clone made from a local path has that path as `origin`, so `gh` cannot find the GitHub repo. Before `factory run`, point `origin` at GitHub (`git -C "$FACTORY_HOME/work/<project>/repo" remote set-url origin https://github.com/<owner>/<repo>.git`) or `export GH_REPO=<owner>/<repo>` in the shell that runs it.
 
 The older path is the registry wizard:
 
