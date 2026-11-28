@@ -890,6 +890,29 @@ def test_readiness_counts_tracked_python_tests():
             (HOME / "projects" / name / "config.json").unlink(missing_ok=True)
 
 
+def test_a_pr_merged_by_hand_moves_its_job_to_merged():
+    j = job_for_issue(17)  # waiting for the operator: unattended_merge was not true
+    assert j["stage"] == "needs-human" and j["pr"] and Path(j["worktree"]).exists(), j
+    assert "factory:needs-human" in gh_state()["issues"][16]["labels"]
+
+    def merge_by_hand(s):  # what GitHub does when the operator merges: the PR merges and `Closes #17` closes the issue
+        next(p for p in s["prs"] if p["number"] == j["pr"])["state"] = "MERGED"
+        s["issues"][16]["state"] = "CLOSED"
+    gh_state(merge_by_hand)
+    res = factory("run", "demo")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert job_for_issue(17)["stage"] == "merged", job_for_issue(17)
+    assert "factory:needs-human" not in gh_state()["issues"][16]["labels"], gh_state()["issues"][16]
+    last = events(17)[-1]
+    assert last["from"] == "needs-human" and last["to"] == "merged", last
+    assert not Path(j["worktree"]).exists(), j["worktree"]
+    branches = subprocess.run(["git", "branch", "--list", j["branch"]], cwd=HOME / "work" / "demo" / "repo",
+                              capture_output=True, text=True, check=True).stdout
+    assert j["branch"].startswith("factory/") and not branches.strip(), branches
+    res = factory("run", "demo")  # a merged job stays merged
+    assert res.returncode == 0 and job_for_issue(17)["stage"] == "merged", res.stdout + res.stderr
+
+
 def test_status_lists_every_job():
     # UTF-8 mode off: `factory status` starts `job summary`, which keeps the re-run in proc.setup() covered.
     out = factory("status", PYTHONUTF8="0").stdout
