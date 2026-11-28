@@ -58,6 +58,14 @@ How long a stage may produce no output before it is stopped, in minutes. Default
 
 The waits, in seconds, before each retry of a stage that failed for a passing reason such as a rate limit. Its length is the number of retries. Default: `[30, 120, 480]` (also `run`'s fallback). Read by `factory/bin/run`.
 
+### `model_ladder`
+
+An ordered list of model names, best first. When the CLI reports that a stage's model is unavailable (usage limit, no access, or a CLI too old for it), the stage runs again on the next model down. It never moves to one above, and later stages in the same run skip a model already found unavailable. A rate limit is retried as before and never moves down the ladder. A project config without the key has no fallback. Default: `["fable", "opus", "sonnet", "haiku"]`. Read by `factory/bin/run`.
+
+### `mcp`
+
+The MCP servers each stage may load. An object from server name to an object with the keys `server` (the server definition), `why` (the reason) and `stages` (the agent names that load it). A stage gets no other server, and an invalid entry grants nothing. Default: `{}`. Read by `factory/bin/run` and `factory/bin/factory` (the readiness checklist lists each grant and its reason).
+
 ### `trusted_logins`
 
 GitHub logins, besides the operator's, whose `/factory` comments and changes-requested reviews on a waiting job's PR start its next round. Default: `[]`. Read by `factory/bin/job`.
@@ -108,4 +116,4 @@ The source the project was onboarded from: a GitHub `owner/name` or a git URL or
 
 ### `council`
 
-The template has no such key. When it is present, `factory/bin/job` sends a job bound for needs-human through the `council` stage first, except a job stopped with `job stop` (a limit, a spec writer that stops, or a branch that changed during review), which goes straight to needs-human. `factory/bin/run` currently passes that stage straight through to needs-human.
+The template has no such key. When it is present, a job that reaches needs-human through `advance` in `factory/bin/job` passes through the `council` stage first. A job that is stopped instead, by `job stop` or by the engine stopping it directly, goes straight to needs-human. `factory/bin/run` currently passes that stage straight through to needs-human.
