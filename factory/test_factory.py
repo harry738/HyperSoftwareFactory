@@ -373,7 +373,7 @@ def test_ci_settle_comes_from_config():  # job merge passes no settle, so the pr
         sleeps.clear()
         job.CONFIG = {**real_config, "ci_settle_seconds": 0}
         job.wait_for_ci(j)
-        assert all(s == 0 for s in sleeps), sleeps
+        assert sleeps == [0, 0], sleeps
     finally:
         job.time.sleep, job.CONFIG, job.run = real_sleep, real_config, REAL_RUN
 
