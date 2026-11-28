@@ -612,6 +612,9 @@ def test_a_stage_command_may_run_as_long_as_the_project_allows():
     # The default 30 minutes is capped at the tests' 2-minute stage limit.
     first = [c for c in calls() if "Issue: #1." in c["args"][c["args"].index("-p") + 1]]
     assert first and all(c["bash_timeouts"] == ["120000", "120000"] for c in first), [c["bash_timeouts"] for c in first]
+    # Issue #4 first ran under a 3-second stall limit, so its commands were capped at that too.
+    stalled = [c["bash_timeouts"] for c in calls() if "Issue: #4." in c["args"][c["args"].index("-p") + 1]]
+    assert stalled and stalled[0] == ["3000", "3000"] and all(t in (["3000", "3000"], ["120000", "120000"]) for t in stalled), stalled
     config(stage_command_timeout_minutes=1)
     try:
         label(32)

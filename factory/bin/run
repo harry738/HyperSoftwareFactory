@@ -47,10 +47,12 @@ REPO, JOBS = LAYOUT["repo"], LAYOUT["jobs"]
 CONFIG = json.loads(LAYOUT["config"].read_text())
 CLAUDE = shlex.split(os.environ.get("FACTORY_CLAUDE", "claude"))  # tests point this at a stand-in
 TIMEOUT = CONFIG.get("stage_timeout_minutes", 60) * 60
+# The stall clock resets only on the CLI's own events, and the CLI sends none while a shell command
+# runs, whatever the command prints. So this must stay longer than the slowest single command.
+STALL = CONFIG.get("stage_stall_minutes", 35) * 60
 # The longest one shell command in a stage may run, in ms: the CLI stops it at 10 minutes otherwise.
-# Never longer than the stage itself, so a long test suite runs in one command, not in pieces.
-COMMAND_TIMEOUT_MS = str(int(min(CONFIG.get("stage_command_timeout_minutes", 30) * 60, TIMEOUT) * 1000))
-STALL = CONFIG.get("stage_stall_minutes", 20) * 60  # a silent command longer than this is killed as a stall
+# Never longer than the stage or the stall limit, either of which would kill the whole stage first.
+COMMAND_TIMEOUT_MS = str(int(min(CONFIG.get("stage_command_timeout_minutes", 30) * 60, TIMEOUT, STALL) * 1000))
 MAX_TURNS = CONFIG.get("stage_max_turns", 300)
 STAGE_BUDGET = CONFIG.get("stage_budget_usd", 5)
 RETRY_WAITS = CONFIG.get("retry_waits_seconds", [30, 120, 480])
