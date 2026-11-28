@@ -259,7 +259,7 @@ def set_up():
     (TMP / "fake_gh.py").write_text(FAKE_GH)
     (TMP / "fake_claude.py").write_text(FAKE_CLAUDE)
     issues = [{"number": n, "title": f"Add feature {n}", "body": "Please add feature.txt", "labels": [],
-               "state": "OPEN", "comments": []} for n in range(1, 60)]
+               "state": "OPEN", "comments": []} for n in range(1, 100)]
     (TMP / "gh-state.json").write_text(json.dumps({"issues": issues, "prs": []}))
     label(1)  # the other issues join the queue one test at a time
     git("init", "-q", "--bare", "-b", "main", str(TMP / "origin.git"))
@@ -812,6 +812,32 @@ def test_onboard_refuses_a_name_that_is_not_a_plain_folder_name():
     assert res.returncode != 0 and "--name" in res.stderr, res.stdout + res.stderr
     assert not (HOME / "projects" / "config.json").exists() and not (HOME / "work" / "repo").exists()
     assert tree() == before
+
+
+def test_the_tenth_feedback_is_the_newest():
+    label(80)
+    res = factory("run", "demo")
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(80)
+    assert j["stage"] == "needs-human", j
+    d = JOBS / j["id"]
+    decided = (d / "decision.md").stat().st_mtime
+    for k in range(1, 10):  # nine earlier feedbacks, each one older than the decision
+        (d / f"feedback-{k}.md").write_text(f"# Feedback {k}\n")
+        os.utime(d / f"feedback-{k}.md", (decided - 100 + k, decided - 100 + k))
+    res = subprocess.run([sys.executable, str(BIN / "job"), "advance", j["id"], "build"],
+                         env=env(FACTORY_PROJECT="demo"), capture_output=True, text=True)
+    assert res.returncode != 0 and "use `job feedback` to send a job back to the builder" in res.stdout + res.stderr, res
+    res = subprocess.run([sys.executable, str(BIN / "job"), "feedback", j["id"]], input="please say hello in the file",
+                         env=env(FACTORY_PROJECT="demo"), capture_output=True, text=True)
+    assert res.returncode == 0 and "feedback-10.md" in res.stdout, res.stdout + res.stderr
+    assert job_for_issue(80)["round"] == j["round"] + 1, job_for_issue(80)
+    res = factory("run", "demo")
+    assert res.returncode == 0, res.stdout + res.stderr
+    builder = [c for c in calls() if c["agent"] == "builder" and "Issue: #80." in c["args"][c["args"].index("-p") + 1]][-1]
+    prompt = builder["args"][builder["args"].index("-p") + 1]
+    assert "read feedback-10.md" in prompt, prompt
+    assert job_for_issue(80)["round"] == j["round"] + 1, job_for_issue(80)
 
 
 def test_status_lists_every_job():
