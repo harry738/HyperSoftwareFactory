@@ -630,11 +630,13 @@ def advance(job, stage):
 
     elif old == "needs-info":
         require_slot(job["id"])
-        k = len(list(d.glob("intake-*.md"))) + 1
-        (d / "intake.md").rename(d / f"intake-{k}.md")
-        job["intake"] = None
+        # GitHub first, so a failed call leaves intake.md in place and the command can be repeated.
         write_issue_md(job)
         label("issue", job["issue"], remove=LABELS["needs_info"])
+        if (d / "intake.md").exists():  # an earlier failed try may have archived it already
+            k = len(list(d.glob("intake-*.md"))) + 1
+            (d / "intake.md").rename(d / f"intake-{k}.md")
+        job["intake"] = None
 
     elif old == "spec":
         require((d / "spec.md").exists(), "spec.md doesn't exist")
