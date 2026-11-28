@@ -383,11 +383,13 @@ def test_merge_waits_for_ci():  # main requires CI, so job merge must wait for i
             return subprocess.CompletedProcess(cmd, code, out, "")
         return run
 
+    real_gh = job.GH
     try:
+        job.GH = ["stand-in-gh", "--as", "test"]  # every GitHub call goes through GH, as FACTORY_GH sets it
         job.run = fake_run(0, "checks\tpass\nsemgrep\tpass\n")
         assert job.wait_for_ci(j, settle=0) is None
         watched = [c for c in calls if "--watch" in c]
-        assert watched and watched[-1][-6:-3] == ["checks", "9", "--watch"], calls
+        assert watched and watched[-1][:6] == [*job.GH, "pr", "checks", "9"], calls
         job.run = fake_run(0, '[{"name": "tests", "bucket": "cancel", "link": ""}]')
         assert "CI was cancelled on PR #9" in job.wait_for_ci(j, settle=0)
         job.run = fake_run(1, "checks\tfail\n")
@@ -418,6 +420,33 @@ def test_merge_waits_for_ci():  # main requires CI, so job merge must wait for i
             pass
     finally:
         job.run = REAL_RUN
+        job.GH = real_gh
+
+
+def test_ci_settle_comes_from_config():  # job merge passes no settle, so the project's config sets both pauses
+    j = {"id": "009-ci", "pr": 9}
+    failed = json.dumps([{"name": "tests", "bucket": "fail", "link": "https://x/actions/runs/5/job/6"}])
+    calls, sleeps = [], []
+
+    def run(cmd, cwd=None, check=True):  # a check that never started, so wait_for_ci reruns it and pauses again
+        calls.append(cmd)
+        out = '{"conclusion": "failure", "steps": []}' if "api" in cmd else failed if "--json" in cmd else ""
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+    real_sleep, real_config = job.time.sleep, job.CONFIG
+    try:
+        job.run = run
+        job.time.sleep = sleeps.append
+        job.CONFIG = {k: v for k, v in real_config.items() if k != "ci_settle_seconds"}
+        job.wait_for_ci(j)
+        assert any("rerun" in c for c in calls), calls
+        assert sleeps == [20, 20], sleeps
+        sleeps.clear()
+        job.CONFIG = {**real_config, "ci_settle_seconds": 0}
+        job.wait_for_ci(j)
+        assert sleeps == [0, 0], sleeps
+    finally:
+        job.time.sleep, job.CONFIG, job.run = real_sleep, real_config, REAL_RUN
 
 
 def test_posted_text_is_scrubbed():

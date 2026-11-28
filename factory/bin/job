@@ -962,9 +962,12 @@ def cmd_merge(job):
     print(f"{job['id']}: merged PR #{job['pr']}")
 
 
-def wait_for_ci(job, settle=20):
+def wait_for_ci(job, settle=None):
     """binley: main's ruleset requires CI, so wait for the PR's checks after the
-    push. None when they pass or the PR has none, else the reason."""
+    push. None when they pass or the PR has none, else the reason. Both pauses last
+    `settle` seconds: the project's `ci_settle_seconds`, or 20 without it."""
+    if settle is None:
+        settle = CONFIG.get("ci_settle_seconds", 20)
     time.sleep(settle)  # let GitHub register the checks for the commit just pushed
     stale = pr_checks(job)
     if never_started(stale):  # GitHub never retries these itself, and an unchanged commit starts nothing new
