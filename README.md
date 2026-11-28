@@ -377,7 +377,7 @@ The target is to enforce these by the platform (branch protection, token scopes,
 
 One roadmap: the [build plan](reference/build-plan.md), v6.6. It sets the release sequence, the decisions taken and the engine tasks. The release names and exit criteria are summarised here.
 
-**Now: R1, the reliable factory.** First the fail-closed merge default, then CI classification, the PR policy and serial merging. E1.6, the first job on a real project, needs the operator.
+**Now: R1, the reliable factory.** Next is E1.6, the first job on a real project, which needs the operator. Then CI classification (R1.3), the PR policy (R1.7) and serial merging (R1.9).
 
 | Release | Focus | Exit |
 |---|---|---|
@@ -421,7 +421,7 @@ This is a product summary, not a change to the delivery order. Alternative build
 | [reference/](reference/) | Build plan, research and Binley pilot |
 | [docs/](docs/) | Brand, assets and archived documentation |
 
-The legacy `python scripts/factory-onboard.py --interactive` wizard remains available for the per-repo registry, not the central engine. Central onboarding uses `factory onboard`; only the dashboard reads the legacy registry.
+The central registry is the factory home's `projects/` folder, and central onboarding uses `factory onboard`. The legacy per-repo registry is `config/projects.yaml`: only `scripts/factory-onboard.py` (the `--interactive` wizard, which also writes it) and `scripts/factory-dashboard.py` read it.
 
 ## Development
 
