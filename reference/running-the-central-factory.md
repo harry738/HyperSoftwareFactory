@@ -12,7 +12,7 @@ factory status [<project>]                                         jobs by stage
 
 Run it from the factory's checkout as `python factory/bin/factory ...`.
 
-- `onboard` clones the project into the factory home and writes its config folder. A git URL or a local path is cloned with `git`; `<owner/repo>` is cloned with `gh repo clone`. Without `--name`, the project name is the repo's name in lower case, with anything other than letters and digits turned into `-`. It copies the `config.json` and `checks.sh` templates only where they don't exist yet, adds `repo` (what you onboarded from) to `config.json`, sets `base_branch` from the clone's default branch, and prints a readiness checklist.
+- `onboard` clones the project into the factory home and writes its config folder. A git URL or a local path is cloned with `git`; `<owner/repo>` is cloned with `gh repo clone`. Without `--name`, the project name is the repo's name in lower case, with anything other than letters and digits turned into `-`. It copies the `config.json` and `checks.sh` templates only where they don't exist yet. When it creates `config.json`, it adds `repo` (what you onboarded from) and sets `base_branch` from the clone's default branch; an existing `config.json` is left as it is. It then prints a readiness checklist.
 - `run <project>` works every labelled issue in the project's queue; `run <project> <issue>` works one issue. It first looks at jobs waiting for a person, in case their pull request asks for another round (see below).
 - `status <project>` runs `job summary` for that project: a table of its jobs with issue, stage, PR, cost and time. `status` with no project does the same for every project in the factory home.
 
@@ -61,4 +61,4 @@ When a job waits for a person and has a pull request, the next `factory run` rea
 
 Only the operator (the account the factory's GitHub CLI is signed in as) and the logins listed in `trusted_logins` in the project's `config.json` count. When the factory runs under a separate account, add your own login to `trusted_logins`, or your comments and reviews are ignored.
 
-A failed CI check on the pull request also starts a round, within the round budget and once per pushed commit.
+A failed CI check on the pull request also starts a round, within the round budget and once per pushed commit. If GitHub never started the failed checks (usually a billing or quota problem on the account), no round starts and the job keeps waiting: fix the account and re-run the checks.
