@@ -41,6 +41,11 @@ elif a[:2] == ["run", "rerun"]:
             p["checks"] = []
 elif a[:2] == ["pr", "merge"]:
     pr()["state"] = "MERGED"
+elif a[0] == "api" and "/labels/" in a[1]:  # one label by exact name, as GitHub answers it
+    from urllib.parse import unquote
+    if not any(l["name"] == unquote(a[1].rsplit("/", 1)[1]) for l in s.setdefault("labels", [])):
+        sys.exit("gh: Not Found (HTTP 404)")
+    out({"name": unquote(a[1].rsplit("/", 1)[1])})
 elif a[0] == "api" and a[1].endswith("/comments"):
     out(pr(re.search(r"/pulls/(\d+)/", a[1]).group(1)).get("inline", []))
 elif a[:2] == ["issue", "list"]:

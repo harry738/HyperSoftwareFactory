@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import quote
 
 import proc  # factory/bin/proc.py: the MCP grant check shared with run
 
@@ -69,17 +70,18 @@ def onboard(source, name):
 
 
 def repo_labels(repo, names):
-    """Which of these label names the repo has, or None when gh cannot tell. Each name is looked up on its
-    own, so a repo with more labels than one listing returns cannot hide them."""
+    """Which of these label names the repo has, or None when gh cannot tell. Each name is fetched exactly
+    (GET /repos/{owner}/{repo}/labels/<name>): a 404 means missing, any other failure means unknown."""
     have = set()
     for name in names:
         try:
-            done = subprocess.run([*GH, "label", "list", "--search", name, "--json", "name", "--limit", "100"],
+            done = subprocess.run([*GH, "api", f"repos/{{owner}}/{{repo}}/labels/{quote(name, safe='')}"],
                                   cwd=repo, capture_output=True, text=True)
-            if done.returncode != 0:
-                return None
-            have |= {label["name"] for label in json.loads(done.stdout)} & {name}
-        except (OSError, ValueError, KeyError, TypeError):
+        except OSError:
+            return None
+        if done.returncode == 0:
+            have.add(name)
+        elif "HTTP 404" not in done.stderr:
             return None
     return have
 
