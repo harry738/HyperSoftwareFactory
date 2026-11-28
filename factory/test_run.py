@@ -2,7 +2,8 @@
 with stand-ins for gh and claude and a local bare repo as origin.
 
 Run from anywhere: python factory/test_run.py
-Needs git and bash. No GitHub access and no model calls. About a minute.
+Needs git and bash. No GitHub access and no model calls. A full run takes several
+minutes on Windows; the runner prints the seconds per test and in total.
 """
 
 import json
@@ -10,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -42,7 +44,17 @@ elif a[:2] == ["run", "rerun"]:
         for p in s["prs"]:
             p["checks"] = []
 elif a[:2] == ["pr", "merge"]:
+    pr()["merge_args"] = a[3:]
+    if os.environ.get("FAKE_HEAD_MOVED"):  # someone pushed to the branch after the merge gate passed
+        pr()["headRefOid"] = "f" * 40
+        path.write_text(json.dumps(s, indent=1))
+        sys.exit("GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)")
     pr()["state"] = "MERGED"
+elif a[0] == "api" and "/labels/" in a[1]:  # one label by exact name, as GitHub answers it
+    from urllib.parse import unquote
+    if not any(l["name"] == unquote(a[1].rsplit("/", 1)[1]) for l in s.setdefault("labels", [])):
+        sys.exit("gh: Not Found (HTTP 404)")
+    out({"name": unquote(a[1].rsplit("/", 1)[1])})
 elif a[0] == "api" and a[1].endswith("/comments"):
     out(pr(re.search(r"/pulls/(\d+)/", a[1]).group(1)).get("inline", []))
 elif a[:2] == ["issue", "list"]:
@@ -93,6 +105,14 @@ elif a[:2] == ["pr", "ready"]:
     pr()["isDraft"] = False
 elif a[:2] == ["pr", "comment"]:
     pr()["comments"].append({"author": {"login": "operator"}, "body": opt("--body"), "createdAt": now})
+elif a[:2] == ["label", "list"]:
+    out([{"name": l["name"]} for l in s.setdefault("labels", []) if (opt("--search") or "") in l["name"]])
+elif a[:2] == ["label", "create"]:
+    if os.environ.get("FAKE_NO_LABELS", ""):  # a token without Issues: write
+        sys.exit("HTTP 403: Resource not accessible by personal access token")
+    if any(l["name"] == a[2] for l in s.setdefault("labels", [])):
+        sys.exit("label with name %r already exists; use `--force` to update its color and description" % a[2])
+    s["labels"].append({"name": a[2], "color": opt("--color"), "description": opt("--description")})
 else:
     sys.exit("fake gh: unhandled " + " ".join(a))
 path.write_text(json.dumps(s, indent=1))
@@ -102,6 +122,12 @@ FAKE_CLAUDE = r'''
 import json, os, re, subprocess, sys, time
 from pathlib import Path
 a = sys.argv[1:]
+if a == ["auth", "status"]:  # the readiness checklist asks these two
+    print(json.dumps({"loggedIn": not os.environ.get("FAKE_LOGGED_OUT", ""), "authMethod": "claude.ai"}))
+    sys.exit(0)
+if a == ["--version"]:
+    print("9.9.9 (Claude Code)")
+    sys.exit(0)
 agent = Path(a[a.index("--append-system-prompt-file") + 1]).stem.removeprefix("agent-")
 prompt = a[a.index("-p") + 1]
 # One file per call: parallel reviewers appending to one file garble it on Windows.
@@ -109,7 +135,8 @@ log = Path(__file__).with_name("claude-calls")
 log.mkdir(exist_ok=True)
 (log / ("%020d-%d.json" % (time.time_ns(), os.getpid()))).write_text(json.dumps(
     {"agent": agent, "cwd": Path.cwd().as_posix(), "args": a,
-     "token": bool(os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN"))}))
+     "token": bool(os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")),
+     "bash_timeouts": [os.environ.get("BASH_MAX_TIMEOUT_MS", ""), os.environ.get("BASH_DEFAULT_TIMEOUT_MS", "")]}))
 folder = Path(re.search(r"Job folder: (.+?)/\. ", prompt).group(1))
 worktree = Path(re.search(r"Worktree: (.+?)\. Branch", prompt).group(1))
 print(json.dumps({"type": "system", "subtype": "init"}), flush=True)
@@ -121,20 +148,32 @@ if os.environ.get("FAKE_UNAVAILABLE") and a[a.index("--model") + 1] == os.enviro
     sys.exit(1)
 if os.environ.get("FAKE_STALL") == agent:
     time.sleep(120)
+if os.environ.get("FAKE_RUNAWAY", "") == agent:  # busy, never silent: only the wall-clock timeout stops it
+    for _ in range(240):
+        print(json.dumps({"type": "assistant", "message": "still working"}), flush=True)
+        time.sleep(0.5)
+if os.environ.get("FAKE_CAPPED", "") == agent:  # the CLI's own turn cap, with a passing-failure word in its text
+    print(json.dumps({"type": "result", "subtype": "error_max_turns", "is_error": True,
+                      "result": "Reached the maximum number of turns after a 429", "session_id": "s-capped"}))
+    sys.exit(1)
 if os.environ.get("FAKE_FLAKY") == agent and not (folder / "flaky-done").exists():
     (folder / "flaky-done").write_text("")
     print(json.dumps({"type": "result", "is_error": True, "result": "API Error: 429 rate limit exceeded", "session_id": "s-flaky"}))
     sys.exit(1)
 job = json.loads((folder / "job.json").read_text())
 rd = folder / ("round-%d" % job["round"])
-if agent == "intake":
+if agent == "intake" and os.environ.get("FAKE_INTAKE") == "NEEDS-INFO":
+    (folder / "intake.md").write_text("DECISION: NEEDS-INFO\nRISK: low\nSURFACES: none\nRESCOPED: no\n\n## Summary\n- one question first\n\n"
+                                      "## Questions\n1. Which folder should feature.txt go in?\n")
+elif agent == "intake":
     (folder / "intake.md").write_text("DECISION: ACCEPT\nRISK: low\nSURFACES: none\nRESCOPED: no\n\n## Summary\n- small and clear\n\n## Scope\nAdd the file.\n")
 elif agent == "spec-writer" and os.environ.get("FAKE_SPEC"):
     (folder / "spec.md").write_text(os.environ["FAKE_SPEC"] + "\n\n## Why\nThree features in one issue: split it into three.\n")
 elif agent == "spec-writer":
     (folder / "spec.md").write_text("# Add a file\n\n## Acceptance criteria\n1. feature.txt exists\n")
 elif agent == "builder":
-    (worktree / "feature.txt").write_text("issue %d round %d\n" % (job["issue"], job["round"]))
+    skip = os.environ.get("FAKE_GATE_FAIL", "") and job["round"] == 1  # round 1 commits without the file checks.sh tests
+    (worktree / ("draft.txt" if skip else "feature.txt")).write_text("issue %d round %d\n" % (job["issue"], job["round"]))
     if os.environ.get("FAKE_TOUCH"):
         (worktree / os.environ["FAKE_TOUCH"]).write_text("{}\n")
     git = ["git", "-C", str(worktree), "-c", "user.email=b@example.test", "-c", "user.name=builder"]
@@ -168,7 +207,8 @@ JOBS = HOME / "work" / "demo" / "jobs"
 
 
 def env(**extra):
-    return {**os.environ, "FACTORY_HOME": str(HOME), "GH_TOKEN": "secret", "FAKE_FAIL": "", "FAKE_UNAVAILABLE": "", "FAKE_STALL": "", "FAKE_FLAKY": "", "FAKE_TOUCH": "", "FAKE_SILENT": "", "FAKE_EDIT": "", "FAKE_SPEC": "", "FAKE_CHECKS": "", "FAKE_MERGEABLE": "", "FAKE_GH_FAIL": "",
+    # UTF-8 mode on, so proc.setup() starts each engine script once rather than twice on Windows.
+    return {**os.environ, "PYTHONUTF8": "1", "FACTORY_HOME": str(HOME), "GH_TOKEN": "secret", "FAKE_FAIL": "", "FAKE_UNAVAILABLE": "", "FAKE_STALL": "", "FAKE_FLAKY": "", "FAKE_INTAKE": "", "FAKE_TOUCH": "", "FAKE_SILENT": "", "FAKE_EDIT": "", "FAKE_SPEC": "", "FAKE_CHECKS": "", "FAKE_MERGEABLE": "", "FAKE_HEAD_MOVED": "", "FAKE_GATE_FAIL": "", "FAKE_GH_FAIL": "",
             "FACTORY_GH": f"{PY} {(TMP / 'fake_gh.py').as_posix()}", "FACTORY_CLAUDE": f"{PY} {(TMP / 'fake_claude.py').as_posix()}", **extra}
 
 
@@ -234,7 +274,7 @@ def set_up():
     (TMP / "fake_gh.py").write_text(FAKE_GH)
     (TMP / "fake_claude.py").write_text(FAKE_CLAUDE)
     issues = [{"number": n, "title": f"Add feature {n}", "body": "Please add feature.txt", "labels": [],
-               "state": "OPEN", "comments": []} for n in range(1, 20)]
+               "state": "OPEN", "comments": []} for n in range(1, 100)]
     (TMP / "gh-state.json").write_text(json.dumps({"issues": issues, "prs": []}))
     label(1)  # the other issues join the queue one test at a time
     git("init", "-q", "--bare", "-b", "main", str(TMP / "origin.git"))
@@ -254,6 +294,10 @@ def test_onboard_registers_clones_and_reports():
     assert c["base_branch"] == "main" and c["unattended_merge"] is False and c["job_budget_usd"] == 15
     assert "NO   checks.sh written" in res.stdout and "yes  AGENTS.md or CLAUDE.md" in res.stdout, res.stdout
     assert "NO   CONTEXT.md" in res.stdout, res.stdout
+    assert "yes  Claude Code signed in" in res.stdout and "yes  Claude Code version 9.9.9 (Claude Code)" in res.stdout, res.stdout
+    assert {l["name"] for l in gh_state()["labels"]} == set(c["labels"].values()), gh_state()["labels"]
+    assert "yes  the factory's labels exist" in res.stdout, res.stdout
+    assert "NO   tests in the repo: the gate is only as good as the project's own tests" in res.stdout, res.stdout
     # The operator's part of onboarding: the project's checks, an optional setup script, no pages to review.
     (CONF / "checks.sh").write_text("#!/usr/bin/env bash\ntest -f feature.txt\n")
     (CONF / "setup.sh").write_text('#!/usr/bin/env bash\necho ran >> "$FACTORY_HOME/setup-ran.txt"\n')
@@ -350,6 +394,12 @@ def test_a_stalled_stage_is_killed_and_handed_to_a_person():
         assert j["stage"] == "needs-human" and j["stopped_in"] == "build", j
         issue = gh_state()["issues"][3]
         assert "produced no output" in issue["comments"][-1] and "factory:needs-human" in issue["labels"], issue
+        rows = [json.loads(line) for line in (folder(4) / "usage.jsonl").read_text().splitlines()]
+        stalled = rows[-1]  # it reported no cost, so it is charged its whole stage budget, as an estimate
+        assert stalled["how"] == "stall" and stalled["cost_usd"] == 5 and stalled["estimated"] is True, stalled
+        assert all("estimated" not in r and r["cost_usd"] == 0.01 for r in rows[:-1]), rows
+        assert j["cost_usd"] == 5.02, j  # the job's spend and `factory status` count the estimate
+        assert any(line.startswith(j["id"]) and "$5.02" in line for line in factory("status").stdout.splitlines())
         assert "back in build" in job_cmd("retry", "4")
         res = factory("run", "demo")
         assert res.returncode == 0, res.stdout + res.stderr
@@ -592,11 +642,12 @@ def test_a_stage_loads_only_the_mcp_servers_granted_to_it():
     config(mcp={"docs": {"why": "current library docs", "stages": ["builder"], "server": docs},
                 "noreason": {"stages": ["intake"], "server": docs},  # each of these grants nothing
                 "text": {"why": "a string is not a list", "stages": "builder", "server": docs},
-                "my.docs": {"why": "the CLI would rename it", "stages": ["builder"], "server": docs}})
+                "my.docs": {"why": "the CLI would rename it", "stages": ["builder"], "server": docs},
+                "my__docs": {"why": "the CLI splits tool names on __", "stages": ["builder"], "server": docs}})
     try:
         out = factory("onboard", (TMP / "origin.git").as_posix(), "--name", "demo").stdout
         assert "yes  MCP docs for builder: current library docs" in out, out
-        assert all(f"NO   MCP {n} (no stage loads it)" in out for n in ("noreason", "text", "my.docs")), out
+        assert all(f"NO   MCP {n} (no stage loads it)" in out for n in ("noreason", "text", "my.docs", "my__docs")), out
         label(19)
         res = factory("run", "demo")
     finally:
@@ -661,8 +712,7 @@ def test_the_pr_policy_reports_a_rule_for_every_open_pr():
 
 
 def test_an_invalid_pr_policy_refuses_the_run():
-    gh_state(lambda s: s["issues"].append({"number": 20, "title": "Add feature 20", "body": "Please add feature.txt",
-                                            "labels": ["factory"], "state": "OPEN", "comments": []}))
+    label(20)
     jobs = {f: f.read_bytes() for f in JOBS.glob("*/job.json")}
     before = len(calls())
     config(pr={"rules": [{"then": "merge", "why": "it passed"}]})
@@ -684,19 +734,422 @@ def test_an_invalid_pr_policy_refuses_the_run():
             assert res.returncode == 2 and message in res.stdout + res.stderr, (pr, res.stdout + res.stderr)
     finally:
         config(pr={"rules": []})
-        gh_state(lambda s: s["issues"][-1].update(labels=[]))
-    assert config()["pr"] == {"rules": []} and gh_state()["issues"][-1]["labels"] == []
+        gh_state(lambda s: s["issues"][19].update(labels=[]))
+    assert config()["pr"] == {"rules": []} and gh_state()["issues"][19]["labels"] == []
+
+
+def test_a_retry_does_not_start_once_the_job_budget_is_spent():
+    config(job_budget_usd=1)
+    try:
+        label(24)
+        res = factory("run", "demo", FAKE_FLAKY="intake")  # a passing failure that reports no cost: charged $5
+    finally:
+        config(job_budget_usd=15)
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(24)
+    assert j["stage"] == "needs-human" and j["stopped_in"] == "intake", j
+    rows = [json.loads(line) for line in (JOBS / j["id"] / "usage.jsonl").read_text().splitlines()]
+    assert [r["how"] for r in rows if r["agent"] == "intake"] == ["failed"], rows  # no second try past the budget
+
+
+def gated_commit(j):
+    """The commit the merge gate passed for job j."""
+    lines = (JOBS / j["id"] / f"round-{j['round']}" / "merge-checks.md").read_text().splitlines()
+    return next(line.split(": ", 1)[1] for line in lines if line.startswith("COMMIT: "))
+
+
+def test_an_unattended_merge_pins_the_commit_the_gate_passed():
+    config(unattended_merge=True)
+    label(20)
+    try:
+        res = factory("run", "demo")
+    finally:
+        config(unattended_merge=False)
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(20)
+    assert j["stage"] == "merged", j
+    merge = next(p for p in gh_state()["prs"] if p["number"] == j["pr"])["merge_args"]
+    sha = merge[merge.index("--match-head-commit") + 1]
+    assert len(sha) == 40 and sha == gated_commit(j), (merge, gated_commit(j))
+
+
+def test_a_head_that_moved_after_the_gate_is_not_merged():
+    config(unattended_merge=True)
+    label(21)
+    try:
+        res = factory("run", "demo", FAKE_HEAD_MOVED="1")
+    finally:
+        config(unattended_merge=False)
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(21)
+    assert j["stage"] == "needs-human" and "stopped_in" not in j, j
+    pr = next(p for p in gh_state()["prs"] if p["number"] == j["pr"])
+    assert pr["state"] == "OPEN" and "--match-head-commit" in pr["merge_args"], pr
+    said = pr["comments"][-1]["body"]
+    assert "changed after the merge gate passed" in said and gated_commit(j) in said, said
+    assert "factory:needs-human" in gh_state()["issues"][20]["labels"]
+
+
+def run_with_checks_that_fail_once(n, **changes):
+    """Run issue n with a checks.sh whose first gate run in the job's worktree fails and every later one passes."""
+    checks = (CONF / "checks.sh").read_text()
+    (CONF / "checks.sh").write_text('#!/usr/bin/env bash\ntest -f feature.txt || exit 1\n'
+                                    'once="$(git rev-parse --absolute-git-dir)/failed-once"\n'
+                                    'if [ "$FACTORY_GATE" = 1 ] && [ ! -e "$once" ]; then touch "$once"; echo flaked; exit 3; fi\n'
+                                    'echo steady\n')
+    before = config()
+    config(**changes)
+    label(n)
+    try:
+        res = factory("run", "demo")
+    finally:
+        (CONF / "checks.sh").write_text(checks)
+        (CONF / "config.json").write_text(json.dumps(before))
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(n)
+    flakes = [r for r in map(json.loads, (JOBS / "flakes.jsonl").read_text().splitlines()) if r["job"] == j["id"]]
+    return j, JOBS / j["id"] / "round-1", flakes
+
+
+def test_a_check_that_fails_once_is_a_flake_that_fails_the_gate_by_default():
+    j, rd, flakes = run_with_checks_that_fail_once(28)
+    md = (rd / "checks.md").read_text()
+    assert md.splitlines()[:2] == ["GATE: FAIL", "FLAKY: yes"], md
+    assert "attempt 1 failed with exit 3" in md and "attempt 2 passed" in md and "then exit 0" in md, md
+    assert "flaked" in (rd / "checks.log").read_text() and "steady" in (rd / "checks-retry.log").read_text()
+    assert [(f["round"], f["merge"], f["commit"]) for f in flakes] == [(1, False, md.splitlines()[2].split()[1])], flakes
+    assert set(flakes[0]) == {"day", "job", "round", "commit", "merge"}, flakes
+    assert j["stage"] == "needs-human" and j["round"] == 2, j  # the flake cost a round; round 2 passed first time
+    second = JOBS / j["id"] / "round-2"
+    assert (second / "checks.md").read_text().splitlines()[:2][1].startswith("COMMIT:"), (second / "checks.md").read_text()
+    assert not (second / "checks-retry.log").exists() and not (folder(1) / "round-1" / "checks-retry.log").exists()
+
+
+def test_a_flake_passes_the_gate_when_the_project_allows_it():
+    j, rd, flakes = run_with_checks_that_fail_once(29, flaky_policy="pass")
+    md = (rd / "checks.md").read_text()
+    assert md.splitlines()[:2] == ["GATE: PASS", "FLAKY: yes"], md
+    assert "flaky_policy passes it" in md and (rd / "checks-retry.log").exists(), md
+    assert len(flakes) == 1 and flakes[0]["round"] == 1, flakes
+    assert j["stage"] == "needs-human" and j["round"] == 1, j
+
+
+def test_readiness_says_when_the_claude_cli_is_signed_out():
+    out = factory("onboard", (TMP / "origin.git").as_posix(), "--name", "demo", FAKE_LOGGED_OUT="1").stdout
+    assert "NO   Claude Code signed in: run claude auth login" in out, out
+
+
+def test_factory_job_runs_a_job_command_for_the_project():
+    config(job_budget_usd=0.02)  # issues 44 and 45 both stop in build, for this test and the next
+    label(44)
+    label(45)
+    try:
+        res = factory("run", "demo")
+    finally:
+        config(job_budget_usd=15)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert job_for_issue(44)["stopped_in"] == "build" and job_for_issue(45)["stopped_in"] == "build"
+    res = factory("job", "demo", "retry", "44")  # no FACTORY_PROJECT: factory sets the project's layout
+    assert res.returncode == 0 and "back in build" in res.stdout, res.stdout + res.stderr
+    assert job_for_issue(44)["stage"] == "build" and "stopped_in" not in job_for_issue(44)
+    res = factory("job", "demo", "retry", "44")  # job's refusal and exit code come through
+    assert res.returncode == 1 and "wasn't stopped by a limit" in res.stderr, res.stdout + res.stderr
+    unknown, run = factory("job", "nope", "retry", "44"), factory("run", "nope")
+    assert unknown.returncode == run.returncode != 0 and unknown.stderr == run.stderr and "no project 'nope'" in run.stderr, unknown.stderr
+
+
+def test_factory_job_passes_feedback_on_stdin():
+    res = subprocess.run([sys.executable, str(BIN / "factory"), "job", "demo", "feedback", "45"],
+                         input="Name the file feature-45.txt instead.\n", env=env(), capture_output=True, text=True)
+    assert res.returncode == 0 and "feedback-1.md" in res.stdout, res.stdout + res.stderr
+    j = job_for_issue(45)
+    assert j["stage"] == "build", j
+    assert "Name the file feature-45.txt instead." in (JOBS / j["id"] / "feedback-1.md").read_text()
+
+
+def test_onboard_keeps_existing_labels_and_reports_missing_ones():
+    def change(s):
+        s["labels"] = [dict(l, color="123456") for l in s["labels"] if l["name"] != "human-merge"]
+    gh_state(change)
+    out = factory("onboard", (TMP / "origin.git").as_posix(), "--name", "demo", FAKE_NO_LABELS="1").stdout
+    assert "NO   the factory's labels exist: missing human-merge;" in out, out
+    out = factory("onboard", (TMP / "origin.git").as_posix(), "--name", "demo", FAKE_NO_LABELS="").stdout
+    assert "yes  the factory's labels exist" in out, out
+    labels = {l["name"]: l["color"] for l in gh_state()["labels"]}
+    assert labels.pop("human-merge") == "ededed" and set(labels.values()) == {"123456"}, labels  # the others unchanged
+
+
+def test_onboard_refuses_a_name_that_is_not_a_plain_folder_name():
+    tree = lambda: {p for d in (HOME, HOME / "projects", HOME / "work") for p in d.iterdir()}
+    before, origin, outside = tree(), (TMP / "origin.git").as_posix(), TMP / "outside"
+    res = factory("onboard", origin, "--name", "../x")
+    assert res.returncode != 0 and "../x" in res.stderr, res.stdout + res.stderr
+    assert not (HOME / "x").exists() and not (HOME.parent / "x").exists() and tree() == before
+    for bad in (".", "..", "a/b", "a\\b", "demo.", "my app", str(outside)):
+        res = factory("onboard", origin, "--name", bad)
+        assert res.returncode != 0 and bad in res.stderr, (bad, res.stdout + res.stderr)
+        assert tree() == before and not outside.exists(), bad
+    res = factory("onboard", origin, "--name", "")  # given but empty: refused, not replaced by a derived name
+    assert res.returncode != 0 and "--name cannot be empty" in res.stderr, res.stdout + res.stderr
+    assert tree() == before
+    # A source whose last part has no letters or digits derives an empty name.
+    git("clone", "-q", origin, str(TMP / "_"))
+    res = factory("onboard", (TMP / "_").as_posix())
+    assert res.returncode != 0 and "--name" in res.stderr, res.stdout + res.stderr
+    assert not (HOME / "projects" / "config.json").exists() and not (HOME / "work" / "repo").exists()
+    assert tree() == before
+
+
+def test_the_tenth_feedback_is_the_newest():
+    label(80)
+    res = factory("run", "demo")
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(80)
+    assert j["stage"] == "needs-human", j
+    d = JOBS / j["id"]
+    decided = (d / "decision.md").stat().st_mtime
+    for k in range(1, 10):  # nine earlier feedbacks, each one older than the decision
+        (d / f"feedback-{k}.md").write_text(f"# Feedback {k}\n")
+        os.utime(d / f"feedback-{k}.md", (decided - 100 + k, decided - 100 + k))
+    res = subprocess.run([sys.executable, str(BIN / "job"), "advance", j["id"], "build"],
+                         env=env(FACTORY_PROJECT="demo"), capture_output=True, text=True)
+    assert res.returncode != 0 and "use `job feedback` to send a job back to the builder" in res.stdout + res.stderr, res
+    res = subprocess.run([sys.executable, str(BIN / "job"), "feedback", j["id"]], input="please say hello in the file",
+                         env=env(FACTORY_PROJECT="demo"), capture_output=True, text=True)
+    assert res.returncode == 0 and "feedback-10.md" in res.stdout, res.stdout + res.stderr
+    assert job_for_issue(80)["round"] == j["round"] + 1, job_for_issue(80)
+    res = factory("run", "demo")
+    assert res.returncode == 0, res.stdout + res.stderr
+    builder = [c for c in calls() if c["agent"] == "builder" and "Issue: #80." in c["args"][c["args"].index("-p") + 1]][-1]
+    prompt = builder["args"][builder["args"].index("-p") + 1]
+    assert "read feedback-10.md" in prompt, prompt
+    assert job_for_issue(80)["round"] == j["round"] + 1, job_for_issue(80)
+
+
+def test_readiness_counts_tracked_python_tests():
+    def origin(name, files):
+        bare, seed = TMP / f"{name}.git", TMP / f"{name}-seed"
+        git("init", "-q", "--bare", "-b", "main", str(bare))
+        git("clone", "-q", str(bare), str(seed))
+        for path, text in files.items():
+            (seed / path).parent.mkdir(parents=True, exist_ok=True)
+            (seed / path).write_text(text)
+        git("add", "-A", cwd=seed)
+        git("commit", "-q", "-m", "seed", cwd=seed)
+        git("push", "-q", "origin", "HEAD:main", cwd=seed)
+        return bare.as_posix()
+
+    row = lambda out: next(line.strip() for line in out.splitlines() if "tests in the repo" in line)
+    names = ["py-tests", "loose-tests", "no-git"]
+    try:
+        res = factory("onboard", origin("py-tests", {"pkg/thing.py": "x = 1\n", "pkg/test_thing.py": "assert True\n"}),
+                      "--name", "py-tests")
+        assert res.returncode == 0 and "yes  tests in the repo" in res.stdout, res.stdout + res.stderr
+        loose = origin("loose-tests", {"README.md": "# Loose\n"})
+        clone = HOME / "work" / "loose-tests" / "repo"
+        res = factory("onboard", loose, "--name", "loose-tests")
+        assert res.returncode == 0 and row(res.stdout).startswith("NO "), res.stdout + res.stderr
+        other = HOME / "work" / "py-tests" / "repo" / ".git" / "index"  # an inherited index of another repo is ignored
+        res = factory("onboard", loose, "--name", "loose-tests", GIT_INDEX_FILE=str(other))
+        assert res.returncode == 0 and row(res.stdout).startswith("NO "), res.stdout + res.stderr
+        (clone / "test_loose.py").write_text("assert True\n")  # untracked, like a file in a virtualenv
+        (clone / "pkg").mkdir()
+        (clone / "pkg" / "thing_test.py").write_text("assert True\n")
+        res = factory("onboard", loose, "--name", "loose-tests")
+        assert res.returncode == 0 and row(res.stdout).startswith("NO "), res.stdout + res.stderr
+        git("add", "pkg/thing_test.py", cwd=clone)
+        res = factory("onboard", loose, "--name", "loose-tests")
+        assert res.returncode == 0 and row(res.stdout) == "yes  tests in the repo", res.stdout + res.stderr
+        # Not a git repository, so the files cannot be listed: the other markers alone decide, and onboarding finishes.
+        bare_dir = HOME / "work" / "no-git" / "repo"
+        bare_dir.mkdir(parents=True)
+        (bare_dir / "test_x.py").write_text("assert True\n")
+        ceiling = {"GIT_CEILING_DIRECTORIES": str(bare_dir.parent)}
+        res = factory("onboard", bare_dir.as_posix(), "--name", "no-git", **ceiling)
+        assert res.returncode == 0 and row(res.stdout).startswith("NO "), res.stdout + res.stderr
+        (bare_dir / "pytest.ini").write_text("[pytest]\n")
+        res = factory("onboard", bare_dir.as_posix(), "--name", "no-git", **ceiling)
+        assert res.returncode == 0 and row(res.stdout) == "yes  tests in the repo", res.stdout + res.stderr
+    finally:
+        for name in names:  # only demo stays registered for the tests after this one
+            (HOME / "projects" / name / "config.json").unlink(missing_ok=True)
+
+
+def test_a_pr_merged_by_hand_moves_its_job_to_merged():
+    j = job_for_issue(17)  # waiting for the operator: unattended_merge was not true
+    assert j["stage"] == "needs-human" and j["pr"] and Path(j["worktree"]).exists(), j
+    assert "factory:needs-human" in gh_state()["issues"][16]["labels"]
+
+    def merge_by_hand(s):  # what GitHub does when the operator merges: the PR merges and `Closes #17` closes the issue
+        next(p for p in s["prs"] if p["number"] == j["pr"])["state"] = "MERGED"
+        s["issues"][16]["state"] = "CLOSED"
+    gh_state(merge_by_hand)
+    res = factory("run", "demo")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert job_for_issue(17)["stage"] == "merged", job_for_issue(17)
+    assert "factory:needs-human" not in gh_state()["issues"][16]["labels"], gh_state()["issues"][16]
+    last = events(17)[-1]
+    assert last["from"] == "needs-human" and last["to"] == "merged", last
+    assert not Path(j["worktree"]).exists(), j["worktree"]
+    branches = subprocess.run(["git", "branch", "--list", j["branch"]], cwd=HOME / "work" / "demo" / "repo",
+                              capture_output=True, text=True, check=True).stdout
+    assert j["branch"].startswith("factory/") and not branches.strip(), branches
+    res = factory("run", "demo")  # a merged job stays merged
+    assert res.returncode == 0 and job_for_issue(17)["stage"] == "merged", res.stdout + res.stderr
+
+
+def test_a_failed_gate_sends_the_build_back_and_the_next_round_passes():
+    label(48)
+    res = factory("run", "demo", FAKE_GATE_FAIL="1")
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(48)
+    d = JOBS / j["id"]
+    assert (d / "round-1" / "checks.md").read_text().startswith("GATE: FAIL"), (d / "round-1" / "checks.md").read_text()
+    assert (d / "round-2" / "checks.md").read_text().startswith("GATE: PASS"), (d / "round-2" / "checks.md").read_text()
+    assert j["stage"] == "needs-human" and j["round"] == 2, j
+    assert (d / "decision.md").read_text().startswith("APPROVE"), (d / "decision.md").read_text()
+    ran = stages_run(48)
+    assert ran == ["intake", "spec-writer", "builder", "builder", "reviewer-code", "approver"], ran
+    mine = [c["args"] for c in calls() if c["agent"] == "builder" and "Issue: #48." in c["args"][c["args"].index("-p") + 1]]
+    again = mine[1]
+    assert again[again.index("--resume") + 1] == "s-builder", "round 2 should resume the builder's session"
+    assert "The gate failed" in again[again.index("-p") + 1], again
+    to = [e["to"] for e in events(48)]
+    assert to[:7] == ["intake", "spec", "build", "gate", "build", "gate", "review"], to
+
+
+def test_a_gate_that_fails_every_round_hands_the_job_to_a_person():
+    label(49)
+    res = factory("run", "demo", FAKE_TOUCH="CLAUDE.md")  # a protected path: the gate fails whatever checks.sh says
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(49)
+    d = JOBS / j["id"]
+    assert j["stage"] == "needs-human" and j["round"] == j["round_limit"] and j["gate"] == "FAIL", j
+    ran = stages_run(49)
+    assert not any(a.startswith("reviewer-") or a == "approver" for a in ran), ran
+    assert ran.count("builder") == j["round_limit"], ran
+    checks = (d / f"round-{j['round']}" / "checks.md").read_text()
+    assert "checks.sh passed" in checks, checks
+    assert "CLAUDE.md" in checks.split("## Protected paths", 1)[1].split("##", 1)[0], checks
+    decision = (d / "decision.md").read_text()
+    assert decision.startswith("ESCALATE") and "The gate failed in round" in decision, decision
+    pr = next(p for p in gh_state()["prs"] if p["number"] == j["pr"])
+    assert pr["isDraft"] is False and "The gate failed in round" in pr["comments"][-1]["body"], pr
+
+
+def test_onboard_derives_the_name_and_reads_the_default_branch():
+    origin, seed = TMP / "Second-Demo.git", TMP / "second-seed"
+    git("init", "-q", "--bare", "-b", "trunk", str(origin))
+    git("clone", "-q", str(origin), str(seed))
+    (seed / "AGENTS.md").write_text("# Second demo project\n")
+    git("add", "-A", cwd=seed)
+    git("commit", "-q", "-m", "seed", cwd=seed)
+    git("push", "-q", "origin", "HEAD:trunk", cwd=seed)
+    source = origin.as_posix()
+    res = factory("onboard", source)
+    assert res.returncode == 0, res.stdout + res.stderr
+    path = HOME / "projects" / "second-demo" / "config.json"
+    assert path.exists(), "the name was not derived from the source"
+    c = json.loads(path.read_text())
+    assert c["base_branch"] == "trunk" and c["repo"] == source, c
+    assert "Project second-demo" in res.stdout and "branch protection on trunk" in res.stdout, res.stdout
+    path.write_text(json.dumps({**c, "base_branch": "release"}))  # the operator's edit survives a second onboard
+    assert factory("onboard", source).returncode == 0
+    assert json.loads(path.read_text())["base_branch"] == "release"
+
+
+def test_intake_asks_the_author_and_the_job_resumes_after_a_reply():
+    n = 64
+    label(n)
+    res = factory("run", "demo", FAKE_INTAKE="NEEDS-INFO")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert job_for_issue(n)["stage"] == "needs-info", job_for_issue(n)
+    issue = gh_state()["issues"][n - 1]
+    assert "factory:needs-info" in issue["labels"], issue
+    assert issue["comments"][-1].startswith("<!-- factory -->\n### Factory intake: NEEDS-INFO"), issue["comments"]
+
+    res = factory("run", "demo", FAKE_INTAKE="")  # nobody replied: the job keeps waiting
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert job_for_issue(n)["stage"] == "needs-info", job_for_issue(n)
+    assert stages_run(n) == ["intake"], stages_run(n)
+
+    reply = "Put feature.txt in the top folder."
+    gh_state(lambda s: s["issues"][n - 1]["comments"].append(reply))
+    res = factory("run", "demo", FAKE_INTAKE="")
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(n)
+    assert j["stage"] == "needs-human" and j["pr"], j
+    d = JOBS / j["id"]
+    assert (d / "intake-1.md").read_text().startswith("DECISION: NEEDS-INFO"), (d / "intake-1.md").read_text()
+    assert reply in (d / "issue.md").read_text(), (d / "issue.md").read_text()
+    assert "factory:needs-info" not in gh_state()["issues"][n - 1]["labels"], gh_state()["issues"][n - 1]
+    assert stages_run(n)[:3] == ["intake", "intake", "spec-writer"], stages_run(n)
+
+
+def test_a_stage_command_may_run_as_long_as_the_project_allows():
+    # The default 30 minutes is capped at the tests' 2-minute stage limit.
+    first = [c for c in calls() if "Issue: #1." in c["args"][c["args"].index("-p") + 1]]
+    assert first and all(c["bash_timeouts"] == ["120000", "120000"] for c in first), [c["bash_timeouts"] for c in first]
+    # Issue #4 first ran under a 3-second stall limit, so its commands were capped at that too.
+    stalled = [c["bash_timeouts"] for c in calls() if "Issue: #4." in c["args"][c["args"].index("-p") + 1]]
+    assert stalled and stalled[0] == ["3000", "3000"] and all(t in (["3000", "3000"], ["120000", "120000"]) for t in stalled), stalled
+    config(stage_command_timeout_minutes=1)
+    try:
+        label(32)
+        res = factory("run", "demo", BASH_MAX_TIMEOUT_MS="5", BASH_DEFAULT_TIMEOUT_MS="5")  # inherited, overridden
+    finally:
+        config(stage_command_timeout_minutes=30)
+    assert res.returncode == 0, res.stdout + res.stderr
+    mine = [c for c in calls() if "Issue: #32." in c["args"][c["args"].index("-p") + 1]]
+    assert mine and all(c["bash_timeouts"] == ["60000", "60000"] for c in mine), [(c["agent"], c["bash_timeouts"]) for c in mine]
 
 
 def test_status_lists_every_job():
-    out = factory("status").stdout
+    # UTF-8 mode off: `factory status` starts `job summary`, which keeps the re-run in proc.setup() covered.
+    out = factory("status", PYTHONUTF8="0").stdout
     assert "== demo" in out and "001-add-feature-1" in out and "005-add-feature-5" in out, out
 
 
+def test_a_runaway_stage_is_stopped_by_its_time_limit():
+    config(stage_timeout_minutes=0.1)  # 6s: intake is the first stage, so no healthy stage runs under it
+    try:
+        label(52)
+        res = factory("run", "demo", FAKE_RUNAWAY="intake", FAKE_CAPPED="")
+    finally:
+        config(stage_timeout_minutes=2)
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(52)
+    assert j["stage"] == "needs-human" and j["stopped_in"] == "intake", j
+    assert "ran past its" in gh_state()["issues"][51]["comments"][-1], gh_state()["issues"][51]
+    rows = [json.loads(line) for line in (JOBS / j["id"] / "usage.jsonl").read_text().splitlines()]
+    assert [r["how"] for r in rows if r["agent"] == "intake"] == ["timeout"], rows
+    assert json.loads((CONF / "config.json").read_text())["stage_timeout_minutes"] == 2
+    assert "back in intake" in job_cmd("retry", j["id"])
+    res = factory("run", "demo", FAKE_RUNAWAY="", FAKE_CAPPED="")
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(52)
+    assert j["stage"] == "needs-human" and j.get("pr") and "stopped_in" not in j, j
+
+
+def test_a_stage_that_hits_the_cli_cap_is_not_tried_again():
+    label(53)
+    res = factory("run", "demo", FAKE_RUNAWAY="", FAKE_CAPPED="builder")
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(53)
+    assert j["stage"] == "needs-human" and j["stopped_in"] == "build", j
+    assert "hit its limit (error_max_turns)" in gh_state()["issues"][52]["comments"][-1], gh_state()["issues"][52]
+    assert stages_run(53).count("builder") == 1, stages_run(53)  # a cap is not a passing failure, whatever its text says
+    rows = [json.loads(line) for line in (JOBS / j["id"] / "usage.jsonl").read_text().splitlines()]
+    assert [r["how"] for r in rows if r["agent"] == "builder"] == ["failed"], rows
+
+
 if __name__ == "__main__":
+    began = time.monotonic()
     set_up()
     for name, test in list(globals().items()):
         if name.startswith("test_"):
+            start = time.monotonic()
             test()
-            print(f"ok  {name}", flush=True)
+            print(f"ok  {name}  ({time.monotonic() - start:.0f}s)", flush=True)
+    print(f"total  {time.monotonic() - began:.0f}s")
     print("all passed")

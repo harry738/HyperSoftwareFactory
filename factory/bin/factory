@@ -4,6 +4,7 @@
   factory onboard <owner/repo | git URL | path> [--name <project>]   register a project and clone it
   factory run <project> [<issue>]                                    work the project's queue, or one issue
   factory status [<project>]                                         jobs by stage, cost and time
+  factory job <project> <command> [<args>...]                        a factory/bin/job command for the project, with stdin
 
 The factory home is $FACTORY_HOME (default ~/factory-home). It holds
 projects/<project>/ (config.json, checks.sh, an optional setup.sh) and
@@ -18,7 +19,9 @@ import shlex
 import shutil
 import subprocess
 import sys
+from fnmatch import fnmatchcase
 from pathlib import Path
+from urllib.parse import quote
 
 import proc  # factory/bin/proc.py: the MCP grant check shared with run
 
@@ -46,7 +49,14 @@ def in_project(name, script, *args):
 
 
 def onboard(source, name):
-    name = name or re.sub(r"[^a-z0-9]+", "-", Path(source.rstrip("/")).name.removesuffix(".git").lower()).strip("-")
+    given = name is not None  # only an omitted --name is derived: an empty one is refused, not replaced
+    if not given:
+        name = re.sub(r"[^a-z0-9]+", "-", Path(source.rstrip("/")).name.removesuffix(".git").lower()).strip("-")
+    if not name:
+        die("--name cannot be empty" if given else f"cannot derive a project name from {source}; pass --name <project>")
+    if not re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9_-])?", name):  # before any folder or clone
+        die(f'project name "{name}" is not a plain folder name: use ASCII letters, digits, ".", "_" and "-", '
+            'start with a letter or digit, and do not end with "."')
     conf, repo = HOME / "projects" / name, HOME / "work" / name / "repo"
     if not repo.exists():
         repo.parent.mkdir(parents=True, exist_ok=True)
@@ -63,8 +73,53 @@ def onboard(source, name):
                               capture_output=True, text=True).stdout.strip()
         config["base_branch"] = head.removeprefix("origin/") or config["base_branch"]
         (conf / "config.json").write_text(json.dumps({"repo": source, **config}, indent=2) + "\n")
+    create_labels(repo, json.loads((conf / "config.json").read_text()))
     print(f"Project {name}\n  config  {conf}\n  clone   {repo}\n")
     readiness(repo, conf)
+
+
+def repo_labels(repo, names):
+    """Which of these label names the repo has, or None when gh cannot tell. Each name is fetched exactly
+    (GET /repos/{owner}/{repo}/labels/<name>): a 404 means missing, any other failure means unknown."""
+    have = set()
+    for name in names:
+        try:
+            done = subprocess.run([*GH, "api", f"repos/{{owner}}/{{repo}}/labels/{quote(name, safe='')}"],
+                                  cwd=repo, capture_output=True, text=True)
+        except OSError:
+            return None
+        if done.returncode == 0:
+            have.add(name)
+        elif "HTTP 404" not in done.stderr:
+            return None
+    return have
+
+
+def create_labels(repo, config):
+    """Create the labels the engine uses. An existing label is left as it is: no --force. When gh is missing
+    or cannot list labels, nothing is created and the readiness checklist reports it."""
+    wanted = set(config.get("labels", {}).values())
+    have = repo_labels(repo, wanted)
+    if have is None:
+        return
+    for label in sorted(wanted - have):
+        try:
+            subprocess.run([*GH, "label", "create", label, "--color", "ededed", "--description", "Used by the software factory"],
+                           cwd=repo, capture_output=True, text=True)
+        except OSError:
+            return
+
+def python_tests(repo):
+    """Whether git tracks a test_*.py or *_test.py at any depth. Untracked and ignored files do not count."""
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
+    try:
+        listed = subprocess.run(["git", "-C", str(repo), "ls-files", "-z"], capture_output=True, env=env)
+    except OSError:
+        return False
+    if listed.returncode != 0:
+        return False  # the files cannot be listed: the other markers decide
+    names = (f.decode("utf-8", "replace").rsplit("/", 1)[-1] for f in listed.stdout.split(b"\0"))
+    return any(fnmatchcase(n, "test_*.py") or fnmatchcase(n, "*_test.py") for n in names)
 
 
 def readiness(repo, conf):
@@ -77,18 +132,40 @@ def readiness(repo, conf):
         except OSError:
             return False
 
+    def output(cmd):
+        try:
+            return subprocess.run(cmd, cwd=repo, capture_output=True, text=True, timeout=60).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return ""
+
+    claude = [shutil.which(CLAUDE[0]) or CLAUDE[0], *CLAUDE[1:]]  # as run starts it: claude.cmd on Windows
+    try:
+        auth = json.loads(output([*claude, "auth", "status"]) or "{}")
+    except ValueError:
+        auth = {}
+    version = output([*claude, "--version"])
     package = json.loads((repo / "package.json").read_text()) if (repo / "package.json").exists() else {}
-    tests = "test" in package.get("scripts", {}) or any((repo / p).exists() for p in ("tests", "test", "pytest.ini", "go.mod", "Cargo.toml"))
+    tests = ("test" in package.get("scripts", {}) or any((repo / p).exists() for p in ("tests", "test", "pytest.ini", "go.mod", "Cargo.toml"))
+             or python_tests(repo))
     template = (TEMPLATES / "checks.sh").read_text() == (conf / "checks.sh").read_text()
+    wanted = set(config.get("labels", {}).values())
+    have = repo_labels(repo, wanted)
+    missing = sorted(wanted - (have or set()))
     rows = [
         (works([*GH, "api", "user"]), "GitHub CLI signed in", "set GH_TOKEN to the project's fine-grained token"),
         (works([*GH, "api", "repos/{owner}/{repo}/actions/runs?per_page=1"]), "token can read CI runs",
          "give the token Actions: read and write, so CI that never started is seen and re-run"),
         (bool(shutil.which(CLAUDE[0])), "Claude Code installed", "install it and sign in (claude setup-token for a container)"),
+        (isinstance(auth, dict) and auth.get("loggedIn") is True, "Claude Code signed in",
+         "run claude auth login (claude setup-token for a container); a signed-in desktop app does not sign in the CLI"),
+        (bool(version), f"Claude Code version {version}".strip(), "claude --version gave nothing; a CLI too old for a model fails every stage"),
         (not template, "checks.sh written", f"put the project's fast checks in {conf / 'checks.sh'}; the gate fails until you do"),
         ((conf / "setup.sh").exists(), "setup.sh (optional)", "add one to install packages once per worktree"),
         (tests, "tests in the repo", "the gate is only as good as the project's own tests"),
         (any((repo / ".github" / "workflows").glob("*.y*ml")), "CI workflow", "add one that runs the same checks, as a required check"),
+        (have is not None and not missing, "the factory's labels exist",
+         (f"missing {', '.join(missing)}" if have is not None else "gh cannot list them")
+         + "; give the token Issues: read and write, then onboard again"),
         (works([*GH, "api", f"repos/{{owner}}/{{repo}}/branches/{config['base_branch']}/protection"]),
          f"branch protection on {config['base_branch']}", "require a PR and the CI check (or this token cannot see it)"),
         (any((repo / f).exists() for f in ("AGENTS.md", "CLAUDE.md")), "AGENTS.md or CLAUDE.md", "the agents read the project's rules from it"),
@@ -111,6 +188,8 @@ def main(argv):
         onboard(argv[1], argv[3] if len(argv) == 4 else None)
     elif argv[:1] == ["run"] and len(argv) in {2, 3} and (len(argv) == 2 or argv[2].isdigit()):
         sys.exit(in_project(argv[1], "run", *argv[2:]))
+    elif argv[:1] == ["job"] and len(argv) >= 3:
+        sys.exit(in_project(argv[1], "job", *argv[2:]))  # stdin is inherited, so feedback and reasons pass through
     elif argv[:1] == ["status"] and len(argv) <= 2:
         for name in argv[1:] or projects():
             print(f"== {name}", flush=True)

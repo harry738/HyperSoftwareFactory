@@ -117,6 +117,57 @@ def test_advance_can_be_rerun():  # fix 8
     assert len(worktree_adds) == 1
 
 
+def test_needs_info_resume_can_be_rerun():  # a failed GitHub call used to leave intake.md archived
+    text = "DECISION: NEEDS-INFO\nRISK: low\nSURFACES: none\nRESCOPED: no\n\n## Summary\n- which page?\n"
+    issue = {"number": 4, "title": "t", "body": "b", "author": {"login": "someone"}, "labels": [],
+             "state": "OPEN", "url": "https://github.com/your-org/project-alpha/issues/4", "comments": []}
+    fails = []  # the gh call to fail next: "view" (the issue re-read) or "edit" (the label removal)
+
+    def fake_gh(*args):
+        if args[0] == "api":
+            return "operator\n"
+        if args[1] in fails:
+            fails.remove(args[1])
+            raise job.Refused(f"gh {args[1]} failed")
+        if args[1] == "view":
+            return json.dumps(issue)
+        if args[1] == "edit":
+            return ""
+        raise AssertionError(args)
+
+    saved_gh, saved_slot = job.gh, job.require_slot
+    job.gh = fake_gh
+    job.require_slot = lambda job_id: None  # 001-lock's job.json has no stage
+    try:
+        for call in ("view", "edit"):
+            j = {"id": f"004-info-{call}", "issue": 4, "stage": "needs-info", "intake": {"risk": "low"}}
+            d = TMP / j["id"]
+            d.mkdir()
+            (d / "intake.md").write_text(text)
+            fails.append(call)
+            try:
+                job.advance(dict(j), "intake")
+                raise AssertionError(f"the first advance should have failed at gh {call}")
+            except job.Refused:
+                pass
+            assert (d / "intake.md").read_text() == text, f"intake.md changed after gh {call} failed"
+            assert not (d / "intake-1.md").exists()
+            assert job.advance(dict(j), "intake")["stage"] == "intake"
+            assert (d / "intake-1.md").read_text() == text
+            assert not (d / "intake.md").exists() and not (d / "intake-2.md").exists()
+
+        # A job whose intake.md an earlier failed try already archived, as the old order left it.
+        j = {"id": "004-info-archived", "issue": 4, "stage": "needs-info", "intake": None}
+        d = TMP / j["id"]
+        d.mkdir()
+        (d / "intake-1.md").write_text(text)
+        assert job.advance(dict(j), "intake")["stage"] == "intake"
+        assert (d / "intake-1.md").read_text() == text
+        assert not (d / "intake-2.md").exists()
+    finally:
+        job.gh, job.require_slot = saved_gh, saved_slot
+
+
 def test_blocked_review_goes_to_a_human():  # fix 3
     d = TMP / "003-blocked"
     (d / "round-1").mkdir(parents=True)
@@ -227,6 +278,26 @@ def test_review_without_evidence_is_refused():  # hardening: no 8-second reviews
     assert job.advance(job.sync(dict(j)), "approve")["stage"] == "approve"
 
 
+def test_evidence_may_cite_a_path_without_extension():  # the engine's own scripts have no extension
+    d = TMP / "029-evidence"
+    (d / "round-1").mkdir(parents=True)
+    review = d / "round-1" / "review-code.md"
+    j = {"id": "029-evidence", "issue": 29, "stage": "review", "round": 1, "round_limit": 3, "pr": None,
+         "worktree": str(TMP), "intake": None, "gate": None, "agents": {"reviewers": {"code": "haiku"}}, "reviews": {}}
+    job.cost_usd = lambda j: 0.0
+    job.always_stop = lambda j: []
+
+    def verdict(evidence):
+        review.write_text(f"VERDICT: PASS\n\n## Summary\n- fine\n\n## Evidence\n- {evidence}\n\n## Findings\nNone.\n")
+        return job.sync(dict(j))["reviews"]["code"]
+
+    for cited in ("factory/bin/job:848", "./Dockerfile:12", "src/lib/payments.ts:65"):
+        assert verdict(cited) == "PASS", cited
+        assert job.advance(job.sync(dict(j)), "approve")["stage"] == "approve", cited
+    for not_a_path in ("localhost:5100", "http://localhost:5100/", "at 12:30"):
+        assert verdict(not_a_path) == "no-evidence", not_a_path
+
+
 def test_sensitive_path_adds_security_review():  # hardening: risk by path, not intake's rating
     d = TMP / "008-sensitive"
     (d / "round-1").mkdir(parents=True)
@@ -312,11 +383,13 @@ def test_merge_waits_for_ci():  # main requires CI, so job merge must wait for i
             return subprocess.CompletedProcess(cmd, code, out, "")
         return run
 
+    real_gh = job.GH
     try:
+        job.GH = ["stand-in-gh", "--as", "test"]  # every GitHub call goes through GH, as FACTORY_GH sets it
         job.run = fake_run(0, "checks\tpass\nsemgrep\tpass\n")
         assert job.wait_for_ci(j, settle=0) is None
         watched = [c for c in calls if "--watch" in c]
-        assert watched and watched[-1][-6:-3] == ["checks", "9", "--watch"], calls
+        assert watched and watched[-1][:6] == [*job.GH, "pr", "checks", "9"], calls
         job.run = fake_run(0, '[{"name": "tests", "bucket": "cancel", "link": ""}]')
         assert "CI was cancelled on PR #9" in job.wait_for_ci(j, settle=0)
         job.run = fake_run(1, "checks\tfail\n")
@@ -332,21 +405,62 @@ def test_merge_waits_for_ci():  # main requires CI, so job merge must wait for i
                 raise job.Refused("Required status check \"checks\" is expected")
             return ""
 
+        sha = "a" * 40
         job.gh = flaky_gh
-        job.merge_when_allowed(j, pause=0)
+        job.merge_when_allowed(j, sha, pause=0)
         assert len(tries) == 3, "merge should retry while a required check is pending"
+        assert all(t[-2:] == ("--match-head-commit", sha) for t in tries), tries
 
         def broken_gh(*args):
             raise job.Refused("Pull request is not mergeable: conflicts")
 
         job.gh = broken_gh
         try:
-            job.merge_when_allowed(j, pause=0)
+            job.merge_when_allowed(j, sha, pause=0)
             raise AssertionError("a non-CI merge failure must not be retried")
+        except job.HeadMoved:
+            raise AssertionError("a conflict is not a moved head")
         except job.Refused:
+            pass
+
+        def moved_gh(*args):
+            raise job.Refused("GraphQL: Head branch was modified. Review and try the merge again.")
+
+        job.gh = moved_gh
+        try:
+            job.merge_when_allowed(j, sha, pause=0)
+            raise AssertionError("a moved head must not merge")
+        except job.HeadMoved:
             pass
     finally:
         job.run = REAL_RUN
+        job.GH = real_gh
+
+
+def test_ci_settle_comes_from_config():  # job merge passes no settle, so the project's config sets both pauses
+    j = {"id": "009-ci", "pr": 9}
+    failed = json.dumps([{"name": "tests", "bucket": "fail", "link": "https://x/actions/runs/5/job/6"}])
+    calls, sleeps = [], []
+
+    def run(cmd, cwd=None, check=True):  # a check that never started, so wait_for_ci reruns it and pauses again
+        calls.append(cmd)
+        out = '{"conclusion": "failure", "steps": []}' if "api" in cmd else failed if "--json" in cmd else ""
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+    real_sleep, real_config = job.time.sleep, job.CONFIG
+    try:
+        job.run = run
+        job.time.sleep = sleeps.append
+        job.CONFIG = {k: v for k, v in real_config.items() if k != "ci_settle_seconds"}
+        job.wait_for_ci(j)
+        assert any("rerun" in c for c in calls), calls
+        assert sleeps == [20, 20], sleeps
+        sleeps.clear()
+        job.CONFIG = {**real_config, "ci_settle_seconds": 0}
+        job.wait_for_ci(j)
+        assert sleeps == [0, 0], sleeps
+    finally:
+        job.time.sleep, job.CONFIG, job.run = real_sleep, real_config, REAL_RUN
 
 
 def test_posted_text_is_scrubbed():

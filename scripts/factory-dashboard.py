@@ -4,7 +4,8 @@
 Usage:
     python scripts/factory-dashboard.py [port]      (default 8020)
 
-Serves factory/dashboard.html with a tab per project, from two places:
+Serves factory/dashboard-pixel.html at / (the previous layout, factory/dashboard.html, at
+/dashboard.html) with a tab per project, from two places:
 
 - config/projects.yaml (per-repo installs): a board reads <path>/factory/jobs/,
   where `path` is the project's local checkout. A project with no `path` gets a
@@ -123,7 +124,7 @@ class Handler(SimpleHTTPRequestHandler):
         if leaf == "prs.json" and self.projects.get(slug, {}).get("repo"):
             return self.send_json(pull_requests(self.projects[slug]["repo"]))
         if path == "/":
-            self.path = "/dashboard.html"
+            self.path = "/dashboard-pixel.html"  # the current layout; the previous one stays at /dashboard.html
         super().do_GET()
 
     def translate_path(self, path):

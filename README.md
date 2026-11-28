@@ -49,7 +49,7 @@ Coding agents can generate software quickly. They do not, by themselves, provide
 | Agents drift from requirements | Structured specs and acceptance criteria |
 | Code is generated and self-approved | Separate builder and independent reviewers |
 | Tests or quality controls can be weakened | Deterministic checks and project policy outside the builder worktree |
-| Unpredictable execution costs | Stage, job and daily budgets |
+| Unpredictable execution costs | Stage, job and daily budgets; a stage that reports no cost is charged its whole stage budget |
 | Multiple repositories are difficult to operate | Central CLI and multi-project dashboard |
 | Human approval becomes a bottleneck | Evidence-based, progressive autonomy (planned) |
 | Failures recur without learning | Event evidence and planned weekly Kaizen |
@@ -73,10 +73,10 @@ export FACTORY_HOME="$HOME/factory-home"
 python factory/bin/factory onboard your-org/project-alpha
 ```
 
-Onboarding creates a private clone and project configuration. Before running:
+Onboarding creates a private clone and project configuration, creates on the repo each label named in `labels` in `config.json` (an existing label is left as it is), and prints a readiness checklist. It shows whether `gh` and the `claude` CLI are signed in (`claude auth status`; a signed-in desktop app does not sign in the CLI, so fix it with `claude auth login`) and which `claude --version` is installed. Its `tests in the repo` row is `yes` for a `test` script in `package.json`, a `tests` or `test` folder, `pytest.ini`, `go.mod` or `Cargo.toml`, or a `test_*.py` or `*_test.py` file that git tracks at any depth (untracked and ignored files do not count). Before running:
 
 1. Implement the project's `checks.sh` under `$FACTORY_HOME/projects/project-alpha/` (the template deliberately fails).
-2. Review `config.json`, protected/sensitive paths, budgets and base branch; keep `unattended_merge: false`. An unattended merge needs the JSON boolean `true`: a missing key or any other value means a person merges, so a project that relied on the old default must set the key explicitly. `model_ladder` lists models best first: when a stage's model is unavailable (usage limit, no access, or a CLI too old for it), the stage moves to the next one down. A project onboarded before the key existed has no fallback until it adds it. `mcp` grants MCP servers stage by stage: each entry gives a `server` definition, a `why` and the `stages` that may use it (for example `builder`). No stage gets any other server, and the readiness checklist lists each grant and its reason. `pr.rules` is the PR policy: an ordered list, run for every open PR at the start of each run, where the first match wins. Each rule has an `if` (`draft`, `factory`, each `true` or `false`; a factory PR is a same-repo PR on a job's branch), a `then` (`notify`, or `label` with a `label` to add) and a `why`. A PR no rule matches is notified. An invalid policy refuses the run, and the readiness checklist names the rule and the field.
+2. Review `config.json`, protected/sensitive paths, budgets and base branch; keep `unattended_merge: false`. An unattended merge needs the JSON boolean `true`: a missing key or any other value means a person merges, so a project that relied on the old default must set the key explicitly. `model_ladder` lists models best first: when a stage's model is unavailable (usage limit, no access, or a CLI too old for it), the stage moves to the next one down. A project onboarded before the key existed has no fallback until it adds it. `mcp` grants MCP servers stage by stage: each entry gives a `server` definition, a `why` and the `stages` that may use it (for example `builder`). No stage gets any other server, and the readiness checklist lists each grant and its reason. When `checks.sh` fails, the gate runs it once more; a fail then a pass is a flake, marked `FLAKY: yes` in `checks.md` and logged to `flakes.jsonl` in the jobs folder. `flaky_policy` decides it: `"fail"` (the default, and any value but `"pass"`) fails the gate, `"pass"` passes it. `stage_command_timeout_minutes` (default 30) is the longest one shell command in a stage may run, so a long test suite runs in one command; it is capped at `stage_timeout_minutes` and at `stage_stall_minutes` (default 35). The stall clock sees only the CLI's own events, and the CLI sends none while a command runs, even if the command prints, so a project that raises the command limit raises the stall limit above it too. A project onboarded with the old 20-minute stall limit gets 20-minute commands until it raises that limit. `pr.rules` is the PR policy: an ordered list, run for every open PR at the start of each run, where the first match wins. Each rule has an `if` (`draft`, `factory`, each `true` or `false`; a factory PR is a same-repo PR on a job's branch), a `then` (`notify`, or `label` with a `label` to add) and a `why`. A PR no rule matches is notified. An invalid policy refuses the run, and the readiness checklist names the rule and the field.
 3. Provide `AGENTS.md` or `CLAUDE.md` and `CONTEXT.md` in the project. Enable required CI and branch protection.
 4. Keep the factory home and credentials outside public repositories.
 
@@ -87,9 +87,12 @@ python factory/bin/factory run project-alpha 42
 python factory/bin/factory status project-alpha
 # Process the project's queue when ready:
 python factory/bin/factory run project-alpha
+# Answer a job that stopped for a person (retry, feedback, reject, stop; stdin passes through). Pick one:
+python factory/bin/factory job project-alpha retry 42                # a limit stopped it: put it back where it stopped
+python factory/bin/factory job project-alpha feedback 42 < note.md   # or, waiting in needs-human: another round with your note
 ```
 
-Replace 42 with your issue number. Review checks, PR evidence and the operator decision before merging. No packaged pip CLI or production-ready FullAuto is claimed.
+Replace 42 with your issue number. Review checks, PR evidence and the operator decision before merging. No packaged pip CLI or production-ready FullAuto is claimed. [Running the central factory](reference/running-the-central-factory.md) covers the full command line, the factory home, `job` commands for one project and asking for another round from a pull request.
 
 ### Control room
 
@@ -98,7 +101,7 @@ python scripts/factory-dashboard.py
 # Open http://localhost:8020/
 ```
 
-The local read-only dashboard shows a board per project from the private factory home or legacy registry, plus GitHub PRs using authenticated gh. Restart after onboarding. The container-hosted web console remains planned. [Use cases](USE_CASES.md).
+The local read-only dashboard (http://localhost:8020/, the pixel layout; the previous layout is at `/dashboard.html`) shows a board per project from the private factory home or legacy registry, plus GitHub PRs using authenticated gh. Restart after onboarding. The container-hosted web console remains planned. [Use cases](USE_CASES.md).
 
 ## Factory capabilities
 
@@ -360,7 +363,7 @@ Every stage transition appends one event row. A weekly review reads failures, co
 4. **A bounded round budget.** Each job starts with a budget of review-fix rounds, three by default (`max_rounds` in `factory/config.json`). Operator feedback grants a fresh budget. This stops agent cycles from running forever.
 5. **Secrets stay outside the sandbox.**
 
-The target is to enforce these by the platform (branch protection, token scopes, runner budgets) rather than by agent instructions. The working factory enforces the round budget and the evidence rule in its scripts today. A PR merged outside the factory is recorded as merged without checking the factory's review evidence. Required GitHub reviews and branch protection are separate controls, and they do not verify that evidence.
+The target is to enforce these by the platform (branch protection, token scopes, runner budgets) rather than by agent instructions. The working factory enforces the round budget and the evidence rule in its scripts today. When the factory merges, it pins the commit its merge gate passed: if anything is pushed to the branch after the gate, GitHub refuses the merge and the job goes to a person. A PR merged outside the factory is recorded as merged without checking the factory's review evidence. Required GitHub reviews and branch protection are separate controls, and they do not verify that evidence.
 
 ## Use cases
 
@@ -377,7 +380,7 @@ The target is to enforce these by the platform (branch protection, token scopes,
 
 One roadmap: the [build plan](reference/build-plan.md), v6.6. It sets the release sequence, the decisions taken and the engine tasks. The release names and exit criteria are summarised here.
 
-**Now: R1, the reliable factory.** First the fail-closed merge default, then CI classification, the PR policy and serial merging. E1.6, the first job on a real project, needs the operator.
+**Now: R1, the reliable factory.** Next is E1.6, the first job on a real project, which needs the operator. Then CI classification (R1.3), the PR policy (R1.7) and serial merging (R1.9).
 
 | Release | Focus | Exit |
 |---|---|---|
@@ -421,7 +424,7 @@ This is a product summary, not a change to the delivery order. Alternative build
 | [reference/](reference/) | Build plan, research and Binley pilot |
 | [docs/](docs/) | Brand, assets and archived documentation |
 
-The legacy `python scripts/factory-onboard.py --interactive` wizard remains available for the per-repo registry, not the central engine. Central onboarding uses `factory onboard`; only the dashboard reads the legacy registry.
+The central registry is the factory home's `projects/` folder, and central onboarding uses `factory onboard`. The legacy per-repo registry is `config/projects.yaml`: only `scripts/factory-onboard.py` (the `--interactive` wizard, which also writes it) and `scripts/factory-dashboard.py` read it.
 
 ## Development
 

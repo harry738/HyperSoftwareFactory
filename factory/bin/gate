@@ -18,6 +18,13 @@ The gate's own run (not the builder's) has the build caches off: a cached PASS
 replays results without running the tests. It sets FACTORY_GATE=1, TURBO_FORCE
 and NX_SKIP_NX_CACHE, plus config.json `gate_env` for any other tool's switch;
 checks.sh can test FACTORY_GATE for a cache that has no environment switch.
+
+When checks.sh fails and no protected path changed, the gate runs it once more
+with the same environment (build plan E3.5). A fail then a pass is a flake:
+checks.md gets a second line `FLAKY: yes`, the second run's output goes to
+checks-retry.log, and a row goes to flakes.jsonl in the jobs folder. Whether a
+flake passes is config.json `flaky_policy`: "pass" passes it, and anything
+else, the default "fail" included, fails it.
 """
 
 import fnmatch
@@ -26,6 +33,7 @@ import os
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import proc  # binley: Windows process helpers, factory/bin/proc.py
@@ -115,25 +123,47 @@ def gate(job_id, merge):
     commit = git(worktree, "rev-parse", "HEAD").strip()
     protected = protected_changes(worktree)
     code, log, seconds, waited = run_checks(worktree, env={**os.environ, **NO_CACHE})  # always run by the gate itself
-    verdict = "PASS" if code == 0 and not protected else "FAIL"
+    retry = None
+    if code != 0 and not protected:  # once more, same environment and worktree: a flake is not the change's fault
+        retry = run_checks(worktree, env={**os.environ, **NO_CACHE})
+    flaky = retry is not None and retry[0] == 0
+    passed = code == 0 or (flaky and CONFIG.get("flaky_policy", "fail") == "pass")
+    verdict = "PASS" if passed and not protected else "FAIL"
     name = "merge-checks" if merge else "checks"
     (round_dir / f"{name}.log").write_text(log)
+    if retry:
+        (round_dir / f"{name}-retry.log").write_text(retry[1])
+    if flaky:
+        with (JOBS / "flakes.jsonl").open("a") as f:
+            f.write(json.dumps({"day": datetime.now(timezone.utc).strftime("%Y-%m-%d"), "job": job_id,
+                                "round": job["round"], "commit": commit, "merge": merge}) + "\n")
     tail = "\n".join(log.rstrip().splitlines()[-TAIL:])
-    summary = [
-        f"checks.sh {'passed' if code == 0 else f'failed with exit {code}'} in {seconds}s"
-        + (f", after waiting {waited}s for another checks run in this worktree" if waited > 5 else ""),
+
+    def ran(attempt, c, s, w):
+        return (f"checks.sh{attempt} {'passed' if c == 0 else f'failed with exit {c}'} in {s}s"
+                + (f", after waiting {w}s for another checks run in this worktree" if w > 5 else ""))
+
+    summary = [ran(" attempt 1" if retry else "", code, seconds, waited)]
+    if retry:
+        summary.append(ran(" attempt 2", retry[0], retry[2], retry[3]))
+        if flaky:
+            summary.append(f"Flaky: failed, then passed on the same commit; flaky_policy {'passes' if passed else 'fails'} it")
+    summary += [
         f"Protected paths: {'changed: ' + ', '.join(protected) if protected else 'none changed'}",
         f"Commit {commit[:7]}" + (", synced with the latest main before merging" if merge else ""),
         "Build caches off: " + ", ".join(f"{k}={v}" for k, v in NO_CACHE.items()),
     ]
+    again = f", then exit {retry[0]} in {retry[2]}s on the second attempt" if retry else ""
     (round_dir / f"{name}.md").write_text(
-        f"GATE: {verdict}\nCOMMIT: {commit}\n\n"
+        f"GATE: {verdict}\n" + ("FLAKY: yes\n" if flaky else "") + f"COMMIT: {commit}\n\n"
         "## Summary\n" + "\n".join(f"- {s}" for s in summary) + "\n\n"
         "## Protected paths\n"
         + ("\n".join(f"- {p}" for p in protected) if protected else "None changed.")
-        + f"\n\n## checks.sh\nExit {code} in {seconds}s. Last {TAIL} lines of {name}.log:\n\n```\n{tail}\n```\n"
+        + f"\n\n## checks.sh\nExit {code} in {seconds}s{again}. "
+        f"Last {TAIL} lines of {name}.log:\n\n```\n{tail}\n```\n"
     )
-    print(f"GATE: {verdict} ({job_id} round {job['round']}, checks.sh exit {code} in {seconds}s"
+    print(f"GATE: {verdict} ({job_id} round {job['round']}, checks.sh exit {code} in {seconds}s{again}"
+          + (", flaky" if flaky else "")
           + (f", protected paths changed: {', '.join(protected)}" if protected else "") + ")")
     sys.exit(0 if verdict == "PASS" else 1)
 

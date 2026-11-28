@@ -47,7 +47,12 @@ REPO, JOBS = LAYOUT["repo"], LAYOUT["jobs"]
 CONFIG = json.loads(LAYOUT["config"].read_text())
 CLAUDE = shlex.split(os.environ.get("FACTORY_CLAUDE", "claude"))  # tests point this at a stand-in
 TIMEOUT = CONFIG.get("stage_timeout_minutes", 60) * 60
-STALL = CONFIG.get("stage_stall_minutes", 20) * 60  # longer than the slowest single command an agent runs
+# The stall clock resets only on the CLI's own events, and the CLI sends none while a shell command
+# runs, whatever the command prints. So this must stay longer than the slowest single command.
+STALL = CONFIG.get("stage_stall_minutes", 35) * 60
+# The longest one shell command in a stage may run, in ms: the CLI stops it at 10 minutes otherwise.
+# Never longer than the stage or the stall limit, either of which would kill the whole stage first.
+COMMAND_TIMEOUT_MS = str(int(min(CONFIG.get("stage_command_timeout_minutes", 30) * 60, TIMEOUT, STALL) * 1000))
 MAX_TURNS = CONFIG.get("stage_max_turns", 300)
 STAGE_BUDGET = CONFIG.get("stage_budget_usd", 5)
 RETRY_WAITS = CONFIG.get("retry_waits_seconds", [30, 120, 480])
@@ -190,16 +195,22 @@ def stage_mcp(agent):
             if proc.mcp_problem(name, e) is None and agent in e["stages"]}
 
 
+def over_budget(j, agent):
+    """Why the job may not start another attempt of this stage, or None. Today's spend reaching the daily
+    budget ends the whole run instead (Halt), so every job waits for the next day."""
+    spent, budget = sum(r["cost_usd"] for r in usage(j)), j.get("budget_usd")
+    if DAILY_BUDGET is not None and spent_today() >= DAILY_BUDGET:
+        raise Halt(f"The project has spent ${spent_today():.2f} of its ${DAILY_BUDGET:.2f} daily budget today, "
+                   f"before {j['id']}'s {agent} stage. Every job waits for tomorrow's run.")
+    if budget and spent >= budget:
+        return f"The job has spent ${spent:.2f} of its ${budget:.2f} budget, before the {agent} stage."
+    return None
+
+
 def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None):
     """One stage: a headless Claude Code run, inside its limits. True when it finished cleanly.
     `tools` narrows which tools exist, `allow` what they may do without asking; the rest is denied."""
     d = JOBS / j["id"]
-    spent, budget = sum(r["cost_usd"] for r in usage(j)), j.get("budget_usd")
-    if budget and spent >= budget:
-        return stop(j, f"The job has spent ${spent:.2f} of its ${budget:.2f} budget, before the {agent} stage.")
-    if DAILY_BUDGET is not None and spent_today() >= DAILY_BUDGET:
-        raise Halt(f"The project has spent ${spent_today():.2f} of its ${DAILY_BUDGET:.2f} daily budget today, "
-                          f"before {j['id']}'s {agent} stage. Every job waits for tomorrow's run.")
     definition = agent_definition(agent)
     definition["model"] = model or definition["model"]
     worktree = Path(j["worktree"])
@@ -222,6 +233,7 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
         mcp.write_text(json.dumps({"mcpServers": servers}, indent=1), encoding="utf-8")
     exe = shutil.which(CLAUDE[0]) or CLAUDE[0]
     env = {k: v for k, v in os.environ.items() if k not in TOKENS}  # agents hold no GitHub token
+    env.update(BASH_MAX_TIMEOUT_MS=COMMAND_TIMEOUT_MS, BASH_DEFAULT_TIMEOUT_MS=COMMAND_TIMEOUT_MS)  # over any inherited value
     tried = models_to_try(model or definition["model"])
     for m in tried:
         definition["model"] = m
@@ -236,14 +248,23 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
                 "--add-dir", d.as_posix(), REPO.as_posix()]
         for wait in [0, *RETRY_WAITS]:
             time.sleep(wait)
+            # Every attempt, not only the first: a retry or a model further down the ladder spends too.
+            if over := over_budget(j, agent):
+                return stop(j, over)
             start = time.monotonic()
             how, result, tail = watch(base + (["--resume", resume] if resume else []),
                                       worktree if worktree.exists() else REPO, env)
             said = str(result.get("result") or " ".join(tail))[-300:].strip()
+            # A stage that reported no cost (killed, stalled, crashed) is charged its whole stage budget,
+            # marked as an estimate: it may have spent that much, and the job and daily budgets count it.
+            cost = result.get("total_cost_usd")
+            row = {"agent": agent, "model": m, "mcp": sorted(servers), "round": j["round"], "ok": how == "ok",
+                   "how": how, "cost_usd": STAGE_BUDGET if cost is None else cost,
+                   "session": result.get("session_id"), "seconds": int(time.monotonic() - start), "day": today()}
+            if cost is None:
+                row["estimated"] = True
             with USAGE_LOCK, (d / "usage.jsonl").open("a") as f:
-                f.write(json.dumps({"agent": agent, "model": m, "mcp": sorted(servers), "round": j["round"], "ok": how == "ok",
-                                    "how": how, "cost_usd": result.get("total_cost_usd") or 0,
-                                    "session": result.get("session_id"), "seconds": int(time.monotonic() - start), "day": today()}) + "\n")
+                f.write(json.dumps(row) + "\n")
             if how != "failed" or "max_" in str(result.get("subtype")) or not TRANSIENT.search(said):
                 break
             say(j, f"{agent} failed for a passing reason ({said}); trying again")
@@ -275,10 +296,10 @@ def build(j):
     message = f"Build round {n}. Port: {port(j, 0)}."
     if n > 1:
         prev = d / f"round-{n - 1}"
-        feedback = sorted(d.glob("feedback-*.md"))
+        feedback = max(d.glob("feedback-*.md"), key=lambda f: int(f.stem[9:]), default=None)  # feedback-10 after feedback-9
         newest = max((p.stat().st_mtime for p in prev.glob("*")), default=0)
-        if feedback and feedback[-1].stat().st_mtime > newest:
-            message += f" Feedback came in: read {feedback[-1].name} and address it, commit, and update build.md for round {n}."
+        if feedback and feedback.stat().st_mtime > newest:
+            message += f" Feedback came in: read {feedback.name} and address it, commit, and update build.md for round {n}."
         elif first_line(prev / "checks.md") == "GATE: FAIL":
             message += f" The gate failed: read round-{n - 1}/checks.md and checks.log, fix it, commit, and update build.md."
         else:
