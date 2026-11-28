@@ -48,6 +48,11 @@ elif a[:2] == ["pr", "merge"]:
         path.write_text(json.dumps(s, indent=1))
         sys.exit("GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)")
     pr()["state"] = "MERGED"
+elif a[0] == "api" and "/labels/" in a[1]:  # one label by exact name, as GitHub answers it
+    from urllib.parse import unquote
+    if not any(l["name"] == unquote(a[1].rsplit("/", 1)[1]) for l in s.setdefault("labels", [])):
+        sys.exit("gh: Not Found (HTTP 404)")
+    out({"name": unquote(a[1].rsplit("/", 1)[1])})
 elif a[0] == "api" and a[1].endswith("/comments"):
     out(pr(re.search(r"/pulls/(\d+)/", a[1]).group(1)).get("inline", []))
 elif a[:2] == ["issue", "list"]:
@@ -90,6 +95,14 @@ elif a[:2] == ["pr", "ready"]:
     pr()["isDraft"] = False
 elif a[:2] == ["pr", "comment"]:
     pr()["comments"].append({"author": {"login": "operator"}, "body": opt("--body"), "createdAt": now})
+elif a[:2] == ["label", "list"]:
+    out([{"name": l["name"]} for l in s.setdefault("labels", []) if (opt("--search") or "") in l["name"]])
+elif a[:2] == ["label", "create"]:
+    if os.environ.get("FAKE_NO_LABELS", ""):  # a token without Issues: write
+        sys.exit("HTTP 403: Resource not accessible by personal access token")
+    if any(l["name"] == a[2] for l in s.setdefault("labels", [])):
+        sys.exit("label with name %r already exists; use `--force` to update its color and description" % a[2])
+    s["labels"].append({"name": a[2], "color": opt("--color"), "description": opt("--description")})
 else:
     sys.exit("fake gh: unhandled " + " ".join(a))
 path.write_text(json.dumps(s, indent=1))
@@ -267,6 +280,8 @@ def test_onboard_registers_clones_and_reports():
     assert "NO   checks.sh written" in res.stdout and "yes  AGENTS.md or CLAUDE.md" in res.stdout, res.stdout
     assert "NO   CONTEXT.md" in res.stdout, res.stdout
     assert "yes  Claude Code signed in" in res.stdout and "yes  Claude Code version 9.9.9 (Claude Code)" in res.stdout, res.stdout
+    assert {l["name"] for l in gh_state()["labels"]} == set(c["labels"].values()), gh_state()["labels"]
+    assert "yes  the factory's labels exist" in res.stdout, res.stdout
     # The operator's part of onboarding: the project's checks, an optional setup script, no pages to review.
     (CONF / "checks.sh").write_text("#!/usr/bin/env bash\ntest -f feature.txt\n")
     (CONF / "setup.sh").write_text('#!/usr/bin/env bash\necho ran >> "$FACTORY_HOME/setup-ran.txt"\n')
@@ -764,6 +779,18 @@ def test_factory_job_passes_feedback_on_stdin():
     j = job_for_issue(45)
     assert j["stage"] == "build", j
     assert "Name the file feature-45.txt instead." in (JOBS / j["id"] / "feedback-1.md").read_text()
+
+
+def test_onboard_keeps_existing_labels_and_reports_missing_ones():
+    def change(s):
+        s["labels"] = [dict(l, color="123456") for l in s["labels"] if l["name"] != "human-merge"]
+    gh_state(change)
+    out = factory("onboard", (TMP / "origin.git").as_posix(), "--name", "demo", FAKE_NO_LABELS="1").stdout
+    assert "NO   the factory's labels exist: missing human-merge;" in out, out
+    out = factory("onboard", (TMP / "origin.git").as_posix(), "--name", "demo", FAKE_NO_LABELS="").stdout
+    assert "yes  the factory's labels exist" in out, out
+    labels = {l["name"]: l["color"] for l in gh_state()["labels"]}
+    assert labels.pop("human-merge") == "ededed" and set(labels.values()) == {"123456"}, labels  # the others unchanged
 
 
 def test_status_lists_every_job():
