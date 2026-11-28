@@ -615,6 +615,11 @@ def test_a_stage_loads_only_the_mcp_servers_granted_to_it():
     assert used["builder"] == ["docs"] and used["intake"] == [], used
 
 
+def test_status_lists_every_job():
+    out = factory("status").stdout
+    assert "== demo" in out and "001-add-feature-1" in out and "005-add-feature-5" in out, out
+
+
 def test_a_runaway_stage_is_stopped_by_its_time_limit():
     config(stage_timeout_minutes=0.1)  # 6s: intake is the first stage, so no healthy stage runs under it
     try:
@@ -646,11 +651,6 @@ def test_a_stage_that_hits_the_cli_cap_is_not_tried_again():
     assert stages_run(53).count("builder") == 1, stages_run(53)  # a cap is not a passing failure, whatever its text says
     rows = [json.loads(line) for line in (JOBS / j["id"] / "usage.jsonl").read_text().splitlines()]
     assert [r["how"] for r in rows if r["agent"] == "builder"] == ["failed"], rows
-
-
-def test_status_lists_every_job():
-    out = factory("status").stdout
-    assert "== demo" in out and "001-add-feature-1" in out and "005-add-feature-5" in out, out
 
 
 if __name__ == "__main__":
