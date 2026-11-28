@@ -42,6 +42,11 @@ elif a[:2] == ["run", "rerun"]:
         for p in s["prs"]:
             p["checks"] = []
 elif a[:2] == ["pr", "merge"]:
+    pr()["merge_args"] = a[3:]
+    if os.environ.get("FAKE_HEAD_MOVED"):  # someone pushed to the branch after the merge gate passed
+        pr()["headRefOid"] = "f" * 40
+        path.write_text(json.dumps(s, indent=1))
+        sys.exit("GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)")
     pr()["state"] = "MERGED"
 elif a[0] == "api" and a[1].endswith("/comments"):
     out(pr(re.search(r"/pulls/(\d+)/", a[1]).group(1)).get("inline", []))
@@ -169,7 +174,7 @@ JOBS = HOME / "work" / "demo" / "jobs"
 
 def env(**extra):
     # UTF-8 mode on, so proc.setup() starts each engine script once rather than twice on Windows.
-    return {**os.environ, "PYTHONUTF8": "1", "FACTORY_HOME": str(HOME), "GH_TOKEN": "secret", "FAKE_FAIL": "", "FAKE_UNAVAILABLE": "", "FAKE_STALL": "", "FAKE_FLAKY": "", "FAKE_TOUCH": "", "FAKE_SILENT": "", "FAKE_EDIT": "", "FAKE_SPEC": "", "FAKE_CHECKS": "", "FAKE_MERGEABLE": "",
+    return {**os.environ, "PYTHONUTF8": "1", "FACTORY_HOME": str(HOME), "GH_TOKEN": "secret", "FAKE_FAIL": "", "FAKE_UNAVAILABLE": "", "FAKE_STALL": "", "FAKE_FLAKY": "", "FAKE_TOUCH": "", "FAKE_SILENT": "", "FAKE_EDIT": "", "FAKE_SPEC": "", "FAKE_CHECKS": "", "FAKE_MERGEABLE": "", "FAKE_HEAD_MOVED": "",
             "FACTORY_GH": f"{PY} {(TMP / 'fake_gh.py').as_posix()}", "FACTORY_CLAUDE": f"{PY} {(TMP / 'fake_claude.py').as_posix()}", **extra}
 
 
@@ -637,6 +642,44 @@ def test_a_retry_does_not_start_once_the_job_budget_is_spent():
     assert j["stage"] == "needs-human" and j["stopped_in"] == "intake", j
     rows = [json.loads(line) for line in (JOBS / j["id"] / "usage.jsonl").read_text().splitlines()]
     assert [r["how"] for r in rows if r["agent"] == "intake"] == ["failed"], rows  # no second try past the budget
+
+
+def gated_commit(j):
+    """The commit the merge gate passed for job j."""
+    lines = (JOBS / j["id"] / f"round-{j['round']}" / "merge-checks.md").read_text().splitlines()
+    return next(line.split(": ", 1)[1] for line in lines if line.startswith("COMMIT: "))
+
+
+def test_an_unattended_merge_pins_the_commit_the_gate_passed():
+    config(unattended_merge=True)
+    label(20)
+    try:
+        res = factory("run", "demo")
+    finally:
+        config(unattended_merge=False)
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(20)
+    assert j["stage"] == "merged", j
+    merge = next(p for p in gh_state()["prs"] if p["number"] == j["pr"])["merge_args"]
+    sha = merge[merge.index("--match-head-commit") + 1]
+    assert len(sha) == 40 and sha == gated_commit(j), (merge, gated_commit(j))
+
+
+def test_a_head_that_moved_after_the_gate_is_not_merged():
+    config(unattended_merge=True)
+    label(21)
+    try:
+        res = factory("run", "demo", FAKE_HEAD_MOVED="1")
+    finally:
+        config(unattended_merge=False)
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(21)
+    assert j["stage"] == "needs-human" and "stopped_in" not in j, j
+    pr = next(p for p in gh_state()["prs"] if p["number"] == j["pr"])
+    assert pr["state"] == "OPEN" and "--match-head-commit" in pr["merge_args"], pr
+    said = pr["comments"][-1]["body"]
+    assert "changed after the merge gate passed" in said and gated_commit(j) in said, said
+    assert "factory:needs-human" in gh_state()["issues"][20]["labels"]
 
 
 def test_status_lists_every_job():

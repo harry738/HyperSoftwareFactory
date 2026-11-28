@@ -360,7 +360,7 @@ Every stage transition appends one event row. A weekly review reads failures, co
 4. **A bounded round budget.** Each job starts with a budget of review-fix rounds, three by default (`max_rounds` in `factory/config.json`). Operator feedback grants a fresh budget. This stops agent cycles from running forever.
 5. **Secrets stay outside the sandbox.**
 
-The target is to enforce these by the platform (branch protection, token scopes, runner budgets) rather than by agent instructions. The working factory enforces the round budget and the evidence rule in its scripts today. A PR merged outside the factory is recorded as merged without checking the factory's review evidence. Required GitHub reviews and branch protection are separate controls, and they do not verify that evidence.
+The target is to enforce these by the platform (branch protection, token scopes, runner budgets) rather than by agent instructions. The working factory enforces the round budget and the evidence rule in its scripts today. When the factory merges, it pins the commit its merge gate passed: if anything is pushed to the branch after the gate, GitHub refuses the merge and the job goes to a person. A PR merged outside the factory is recorded as merged without checking the factory's review evidence. Required GitHub reviews and branch protection are separate controls, and they do not verify that evidence.
 
 ## Use cases
 

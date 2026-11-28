@@ -405,18 +405,32 @@ def test_merge_waits_for_ci():  # main requires CI, so job merge must wait for i
                 raise job.Refused("Required status check \"checks\" is expected")
             return ""
 
+        sha = "a" * 40
         job.gh = flaky_gh
-        job.merge_when_allowed(j, pause=0)
+        job.merge_when_allowed(j, sha, pause=0)
         assert len(tries) == 3, "merge should retry while a required check is pending"
+        assert all(t[-2:] == ("--match-head-commit", sha) for t in tries), tries
 
         def broken_gh(*args):
             raise job.Refused("Pull request is not mergeable: conflicts")
 
         job.gh = broken_gh
         try:
-            job.merge_when_allowed(j, pause=0)
+            job.merge_when_allowed(j, sha, pause=0)
             raise AssertionError("a non-CI merge failure must not be retried")
+        except job.HeadMoved:
+            raise AssertionError("a conflict is not a moved head")
         except job.Refused:
+            pass
+
+        def moved_gh(*args):
+            raise job.Refused("GraphQL: Head branch was modified. Review and try the merge again.")
+
+        job.gh = moved_gh
+        try:
+            job.merge_when_allowed(j, sha, pause=0)
+            raise AssertionError("a moved head must not merge")
+        except job.HeadMoved:
             pass
     finally:
         job.run = REAL_RUN
