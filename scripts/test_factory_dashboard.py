@@ -70,7 +70,8 @@ with tempfile.TemporaryDirectory() as tmp:
         assert "private" not in get(escape)[1], f"{escape} left the jobs directory"
     assert get("/alpha/jobs/001-x/job.json") == (200, '{"id": "001-x"}')
     assert "001-x/" in get("/alpha/jobs/")[1], "the board reads the directory listing"
-    assert get("/")[0] == 200 and get("/dashboard.html")[0] == 200
+    assert get("/") == (200, (fd.FACTORY_ROOT / "factory" / "dashboard-pixel.html").read_bytes().decode()), "/ serves the current layout"
+    assert get("/dashboard.html")[0] == 200, "the previous layout stays reachable"
     fd.HOME = tmp / "none"
     assert fd.load_projects()["beta"]["jobs"] is None, "no checkout, no board"
     for escape in ("/alpha/jobs/../config.json", "/alpha/jobs/%2e%2e/config.json",

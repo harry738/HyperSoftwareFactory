@@ -98,7 +98,7 @@ python scripts/factory-dashboard.py
 # Open http://localhost:8020/
 ```
 
-The local read-only dashboard shows a board per project from the private factory home or legacy registry, plus GitHub PRs using authenticated gh. Restart after onboarding. The container-hosted web console remains planned. [Use cases](USE_CASES.md).
+The local read-only dashboard (http://localhost:8020/, the pixel layout; the previous layout is at `/dashboard.html`) shows a board per project from the private factory home or legacy registry, plus GitHub PRs using authenticated gh. Restart after onboarding. The container-hosted web console remains planned. [Use cases](USE_CASES.md).
 
 ## Factory capabilities
 
