@@ -45,7 +45,7 @@ echo "Out of scope for this project." | python factory/bin/job reject <issue>
 
 - `job retry` puts a job that a limit stopped back in the stage it stopped in, with a fresh budget.
 - `job feedback` reads your feedback from standard input and sends a job that waits for a person back to build.
-- `job reject` reads your reason from standard input and moves a job that waits for information or for a person to rejected.
+- `job reject` reads your reason from standard input and moves a job that waits for information or for a person to rejected. It posts the reason on the issue and, if the job has a pull request, closes it and deletes its remote branch. Like any finished job, it then removes the job's worktree and local branch, so unmerged work on the branch is gone.
 
 `python factory/bin/job` with no arguments lists every command.
 
@@ -56,7 +56,7 @@ echo "Out of scope for this project." | python factory/bin/job reject <issue>
 
 When a job waits for a person and has a pull request, the next `factory run` reads the pull request:
 
-- A PR comment or review whose text starts with `/factory` asks for another round. The rest of the text, and any inline review comments, become the builder's feedback.
+- A PR comment or review whose text starts with `/factory` asks for another round. The rest of the text, and the inline review comments posted after the job stopped, become the builder's feedback. An inline comment from before the job stopped is not included: repeat it in the `/factory` text.
 - A changes-requested review asks for one too. GitHub doesn't let the author of a pull request request changes on it, so this works only when the factory runs under a separate account from yours.
 
 Only the operator (the account the factory's GitHub CLI is signed in as) and the logins listed in `trusted_logins` in the project's `config.json` count. When the factory runs under a separate account, add your own login to `trusted_logins`, or your comments and reviews are ignored.
