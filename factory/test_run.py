@@ -40,6 +40,11 @@ elif a[:2] == ["run", "rerun"]:
         for p in s["prs"]:
             p["checks"] = []
 elif a[:2] == ["pr", "merge"]:
+    pr()["merge_args"] = a[3:]
+    if os.environ.get("FAKE_HEAD_MOVED", ""):  # someone pushed to the branch after the merge gate passed
+        pr()["headRefOid"] = "f" * 40
+        path.write_text(json.dumps(s, indent=1))
+        sys.exit("GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)")
     pr()["state"] = "MERGED"
 elif a[0] == "api" and a[1].endswith("/comments"):
     out(pr(re.search(r"/pulls/(\d+)/", a[1]).group(1)).get("inline", []))
@@ -224,7 +229,7 @@ def set_up():
     (TMP / "fake_gh.py").write_text(FAKE_GH)
     (TMP / "fake_claude.py").write_text(FAKE_CLAUDE)
     issues = [{"number": n, "title": f"Add feature {n}", "body": "Please add feature.txt", "labels": [],
-               "state": "OPEN", "comments": []} for n in range(1, 20)]
+               "state": "OPEN", "comments": []} for n in range(1, 60)]
     (TMP / "gh-state.json").write_text(json.dumps({"issues": issues, "prs": []}))
     label(1)  # the other issues join the queue one test at a time
     git("init", "-q", "--bare", "-b", "main", str(TMP / "origin.git"))
@@ -605,6 +610,44 @@ def test_a_stage_loads_only_the_mcp_servers_granted_to_it():
             assert "--mcp-config" not in a and "mcp__docs" not in a, (c["agent"], a)
     used = {r["agent"]: r["mcp"] for r in map(json.loads, (JOBS / j["id"] / "usage.jsonl").read_text().splitlines())}
     assert used["builder"] == ["docs"] and used["intake"] == [], used
+
+
+def gated_commit(j):
+    """The commit the merge gate passed for job j."""
+    lines = (JOBS / j["id"] / f"round-{j['round']}" / "merge-checks.md").read_text().splitlines()
+    return next(line.split(": ", 1)[1] for line in lines if line.startswith("COMMIT: "))
+
+
+def test_an_unattended_merge_pins_the_commit_the_gate_passed():
+    config(unattended_merge=True)
+    label(20)
+    try:
+        res = factory("run", "demo")
+    finally:
+        config(unattended_merge=False)
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(20)
+    assert j["stage"] == "merged", j
+    merge = next(p for p in gh_state()["prs"] if p["number"] == j["pr"])["merge_args"]
+    sha = merge[merge.index("--match-head-commit") + 1]
+    assert len(sha) == 40 and sha == gated_commit(j), (merge, gated_commit(j))
+
+
+def test_a_head_that_moved_after_the_gate_is_not_merged():
+    config(unattended_merge=True)
+    label(21)
+    try:
+        res = factory("run", "demo", FAKE_HEAD_MOVED="1")
+    finally:
+        config(unattended_merge=False)
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(21)
+    assert j["stage"] == "needs-human" and "stopped_in" not in j, j
+    pr = next(p for p in gh_state()["prs"] if p["number"] == j["pr"])
+    assert pr["state"] == "OPEN" and "--match-head-commit" in pr["merge_args"], pr
+    said = pr["comments"][-1]["body"]
+    assert "changed after the merge gate passed" in said and gated_commit(j) in said, said
+    assert "factory:needs-human" in gh_state()["issues"][20]["labels"]
 
 
 def test_status_lists_every_job():

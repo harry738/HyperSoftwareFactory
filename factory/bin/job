@@ -938,6 +938,7 @@ def cmd_merge(job):
     if gate.returncode != 0:
         return fail(f"The gate failed after syncing with {BASE}. "
                     f"See round-{job['round']}/merge-checks.md.\n\n{gate.stdout.strip()}")
+    gated = header(round_dir(job) / "merge-checks.md").get("COMMIT")  # GitHub merges this commit or nothing
     try:
         git(job, "push", "origin", job["branch"])
         if gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
@@ -946,7 +947,10 @@ def cmd_merge(job):
         if ci_failure and ci_failure != CI_NOT_STARTED:
             return fail(ci_failure)
         if not ci_failure:
-            merge_when_allowed(job)
+            merge_when_allowed(job, gated)
+    except HeadMoved as e:
+        return fail(f"The branch changed after the merge gate passed: the gate passed commit {gated}, "
+                    f"but PR #{job['pr']} no longer points at it, so nothing was merged.\n\n```\n{e}\n```")
     except Refused as e:
         return fail(f"The merge failed:\n\n```\n{e}\n```")
     if ci_failure:  # never started, not the change's fault: hold the job here for `job retry`.
@@ -1024,16 +1028,29 @@ def job_never_ran(link):
     return ran.get("conclusion") == "failure" and not ran.get("steps") and not ran.get("runner_name")
 
 
-def merge_when_allowed(job, tries=10, pause=30):
-    """gh pr merge, retried while GitHub still counts a required check as pending."""
+class HeadMoved(Refused):
+    """GitHub refused the merge: the PR's head is not the commit the merge gate passed."""
+
+
+HEAD_MOVED = re.compile(r"head branch was modified|head sha|expected head", re.I)  # what GitHub says, not the command
+
+
+def merge_when_allowed(job, sha, tries=10, pause=30):
+    """gh pr merge of exactly `sha`, retried while GitHub still counts a required check as pending.
+    Raises HeadMoved when the PR's head is no longer `sha`: no gate or reviewer saw what moved it."""
     for attempt in range(tries):
         try:
-            gh("pr", "merge", str(job["pr"]), f"--{CONFIG['merge_method']}")
+            gh("pr", "merge", str(job["pr"]), f"--{CONFIG['merge_method']}", "--match-head-commit", sha)
             return
         except Refused as e:
-            if attempt == tries - 1 or not re.search(r"status check|required|pending", str(e), re.I):
-                raise
-            time.sleep(pause)
+            if attempt < tries - 1 and re.search(r"status check|required|pending", str(e), re.I):
+                time.sleep(pause)
+                continue
+            head = json_or_none(run([*GH, "pr", "view", str(job["pr"]), "--json", "headRefOid"], check=False).stdout)
+            said = str(e).split(" failed: ", 1)[-1]  # the error carries the command, which names the flag
+            if HEAD_MOVED.search(said) or (isinstance(head, dict) and head.get("headRefOid") not in {None, sha}):
+                raise HeadMoved(str(e)) from e
+            raise
 
 
 def cmd_feedback(job, text, who=None, keep_budget=False):
