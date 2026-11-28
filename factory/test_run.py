@@ -83,6 +83,14 @@ elif a[:2] == ["pr", "ready"]:
     pr()["isDraft"] = False
 elif a[:2] == ["pr", "comment"]:
     pr()["comments"].append({"author": {"login": "operator"}, "body": opt("--body"), "createdAt": now})
+elif a[:2] == ["label", "list"]:
+    out([{"name": l["name"]} for l in s.setdefault("labels", [])])
+elif a[:2] == ["label", "create"]:
+    if os.environ.get("FAKE_NO_LABELS", ""):  # a token without Issues: write
+        sys.exit("HTTP 403: Resource not accessible by personal access token")
+    if any(l["name"] == a[2] for l in s.setdefault("labels", [])):
+        sys.exit("label with name %r already exists; use `--force` to update its color and description" % a[2])
+    s["labels"].append({"name": a[2], "color": opt("--color"), "description": opt("--description")})
 else:
     sys.exit("fake gh: unhandled " + " ".join(a))
 path.write_text(json.dumps(s, indent=1))
@@ -244,6 +252,8 @@ def test_onboard_registers_clones_and_reports():
     assert c["base_branch"] == "main" and c["unattended_merge"] is False and c["job_budget_usd"] == 15
     assert "NO   checks.sh written" in res.stdout and "yes  AGENTS.md or CLAUDE.md" in res.stdout, res.stdout
     assert "NO   CONTEXT.md" in res.stdout, res.stdout
+    assert {l["name"] for l in gh_state()["labels"]} == set(c["labels"].values()), gh_state()["labels"]
+    assert "yes  the factory's labels exist" in res.stdout, res.stdout
     # The operator's part of onboarding: the project's checks, an optional setup script, no pages to review.
     (CONF / "checks.sh").write_text("#!/usr/bin/env bash\ntest -f feature.txt\n")
     (CONF / "setup.sh").write_text('#!/usr/bin/env bash\necho ran >> "$FACTORY_HOME/setup-ran.txt"\n')
@@ -605,6 +615,18 @@ def test_a_stage_loads_only_the_mcp_servers_granted_to_it():
             assert "--mcp-config" not in a and "mcp__docs" not in a, (c["agent"], a)
     used = {r["agent"]: r["mcp"] for r in map(json.loads, (JOBS / j["id"] / "usage.jsonl").read_text().splitlines())}
     assert used["builder"] == ["docs"] and used["intake"] == [], used
+
+
+def test_onboard_keeps_existing_labels_and_reports_missing_ones():
+    def change(s):
+        s["labels"] = [dict(l, color="123456") for l in s["labels"] if l["name"] != "human-merge"]
+    gh_state(change)
+    out = factory("onboard", (TMP / "origin.git").as_posix(), "--name", "demo", FAKE_NO_LABELS="1").stdout
+    assert "NO   the factory's labels exist: missing human-merge;" in out, out
+    out = factory("onboard", (TMP / "origin.git").as_posix(), "--name", "demo", FAKE_NO_LABELS="").stdout
+    assert "yes  the factory's labels exist" in out, out
+    labels = {l["name"]: l["color"] for l in gh_state()["labels"]}
+    assert labels.pop("human-merge") == "ededed" and set(labels.values()) == {"123456"}, labels  # the others unchanged
 
 
 def test_status_lists_every_job():

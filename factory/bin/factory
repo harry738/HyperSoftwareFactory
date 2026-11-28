@@ -63,8 +63,25 @@ def onboard(source, name):
                               capture_output=True, text=True).stdout.strip()
         config["base_branch"] = head.removeprefix("origin/") or config["base_branch"]
         (conf / "config.json").write_text(json.dumps({"repo": source, **config}, indent=2) + "\n")
+    create_labels(repo, json.loads((conf / "config.json").read_text()))
     print(f"Project {name}\n  config  {conf}\n  clone   {repo}\n")
     readiness(repo, conf)
+
+
+def repo_labels(repo):
+    """The names of the repo's labels, or None when gh cannot list them."""
+    try:
+        done = subprocess.run([*GH, "label", "list", "--json", "name", "--limit", "1000"], cwd=repo, capture_output=True, text=True)
+        return {label["name"] for label in json.loads(done.stdout)} if done.returncode == 0 else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def create_labels(repo, config):
+    """Create the labels the engine uses. An existing label is left as it is: no --force."""
+    for label in sorted(set(config.get("labels", {}).values()) - (repo_labels(repo) or set())):
+        subprocess.run([*GH, "label", "create", label, "--color", "ededed", "--description", "Used by the software factory"],
+                       cwd=repo, capture_output=True, text=True)
 
 
 def readiness(repo, conf):
@@ -80,6 +97,8 @@ def readiness(repo, conf):
     package = json.loads((repo / "package.json").read_text()) if (repo / "package.json").exists() else {}
     tests = "test" in package.get("scripts", {}) or any((repo / p).exists() for p in ("tests", "test", "pytest.ini", "go.mod", "Cargo.toml"))
     template = (TEMPLATES / "checks.sh").read_text() == (conf / "checks.sh").read_text()
+    have = repo_labels(repo)
+    missing = sorted(set(config.get("labels", {}).values()) - (have or set()))
     rows = [
         (works([*GH, "api", "user"]), "GitHub CLI signed in", "set GH_TOKEN to the project's fine-grained token"),
         (works([*GH, "api", "repos/{owner}/{repo}/actions/runs?per_page=1"]), "token can read CI runs",
@@ -89,6 +108,9 @@ def readiness(repo, conf):
         ((conf / "setup.sh").exists(), "setup.sh (optional)", "add one to install packages once per worktree"),
         (tests, "tests in the repo", "the gate is only as good as the project's own tests"),
         (any((repo / ".github" / "workflows").glob("*.y*ml")), "CI workflow", "add one that runs the same checks, as a required check"),
+        (have is not None and not missing, "the factory's labels exist",
+         (f"missing {', '.join(missing)}" if have is not None else "gh cannot list them")
+         + "; give the token Issues: read and write, then onboard again"),
         (works([*GH, "api", f"repos/{{owner}}/{{repo}}/branches/{config['base_branch']}/protection"]),
          f"branch protection on {config['base_branch']}", "require a PR and the CI check (or this token cannot see it)"),
         (any((repo / f).exists() for f in ("AGENTS.md", "CLAUDE.md")), "AGENTS.md or CLAUDE.md", "the agents read the project's rules from it"),
