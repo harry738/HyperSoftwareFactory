@@ -682,6 +682,50 @@ def test_a_head_that_moved_after_the_gate_is_not_merged():
     assert "factory:needs-human" in gh_state()["issues"][20]["labels"]
 
 
+def run_with_checks_that_fail_once(n, **changes):
+    """Run issue n with a checks.sh whose first gate run in the job's worktree fails and every later one passes."""
+    checks = (CONF / "checks.sh").read_text()
+    (CONF / "checks.sh").write_text('#!/usr/bin/env bash\ntest -f feature.txt || exit 1\n'
+                                    'once="$(git rev-parse --absolute-git-dir)/failed-once"\n'
+                                    'if [ "$FACTORY_GATE" = 1 ] && [ ! -e "$once" ]; then touch "$once"; echo flaked; exit 3; fi\n'
+                                    'echo steady\n')
+    before = config()
+    config(**changes)
+    label(n)
+    try:
+        res = factory("run", "demo")
+    finally:
+        (CONF / "checks.sh").write_text(checks)
+        (CONF / "config.json").write_text(json.dumps(before))
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(n)
+    flakes = [r for r in map(json.loads, (JOBS / "flakes.jsonl").read_text().splitlines()) if r["job"] == j["id"]]
+    return j, JOBS / j["id"] / "round-1", flakes
+
+
+def test_a_check_that_fails_once_is_a_flake_that_fails_the_gate_by_default():
+    j, rd, flakes = run_with_checks_that_fail_once(28)
+    md = (rd / "checks.md").read_text()
+    assert md.splitlines()[:2] == ["GATE: FAIL", "FLAKY: yes"], md
+    assert "attempt 1 failed with exit 3" in md and "attempt 2 passed" in md and "then exit 0" in md, md
+    assert "flaked" in (rd / "checks.log").read_text() and "steady" in (rd / "checks-retry.log").read_text()
+    assert [(f["round"], f["merge"], f["commit"]) for f in flakes] == [(1, False, md.splitlines()[2].split()[1])], flakes
+    assert set(flakes[0]) == {"day", "job", "round", "commit", "merge"}, flakes
+    assert j["stage"] == "needs-human" and j["round"] == 2, j  # the flake cost a round; round 2 passed first time
+    second = JOBS / j["id"] / "round-2"
+    assert (second / "checks.md").read_text().splitlines()[:2][1].startswith("COMMIT:"), (second / "checks.md").read_text()
+    assert not (second / "checks-retry.log").exists() and not (folder(1) / "round-1" / "checks-retry.log").exists()
+
+
+def test_a_flake_passes_the_gate_when_the_project_allows_it():
+    j, rd, flakes = run_with_checks_that_fail_once(29, flaky_policy="pass")
+    md = (rd / "checks.md").read_text()
+    assert md.splitlines()[:2] == ["GATE: PASS", "FLAKY: yes"], md
+    assert "flaky_policy passes it" in md and (rd / "checks-retry.log").exists(), md
+    assert len(flakes) == 1 and flakes[0]["round"] == 1, flakes
+    assert j["stage"] == "needs-human" and j["round"] == 1, j
+
+
 def test_status_lists_every_job():
     # UTF-8 mode off: `factory status` starts `job summary`, which keeps the re-run in proc.setup() covered.
     out = factory("status", PYTHONUTF8="0").stdout

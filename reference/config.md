@@ -30,6 +30,10 @@ How the factory merges a PR: passed to `gh pr merge` as `--<method>`, so `merge`
 
 Whether an approved job may merge without a person. It allows that only when it is the JSON boolean `true`; a missing key or any other value (including `"true"` or `1`) means a person merges. Default: `false`. Read by `factory/bin/job` and `factory/bin/run`.
 
+### `flaky_policy`
+
+What the gate does with a flake: a `checks.sh` run that fails, then passes when the gate runs it once more on the same commit. `"pass"` passes the gate; `"fail"` or any other value fails it. Either way `checks.md` says `FLAKY: yes` and the flake is a row in the project's `flakes.jsonl`. A missing key means `"fail"`. Default: `"fail"`. Read by `factory/bin/gate`.
+
 ### `job_budget_usd`
 
 The cost cap in USD across all of a job's stages. A new job's `budget_usd` is set from it, and `job retry` on a job a limit stopped tops its budget up by this much over what it has spent; `factory/bin/run` stops the job when it reaches its budget. Default: `15`. Read by `factory/bin/job`.
