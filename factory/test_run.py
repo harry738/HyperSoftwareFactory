@@ -224,7 +224,7 @@ def set_up():
     (TMP / "fake_gh.py").write_text(FAKE_GH)
     (TMP / "fake_claude.py").write_text(FAKE_CLAUDE)
     issues = [{"number": n, "title": f"Add feature {n}", "body": "Please add feature.txt", "labels": [],
-               "state": "OPEN", "comments": []} for n in range(1, 20)]
+               "state": "OPEN", "comments": []} for n in range(1, 60)]
     (TMP / "gh-state.json").write_text(json.dumps({"issues": issues, "prs": []}))
     label(1)  # the other issues join the queue one test at a time
     git("init", "-q", "--bare", "-b", "main", str(TMP / "origin.git"))
@@ -605,6 +605,50 @@ def test_a_stage_loads_only_the_mcp_servers_granted_to_it():
             assert "--mcp-config" not in a and "mcp__docs" not in a, (c["agent"], a)
     used = {r["agent"]: r["mcp"] for r in map(json.loads, (JOBS / j["id"] / "usage.jsonl").read_text().splitlines())}
     assert used["builder"] == ["docs"] and used["intake"] == [], used
+
+
+def run_with_checks_that_fail_once(n, **changes):
+    """Run issue n with a checks.sh whose first gate run in the job's worktree fails and every later one passes."""
+    checks = (CONF / "checks.sh").read_text()
+    (CONF / "checks.sh").write_text('#!/usr/bin/env bash\ntest -f feature.txt || exit 1\n'
+                                    'once="$(git rev-parse --absolute-git-dir)/failed-once"\n'
+                                    'if [ "$FACTORY_GATE" = 1 ] && [ ! -e "$once" ]; then touch "$once"; echo flaked; exit 3; fi\n'
+                                    'echo steady\n')
+    before = config()
+    config(**changes)
+    label(n)
+    try:
+        res = factory("run", "demo")
+    finally:
+        (CONF / "checks.sh").write_text(checks)
+        (CONF / "config.json").write_text(json.dumps(before))
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(n)
+    flakes = [r for r in map(json.loads, (JOBS / "flakes.jsonl").read_text().splitlines()) if r["job"] == j["id"]]
+    return j, JOBS / j["id"] / "round-1", flakes
+
+
+def test_a_check_that_fails_once_is_a_flake_that_fails_the_gate_by_default():
+    j, rd, flakes = run_with_checks_that_fail_once(28)
+    md = (rd / "checks.md").read_text()
+    assert md.splitlines()[:2] == ["GATE: FAIL", "FLAKY: yes"], md
+    assert "attempt 1 failed with exit 3" in md and "attempt 2 passed" in md and "then exit 0" in md, md
+    assert "flaked" in (rd / "checks.log").read_text() and "steady" in (rd / "checks-retry.log").read_text()
+    assert [(f["round"], f["merge"], f["commit"]) for f in flakes] == [(1, False, md.splitlines()[2].split()[1])], flakes
+    assert set(flakes[0]) == {"day", "job", "round", "commit", "merge"}, flakes
+    assert j["stage"] == "needs-human" and j["round"] == 2, j  # the flake cost a round; round 2 passed first time
+    second = JOBS / j["id"] / "round-2"
+    assert (second / "checks.md").read_text().splitlines()[:2][1].startswith("COMMIT:"), (second / "checks.md").read_text()
+    assert not (second / "checks-retry.log").exists() and not (folder(1) / "round-1" / "checks-retry.log").exists()
+
+
+def test_a_flake_passes_the_gate_when_the_project_allows_it():
+    j, rd, flakes = run_with_checks_that_fail_once(29, flaky_policy="pass")
+    md = (rd / "checks.md").read_text()
+    assert md.splitlines()[:2] == ["GATE: PASS", "FLAKY: yes"], md
+    assert "flaky_policy passes it" in md and (rd / "checks-retry.log").exists(), md
+    assert len(flakes) == 1 and flakes[0]["round"] == 1, flakes
+    assert j["stage"] == "needs-human" and j["round"] == 1, j
 
 
 def test_status_lists_every_job():
