@@ -78,10 +78,17 @@ def repo_labels(repo):
 
 
 def create_labels(repo, config):
-    """Create the labels the engine uses. An existing label is left as it is: no --force."""
-    for label in sorted(set(config.get("labels", {}).values()) - (repo_labels(repo) or set())):
-        subprocess.run([*GH, "label", "create", label, "--color", "ededed", "--description", "Used by the software factory"],
-                       cwd=repo, capture_output=True, text=True)
+    """Create the labels the engine uses. An existing label is left as it is: no --force. When gh is missing
+    or cannot list labels, nothing is created and the readiness checklist reports it."""
+    have = repo_labels(repo)
+    if have is None:
+        return
+    for label in sorted(set(config.get("labels", {}).values()) - have):
+        try:
+            subprocess.run([*GH, "label", "create", label, "--color", "ededed", "--description", "Used by the software factory"],
+                           cwd=repo, capture_output=True, text=True)
+        except OSError:
+            return
 
 
 def readiness(repo, conf):
