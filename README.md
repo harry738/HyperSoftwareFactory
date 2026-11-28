@@ -87,9 +87,9 @@ python factory/bin/factory run project-alpha 42
 python factory/bin/factory status project-alpha
 # Process the project's queue when ready:
 python factory/bin/factory run project-alpha
-# Answer a job that stopped for a person (retry, feedback, reject, stop; stdin passes through):
-python factory/bin/factory job project-alpha retry 42
-python factory/bin/factory job project-alpha feedback 42 < note.md
+# Answer a job that stopped for a person (retry, feedback, reject, stop; stdin passes through). Pick one:
+python factory/bin/factory job project-alpha retry 42                # a limit stopped it: put it back where it stopped
+python factory/bin/factory job project-alpha feedback 42 < note.md   # or, waiting in needs-human: another round with your note
 ```
 
 Replace 42 with your issue number. Review checks, PR evidence and the operator decision before merging. No packaged pip CLI or production-ready FullAuto is claimed.
