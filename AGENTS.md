@@ -40,6 +40,12 @@ The only page is the dashboard: `cd factory && python -m http.server`, then open
 - `factory/`, `.claude/agents/` and `.claude/skills/factory/` are GPLv3; the rest is MIT. Vendored skills keep their own licences.
 - `README.md` and the build plan's status column describe what exists. A change in behaviour updates them.
 
+## Merging
+
+- A pull request merges only when GitHub reports it mergeable and every required CI check has passed on its current head commit.
+- The operator merges, or an assistant session the operator has told to merge green pull requests. That session merges with `--match-head-commit`, so nothing pushed after the checks can slip in, and it skips anything that is not green.
+- Factory stage agents never merge by hand: factory jobs merge through `factory/bin/job merge`, and `.claude/hooks/no-hand-merge.py` blocks a hand merge in installs that load it. Unattended factory merges still follow `unattended_merge` and the always-stop rules in CONTEXT.md.
+
 ## Public repo
 
 This repo is public. Nothing in it names a real project, a private repo or a local path: not code, tests, docs, examples or commit messages. Those live in the private factory home (`$FACTORY_HOME`), with each project's `checks.sh`, `setup.sh` and path rules. Secrets are in neither. Examples use placeholders such as `your-org/project-alpha`.
