@@ -43,6 +43,45 @@ def mcp_problem(name, entry):
     return None
 
 
+def pr_rules_problem(pr):
+    """Why the `pr` block of config.json is invalid, or None when it is valid (a missing block is). factory/bin/policy
+    and the readiness checklist both ask this, so a policy the operator is shown as valid is the one that runs."""
+    if pr is None:
+        return None
+    if not isinstance(pr, dict):
+        return "pr: give it as an object"
+    for key in pr:
+        if key != "rules":
+            return f"pr: unknown key {key}"
+    rules = pr.get("rules", [])
+    if not isinstance(rules, list):
+        return "pr: rules: give them as a list"
+    for k, rule in enumerate(rules, 1):
+        if not isinstance(rule, dict):
+            return f"pr rule {k}: give it as an object"
+        then = rule.get("then")
+        for key in rule:
+            if key not in {"if", "then", "why", "label"} or (key == "label" and then != "label"):
+                return f"pr rule {k}: {key}: unknown key"
+        if then in ("rerun", "update", "round", "merge", "stop-line"):
+            return f"pr rule {k}: then: {then} is not built yet"
+        if then not in ("notify", "label"):
+            return f"pr rule {k}: then: unknown action {then}"
+        if not (isinstance(rule.get("why"), str) and rule["why"].strip()):
+            return f"pr rule {k}: why: give it a reason"
+        if then == "label" and not (isinstance(rule.get("label"), str) and rule["label"].strip()):
+            return f"pr rule {k}: label: name the label to add"
+        cond = rule.get("if", {})
+        if not isinstance(cond, dict):
+            return f"pr rule {k}: if: give it as an object"
+        for key, value in cond.items():
+            if key not in {"draft", "factory"}:
+                return f"pr rule {k}: if: unknown key {key}"
+            if not isinstance(value, bool):
+                return f"pr rule {k}: if: {key} must be true or false"
+    return None
+
+
 def setup():
     # Before the UTF-8 re-exec, so the re-exec'd copy is also killed if this one is stopped.
     if WINDOWS:

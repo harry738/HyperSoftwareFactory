@@ -459,6 +459,10 @@ def waiting(only):
 
 def main(argv):
     only = int(argv[0]) if argv else None
+    res = script("policy")
+    print((res.stdout + res.stderr).strip(), flush=True)
+    if res.returncode != 0:  # an invalid policy, or a crash: fail closed before anything runs
+        sys.exit(res.returncode)
     res = script("frontier")
     print((res.stdout + res.stderr).strip(), flush=True)
     waiting(only)

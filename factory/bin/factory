@@ -98,6 +98,8 @@ def readiness(repo, conf):
         problem = proc.mcp_problem(name, e)
         rows.append((problem is None, f"MCP {name}" + (f" for {', '.join(e['stages'])}: {e['why']}" if problem is None
                      else " (no stage loads it)"), problem))
+    problem = proc.pr_rules_problem(config.get("pr"))
+    rows.append((problem is None, "PR policy" + ("" if problem else f": {len((config.get('pr') or {}).get('rules', []))} rules"), problem))
     print("Readiness")
     for ok, what, fix in rows:
         print(f"  {'yes' if ok else 'NO '}  {what}" + ("" if ok else f": {fix}"))

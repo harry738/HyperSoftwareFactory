@@ -1,0 +1,77 @@
+#!/usr/bin/env python
+"""Apply the project's PR policy to every open PR (plan R1.7, first slice).
+
+Usage: policy
+
+Reads `pr.rules` from config.json: an ordered list where the first rule whose
+`if` holds wins. Prints one line per open PR, naming the rule or saying none
+matched (which means notify). A `label` rule adds its label when the PR lacks
+it. Exits 2 when the policy is invalid, so `factory run` refuses to start, and
+0 otherwise, including when a gh call fails.
+"""
+
+import json
+import os
+import shlex
+import subprocess
+import sys
+
+import proc  # Windows process helpers, factory/bin/proc.py
+
+proc.setup()
+
+LAYOUT = proc.layout(__file__)  # central home, or the factory inside the project's repo
+REPO, JOBS = LAYOUT["repo"], LAYOUT["jobs"]
+GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))  # tests point this at a stand-in
+
+
+def gh(*args):
+    return subprocess.run([*GH, *args], cwd=REPO, capture_output=True, text=True)
+
+
+def job_branches():
+    branches = set()
+    for f in JOBS.glob("*/job.json"):
+        try:
+            branch = json.loads(f.read_text()).get("branch")
+        except (OSError, ValueError):
+            continue  # fails closed: an unreadable job never makes a PR a factory PR
+        if branch:
+            branches.add(branch)
+    return branches
+
+
+def main(argv):
+    if argv:
+        sys.exit(__doc__.strip())
+    pr = json.loads(LAYOUT["config"].read_text()).get("pr")
+    problem = proc.pr_rules_problem(pr)
+    if problem:
+        print(problem)
+        sys.exit(2)
+    rules = (pr or {}).get("rules", [])
+    res = gh("pr", "list", "--state", "open", "--limit", "500",
+             "--json", "number,headRefName,isDraft,isCrossRepository,labels,author")
+    if res.returncode != 0:
+        print(f"policy: could not list open PRs: {res.stderr.strip()}")
+        return
+    branches = job_branches()
+    for p in json.loads(res.stdout):
+        n = p["number"]
+        # A fork can name its branch factory/<job-id>: only a same-repo branch of a real job counts.
+        facts = {"draft": p["isDraft"], "factory": not p["isCrossRepository"] and p["headRefName"] in branches}
+        match = next(((k, r) for k, r in enumerate(rules, 1)
+                      if all(facts[key] == value for key, value in r.get("if", {}).items())), None)
+        if match is None:
+            print(f"policy: PR #{n} no rule matched (notify)")
+            continue
+        k, rule = match
+        print(f"policy: PR #{n} rule {k} ({rule['then']}): {rule['why']}")
+        if rule["then"] == "label" and rule["label"] not in {label["name"] for label in p["labels"]}:
+            edit = gh("pr", "edit", str(n), "--add-label", rule["label"])
+            if edit.returncode != 0:
+                print(f"policy: PR #{n} could not add label {rule['label']}: {edit.stderr.strip()}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
