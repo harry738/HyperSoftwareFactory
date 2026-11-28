@@ -61,7 +61,7 @@ projects:
 
 ## How signals are routed
 
-Today's intake is a labelled GitHub issue in the project's repo: `factory run <project>` works every issue with the factory's queue label.
+Today's intake is a labelled GitHub issue in the project's repo: `factory run <project>` works the open issues with the factory's queue label, at most 200 per run.
 
 **Earlier design, not built and not in the build plan (v6.6):** a signal is tagged with a project slug and the factory writes a build spec into that project's `roadmap-inbox/`.
 
@@ -87,7 +87,7 @@ Signal arrives → triage → tagged with project slug ("alpha", "gamma")
 - `config/projects.yaml`: a board reads `<path>/factory/jobs/`, so a project needs `path` set and the factory installed in that checkout.
 - every factory-home project: a board reads `work/<project>/jobs/`. No `path:` entry is needed.
 
-Each tab shows the jobs running and the jobs waiting on you, and lists the repo's pull requests.
+Each tab shows the jobs running and the jobs waiting on you, and lists the repo's newest 50 pull requests in any state. The list loads only when the project's `repo` is `owner/repo`; a git URL or a path shows the `gh` error instead.
 
 Still planned, one table across all projects:
 
@@ -106,6 +106,8 @@ factory/bin/factory onboard <owner/repo | git URL | path> [--name <project>]
 ```
 
 It clones the repo into `work/<project>/repo`, creates the config folder `projects/<project>/` with `config.json` and `checks.sh` from the templates, and prints a readiness checklist: GitHub access, Claude Code, `checks.sh`, tests, CI, branch protection, `AGENTS.md` and `CONTEXT.md`.
+
+A clone made from a local path has that path as `origin`, so `gh` cannot find the GitHub repo. Before `factory run`, point `origin` at GitHub (`git -C work/<project>/repo remote set-url origin https://github.com/<owner>/<repo>.git`) or set `GH_REPO=<owner>/<repo>`.
 
 The older path is the registry wizard:
 
