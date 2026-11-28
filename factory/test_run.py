@@ -224,7 +224,7 @@ def set_up():
     (TMP / "fake_gh.py").write_text(FAKE_GH)
     (TMP / "fake_claude.py").write_text(FAKE_CLAUDE)
     issues = [{"number": n, "title": f"Add feature {n}", "body": "Please add feature.txt", "labels": [],
-               "state": "OPEN", "comments": []} for n in range(1, 20)]
+               "state": "OPEN", "comments": []} for n in range(1, 60)]
     (TMP / "gh-state.json").write_text(json.dumps({"issues": issues, "prs": []}))
     label(1)  # the other issues join the queue one test at a time
     git("init", "-q", "--bare", "-b", "main", str(TMP / "origin.git"))
@@ -611,6 +611,20 @@ def test_a_stage_loads_only_the_mcp_servers_granted_to_it():
             assert "--mcp-config" not in a and "mcp__docs" not in a, (c["agent"], a)
     used = {r["agent"]: r["mcp"] for r in map(json.loads, (JOBS / j["id"] / "usage.jsonl").read_text().splitlines())}
     assert used["builder"] == ["docs"] and used["intake"] == [], used
+
+
+def test_a_retry_does_not_start_once_the_job_budget_is_spent():
+    config(job_budget_usd=1)
+    try:
+        label(24)
+        res = factory("run", "demo", FAKE_FLAKY="intake")  # a passing failure that reports no cost: charged $5
+    finally:
+        config(job_budget_usd=15)
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(24)
+    assert j["stage"] == "needs-human" and j["stopped_in"] == "intake", j
+    rows = [json.loads(line) for line in (JOBS / j["id"] / "usage.jsonl").read_text().splitlines()]
+    assert [r["how"] for r in rows if r["agent"] == "intake"] == ["failed"], rows  # no second try past the budget
 
 
 def test_status_lists_every_job():
