@@ -20,6 +20,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import proc  # factory/bin/proc.py: the MCP grant check shared with run
+
 BIN = Path(__file__).resolve().parent
 TEMPLATES = BIN.parent  # config.json and checks.sh next to bin/ are the templates
 HOME = Path(os.environ.get("FACTORY_HOME") or Path.home() / "factory-home")
@@ -92,6 +94,10 @@ def readiness(repo, conf):
         (any((repo / f).exists() for f in ("AGENTS.md", "CLAUDE.md")), "AGENTS.md or CLAUDE.md", "the agents read the project's rules from it"),
         ((repo / "CONTEXT.md").exists(), "CONTEXT.md", "what the product is and its hard rules; the Dev council reads it"),
     ]
+    for name, e in config.get("mcp", {}).items():  # which stage loads which MCP server, and why
+        problem = proc.mcp_problem(name, e)
+        rows.append((problem is None, f"MCP {name}" + (f" for {', '.join(e['stages'])}: {e['why']}" if problem is None
+                     else " (no stage loads it)"), problem))
     print("Readiness")
     for ok, what, fix in rows:
         print(f"  {'yes' if ok else 'NO '}  {what}" + ("" if ok else f": {fix}"))
