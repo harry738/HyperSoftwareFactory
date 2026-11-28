@@ -19,6 +19,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from fnmatch import fnmatchcase
 from pathlib import Path
 from urllib.parse import quote
 
@@ -108,6 +109,18 @@ def create_labels(repo, config):
         except OSError:
             return
 
+def python_tests(repo):
+    """Whether git tracks a test_*.py or *_test.py at any depth. Untracked and ignored files do not count."""
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
+    try:
+        listed = subprocess.run(["git", "-C", str(repo), "ls-files", "-z"], capture_output=True, env=env)
+    except OSError:
+        return False
+    if listed.returncode != 0:
+        return False  # the files cannot be listed: the other markers decide
+    names = (f.decode("utf-8", "replace").rsplit("/", 1)[-1] for f in listed.stdout.split(b"\0"))
+    return any(fnmatchcase(n, "test_*.py") or fnmatchcase(n, "*_test.py") for n in names)
+
 
 def readiness(repo, conf):
     """What the factory needs before the first job. A checklist, not a score."""
@@ -132,7 +145,8 @@ def readiness(repo, conf):
         auth = {}
     version = output([*claude, "--version"])
     package = json.loads((repo / "package.json").read_text()) if (repo / "package.json").exists() else {}
-    tests = "test" in package.get("scripts", {}) or any((repo / p).exists() for p in ("tests", "test", "pytest.ini", "go.mod", "Cargo.toml"))
+    tests = ("test" in package.get("scripts", {}) or any((repo / p).exists() for p in ("tests", "test", "pytest.ini", "go.mod", "Cargo.toml"))
+             or python_tests(repo))
     template = (TEMPLATES / "checks.sh").read_text() == (conf / "checks.sh").read_text()
     wanted = set(config.get("labels", {}).values())
     have = repo_labels(repo, wanted)
