@@ -244,6 +244,7 @@ def test_onboard_registers_clones_and_reports():
     assert c["base_branch"] == "main" and c["unattended_merge"] is False and c["job_budget_usd"] == 15
     assert "NO   checks.sh written" in res.stdout and "yes  AGENTS.md or CLAUDE.md" in res.stdout, res.stdout
     assert "NO   CONTEXT.md" in res.stdout, res.stdout
+    assert "NO   tests in the repo: the gate is only as good as the project's own tests" in res.stdout, res.stdout
     # The operator's part of onboarding: the project's checks, an optional setup script, no pages to review.
     (CONF / "checks.sh").write_text("#!/usr/bin/env bash\ntest -f feature.txt\n")
     (CONF / "setup.sh").write_text('#!/usr/bin/env bash\necho ran >> "$FACTORY_HOME/setup-ran.txt"\n')
@@ -605,6 +606,52 @@ def test_a_stage_loads_only_the_mcp_servers_granted_to_it():
             assert "--mcp-config" not in a and "mcp__docs" not in a, (c["agent"], a)
     used = {r["agent"]: r["mcp"] for r in map(json.loads, (JOBS / j["id"] / "usage.jsonl").read_text().splitlines())}
     assert used["builder"] == ["docs"] and used["intake"] == [], used
+
+
+def test_readiness_counts_tracked_python_tests():
+    def origin(name, files):
+        bare, seed = TMP / f"{name}.git", TMP / f"{name}-seed"
+        git("init", "-q", "--bare", "-b", "main", str(bare))
+        git("clone", "-q", str(bare), str(seed))
+        for path, text in files.items():
+            (seed / path).parent.mkdir(parents=True, exist_ok=True)
+            (seed / path).write_text(text)
+        git("add", "-A", cwd=seed)
+        git("commit", "-q", "-m", "seed", cwd=seed)
+        git("push", "-q", "origin", "HEAD:main", cwd=seed)
+        return bare.as_posix()
+
+    row = lambda out: next(line.strip() for line in out.splitlines() if "tests in the repo" in line)
+    names = ["py-tests", "loose-tests", "no-git"]
+    try:
+        res = factory("onboard", origin("py-tests", {"pkg/thing.py": "x = 1\n", "pkg/test_thing.py": "assert True\n"}),
+                      "--name", "py-tests")
+        assert res.returncode == 0 and "yes  tests in the repo" in res.stdout, res.stdout + res.stderr
+        loose = origin("loose-tests", {"README.md": "# Loose\n"})
+        clone = HOME / "work" / "loose-tests" / "repo"
+        res = factory("onboard", loose, "--name", "loose-tests")
+        assert res.returncode == 0 and row(res.stdout).startswith("NO "), res.stdout + res.stderr
+        (clone / "test_loose.py").write_text("assert True\n")  # untracked, like a file in a virtualenv
+        (clone / "pkg").mkdir()
+        (clone / "pkg" / "thing_test.py").write_text("assert True\n")
+        res = factory("onboard", loose, "--name", "loose-tests")
+        assert res.returncode == 0 and row(res.stdout).startswith("NO "), res.stdout + res.stderr
+        git("add", "pkg/thing_test.py", cwd=clone)
+        res = factory("onboard", loose, "--name", "loose-tests")
+        assert res.returncode == 0 and row(res.stdout) == "yes  tests in the repo", res.stdout + res.stderr
+        # Not a git repository, so the files cannot be listed: the other markers alone decide, and onboarding finishes.
+        bare_dir = HOME / "work" / "no-git" / "repo"
+        bare_dir.mkdir(parents=True)
+        (bare_dir / "test_x.py").write_text("assert True\n")
+        ceiling = {"GIT_CEILING_DIRECTORIES": str(bare_dir.parent)}
+        res = factory("onboard", bare_dir.as_posix(), "--name", "no-git", **ceiling)
+        assert res.returncode == 0 and row(res.stdout).startswith("NO "), res.stdout + res.stderr
+        (bare_dir / "pytest.ini").write_text("[pytest]\n")
+        res = factory("onboard", bare_dir.as_posix(), "--name", "no-git", **ceiling)
+        assert res.returncode == 0 and row(res.stdout) == "yes  tests in the repo", res.stdout + res.stderr
+    finally:
+        for name in names:  # only demo stays registered for the tests after this one
+            (HOME / "projects" / name / "config.json").unlink(missing_ok=True)
 
 
 def test_status_lists_every_job():
