@@ -240,10 +240,16 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
             how, result, tail = watch(base + (["--resume", resume] if resume else []),
                                       worktree if worktree.exists() else REPO, env)
             said = str(result.get("result") or " ".join(tail))[-300:].strip()
+            # A stage that reported no cost (killed, stalled, crashed) is charged its whole stage budget,
+            # marked as an estimate: it may have spent that much, and the job and daily budgets count it.
+            cost = result.get("total_cost_usd")
+            row = {"agent": agent, "model": m, "mcp": sorted(servers), "round": j["round"], "ok": how == "ok",
+                   "how": how, "cost_usd": STAGE_BUDGET if cost is None else cost,
+                   "session": result.get("session_id"), "seconds": int(time.monotonic() - start), "day": today()}
+            if cost is None:
+                row["estimated"] = True
             with USAGE_LOCK, (d / "usage.jsonl").open("a") as f:
-                f.write(json.dumps({"agent": agent, "model": m, "mcp": sorted(servers), "round": j["round"], "ok": how == "ok",
-                                    "how": how, "cost_usd": result.get("total_cost_usd") or 0,
-                                    "session": result.get("session_id"), "seconds": int(time.monotonic() - start), "day": today()}) + "\n")
+                f.write(json.dumps(row) + "\n")
             if how != "failed" or "max_" in str(result.get("subtype")) or not TRANSIENT.search(said):
                 break
             say(j, f"{agent} failed for a passing reason ({said}); trying again")

@@ -340,6 +340,12 @@ def test_a_stalled_stage_is_killed_and_handed_to_a_person():
         assert j["stage"] == "needs-human" and j["stopped_in"] == "build", j
         issue = gh_state()["issues"][3]
         assert "produced no output" in issue["comments"][-1] and "factory:needs-human" in issue["labels"], issue
+        rows = [json.loads(line) for line in (folder(4) / "usage.jsonl").read_text().splitlines()]
+        stalled = rows[-1]  # it reported no cost, so it is charged its whole stage budget, as an estimate
+        assert stalled["how"] == "stall" and stalled["cost_usd"] == 5 and stalled["estimated"] is True, stalled
+        assert all("estimated" not in r and r["cost_usd"] == 0.01 for r in rows[:-1]), rows
+        assert j["cost_usd"] == 5.02, j  # the job's spend and `factory status` count the estimate
+        assert any(line.startswith(j["id"]) and "$5.02" in line for line in factory("status").stdout.splitlines())
         assert "back in build" in job_cmd("retry", "4")
         res = factory("run", "demo")
         assert res.returncode == 0, res.stdout + res.stderr
