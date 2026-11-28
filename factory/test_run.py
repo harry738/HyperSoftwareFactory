@@ -113,6 +113,14 @@ if os.environ.get("FAKE_UNAVAILABLE") and a[a.index("--model") + 1] == os.enviro
     sys.exit(1)
 if os.environ.get("FAKE_STALL") == agent:
     time.sleep(120)
+if os.environ.get("FAKE_RUNAWAY", "") == agent:  # busy, never silent: only the wall-clock timeout stops it
+    for _ in range(240):
+        print(json.dumps({"type": "assistant", "message": "still working"}), flush=True)
+        time.sleep(0.5)
+if os.environ.get("FAKE_CAPPED", "") == agent:  # the CLI's own turn cap, with a passing-failure word in its text
+    print(json.dumps({"type": "result", "subtype": "error_max_turns", "is_error": True,
+                      "result": "Reached the maximum number of turns after a 429", "session_id": "s-capped"}))
+    sys.exit(1)
 if os.environ.get("FAKE_FLAKY") == agent and not (folder / "flaky-done").exists():
     (folder / "flaky-done").write_text("")
     print(json.dumps({"type": "result", "is_error": True, "result": "API Error: 429 rate limit exceeded", "session_id": "s-flaky"}))
@@ -635,6 +643,39 @@ def test_status_lists_every_job():
     # UTF-8 mode off: `factory status` starts `job summary`, which keeps the re-run in proc.setup() covered.
     out = factory("status", PYTHONUTF8="0").stdout
     assert "== demo" in out and "001-add-feature-1" in out and "005-add-feature-5" in out, out
+
+
+def test_a_runaway_stage_is_stopped_by_its_time_limit():
+    config(stage_timeout_minutes=0.1)  # 6s: intake is the first stage, so no healthy stage runs under it
+    try:
+        label(52)
+        res = factory("run", "demo", FAKE_RUNAWAY="intake", FAKE_CAPPED="")
+    finally:
+        config(stage_timeout_minutes=2)
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(52)
+    assert j["stage"] == "needs-human" and j["stopped_in"] == "intake", j
+    assert "ran past its" in gh_state()["issues"][51]["comments"][-1], gh_state()["issues"][51]
+    rows = [json.loads(line) for line in (JOBS / j["id"] / "usage.jsonl").read_text().splitlines()]
+    assert [r["how"] for r in rows if r["agent"] == "intake"] == ["timeout"], rows
+    assert json.loads((CONF / "config.json").read_text())["stage_timeout_minutes"] == 2
+    assert "back in intake" in job_cmd("retry", j["id"])
+    res = factory("run", "demo", FAKE_RUNAWAY="", FAKE_CAPPED="")
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(52)
+    assert j["stage"] == "needs-human" and j.get("pr") and "stopped_in" not in j, j
+
+
+def test_a_stage_that_hits_the_cli_cap_is_not_tried_again():
+    label(53)
+    res = factory("run", "demo", FAKE_RUNAWAY="", FAKE_CAPPED="builder")
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(53)
+    assert j["stage"] == "needs-human" and j["stopped_in"] == "build", j
+    assert "hit its limit (error_max_turns)" in gh_state()["issues"][52]["comments"][-1], gh_state()["issues"][52]
+    assert stages_run(53).count("builder") == 1, stages_run(53)  # a cap is not a passing failure, whatever its text says
+    rows = [json.loads(line) for line in (JOBS / j["id"] / "usage.jsonl").read_text().splitlines()]
+    assert [r["how"] for r in rows if r["agent"] == "builder"] == ["failed"], rows
 
 
 if __name__ == "__main__":
