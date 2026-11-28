@@ -611,7 +611,6 @@ def test_a_stage_loads_only_the_mcp_servers_granted_to_it():
 
 
 def test_intake_asks_the_author_and_the_job_resumes_after_a_reply():
-    # FAKE_INTAKE is passed on every call here rather than blanked in env(), which every test shares.
     n = 64
     label(n)
     res = factory("run", "demo", FAKE_INTAKE="NEEDS-INFO")
