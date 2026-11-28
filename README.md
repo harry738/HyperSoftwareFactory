@@ -49,7 +49,7 @@ Coding agents can generate software quickly. They do not, by themselves, provide
 | Agents drift from requirements | Structured specs and acceptance criteria |
 | Code is generated and self-approved | Separate builder and independent reviewers |
 | Tests or quality controls can be weakened | Deterministic checks and project policy outside the builder worktree |
-| Unpredictable execution costs | Stage, job and daily budgets |
+| Unpredictable execution costs | Stage, job and daily budgets; a stage that reports no cost is charged its whole stage budget |
 | Multiple repositories are difficult to operate | Central CLI and multi-project dashboard |
 | Human approval becomes a bottleneck | Evidence-based, progressive autonomy (planned) |
 | Failures recur without learning | Event evidence and planned weekly Kaizen |

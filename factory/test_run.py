@@ -227,7 +227,7 @@ def set_up():
     (TMP / "fake_gh.py").write_text(FAKE_GH)
     (TMP / "fake_claude.py").write_text(FAKE_CLAUDE)
     issues = [{"number": n, "title": f"Add feature {n}", "body": "Please add feature.txt", "labels": [],
-               "state": "OPEN", "comments": []} for n in range(1, 20)]
+               "state": "OPEN", "comments": []} for n in range(1, 60)]
     (TMP / "gh-state.json").write_text(json.dumps({"issues": issues, "prs": []}))
     label(1)  # the other issues join the queue one test at a time
     git("init", "-q", "--bare", "-b", "main", str(TMP / "origin.git"))
@@ -343,6 +343,12 @@ def test_a_stalled_stage_is_killed_and_handed_to_a_person():
         assert j["stage"] == "needs-human" and j["stopped_in"] == "build", j
         issue = gh_state()["issues"][3]
         assert "produced no output" in issue["comments"][-1] and "factory:needs-human" in issue["labels"], issue
+        rows = [json.loads(line) for line in (folder(4) / "usage.jsonl").read_text().splitlines()]
+        stalled = rows[-1]  # it reported no cost, so it is charged its whole stage budget, as an estimate
+        assert stalled["how"] == "stall" and stalled["cost_usd"] == 5 and stalled["estimated"] is True, stalled
+        assert all("estimated" not in r and r["cost_usd"] == 0.01 for r in rows[:-1]), rows
+        assert j["cost_usd"] == 5.02, j  # the job's spend and `factory status` count the estimate
+        assert any(line.startswith(j["id"]) and "$5.02" in line for line in factory("status").stdout.splitlines())
         assert "back in build" in job_cmd("retry", "4")
         res = factory("run", "demo")
         assert res.returncode == 0, res.stdout + res.stderr
@@ -609,6 +615,20 @@ def test_a_stage_loads_only_the_mcp_servers_granted_to_it():
             assert "--mcp-config" not in a and "mcp__docs" not in a, (c["agent"], a)
     used = {r["agent"]: r["mcp"] for r in map(json.loads, (JOBS / j["id"] / "usage.jsonl").read_text().splitlines())}
     assert used["builder"] == ["docs"] and used["intake"] == [], used
+
+
+def test_a_retry_does_not_start_once_the_job_budget_is_spent():
+    config(job_budget_usd=1)
+    try:
+        label(24)
+        res = factory("run", "demo", FAKE_FLAKY="intake")  # a passing failure that reports no cost: charged $5
+    finally:
+        config(job_budget_usd=15)
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(24)
+    assert j["stage"] == "needs-human" and j["stopped_in"] == "intake", j
+    rows = [json.loads(line) for line in (JOBS / j["id"] / "usage.jsonl").read_text().splitlines()]
+    assert [r["how"] for r in rows if r["agent"] == "intake"] == ["failed"], rows  # no second try past the budget
 
 
 def test_status_lists_every_job():

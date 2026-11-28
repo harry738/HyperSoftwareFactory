@@ -190,16 +190,22 @@ def stage_mcp(agent):
             if proc.mcp_problem(name, e) is None and agent in e["stages"]}
 
 
+def over_budget(j, agent):
+    """Why the job may not start another attempt of this stage, or None. Today's spend reaching the daily
+    budget ends the whole run instead (Halt), so every job waits for the next day."""
+    spent, budget = sum(r["cost_usd"] for r in usage(j)), j.get("budget_usd")
+    if DAILY_BUDGET is not None and spent_today() >= DAILY_BUDGET:
+        raise Halt(f"The project has spent ${spent_today():.2f} of its ${DAILY_BUDGET:.2f} daily budget today, "
+                   f"before {j['id']}'s {agent} stage. Every job waits for tomorrow's run.")
+    if budget and spent >= budget:
+        return f"The job has spent ${spent:.2f} of its ${budget:.2f} budget, before the {agent} stage."
+    return None
+
+
 def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None):
     """One stage: a headless Claude Code run, inside its limits. True when it finished cleanly.
     `tools` narrows which tools exist, `allow` what they may do without asking; the rest is denied."""
     d = JOBS / j["id"]
-    spent, budget = sum(r["cost_usd"] for r in usage(j)), j.get("budget_usd")
-    if budget and spent >= budget:
-        return stop(j, f"The job has spent ${spent:.2f} of its ${budget:.2f} budget, before the {agent} stage.")
-    if DAILY_BUDGET is not None and spent_today() >= DAILY_BUDGET:
-        raise Halt(f"The project has spent ${spent_today():.2f} of its ${DAILY_BUDGET:.2f} daily budget today, "
-                          f"before {j['id']}'s {agent} stage. Every job waits for tomorrow's run.")
     definition = agent_definition(agent)
     definition["model"] = model or definition["model"]
     worktree = Path(j["worktree"])
@@ -236,14 +242,23 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
                 "--add-dir", d.as_posix(), REPO.as_posix()]
         for wait in [0, *RETRY_WAITS]:
             time.sleep(wait)
+            # Every attempt, not only the first: a retry or a model further down the ladder spends too.
+            if over := over_budget(j, agent):
+                return stop(j, over)
             start = time.monotonic()
             how, result, tail = watch(base + (["--resume", resume] if resume else []),
                                       worktree if worktree.exists() else REPO, env)
             said = str(result.get("result") or " ".join(tail))[-300:].strip()
+            # A stage that reported no cost (killed, stalled, crashed) is charged its whole stage budget,
+            # marked as an estimate: it may have spent that much, and the job and daily budgets count it.
+            cost = result.get("total_cost_usd")
+            row = {"agent": agent, "model": m, "mcp": sorted(servers), "round": j["round"], "ok": how == "ok",
+                   "how": how, "cost_usd": STAGE_BUDGET if cost is None else cost,
+                   "session": result.get("session_id"), "seconds": int(time.monotonic() - start), "day": today()}
+            if cost is None:
+                row["estimated"] = True
             with USAGE_LOCK, (d / "usage.jsonl").open("a") as f:
-                f.write(json.dumps({"agent": agent, "model": m, "mcp": sorted(servers), "round": j["round"], "ok": how == "ok",
-                                    "how": how, "cost_usd": result.get("total_cost_usd") or 0,
-                                    "session": result.get("session_id"), "seconds": int(time.monotonic() - start), "day": today()}) + "\n")
+                f.write(json.dumps(row) + "\n")
             if how != "failed" or "max_" in str(result.get("subtype")) or not TRANSIENT.search(said):
                 break
             say(j, f"{agent} failed for a passing reason ({said}); trying again")
