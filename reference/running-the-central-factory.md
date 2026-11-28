@@ -44,7 +44,7 @@ echo "Out of scope for this project." | python factory/bin/job reject <issue>
 `<issue>` can also be a job id such as `004-dark-mode`.
 
 - `job retry` puts a job that a limit stopped back in the stage it stopped in, with a fresh budget.
-- `job feedback` reads your feedback from standard input and sends a job that waits for a person back to build.
+- `job feedback` reads your feedback from standard input and sends a job that waits for a person back to build. It refuses a job that a limit stopped in `intake` or `spec`, before anything was built: use `job retry` for that.
 - `job reject` reads your reason from standard input and moves a job that waits for information or for a person to rejected. It posts the reason on the issue and, if the job has a pull request, closes it and tries to delete its remote branch. Like any finished job, it then tries to remove the job's worktree and local branch. Each deletion is best effort and most failures are silent, so a branch or worktree can be left behind, and unmerged work on the branch may be lost.
 
 `python factory/bin/job` with no arguments lists every command.
@@ -54,7 +54,7 @@ echo "Out of scope for this project." | python factory/bin/job reject <issue>
 
 ## Asking for another round from the pull request
 
-When a job waits for a person and has a pull request, the next `factory run` reads the pull request:
+When a job waits for a person and has a pull request, the next `factory run` reads the pull request. It counts only comments and reviews posted after the job stopped, so post a request after that, or post an earlier one again:
 
 - A PR comment or review whose text starts with `/factory` asks for another round. The rest of the text, and the inline review comments posted after the job stopped, become the builder's feedback. An inline comment from before the job stopped is not included: repeat it in the `/factory` text.
 - A changes-requested review asks for one too. GitHub doesn't let the author of a pull request request changes on it, so this works only when the factory runs under a separate account from yours.
