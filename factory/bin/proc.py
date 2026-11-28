@@ -13,6 +13,7 @@ As a script: `python factory/bin/proc.py stop-port <port>`, for agents stopping 
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -20,6 +21,26 @@ import time
 from pathlib import Path
 
 WINDOWS = sys.platform == "win32"
+AGENTS = Path(__file__).resolve().parents[2] / ".claude" / "agents"
+
+
+def mcp_problem(name, entry):
+    """Why an entry of `mcp` in config.json grants nothing, or None when it is valid. The engine and the
+    readiness checklist both ask this, so what the operator is shown is what the stages get."""
+    e = entry if isinstance(entry, dict) else {}
+    stages = e.get("stages")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+        return "use only letters, digits, - and _ in its name: the CLI renames others, and their tools are then denied"
+    if not (isinstance(e.get("why"), str) and e["why"].strip()):
+        return "give it a why"
+    if not (isinstance(stages, list) and stages and all(isinstance(s, str) for s in stages)):
+        return "list its stages, as a list of agent names"
+    unknown = [s for s in stages if not (AGENTS / f"{s}.md").exists()]
+    if unknown:
+        return f"unknown stage {', '.join(unknown)}"
+    if not isinstance(e.get("server"), dict):
+        return "give it a server definition"
+    return None
 
 
 def setup():

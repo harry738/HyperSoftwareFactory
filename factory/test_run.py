@@ -224,7 +224,7 @@ def set_up():
     (TMP / "fake_gh.py").write_text(FAKE_GH)
     (TMP / "fake_claude.py").write_text(FAKE_CLAUDE)
     issues = [{"number": n, "title": f"Add feature {n}", "body": "Please add feature.txt", "labels": [],
-               "state": "OPEN", "comments": []} for n in range(1, 19)]
+               "state": "OPEN", "comments": []} for n in range(1, 20)]
     (TMP / "gh-state.json").write_text(json.dumps({"issues": issues, "prs": []}))
     label(1)  # the other issues join the queue one test at a time
     git("init", "-q", "--bare", "-b", "main", str(TMP / "origin.git"))
@@ -575,6 +575,36 @@ def test_an_unavailable_model_falls_to_the_next_one_down_the_ladder():
     assert tried[:2] == [("intake", "fable", "failed"), ("intake", "opus", "ok")], tried  # no wait: not a passing failure
     assert ("spec-writer", "opus", "ok") in tried and ("spec-writer", "fable", "failed") not in tried, tried  # skipped
     assert ("builder", "opus", "ok") in tried, tried  # a model below fable is used as asked
+
+
+def test_a_stage_loads_only_the_mcp_servers_granted_to_it():
+    docs = {"type": "http", "url": "https://docs.example.test/mcp"}
+    config(mcp={"docs": {"why": "current library docs", "stages": ["builder"], "server": docs},
+                "noreason": {"stages": ["intake"], "server": docs},  # each of these grants nothing
+                "text": {"why": "a string is not a list", "stages": "builder", "server": docs},
+                "my.docs": {"why": "the CLI would rename it", "stages": ["builder"], "server": docs}})
+    try:
+        out = factory("onboard", (TMP / "origin.git").as_posix(), "--name", "demo").stdout
+        assert "yes  MCP docs for builder: current library docs" in out, out
+        assert all(f"NO   MCP {n} (no stage loads it)" in out for n in ("noreason", "text", "my.docs")), out
+        label(19)
+        res = factory("run", "demo")
+    finally:
+        config(mcp={})
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(19)
+    mine = [c for c in calls() if "Issue: #19." in c["args"][c["args"].index("-p") + 1]]
+    assert {c["agent"] for c in mine} >= {"intake", "builder", "reviewer-code"}, mine
+    for c in mine:
+        a = c["args"]
+        assert "--strict-mcp-config" in a, a
+        if c["agent"] == "builder":
+            assert json.loads(Path(a[a.index("--mcp-config") + 1]).read_text()) == {"mcpServers": {"docs": docs}}
+            assert "mcp__docs" in a[a.index("--allowedTools") + 1:], a
+        else:
+            assert "--mcp-config" not in a and "mcp__docs" not in a, (c["agent"], a)
+    used = {r["agent"]: r["mcp"] for r in map(json.loads, (JOBS / j["id"] / "usage.jsonl").read_text().splitlines())}
+    assert used["builder"] == ["docs"] and used["intake"] == [], used
 
 
 def test_status_lists_every_job():
