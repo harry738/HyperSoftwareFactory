@@ -607,6 +607,24 @@ def test_a_stage_loads_only_the_mcp_servers_granted_to_it():
     assert used["builder"] == ["docs"] and used["intake"] == [], used
 
 
+def test_onboard_refuses_a_name_that_is_not_a_plain_folder_name():
+    tree = lambda: {p for d in (HOME, HOME / "projects", HOME / "work") for p in d.iterdir()}
+    before, origin, outside = tree(), (TMP / "origin.git").as_posix(), TMP / "outside"
+    res = factory("onboard", origin, "--name", "../x")
+    assert res.returncode != 0 and "../x" in res.stderr, res.stdout + res.stderr
+    assert not (HOME / "x").exists() and not (HOME.parent / "x").exists() and tree() == before
+    for bad in (".", "..", "a/b", "a\\b", "demo.", "my app", str(outside)):
+        res = factory("onboard", origin, "--name", bad)
+        assert res.returncode != 0 and bad in res.stderr, (bad, res.stdout + res.stderr)
+        assert tree() == before and not outside.exists(), bad
+    # A source whose last part has no letters or digits derives an empty name.
+    git("clone", "-q", origin, str(TMP / "_"))
+    res = factory("onboard", (TMP / "_").as_posix())
+    assert res.returncode != 0 and "--name" in res.stderr, res.stdout + res.stderr
+    assert not (HOME / "projects" / "config.json").exists() and not (HOME / "work" / "repo").exists()
+    assert tree() == before
+
+
 def test_status_lists_every_job():
     out = factory("status").stdout
     assert "== demo" in out and "001-add-feature-1" in out and "005-add-feature-5" in out, out
