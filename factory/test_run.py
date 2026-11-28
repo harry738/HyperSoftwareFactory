@@ -151,7 +151,10 @@ if os.environ.get("FAKE_FLAKY") == agent and not (folder / "flaky-done").exists(
     sys.exit(1)
 job = json.loads((folder / "job.json").read_text())
 rd = folder / ("round-%d" % job["round"])
-if agent == "intake":
+if agent == "intake" and os.environ.get("FAKE_INTAKE") == "NEEDS-INFO":
+    (folder / "intake.md").write_text("DECISION: NEEDS-INFO\nRISK: low\nSURFACES: none\nRESCOPED: no\n\n## Summary\n- one question first\n\n"
+                                      "## Questions\n1. Which folder should feature.txt go in?\n")
+elif agent == "intake":
     (folder / "intake.md").write_text("DECISION: ACCEPT\nRISK: low\nSURFACES: none\nRESCOPED: no\n\n## Summary\n- small and clear\n\n## Scope\nAdd the file.\n")
 elif agent == "spec-writer" and os.environ.get("FAKE_SPEC"):
     (folder / "spec.md").write_text(os.environ["FAKE_SPEC"] + "\n\n## Why\nThree features in one issue: split it into three.\n")
@@ -194,7 +197,7 @@ JOBS = HOME / "work" / "demo" / "jobs"
 
 def env(**extra):
     # UTF-8 mode on, so proc.setup() starts each engine script once rather than twice on Windows.
-    return {**os.environ, "PYTHONUTF8": "1", "FACTORY_HOME": str(HOME), "GH_TOKEN": "secret", "FAKE_FAIL": "", "FAKE_UNAVAILABLE": "", "FAKE_STALL": "", "FAKE_FLAKY": "", "FAKE_TOUCH": "", "FAKE_SILENT": "", "FAKE_EDIT": "", "FAKE_SPEC": "", "FAKE_CHECKS": "", "FAKE_MERGEABLE": "", "FAKE_HEAD_MOVED": "", "FAKE_GATE_FAIL": "",
+    return {**os.environ, "PYTHONUTF8": "1", "FACTORY_HOME": str(HOME), "GH_TOKEN": "secret", "FAKE_FAIL": "", "FAKE_UNAVAILABLE": "", "FAKE_STALL": "", "FAKE_FLAKY": "", "FAKE_INTAKE": "", "FAKE_TOUCH": "", "FAKE_SILENT": "", "FAKE_EDIT": "", "FAKE_SPEC": "", "FAKE_CHECKS": "", "FAKE_MERGEABLE": "", "FAKE_HEAD_MOVED": "", "FAKE_GATE_FAIL": "",
             "FACTORY_GH": f"{PY} {(TMP / 'fake_gh.py').as_posix()}", "FACTORY_CLAUDE": f"{PY} {(TMP / 'fake_claude.py').as_posix()}", **extra}
 
 
@@ -972,6 +975,34 @@ def test_onboard_derives_the_name_and_reads_the_default_branch():
     path.write_text(json.dumps({**c, "base_branch": "release"}))  # the operator's edit survives a second onboard
     assert factory("onboard", source).returncode == 0
     assert json.loads(path.read_text())["base_branch"] == "release"
+
+
+def test_intake_asks_the_author_and_the_job_resumes_after_a_reply():
+    n = 64
+    label(n)
+    res = factory("run", "demo", FAKE_INTAKE="NEEDS-INFO")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert job_for_issue(n)["stage"] == "needs-info", job_for_issue(n)
+    issue = gh_state()["issues"][n - 1]
+    assert "factory:needs-info" in issue["labels"], issue
+    assert issue["comments"][-1].startswith("<!-- factory -->\n### Factory intake: NEEDS-INFO"), issue["comments"]
+
+    res = factory("run", "demo", FAKE_INTAKE="")  # nobody replied: the job keeps waiting
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert job_for_issue(n)["stage"] == "needs-info", job_for_issue(n)
+    assert stages_run(n) == ["intake"], stages_run(n)
+
+    reply = "Put feature.txt in the top folder."
+    gh_state(lambda s: s["issues"][n - 1]["comments"].append(reply))
+    res = factory("run", "demo", FAKE_INTAKE="")
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(n)
+    assert j["stage"] == "needs-human" and j["pr"], j
+    d = JOBS / j["id"]
+    assert (d / "intake-1.md").read_text().startswith("DECISION: NEEDS-INFO"), (d / "intake-1.md").read_text()
+    assert reply in (d / "issue.md").read_text(), (d / "issue.md").read_text()
+    assert "factory:needs-info" not in gh_state()["issues"][n - 1]["labels"], gh_state()["issues"][n - 1]
+    assert stages_run(n)[:3] == ["intake", "intake", "spec-writer"], stages_run(n)
 
 
 def test_status_lists_every_job():
