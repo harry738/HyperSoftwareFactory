@@ -224,7 +224,7 @@ def set_up():
     (TMP / "fake_gh.py").write_text(FAKE_GH)
     (TMP / "fake_claude.py").write_text(FAKE_CLAUDE)
     issues = [{"number": n, "title": f"Add feature {n}", "body": "Please add feature.txt", "labels": [],
-               "state": "OPEN", "comments": []} for n in range(1, 20)]
+               "state": "OPEN", "comments": []} for n in range(1, 60)]
     (TMP / "gh-state.json").write_text(json.dumps({"issues": issues, "prs": []}))
     label(1)  # the other issues join the queue one test at a time
     git("init", "-q", "--bare", "-b", "main", str(TMP / "origin.git"))
@@ -605,6 +605,34 @@ def test_a_stage_loads_only_the_mcp_servers_granted_to_it():
             assert "--mcp-config" not in a and "mcp__docs" not in a, (c["agent"], a)
     used = {r["agent"]: r["mcp"] for r in map(json.loads, (JOBS / j["id"] / "usage.jsonl").read_text().splitlines())}
     assert used["builder"] == ["docs"] and used["intake"] == [], used
+
+
+def test_factory_job_runs_a_job_command_for_the_project():
+    config(job_budget_usd=0.02)  # issues 44 and 45 both stop in build, for this test and the next
+    label(44)
+    label(45)
+    try:
+        res = factory("run", "demo")
+    finally:
+        config(job_budget_usd=15)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert job_for_issue(44)["stopped_in"] == "build" and job_for_issue(45)["stopped_in"] == "build"
+    res = factory("job", "demo", "retry", "44")  # no FACTORY_PROJECT: factory sets the project's layout
+    assert res.returncode == 0 and "back in build" in res.stdout, res.stdout + res.stderr
+    assert job_for_issue(44)["stage"] == "build" and "stopped_in" not in job_for_issue(44)
+    res = factory("job", "demo", "retry", "44")  # job's refusal and exit code come through
+    assert res.returncode == 1 and "wasn't stopped by a limit" in res.stderr, res.stdout + res.stderr
+    unknown, run = factory("job", "nope", "retry", "44"), factory("run", "nope")
+    assert unknown.returncode == run.returncode != 0 and unknown.stderr == run.stderr and "no project 'nope'" in run.stderr, unknown.stderr
+
+
+def test_factory_job_passes_feedback_on_stdin():
+    res = subprocess.run([sys.executable, str(BIN / "factory"), "job", "demo", "feedback", "45"],
+                         input="Name the file feature-45.txt instead.\n", env=env(), capture_output=True, text=True)
+    assert res.returncode == 0 and "feedback-1.md" in res.stdout, res.stdout + res.stderr
+    j = job_for_issue(45)
+    assert j["stage"] == "build", j
+    assert "Name the file feature-45.txt instead." in (JOBS / j["id"] / "feedback-1.md").read_text()
 
 
 def test_status_lists_every_job():
