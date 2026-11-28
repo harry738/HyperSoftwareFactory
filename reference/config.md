@@ -108,4 +108,4 @@ The source the project was onboarded from: a GitHub `owner/name` or a git URL or
 
 ### `council`
 
-The template has no such key. When it is present, `factory/bin/job` sends a job bound for needs-human through the `council` stage first, except a job a limit stopped (time, no output, turns or budget), which goes straight to needs-human. `factory/bin/run` currently passes that stage straight through to needs-human.
+The template has no such key. When it is present, `factory/bin/job` sends a job bound for needs-human through the `council` stage first, except a job stopped with `job stop` (a limit, a spec writer that stops, or a branch that changed during review), which goes straight to needs-human. `factory/bin/run` currently passes that stage straight through to needs-human.
