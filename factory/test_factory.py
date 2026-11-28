@@ -278,6 +278,26 @@ def test_review_without_evidence_is_refused():  # hardening: no 8-second reviews
     assert job.advance(job.sync(dict(j)), "approve")["stage"] == "approve"
 
 
+def test_evidence_may_cite_a_path_without_extension():  # the engine's own scripts have no extension
+    d = TMP / "029-evidence"
+    (d / "round-1").mkdir(parents=True)
+    review = d / "round-1" / "review-code.md"
+    j = {"id": "029-evidence", "issue": 29, "stage": "review", "round": 1, "round_limit": 3, "pr": None,
+         "worktree": str(TMP), "intake": None, "gate": None, "agents": {"reviewers": {"code": "haiku"}}, "reviews": {}}
+    job.cost_usd = lambda j: 0.0
+    job.always_stop = lambda j: []
+
+    def verdict(evidence):
+        review.write_text(f"VERDICT: PASS\n\n## Summary\n- fine\n\n## Evidence\n- {evidence}\n\n## Findings\nNone.\n")
+        return job.sync(dict(j))["reviews"]["code"]
+
+    for cited in ("factory/bin/job:848", "./Dockerfile:12", "src/lib/payments.ts:65"):
+        assert verdict(cited) == "PASS", cited
+        assert job.advance(job.sync(dict(j)), "approve")["stage"] == "approve", cited
+    for not_a_path in ("localhost:5100", "http://localhost:5100/", "at 12:30"):
+        assert verdict(not_a_path) == "no-evidence", not_a_path
+
+
 def test_sensitive_path_adds_security_review():  # hardening: risk by path, not intake's rating
     d = TMP / "008-sensitive"
     (d / "round-1").mkdir(parents=True)
