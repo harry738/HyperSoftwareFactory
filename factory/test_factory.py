@@ -117,6 +117,57 @@ def test_advance_can_be_rerun():  # fix 8
     assert len(worktree_adds) == 1
 
 
+def test_needs_info_resume_can_be_rerun():  # a failed GitHub call used to leave intake.md archived
+    text = "DECISION: NEEDS-INFO\nRISK: low\nSURFACES: none\nRESCOPED: no\n\n## Summary\n- which page?\n"
+    issue = {"number": 4, "title": "t", "body": "b", "author": {"login": "someone"}, "labels": [],
+             "state": "OPEN", "url": "https://github.com/your-org/project-alpha/issues/4", "comments": []}
+    fails = []  # the gh call to fail next: "view" (the issue re-read) or "edit" (the label removal)
+
+    def fake_gh(*args):
+        if args[0] == "api":
+            return "operator\n"
+        if args[1] in fails:
+            fails.remove(args[1])
+            raise job.Refused(f"gh {args[1]} failed")
+        if args[1] == "view":
+            return json.dumps(issue)
+        if args[1] == "edit":
+            return ""
+        raise AssertionError(args)
+
+    saved_gh, saved_slot = job.gh, job.require_slot
+    job.gh = fake_gh
+    job.require_slot = lambda job_id: None  # 001-lock's job.json has no stage
+    try:
+        for call in ("view", "edit"):
+            j = {"id": f"004-info-{call}", "issue": 4, "stage": "needs-info", "intake": {"risk": "low"}}
+            d = TMP / j["id"]
+            d.mkdir()
+            (d / "intake.md").write_text(text)
+            fails.append(call)
+            try:
+                job.advance(dict(j), "intake")
+                raise AssertionError(f"the first advance should have failed at gh {call}")
+            except job.Refused:
+                pass
+            assert (d / "intake.md").read_text() == text, f"intake.md changed after gh {call} failed"
+            assert not (d / "intake-1.md").exists()
+            assert job.advance(dict(j), "intake")["stage"] == "intake"
+            assert (d / "intake-1.md").read_text() == text
+            assert not (d / "intake.md").exists() and not (d / "intake-2.md").exists()
+
+        # A job whose intake.md an earlier failed try already archived, as the old order left it.
+        j = {"id": "004-info-archived", "issue": 4, "stage": "needs-info", "intake": None}
+        d = TMP / j["id"]
+        d.mkdir()
+        (d / "intake-1.md").write_text(text)
+        assert job.advance(dict(j), "intake")["stage"] == "intake"
+        assert (d / "intake-1.md").read_text() == text
+        assert not (d / "intake-2.md").exists()
+    finally:
+        job.gh, job.require_slot = saved_gh, saved_slot
+
+
 def test_blocked_review_goes_to_a_human():  # fix 3
     d = TMP / "003-blocked"
     (d / "round-1").mkdir(parents=True)
