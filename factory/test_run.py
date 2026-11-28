@@ -92,6 +92,12 @@ FAKE_CLAUDE = r'''
 import json, os, re, subprocess, sys, time
 from pathlib import Path
 a = sys.argv[1:]
+if a == ["auth", "status"]:  # the readiness checklist asks these two
+    print(json.dumps({"loggedIn": not os.environ.get("FAKE_LOGGED_OUT", ""), "authMethod": "claude.ai"}))
+    sys.exit(0)
+if a == ["--version"]:
+    print("9.9.9 (Claude Code)")
+    sys.exit(0)
 agent = Path(a[a.index("--append-system-prompt-file") + 1]).stem.removeprefix("agent-")
 prompt = a[a.index("-p") + 1]
 # One file per call: parallel reviewers appending to one file garble it on Windows.
@@ -244,6 +250,7 @@ def test_onboard_registers_clones_and_reports():
     assert c["base_branch"] == "main" and c["unattended_merge"] is False and c["job_budget_usd"] == 15
     assert "NO   checks.sh written" in res.stdout and "yes  AGENTS.md or CLAUDE.md" in res.stdout, res.stdout
     assert "NO   CONTEXT.md" in res.stdout, res.stdout
+    assert "yes  Claude Code signed in" in res.stdout and "yes  Claude Code version 9.9.9 (Claude Code)" in res.stdout, res.stdout
     # The operator's part of onboarding: the project's checks, an optional setup script, no pages to review.
     (CONF / "checks.sh").write_text("#!/usr/bin/env bash\ntest -f feature.txt\n")
     (CONF / "setup.sh").write_text('#!/usr/bin/env bash\necho ran >> "$FACTORY_HOME/setup-ran.txt"\n')
@@ -605,6 +612,11 @@ def test_a_stage_loads_only_the_mcp_servers_granted_to_it():
             assert "--mcp-config" not in a and "mcp__docs" not in a, (c["agent"], a)
     used = {r["agent"]: r["mcp"] for r in map(json.loads, (JOBS / j["id"] / "usage.jsonl").read_text().splitlines())}
     assert used["builder"] == ["docs"] and used["intake"] == [], used
+
+
+def test_readiness_says_when_the_claude_cli_is_signed_out():
+    out = factory("onboard", (TMP / "origin.git").as_posix(), "--name", "demo", FAKE_LOGGED_OUT="1").stdout
+    assert "NO   Claude Code signed in: run claude auth login" in out, out
 
 
 def test_status_lists_every_job():

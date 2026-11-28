@@ -77,6 +77,18 @@ def readiness(repo, conf):
         except OSError:
             return False
 
+    def output(cmd):
+        try:
+            return subprocess.run(cmd, cwd=repo, capture_output=True, text=True, timeout=60).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return ""
+
+    claude = [shutil.which(CLAUDE[0]) or CLAUDE[0], *CLAUDE[1:]]  # as run starts it: claude.cmd on Windows
+    try:
+        auth = json.loads(output([*claude, "auth", "status"]) or "{}")
+    except ValueError:
+        auth = {}
+    version = output([*claude, "--version"])
     package = json.loads((repo / "package.json").read_text()) if (repo / "package.json").exists() else {}
     tests = "test" in package.get("scripts", {}) or any((repo / p).exists() for p in ("tests", "test", "pytest.ini", "go.mod", "Cargo.toml"))
     template = (TEMPLATES / "checks.sh").read_text() == (conf / "checks.sh").read_text()
@@ -85,6 +97,9 @@ def readiness(repo, conf):
         (works([*GH, "api", "repos/{owner}/{repo}/actions/runs?per_page=1"]), "token can read CI runs",
          "give the token Actions: read and write, so CI that never started is seen and re-run"),
         (bool(shutil.which(CLAUDE[0])), "Claude Code installed", "install it and sign in (claude setup-token for a container)"),
+        (isinstance(auth, dict) and auth.get("loggedIn") is True, "Claude Code signed in",
+         "run claude auth login (claude setup-token for a container); a signed-in desktop app does not sign in the CLI"),
+        (bool(version), f"Claude Code version {version}".strip(), "claude --version gave nothing; a CLI too old for a model fails every stage"),
         (not template, "checks.sh written", f"put the project's fast checks in {conf / 'checks.sh'}; the gate fails until you do"),
         ((conf / "setup.sh").exists(), "setup.sh (optional)", "add one to install packages once per worktree"),
         (tests, "tests in the repo", "the gate is only as good as the project's own tests"),
