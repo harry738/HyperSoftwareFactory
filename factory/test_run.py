@@ -793,6 +793,27 @@ def test_onboard_keeps_existing_labels_and_reports_missing_ones():
     assert labels.pop("human-merge") == "ededed" and set(labels.values()) == {"123456"}, labels  # the others unchanged
 
 
+def test_onboard_refuses_a_name_that_is_not_a_plain_folder_name():
+    tree = lambda: {p for d in (HOME, HOME / "projects", HOME / "work") for p in d.iterdir()}
+    before, origin, outside = tree(), (TMP / "origin.git").as_posix(), TMP / "outside"
+    res = factory("onboard", origin, "--name", "../x")
+    assert res.returncode != 0 and "../x" in res.stderr, res.stdout + res.stderr
+    assert not (HOME / "x").exists() and not (HOME.parent / "x").exists() and tree() == before
+    for bad in (".", "..", "a/b", "a\\b", "demo.", "my app", str(outside)):
+        res = factory("onboard", origin, "--name", bad)
+        assert res.returncode != 0 and bad in res.stderr, (bad, res.stdout + res.stderr)
+        assert tree() == before and not outside.exists(), bad
+    res = factory("onboard", origin, "--name", "")  # given but empty: refused, not replaced by a derived name
+    assert res.returncode != 0 and "--name cannot be empty" in res.stderr, res.stdout + res.stderr
+    assert tree() == before
+    # A source whose last part has no letters or digits derives an empty name.
+    git("clone", "-q", origin, str(TMP / "_"))
+    res = factory("onboard", (TMP / "_").as_posix())
+    assert res.returncode != 0 and "--name" in res.stderr, res.stdout + res.stderr
+    assert not (HOME / "projects" / "config.json").exists() and not (HOME / "work" / "repo").exists()
+    assert tree() == before
+
+
 def test_status_lists_every_job():
     # UTF-8 mode off: `factory status` starts `job summary`, which keeps the re-run in proc.setup() covered.
     out = factory("status", PYTHONUTF8="0").stdout
