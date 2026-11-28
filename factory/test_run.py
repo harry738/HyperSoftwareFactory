@@ -158,7 +158,8 @@ elif agent == "spec-writer" and os.environ.get("FAKE_SPEC"):
 elif agent == "spec-writer":
     (folder / "spec.md").write_text("# Add a file\n\n## Acceptance criteria\n1. feature.txt exists\n")
 elif agent == "builder":
-    (worktree / "feature.txt").write_text("issue %d round %d\n" % (job["issue"], job["round"]))
+    skip = os.environ.get("FAKE_GATE_FAIL", "") and job["round"] == 1  # round 1 commits without the file checks.sh tests
+    (worktree / ("draft.txt" if skip else "feature.txt")).write_text("issue %d round %d\n" % (job["issue"], job["round"]))
     if os.environ.get("FAKE_TOUCH"):
         (worktree / os.environ["FAKE_TOUCH"]).write_text("{}\n")
     git = ["git", "-C", str(worktree), "-c", "user.email=b@example.test", "-c", "user.name=builder"]
@@ -193,7 +194,7 @@ JOBS = HOME / "work" / "demo" / "jobs"
 
 def env(**extra):
     # UTF-8 mode on, so proc.setup() starts each engine script once rather than twice on Windows.
-    return {**os.environ, "PYTHONUTF8": "1", "FACTORY_HOME": str(HOME), "GH_TOKEN": "secret", "FAKE_FAIL": "", "FAKE_UNAVAILABLE": "", "FAKE_STALL": "", "FAKE_FLAKY": "", "FAKE_TOUCH": "", "FAKE_SILENT": "", "FAKE_EDIT": "", "FAKE_SPEC": "", "FAKE_CHECKS": "", "FAKE_MERGEABLE": "", "FAKE_HEAD_MOVED": "",
+    return {**os.environ, "PYTHONUTF8": "1", "FACTORY_HOME": str(HOME), "GH_TOKEN": "secret", "FAKE_FAIL": "", "FAKE_UNAVAILABLE": "", "FAKE_STALL": "", "FAKE_FLAKY": "", "FAKE_TOUCH": "", "FAKE_SILENT": "", "FAKE_EDIT": "", "FAKE_SPEC": "", "FAKE_CHECKS": "", "FAKE_MERGEABLE": "", "FAKE_HEAD_MOVED": "", "FAKE_GATE_FAIL": "",
             "FACTORY_GH": f"{PY} {(TMP / 'fake_gh.py').as_posix()}", "FACTORY_CLAUDE": f"{PY} {(TMP / 'fake_claude.py').as_posix()}", **extra}
 
 
@@ -911,6 +912,45 @@ def test_a_pr_merged_by_hand_moves_its_job_to_merged():
     assert j["branch"].startswith("factory/") and not branches.strip(), branches
     res = factory("run", "demo")  # a merged job stays merged
     assert res.returncode == 0 and job_for_issue(17)["stage"] == "merged", res.stdout + res.stderr
+
+
+def test_a_failed_gate_sends_the_build_back_and_the_next_round_passes():
+    label(48)
+    res = factory("run", "demo", FAKE_GATE_FAIL="1")
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(48)
+    d = JOBS / j["id"]
+    assert (d / "round-1" / "checks.md").read_text().startswith("GATE: FAIL"), (d / "round-1" / "checks.md").read_text()
+    assert (d / "round-2" / "checks.md").read_text().startswith("GATE: PASS"), (d / "round-2" / "checks.md").read_text()
+    assert j["stage"] == "needs-human" and j["round"] == 2, j
+    assert (d / "decision.md").read_text().startswith("APPROVE"), (d / "decision.md").read_text()
+    ran = stages_run(48)
+    assert ran == ["intake", "spec-writer", "builder", "builder", "reviewer-code", "approver"], ran
+    mine = [c["args"] for c in calls() if c["agent"] == "builder" and "Issue: #48." in c["args"][c["args"].index("-p") + 1]]
+    again = mine[1]
+    assert again[again.index("--resume") + 1] == "s-builder", "round 2 should resume the builder's session"
+    assert "The gate failed" in again[again.index("-p") + 1], again
+    to = [e["to"] for e in events(48)]
+    assert to[:7] == ["intake", "spec", "build", "gate", "build", "gate", "review"], to
+
+
+def test_a_gate_that_fails_every_round_hands_the_job_to_a_person():
+    label(49)
+    res = factory("run", "demo", FAKE_TOUCH="CLAUDE.md")  # a protected path: the gate fails whatever checks.sh says
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(49)
+    d = JOBS / j["id"]
+    assert j["stage"] == "needs-human" and j["round"] == j["round_limit"] and j["gate"] == "FAIL", j
+    ran = stages_run(49)
+    assert not any(a.startswith("reviewer-") or a == "approver" for a in ran), ran
+    assert ran.count("builder") == j["round_limit"], ran
+    checks = (d / f"round-{j['round']}" / "checks.md").read_text()
+    assert "checks.sh passed" in checks, checks
+    assert "CLAUDE.md" in checks.split("## Protected paths", 1)[1].split("##", 1)[0], checks
+    decision = (d / "decision.md").read_text()
+    assert decision.startswith("ESCALATE") and "The gate failed in round" in decision, decision
+    pr = next(p for p in gh_state()["prs"] if p["number"] == j["pr"])
+    assert pr["isDraft"] is False and "The gate failed in round" in pr["comments"][-1]["body"], pr
 
 
 def test_status_lists_every_job():
