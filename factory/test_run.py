@@ -117,7 +117,10 @@ if os.environ.get("FAKE_FLAKY") == agent and not (folder / "flaky-done").exists(
     sys.exit(1)
 job = json.loads((folder / "job.json").read_text())
 rd = folder / ("round-%d" % job["round"])
-if agent == "intake":
+if agent == "intake" and os.environ.get("FAKE_INTAKE") == "NEEDS-INFO":
+    (folder / "intake.md").write_text("DECISION: NEEDS-INFO\nRISK: low\nSURFACES: none\nRESCOPED: no\n\n## Summary\n- one question first\n\n"
+                                      "## Questions\n1. Which folder should feature.txt go in?\n")
+elif agent == "intake":
     (folder / "intake.md").write_text("DECISION: ACCEPT\nRISK: low\nSURFACES: none\nRESCOPED: no\n\n## Summary\n- small and clear\n\n## Scope\nAdd the file.\n")
 elif agent == "spec-writer" and os.environ.get("FAKE_SPEC"):
     (folder / "spec.md").write_text(os.environ["FAKE_SPEC"] + "\n\n## Why\nThree features in one issue: split it into three.\n")
@@ -224,7 +227,7 @@ def set_up():
     (TMP / "fake_gh.py").write_text(FAKE_GH)
     (TMP / "fake_claude.py").write_text(FAKE_CLAUDE)
     issues = [{"number": n, "title": f"Add feature {n}", "body": "Please add feature.txt", "labels": [],
-               "state": "OPEN", "comments": []} for n in range(1, 20)]
+               "state": "OPEN", "comments": []} for n in range(1, 100)]
     (TMP / "gh-state.json").write_text(json.dumps({"issues": issues, "prs": []}))
     label(1)  # the other issues join the queue one test at a time
     git("init", "-q", "--bare", "-b", "main", str(TMP / "origin.git"))
@@ -605,6 +608,35 @@ def test_a_stage_loads_only_the_mcp_servers_granted_to_it():
             assert "--mcp-config" not in a and "mcp__docs" not in a, (c["agent"], a)
     used = {r["agent"]: r["mcp"] for r in map(json.loads, (JOBS / j["id"] / "usage.jsonl").read_text().splitlines())}
     assert used["builder"] == ["docs"] and used["intake"] == [], used
+
+
+def test_intake_asks_the_author_and_the_job_resumes_after_a_reply():
+    # FAKE_INTAKE is passed on every call here rather than blanked in env(), which every test shares.
+    n = 64
+    label(n)
+    res = factory("run", "demo", FAKE_INTAKE="NEEDS-INFO")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert job_for_issue(n)["stage"] == "needs-info", job_for_issue(n)
+    issue = gh_state()["issues"][n - 1]
+    assert "factory:needs-info" in issue["labels"], issue
+    assert issue["comments"][-1].startswith("<!-- factory -->\n### Factory intake: NEEDS-INFO"), issue["comments"]
+
+    res = factory("run", "demo", FAKE_INTAKE="")  # nobody replied: the job keeps waiting
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert job_for_issue(n)["stage"] == "needs-info", job_for_issue(n)
+    assert stages_run(n) == ["intake"], stages_run(n)
+
+    reply = "Put feature.txt in the top folder."
+    gh_state(lambda s: s["issues"][n - 1]["comments"].append(reply))
+    res = factory("run", "demo", FAKE_INTAKE="")
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(n)
+    assert j["stage"] == "needs-human" and j["pr"], j
+    d = JOBS / j["id"]
+    assert (d / "intake-1.md").read_text().startswith("DECISION: NEEDS-INFO"), (d / "intake-1.md").read_text()
+    assert reply in (d / "issue.md").read_text(), (d / "issue.md").read_text()
+    assert "factory:needs-info" not in gh_state()["issues"][n - 1]["labels"], gh_state()["issues"][n - 1]
+    assert stages_run(n)[:3] == ["intake", "intake", "spec-writer"], stages_run(n)
 
 
 def test_status_lists_every_job():
