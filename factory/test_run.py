@@ -582,11 +582,12 @@ def test_a_stage_loads_only_the_mcp_servers_granted_to_it():
     config(mcp={"docs": {"why": "current library docs", "stages": ["builder"], "server": docs},
                 "noreason": {"stages": ["intake"], "server": docs},  # each of these grants nothing
                 "text": {"why": "a string is not a list", "stages": "builder", "server": docs},
-                "my.docs": {"why": "the CLI would rename it", "stages": ["builder"], "server": docs}})
+                "my.docs": {"why": "the CLI would rename it", "stages": ["builder"], "server": docs},
+                "my__docs": {"why": "the CLI splits tool names on __", "stages": ["builder"], "server": docs}})
     try:
         out = factory("onboard", (TMP / "origin.git").as_posix(), "--name", "demo").stdout
         assert "yes  MCP docs for builder: current library docs" in out, out
-        assert all(f"NO   MCP {n} (no stage loads it)" in out for n in ("noreason", "text", "my.docs")), out
+        assert all(f"NO   MCP {n} (no stage loads it)" in out for n in ("noreason", "text", "my.docs", "my__docs")), out
         label(19)
         res = factory("run", "demo")
     finally:

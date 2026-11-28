@@ -29,8 +29,10 @@ def mcp_problem(name, entry):
     readiness checklist both ask this, so what the operator is shown is what the stages get."""
     e = entry if isinstance(entry, dict) else {}
     stages = e.get("stages")
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
-        return "use only letters, digits, - and _ in its name: the CLI renames others, and their tools are then denied"
+    # The CLI renames other characters and splits tool names on "__", so either would leave the stage's
+    # allow rule (mcp__<name>) missing the server's tools.
+    if not re.fullmatch(r"[A-Za-z0-9-]+(_[A-Za-z0-9-]+)*", name):
+        return "use only letters, digits, - and single _ between them in its name, or its tools are denied"
     if not (isinstance(e.get("why"), str) and e["why"].strip()):
         return "give it a why"
     if not (isinstance(stages, list) and stages and all(isinstance(s, str) for s in stages)):
