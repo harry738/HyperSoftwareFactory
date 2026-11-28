@@ -89,7 +89,7 @@ python factory/bin/factory status project-alpha
 python factory/bin/factory run project-alpha
 ```
 
-Replace 42 with your issue number. Review checks, PR evidence and the operator decision before merging. No packaged pip CLI or production-ready FullAuto is claimed.
+Replace 42 with your issue number. Review checks, PR evidence and the operator decision before merging. No packaged pip CLI or production-ready FullAuto is claimed. [Running the central factory](reference/running-the-central-factory.md) covers the full command line, the factory home, `job` commands for one project and asking for another round from a pull request.
 
 ### Control room
 

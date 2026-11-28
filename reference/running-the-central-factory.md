@@ -1,0 +1,64 @@
+# Running the central factory
+
+How to run the factory from its own checkout against projects kept in a factory home: the command line, the folders it uses, the `job` commands for one project, and how a person asks for another round from a pull request.
+
+## The command line
+
+```text
+factory onboard <owner/repo | git URL | path> [--name <project>]   register a project and clone it
+factory run <project> [<issue>]                                    work the project's queue, or one issue
+factory status [<project>]                                         jobs by stage, cost and time
+```
+
+Run it from the factory's checkout as `python factory/bin/factory ...`.
+
+- `onboard` clones the project into the factory home and writes its config folder. A git URL or a local path is cloned with `git`; `<owner/repo>` is cloned with `gh repo clone`. Without `--name`, the project name is the repo's name in lower case, with anything other than letters and digits turned into `-`. It copies the `config.json` and `checks.sh` templates only where they don't exist yet, adds `repo` (what you onboarded from) to `config.json`, sets `base_branch` from the clone's default branch, and prints a readiness checklist.
+- `run <project>` works every labelled issue in the project's queue; `run <project> <issue>` works one issue. It first looks at jobs waiting for a person, in case their pull request asks for another round (see below).
+- `status <project>` runs `job summary` for that project: a table of its jobs with issue, stage, PR, cost and time. `status` with no project does the same for every project in the factory home.
+
+## The factory home
+
+`factory` uses `$FACTORY_HOME`, or `~/factory-home` when `FACTORY_HOME` is unset. It holds two folders per project:
+
+| Folder | What it holds |
+|---|---|
+| `projects/<project>/` | The project's settings: `config.json`, `checks.sh` and an optional `setup.sh` |
+| `work/<project>/` | What the factory works in: `repo/` (the clone), `worktrees/` (one per job) and `jobs/` (each job's state and files) |
+
+A project is registered when `projects/<project>/config.json` exists. Nothing of the factory's goes inside the project's repo. The factory home names real projects, so keep it out of any public repo.
+
+## Running `job` commands for one project
+
+`factory` passes only `status` through to `job`. For anything else, such as `job retry`, `job feedback` or `job reject`, call `factory/bin/job` directly with both `FACTORY_HOME` and `FACTORY_PROJECT` set:
+
+```bash
+export FACTORY_HOME=~/factory-home
+export FACTORY_PROJECT=<project>
+
+python factory/bin/job summary
+python factory/bin/job retry <issue>
+echo "Keep the old URL working." | python factory/bin/job feedback <issue>
+echo "Out of scope for this project." | python factory/bin/job reject <issue>
+```
+
+`<issue>` can also be a job id such as `004-dark-mode`.
+
+- `job retry` puts a job that a limit stopped back in the stage it stopped in, with a fresh budget.
+- `job feedback` reads your feedback from standard input and sends a job that waits for a person back to build.
+- `job reject` reads your reason from standard input and moves a job that waits for information or for a person to rejected.
+
+`python factory/bin/job` with no arguments lists every command.
+
+> [!WARNING]
+> `factory/bin/job` has no default for `FACTORY_HOME`. Unless both `FACTORY_HOME` and `FACTORY_PROJECT` are set, it uses the old per-repo layout: the config, checks and jobs under `factory/` in the checkout the script sits in, and worktrees in its `.worktrees/`. It says nothing about it, so a command run without both variables acts on the wrong jobs or fails to find the job.
+
+## Asking for another round from the pull request
+
+When a job waits for a person and has a pull request, the next `factory run` reads the pull request:
+
+- A PR comment or review whose text starts with `/factory` asks for another round. The rest of the text, and any inline review comments, become the builder's feedback.
+- A changes-requested review asks for one too. GitHub doesn't let the author of a pull request request changes on it, so this works only when the factory runs under a separate account from yours.
+
+Only the operator (the account the factory's GitHub CLI is signed in as) and the logins listed in `trusted_logins` in the project's `config.json` count. When the factory runs under a separate account, add your own login to `trusted_logins`, or your comments and reviews are ignored.
+
+A failed CI check on the pull request also starts a round, within the round budget and once per pushed commit.
