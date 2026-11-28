@@ -548,7 +548,9 @@ def pr_state(job):
     return gh_json("pr", "view", str(job["pr"]), "--json", "state")["state"]
 
 
-EVIDENCE = re.compile(r"[\w./-]+\.\w+:\d+")
+# A path:line citation: a path with an extension (src/lib/payments.ts:65), or one with a `/` and no
+# extension (factory/bin/job:848, ./Dockerfile:12). The lookbehind keeps the `//localhost:5100` of a URL out.
+EVIDENCE = re.compile(r"[\w./-]+\.\w+:\d+|(?<![\w./:-])(?:[\w.-]*/)+[\w.-]+:\d+")
 
 
 def has_evidence(path):
