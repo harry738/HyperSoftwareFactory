@@ -68,22 +68,30 @@ def onboard(source, name):
     readiness(repo, conf)
 
 
-def repo_labels(repo):
-    """The names of the repo's labels, or None when gh cannot list them."""
-    try:
-        done = subprocess.run([*GH, "label", "list", "--json", "name", "--limit", "1000"], cwd=repo, capture_output=True, text=True)
-        return {label["name"] for label in json.loads(done.stdout)} if done.returncode == 0 else None
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
+def repo_labels(repo, names):
+    """Which of these label names the repo has, or None when gh cannot tell. Each name is looked up on its
+    own, so a repo with more labels than one listing returns cannot hide them."""
+    have = set()
+    for name in names:
+        try:
+            done = subprocess.run([*GH, "label", "list", "--search", name, "--json", "name", "--limit", "100"],
+                                  cwd=repo, capture_output=True, text=True)
+            if done.returncode != 0:
+                return None
+            have |= {label["name"] for label in json.loads(done.stdout)} & {name}
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+    return have
 
 
 def create_labels(repo, config):
     """Create the labels the engine uses. An existing label is left as it is: no --force. When gh is missing
     or cannot list labels, nothing is created and the readiness checklist reports it."""
-    have = repo_labels(repo)
+    wanted = set(config.get("labels", {}).values())
+    have = repo_labels(repo, wanted)
     if have is None:
         return
-    for label in sorted(set(config.get("labels", {}).values()) - have):
+    for label in sorted(wanted - have):
         try:
             subprocess.run([*GH, "label", "create", label, "--color", "ededed", "--description", "Used by the software factory"],
                            cwd=repo, capture_output=True, text=True)
@@ -104,8 +112,9 @@ def readiness(repo, conf):
     package = json.loads((repo / "package.json").read_text()) if (repo / "package.json").exists() else {}
     tests = "test" in package.get("scripts", {}) or any((repo / p).exists() for p in ("tests", "test", "pytest.ini", "go.mod", "Cargo.toml"))
     template = (TEMPLATES / "checks.sh").read_text() == (conf / "checks.sh").read_text()
-    have = repo_labels(repo)
-    missing = sorted(set(config.get("labels", {}).values()) - (have or set()))
+    wanted = set(config.get("labels", {}).values())
+    have = repo_labels(repo, wanted)
+    missing = sorted(wanted - (have or set()))
     rows = [
         (works([*GH, "api", "user"]), "GitHub CLI signed in", "set GH_TOKEN to the project's fine-grained token"),
         (works([*GH, "api", "repos/{owner}/{repo}/actions/runs?per_page=1"]), "token can read CI runs",

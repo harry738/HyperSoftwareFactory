@@ -84,7 +84,7 @@ elif a[:2] == ["pr", "ready"]:
 elif a[:2] == ["pr", "comment"]:
     pr()["comments"].append({"author": {"login": "operator"}, "body": opt("--body"), "createdAt": now})
 elif a[:2] == ["label", "list"]:
-    out([{"name": l["name"]} for l in s.setdefault("labels", [])])
+    out([{"name": l["name"]} for l in s.setdefault("labels", []) if (opt("--search") or "") in l["name"]])
 elif a[:2] == ["label", "create"]:
     if os.environ.get("FAKE_NO_LABELS", ""):  # a token without Issues: write
         sys.exit("HTTP 403: Resource not accessible by personal access token")
