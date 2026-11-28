@@ -73,10 +73,10 @@ export FACTORY_HOME="$HOME/factory-home"
 python factory/bin/factory onboard your-org/project-alpha
 ```
 
-Onboarding creates a private clone and project configuration. Before running:
+Onboarding creates a private clone and project configuration, creates on the repo each label named in `labels` in `config.json` (an existing label is left as it is), and prints a readiness checklist. It shows whether `gh` and the `claude` CLI are signed in (`claude auth status`; a signed-in desktop app does not sign in the CLI, so fix it with `claude auth login`) and which `claude --version` is installed. Its `tests in the repo` row is `yes` for a `test` script in `package.json`, a `tests` or `test` folder, `pytest.ini`, `go.mod` or `Cargo.toml`, or a `test_*.py` or `*_test.py` file that git tracks at any depth (untracked and ignored files do not count). Before running:
 
 1. Implement the project's `checks.sh` under `$FACTORY_HOME/projects/project-alpha/` (the template deliberately fails).
-2. Review `config.json`, protected/sensitive paths, budgets and base branch; keep `unattended_merge: false`. An unattended merge needs the JSON boolean `true`: a missing key or any other value means a person merges, so a project that relied on the old default must set the key explicitly. `model_ladder` lists models best first: when a stage's model is unavailable (usage limit, no access, or a CLI too old for it), the stage moves to the next one down. A project onboarded before the key existed has no fallback until it adds it. `mcp` grants MCP servers stage by stage: each entry gives a `server` definition, a `why` and the `stages` that may use it (for example `builder`). No stage gets any other server, and the readiness checklist lists each grant and its reason.
+2. Review `config.json`, protected/sensitive paths, budgets and base branch; keep `unattended_merge: false`. An unattended merge needs the JSON boolean `true`: a missing key or any other value means a person merges, so a project that relied on the old default must set the key explicitly. `model_ladder` lists models best first: when a stage's model is unavailable (usage limit, no access, or a CLI too old for it), the stage moves to the next one down. A project onboarded before the key existed has no fallback until it adds it. `mcp` grants MCP servers stage by stage: each entry gives a `server` definition, a `why` and the `stages` that may use it (for example `builder`). No stage gets any other server, and the readiness checklist lists each grant and its reason. When `checks.sh` fails, the gate runs it once more; a fail then a pass is a flake, marked `FLAKY: yes` in `checks.md` and logged to `flakes.jsonl` in the jobs folder. `flaky_policy` decides it: `"fail"` (the default, and any value but `"pass"`) fails the gate, `"pass"` passes it. `stage_command_timeout_minutes` (default 30) is the longest one shell command in a stage may run, so a long test suite runs in one command; it is capped at `stage_timeout_minutes` and at `stage_stall_minutes` (default 35). The stall clock sees only the CLI's own events, and the CLI sends none while a command runs, even if the command prints, so a project that raises the command limit raises the stall limit above it too. A project onboarded with the old 20-minute stall limit gets 20-minute commands until it raises that limit.
 3. Provide `AGENTS.md` or `CLAUDE.md` and `CONTEXT.md` in the project. Enable required CI and branch protection.
 4. Keep the factory home and credentials outside public repositories.
 
@@ -87,6 +87,9 @@ python factory/bin/factory run project-alpha 42
 python factory/bin/factory status project-alpha
 # Process the project's queue when ready:
 python factory/bin/factory run project-alpha
+# Answer a job that stopped for a person (retry, feedback, reject, stop; stdin passes through). Pick one:
+python factory/bin/factory job project-alpha retry 42                # a limit stopped it: put it back where it stopped
+python factory/bin/factory job project-alpha feedback 42 < note.md   # or, waiting in needs-human: another round with your note
 ```
 
 Replace 42 with your issue number. Review checks, PR evidence and the operator decision before merging. No packaged pip CLI or production-ready FullAuto is claimed. [Running the central factory](reference/running-the-central-factory.md) covers the full command line, the factory home, `job` commands for one project and asking for another round from a pull request.
@@ -360,7 +363,7 @@ Every stage transition appends one event row. A weekly review reads failures, co
 4. **A bounded round budget.** Each job starts with a budget of review-fix rounds, three by default (`max_rounds` in `factory/config.json`). Operator feedback grants a fresh budget. This stops agent cycles from running forever.
 5. **Secrets stay outside the sandbox.**
 
-The target is to enforce these by the platform (branch protection, token scopes, runner budgets) rather than by agent instructions. The working factory enforces the round budget and the evidence rule in its scripts today. A PR merged outside the factory is recorded as merged without checking the factory's review evidence. Required GitHub reviews and branch protection are separate controls, and they do not verify that evidence.
+The target is to enforce these by the platform (branch protection, token scopes, runner budgets) rather than by agent instructions. The working factory enforces the round budget and the evidence rule in its scripts today. When the factory merges, it pins the commit its merge gate passed: if anything is pushed to the branch after the gate, GitHub refuses the merge and the job goes to a person. A PR merged outside the factory is recorded as merged without checking the factory's review evidence. Required GitHub reviews and branch protection are separate controls, and they do not verify that evidence.
 
 ## Use cases
 

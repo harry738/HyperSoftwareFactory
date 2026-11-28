@@ -30,6 +30,10 @@ How the factory merges a PR: passed to `gh pr merge` as `--<method>`, so `merge`
 
 Whether an approved job may merge without a person. It allows that only when it is the JSON boolean `true`; a missing key or any other value (including `"true"` or `1`) means a person merges. Default: `false`. Read by `factory/bin/job` and `factory/bin/run`.
 
+### `flaky_policy`
+
+What the gate does with a flake: a `checks.sh` run that fails, then passes when the gate runs it once more on the same commit. `"pass"` passes the gate; `"fail"` or any other value fails it. Either way `checks.md` says `FLAKY: yes` and the flake is a row in the project's `flakes.jsonl`. A missing key means `"fail"`. Default: `"fail"`. Read by `factory/bin/gate`.
+
 ### `job_budget_usd`
 
 The cost cap in USD across all of a job's stages. A new job's `budget_usd` is set from it, and `job retry` on a job a limit stopped tops its budget up by this much over what it has spent; `factory/bin/run` stops the job when it reaches its budget. Default: `15`. Read by `factory/bin/job`.
@@ -50,9 +54,13 @@ The turn cap for one stage. Default: `300` (also `run`'s fallback). Read by `fac
 
 The wall-clock limit for one stage, in minutes. Default: `60` (also `run`'s fallback). Read by `factory/bin/run`.
 
+### `stage_command_timeout_minutes`
+
+The longest one shell command in a stage may run, in minutes, so a long test suite can run as one command. `factory/bin/run` passes it to the CLI as `BASH_MAX_TIMEOUT_MS` and `BASH_DEFAULT_TIMEOUT_MS`, over any inherited value, capped at `stage_timeout_minutes` and `stage_stall_minutes`. Default: `30` (also `run`'s fallback). Read by `factory/bin/run`.
+
 ### `stage_stall_minutes`
 
-How long a stage may produce no output before it is stopped, in minutes. Default: `20` (also `run`'s fallback). Read by `factory/bin/run`.
+How long a stage may produce no output before it is stopped, in minutes. The stall clock sees only the CLI's own events, and the CLI sends none while a shell command runs, so keep it above `stage_command_timeout_minutes`. Default: `35` (also `run`'s fallback). Read by `factory/bin/run`.
 
 ### `retry_waits_seconds`
 
