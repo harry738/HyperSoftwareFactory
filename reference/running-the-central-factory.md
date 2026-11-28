@@ -45,7 +45,7 @@ echo "Out of scope for this project." | python factory/bin/job reject <issue>
 
 - `job retry` puts a job that a limit stopped back in the stage it stopped in, with a fresh budget.
 - `job feedback` reads your feedback from standard input and sends a job that waits for a person back to build.
-- `job reject` reads your reason from standard input and moves a job that waits for information or for a person to rejected. It posts the reason on the issue and, if the job has a pull request, closes it and deletes its remote branch. Like any finished job, it then removes the job's worktree and local branch, so unmerged work on the branch is gone.
+- `job reject` reads your reason from standard input and moves a job that waits for information or for a person to rejected. It posts the reason on the issue and, if the job has a pull request, closes it and tries to delete its remote branch. Like any finished job, it then tries to remove the job's worktree and local branch. Each deletion is best effort and most failures are silent, so a branch or worktree can be left behind, and unmerged work on the branch may be lost.
 
 `python factory/bin/job` with no arguments lists every command.
 
