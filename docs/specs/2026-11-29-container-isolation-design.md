@@ -26,10 +26,10 @@ Three things run untrusted content today: agent stages (`claude -p`), `checks.sh
 
 | Container | Runs | Holds | Network |
 |---|---|---|---|
-| `control` | The engine scripts: `factory`, `run`, `job`, `gate`, `route` | The GitHub token, the factory home, the main clone of each project, job records | Egress proxy only |
+| `control` | The engine scripts: `factory`, `run`, `job`, `gate`, `route` | The GitHub token, the factory home, the main clone of each project, job records | Egress proxy, control list |
 | `launcher` | One small script that starts job containers | The Docker socket | None |
 | `egress` | `proxy.py`, as today | The allowlists | Inside and outside |
-| job container, a new one for each stage run | One agent stage, or `checks.sh`, or `setup.sh` | Its own job's working copy and job folder | Egress proxy only |
+| job container, a new one for each stage run | One agent stage, or `checks.sh`, or `setup.sh` | Its own job's working copy and job folder, and the model login | Egress proxy, job list |
 
 `control`, `launcher` and `egress` are long-lived services in `deploy/compose.yaml`. A job container lives for one stage run and is removed when it exits.
 
@@ -46,7 +46,8 @@ A general Docker socket proxy was considered and rejected: such proxies filter b
 - **Image:** the project's image from the central configuration. The default is the factory's base image.
 - **User:** the unprivileged factory user, all capabilities dropped, `no-new-privileges`, read-only root filesystem, a `tmpfs` for `/tmp`.
 - **Mounts:** this job's working copy (read-write for the builder, read-only for reviewers), this job's folder (read-write), this job's Claude session folder (read-write, so a retried stage can resume), and the package caches (read-only, except in a `setup` run). Nothing else. Not the factory home, not the main clone, not another job's files, not the Docker socket.
-- **Network:** an internal network whose only other member is `egress`. No route to the host or to any other container.
+- **Network:** an internal network whose only other member is `egress`. No route to the host or to any other container. Job containers get a shorter allowlist than `control`: the model service and the project's package registries, and not GitHub. The engine does every GitHub call and hands a job its code, so a job has no use for GitHub, and GitHub is the easiest allowed host to carry data out through.
+- **Claude Code settings:** a root-owned managed settings file in the image carries the permission rules a project's own settings cannot override. Stages keep today's flags: only the tools the stage is granted, no project or operator settings for narrowed agents, and no MCP server the project configuration did not grant.
 - **Environment:** an explicit list. Everything else is dropped.
 - **Limits:** CPU, memory and process limits from the central configuration.
 - **Lifetime:** the container is removed on exit, and killed when the caller hangs up, which is how stage time limits and stall kills keep working.
@@ -83,7 +84,21 @@ This is slower, because dependencies install twice. A shared read-only package c
 | Model login | See below | See below |
 | Project secrets | Not in the factory at all | Nobody. Jobs use throwaway test data |
 
-**The model login is an open point.** `claude -p` needs the model credential, and it runs in the job container next to the agent's shell commands. Hard control 1 says agents never hold a secret. Three ways to square this are listed under "Open questions", and the choice depends on what Claude Code documents. Until it is settled, the design assumes the weakest case: the model login is readable inside a job container, and the egress allowlist is what limits where it can be sent.
+**The model login is the one credential a job container has to carry.** `claude -p` needs it, and it runs next to the agent's shell commands. What Claude Code documents:
+
+- A gateway that adds the credential outside the container is documented for API keys. For a subscription login the documentation describes no such arrangement, so that route is closed while the factory runs on a subscription.
+- `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` removes credentials from the environment of the commands, hooks and MCP servers that Claude Code starts. The documentation calls it one layer, and does not say whether it covers the subscription token.
+
+The design therefore does four things and records what is left:
+
+1. The login is passed in the environment only, with the scrub on, so the commands an agent runs do not inherit it.
+2. The job allowlist has no GitHub, which removes the simplest place to send a stolen token.
+3. An isolation check tries to read the login from a spawned command, from the session folder and from the parent process, and reports exactly what it could reach.
+4. The login is a token made for this purpose, which the operator can revoke and replace.
+
+**What is left:** a command running as the same user may still read the login from the Claude Code process itself, and a package registry on the allowlist can still carry data out. Until the first private project runs on trusted sources only (issues the operator wrote), this is the accepted gap. It closes if the factory moves to an API key behind a gateway, or if a gateway for subscription logins is documented.
+
+This needs the operator's decision, because it is an exception to "agents never hold a secret": see Open questions.
 
 ## Central limits
 
@@ -102,6 +117,10 @@ A project setting outside a limit refuses the run and names the setting, as inva
 
 Some projects' checks need a database or another service. The launcher starts each declared service as its own container on a network private to that job, from the central list of permitted service images, with no volume from the host, and removes it with the job. A job never connects to a service that was already running. The dev server that the UI reviewers browse is project code too, and it runs the same way. This is the last slice; until it lands, the gate supports projects whose checks need no extra service.
 
+## Sessions
+
+Claude Code keeps session transcripts as plain text in its configuration folder, and a retried stage resumes from them. Each job gets its own session folder, mounted only into that job's containers, so one job cannot read another's transcripts and resume keeps working across containers.
+
 ## What changes in the engine
 
 One seam: a function that runs a command for a job. In `local` mode it starts a process, as today, and the existing test suite keeps using it with its stand-ins. In `docker` mode it sends the request to the launcher. `run` uses it for agent stages, `gate` for `checks.sh`, and `job` for `setup.sh`.
@@ -116,8 +135,9 @@ The other changes are the ones described above: a clone per job instead of a wor
 2. The Docker socket is absent.
 3. The factory home, the main clone and another job's folder are not visible.
 4. The root filesystem is read-only.
-5. A host outside the allowlist cannot be reached, by name or by address.
+5. A host outside the job allowlist cannot be reached, by name or by address. GitHub is one of them.
 6. The Docker host and other containers on the engine cannot be reached.
+7. The model login is not in a spawned command's environment and not in a file. The check also reports whether it is readable from the Claude Code process, which is the known gap.
 
 Engine tests cover the launcher's request handling with a stand-in for Docker: a request cannot name a mount, an image outside the central list is refused, and hanging up kills the job. One integration test runs where Docker is available and executes the six checks above for real.
 
@@ -129,12 +149,12 @@ Each slice is one issue and one PR, in this order. The factory builds them on it
 |---|---|---|
 | 1 | The run-a-command seam, `local` mode only | The existing suite passes with every stage, check and setup going through the seam |
 | 2 | The launcher service and `docker` mode for agent stages | An agent stage runs in a job container; isolation checks 1 to 4 pass |
-| 3 | Job network through `egress` only | Isolation checks 5 and 6 pass |
+| 3 | Job network through `egress` only, with separate allowlists for `control` and for jobs | Isolation checks 5 and 6 pass |
 | 4 | `setup.sh` and the builder's `checks.sh` in job containers | No project code runs in `control` during a build |
 | 5 | A clone per job, and commits imported as bundles | The engine runs no git command inside a job-writable repository |
 | 6 | The gate in a fresh container from a clean checkout | A builder that tampers with its dependencies still fails the gate |
 | 7 | Central `containers` limits and per-job resource limits | A project setting above a limit refuses the run |
-| 8 | The model login decision, implemented | Hard control 1 holds for the model login, or the residual risk is recorded |
+| 8 | Model login handling: scrub on, managed settings in the image, the login check | Isolation check 7 passes and the gap it reports is in the control register |
 | 9 | Test services | A project whose checks need a database passes the gate |
 | 10 | Run the factory's own jobs from Docker; retire the Windows loop and patches (E6.3) | Real jobs on the factory's own repo complete from containers |
 
@@ -149,9 +169,6 @@ Slices 1 to 6 are the minimum before any private project runs.
 
 ## Open questions
 
-1. **The model login.** Options, to be chosen from documented behaviour:
-   a. A gateway in front of the model service that adds the credential, so the job container holds none.
-   b. A documented Claude Code setting that hides the credential from the commands it spawns.
-   c. Accept that the login is readable in the job container, keep the allowlist tight, and record the residual risk in the control register.
+1. **The model login exception.** The operator decides between two options. Keep the subscription and accept the gap described under Secrets, with hard control 1 reworded to "agents never hold the GitHub token or a project secret; the model login is limited as the design describes". Or use an API key behind a gateway for job containers, which closes the gap and is billed per use.
 2. **Image updates.** Who rebuilds a project's image when its CI environment changes, and how the factory notices drift from CI.
 3. **Docker Desktop specifics.** Whether mounting the Docker socket into `launcher` and volume subpath mounts behave on Docker Desktop for Windows as they do on Linux. To be checked in slice 2.
