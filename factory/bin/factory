@@ -61,6 +61,10 @@ def onboard(source, name):
         die(f'project name "{name}" is not a plain folder name: use ASCII letters, digits, ".", "_" and "-", '
             'start with a letter or digit, and do not end with "."')
     conf, repo = HOME / "projects" / name, HOME / "work" / name / "repo"
+    if (conf / "config.json").exists():  # ponytail: exact text, so a URL and its owner/repo count as different
+        held = json.loads((conf / "config.json").read_text())
+        if "repo" in held and held["repo"] != source:
+            die(f'project "{name}" is already onboarded from {held["repo"]}, not {source}: pick another --name')
     if not repo.exists():
         repo.parent.mkdir(parents=True, exist_ok=True)
         by_git = "://" in source or source.startswith("git@") or Path(source).exists()
