@@ -1296,7 +1296,7 @@ def run_with_a_ci_wait(n, **fakes):
 
 
 def test_a_base_that_moves_during_the_ci_wait_is_merged_in_before_the_merge():
-    j, pr = run_with_a_ci_wait(60, FAKE_BASE_MOVES="first", FAKE_CI_HEADS="1", FAKE_MERGE_BASE="1")
+    j, pr = run_with_a_ci_wait(63, FAKE_BASE_MOVES="first", FAKE_CI_HEADS="1", FAKE_MERGE_BASE="1")
     assert j["stage"] == "merged", j
     heads = pr["ci_heads"]
     assert len(heads) == 2, heads  # one more sync, gate and CI cycle for the one move
