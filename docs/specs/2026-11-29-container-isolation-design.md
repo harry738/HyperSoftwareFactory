@@ -98,7 +98,7 @@ The design therefore does four things and records what is left:
 
 **What is left:** a command running as the same user may still read the login from the Claude Code process itself, and a package registry on the allowlist can still carry data out. Until the first private project runs on trusted sources only (issues the operator wrote), this is the accepted gap. It closes if the factory moves to an API key behind a gateway, or if a gateway for subscription logins is documented.
 
-This needs the operator's decision, because it is an exception to "agents never hold a secret": see Open questions.
+**Decided by the operator, 2026-11-29:** keep the subscription and accept this gap. Hard control 1 now reads: agents never hold the GitHub token or a project secret, and the model login is limited as this design describes. The alternative, an API key behind a gateway for job containers, closes the gap and is billed per use; it stays available without a redesign.
 
 ## Central limits
 
@@ -169,6 +169,5 @@ Slices 1 to 6 are the minimum before any private project runs.
 
 ## Open questions
 
-1. **The model login exception.** The operator decides between two options. Keep the subscription and accept the gap described under Secrets, with hard control 1 reworded to "agents never hold the GitHub token or a project secret; the model login is limited as the design describes". Or use an API key behind a gateway for job containers, which closes the gap and is billed per use.
-2. **Image updates.** Who rebuilds a project's image when its CI environment changes, and how the factory notices drift from CI.
-3. **Docker Desktop specifics.** Whether mounting the Docker socket into `launcher` and volume subpath mounts behave on Docker Desktop for Windows as they do on Linux. To be checked in slice 2.
+1. **Image updates.** Who rebuilds a project's image when its CI environment changes, and how the factory notices drift from CI.
+2. **Docker Desktop specifics.** Whether mounting the Docker socket into `launcher` and volume subpath mounts behave on Docker Desktop for Windows as they do on Linux. To be checked in slice 2.
