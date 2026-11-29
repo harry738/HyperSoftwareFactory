@@ -14,7 +14,7 @@ One factory that takes signals (issues, bugs, requirements, market changes) to d
 
 The rest of this file is the delivery roadmap. This section is the product roadmap: who the factory is for, what each release gives them and what is not pursued. It changes by a reviewed PR, like the rest of the file.
 
-- **Who it is for.** The operator's own projects (decision 8). The repo is public and MIT-licensed so that others can read it, fork it and host it themselves. No community support, hosted service or multi-tenant use is promised.
+- **Who it is for.** The operator's own projects (decision 8). The repo is public, with the engine under GPLv3 and the rest under MIT, so that others can read it, fork it and host it themselves. No community support, hosted service or multi-tenant use is promised.
 - **What it promises.** Verified changes before fast ones: build with agents, verify with evidence. Gates, evidence and a fail-closed merge come before throughput.
 - **How success is measured.** The North Star in [Measurement and policy decisions](#measurement-and-policy-decisions).
 - **What is not pursued.** The [non-goals](#non-goals) and the items not adopted in decision 8.
