@@ -72,7 +72,9 @@ elif a[:2] == ["issue", "edit"]:
     i = issue()
     i["labels"] = sorted((set(i["labels"]) | set((opt("--add-label") or "").split(","))) - set((opt("--remove-label") or "").split(",")) - {""})
 elif a[:2] == ["pr", "list"]:
-    out([{"number": p["number"], "url": p["url"]} for p in s["prs"] if p["head"] == opt("--head") and p["state"] == "OPEN"])
+    if not opt("--head") and os.environ.get("FAKE_PR_LIST_FAIL"):
+        sys.exit("HTTP 502: Bad Gateway")
+    out([{"number": p["number"], "url": p["url"]} for p in s["prs"] if opt("--head") in {None, p["head"]} and p["state"] == "OPEN"])
 elif a[:2] == ["pr", "create"]:
     n = 10 + len(s["prs"])
     s["prs"].append({"number": n, "url": "https://example.test/pull/%d" % n, "head": opt("--head"), "title": opt("--title"),
@@ -87,6 +89,8 @@ elif a[:2] == ["pr", "checks"]:
     if os.environ.get("FAKE_CHECKS"):  # they stay on the PR until a re-run, as on GitHub
         pr()["checks"] = json.loads(os.environ["FAKE_CHECKS"])
         path.write_text(json.dumps(s, indent=1))
+    if pr().get("checks") == "error":
+        sys.exit("HTTP 502: Bad Gateway")
     checks = pr().get("checks", [])
     out(checks)
     if "--watch" in a and any(c["bucket"] == "fail" for c in checks):
@@ -198,7 +202,7 @@ JOBS = HOME / "work" / "demo" / "jobs"
 
 def env(**extra):
     # UTF-8 mode on, so proc.setup() starts each engine script once rather than twice on Windows.
-    return {**os.environ, "PYTHONUTF8": "1", "FACTORY_HOME": str(HOME), "GH_TOKEN": "secret", "FAKE_FAIL": "", "FAKE_UNAVAILABLE": "", "FAKE_STALL": "", "FAKE_FLAKY": "", "FAKE_INTAKE": "", "FAKE_TOUCH": "", "FAKE_SILENT": "", "FAKE_EDIT": "", "FAKE_SPEC": "", "FAKE_CHECKS": "", "FAKE_MERGEABLE": "", "FAKE_HEAD_MOVED": "", "FAKE_GATE_FAIL": "",
+    return {**os.environ, "PYTHONUTF8": "1", "FACTORY_HOME": str(HOME), "GH_TOKEN": "secret", "FAKE_FAIL": "", "FAKE_UNAVAILABLE": "", "FAKE_STALL": "", "FAKE_FLAKY": "", "FAKE_INTAKE": "", "FAKE_TOUCH": "", "FAKE_SILENT": "", "FAKE_EDIT": "", "FAKE_SPEC": "", "FAKE_CHECKS": "", "FAKE_MERGEABLE": "", "FAKE_HEAD_MOVED": "", "FAKE_GATE_FAIL": "", "FAKE_PR_LIST_FAIL": "",
             "FACTORY_GH": f"{PY} {(TMP / 'fake_gh.py').as_posix()}", "FACTORY_CLAUDE": f"{PY} {(TMP / 'fake_claude.py').as_posix()}", **extra}
 
 
@@ -567,6 +571,101 @@ def test_an_unattended_merge_stops_the_run_when_ci_never_starts():
     finally:
         config(unattended_merge=False)
     assert res.returncode == 0 and job(14)["stage"] == "merged", res.stdout + res.stderr
+
+
+TESTS_FAIL = [{"name": "tests", "bucket": "fail", "link": "https://example.test/run/2"}]
+STOPPED = JOBS / "stopped-checks.json"
+
+
+def checks_on(numbers, checks, sha=None):
+    """Set the checks of these PRs, and their head commit when sha is given."""
+    def change(s):
+        for p in s["prs"]:
+            if p["number"] in numbers:
+                p.update(checks=checks, **({"headRefOid": sha} if sha else {}))
+    gh_state(change)
+
+
+def other_pr():
+    """An open PR that isn't a factory job's."""
+    def add(s):
+        n = 10 + len(s["prs"])
+        s["prs"].append({"number": n, "url": "https://example.test/pull/%d" % n, "head": f"someone/fix-{n}", "title": "A fix",
+                         "body": "", "isDraft": False, "state": "OPEN", "comments": []})
+    return gh_state(add)["prs"][-1]["number"]
+
+
+def feedbacks(n):
+    return len(list(folder(n).glob("feedback-*.md")))
+
+
+def test_a_check_failing_on_three_open_prs_stops_the_line():
+    other, mine = other_pr(), [job(3)["pr"], job(4)["pr"]]
+    before = {n: (job(n)["round"], feedbacks(n)) for n in (3, 4)}
+    assert all(job(n)["stage"] == "needs-human" and job(n)["round"] < job(n)["round_limit"] for n in (3, 4))
+    checks_on([other, *mine], TESTS_FAIL, sha="line-1")
+    outs = []
+    for _ in range(2):
+        res = factory("run", "demo")
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert {n: (job(n)["round"], feedbacks(n)) for n in (3, 4)} == before, "no round while the line is stopped"
+        assert not any(job(n).get("ci_feedback_sha") for n in (3, 4))
+        outs.append(res.stdout)
+    stopped = [line for line in outs[0].splitlines() if "line stopped" in line]
+    assert len(stopped) == 1 and "tests" in stopped[0] and all(f"#{n}" in stopped[0] for n in (other, *mine)), outs[0]
+    assert "line stopped" not in outs[1], outs[1]
+    checks_on([other], [])  # the fix lands elsewhere: two PRs is not the line
+    res = factory("run", "demo")
+    assert res.returncode == 0 and "line cleared: tests" in res.stdout, res.stdout + res.stderr
+    for n in (3, 4):
+        j = job(n)
+        assert j["round"] == before[n][0] + 1 <= j["round_limit"] and feedbacks(n) == before[n][1] + 1, j
+        assert "- tests:" in (folder(n) / f"feedback-{feedbacks(n)}.md").read_text()
+    checks_on(mine, [])
+
+
+def test_a_stopped_check_is_told_again_after_the_line_fully_clears():
+    other, mine = other_pr(), [job(8)["pr"], job(9)["pr"]]
+    checks_on([other, *mine], TESTS_FAIL, sha="line-2")
+    res = factory("run", "demo")
+    assert res.returncode == 0 and "line stopped: tests" in res.stdout, res.stdout + res.stderr
+    assert json.loads(STOPPED.read_text()) == {"tests": sorted([other, *mine])}
+    # A failed check that didn't stop the line still starts a round, which names only that check.
+    before = job(8)["round"], feedbacks(8)
+    checks_on([mine[0]], [*TESTS_FAIL, {"name": "lint", "bucket": "fail", "link": "https://example.test/run/3"}], sha="line-3")
+    res = factory("run", "demo")
+    assert res.returncode == 0 and (job(8)["round"], feedbacks(8)) == (before[0] + 1, before[1] + 1), res.stdout + res.stderr
+    feedback = (folder(8) / f"feedback-{feedbacks(8)}.md").read_text()
+    assert "- lint:" in feedback and "- tests:" not in feedback, feedback
+    checks_on([other, *mine], [])
+    res = factory("run", "demo")
+    assert res.returncode == 0 and "line cleared: tests" in res.stdout, res.stdout + res.stderr
+    assert "tests" not in (json.loads(STOPPED.read_text()) if STOPPED.exists() else {})
+    before = {n: (job(n)["round"], feedbacks(n)) for n in (8, 9)}
+    checks_on([other, *mine], TESTS_FAIL, sha="line-4")
+    res = factory("run", "demo")
+    assert res.returncode == 0 and "line stopped: tests" in res.stdout, res.stdout + res.stderr
+    assert {n: (job(n)["round"], feedbacks(n)) for n in (8, 9)} == before, "no round while the line is stopped"
+    checks_on([other, *mine], [])
+    res = factory("run", "demo")
+    assert res.returncode == 0 and "line cleared: tests" in res.stdout and not STOPPED.exists(), res.stdout + res.stderr
+
+
+def test_a_line_count_that_cannot_read_the_prs_starts_the_round_as_today():
+    pr, before = job(10)["pr"], job(10)["round"]
+    checks_on([pr], TESTS_FAIL, sha="line-5")
+    res = factory("run", "demo", FAKE_PR_LIST_FAIL="1")
+    assert res.returncode == 0 and job(10)["round"] == before + 1, res.stdout + res.stderr
+    assert "`gh pr list" in res.stdout and not STOPPED.exists(), res.stdout + res.stderr
+    other, unreadable = other_pr(), job(11)["pr"]
+    checks_on([other], TESTS_FAIL)
+    checks_on([unreadable], "error")
+    checks_on([pr], TESTS_FAIL, sha="line-6")
+    res = factory("run", "demo")
+    j = job(10)
+    assert res.returncode == 0 and j["round"] == before + 2 <= j["round_limit"], res.stdout + res.stderr
+    assert f"PR #{unreadable}" in res.stdout and not STOPPED.exists(), res.stdout + res.stderr
+    checks_on([pr, other, unreadable], [])
 
 
 def test_a_waiting_pr_that_conflicts_gets_one_merge_main_round():
