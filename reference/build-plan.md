@@ -155,7 +155,7 @@ field named.
 | A private factory home | A small private repo holds the real project registry and each project's `checks.sh`, `setup.sh` and path rules. This public repo holds the engine and examples only. Secrets are in neither. |
 | Project config stays out of the project | The builder cannot change the checks or rules it is judged by, because they are not in its worktree. |
 | What a project repo does hold | Its own `AGENTS.md`, a `CONTEXT.md` (what the product is, its hard rules), a learnings file and a competitor list. All four are protected paths: agents read them, and they change only through a reviewed PR. |
-| Interface | A command line (`factory onboard`, `factory run`, `factory status`, `factory check`, `factory job`) and the dashboard page. The dashboard is also the web console: served from the container and reachable from the operator's other devices through a private tunnel (E6.4). A web app for onboarding is a later feature. |
+| Interface | A command line (`factory onboard`, `factory run`, `factory loop`, `factory status`, `factory check`, `factory job`) and the dashboard page. The dashboard is also the web console: served from the container and reachable from the operator's other devices through a private tunnel (E6.4). A web app for onboarding is a later feature. |
 | Own projects only | Generality is added when a second project forces it. |
 | Our own engine | Kept under GPLv3 in `factory/`. Designs are borrowed from other projects; whole tools are adopted only for components such as the sandbox. |
 
@@ -248,7 +248,7 @@ Already done in this repo: the per-worktree checks lock, a re-runnable `job adva
 | **E5** | **Throughput** | |
 | E5.1 | `concurrency` 2, then 3, starting with jobs on disjoint packages | Open |
 | E5.2 | Daily USD budget per project | Done: `daily_budget_usd` in `config.json` (UTC days, 50 in the template). When today's spend across the project's jobs reaches it, `run` ends before the next stage and every job stays where it is for the next run |
-| E5.3 | A scheduled run | Open |
+| E5.3 | A scheduled run | A first slice exists: `factory loop <project> --every <seconds>` runs the queue on an interval, one run at a time in one process on one host, until `work/<project>/stop` exists. Still open: schedule windows (R3.2), Hermes starting the loop (F2) and running it as a service (E6). R3.1's durable scheduler may replace the loop. |
 | E5.4 | After a merge, the engine re-checks the project's open factory PRs for conflicts and starts a merge-main round for each | Done: at the start of a run and after each merge, a waiting job whose PR conflicts gets a round that merges the base, once per commit and inside the round budget (`job merge-main`). A person's pending PR comment goes first, a job a limit or safety check stopped is left alone, and a job that was waiting for a person is never then merged unattended |
 | E5.5 | A review round can be abandoned when the base moves: if the PR becomes conflicting during review, the job goes straight back to `build` for a merge-main round. Today `job` refuses to leave `review` until every reviewer has reported, so stale reviews must finish first. Also note for E5.1: on one machine, parallel builders and gates slow each other enough to time tests out | Done: `run` checks before the reviewers start and again before using their verdicts; a conflicting PR goes back to `build` for the merge-main round |
 | **E6** | **The container** | |

@@ -8,6 +8,7 @@ minutes on Windows; the runner prints the seconds per test and in total.
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -1144,6 +1145,52 @@ def test_check_prints_the_readiness_checklist_and_changes_nothing():
         assert res.returncode != 0 and "no project 'nope'" in res.stderr and not res.stdout, res.stdout + res.stderr
     finally:
         gh_state(lambda s: s["labels"].append(gone))
+
+
+def test_the_loop_runs_until_the_stop_file_appears():
+    label(60)
+    stop, log = HOME / "work" / "demo" / "stop", TMP / "loop.log"
+    with open(log, "w") as f:
+        loop = subprocess.Popen([sys.executable, str(BIN / "factory"), "loop", "demo", "--every", "3"],
+                                env=env(FAKE_FAIL="builder"), stdout=f, stderr=subprocess.STDOUT)
+    try:
+        deadline = time.monotonic() + 300
+        while "loop: run 2 ended" not in log.read_text():
+            assert loop.poll() is None and time.monotonic() < deadline, "no second run:\n" + log.read_text()
+            time.sleep(0.2)
+        stop.touch()
+        try:
+            code = loop.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            raise AssertionError("the loop did not stop:\n" + log.read_text())
+        out = log.read_text()
+        lines = out.splitlines()
+        assert code == 0, out
+        ended = next(l for l in lines if l.startswith("loop: run 1 ended "))
+        started = next(l for l in lines if l.startswith("loop: run 2 started "))
+        assert ended.endswith(", exit 1") and "loop: stop file found, stopping" in lines, out
+        assert not any(l.startswith("loop: run 3 started") for l in lines), out
+        times = [ended.removeprefix("loop: run 1 ended ").removesuffix(", exit 1"), started.removeprefix("loop: run 2 started ")]
+        assert all(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", t) for t in times), times
+        first, second = (datetime.strptime(t, "%Y-%m-%dT%H:%M:%SZ") for t in times)
+        assert (second - first).total_seconds() >= 3, times
+        assert stop.exists() and job_for_issue(60)["stage"] == "build", job_for_issue(60)
+        res = factory("loop", "demo", "--every", "3")  # a stop file already there: no run at all
+        assert res.returncode == 0 and "loop: stop file found, stopping" in res.stdout, res.stdout + res.stderr
+        assert "loop: run 1 started" not in res.stdout and stop.exists(), res.stdout
+        for bad in (["--every", "0"], ["--every", "1.5"], []):
+            res = factory("loop", "demo", *bad)
+            assert res.returncode != 0, (bad, res.stdout + res.stderr)
+        res = factory("loop", "nope", "--every", "3")
+        assert res.returncode != 0 and "no project 'nope'" in res.stderr, res.stdout + res.stderr
+    finally:
+        if loop.poll() is None:
+            loop.kill()
+            loop.wait()
+        stop.unlink(missing_ok=True)
+    res = factory("run", "demo")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert job_for_issue(60)["stage"] == "needs-human", job_for_issue(60)
 
 
 def test_status_lists_every_job():
