@@ -3,6 +3,8 @@
 
   factory onboard <owner/repo | git URL | path> [--name <project>]   register a project and clone it
   factory run <project> [<issue>]                                    work the project's queue, or one issue
+  factory loop <project> --every <seconds>                           run the queue every <seconds> until
+                                                                     work/<project>/stop exists
   factory status [<project>]                                         jobs by stage, cost and time
   factory check <project> [--json]                                   the readiness checklist again, from the clone and
                                                                      config folder; clones and writes nothing. --json
@@ -22,6 +24,8 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
+from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from pathlib import Path
 from urllib.parse import quote
@@ -61,6 +65,10 @@ def onboard(source, name):
         die(f'project name "{name}" is not a plain folder name: use ASCII letters, digits, ".", "_" and "-", '
             'start with a letter or digit, and do not end with "."')
     conf, repo = HOME / "projects" / name, HOME / "work" / name / "repo"
+    if (conf / "config.json").exists():  # ponytail: exact text, so a URL and its owner/repo count as different
+        held = json.loads((conf / "config.json").read_text())
+        if "repo" in held and held["repo"] != source:
+            die(f'project "{name}" is already onboarded from {held["repo"]}, not {source}: pick another --name')
     if not repo.exists():
         repo.parent.mkdir(parents=True, exist_ok=True)
         by_git = "://" in source or source.startswith("git@") or Path(source).exists()
@@ -202,11 +210,40 @@ def check(name, as_json):
         readiness(repo, conf)
 
 
+def loop(name, every):
+    """Run the queue, wait `every` seconds after it ends, and repeat until work/<name>/stop exists.
+    The stop file is only read between runs: a run in progress is never interrupted."""
+    if name not in projects():
+        die(f"no project {name!r} in {HOME / 'projects'}; onboard it first")
+    stop = HOME / "work" / name / "stop"
+
+    def say(line):
+        print(f"loop: {line}", flush=True)
+
+    def utc():
+        return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    n = 1
+    while not stop.exists():
+        say(f"run {n} started {utc()}")
+        code = in_project(name, "run")
+        say(f"run {n} ended {utc()}, exit {code}")
+        until = time.monotonic() + every
+        while (left := until - time.monotonic()) > 0:
+            if stop.exists():
+                break
+            time.sleep(min(1, left))
+        n += 1
+    say("stop file found, stopping")
+
+
 def main(argv):
     if len(argv) >= 2 and argv[0] == "onboard" and (len(argv) == 2 or (len(argv) == 4 and argv[2] == "--name")):
         onboard(argv[1], argv[3] if len(argv) == 4 else None)
     elif argv[:1] == ["run"] and len(argv) in {2, 3} and (len(argv) == 2 or argv[2].isdigit()):
         sys.exit(in_project(argv[1], "run", *argv[2:]))
+    elif argv[:1] == ["loop"] and len(argv) == 4 and argv[2] == "--every" and re.fullmatch(r"[0-9]+", argv[3]) and int(argv[3]) > 0:
+        loop(argv[1], int(argv[3]))
     elif argv[:1] == ["job"] and len(argv) >= 3:
         sys.exit(in_project(argv[1], "job", *argv[2:]))  # stdin is inherited, so feedback and reasons pass through
     elif argv[:1] == ["check"] and (len(argv) == 2 or argv[2:] == ["--json"]):

@@ -17,6 +17,7 @@ Usage:
   job retry <job>                put a stopped job back in the stage it stopped in, with a fresh budget
   job pr-feedback <job>          start the next round from a `/factory` PR comment, a changes-requested review or failed CI
   job merge-main <job>           a PR that conflicts with the base: start a round that merges it
+  job line                       recount the checks that stopped the line and clear the ones that recovered
   job agents <job> <json>        record the routed agent set (called by factory/bin/route)
   job sync <job>                 refresh reviews, gate and cost from the job's files
   job serve <job>                start the review dev server if it isn't running (when resuming a review)
@@ -1009,6 +1010,81 @@ def pr_checks(job):
     return found if isinstance(found, list) else []
 
 
+def checks_of(number):
+    """One PR's checks, or None when `gh` can't read them."""
+    res = run([*GH, "pr", "checks", str(number), "--json", "name,bucket,link"], check=False)
+    found = json_or_none(res.stdout)
+    return found if res.returncode == 0 and isinstance(found, list) else None
+
+
+STOP_LINE_AT = 3  # ponytail: a fixed count of open PRs; R1.7's PR policy replaces it
+STOPPED = JOBS / "stopped-checks.json"  # check name -> the open PRs it failed on when it stopped the line
+
+
+def failing_prs(names):
+    """For each check name, the sorted open PRs whose `fail` bucket holds it. None when the PRs can't be listed."""
+    # ponytail: counts at most the first 200 open PRs
+    res = run([*GH, "pr", "list", "--state", "open", "--limit", "200", "--json", "number"], check=False)
+    prs = json_or_none(res.stdout)
+    if res.returncode != 0 or not isinstance(prs, list):
+        print("could not count the open PRs that fail a check: `gh pr list --state open` failed", file=sys.stderr)
+        return None
+    found = {name: [] for name in names}
+    for p in prs:
+        checks = checks_of(p["number"])
+        if checks is None:
+            print(f"could not read the checks of PR #{p['number']}; counted as not failing", file=sys.stderr)
+            continue
+        for name in {c["name"] for c in checks if c["bucket"] == "fail"} & found.keys():
+            found[name].append(p["number"])
+    return {name: sorted(numbers) for name, numbers in found.items()}
+
+
+def stopped_checks():
+    return json.loads(STOPPED.read_text()) if STOPPED.exists() else {}
+
+
+def save_stopped(stopped):
+    if not stopped:
+        return STOPPED.unlink(missing_ok=True)
+    tmp = STOPPED.with_suffix(".tmp")
+    tmp.write_text(json.dumps(stopped, indent=2) + "\n")
+    tmp.replace(STOPPED)
+
+
+def stop_the_line(failed):
+    """Record the failed checks that fail on STOP_LINE_AT or more open PRs and drop the ones that no longer do.
+    Returns the failed checks that didn't stop the line, and the `line stopped` lines to print."""
+    counts = failing_prs(sorted({c["name"] for c in failed}))
+    if counts is None:  # no count, so the round starts as it always has
+        return failed, []
+    stopped, said = stopped_checks(), []
+    for name, numbers in counts.items():
+        if len(numbers) < STOP_LINE_AT:
+            stopped.pop(name, None)
+        elif name not in stopped:
+            stopped[name] = numbers
+            said.append(f"line stopped: {name} fails on " + ", ".join(f"#{n}" for n in numbers))
+    save_stopped(stopped)
+    return [c for c in failed if len(counts[c["name"]]) < STOP_LINE_AT], said
+
+
+def cmd_line():
+    """Recount every check that stopped the line, and clear the ones that now fail on fewer open PRs."""
+    stopped = stopped_checks()
+    if not stopped:
+        return print("line: nothing")
+    counts = failing_prs(sorted(stopped))
+    if counts is None:  # the warning is the output, so `run` shows it
+        return
+    cleared = [name for name in stopped if len(counts[name]) < STOP_LINE_AT]
+    save_stopped({name: numbers for name, numbers in stopped.items() if name not in cleared})
+    for name in cleared:
+        print(f"line cleared: {name}")
+    if not cleared:
+        print("line: nothing")
+
+
 def json_or_none(text):
     """What `gh` printed, or None when it printed an error instead."""
     try:
@@ -1117,7 +1193,8 @@ def cmd_retry(job):
 def cmd_pr_feedback(job):
     """A waiting job's PR may carry its next round. A person asks for one with a comment or
     review that starts with `/factory`, or a changes-requested review; a failed CI check asks
-    for one too, inside the round budget and once per pushed commit. Prints `nothing` otherwise."""
+    for one too, inside the round budget and once per pushed commit, unless the check fails on
+    STOP_LINE_AT or more open PRs: that stops the line, and no round starts for it. Prints `nothing` otherwise."""
     if job["stage"] != "needs-human" or not job["pr"] or job.get("stopped_in") in {"intake", "spec"}:
         return print(f"{job['id']}: nothing")
     trusted, since = {operator(), *CONFIG.get("trusted_logins", [])}, job["ended"]
@@ -1140,6 +1217,13 @@ def cmd_pr_feedback(job):
         if never_started(checks):  # not the change's fault, so no build round
             return print(f"{job['id']}: " + CI_NOT_STARTED.format(pr=job["pr"], id=job["id"]).split(" Fix")[0])
         if failed:
+            failed, said = stop_the_line(failed)
+            if said:
+                print("\n".join(said))
+            if not failed:  # every failed check stopped the line, so no round
+                if not said:
+                    print(f"{job['id']}: nothing")
+                return
             job["ci_feedback_sha"] = pr["headRefOid"]
             return cmd_feedback(job, "CI failed on the pull request. Fix the cause, not the check.\n\n"
                                 + "\n".join(f"- {c['name']}: {c['link']}" for c in failed),
@@ -1247,6 +1331,8 @@ def main(argv):
             cmd_retry(resolve(args[0]))
         elif cmd == "merge-main" and len(args) == 1:
             cmd_merge_main(resolve(args[0]))
+        elif cmd == "line" and not args:
+            cmd_line()
         elif cmd == "pr-feedback" and len(args) == 1:
             cmd_pr_feedback(resolve(args[0]))
         elif cmd == "agents" and len(args) == 2:

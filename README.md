@@ -88,6 +88,9 @@ python factory/bin/factory status project-alpha
 python factory/bin/factory check project-alpha   # the readiness checklist again; --json for the rows
 # Process the project's queue when ready:
 python factory/bin/factory run project-alpha
+# Or work it every 600 seconds until a stop file appears:
+python factory/bin/factory loop project-alpha --every 600
+touch "$FACTORY_HOME/work/project-alpha/stop"   # stop the loop after its current run
 # Answer a job that stopped for a person (retry, feedback, reject, stop; stdin passes through). Pick one:
 python factory/bin/factory job project-alpha retry 42                # a limit stopped it: put it back where it stopped
 python factory/bin/factory job project-alpha feedback 42 < note.md   # or, waiting in needs-human: another round with your note
@@ -95,7 +98,7 @@ python factory/bin/factory job project-alpha feedback 42 < note.md   # or, waiti
 
 The scripts in `factory/bin/` other than `factory` need both `FACTORY_HOME` and `FACTORY_PROJECT`, which `factory run` and `factory job` set for them; without both, a script stops and says how to set them.
 
-Replace 42 with your issue number. Review checks, PR evidence and the operator decision before merging. No packaged pip CLI or production-ready FullAuto is claimed. [Running the central factory](reference/running-the-central-factory.md) covers the full command line, the factory home, `job` commands for one project and asking for another round from a pull request.
+Replace 42 with your issue number. The loop waits 600 seconds after each run ends, then starts the next. The stop file, `$FACTORY_HOME/work/project-alpha/stop`, takes effect only after the current run exits. The loop does not delete it, so remove it before you start the loop again. To stop a hung run, create the stop file, then end the `run` process (or press Ctrl+C in the loop's terminal). The job stays in the stage it last recorded, as after a failed stage, and the next run resumes it. Review checks, PR evidence and the operator decision before merging. No packaged pip CLI or production-ready FullAuto is claimed. [Running the central factory](reference/running-the-central-factory.md) covers the full command line, the factory home, `job` commands for one project and asking for another round from a pull request.
 
 ### Control room
 
@@ -157,7 +160,7 @@ flowchart TD
     class F blocked
 ```
 
-The deterministic runner owns orchestration; `factory/bin/job` is the state writer. The engine performs GitHub operations, and agent stages run without GitHub tokens in their stage environment. Checks and reviewer-requested changes trigger bounded rework (three rounds by default). A reviewer verdict cannot override required CI or protected paths. The default supervised posture requires operator approval.
+The deterministic runner owns orchestration; `factory/bin/job` is the state writer. The engine performs GitHub operations, and agent stages run without GitHub tokens in their stage environment. Checks and reviewer-requested changes trigger bounded rework (three rounds by default). A failed check that also fails on three or more open PRs stops the line: it starts no round until fewer PRs fail it, and the run says so once. A reviewer verdict cannot override required CI or protected paths. The default supervised posture requires operator approval.
 
 ### 02 / Central multi-project control plane
 
