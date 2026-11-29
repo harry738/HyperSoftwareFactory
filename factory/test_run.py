@@ -8,6 +8,7 @@ minutes on Windows; the runner prints the seconds per test and in total.
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -21,11 +22,23 @@ HOME = TMP / "home"
 PY = Path(sys.executable).as_posix()
 
 FAKE_GH = r'''
-import json, os, re, sys
+import json, os, re, subprocess, sys
 from datetime import datetime, timezone
 from pathlib import Path
 path = Path(__file__).with_name("gh-state.json")
 s = json.loads(path.read_text())
+origin = lambda *args, **kw: subprocess.run(["git", "--git-dir", str(path.with_name("origin.git")), *args],
+                                            capture_output=True, text=True, **kw)
+def move_base():  # someone pushes a new commit to main, in a file nobody else writes
+    n = s["base_moves"] = s.get("base_moves", 0) + 1
+    e = {**os.environ, "GIT_INDEX_FILE": str(path.with_name("base-index")), "GIT_AUTHOR_NAME": "t",
+         "GIT_AUTHOR_EMAIL": "t@example.test", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.test"}
+    blob = origin("hash-object", "-w", "--stdin", input="moved %d\n" % n, check=True).stdout.strip()
+    origin("read-tree", "main", env=e, check=True)
+    origin("update-index", "--add", "--cacheinfo", "100644,%s,moved-base-%d.txt" % (blob, n), env=e, check=True)
+    tree = origin("write-tree", env=e, check=True).stdout.strip()
+    commit = origin("commit-tree", tree, "-p", "main", "-m", "base moved %d" % n, env=e, check=True).stdout.strip()
+    origin("update-ref", "refs/heads/main", commit, check=True)
 a = sys.argv[1:]
 opt = lambda name: a[a.index(name) + 1] if name in a else None
 issue = lambda: next(i for i in s["issues"] if i["number"] == int(a[2]))
@@ -45,6 +58,8 @@ elif a[:2] == ["run", "rerun"]:
             p["checks"] = []
 elif a[:2] == ["pr", "merge"]:
     pr()["merge_args"] = a[3:]
+    if os.environ.get("FAKE_MERGE_BASE"):  # does what GitHub would merge contain the newest main?
+        pr()["merge_had_base"] = origin("merge-base", "--is-ancestor", "main", "refs/heads/" + pr()["head"]).returncode == 0
     if os.environ.get("FAKE_HEAD_MOVED"):  # someone pushed to the branch after the merge gate passed
         pr()["headRefOid"] = "f" * 40
         path.write_text(json.dumps(s, indent=1))
@@ -73,12 +88,13 @@ elif a[:2] == ["issue", "comment"]:
 elif a[:2] == ["issue", "edit"]:
     i = issue()
     i["labels"] = sorted((set(i["labels"]) | set((opt("--add-label") or "").split(","))) - set((opt("--remove-label") or "").split(",")) - {""})
-elif a[:2] == ["pr", "list"] and "--head" in a:
-    out([{"number": p["number"], "url": p["url"]} for p in s["prs"] if p["head"] == opt("--head") and p["state"] == "OPEN"])
 elif a[:2] == ["pr", "list"]:
-    out([{"number": p["number"], "headRefName": p["head"], "isDraft": p["isDraft"], "isCrossRepository": p.get("isCrossRepository", False),
-          "labels": [{"name": l} for l in p.get("labels", [])], "author": {"login": p.get("author", "operator")}}
-         for p in s["prs"] if p["state"] == "OPEN"])
+    if not opt("--head") and os.environ.get("FAKE_PR_LIST_FAIL"):
+        sys.exit("HTTP 502: Bad Gateway")
+    out([{"number": p["number"], "url": p["url"], "headRefName": p["head"], "isDraft": p.get("isDraft", False),
+          "isCrossRepository": p.get("isCrossRepository", False), "labels": [{"name": l} for l in p.get("labels", [])],
+          "author": {"login": p.get("author", "operator")}}
+         for p in s["prs"] if opt("--head") in {None, p["head"]} and p["state"] == "OPEN"])
 elif a[:2] == ["pr", "edit"]:
     p = pr()
     p["labels"] = sorted(set(p.get("labels", [])) | {opt("--add-label")})
@@ -97,6 +113,17 @@ elif a[:2] == ["pr", "checks"]:
     if os.environ.get("FAKE_CHECKS"):  # they stay on the PR until a re-run, as on GitHub
         pr()["checks"] = json.loads(os.environ["FAKE_CHECKS"])
         path.write_text(json.dumps(s, indent=1))
+    if "--watch" in a:  # the CI wait: the base and the labels can change while it lasts
+        waits = pr()["ci_waits"] = pr().get("ci_waits", 0) + 1
+        if os.environ.get("FAKE_CI_HEADS"):
+            pr().setdefault("ci_heads", []).append(origin("rev-parse", "refs/heads/" + pr()["head"]).stdout.strip())
+        if os.environ.get("FAKE_BASE_MOVES") == "every" or (os.environ.get("FAKE_BASE_MOVES") == "first" and waits == 1):
+            move_base()
+        if os.environ.get("FAKE_CI_LABEL"):
+            i = next(i for i in s["issues"] if i["number"] == int(os.environ["FAKE_CI_LABEL"]))
+            i["labels"] = sorted(set(i["labels"]) | {"human-merge"})
+    if pr().get("checks") == "error":
+        sys.exit("HTTP 502: Bad Gateway")
     checks = pr().get("checks", [])
     out(checks)
     if "--watch" in a and any(c["bucket"] == "fail" for c in checks):
@@ -208,7 +235,8 @@ JOBS = HOME / "work" / "demo" / "jobs"
 
 def env(**extra):
     # UTF-8 mode on, so proc.setup() starts each engine script once rather than twice on Windows.
-    return {**os.environ, "PYTHONUTF8": "1", "FACTORY_HOME": str(HOME), "GH_TOKEN": "secret", "FAKE_FAIL": "", "FAKE_UNAVAILABLE": "", "FAKE_STALL": "", "FAKE_FLAKY": "", "FAKE_INTAKE": "", "FAKE_TOUCH": "", "FAKE_SILENT": "", "FAKE_EDIT": "", "FAKE_SPEC": "", "FAKE_CHECKS": "", "FAKE_MERGEABLE": "", "FAKE_HEAD_MOVED": "", "FAKE_GATE_FAIL": "", "FAKE_GH_FAIL": "",
+    return {**os.environ, "PYTHONUTF8": "1", "FACTORY_HOME": str(HOME), "GH_TOKEN": "secret", "FAKE_FAIL": "", "FAKE_UNAVAILABLE": "", "FAKE_STALL": "", "FAKE_FLAKY": "", "FAKE_INTAKE": "", "FAKE_TOUCH": "", "FAKE_SILENT": "", "FAKE_EDIT": "", "FAKE_SPEC": "", "FAKE_CHECKS": "", "FAKE_MERGEABLE": "", "FAKE_HEAD_MOVED": "", "FAKE_GATE_FAIL": "", "FAKE_GH_FAIL": "", "FAKE_PR_LIST_FAIL": "",
+            "FAKE_BASE_MOVES": "", "FAKE_CI_LABEL": "", "FAKE_CI_HEADS": "", "FAKE_MERGE_BASE": "",
             "FACTORY_GH": f"{PY} {(TMP / 'fake_gh.py').as_posix()}", "FACTORY_CLAUDE": f"{PY} {(TMP / 'fake_claude.py').as_posix()}", **extra}
 
 
@@ -579,6 +607,101 @@ def test_an_unattended_merge_stops_the_run_when_ci_never_starts():
     assert res.returncode == 0 and job(14)["stage"] == "merged", res.stdout + res.stderr
 
 
+TESTS_FAIL = [{"name": "tests", "bucket": "fail", "link": "https://example.test/run/2"}]
+STOPPED = JOBS / "stopped-checks.json"
+
+
+def checks_on(numbers, checks, sha=None):
+    """Set the checks of these PRs, and their head commit when sha is given."""
+    def change(s):
+        for p in s["prs"]:
+            if p["number"] in numbers:
+                p.update(checks=checks, **({"headRefOid": sha} if sha else {}))
+    gh_state(change)
+
+
+def other_pr():
+    """An open PR that isn't a factory job's."""
+    def add(s):
+        n = 10 + len(s["prs"])
+        s["prs"].append({"number": n, "url": "https://example.test/pull/%d" % n, "head": f"someone/fix-{n}", "title": "A fix",
+                         "body": "", "isDraft": False, "state": "OPEN", "comments": []})
+    return gh_state(add)["prs"][-1]["number"]
+
+
+def feedbacks(n):
+    return len(list(folder(n).glob("feedback-*.md")))
+
+
+def test_a_check_failing_on_three_open_prs_stops_the_line():
+    other, mine = other_pr(), [job(3)["pr"], job(4)["pr"]]
+    before = {n: (job(n)["round"], feedbacks(n)) for n in (3, 4)}
+    assert all(job(n)["stage"] == "needs-human" and job(n)["round"] < job(n)["round_limit"] for n in (3, 4))
+    checks_on([other, *mine], TESTS_FAIL, sha="line-1")
+    outs = []
+    for _ in range(2):
+        res = factory("run", "demo")
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert {n: (job(n)["round"], feedbacks(n)) for n in (3, 4)} == before, "no round while the line is stopped"
+        assert not any(job(n).get("ci_feedback_sha") for n in (3, 4))
+        outs.append(res.stdout)
+    stopped = [line for line in outs[0].splitlines() if "line stopped" in line]
+    assert len(stopped) == 1 and "tests" in stopped[0] and all(f"#{n}" in stopped[0] for n in (other, *mine)), outs[0]
+    assert "line stopped" not in outs[1], outs[1]
+    checks_on([other], [])  # the fix lands elsewhere: two PRs is not the line
+    res = factory("run", "demo")
+    assert res.returncode == 0 and "line cleared: tests" in res.stdout, res.stdout + res.stderr
+    for n in (3, 4):
+        j = job(n)
+        assert j["round"] == before[n][0] + 1 <= j["round_limit"] and feedbacks(n) == before[n][1] + 1, j
+        assert "- tests:" in (folder(n) / f"feedback-{feedbacks(n)}.md").read_text()
+    checks_on(mine, [])
+
+
+def test_a_stopped_check_is_told_again_after_the_line_fully_clears():
+    other, mine = other_pr(), [job(8)["pr"], job(9)["pr"]]
+    checks_on([other, *mine], TESTS_FAIL, sha="line-2")
+    res = factory("run", "demo")
+    assert res.returncode == 0 and "line stopped: tests" in res.stdout, res.stdout + res.stderr
+    assert json.loads(STOPPED.read_text()) == {"tests": sorted([other, *mine])}
+    # A failed check that didn't stop the line still starts a round, which names only that check.
+    before = job(8)["round"], feedbacks(8)
+    checks_on([mine[0]], [*TESTS_FAIL, {"name": "lint", "bucket": "fail", "link": "https://example.test/run/3"}], sha="line-3")
+    res = factory("run", "demo")
+    assert res.returncode == 0 and (job(8)["round"], feedbacks(8)) == (before[0] + 1, before[1] + 1), res.stdout + res.stderr
+    feedback = (folder(8) / f"feedback-{feedbacks(8)}.md").read_text()
+    assert "- lint:" in feedback and "- tests:" not in feedback, feedback
+    checks_on([other, *mine], [])
+    res = factory("run", "demo")
+    assert res.returncode == 0 and "line cleared: tests" in res.stdout, res.stdout + res.stderr
+    assert "tests" not in (json.loads(STOPPED.read_text()) if STOPPED.exists() else {})
+    before = {n: (job(n)["round"], feedbacks(n)) for n in (8, 9)}
+    checks_on([other, *mine], TESTS_FAIL, sha="line-4")
+    res = factory("run", "demo")
+    assert res.returncode == 0 and "line stopped: tests" in res.stdout, res.stdout + res.stderr
+    assert {n: (job(n)["round"], feedbacks(n)) for n in (8, 9)} == before, "no round while the line is stopped"
+    checks_on([other, *mine], [])
+    res = factory("run", "demo")
+    assert res.returncode == 0 and "line cleared: tests" in res.stdout and not STOPPED.exists(), res.stdout + res.stderr
+
+
+def test_a_line_count_that_cannot_read_the_prs_starts_the_round_as_today():
+    pr, before = job(10)["pr"], job(10)["round"]
+    checks_on([pr], TESTS_FAIL, sha="line-5")
+    res = factory("run", "demo", FAKE_PR_LIST_FAIL="1")
+    assert res.returncode == 0 and job(10)["round"] == before + 1, res.stdout + res.stderr
+    assert "`gh pr list" in res.stdout and not STOPPED.exists(), res.stdout + res.stderr
+    other, unreadable = other_pr(), job(11)["pr"]
+    checks_on([other], TESTS_FAIL)
+    checks_on([unreadable], "error")
+    checks_on([pr], TESTS_FAIL, sha="line-6")
+    res = factory("run", "demo")
+    j = job(10)
+    assert res.returncode == 0 and j["round"] == before + 2 <= j["round_limit"], res.stdout + res.stderr
+    assert f"PR #{unreadable}" in res.stdout and not STOPPED.exists(), res.stdout + res.stderr
+    checks_on([pr, other, unreadable], [])
+
+
 def test_a_waiting_pr_that_conflicts_gets_one_merge_main_round():
     pr = job(6)["pr"]
     before = job(6)["round"]
@@ -900,6 +1023,29 @@ def test_onboard_refuses_a_name_that_is_not_a_plain_folder_name():
     assert tree() == before
 
 
+def test_onboard_refuses_a_name_that_belongs_to_another_source():
+    first, other = (TMP / "origin.git").as_posix(), TMP / "other-origin.git"
+    git("init", "-q", "--bare", "-b", "main", str(other))
+    clone = (HOME / "work" / "demo" / "repo").as_posix()
+    state = lambda: ((CONF / "config.json").read_bytes(), {p for d in (HOME / "projects", HOME / "work") for p in d.iterdir()},
+                     subprocess.run(["git", "-C", clone, "rev-parse", "HEAD"], capture_output=True, text=True).stdout,
+                     subprocess.run(["git", "-C", clone, "remote", "get-url", "origin"], capture_output=True, text=True).stdout)
+    before = state()
+    res = factory("onboard", other.as_posix(), "--name", "demo")
+    assert res.returncode != 0, res.stdout + res.stderr
+    assert all(t in res.stderr for t in ("demo", first, other.as_posix(), "--name")), res.stderr
+    assert state() == before
+    res = factory("onboard", first, "--name", "demo")  # the same source is let through, as before
+    assert res.returncode == 0 and "Project demo" in res.stdout, res.stdout + res.stderr
+    assert state() == before
+    saved = (CONF / "config.json").read_bytes()  # a hand-written config without repo is not refused
+    (CONF / "config.json").write_text(json.dumps({k: v for k, v in json.loads(saved).items() if k != "repo"}))
+    res = factory("onboard", other.as_posix(), "--name", "demo")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "repo" not in json.loads((CONF / "config.json").read_text())
+    (CONF / "config.json").write_bytes(saved)
+
+
 def test_the_tenth_feedback_is_the_newest():
     label(80)
     res = factory("run", "demo")
@@ -1104,6 +1250,75 @@ def test_a_stage_command_may_run_as_long_as_the_project_allows():
     assert mine and all(c["bash_timeouts"] == ["60000", "60000"] for c in mine), [(c["agent"], c["bash_timeouts"]) for c in mine]
 
 
+def test_check_prints_the_readiness_checklist_and_changes_nothing():
+    gone = next(l for l in gh_state()["labels"] if l["name"] == "human-merge")
+    gh_state(lambda s: s["labels"].remove(gone))
+    conf = {p.name: p.read_bytes() for p in CONF.iterdir() if p.is_file()}
+    try:
+        res = factory("check", "demo", "--json")
+        assert res.returncode == 0, res.stdout + res.stderr
+        rows = json.loads(res.stdout)
+        assert rows and all(set(r) == {"ok", "what", "fix"} and isinstance(r["ok"], bool)
+                            and isinstance(r["what"], str) and isinstance(r["fix"], str) for r in rows), rows
+        assert {"ok": True, "what": "AGENTS.md or CLAUDE.md", "fix": "the agents read the project's rules from it"} in rows, rows
+        labels = next(r for r in rows if r["what"] == "the factory's labels exist")
+        assert labels["ok"] is False and labels["fix"].startswith("missing human-merge"), labels
+        assert "human-merge" not in {l["name"] for l in gh_state()["labels"]}, "check created a label"
+        assert {p.name: p.read_bytes() for p in CONF.iterdir() if p.is_file()} == conf, "check wrote to the config folder"
+        out = factory("check", "demo").stdout
+        assert out.startswith("Readiness\n") and "NO   the factory's labels exist: missing human-merge" in out, out
+        res = factory("check", "nope", "--json")
+        assert res.returncode != 0 and "no project 'nope'" in res.stderr and not res.stdout, res.stdout + res.stderr
+    finally:
+        gh_state(lambda s: s["labels"].append(gone))
+
+
+def test_the_loop_runs_until_the_stop_file_appears():
+    label(60)
+    stop, log = HOME / "work" / "demo" / "stop", TMP / "loop.log"
+    with open(log, "w") as f:
+        loop = subprocess.Popen([sys.executable, str(BIN / "factory"), "loop", "demo", "--every", "3"],
+                                env=env(FAKE_FAIL="builder"), stdout=f, stderr=subprocess.STDOUT)
+    try:
+        deadline = time.monotonic() + 300
+        while "loop: run 2 ended" not in log.read_text():
+            assert loop.poll() is None and time.monotonic() < deadline, "no second run:\n" + log.read_text()
+            time.sleep(0.2)
+        stop.touch()
+        try:
+            code = loop.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            raise AssertionError("the loop did not stop:\n" + log.read_text())
+        out = log.read_text()
+        lines = out.splitlines()
+        assert code == 0, out
+        ended = next(l for l in lines if l.startswith("loop: run 1 ended "))
+        started = next(l for l in lines if l.startswith("loop: run 2 started "))
+        assert ended.endswith(", exit 1") and "loop: stop file found, stopping" in lines, out
+        assert not any(l.startswith("loop: run 3 started") for l in lines), out
+        times = [ended.removeprefix("loop: run 1 ended ").removesuffix(", exit 1"), started.removeprefix("loop: run 2 started ")]
+        assert all(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", t) for t in times), times
+        first, second = (datetime.strptime(t, "%Y-%m-%dT%H:%M:%SZ") for t in times)
+        assert (second - first).total_seconds() >= 3, times
+        assert stop.exists() and job_for_issue(60)["stage"] == "build", job_for_issue(60)
+        res = factory("loop", "demo", "--every", "3")  # a stop file already there: no run at all
+        assert res.returncode == 0 and "loop: stop file found, stopping" in res.stdout, res.stdout + res.stderr
+        assert "loop: run 1 started" not in res.stdout and stop.exists(), res.stdout
+        for bad in (["--every", "0"], ["--every", "1.5"], []):
+            res = factory("loop", "demo", *bad)
+            assert res.returncode != 0, (bad, res.stdout + res.stderr)
+        res = factory("loop", "nope", "--every", "3")
+        assert res.returncode != 0 and "no project 'nope'" in res.stderr, res.stdout + res.stderr
+    finally:
+        if loop.poll() is None:
+            loop.kill()
+            loop.wait()
+        stop.unlink(missing_ok=True)
+    res = factory("run", "demo")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert job_for_issue(60)["stage"] == "needs-human", job_for_issue(60)
+
+
 def test_status_lists_every_job():
     # UTF-8 mode off: `factory status` starts `job summary`, which keeps the re-run in proc.setup() covered.
     out = factory("status", PYTHONUTF8="0").stdout
@@ -1141,6 +1356,51 @@ def test_a_stage_that_hits_the_cli_cap_is_not_tried_again():
     assert stages_run(53).count("builder") == 1, stages_run(53)  # a cap is not a passing failure, whatever its text says
     rows = [json.loads(line) for line in (JOBS / j["id"] / "usage.jsonl").read_text().splitlines()]
     assert [r["how"] for r in rows if r["agent"] == "builder"] == ["failed"], rows
+
+
+def run_with_a_ci_wait(n, **fakes):
+    """Run issue n to an unattended merge with no CI settle pauses, then put the config back as it was."""
+    before = config()
+    config(unattended_merge=True, ci_settle_seconds=0)
+    label(n)
+    # A moved base makes `job merge` commit a real merge, which needs the identity a host has and CI does not.
+    who = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.test", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.test"}
+    try:
+        res = factory("run", "demo", **who, **fakes)
+    finally:
+        (CONF / "config.json").write_text(json.dumps(before))
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(n)
+    return j, next(p for p in gh_state()["prs"] if p["number"] == j["pr"])
+
+
+def test_a_base_that_moves_during_the_ci_wait_is_merged_in_before_the_merge():
+    j, pr = run_with_a_ci_wait(63, FAKE_BASE_MOVES="first", FAKE_CI_HEADS="1", FAKE_MERGE_BASE="1")
+    assert j["stage"] == "merged", j
+    heads = pr["ci_heads"]
+    assert len(heads) == 2, heads  # one more sync, gate and CI cycle for the one move
+    assert pr["merge_had_base"] is True, pr
+    sha = pr["merge_args"][pr["merge_args"].index("--match-head-commit") + 1]
+    assert sha == heads[1] and sha != heads[0], (pr["merge_args"], heads)
+
+
+def test_a_base_that_keeps_moving_hands_the_job_to_a_person_after_three_cycles():
+    j, pr = run_with_a_ci_wait(61, FAKE_BASE_MOVES="every", FAKE_CI_HEADS="1")
+    assert len(pr["ci_heads"]) == 3, pr["ci_heads"]
+    assert j["stage"] == "needs-human", j
+    assert pr["state"] != "MERGED" and "merge_args" not in pr, pr
+    said = pr["comments"][-1]["body"]
+    assert "kept moving" in said and "3" in said, said
+    assert "factory:needs-human" in gh_state()["issues"][60]["labels"]
+
+
+def test_a_human_merge_label_added_during_the_ci_wait_stops_the_merge():
+    j, pr = run_with_a_ci_wait(62, FAKE_CI_LABEL="62")
+    assert j["stage"] == "needs-human", j
+    assert pr["state"] != "MERGED" and "merge_args" not in pr, pr
+    assert j["always_stop"] == ["the issue is labelled `human-merge`"], j
+    assert "human-merge" in pr["comments"][-1]["body"], pr["comments"][-1]
+    assert events(62)[-1]["to"] == "needs-human" and events(62)[-1]["always_stop"], events(62)[-1]
 
 
 if __name__ == "__main__":

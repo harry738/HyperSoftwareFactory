@@ -85,14 +85,20 @@ Label a small issue `factory` with acceptance criteria. Then run:
 ```bash
 python factory/bin/factory run project-alpha 42
 python factory/bin/factory status project-alpha
+python factory/bin/factory check project-alpha   # the readiness checklist again; --json for the rows
 # Process the project's queue when ready:
 python factory/bin/factory run project-alpha
+# Or work it every 600 seconds until a stop file appears:
+python factory/bin/factory loop project-alpha --every 600
+touch "$FACTORY_HOME/work/project-alpha/stop"   # stop the loop after its current run
 # Answer a job that stopped for a person (retry, feedback, reject, stop; stdin passes through). Pick one:
 python factory/bin/factory job project-alpha retry 42                # a limit stopped it: put it back where it stopped
 python factory/bin/factory job project-alpha feedback 42 < note.md   # or, waiting in needs-human: another round with your note
 ```
 
-Replace 42 with your issue number. Review checks, PR evidence and the operator decision before merging. No packaged pip CLI or production-ready FullAuto is claimed. [Running the central factory](reference/running-the-central-factory.md) covers the full command line, the factory home, `job` commands for one project and asking for another round from a pull request.
+The scripts in `factory/bin/` other than `factory` need both `FACTORY_HOME` and `FACTORY_PROJECT`, which `factory run` and `factory job` set for them; without both, a script stops and says how to set them.
+
+Replace 42 with your issue number. The loop waits 600 seconds after each run ends, then starts the next. The stop file, `$FACTORY_HOME/work/project-alpha/stop`, takes effect only after the current run exits. The loop does not delete it, so remove it before you start the loop again. To stop a hung run, create the stop file, then end the `run` process (or press Ctrl+C in the loop's terminal). The job stays in the stage it last recorded, as after a failed stage, and the next run resumes it. Review checks, PR evidence and the operator decision before merging. No packaged pip CLI or production-ready FullAuto is claimed. [Running the central factory](reference/running-the-central-factory.md) covers the full command line, the factory home, `job` commands for one project and asking for another round from a pull request.
 
 ### Control room
 
@@ -101,7 +107,7 @@ python scripts/factory-dashboard.py
 # Open http://localhost:8020/
 ```
 
-The local read-only dashboard (http://localhost:8020/, the pixel layout; the previous layout is at `/dashboard.html`) shows a board per project from the private factory home or legacy registry, plus GitHub PRs using authenticated gh. Restart after onboarding. The container-hosted web console remains planned. [Use cases](USE_CASES.md).
+The local read-only dashboard (http://localhost:8020/, the pixel layout; the previous layout is at `/dashboard.html`) shows a board per project from the private factory home or legacy registry, plus GitHub PRs using authenticated gh. Restart after onboarding. Its read-only Settings page (the SETTINGS button) shows a factory-home project's readiness checklist (`factory check`), its job, stage and daily budgets with today's spend, models, MCP grants, gate limits, paths and the full `config.json`, with secrets shown as `[hidden]`. Settings are changed in `config.json` or with the `factory` command, not on the page. The container-hosted web console remains planned. [Use cases](USE_CASES.md).
 
 ## Factory capabilities
 
@@ -154,7 +160,7 @@ flowchart TD
     class F blocked
 ```
 
-The deterministic runner owns orchestration; `factory/bin/job` is the state writer. The engine performs GitHub operations, and agent stages run without GitHub tokens in their stage environment. Checks and reviewer-requested changes trigger bounded rework (three rounds by default). A reviewer verdict cannot override required CI or protected paths. The default supervised posture requires operator approval.
+The deterministic runner owns orchestration; `factory/bin/job` is the state writer. The engine performs GitHub operations, and agent stages run without GitHub tokens in their stage environment. Checks and reviewer-requested changes trigger bounded rework (three rounds by default). A failed check that also fails on three or more open PRs stops the line: it starts no round until fewer PRs fail it, and the run says so once. A reviewer verdict cannot override required CI or protected paths. The default supervised posture requires operator approval.
 
 ### 02 / Central multi-project control plane
 
@@ -363,7 +369,7 @@ Every stage transition appends one event row. A weekly review reads failures, co
 4. **A bounded round budget.** Each job starts with a budget of review-fix rounds, three by default (`max_rounds` in `factory/config.json`). Operator feedback grants a fresh budget. This stops agent cycles from running forever.
 5. **Secrets stay outside the sandbox.**
 
-The target is to enforce these by the platform (branch protection, token scopes, runner budgets) rather than by agent instructions. The working factory enforces the round budget and the evidence rule in its scripts today. When the factory merges, it pins the commit its merge gate passed: if anything is pushed to the branch after the gate, GitHub refuses the merge and the job goes to a person. A PR merged outside the factory is recorded as merged without checking the factory's review evidence. Required GitHub reviews and branch protection are separate controls, and they do not verify that evidence.
+The target is to enforce these by the platform (branch protection, token scopes, runner budgets) rather than by agent instructions. The working factory enforces the round budget and the evidence rule in its scripts today. When the factory merges, it pins the commit its merge gate passed: if anything is pushed to the branch after the gate, GitHub refuses the merge and the job goes to a person. After CI passes and before it merges, it re-checks the base branch and the always-stop rules, and hands the job to a person if the base keeps moving. A PR merged outside the factory is recorded as merged without checking the factory's review evidence. Required GitHub reviews and branch protection are separate controls, and they do not verify that evidence.
 
 ## Use cases
 
@@ -378,20 +384,22 @@ The target is to enforce these by the platform (branch protection, token scopes,
 
 ## Roadmap
 
-One roadmap: the [build plan](reference/build-plan.md), v6.6. It sets the release sequence, the decisions taken and the engine tasks. The release names and exit criteria are summarised here.
+One roadmap: the [build plan](reference/build-plan.md). It sets the release sequence, decisions and engine tasks. The [roadmap management operating model](reference/build-plan.md#roadmap-management--operating-model-v68-proposal) proposes GitHub Projects V2 as the operational portfolio view, with issue-to-roadmap traceability, evidence-led prioritisation and phased automation. The release names and exit criteria are summarised here.
 
-**Now: R1, the reliable factory.** Next is E1.6, the first job on a real project, which needs the operator. Then CI classification (R1.3), the PR policy (R1.7) and serial merging (R1.9).
+**Now: R1, the reliable factory.** Next is E1.6, the first job on a real project, which needs the operator. Then CI classification (R1.3), the PR policy (R1.7) and the rest of serial merging (R1.9).
 
 | Release | Focus | Exit |
 |---|---|---|
 | R1 Reliable | First real run, fail-closed merge, CI classification, bounded checks, isolation, PR policy | Ten supervised jobs, including a seeded gate failure, a CHANGES round and a runaway-stage kill |
 | R2 Verified | Specification contract, holdout tests, commit-bound evidence, project standards | Every accepted criterion has evidence |
-| R3 Scalable | Durable scheduler, concurrency, second project, conflict resolution | Three concurrent jobs across two projects |
+| R3 Scalable | Durable scheduler, project run profiles, concurrency, second project, conflict resolution | Three concurrent jobs across two projects |
 | R4 Delivery | Hermes, operations console, deploy and rollback | One issue reaches healthy staging |
 | R5 Learning | Knowledge packs, Kaizen, the shadow Dev council, the provider layer | Measured improvement against a baseline |
 | R6 Autonomous | FullAuto, LOW-tier unattended merge, market watch, external intake | Per-project evidence gates met |
 
 Autonomy levels L1–L4 are earned per project on real jobs and are defined in the build plan.
+
+Now–Next–Later is a view of R1–R6, not a new release sequence. The existing queue label remains the execution authorisation mechanism; portfolio rank cannot bypass engine policy. GitHub Projects and roadmap automation are proposed, not configured or implemented by this documentation change.
 
 This is a product summary, not a change to the delivery order. Alternative builders, mid-run steering, a merge queue, webhook server and mobile app are not in scope.
 

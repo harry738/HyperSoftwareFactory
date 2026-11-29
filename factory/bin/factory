@@ -3,7 +3,12 @@
 
   factory onboard <owner/repo | git URL | path> [--name <project>]   register a project and clone it
   factory run <project> [<issue>]                                    work the project's queue, or one issue
+  factory loop <project> --every <seconds>                           run the queue every <seconds> until
+                                                                     work/<project>/stop exists
   factory status [<project>]                                         jobs by stage, cost and time
+  factory check <project> [--json]                                   the readiness checklist again, from the clone and
+                                                                     config folder; clones and writes nothing. --json
+                                                                     prints [{"ok": bool, "what": str, "fix": str}]
   factory job <project> <command> [<args>...]                        a factory/bin/job command for the project, with stdin
 
 The factory home is $FACTORY_HOME (default ~/factory-home). It holds
@@ -19,6 +24,8 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
+from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from pathlib import Path
 from urllib.parse import quote
@@ -58,6 +65,10 @@ def onboard(source, name):
         die(f'project name "{name}" is not a plain folder name: use ASCII letters, digits, ".", "_" and "-", '
             'start with a letter or digit, and do not end with "."')
     conf, repo = HOME / "projects" / name, HOME / "work" / name / "repo"
+    if (conf / "config.json").exists():  # ponytail: exact text, so a URL and its owner/repo count as different
+        held = json.loads((conf / "config.json").read_text())
+        if "repo" in held and held["repo"] != source:
+            die(f'project "{name}" is already onboarded from {held["repo"]}, not {source}: pick another --name')
     if not repo.exists():
         repo.parent.mkdir(parents=True, exist_ok=True)
         by_git = "://" in source or source.startswith("git@") or Path(source).exists()
@@ -85,8 +96,8 @@ def repo_labels(repo, names):
     for name in names:
         try:
             done = subprocess.run([*GH, "api", f"repos/{{owner}}/{{repo}}/labels/{quote(name, safe='')}"],
-                                  cwd=repo, capture_output=True, text=True)
-        except OSError:
+                                  cwd=repo, capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
             return None
         if done.returncode == 0:
             have.add(name)
@@ -122,14 +133,15 @@ def python_tests(repo):
     return any(fnmatchcase(n, "test_*.py") or fnmatchcase(n, "*_test.py") for n in names)
 
 
-def readiness(repo, conf):
-    """What the factory needs before the first job. A checklist, not a score."""
-    config = json.loads((conf / "config.json").read_text())
+def readiness_rows(repo, conf):
+    """What the factory needs before the first job, as (ok, what, fix) rows. A checklist, not a score.
+    It only reads: gh is asked GET requests and nothing is written."""
+    config = json.loads((conf / "config.json").read_text(encoding="utf-8"))
 
     def works(cmd):
         try:
-            return subprocess.run(cmd, cwd=repo, capture_output=True, text=True).returncode == 0
-        except OSError:
+            return subprocess.run(cmd, cwd=repo, capture_output=True, text=True, timeout=60).returncode == 0
+        except (OSError, subprocess.SubprocessError):
             return False
 
     def output(cmd):
@@ -174,13 +186,57 @@ def readiness(repo, conf):
     for name, e in config.get("mcp", {}).items():  # which stage loads which MCP server, and why
         problem = proc.mcp_problem(name, e)
         rows.append((problem is None, f"MCP {name}" + (f" for {', '.join(e['stages'])}: {e['why']}" if problem is None
-                     else " (no stage loads it)"), problem))
+                     else " (no stage loads it)"), problem or ""))
     problem = proc.pr_rules_problem(config.get("pr"))
-    rows.append((problem is None, "PR policy" + ("" if problem else f": {len((config.get('pr') or {}).get('rules', []))} rules"), problem))
+    rows.append((problem is None, "PR policy" + ("" if problem else f": {len((config.get('pr') or {}).get('rules', []))} rules"), problem or ""))
+    return rows
+
+
+def readiness(repo, conf):
     print("Readiness")
-    for ok, what, fix in rows:
+    for ok, what, fix in readiness_rows(repo, conf):
         print(f"  {'yes' if ok else 'NO '}  {what}" + ("" if ok else f": {fix}"))
     print(f"\nAlso set protected_paths, sensitive_paths and dev_server in {conf / 'config.json'}.")
+
+
+def check(name, as_json):
+    """The readiness checklist for an onboarded project, from its clone and config folder."""
+    if name not in projects():
+        die(f"no project {name!r} in {HOME / 'projects'}; onboard it first")
+    repo, conf = HOME / "work" / name / "repo", HOME / "projects" / name
+    if not repo.is_dir():
+        die(f"{name} has no clone at {repo}; onboard it again")
+    if as_json:
+        print(json.dumps([{"ok": bool(ok), "what": what, "fix": fix} for ok, what, fix in readiness_rows(repo, conf)]))
+    else:
+        readiness(repo, conf)
+
+
+def loop(name, every):
+    """Run the queue, wait `every` seconds after it ends, and repeat until work/<name>/stop exists.
+    The stop file is only read between runs: a run in progress is never interrupted."""
+    if name not in projects():
+        die(f"no project {name!r} in {HOME / 'projects'}; onboard it first")
+    stop = HOME / "work" / name / "stop"
+
+    def say(line):
+        print(f"loop: {line}", flush=True)
+
+    def utc():
+        return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    n = 1
+    while not stop.exists():
+        say(f"run {n} started {utc()}")
+        code = in_project(name, "run")
+        say(f"run {n} ended {utc()}, exit {code}")
+        until = time.monotonic() + every
+        while (left := until - time.monotonic()) > 0:
+            if stop.exists():
+                break
+            time.sleep(min(1, left))
+        n += 1
+    say("stop file found, stopping")
 
 
 def main(argv):
@@ -188,8 +244,12 @@ def main(argv):
         onboard(argv[1], argv[3] if len(argv) == 4 else None)
     elif argv[:1] == ["run"] and len(argv) in {2, 3} and (len(argv) == 2 or argv[2].isdigit()):
         sys.exit(in_project(argv[1], "run", *argv[2:]))
+    elif argv[:1] == ["loop"] and len(argv) == 4 and argv[2] == "--every" and re.fullmatch(r"[0-9]+", argv[3]) and int(argv[3]) > 0:
+        loop(argv[1], int(argv[3]))
     elif argv[:1] == ["job"] and len(argv) >= 3:
         sys.exit(in_project(argv[1], "job", *argv[2:]))  # stdin is inherited, so feedback and reasons pass through
+    elif argv[:1] == ["check"] and (len(argv) == 2 or argv[2:] == ["--json"]):
+        check(argv[1], len(argv) == 3)
     elif argv[:1] == ["status"] and len(argv) <= 2:
         for name in argv[1:] or projects():
             print(f"== {name}", flush=True)

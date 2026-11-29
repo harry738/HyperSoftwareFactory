@@ -7,7 +7,7 @@ Usage:
   gate --hook              builder SubagentStop hook: run the checks once, exit 2 on failure
   gate --checks            run the checks in the current folder, as the builder does
 
-The gate runs the main checkout's factory/checks.sh inside the job's worktree,
+The gate runs the project's checks.sh inside the job's worktree,
 so a branch can't change the checks it is judged by. It also fails when the
 branch adds, modifies, deletes or renames a file matching config.json
 `protected_paths` (fnmatch patterns, where `*` also matches `/`). A new file
@@ -40,7 +40,7 @@ import proc  # binley: Windows process helpers, factory/bin/proc.py
 
 proc.setup()
 
-LAYOUT = proc.layout(__file__)  # central home, or the factory inside the project's repo
+LAYOUT = proc.layout()  # <home>/projects/<project>/ and <home>/work/<project>/
 REPO, JOBS, CHECKS = LAYOUT["repo"], LAYOUT["jobs"], LAYOUT["checks"]
 CONFIG = json.loads(LAYOUT["config"].read_text())
 TAIL = 80
@@ -182,7 +182,7 @@ def hook():
     code, log, _, _ = run_checks(job["worktree"])
     if code != 0:
         tail = "\n".join(log.rstrip().splitlines()[-40:])
-        print(f"factory/checks.sh fails in your worktree (exit {code}). The gate will reject this "
+        print(f"the project's checks.sh fails in your worktree (exit {code}). The gate will reject this "
               f"build. Fix it, or write STATUS: BLOCKED in build.md if you can't.\n\n{tail}",
               file=sys.stderr)
         sys.exit(2)
