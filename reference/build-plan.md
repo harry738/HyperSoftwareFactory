@@ -12,10 +12,29 @@ One factory that takes signals (issues, bugs, requirements, market changes) to d
 
 ## Product direction
 
-The rest of this file is the delivery roadmap. This section is the product roadmap: who the factory is for, what each release gives them and what is not pursued. It changes by a reviewed PR, like the rest of the file.
+The rest of this file is the delivery roadmap. This section is the product roadmap: the offering, the vision and who it is for. It changes by a reviewed PR, like the rest of the file.
 
-- **Who it is for.** The operator's own projects (decision 8). The repo is public, with the engine under GPLv3 and the rest under MIT, so that others can read it, fork it and host it themselves. No community support, hosted service or multi-tenant use is promised.
-- **What it promises.** Verified changes before fast ones: build with agents, verify with evidence. Gates, evidence and a fail-closed merge come before throughput.
+**Offering.** HSF is a private software factory that runs on the operator's own machine and takes each of their projects from roadmap to verified pull request without day-to-day supervision.
+
+1. **A roadmap per project that maintains itself.** Status comes from facts; new ideas are taken in, ranked and cut into issues.
+2. **A factory that builds each issue and proves it.** A fixed gate and independent reviewers leave evidence on every PR.
+3. **A controlled environment.** Every job runs in its own container on local Docker Desktop, and code and credentials stay on the operator's machine.
+4. **Control by policy.** The operator sets goals and limits per project, and the factory stops itself when it gets things wrong.
+
+**Lead claim.** Verified first, self-running second: build with agents, verify with evidence.
+
+**Vision.** One person can run a portfolio of software products the way a company runs engineering teams. Each product has a roadmap that keeps itself current, the work is built and verified without supervision, and the person sets direction and limits.
+
+| Horizon | Releases | What is true |
+|---|---|---|
+| Now | R1–R2 | Reliable and verified, on local Docker Desktop, with Claude as the only engine. One private project. The roadmap autopilot is piloted on the factory's own repo. |
+| Next | R3–R4 | Several projects at once, deploy with rollback, and a manager agent that runs the factory day to day through the operator's own commands. |
+| Later | R5–R6 | The factory improves from its own record, other engines join through the provider layer (R5.3), and low-risk work merges and deploys itself. |
+
+The roadmap autopilot and the manager agent are direction. Their backlog rows arrive with the change that records their design.
+
+- **Who it is for.** The operator first: one person with several products (decision 8). Packaging it for other people is decided after R2. The repo is public, with the engine under GPLv3 and the rest under MIT, so that others can read it, fork it and host it themselves. No community support, hosted service or multi-tenant use is promised.
+- **Target architecture.** One control container runs the scripts and holds the GitHub token. Each job runs in its own container with no token. An egress proxy lets traffic through to listed hosts only. All of it runs on local Docker Desktop, and a job must not be able to reach a project's running systems (R1.5). Detail in [Operating model](#operating-model).
 - **How success is measured.** The North Star in [Measurement and policy decisions](#measurement-and-policy-decisions).
 - **What is not pursued.** The [non-goals](#non-goals) and the items not adopted in decision 8.
 - **Comparable systems.** [competitors.md](competitors.md) and [feature-comparison.md](feature-comparison.md), reviewed each quarter. A feature seen elsewhere enters the roadmap only as a backlog row with an R ID.
@@ -28,8 +47,6 @@ The rest of this file is the delivery roadmap. This section is the product roadm
 | R4 | An issue reaches a healthy staging deploy, and the rollback has been rehearsed. |
 | R5 | The factory improves from its own record, measured against a baseline. |
 | R6 | Low-risk changes merge and deploy without a person, inside a policy the operator wrote and evidence gates the project has met. |
-
-**Open product decision.** Does HSF stay a tool for the operator's own projects, or does it also become an open-source product with adoption goals (a contributor guide, issue templates, discussions, tagged releases)? Until the operator decides, decision 8 stands and no community work is scheduled.
 
 ## Release roadmap — authoritative sequence
 
