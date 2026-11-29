@@ -91,7 +91,7 @@ def test_dashboard_keyboard_focus():
             opened = state(page)
             assert opened["bodyOpen"], opened
             assert opened["inDrawer"], f"focus did not move into the drawer on open: {opened}"
-            assert sorted(opened["inert"]) == ["FOOTER", "HEADER", "MAIN", "SCRIPT"], opened
+            assert sorted(opened["inert"]) == ["FOOTER", "HEADER", "MAIN", "SCRIPT", "s-overlay"], opened
 
             for i in range(15):
                 page.keyboard.press("Tab")

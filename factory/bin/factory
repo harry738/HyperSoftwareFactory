@@ -4,6 +4,9 @@
   factory onboard <owner/repo | git URL | path> [--name <project>]   register a project and clone it
   factory run <project> [<issue>]                                    work the project's queue, or one issue
   factory status [<project>]                                         jobs by stage, cost and time
+  factory check <project> [--json]                                   the readiness checklist again, from the clone and
+                                                                     config folder; clones and writes nothing. --json
+                                                                     prints [{"ok": bool, "what": str, "fix": str}]
   factory job <project> <command> [<args>...]                        a factory/bin/job command for the project, with stdin
 
 The factory home is $FACTORY_HOME (default ~/factory-home). It holds
@@ -122,8 +125,9 @@ def python_tests(repo):
     return any(fnmatchcase(n, "test_*.py") or fnmatchcase(n, "*_test.py") for n in names)
 
 
-def readiness(repo, conf):
-    """What the factory needs before the first job. A checklist, not a score."""
+def readiness_rows(repo, conf):
+    """What the factory needs before the first job, as (ok, what, fix) rows. A checklist, not a score.
+    It only reads: gh is asked GET requests and nothing is written."""
     config = json.loads((conf / "config.json").read_text())
 
     def works(cmd):
@@ -174,11 +178,28 @@ def readiness(repo, conf):
     for name, e in config.get("mcp", {}).items():  # which stage loads which MCP server, and why
         problem = proc.mcp_problem(name, e)
         rows.append((problem is None, f"MCP {name}" + (f" for {', '.join(e['stages'])}: {e['why']}" if problem is None
-                     else " (no stage loads it)"), problem))
+                     else " (no stage loads it)"), problem or ""))
+    return rows
+
+
+def readiness(repo, conf):
     print("Readiness")
-    for ok, what, fix in rows:
+    for ok, what, fix in readiness_rows(repo, conf):
         print(f"  {'yes' if ok else 'NO '}  {what}" + ("" if ok else f": {fix}"))
     print(f"\nAlso set protected_paths, sensitive_paths and dev_server in {conf / 'config.json'}.")
+
+
+def check(name, as_json):
+    """The readiness checklist for an onboarded project, from its clone and config folder."""
+    if name not in projects():
+        die(f"no project {name!r} in {HOME / 'projects'}; onboard it first")
+    repo, conf = HOME / "work" / name / "repo", HOME / "projects" / name
+    if not repo.is_dir():
+        die(f"{name} has no clone at {repo}; onboard it again")
+    if as_json:
+        print(json.dumps([{"ok": bool(ok), "what": what, "fix": fix} for ok, what, fix in readiness_rows(repo, conf)]))
+    else:
+        readiness(repo, conf)
 
 
 def main(argv):
@@ -188,6 +209,8 @@ def main(argv):
         sys.exit(in_project(argv[1], "run", *argv[2:]))
     elif argv[:1] == ["job"] and len(argv) >= 3:
         sys.exit(in_project(argv[1], "job", *argv[2:]))  # stdin is inherited, so feedback and reasons pass through
+    elif argv[:1] == ["check"] and (len(argv) == 2 or argv[2:] == ["--json"]):
+        check(argv[1], len(argv) == 3)
     elif argv[:1] == ["status"] and len(argv) <= 2:
         for name in argv[1:] or projects():
             print(f"== {name}", flush=True)

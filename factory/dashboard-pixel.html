@@ -211,8 +211,8 @@
     display: grid; grid-template-rows: auto 1fr; transform: translateX(100%); visibility: hidden;
     transition: transform .25s ease, visibility .25s;
   }
-  .open .scrim { opacity: 1; pointer-events: auto; }
-  .open .drawer { transform: none; visibility: visible; }
+  .open #overlay .scrim, .settings-open #s-overlay .scrim { opacity: 1; pointer-events: auto; }
+  .open #overlay .drawer, .settings-open #s-overlay .drawer { transform: none; visibility: visible; }
   .d-head { padding: 22px 28px 18px; border-bottom: 1px solid var(--line); border-top: 2px solid var(--peri); position: relative; }
   .d-head.human { border-top-color: var(--amber); }
   .d-head.merged { border-top-color: var(--mint); }
@@ -238,6 +238,26 @@
   .file .v { width: 8px; height: 8px; flex: none; background: var(--connector); }
   .v.good { background: var(--mint); } .v.warn { background: var(--peri); } .v.stop { background: var(--amber); }
   .doc { overflow-y: auto; padding: 26px 32px 60px; min-width: 0; }
+
+  /* Settings panel: the same drawer, one scrolling column */
+  .s-body { overflow-y: auto; padding: 22px 28px 60px; min-width: 0; display: flex; flex-direction: column; gap: 26px; }
+  .s-note { margin: 0; padding: 12px 16px; border: 1px solid var(--line); border-left: 2px solid var(--peri); background: var(--raised); color: var(--text2); }
+  .s-sec h4 { margin: 0 0 10px; font-family: var(--px); font-size: 9px; font-weight: 400; letter-spacing: .1em; color: var(--muted); }
+  .kv { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .kv th, .kv td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+  .kv th { width: 34%; font-family: var(--mono); font-weight: 400; color: var(--text2); background: var(--raised); }
+  .kv td { color: var(--text); }
+  .kv code, .ready code { font-family: var(--mono); font-size: 12px; background: var(--raised); padding: 1px 5px; margin: 0 4px 2px 0; display: inline-block; }
+  .ready { display: grid; gap: 6px; }
+  .ready div { display: flex; gap: 12px; align-items: baseline; padding: 6px 10px; border: 1px solid var(--line); background: var(--raised); }
+  .ready .yn { flex: none; width: 34px; font-family: var(--px); font-size: 9px; color: var(--mint); }
+  .ready .no { border-color: var(--amber); }
+  .ready .no .yn { color: var(--amber); }
+  .ready .fix { display: block; color: var(--text2); font-family: var(--mono); font-size: 12px; }
+  .meter { height: 12px; border: 1px solid var(--line); background: var(--bg); margin-top: 8px; }
+  .meter span { display: block; height: 100%; background: var(--mint); }
+  .meter.high span { background: var(--amber); }
+  .s-json { margin: 0; max-height: 480px; overflow: auto; background: var(--bg); border: 1px solid var(--line); padding: 12px 14px; font-family: var(--mono); font-size: 12px; color: var(--text2); white-space: pre; }
 
   /* Rendered markdown */
   .md { max-width: 680px; line-height: 1.65; color: var(--text2); font-size: 15px; }
@@ -285,6 +305,8 @@
     .file { width: auto; white-space: nowrap; }
     .file .rn { display: inline; white-space: pre; }
     .doc { padding: 18px 16px 48px; }
+    .s-body { padding: 16px 16px 48px; }
+    .kv th { width: 40%; }
   }
 </style>
 </head>
@@ -300,6 +322,7 @@
     <span class="others" id="others"></span>
   </div>
   <div class="status" id="status" role="status"><span class="dot"></span>connecting…</div>
+  <button type="button" class="btn" id="settings" hidden aria-haspopup="dialog">SETTINGS</button>
   <button type="button" class="refresh" id="refresh" aria-label="Refresh now" title="Refresh now">
     <svg width="16" height="16" viewBox="0 0 16 16" shape-rendering="crispEdges" aria-hidden="true"><g fill="currentColor"><rect x="5" y="2" width="6" height="1"/><rect x="3" y="3" width="2" height="1"/><rect x="11" y="3" width="2" height="1"/><rect x="2" y="4" width="1" height="2"/><rect x="2" y="6" width="1" height="4"/><rect x="3" y="10" width="1" height="2"/><rect x="4" y="12" width="2" height="1"/><rect x="6" y="13" width="4" height="1"/><rect x="10" y="12" width="2" height="1"/><rect x="12" y="10" width="1" height="2"/><rect x="11" y="1" width="1" height="5"/><rect x="12" y="5" width="3" height="1"/></g></svg>
   </button>
@@ -339,6 +362,18 @@
       <nav class="files" id="d-files" aria-label="Job files"></nav>
       <article class="doc"><div class="md" id="d-doc"></div></article>
     </div>
+  </aside>
+</div>
+
+<div id="s-overlay">
+  <div class="scrim" data-close></div>
+  <aside class="drawer" id="s-drawer" role="dialog" aria-modal="true" aria-labelledby="s-title">
+    <div class="d-head">
+      <div class="num" id="s-num"></div>
+      <h3 id="s-title">Settings</h3>
+      <button class="close" data-close aria-label="Close">×</button>
+    </div>
+    <div class="s-body" id="s-body" tabindex="0" role="region" aria-label="Project settings"></div>
   </aside>
 </div>
 
@@ -625,13 +660,14 @@ function pickProject() {
   document.title = current.name ? `${current.name} · HyperSoftwareFactory` : 'HyperSoftwareFactory'
 }
 
-window.addEventListener('hashchange', () => { pickProject(); closeDrawer(); poll() })
+window.addEventListener('hashchange', () => { pickProject(); closeDrawer(); closeSettings(); poll() })
 
 async function start() {
   try {
     const list = JSON.parse(await fetchText('projects.json'))
     if (list.length) projects = list
   } catch { /* no hub: the one board */ }
+  $('settings').hidden = !projects[0].slug // settings.json comes from scripts/factory-dashboard.py
   pickProject()
   // Schedule the next poll only after this one has finished, so a slow load never
   // starts a render that supersedes the one before it.
@@ -767,7 +803,7 @@ async function openDrawer(id, from) {
   // The drawer is modal: the page behind it is inert until it closes.
   for (const el of document.body.children) if (el.id !== 'overlay') el.inert = true
   // The drawer slides in over .25s and is not focusable until then, so focus waits for the slide.
-  setTimeout(() => { if (openJobId === id) document.querySelector('.close').focus() }, 260)
+  setTimeout(() => { if (openJobId === id) $('overlay').querySelector('.close').focus() }, 260)
   try {
     await refreshDrawer(gen)
   } catch (err) {
@@ -800,12 +836,12 @@ document.addEventListener('click', (e) => {
     $('d-doc').parentElement.scrollTop = 0
     return refreshDrawer(gen).catch((err) => { if (gen === drawerGen) showDrawerError(err) })
   }
-  if (e.target.closest('[data-close]')) closeDrawer()
+  if (e.target.closest('[data-close]')) { closeDrawer(); closeSettings() }
 })
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') return closeDrawer()
-  if (e.key === 'Tab' && openJobId) { // keep Tab inside the drawer while it is open
-    const drawer = document.querySelector('.drawer')
+  if (e.key === 'Escape') { closeDrawer(); closeSettings(); return }
+  const drawer = openJobId ? $('overlay').querySelector('.drawer') : settingsOpen ? $('s-drawer') : null
+  if (e.key === 'Tab' && drawer) { // keep Tab inside the open drawer
     const items = [...drawer.querySelectorAll('button, a[href], [tabindex]')].filter((el) => !el.disabled && el.tabIndex >= 0)
     if (!items.length) return
     const first = items[0]
@@ -818,6 +854,117 @@ document.addEventListener('keydown', (e) => {
   if (cardEl && e.target === cardEl && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); openDrawer(cardEl.dataset.job, cardEl) }
 })
 $('search').addEventListener('input', (e) => { query = e.target.value; render() })
+
+// ---- Settings ------------------------------------------------------------
+
+// scripts/factory-dashboard.py serves <slug>/settings.json: config.json with its secrets hidden, the rows of
+// `factory check <project> --json` and today's spend. The panel only reads; nothing on it changes a setting.
+let settingsOpen = false
+let settingsOpener = null
+let settingsGen = 0
+
+const READ_ONLY = `<p class="s-note">Read-only. Nothing here changes a setting: edit the project's
+  <code>config.json</code> in the factory home (<code>projects/&lt;project&gt;/config.json</code>), or use the
+  <code>factory</code> command, for example <code>factory check &lt;project&gt;</code> to run this checklist again.
+  Secret values show as [hidden].</p>`
+const usd = (n) => typeof n === 'number' ? `$${n.toFixed(2)}` : 'not set'
+const pairs = (o) => o && typeof o === 'object' && !Array.isArray(o) ? Object.entries(o) : []
+const section = (title, body) => `<section class="s-sec"><h4>${esc(title)}</h4>${body}</section>`
+// Every value from the config goes through esc(): its strings are text, never markup.
+function val(v) {
+  if (v === undefined || v === null) return '<span class="note">not set</span>'
+  if (Array.isArray(v)) {
+    return v.length ? v.map((x) => `<code>${esc(typeof x === 'string' ? x : JSON.stringify(x))}</code>`).join('')
+      : '<span class="note">none</span>'
+  }
+  if (typeof v === 'object') return `<code>${esc(JSON.stringify(v))}</code>`
+  return esc(v)
+}
+const kv = (rows) => `<table class="kv">${rows.map(([k, v]) => `<tr><th>${esc(k)}</th><td>${v}</td></tr>`).join('')}</table>`
+const models = (o) => pairs(o).length
+  ? val(pairs(o).map(([who, model]) => `${who}: ${typeof model === 'string' ? model : JSON.stringify(model)}`)) : val(o)
+// One row per key of an object (routing.low, risk_paths.high, ...), or one row saying it is not set.
+const byKey = (name, o, show) => pairs(o).length ? pairs(o).map(([k, v]) => [`${name}.${k}`, show(v)]) : [[name, val(o)]]
+
+function readinessHtml(rows) {
+  if (!Array.isArray(rows)) return `<p class="note">factory check failed: ${esc(rows?.error ?? 'no answer')}</p>`
+  return `<div class="ready">${rows.map((r) => `<div class="${r.ok ? '' : 'no'}"><span class="yn">${r.ok ? 'yes' : 'NO'}</span>
+    <span>${esc(r.what)}${!r.ok && r.fix ? `<span class="fix">${esc(r.fix)}</span>` : ''}</span></div>`).join('')}</div>`
+}
+
+function spendHtml(c, spend) {
+  const budget = spend.daily_budget_usd
+  const share = typeof budget === 'number' && budget > 0 ? Math.min(1, spend.today_usd / budget) : null
+  const line = typeof budget === 'number'
+    ? `${usd(spend.today_usd)} of ${usd(budget)} spent today (${esc(spend.day)}, UTC)`
+    : `${usd(spend.today_usd)} spent today (${esc(spend.day)}, UTC); no daily budget is set`
+  const meter = share === null ? ''
+    : `<div class="meter ${share >= 0.8 ? 'high' : ''}" aria-hidden="true"><span style="width:${(share * 100).toFixed(1)}%"></span></div>`
+  return kv([
+    ['job_budget_usd', esc(usd(c.job_budget_usd))],
+    ['stage_budget_usd', esc(usd(c.stage_budget_usd))],
+    ['daily_budget_usd', esc(usd(budget))],
+    ['today', `${line}${meter}`],
+  ])
+}
+
+function mcpHtml(mcp) {
+  const grants = pairs(mcp)
+  if (!grants.length) return '<p class="note">No MCP server is granted to any stage.</p>'
+  return kv(grants.map(([name, e]) => [name,
+    `${e && typeof e.why === 'string' ? esc(e.why) : '<span class="note">no why given</span>'}<br>stages ${val(e?.stages)}`]))
+}
+
+function settingsHtml(data) {
+  const c = data.config
+  return [
+    section('READINESS', readinessHtml(data.readiness)),
+    section('BUDGETS AND SPEND', spendHtml(c, data.spend)),
+    section('MODELS', kv([['model_ladder', val(c.model_ladder)], ...byKey('routing', c.routing, models),
+      ...byKey('surface_reviewers', c.surface_reviewers, models), ['sensitive_reviewers', models(c.sensitive_reviewers)]])),
+    section('MCP GRANTS', mcpHtml(c.mcp)),
+    section('GATE', kv(['flaky_policy', 'max_rounds', 'stage_max_turns', 'stage_timeout_minutes', 'stage_command_timeout_minutes',
+      'stage_stall_minutes', 'retry_waits_seconds', 'unattended_merge', 'merge_method', 'base_branch'].map((k) => [k, val(c[k])]))),
+    section('PATHS', kv([['protected_paths', val(c.protected_paths)], ['sensitive_paths', val(c.sensitive_paths)],
+      ...byKey('risk_paths', c.risk_paths, val)])),
+    section('CONFIG.JSON', `<pre class="s-json">${esc(JSON.stringify(c, null, 2))}</pre>`),
+  ].join('')
+}
+
+async function openSettings(from) {
+  if (!current.slug || openJobId) return
+  const gen = ++settingsGen
+  const p = current
+  settingsOpener = from || document.activeElement
+  settingsOpen = true
+  $('s-num').textContent = p.name
+  $('s-body').innerHTML = `${READ_ONLY}<p class="note">Reading the settings and running factory check…</p>`
+  $('s-body').scrollTop = 0
+  document.body.classList.add('settings-open')
+  // Modal like the job drawer: the page behind is inert, and focus waits for the .25s slide.
+  for (const el of document.body.children) if (el.id !== 's-overlay') el.inert = true
+  setTimeout(() => { if (settingsOpen && gen === settingsGen) $('s-drawer').querySelector('.close').focus() }, 260)
+  let html
+  try {
+    const data = JSON.parse(await fetchText(`${p.slug}/settings.json`))
+    html = data.error ? `<p class="note">${esc(data.error)}</p>` : settingsHtml(data)
+  } catch (err) {
+    html = `<p class="note">${esc(err.message)}</p>`
+  }
+  if (gen !== settingsGen) return // closed, or opened again, while it loaded
+  $('s-body').innerHTML = READ_ONLY + html
+}
+
+function closeSettings() {
+  if (!settingsOpen) return
+  settingsGen++
+  settingsOpen = false
+  document.body.classList.remove('settings-open')
+  for (const el of document.body.children) el.inert = false
+  settingsOpener?.focus?.()
+}
+
+$('settings').addEventListener('click', (e) => openSettings(e.currentTarget))
 
 // ---- Markdown (just enough for the factory's files) ---------------------
 

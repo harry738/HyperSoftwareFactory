@@ -1024,6 +1024,29 @@ def test_a_stage_command_may_run_as_long_as_the_project_allows():
     assert mine and all(c["bash_timeouts"] == ["60000", "60000"] for c in mine), [(c["agent"], c["bash_timeouts"]) for c in mine]
 
 
+def test_check_prints_the_readiness_checklist_and_changes_nothing():
+    gone = next(l for l in gh_state()["labels"] if l["name"] == "human-merge")
+    gh_state(lambda s: s["labels"].remove(gone))
+    conf = {p.name: p.read_bytes() for p in CONF.iterdir() if p.is_file()}
+    try:
+        res = factory("check", "demo", "--json")
+        assert res.returncode == 0, res.stdout + res.stderr
+        rows = json.loads(res.stdout)
+        assert rows and all(set(r) == {"ok", "what", "fix"} and isinstance(r["ok"], bool)
+                            and isinstance(r["what"], str) and isinstance(r["fix"], str) for r in rows), rows
+        assert {"ok": True, "what": "AGENTS.md or CLAUDE.md", "fix": "the agents read the project's rules from it"} in rows, rows
+        labels = next(r for r in rows if r["what"] == "the factory's labels exist")
+        assert labels["ok"] is False and labels["fix"].startswith("missing human-merge"), labels
+        assert "human-merge" not in {l["name"] for l in gh_state()["labels"]}, "check created a label"
+        assert {p.name: p.read_bytes() for p in CONF.iterdir() if p.is_file()} == conf, "check wrote to the config folder"
+        out = factory("check", "demo").stdout
+        assert out.startswith("Readiness\n") and "NO   the factory's labels exist: missing human-merge" in out, out
+        res = factory("check", "nope", "--json")
+        assert res.returncode != 0 and "no project 'nope'" in res.stderr and not res.stdout, res.stdout + res.stderr
+    finally:
+        gh_state(lambda s: s["labels"].append(gone))
+
+
 def test_status_lists_every_job():
     # UTF-8 mode off: `factory status` starts `job summary`, which keeps the re-run in proc.setup() covered.
     out = factory("status", PYTHONUTF8="0").stdout

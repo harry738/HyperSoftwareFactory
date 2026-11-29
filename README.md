@@ -85,6 +85,7 @@ Label a small issue `factory` with acceptance criteria. Then run:
 ```bash
 python factory/bin/factory run project-alpha 42
 python factory/bin/factory status project-alpha
+python factory/bin/factory check project-alpha   # the readiness checklist again; --json for the rows
 # Process the project's queue when ready:
 python factory/bin/factory run project-alpha
 # Answer a job that stopped for a person (retry, feedback, reject, stop; stdin passes through). Pick one:
@@ -101,7 +102,7 @@ python scripts/factory-dashboard.py
 # Open http://localhost:8020/
 ```
 
-The local read-only dashboard (http://localhost:8020/, the pixel layout; the previous layout is at `/dashboard.html`) shows a board per project from the private factory home or legacy registry, plus GitHub PRs using authenticated gh. Restart after onboarding. The container-hosted web console remains planned. [Use cases](USE_CASES.md).
+The local read-only dashboard (http://localhost:8020/, the pixel layout; the previous layout is at `/dashboard.html`) shows a board per project from the private factory home or legacy registry, plus GitHub PRs using authenticated gh. Restart after onboarding. Its read-only Settings page (the SETTINGS button) shows a factory-home project's readiness checklist (`factory check`), its job, stage and daily budgets with today's spend, models, MCP grants, gate limits, paths and the full `config.json`, with secrets shown as `[hidden]`. Settings are changed in `config.json` or with the `factory` command, not on the page. The container-hosted web console remains planned. [Use cases](USE_CASES.md).
 
 ## Factory capabilities
 

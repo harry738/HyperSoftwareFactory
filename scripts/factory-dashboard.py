@@ -16,12 +16,17 @@ Serves factory/dashboard-pixel.html at / (the previous layout, factory/dashboard
 Each tab lists the repo's pull requests, read with the GitHub CLI (`gh`, signed in).
 The project list is read at startup; restart after adding one.
 
+/<slug>/settings.json is a central project's settings, read-only: its config.json with
+secrets hidden, the readiness checklist from `factory check <project> --json`, and
+today's spend (UTC) against its daily budget.
+
 config/projects.yaml is gitignored: this repo is public, and the registry names
 real projects and paths on your machine. config/projects.example.yaml shows its shape.
 
 Requires PyYAML (pip install -r requirements.txt). Listens on localhost only.
 """
-import json, os, shlex, subprocess, sys, time
+import json, os, re, shlex, subprocess, sys, time
+from datetime import datetime, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -34,6 +39,11 @@ HOME = Path(os.environ.get("FACTORY_HOME") or Path.home() / "factory-home")  # a
 GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))
 PR_TTL = 60  # seconds; the page polls every 2s and GitHub rate-limits
 pr_cache = {}  # repo -> (fetched at, payload)
+FACTORY = [sys.executable, str(FACTORY_ROOT / "factory" / "bin" / "factory")]
+CHECK_TTL, CHECK_TIMEOUT = 60, 45  # seconds; the checklist asks gh several times, so a slow gh must not hang the page
+check_cache = {}  # project -> (fetched at, rows or {"error": ...})
+SECRET = re.compile(r"token|secret|password|passwd|api[_-]?key|authorization|credential", re.I)
+HIDDEN = "[hidden]"
 
 
 def config_repo(conf):
@@ -100,6 +110,80 @@ def pull_requests(repo):
     return payload
 
 
+def redact(value):
+    """A copy of config.json with every value under a secret-looking key, at any depth, replaced."""
+    if isinstance(value, dict):
+        return {k: HIDDEN if SECRET.search(str(k)) else redact(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact(v) for v in value]
+    return value
+
+
+def redact_config(config):
+    out = redact(config)
+    # An MCP server's headers and env carry its credentials whatever their names, so all their values go.
+    # ponytail: a secret written into a server's url or args is still shown; put it in headers or env.
+    mcp = out.get("mcp") if isinstance(out.get("mcp"), dict) else {}
+    for entry in mcp.values():
+        places = [entry, entry.get("server")] if isinstance(entry, dict) else []
+        for place in (p for p in places if isinstance(p, dict)):
+            for key in ("headers", "env"):
+                if key in place:  # the names stay, so the operator can see which ones are set
+                    place[key] = {k: HIDDEN for k in place[key]} if isinstance(place[key], dict) else HIDDEN
+    return out
+
+
+def readiness(project):
+    """The rows of `factory check <project> --json`, or {"error": ...}; cached for CHECK_TTL seconds."""
+    at, payload = check_cache.get(project, (0, None))
+    if time.time() - at < CHECK_TTL:
+        return payload
+    try:
+        r = subprocess.run([*FACTORY, "check", project, "--json"], capture_output=True, text=True, encoding="utf-8",
+                           stdin=subprocess.DEVNULL, timeout=CHECK_TIMEOUT, env={**os.environ, "FACTORY_HOME": str(HOME)})
+        payload = json.loads(r.stdout) if r.returncode == 0 else {"error": r.stderr.strip() or f"factory check exited {r.returncode}"}
+    except subprocess.TimeoutExpired:
+        payload = {"error": f"factory check took longer than {CHECK_TIMEOUT}s (is gh slow or waiting?)"}
+    except (OSError, ValueError) as e:
+        payload = {"error": str(e)}
+    check_cache[project] = (time.time(), payload)
+    return payload
+
+
+def spent_today(jobs):
+    """Today's spend (UTC) across every job's usage.jsonl, as factory/bin/run counts it for daily_budget_usd."""
+    today, total = datetime.now(timezone.utc).strftime("%Y-%m-%d"), 0.0
+    for f in jobs.glob("*/usage.jsonl") if jobs else ():
+        try:
+            lines = f.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                row = json.loads(line)
+                if isinstance(row, dict) and row.get("day") == today:
+                    total += float(row.get("cost_usd") or 0)
+            except (ValueError, TypeError):
+                continue  # a row half-written by a running stage
+    return today, round(total, 2)
+
+
+def settings(p):
+    """What the Settings panel shows for one project. Reads only."""
+    if not p.get("project"):
+        return {"error": "settings are shown for projects in the factory home only; "
+                         "this one comes from config/projects.yaml"}
+    try:
+        config = json.loads((HOME / "projects" / p["project"] / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        return {"error": f"cannot read the project's config.json: {e}"}
+    if not isinstance(config, dict):
+        return {"error": "the project's config.json is not a JSON object"}
+    day, spent = spent_today(p["jobs"])
+    return {"project": p["project"], "config": redact_config(config), "readiness": readiness(p["project"]),
+            "spend": {"day": day, "today_usd": spent, "daily_budget_usd": config.get("daily_budget_usd")}}
+
+
 class Handler(SimpleHTTPRequestHandler):
     projects = {}
 
@@ -123,6 +207,8 @@ class Handler(SimpleHTTPRequestHandler):
         slug, _, leaf = path.lstrip("/").partition("/")
         if leaf == "prs.json" and self.projects.get(slug, {}).get("repo"):
             return self.send_json(pull_requests(self.projects[slug]["repo"]))
+        if leaf == "settings.json" and slug in self.projects:
+            return self.send_json(settings(self.projects[slug]))
         if path == "/":
             self.path = "/dashboard-pixel.html"  # the current layout; the previous one stays at /dashboard.html
         super().do_GET()
