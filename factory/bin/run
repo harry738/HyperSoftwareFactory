@@ -467,7 +467,10 @@ def queue(only):
 def waiting(only):
     """A waiting job's PR may carry its next round: a `/factory` comment, a changes-requested review or
     failed CI, or it conflicts with the base. What a person said goes first: a round started after it
-    would move the job past it."""
+    would move the job past it. A check that stopped the line is recounted first."""
+    ok, out = job("line")
+    if not out.endswith("nothing"):
+        print(out, flush=True)
     for row in queue(only):
         if row[0] == "wait" and row[3] == "needs-human":
             for command in ("pr-feedback", "merge-main"):
