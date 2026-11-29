@@ -14,14 +14,16 @@ One factory that takes signals (issues, bugs, requirements, market changes) to d
 
 The rest of this file is the delivery roadmap. This section is the product roadmap: the offering, the vision and who it is for. It changes by a reviewed PR, like the rest of the file.
 
-**Offering.** HSF is a private software factory that runs on the operator's own machine and takes each of their projects from roadmap to verified pull request without day-to-day supervision.
+**Offering.** HSF is a private software factory that plans, builds and tests each of the operator's projects autonomously, inside a control framework the operator sets. It runs on the operator's own machine.
 
 1. **A roadmap per project that maintains itself.** Status comes from facts; new ideas are taken in, ranked and cut into issues.
 2. **A factory that builds each issue and proves it.** A fixed gate and independent reviewers leave evidence on every PR.
 3. **A controlled environment.** Every job runs in its own container on local Docker Desktop, and code and credentials stay on the operator's machine.
-4. **Control by policy.** The operator sets goals and limits per project, and the factory stops itself when it gets things wrong.
+4. **A control framework.** Central limits apply to every project, and a project can tighten them, never loosen them. The operator sets goals and limits, and the factory stops itself when it gets things wrong.
 
-**Lead claim.** Verified first, self-running second: build with agents, verify with evidence.
+**Lead claim.** Autonomy under control: rigorous planning, execution and testing.
+
+**Qualities, in order.** Secure and accurate are never traded away. Automated is the default way of working. Fast is what improves inside those limits.
 
 **Vision.** One person can run a portfolio of software products the way a company runs engineering teams. Each product has a roadmap that keeps itself current, the work is built and verified without supervision, and the person sets direction and limits.
 
@@ -34,6 +36,7 @@ The rest of this file is the delivery roadmap. This section is the product roadm
 The roadmap autopilot and the manager agent are direction. Their backlog rows arrive with the change that records their design.
 
 - **Who it is for.** The operator first: one person with several products (decision 8). Packaging it for other people is decided after R2. The repo is public, with the engine under GPLv3 and the rest under MIT, so that others can read it, fork it and host it themselves. No community support, hosted service or multi-tenant use is promised.
+- **Project-neutral.** The engine and this roadmap never contain a project's specifics. Each project's rules, weights and imports live in its own policy.
 - **Target architecture.** One control container runs the scripts and holds the GitHub token. Each job runs in its own container with no token. An egress proxy lets traffic through to listed hosts only. All of it runs on local Docker Desktop, and a job must not be able to reach a project's running systems (R1.5). Detail in [Operating model](#operating-model).
 - **How success is measured.** The North Star in [Measurement and policy decisions](#measurement-and-policy-decisions).
 - **What is not pursued.** The [non-goals](#non-goals) and the items not adopted in decision 8.
