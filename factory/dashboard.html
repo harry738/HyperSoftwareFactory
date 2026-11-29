@@ -585,7 +585,8 @@ async function render() {
   const yours = count('needs-human')
   const cost = jobs.reduce((sum, j) => sum + Number(j.cost_usd), 0)
   // The last 14 jobs, oldest first: filled is merged, red needs you, faint is rejected, hollow is in progress.
-  const hist = jobs.slice(-14).map((j) => `<i class="${esc(j.stage)}" title="${esc(j.id)}: ${esc(j.stage)}"></i>`).join('')
+  // By start time: the listing sorts ids as text, which puts job 1000 before job 101.
+  const hist = [...jobs].sort((a, b) => new Date(a.started) - new Date(b.started)).slice(-14).map((j) => `<i class="${esc(j.stage)}" title="${esc(j.id)}: ${esc(j.stage)}"></i>`).join('')
   const stats = stat('hero', 'Merged', count('merged'), `of ${jobs.length} jobs`, `<div class="hist">${hist}</div>`)
     + stat('', 'Running', running, 'in a stage now')
     + stat(yours ? 'human' : '', 'Needs you', yours, yours ? 'waiting on your call' : 'nothing waiting')
