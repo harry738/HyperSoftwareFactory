@@ -155,7 +155,7 @@ flowchart TD
     class F blocked
 ```
 
-The deterministic runner owns orchestration; `factory/bin/job` is the state writer. The engine performs GitHub operations, and agent stages run without GitHub tokens in their stage environment. Checks and reviewer-requested changes trigger bounded rework (three rounds by default). A reviewer verdict cannot override required CI or protected paths. The default supervised posture requires operator approval.
+The deterministic runner owns orchestration; `factory/bin/job` is the state writer. The engine performs GitHub operations, and agent stages run without GitHub tokens in their stage environment. Checks and reviewer-requested changes trigger bounded rework (three rounds by default). A failed check that also fails on three or more open PRs stops the line: it starts no round until fewer PRs fail it, and the run says so once. A reviewer verdict cannot override required CI or protected paths. The default supervised posture requires operator approval.
 
 ### 02 / Central multi-project control plane
 
