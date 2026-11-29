@@ -120,7 +120,7 @@ Model prices for working out a job's cost from its transcripts. An object from m
 
 ### `repo`
 
-The source the project was onboarded from: a GitHub `owner/name` or a git URL or path. The template has no such key: `onboard` writes it. No script under `factory/bin/` reads it; `scripts/factory-dashboard.py` reads it to list the project's PRs.
+The source the project was onboarded from: a GitHub `owner/name` or a git URL or path. The template has no such key: `onboard` writes it. `factory/bin/factory` reads it in `onboard` to refuse a project name that belongs to another source; `scripts/factory-dashboard.py` reads it to list the project's PRs.
 
 ### `council`
 

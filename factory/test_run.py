@@ -920,6 +920,29 @@ def test_onboard_refuses_a_name_that_is_not_a_plain_folder_name():
     assert tree() == before
 
 
+def test_onboard_refuses_a_name_that_belongs_to_another_source():
+    first, other = (TMP / "origin.git").as_posix(), TMP / "other-origin.git"
+    git("init", "-q", "--bare", "-b", "main", str(other))
+    clone = (HOME / "work" / "demo" / "repo").as_posix()
+    state = lambda: ((CONF / "config.json").read_bytes(), {p for d in (HOME / "projects", HOME / "work") for p in d.iterdir()},
+                     subprocess.run(["git", "-C", clone, "rev-parse", "HEAD"], capture_output=True, text=True).stdout,
+                     subprocess.run(["git", "-C", clone, "remote", "get-url", "origin"], capture_output=True, text=True).stdout)
+    before = state()
+    res = factory("onboard", other.as_posix(), "--name", "demo")
+    assert res.returncode != 0, res.stdout + res.stderr
+    assert all(t in res.stderr for t in ("demo", first, other.as_posix(), "--name")), res.stderr
+    assert state() == before
+    res = factory("onboard", first, "--name", "demo")  # the same source is let through, as before
+    assert res.returncode == 0 and "Project demo" in res.stdout, res.stdout + res.stderr
+    assert state() == before
+    saved = (CONF / "config.json").read_bytes()  # a hand-written config without repo is not refused
+    (CONF / "config.json").write_text(json.dumps({k: v for k, v in json.loads(saved).items() if k != "repo"}))
+    res = factory("onboard", other.as_posix(), "--name", "demo")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "repo" not in json.loads((CONF / "config.json").read_text())
+    (CONF / "config.json").write_bytes(saved)
+
+
 def test_the_tenth_feedback_is_the_newest():
     label(80)
     res = factory("run", "demo")
