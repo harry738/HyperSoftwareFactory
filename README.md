@@ -93,6 +93,8 @@ python factory/bin/factory job project-alpha retry 42                # a limit s
 python factory/bin/factory job project-alpha feedback 42 < note.md   # or, waiting in needs-human: another round with your note
 ```
 
+The scripts in `factory/bin/` other than `factory` need both `FACTORY_HOME` and `FACTORY_PROJECT`, which `factory run` and `factory job` set for them; without both, a script stops and says how to set them.
+
 Replace 42 with your issue number. Review checks, PR evidence and the operator decision before merging. No packaged pip CLI or production-ready FullAuto is claimed. [Running the central factory](reference/running-the-central-factory.md) covers the full command line, the factory home, `job` commands for one project and asking for another round from a pull request.
 
 ### Control room
