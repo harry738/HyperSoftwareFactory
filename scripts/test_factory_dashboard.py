@@ -78,10 +78,11 @@ with tempfile.TemporaryDirectory() as tmp:
     assert get("/dashboard.html")[0] == 200, "the previous layout stays reachable"
 
     # /<slug>/settings.json: the config with its secrets hidden, the readiness rows, today's spend.
-    secrets = ["s-top", "s-nested", "s-list", "s-dash", "s-auth", "s-cred", "s-header", "s-env", "s-flat-env"]
+    secrets = ["s-top", "s-nested", "s-list", "s-dash", "s-auth", "s-cred", "s-header", "s-env", "s-flat-env", "s-pkey", "s-docker"]
     (fd.HOME / "projects" / "gamma" / "config.json").write_text(json.dumps({
         "repo": "o/gamma", "note": "private", "github_token": "s-top", "daily_budget_usd": 50, "job_budget_usd": 15,
-        "deploy": {"Password": "s-nested", "hosts": [{"apiKey": "s-list"}, {"api-key": "s-dash"}]},
+        "deploy": {"Password": "s-nested", "hosts": [{"apiKey": "s-list"}, {"api-key": "s-dash"}], "private_key": "s-pkey"},
+        "gate_env": {"DOCKER_AUTH_CONFIG": "s-docker", "CI": "1"},
         "AUTHORIZATION": "s-auth", "store": {"credentials": {"user": "s-cred"}},
         "mcp": {"docs": {"why": "library docs", "stages": ["builder"],
                          "server": {"type": "http", "url": "https://docs.example", "headers": {"X-Custom": "s-header"},
@@ -119,6 +120,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert c["mcp"]["flat"]["env"] == {"OTHER": "[hidden]"}, c["mcp"]["flat"]
     assert c["mcp"]["docs"]["why"] == "library docs" and c["mcp"]["docs"]["stages"] == ["builder"], "a grant's why and stages stay"
     assert c["mcp"]["docs"]["server"]["url"] == "https://docs.example" and c["job_budget_usd"] == 15 and c["repo"] == "o/gamma"
+    assert c["gate_env"] == {"DOCKER_AUTH_CONFIG": "[hidden]", "CI": "1"} and c["deploy"]["private_key"] == "[hidden]", c
     assert s["spend"] == {"day": today, "today_usd": 1.75, "daily_budget_usd": 50}, s["spend"]
     assert s["readiness"] == [{"ok": True, "what": "GitHub CLI signed in", "fix": "set GH_TOKEN"},
                               {"ok": False, "what": "CONTEXT.md", "fix": "add <b>one</b>"}], s["readiness"]

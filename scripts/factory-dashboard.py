@@ -46,7 +46,7 @@ FACTORY = [sys.executable, str(FACTORY_ROOT / "factory" / "bin" / "factory")]
 CHECK_TTL, CHECK_TIMEOUT = 60, 45  # seconds; the checklist asks gh several times, so a slow gh must not hang the page
 check_cache = {}  # project -> (fetched at, rows or {"error": ...})
 check_locks = {}  # project -> Lock: one factory check at a time, so requests during a slow one wait for it
-SECRET = re.compile(r"token|secret|password|passwd|api[_-]?key|authorization|credential", re.I)
+SECRET = re.compile(r"token|secret|password|passwd|api[_-]?key|authorization|credential|private[_-]?key|auth[_-]?config", re.I)
 HIDDEN = "[hidden]"
 
 

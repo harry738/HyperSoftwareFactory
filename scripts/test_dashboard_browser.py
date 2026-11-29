@@ -7,7 +7,8 @@ Runs only when FACTORY_BROWSER_TESTS=1, because it needs Playwright and a browse
 
 Without the variable it prints a skip line and exits 0, so CI is unaffected.
 It serves factory/dashboard-pixel.html from a temporary folder with three made-up
-jobs, then checks focus on open, the Tab trap, and focus on close.
+jobs, then checks focus on open, the Tab trap, and focus on close, for the job drawer and
+the Settings drawer.
 """
 
 import json
@@ -47,6 +48,18 @@ def make_site(site: Path) -> None:
     (site / "jobs" / "001-add-export" / "spec.md").write_text("## Summary\n- Adds CSV export\n", encoding="utf-8")
     (site / "jobs" / "001-add-export" / "round-1").mkdir()
     (site / "jobs" / "001-add-export" / "round-1" / "checks.md").write_text("PASS\n", encoding="utf-8")
+
+
+def make_hub_site(site: Path) -> None:
+    """One project under a slug, as scripts/factory-dashboard.py serves it, so the SETTINGS button shows."""
+    shutil.copy(PAGE, site / "dashboard.html")
+    (site / "VERSION").write_text("0.0.0-test\n", encoding="utf-8")
+    (site / "projects.json").write_text(json.dumps([{"slug": "alpha", "name": "Alpha", "installed": True}]), encoding="utf-8")
+    (site / "alpha" / "jobs").mkdir(parents=True)
+    (site / "alpha" / "settings.json").write_text(json.dumps({
+        "config": {"repo": "o/alpha", "github_token": "[hidden]"},
+        "readiness": [{"ok": True, "what": "GitHub CLI signed in", "fix": ""}],
+        "spend": {"day": "2026-11-27", "today_usd": 1.0, "daily_budget_usd": 10}}), encoding="utf-8")
 
 
 def serve(site: Path) -> ThreadingHTTPServer:
@@ -114,12 +127,67 @@ def test_dashboard_keyboard_focus():
         shutil.rmtree(site, ignore_errors=True)
 
 
+def test_settings_keyboard_focus():
+    from playwright.sync_api import sync_playwright
+
+    site = Path(tempfile.mkdtemp(prefix="dash-browser-"))
+    make_hub_site(site)
+    server = serve(site)
+    url = f"http://127.0.0.1:{server.server_address[1]}/dashboard.html"
+
+    def state(page):
+        return page.evaluate("""() => ({
+            inDrawer: !!document.activeElement.closest('#s-drawer'),
+            id: document.activeElement.id,
+            open: document.body.classList.contains('settings-open'),
+            inert: [...document.body.children].filter(e => e.inert).map(e => e.id || e.tagName),
+        })""")
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page()
+            page.goto(url)
+            page.wait_for_selector("#settings:not([hidden])")
+            page.focus("#settings")
+            page.keyboard.press("Enter")
+            page.wait_for_selector("#s-body .ready")  # settings.json loaded
+            page.wait_for_timeout(400)  # the drawer slides in over .25s, then takes focus
+
+            opened = state(page)
+            assert opened["open"], opened
+            assert opened["inDrawer"], f"focus did not move into the Settings drawer on open: {opened}"
+            assert sorted(opened["inert"]) == ["FOOTER", "HEADER", "MAIN", "SCRIPT", "overlay"], opened
+
+            for i in range(10):
+                page.keyboard.press("Tab")
+                s = state(page)
+                assert s["inDrawer"], f"Tab left the Settings drawer on press {i + 1}: {s}"
+            for i in range(4):
+                page.keyboard.press("Shift+Tab")
+                s = state(page)
+                assert s["inDrawer"], f"Shift+Tab left the Settings drawer on press {i + 1}: {s}"
+
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(200)
+            closed = state(page)
+            assert not closed["open"] and closed["inert"] == [], closed
+            assert closed["id"] == "settings", f"focus did not return to SETTINGS: {closed}"
+
+            browser.close()
+    finally:
+        server.shutdown()
+        shutil.rmtree(site, ignore_errors=True)
+
+
 def main() -> int:
     if os.environ.get("FACTORY_BROWSER_TESTS") != "1":
         print("skipped: set FACTORY_BROWSER_TESTS=1 to run the browser check")
         return 0
     test_dashboard_keyboard_focus()
     print("ok  browser: focus on open, Tab trap, focus back on close")
+    test_settings_keyboard_focus()
+    print("ok  browser: the same for the Settings drawer")
     return 0
 
 
