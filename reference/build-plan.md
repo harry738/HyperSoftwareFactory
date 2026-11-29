@@ -1,6 +1,6 @@
 # Software Factory — Build Plan
 
-**Version:** v6.8 (proposed 2026-11-29) — roadmap management, GitHub Projects and release-aligned adoption; no status promotion or release reordering. v6.7 (2026-11-28) — adds R3.2, project run profiles: per-project schedule, test, PR and merge policy. v6.6 (2026-11-25) — the one roadmap. F9 to F11 (model router, kanban job view, plugin distribution) are added from the model-router branch. It consolidates the v6.5 release sequence, the deployable-roadmap phases, the agent roster, the feature list, the provider spec and the two Gemini plans; their decisions are in [Roadmap decisions](#roadmap-decisions) and the old files are archived under `docs/archive/roadmap-proposals-2026-11-25/`. v6.5 (2026-11-25) — six evidence-gated releases; assurance, isolation, scale and delivery engineering prioritised. v6.4 (2026-11-24) — adds four engine tasks from Binley's 24 Nov run (E2.5, E2.6, E3.5, E5.5). v6.3 (2026-11-24) adds FullAuto mode: an option the operator selects for a job, a run or a project, under which no job waits for a person, inside a policy the operator writes. v6.2 (2026-11-24) adds the lessons from Binley's second overnight run (23 Nov) to the engine track. v6.1 (2026-11-23) sets the operating model (a central factory, deployed as a container), puts the core engine first on a three-week timebox, and orders the features that follow. It was checked against thirteen comparable systems ([feature comparison](feature-comparison.md)). v5 closed Binley as the idea validation.
+**Version:** v6.9 (proposed 2026-11-29) — product direction, backlog status and evidence columns, roadmap management adopted at reduced scope. No status promoted, no release reordered. Earlier versions: [Version history](#version-history).
 
 This repo is public. Nothing here names a real project, a private repo or a local path; those live in the factory's private home (see below).
 
@@ -9,6 +9,27 @@ This repo is public. Nothing here names a real project, a private repo or a loca
 ## Objective
 
 One factory that takes signals (issues, bugs, requirements, market changes) to deployed, verified, monitored software across the operator's own projects, with the operator setting policy and not reviewing every change.
+
+## Product direction
+
+The rest of this file is the delivery roadmap. This section is the product roadmap: who the factory is for, what each release gives them and what is not pursued. It changes by a reviewed PR, like the rest of the file.
+
+- **Who it is for.** The operator's own projects (decision 8). The repo is public and MIT-licensed so that others can read it, fork it and host it themselves. No community support, hosted service or multi-tenant use is promised.
+- **What it promises.** Verified changes before fast ones: build with agents, verify with evidence. Gates, evidence and a fail-closed merge come before throughput.
+- **How success is measured.** The North Star in [Measurement and policy decisions](#measurement-and-policy-decisions).
+- **What is not pursued.** The [non-goals](#non-goals) and the items not adopted in decision 8.
+- **Comparable systems.** [competitors.md](competitors.md) and [feature-comparison.md](feature-comparison.md), reviewed each quarter. A feature seen elsewhere enters the roadmap only as a backlog row with an R ID.
+
+| Release | What the operator gets |
+|---|---|
+| R1 | A real issue becomes a PR under supervision, and a change that fails a gate cannot merge itself. |
+| R2 | A PR can be accepted on its evidence: every criterion is traced to a test or a stated reason. |
+| R3 | Several jobs run at once across two projects, each project on its own schedule and policy. |
+| R4 | An issue reaches a healthy staging deploy, and the rollback has been rehearsed. |
+| R5 | The factory improves from its own record, measured against a baseline. |
+| R6 | Low-risk changes merge and deploy without a person, inside a policy the operator wrote and evidence gates the project has met. |
+
+**Open product decision.** Does HSF stay a tool for the operator's own projects, or does it also become an open-source product with adoption goals (a contributor guide, issue templates, discussions, tagged releases)? Until the operator decides, decision 8 stands and no community work is scheduled.
 
 ## Release roadmap — authoritative sequence
 
@@ -25,7 +46,7 @@ This sequence supersedes the previous feature order and three-week estimate. E1�
 
 ## Roadmap decisions
 
-Taken in v6.6. Each can be reversed by a reviewed change to this file, not by a proposal doc.
+Taken in v6.6 unless marked. Each can be reversed by a reviewed change to this file, not by a proposal doc.
 
 | # | Question | Decision |
 |---|---|---|
@@ -39,6 +60,7 @@ Taken in v6.6. Each can be reversed by a reviewed change to this file, not by a 
 | 8 | What happens to the Gemini plans? | 1.1 and 1.3 go to R2.4; 2.3 to R2.1; 3.2 to R2.3; 4.1 to R5.1; 4.2 to R5.2. Not adopted: the pnpm/Vitest/`tsc` stack rule, a global 90% coverage gate, multi-tenant scope, and the "autonomous" wording. Own projects only. |
 | 9 | Where do the contested features go? | F5 holdout checks in R2. F7 second project and E5 concurrency in R3. F2 Hermes and F6 deploy in R4. F4 market watch and F8 intake in R6. |
 | 10 | Which headline metric and thresholds? | The North Star in the measurement section. The L1–L4 thresholds in the evidence track of this file, not the README. Serial merging (R1.9) is not a merge queue. |
+| 11 | How is the roadmap administered? (v6.9) | By the [operating model](#roadmap-management--operating-model) below, at reduced scope. This file holds direction and status. GitHub milestones R1–R6 and the roadmap ID in the issue title trace issues to it. The queue label authorises work. A GitHub Project is optional. RM-M2 to RM-M5 are built in their own releases, not ahead of them. |
 
 ### Mapping of retired items
 
@@ -55,30 +77,32 @@ Taken in v6.6. Each can be reversed by a reviewed change to this file, not by a 
 
 ### Priority engineering backlog
 
-| ID | Priority | Work item | Acceptance / dependency |
-|---|---|---|---|
-| R1.1 | P0 | First real run (E1.6), readiness doctor, CI parity | Confirm target required checks and scoped credentials; capture complete issue-to-PR evidence. |
-| R1.2 | P0 | Fail-closed merge defaults and config validation | Missing/invalid unattended setting denies automation; unknown policy or missing required CI never grants approval. Done: `job` and `run` allow an unattended merge only for the JSON boolean `true` in `config.json`. A missing key or any other value means a person merges, so existing projects that relied on the old default (on) must set `unattended_merge` explicitly. Tested in `factory/test_run.py`. |
-| R1.3 | P0 | CI classification and merge integrity (E2.6/E5.4/E5.5) | Separate code, infrastructure, quota, pending/missing checks; pause infra failures; pin expected head SHA; re-review material changes. Done: the head SHA. `job merge` passes `--match-head-commit` with the commit the merge gate passed, so GitHub merges that commit or nothing; when the head has moved, the job goes to a person with the expected commit named. Tested in `factory/test_run.py`. |
-| R1.4 | P0 | Bounded gate and budgets (E2/E3/E5.2) | Gate/lock timeout and cancellation; atomic aggregate budget reservations; treat unknown usage conservatively. Done for unknown usage: a stage that ends with no reported cost (timeout, stall, crash) is charged `stage_budget_usd` in `usage.jsonl`, marked `"estimated": true`, and the job and daily budgets and `factory status` count it. Tested in `factory/test_run.py`. |
-| R1.5 | P0 | Runtime security (E6) | Trusted control plane; OS-enforced per-job/stage isolation, scoped mounts, explicit environment allowlists, independent reviewer/gate outputs, egress limits, no host credentials or Docker socket. Central container alone is packaging, not isolation. |
-| R1.6 | P0 | Flaky checks (E3.5) | Record both attempts and instability; no unconditional PASS after a rerun; explicit quarantine policy and follow-up ticket. Done in part: when `checks.sh` fails, the gate runs it once more with the same environment; `checks.md` gives both attempts and `FLAKY: yes` for a fail then a pass, `checks-retry.log` holds the second run, and each flake is a row in `flakes.jsonl`. `flaky_policy` in `config.json` decides a flake, failing it unless set to `"pass"`. Tested in `factory/test_run.py`. The follow-up issue for a test that flakes twice in a week is open. |
-| R1.7 | P0 | PR policy | An ordered rule list per project in `config.json`; the first match wins. A rule is a condition and one action from a fixed set: `notify`, `label`, `rerun`, `update`, `round`, `merge`, `stop-line`. A script evaluates it at the start of every `factory run`, for every open PR in the project, not only factory jobs. No match means `notify`. `merge` applies only where the policy and the autonomy level both allow it. `rerun` applies only to failures R1.3 classifies as transient (a lost runner, a container that did not start); quota and billing failures pause. Depends on R1.3. |
-| R1.8 | P0 | Stop the line | When the same check fails on three or more open PRs, or the base branch is red, no build round starts for that check and the operator is told once. Done: the cross-PR slice, which does not depend on R1.7. `job pr-feedback` counts the open PRs that fail each failed check; a check failing on three or more starts no CI round, is recorded in `stopped-checks.json` in the jobs folder and is named once in the run output with its PRs. `job line` recounts at the start of each run's waiting pass and clears the checks that recovered. When `gh` cannot list the PRs, the round starts as before, with a warning. Tested in `factory/test_run.py`. Remaining: the base-branch slice and the link to R1.7's `stop-line` action; only those depend on R1.7. |
-| R1.9 | P0 | One PR at a time | Merging is serial: bring the PR up to date with the base branch, wait for green, merge, then re-check the next PR. Always-stop rules and the R1.7 policy outrank it. Depends on R1.2 and R1.3. Done in part: after CI passes and before it merges, `job merge` checks that the branch is up to date with the base and re-checks the always-stop rules fresh. A base that moved starts another sync, gate and CI cycle, at most 3 cycles before the job goes to a person; a new always-stop reason sends it to a person. Tested in `factory/test_run.py`. Not yet: checks inside the `merge_when_allowed` retries, a project-wide merge lock, ordering under the R1.7 policy, and re-checking waiting PRs that do not conflict. |
-| R2.1 | P0 | Specification contract | Stable requirement/acceptance IDs, dependency and architecture/security constraints, out-of-scope and approved scope changes; no silently dropped criteria. Selectively adopt Spec Kit patterns. |
-| R2.2 | P0 | Independent assurance (E3/E4/F5) | Holdout tests from spec without diff, inaccessible to builder; regression, SAST, secrets/dependency scanning, architecture/complexity, UI/accessibility as relevant. Trace criteria to tests or justified evidence. |
-| R2.3 | P0 | Commit-bound PR evidence (E4.3/E4.4) | Candidate SHA, spec/check/reviewer evidence, independent reviewer evaluation; nonblocking findings become nonqueued issues. |
-| R2.4 | P0 | Project standards (deployable Phase 1; Gemini 1.1, 1.3) | `AGENTS.md` and `CONTEXT.md` checklist with the readiness doctor; Tier 1–3 mapped to low, medium and high risk; a plan gate before any `src/` edit (the spec must exist first); ADR templates. The acceptance test is a spec before any source change on a sample of issues. |
-| R3.1 | P1 | Durable scheduler (E5/F7) | Atomic claims, worker leases/heartbeat, recovery, priority/dependencies, physical-host capacity, project limits, reserved budgets; start with two then three disjoint jobs. |
-| R3.2 | P1 | Project run profiles | Per project, in `config.json`: when work runs (`schedule`), how it is tested (`tests`), how PRs are opened (`pr`) and how they merge (`merge`). Each block is validated on onboarding and every run. Detail below the table. Depends on R3.1, R1.6 and R1.7. |
-| R4.1 | P1 | Release engineering (F6) | Existing CI/CD adapters, environment contracts, artifact identity, staging health checks, approved production boundary and rehearsed rollback. |
-| R4.2 | P1 | Operations Centre and Hermes (E6.4/F2) | Read-only queue, worker health, costs, quality, evidence and release state; schedules and notifications without handing Hermes GitHub credentials; authenticated audited actions later. |
-| R5.1 | P1 | Project knowledge engine (F3) | Versioned role-specific context packs: requirements, ADRs, API contracts, dependencies, security, tests and learnings. Markdown/YAML/code index first. |
-| R5.2 | P1 | Kaizen and evaluations (F3/A8/F1) | Metrics from R1; regression corpus, controlled prompt/model/skill experiments, root cause, reviewed improvement PRs, shadow-only council. |
-| R5.3 | P1 | Model-provider layer | Schema first, then adapters, per [reference/llm-provider-integration.md](llm-provider-integration.md). Retry the same model on 429 and 5xx; never fall back on 400, auth, policy or budget errors; data leaving the LAN denied by default. Not before R3.1. Moving a stage down to a cheaper Claude model when its own model is unavailable is already done (E2.2). |
-| R6.1 | P2 | Governed autonomy (A1–A7) | Separate implementation and activation; LOW tier initially; isolation, required CI, assurance, rollback and per-project evidence before operator opt-in. |
-| R6.2 | P2 | External intake (F4/F8) | Tool-less summarisation of untrusted inputs, provenance, deduplication, approved proposals; no automatic queueing before policy permits. |
+| ID | Priority | Status | Evidence | Work item | Acceptance / dependency |
+|---|---|---|---|---|---|
+| R1.1 | P0 | planned | — | First real run (E1.6), readiness doctor, CI parity | Confirm target required checks and scoped credentials; capture complete issue-to-PR evidence. |
+| R1.2 | P0 | implemented | stand-in tested | Fail-closed merge defaults and config validation | Missing/invalid unattended setting denies automation; unknown policy or missing required CI never grants approval. Done: `job` and `run` allow an unattended merge only for the JSON boolean `true` in `config.json`. A missing key or any other value means a person merges, so existing projects that relied on the old default (on) must set `unattended_merge` explicitly. Tested in `factory/test_run.py`. |
+| R1.3 | P0 | in progress | stand-in tested (head SHA slice) | CI classification and merge integrity (E2.6/E5.4/E5.5) | Separate code, infrastructure, quota, pending/missing checks; pause infra failures; pin expected head SHA; re-review material changes. Done: the head SHA. `job merge` passes `--match-head-commit` with the commit the merge gate passed, so GitHub merges that commit or nothing; when the head has moved, the job goes to a person with the expected commit named. Tested in `factory/test_run.py`. |
+| R1.4 | P0 | in progress | stand-in tested (unknown-usage slice) | Bounded gate and budgets (E2/E3/E5.2) | Gate/lock timeout and cancellation; atomic aggregate budget reservations; treat unknown usage conservatively. Done for unknown usage: a stage that ends with no reported cost (timeout, stall, crash) is charged `stage_budget_usd` in `usage.jsonl`, marked `"estimated": true`, and the job and daily budgets and `factory status` count it. Tested in `factory/test_run.py`. |
+| R1.5 | P0 | planned | — | Runtime security (E6) | Trusted control plane; OS-enforced per-job/stage isolation, scoped mounts, explicit environment allowlists, independent reviewer/gate outputs, egress limits, no host credentials or Docker socket. Central container alone is packaging, not isolation. |
+| R1.6 | P0 | in progress | stand-in tested (rerun and flake record) | Flaky checks (E3.5) | Record both attempts and instability; no unconditional PASS after a rerun; explicit quarantine policy and follow-up ticket. Done in part: when `checks.sh` fails, the gate runs it once more with the same environment; `checks.md` gives both attempts and `FLAKY: yes` for a fail then a pass, `checks-retry.log` holds the second run, and each flake is a row in `flakes.jsonl`. `flaky_policy` in `config.json` decides a flake, failing it unless set to `"pass"`. Tested in `factory/test_run.py`. The follow-up issue for a test that flakes twice in a week is open. |
+| R1.7 | P0 | planned | — | PR policy | An ordered rule list per project in `config.json`; the first match wins. A rule is a condition and one action from a fixed set: `notify`, `label`, `rerun`, `update`, `round`, `merge`, `stop-line`. A script evaluates it at the start of every `factory run`, for every open PR in the project, not only factory jobs. No match means `notify`. `merge` applies only where the policy and the autonomy level both allow it. `rerun` applies only to failures R1.3 classifies as transient (a lost runner, a container that did not start); quota and billing failures pause. Depends on R1.3. |
+| R1.8 | P0 | in progress | stand-in tested (cross-PR slice) | Stop the line | When the same check fails on three or more open PRs, or the base branch is red, no build round starts for that check and the operator is told once. Done: the cross-PR slice, which does not depend on R1.7. `job pr-feedback` counts the open PRs that fail each failed check; a check failing on three or more starts no CI round, is recorded in `stopped-checks.json` in the jobs folder and is named once in the run output with its PRs. `job line` recounts at the start of each run's waiting pass and clears the checks that recovered. When `gh` cannot list the PRs, the round starts as before, with a warning. Tested in `factory/test_run.py`. Remaining: the base-branch slice and the link to R1.7's `stop-line` action; only those depend on R1.7. |
+| R1.9 | P0 | in progress | stand-in tested (base re-check before merge) | One PR at a time | Merging is serial: bring the PR up to date with the base branch, wait for green, merge, then re-check the next PR. Always-stop rules and the R1.7 policy outrank it. Depends on R1.2 and R1.3. Done in part: after CI passes and before it merges, `job merge` checks that the branch is up to date with the base and re-checks the always-stop rules fresh. A base that moved starts another sync, gate and CI cycle, at most 3 cycles before the job goes to a person; a new always-stop reason sends it to a person. Tested in `factory/test_run.py`. Not yet: checks inside the `merge_when_allowed` retries, a project-wide merge lock, ordering under the R1.7 policy, and re-checking waiting PRs that do not conflict. |
+| R2.1 | P0 | planned | — | Specification contract | Stable requirement/acceptance IDs, dependency and architecture/security constraints, out-of-scope and approved scope changes; no silently dropped criteria. Selectively adopt Spec Kit patterns. |
+| R2.2 | P0 | planned | — | Independent assurance (E3/E4/F5) | Holdout tests from spec without diff, inaccessible to builder; regression, SAST, secrets/dependency scanning, architecture/complexity, UI/accessibility as relevant. Trace criteria to tests or justified evidence. |
+| R2.3 | P0 | planned | — | Commit-bound PR evidence (E4.3/E4.4) | Candidate SHA, spec/check/reviewer evidence, independent reviewer evaluation; nonblocking findings become nonqueued issues. |
+| R2.4 | P0 | planned | — | Project standards (deployable Phase 1; Gemini 1.1, 1.3) | `AGENTS.md` and `CONTEXT.md` checklist with the readiness doctor; Tier 1–3 mapped to low, medium and high risk; a plan gate before any `src/` edit (the spec must exist first); ADR templates. The acceptance test is a spec before any source change on a sample of issues. |
+| R3.1 | P1 | planned | — | Durable scheduler (E5/F7) | Atomic claims, worker leases/heartbeat, recovery, priority/dependencies, physical-host capacity, project limits, reserved budgets; start with two then three disjoint jobs. |
+| R3.2 | P1 | planned | — | Project run profiles | Per project, in `config.json`: when work runs (`schedule`), how it is tested (`tests`), how PRs are opened (`pr`) and how they merge (`merge`). Each block is validated on onboarding and every run. Detail below the table. Depends on R3.1, R1.6 and R1.7. |
+| R4.1 | P1 | planned | — | Release engineering (F6) | Existing CI/CD adapters, environment contracts, artifact identity, staging health checks, approved production boundary and rehearsed rollback. |
+| R4.2 | P1 | planned | — | Operations Centre and Hermes (E6.4/F2) | Read-only queue, worker health, costs, quality, evidence and release state; schedules and notifications without handing Hermes GitHub credentials; authenticated audited actions later. |
+| R5.1 | P1 | planned | — | Project knowledge engine (F3) | Versioned role-specific context packs: requirements, ADRs, API contracts, dependencies, security, tests and learnings. Markdown/YAML/code index first. |
+| R5.2 | P1 | planned | — | Kaizen and evaluations (F3/A8/F1) | Metrics from R1; regression corpus, controlled prompt/model/skill experiments, root cause, reviewed improvement PRs, shadow-only council. |
+| R5.3 | P1 | planned | — | Model-provider layer | Schema first, then adapters, per [reference/llm-provider-integration.md](llm-provider-integration.md). Retry the same model on 429 and 5xx; never fall back on 400, auth, policy or budget errors; data leaving the LAN denied by default. Not before R3.1. Moving a stage down to a cheaper Claude model when its own model is unavailable is already done (E2.2). |
+| R6.1 | P2 | planned | — | Governed autonomy (A1–A7) | Separate implementation and activation; LOW tier initially; isolation, required CI, assurance, rollback and per-project evidence before operator opt-in. |
+| R6.2 | P2 | planned | — | External intake (F4/F8) | Tool-less summarisation of untrusted inputs, provenance, deduplication, approved proposals; no automatic queueing before policy permits. |
+
+Status is one of planned, in progress, blocked, implemented, verified, released. Evidence is one of documented, stand-in tested, real-project verified, release gate met; a dash means none yet. The v6.9 values were copied from the "Done" notes in the last column and promote nothing: a row with no note is `planned` until the operator corrects it. Change both columns in the PR that changes the facts.
 
 ### Measurement and policy decisions
 
@@ -88,9 +112,11 @@ Two v6.4 conflicts require an explicit policy decision: council rewrites beyond 
 
 Source-level review: [aa8fe5e](https://github.com/harry738/HyperSoftwareFactory/commit/aa8fe5e0b83778bab4fead22e51b8619d4e43d6b). Not a live execution or penetration test; recheck the latest code before closing findings.
 
-## Roadmap management — operating model (v6.8 proposal)
+## Roadmap management — operating model
 
 The R1–R6 release sequence, exit criteria and existing R/E/F/A identifiers remain authoritative. This section governs how that roadmap is administered; it does not create a competing roadmap, promote any implementation status, approve new execution, or change the operator's merge policy.
+
+Proposed in v6.8 and adopted at reduced scope in v6.9 (decision 11). The reductions: milestones are the release view and a GitHub Project is optional; the field and view lists are cut; scoring waits for R3.1; RM-M2 starts as an ID check, not a generated index.
 
 ### Source-of-truth contract
 
@@ -98,28 +124,28 @@ The R1–R6 release sequence, exit criteria and existing R/E/F/A identifiers rem
 |---|---|
 | Product direction, release gates, scope, priority class, approved roadmap changes | This build plan, via operator-reviewed PR |
 | Work packages, acceptance criteria, dependencies, assignee and issue/PR state | GitHub Issues, native issue relationships and PRs |
-| Live portfolio views, horizon, triage and relative rank within a release | GitHub Projects V2, once configured; derived release/priority fields are reconciled against this plan |
+| Which release and roadmap ID an issue belongs to | GitHub milestones R1–R6 and the roadmap ID in the issue title. A GitHub Project, if the operator creates one, is a view over the same issues and holds nothing that this plan or the issues do not |
 | Execution, budgets, stage state, candidate SHA and assurance | Existing factory job records and event logs in the private factory home; GitHub CI/PR evidence |
 | Public README and future HSF roadmap panel | Derived summaries, never independently edited strategic plans |
 
-Use one HSF GitHub Project for the public engine backlog. Use a separate private project or per-repository views for private delivery portfolios; never sync private names, URLs, paths, logs, credentials or raw telemetry into public artefacts. GitHub Projects is a proposed operational view, not a prerequisite for running the factory. Do not introduce Linear, Jira or a new planning database unless a measured requirement warrants it.
+Each project keeps its roadmap and issues in its own repository; this plan covers the public engine only. Never sync private names, URLs, paths, logs, credentials or raw telemetry into public artefacts. A GitHub Project is an optional view, not a prerequisite for running the factory. Do not introduce Linear, Jira or a new planning database unless a measured requirement warrants it.
 
 ### Portfolio and planning workflow
 
 - Preserve R1–R6 as the release spine. Now = current approved release and explicitly approved dependency/urgent work; Next = following release preparation, not automatically queued; Later = subsequent releases and unscheduled candidates. Do not assign arbitrary calendar dates or move exit gates to make a timeline look green.
 - Use the existing R/E/F/A IDs; map each issue to a primary roadmap ID (or an explicit unmapped triage state) and retain related IDs. Use repository-qualified issue numbers as unique work-package keys, not a second RM counter. One job, one issue, one PR remains the execution contract.
-- Suggested project fields: Roadmap ID, release, horizon, priority class (P0/P1/P2), relative rank, effort, confidence, risk, approval, execution status, evidence state, target milestone. Native issue dependencies and sub-issues are preferred over copied dependency text. Create views for release roadmap, approved backlog, blocked/at risk, delivery, assurance and Kaizen; derive views over the same items.
+- Give each issue one milestone (R1–R6) and put its primary roadmap ID in the title, as in `(R1.7, first slice)`. Native issue dependencies and sub-issues are preferred over copied dependency text. If a Project is created, add only what GitHub does not already hold, such as relative rank; do not copy release, priority or status into fields that can drift.
 - Intake proposals remain unqueued. The operator approves the scope and acceptance criteria; only authorised intake applies the configured queue label (default `factory`). Project status and model recommendations never substitute for that label or the engine's policy. Rejected, deferred and superseded proposals retain decision rationale.
-- Keep current release and hard security/CI blockers ahead of discretionary work. Within an eligible priority class use lightweight WSJF-style ranking: weighted value (business/customer 25%, engineering acceleration 25%, risk reduction 20%, strategic enablement 20%, urgency 10%), each rated 0–10, multiplied by confidence (0–1), divided by positive relative effort (1/2/3/5/8/13). Weights are provisional; unknown inputs remain unscored. Dependencies, operator decisions, budget and capacity override score. Do not use this to select a job automatically before R3.1.
-- Define status separately from evidence: proposed / approved / in progress / blocked / implemented / verified / released; evidence levels documented / stand-in tested / real-project verified / release gate met. GitHub merge or issue closure is not automatically verified or released. Cite evidence and SHA; record unknowns explicitly.
-- Weekly: operator reviews outcomes, blocked work, capacity and proposed rank changes. Daily or on demand: reconcile open issues, PRs and CI; report stale or orphan work, never change strategic intent silently. At release exit: review evidence against the unchanged gate. Monthly: review realised benefits and the North Star, not issue count. Use existing cost, operator time, quality and lead-time measures; add queue age, WIP, blocked time and forecast accuracy once baseline data is available.
+- Keep current release and hard security/CI blockers ahead of discretionary work. Until R3.1 the operator orders work by hand and no score is kept. From R3.1 (RM-M3), within an eligible priority class, use lightweight WSJF-style ranking: weighted value (business/customer 25%, engineering acceleration 25%, risk reduction 20%, strategic enablement 20%, urgency 10%), each rated 0–10, multiplied by confidence (0–1), divided by positive relative effort (1/2/3/5/8/13). Weights are provisional; unknown inputs remain unscored. Dependencies, operator decisions, budget and capacity override score. Do not use this to select a job automatically before R3.1.
+- Define status separately from evidence, and record both in the backlog table. Status: planned / in progress / blocked / implemented / verified / released. Evidence: documented / stand-in tested / real-project verified / release gate met. GitHub merge or issue closure is not automatically verified or released. Cite evidence and SHA; record unknowns explicitly.
+- Weekly: operator reviews outcomes, blocked work, capacity and proposed rank changes. Daily or on demand: reconcile open issues, PRs and CI; report stale or orphan work, never change strategic intent silently. At release exit: review evidence against the unchanged gate. Monthly: review realised benefits and the North Star, not issue count. Quarterly: review the product direction section and the comparable systems. Use existing cost, operator time, quality and lead-time measures; add queue age, WIP, blocked time and forecast accuracy once baseline data is available.
 
 ### Incremental adoption (proposed work, not new release gates)
 
 | Slice | Existing release alignment | Acceptance |
 |---|---|---|
-| RM-M1 — lightweight portfolio | R1, after immediate safety work; operator administration only | Reconcile all open issues to existing IDs, flag unresolved mappings and duplicate work, create optional GitHub Project views and record explicit approval before queueing; no runtime changes. |
-| RM-M2 — machine-readable roadmap and reconciliation | R2.1/R2.3 | Schema-validated JSON index derived from this plan (IDs, release, priority, evidence references), reproducible generation, duplicate/unknown-ID and invalid dependency detection, report-only drift check in CI. Keep strategic edits in the reviewed build plan; no second editable plan. |
+| RM-M1 — lightweight portfolio | R1, after immediate safety work; operator administration only | Create milestones R1–R6. Give every open issue a milestone and a primary roadmap ID in its title, or mark it unmapped. Flag duplicate work and record explicit approval before queueing. A GitHub Project is optional; no runtime changes. |
+| RM-M2 — machine-readable roadmap and reconciliation | R2.1/R2.3 | A report-only CI check: backlog IDs in this plan are unique, and every roadmap ID cited in an issue title exists here. No generated index until RM-M3 or RM-M4 needs one to read. Keep strategic edits in the reviewed build plan; no second editable plan. |
 | RM-M3 — capacity-aware prioritisation | R3.1/R3.2 | Scheduler consumes validated approved issue rank and dependencies, retains resume/recovery precedence, fails closed on unknown required dependency/approval, respects host/project capacity, budgets and WIP. Deterministic tie-break and stand-in tests for conflicts, missing data, lease recovery and budget limits. |
 | RM-M4 — portfolio dashboard | R4.2/E6.4/F10 | Extend existing dashboard with read-only roadmap, live execution/evidence states, blocked work and decision queue. Test redaction, access and stale/unavailable data. Do not create a new frontend stack or expose private data. |
 | RM-M5 — evidence-led recommendations | R5.1/R5.2/F1 | Use existing knowledge packs, Kaizen and shadow council to propose changes with provenance, expected value, confidence and dependencies. Operator reviews; no agent grants approval, edits policy or queues work. External signals remain R6.2/F4/F8, with untrusted-input controls. |
@@ -500,3 +526,16 @@ Three items from the 23 Nov run need no work:
 - Create the private factory home repo.
 - Create a fine-grained GitHub token per project (contents, pull requests, issues, and actions read and write to see and re-run CI that never started; no workflow scope, no admin), the model login token for the container, and the key for the council's models.
 - Label the first few low-risk issues on the first real project.
+
+## Version history
+
+- v6.9 (proposed 2026-11-29) — adds the product direction section and the Status and Evidence columns of the backlog; adopts roadmap management at reduced scope (decision 11); moves this history out of the header. No status promoted, no release reordered.
+- v6.8 (proposed 2026-11-29) — roadmap management, GitHub Projects and release-aligned adoption; no status promotion or release reordering.
+- v6.7 (2026-11-28) — adds R3.2, project run profiles: per-project schedule, test, PR and merge policy.
+- v6.6 (2026-11-25) — the one roadmap. F9 to F11 (model router, kanban job view, plugin distribution) are added from the model-router branch. It consolidates the v6.5 release sequence, the deployable-roadmap phases, the agent roster, the feature list, the provider spec and the two Gemini plans; their decisions are in [Roadmap decisions](#roadmap-decisions) and the old files are archived under `docs/archive/roadmap-proposals-2026-11-25/`.
+- v6.5 (2026-11-25) — six evidence-gated releases; assurance, isolation, scale and delivery engineering prioritised.
+- v6.4 (2026-11-24) — adds four engine tasks from Binley's 24 Nov run (E2.5, E2.6, E3.5, E5.5).
+- v6.3 (2026-11-24) adds FullAuto mode: an option the operator selects for a job, a run or a project, under which no job waits for a person, inside a policy the operator writes.
+- v6.2 (2026-11-24) adds the lessons from Binley's second overnight run (23 Nov) to the engine track.
+- v6.1 (2026-11-23) sets the operating model (a central factory, deployed as a container), puts the core engine first on a three-week timebox, and orders the features that follow. It was checked against thirteen comparable systems ([feature comparison](feature-comparison.md)).
+- v5 closed Binley as the idea validation.
