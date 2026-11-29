@@ -18,7 +18,7 @@ import proc  # Windows process helpers, factory/bin/proc.py
 
 proc.setup()
 
-LAYOUT = proc.layout(__file__)  # central home, or the factory inside the project's repo
+LAYOUT = proc.layout()  # <home>/projects/<project>/ and <home>/work/<project>/
 REPO = LAYOUT["repo"]
 LABELS = json.loads(LAYOUT["config"].read_text())["labels"]
 GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))  # tests point this at a stand-in
