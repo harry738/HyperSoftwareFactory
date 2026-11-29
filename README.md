@@ -367,7 +367,7 @@ Every stage transition appends one event row. A weekly review reads failures, co
 4. **A bounded round budget.** Each job starts with a budget of review-fix rounds, three by default (`max_rounds` in `factory/config.json`). Operator feedback grants a fresh budget. This stops agent cycles from running forever.
 5. **Secrets stay outside the sandbox.**
 
-The target is to enforce these by the platform (branch protection, token scopes, runner budgets) rather than by agent instructions. The working factory enforces the round budget and the evidence rule in its scripts today. When the factory merges, it pins the commit its merge gate passed: if anything is pushed to the branch after the gate, GitHub refuses the merge and the job goes to a person. A PR merged outside the factory is recorded as merged without checking the factory's review evidence. Required GitHub reviews and branch protection are separate controls, and they do not verify that evidence.
+The target is to enforce these by the platform (branch protection, token scopes, runner budgets) rather than by agent instructions. The working factory enforces the round budget and the evidence rule in its scripts today. When the factory merges, it pins the commit its merge gate passed: if anything is pushed to the branch after the gate, GitHub refuses the merge and the job goes to a person. After CI passes and before it merges, it re-checks the base branch and the always-stop rules, and hands the job to a person if the base keeps moving. A PR merged outside the factory is recorded as merged without checking the factory's review evidence. Required GitHub reviews and branch protection are separate controls, and they do not verify that evidence.
 
 ## Use cases
 
@@ -384,7 +384,7 @@ The target is to enforce these by the platform (branch protection, token scopes,
 
 One roadmap: the [build plan](reference/build-plan.md). It sets the release sequence, decisions and engine tasks. The [roadmap management operating model](reference/build-plan.md#roadmap-management--operating-model-v68-proposal) proposes GitHub Projects V2 as the operational portfolio view, with issue-to-roadmap traceability, evidence-led prioritisation and phased automation. The release names and exit criteria are summarised here.
 
-**Now: R1, the reliable factory.** Next is E1.6, the first job on a real project, which needs the operator. Then CI classification (R1.3), the PR policy (R1.7) and serial merging (R1.9).
+**Now: R1, the reliable factory.** Next is E1.6, the first job on a real project, which needs the operator. Then CI classification (R1.3), the PR policy (R1.7) and the rest of serial merging (R1.9).
 
 | Release | Focus | Exit |
 |---|---|---|

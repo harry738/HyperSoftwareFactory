@@ -22,11 +22,23 @@ HOME = TMP / "home"
 PY = Path(sys.executable).as_posix()
 
 FAKE_GH = r'''
-import json, os, re, sys
+import json, os, re, subprocess, sys
 from datetime import datetime, timezone
 from pathlib import Path
 path = Path(__file__).with_name("gh-state.json")
 s = json.loads(path.read_text())
+origin = lambda *args, **kw: subprocess.run(["git", "--git-dir", str(path.with_name("origin.git")), *args],
+                                            capture_output=True, text=True, **kw)
+def move_base():  # someone pushes a new commit to main, in a file nobody else writes
+    n = s["base_moves"] = s.get("base_moves", 0) + 1
+    e = {**os.environ, "GIT_INDEX_FILE": str(path.with_name("base-index")), "GIT_AUTHOR_NAME": "t",
+         "GIT_AUTHOR_EMAIL": "t@example.test", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.test"}
+    blob = origin("hash-object", "-w", "--stdin", input="moved %d\n" % n, check=True).stdout.strip()
+    origin("read-tree", "main", env=e, check=True)
+    origin("update-index", "--add", "--cacheinfo", "100644,%s,moved-base-%d.txt" % (blob, n), env=e, check=True)
+    tree = origin("write-tree", env=e, check=True).stdout.strip()
+    commit = origin("commit-tree", tree, "-p", "main", "-m", "base moved %d" % n, env=e, check=True).stdout.strip()
+    origin("update-ref", "refs/heads/main", commit, check=True)
 a = sys.argv[1:]
 opt = lambda name: a[a.index(name) + 1] if name in a else None
 issue = lambda: next(i for i in s["issues"] if i["number"] == int(a[2]))
@@ -44,6 +56,8 @@ elif a[:2] == ["run", "rerun"]:
             p["checks"] = []
 elif a[:2] == ["pr", "merge"]:
     pr()["merge_args"] = a[3:]
+    if os.environ.get("FAKE_MERGE_BASE"):  # does what GitHub would merge contain the newest main?
+        pr()["merge_had_base"] = origin("merge-base", "--is-ancestor", "main", "refs/heads/" + pr()["head"]).returncode == 0
     if os.environ.get("FAKE_HEAD_MOVED"):  # someone pushed to the branch after the merge gate passed
         pr()["headRefOid"] = "f" * 40
         path.write_text(json.dumps(s, indent=1))
@@ -90,6 +104,15 @@ elif a[:2] == ["pr", "checks"]:
     if os.environ.get("FAKE_CHECKS"):  # they stay on the PR until a re-run, as on GitHub
         pr()["checks"] = json.loads(os.environ["FAKE_CHECKS"])
         path.write_text(json.dumps(s, indent=1))
+    if "--watch" in a:  # the CI wait: the base and the labels can change while it lasts
+        waits = pr()["ci_waits"] = pr().get("ci_waits", 0) + 1
+        if os.environ.get("FAKE_CI_HEADS"):
+            pr().setdefault("ci_heads", []).append(origin("rev-parse", "refs/heads/" + pr()["head"]).stdout.strip())
+        if os.environ.get("FAKE_BASE_MOVES") == "every" or (os.environ.get("FAKE_BASE_MOVES") == "first" and waits == 1):
+            move_base()
+        if os.environ.get("FAKE_CI_LABEL"):
+            i = next(i for i in s["issues"] if i["number"] == int(os.environ["FAKE_CI_LABEL"]))
+            i["labels"] = sorted(set(i["labels"]) | {"human-merge"})
     if pr().get("checks") == "error":
         sys.exit("HTTP 502: Bad Gateway")
     checks = pr().get("checks", [])
@@ -204,6 +227,7 @@ JOBS = HOME / "work" / "demo" / "jobs"
 def env(**extra):
     # UTF-8 mode on, so proc.setup() starts each engine script once rather than twice on Windows.
     return {**os.environ, "PYTHONUTF8": "1", "FACTORY_HOME": str(HOME), "GH_TOKEN": "secret", "FAKE_FAIL": "", "FAKE_UNAVAILABLE": "", "FAKE_STALL": "", "FAKE_FLAKY": "", "FAKE_INTAKE": "", "FAKE_TOUCH": "", "FAKE_SILENT": "", "FAKE_EDIT": "", "FAKE_SPEC": "", "FAKE_CHECKS": "", "FAKE_MERGEABLE": "", "FAKE_HEAD_MOVED": "", "FAKE_GATE_FAIL": "", "FAKE_PR_LIST_FAIL": "",
+            "FAKE_BASE_MOVES": "", "FAKE_CI_LABEL": "", "FAKE_CI_HEADS": "", "FAKE_MERGE_BASE": "",
             "FACTORY_GH": f"{PY} {(TMP / 'fake_gh.py').as_posix()}", "FACTORY_CLAUDE": f"{PY} {(TMP / 'fake_claude.py').as_posix()}", **extra}
 
 
@@ -1253,6 +1277,51 @@ def test_a_stage_that_hits_the_cli_cap_is_not_tried_again():
     assert stages_run(53).count("builder") == 1, stages_run(53)  # a cap is not a passing failure, whatever its text says
     rows = [json.loads(line) for line in (JOBS / j["id"] / "usage.jsonl").read_text().splitlines()]
     assert [r["how"] for r in rows if r["agent"] == "builder"] == ["failed"], rows
+
+
+def run_with_a_ci_wait(n, **fakes):
+    """Run issue n to an unattended merge with no CI settle pauses, then put the config back as it was."""
+    before = config()
+    config(unattended_merge=True, ci_settle_seconds=0)
+    label(n)
+    # A moved base makes `job merge` commit a real merge, which needs the identity a host has and CI does not.
+    who = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.test", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.test"}
+    try:
+        res = factory("run", "demo", **who, **fakes)
+    finally:
+        (CONF / "config.json").write_text(json.dumps(before))
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(n)
+    return j, next(p for p in gh_state()["prs"] if p["number"] == j["pr"])
+
+
+def test_a_base_that_moves_during_the_ci_wait_is_merged_in_before_the_merge():
+    j, pr = run_with_a_ci_wait(63, FAKE_BASE_MOVES="first", FAKE_CI_HEADS="1", FAKE_MERGE_BASE="1")
+    assert j["stage"] == "merged", j
+    heads = pr["ci_heads"]
+    assert len(heads) == 2, heads  # one more sync, gate and CI cycle for the one move
+    assert pr["merge_had_base"] is True, pr
+    sha = pr["merge_args"][pr["merge_args"].index("--match-head-commit") + 1]
+    assert sha == heads[1] and sha != heads[0], (pr["merge_args"], heads)
+
+
+def test_a_base_that_keeps_moving_hands_the_job_to_a_person_after_three_cycles():
+    j, pr = run_with_a_ci_wait(61, FAKE_BASE_MOVES="every", FAKE_CI_HEADS="1")
+    assert len(pr["ci_heads"]) == 3, pr["ci_heads"]
+    assert j["stage"] == "needs-human", j
+    assert pr["state"] != "MERGED" and "merge_args" not in pr, pr
+    said = pr["comments"][-1]["body"]
+    assert "kept moving" in said and "3" in said, said
+    assert "factory:needs-human" in gh_state()["issues"][60]["labels"]
+
+
+def test_a_human_merge_label_added_during_the_ci_wait_stops_the_merge():
+    j, pr = run_with_a_ci_wait(62, FAKE_CI_LABEL="62")
+    assert j["stage"] == "needs-human", j
+    assert pr["state"] != "MERGED" and "merge_args" not in pr, pr
+    assert j["always_stop"] == ["the issue is labelled `human-merge`"], j
+    assert "human-merge" in pr["comments"][-1]["body"], pr["comments"][-1]
+    assert events(62)[-1]["to"] == "needs-human" and events(62)[-1]["always_stop"], events(62)[-1]
 
 
 if __name__ == "__main__":
