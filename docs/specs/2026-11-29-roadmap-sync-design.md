@@ -25,7 +25,7 @@ All of them live in the private factory home, under `projects/<project>/`. No jo
 | `roadmap.json` | The operator now; the autopilot's later slices | The items: what is wanted, in what order of importance, and what depends on what |
 | `roadmap.status.json` | `factory roadmap sync` only | Everything computed: status, evidence, linked issues and PRs, rank, mismatches |
 | `ROADMAP.md` | `factory roadmap sync` only | The readable roadmap, generated from the two files above |
-| `roadmap.runs.jsonl` | `factory roadmap sync` only | One line per sync run: time, counts, mismatches. The switch-on test reads it |
+| `roadmap.runs.jsonl` | `factory roadmap sync` only | One line per sync run, including a run that was halted or refused: time, outcome, counts, mismatches. The switch-on test reads it |
 
 Keeping authored and computed data in separate files is what makes "status is never typed" true: nobody edits the computed file, and the sync never edits the authored one.
 
@@ -81,7 +81,7 @@ One optional top-level field, `snapshot`, names a file in the project's repo tha
 
 ## Linking issues to items
 
-An issue belongs to an item when its title ends with the item's ID in parentheses, as the repo's issues already do: `(R1.7, first slice)`. The ID is the first token inside the final parentheses.
+An issue belongs to an item when its title ends with the item's ID in parentheses, as the repo's issues already do: `(R1.7, first slice)`. The ID is the first token inside the final parentheses. That token counts as a citation only when it starts with a capital letter and contains a digit: `(urgent)` or `(follow-up)` cites nothing, and the issue is unmapped. `(R9.9)` cites an ID, and is a mismatch if no item has it.
 
 - An issue that cites an ID not in the roadmap is a mismatch.
 - An issue with no ID is listed as unmapped. That is a count in the report, not an error.
@@ -89,7 +89,7 @@ An issue belongs to an item when its title ends with the item's ID in parenthese
 
 ## Computed status
 
-The sync reads every issue and PR of the project, in every state, and the project's job records. If any read is incomplete it stops and writes nothing: a source that could not be read is never treated as empty.
+The sync reads every issue and PR of the project, in every state, and the project's job records. If any read is incomplete it stops and writes no status file and no view: a source that could not be read is never treated as empty. The one thing it still writes is a line in `roadmap.runs.jsonl` saying the run was halted.
 
 | Status | Rule |
 |---|---|
@@ -113,7 +113,7 @@ Rank is computed, in this order:
 
 1. Pinned items.
 2. Blockers.
-3. Items in the current stage, then later stages in order, then items with no stage.
+3. Items in the current stage or an earlier one, as one group; then later stages in order; then items with no stage.
 4. Score, highest first: `value × confidence ÷ effort`, each raised to the project's weight. A weight of zero removes that factor.
 5. Ties: lower effort first, then ID.
 
@@ -130,8 +130,9 @@ An item is **ready** when it is not closed, not `never_queue`, and everything it
 5. An item closed as done that still has an open linked issue or PR.
 6. An item closed as superseded with no reason.
 7. A published snapshot that differs from what the sync generates now.
+8. An ID that was in the last status file and is no longer in the roadmap file. An item is never deleted, and a changed ID shows up as a deleted one. The status file keeps the missing ID listed until the item is back.
 
-Mismatches 1 to 3 make the file invalid, and the sync refuses to run. Mismatches 4 to 7 are reported and counted.
+Mismatches 1 to 3 make the file invalid, and the sync refuses to run. Mismatches 4 to 8 are reported and counted.
 
 ## Commands
 
@@ -154,8 +155,8 @@ After that, the backlog table in `reference/build-plan.md` is a dated snapshot p
 ## How it is proved
 
 - The validator: one test per rule in the field table and per mismatch 1 to 3, each with a file that breaks only that rule.
-- The sync: a stand-in for `gh`, as `factory/test_run.py` already uses, serving canned issues, PRs and job records. One test per status rule and per mismatch 4 to 7.
-- A halted read: the stand-in returns a short page, and the test shows that no file is written.
+- The sync: a stand-in for `gh`, as `factory/test_run.py` already uses, serving canned issues, PRs and job records. One test per status rule and per mismatch 4 to 8.
+- A halted read: the stand-in returns a short page, and the test shows that no status file or view is written and that the run log gets one line.
 - Determinism: the same inputs give byte-identical output files.
 - No test calls a model or the network.
 
@@ -166,12 +167,12 @@ Each slice is one issue and one PR.
 | # | Slice | Done when |
 |---|---|---|
 | 1 | The roadmap file format and `factory roadmap check` | Every field rule and mismatches 1 to 3 are enforced and tested |
-| 2 | `factory roadmap sync`: read issues, PRs and job records, write the status file | Every status rule and mismatches 4 to 6 are tested; a halted read writes nothing |
+| 2 | `factory roadmap sync`: read issues, PRs and job records, write the status file | Every status rule and mismatches 4 to 6 and 8 are tested; a halted read writes nothing |
 | 3 | Rank and the generated views | `ROADMAP.md` and the backlog table are generated; output is byte-identical for the same inputs |
 | 4 | Sync at the start of `factory run`, in dry-run, with `roadmap.runs.jsonl` | A run reports the sync's counts and continues when the sync fails |
 | 5 | The factory's own roadmap file, and the build plan's table as a snapshot | Mismatch 7 is tested; the operator has merged the first generated table |
 
-**RA-1 is finished** when the factory's own project has completed twenty runs in a row with no validator failure and zero mismatches.
+**RA-1 is finished** when the factory's own project has completed twenty runs in a row with no validator failure and zero mismatches. A halted or refused run is a line in the run log, and it breaks the count.
 
 ## Not in this design
 
