@@ -88,8 +88,8 @@ def repo_labels(repo, names):
     for name in names:
         try:
             done = subprocess.run([*GH, "api", f"repos/{{owner}}/{{repo}}/labels/{quote(name, safe='')}"],
-                                  cwd=repo, capture_output=True, text=True)
-        except OSError:
+                                  cwd=repo, capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
             return None
         if done.returncode == 0:
             have.add(name)
@@ -128,12 +128,12 @@ def python_tests(repo):
 def readiness_rows(repo, conf):
     """What the factory needs before the first job, as (ok, what, fix) rows. A checklist, not a score.
     It only reads: gh is asked GET requests and nothing is written."""
-    config = json.loads((conf / "config.json").read_text())
+    config = json.loads((conf / "config.json").read_text(encoding="utf-8"))
 
     def works(cmd):
         try:
-            return subprocess.run(cmd, cwd=repo, capture_output=True, text=True).returncode == 0
-        except OSError:
+            return subprocess.run(cmd, cwd=repo, capture_output=True, text=True, timeout=60).returncode == 0
+        except (OSError, subprocess.SubprocessError):
             return False
 
     def output(cmd):

@@ -257,6 +257,7 @@
   .meter { height: 12px; border: 1px solid var(--line); background: var(--bg); margin-top: 8px; }
   .meter span { display: block; height: 100%; background: var(--mint); }
   .meter.high span { background: var(--amber); }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .s-json { margin: 0; max-height: 480px; overflow: auto; background: var(--bg); border: 1px solid var(--line); padding: 12px 14px; font-family: var(--mono); font-size: 12px; color: var(--text2); white-space: pre; }
 
   /* Rendered markdown */
@@ -374,6 +375,7 @@
       <button class="close" data-close aria-label="Close">×</button>
     </div>
     <div class="s-body" id="s-body" tabindex="0" role="region" aria-label="Project settings"></div>
+    <p class="sr-only" id="s-status" role="status"></p>
   </aside>
 </div>
 
@@ -927,7 +929,7 @@ function settingsHtml(data) {
       'stage_stall_minutes', 'retry_waits_seconds', 'unattended_merge', 'merge_method', 'base_branch'].map((k) => [k, val(c[k])]))),
     section('PATHS', kv([['protected_paths', val(c.protected_paths)], ['sensitive_paths', val(c.sensitive_paths)],
       ...byKey('risk_paths', c.risk_paths, val)])),
-    section('CONFIG.JSON', `<pre class="s-json">${esc(JSON.stringify(c, null, 2))}</pre>`),
+    section('CONFIG.JSON', `<pre class="s-json" tabindex="0" aria-label="config.json">${esc(JSON.stringify(c, null, 2))}</pre>`),
   ].join('')
 }
 
@@ -939,20 +941,26 @@ async function openSettings(from) {
   settingsOpen = true
   $('s-num').textContent = p.name
   $('s-body').innerHTML = `${READ_ONLY}<p class="note">Reading the settings and running factory check…</p>`
+  $('s-body').setAttribute('aria-busy', 'true')
+  $('s-status').textContent = ''
   $('s-body').scrollTop = 0
   document.body.classList.add('settings-open')
   // Modal like the job drawer: the page behind is inert, and focus waits for the .25s slide.
   for (const el of document.body.children) if (el.id !== 's-overlay') el.inert = true
   setTimeout(() => { if (settingsOpen && gen === settingsGen) $('s-drawer').querySelector('.close').focus() }, 260)
-  let html
+  let html, said
   try {
     const data = JSON.parse(await fetchText(`${p.slug}/settings.json`))
     html = data.error ? `<p class="note">${esc(data.error)}</p>` : settingsHtml(data)
+    said = data.error ? `Settings could not be read: ${data.error}` : 'Settings loaded.'
   } catch (err) {
     html = `<p class="note">${esc(err.message)}</p>`
+    said = `Settings could not be read: ${err.message}`
   }
   if (gen !== settingsGen) return // closed, or opened again, while it loaded
   $('s-body').innerHTML = READ_ONLY + html
+  $('s-body').removeAttribute('aria-busy')
+  $('s-status').textContent = said // the drawer's live region: focus stays on Close while this loads
 }
 
 function closeSettings() {

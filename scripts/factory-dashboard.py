@@ -25,13 +25,16 @@ real projects and paths on your machine. config/projects.example.yaml shows its 
 
 Requires PyYAML (pip install -r requirements.txt). Listens on localhost only.
 """
-import json, os, re, shlex, subprocess, sys, time
+import json, os, re, shlex, subprocess, sys, threading, time
 from datetime import datetime, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "factory" / "bin"))
+import proc  # noqa: E402  kill_tree, for a factory check that runs too long
 
 FACTORY_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = FACTORY_ROOT / "config" / "projects.yaml"
@@ -42,6 +45,7 @@ pr_cache = {}  # repo -> (fetched at, payload)
 FACTORY = [sys.executable, str(FACTORY_ROOT / "factory" / "bin" / "factory")]
 CHECK_TTL, CHECK_TIMEOUT = 60, 45  # seconds; the checklist asks gh several times, so a slow gh must not hang the page
 check_cache = {}  # project -> (fetched at, rows or {"error": ...})
+check_locks = {}  # project -> Lock: one factory check at a time, so requests during a slow one wait for it
 SECRET = re.compile(r"token|secret|password|passwd|api[_-]?key|authorization|credential", re.I)
 HIDDEN = "[hidden]"
 
@@ -135,19 +139,33 @@ def redact_config(config):
 
 def readiness(project):
     """The rows of `factory check <project> --json`, or {"error": ...}; cached for CHECK_TTL seconds."""
-    at, payload = check_cache.get(project, (0, None))
-    if time.time() - at < CHECK_TTL:
+    with check_locks.setdefault(project, threading.Lock()):
+        at, payload = check_cache.get(project, (0, None))
+        if time.time() - at < CHECK_TTL:
+            return payload
+        try:
+            payload = run_check(project)
+        except subprocess.TimeoutExpired:
+            payload = {"error": f"factory check took longer than {CHECK_TIMEOUT}s (is gh slow or waiting?)"}
+        except (OSError, ValueError) as e:
+            payload = {"error": str(e)}
+        check_cache[project] = (time.time(), payload)
         return payload
-    try:
-        r = subprocess.run([*FACTORY, "check", project, "--json"], capture_output=True, text=True, encoding="utf-8",
-                           stdin=subprocess.DEVNULL, timeout=CHECK_TIMEOUT, env={**os.environ, "FACTORY_HOME": str(HOME)})
-        payload = json.loads(r.stdout) if r.returncode == 0 else {"error": r.stderr.strip() or f"factory check exited {r.returncode}"}
-    except subprocess.TimeoutExpired:
-        payload = {"error": f"factory check took longer than {CHECK_TIMEOUT}s (is gh slow or waiting?)"}
-    except (OSError, ValueError) as e:
-        payload = {"error": str(e)}
-    check_cache[project] = (time.time(), payload)
-    return payload
+
+
+def run_check(project):
+    """Run `factory check <project> --json`. On timeout the whole process tree is stopped, so the gh or
+    claude it was waiting on is not left running."""
+    with subprocess.Popen([*FACTORY, "check", project, "--json"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+                          env={**os.environ, "FACTORY_HOME": str(HOME)}, start_new_session=True) as child:
+        try:
+            out, err = child.communicate(timeout=CHECK_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            proc.kill_tree(child.pid)
+            child.communicate()
+            raise
+    return json.loads(out) if child.returncode == 0 else {"error": err.strip() or f"factory check exited {child.returncode}"}
 
 
 def spent_today(jobs):
@@ -209,9 +227,17 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(pull_requests(self.projects[slug]["repo"]))
         if leaf == "settings.json" and slug in self.projects:
             return self.send_json(settings(self.projects[slug]))
+        if self.mcp_file(path):
+            return self.send_error(404)  # the stage's MCP servers, with their headers and env: secrets
         if path == "/":
             self.path = "/dashboard-pixel.html"  # the current layout; the previous one stays at /dashboard.html
         super().do_GET()
+
+    def mcp_file(self, path):
+        """Whether a jobs path names a job's mcp-<agent>.json, however it is spelled: the name is taken from
+        the file it resolves to, so case, escapes and Windows short or trailing-dot names do not get past."""
+        name = os.path.basename(os.path.realpath(self.translate_path(path))).lower()
+        return name.startswith("mcp-") and name.endswith(".json")
 
     def translate_path(self, path):
         # /<slug>/jobs/... is that project's jobs directory; all else is this repo's factory/.

@@ -64,6 +64,10 @@ with tempfile.TemporaryDirectory() as tmp:
         assert e.code == 403
     assert get("/gamma/jobs/002-y/job.json") == (200, '{"id": "002-y"}')
     assert "002-y/" in get("/gamma/jobs/")[1]
+    (central / "mcp-builder.json").write_text('{"mcpServers": {"docs": {"headers": {"Authorization": "private"}}}}')
+    for spelling in ("mcp-builder.json", "MCP-Builder.json", "%6dcp-builder.json", "mcp-builder.json/"):
+        assert get(f"/gamma/jobs/002-y/{spelling}")[0] == 404, f"{spelling}: a stage's MCP headers and env were served"
+    assert "mcp-builder.json" in get("/gamma/jobs/002-y/")[1], "the listing still shows the file is there"
     assert get("/delta/jobs/")[0] == 404, "no job yet: the page shows an empty board"
     for escape in ("/gamma/jobs/../../../projects/gamma/config.json",
                    "/gamma/jobs/%2e%2e/%2e%2e/%2e%2e/projects/gamma/config.json"):
@@ -96,7 +100,8 @@ with tempfile.TemporaryDirectory() as tmp:
         "from pathlib import Path\n"
         "with open(Path(__file__).with_name('check-calls.txt'), 'a') as f: f.write(' '.join(sys.argv[1:]) + ' ' + os.environ['FACTORY_HOME'] + '\\n')\n"
         "if sys.argv[2] == 'delta': sys.exit('factory: delta has no clone; onboard it again')\n"
-        "if sys.argv[2] == 'beta': time.sleep(5)\n"
+        "if sys.argv[2] == 'beta': import subprocess; subprocess.run([sys.executable, '-c',"
+        " 'import sys, time; time.sleep(3); open(sys.argv[1], \"w\")', str(Path(__file__).with_name('orphan.txt'))])\n"
         "print(json.dumps([{'ok': True, 'what': 'GitHub CLI signed in', 'fix': 'set GH_TOKEN'},"
         " {'ok': False, 'what': 'CONTEXT.md', 'fix': 'add <b>one</b>'}]))\n")
     fd.FACTORY, fd.CHECK_TIMEOUT = [sys.executable, str(stub)], 2
@@ -122,7 +127,16 @@ with tempfile.TemporaryDirectory() as tmp:
     assert calls == [f"check gamma --json {fd.HOME}"], "the checklist runs once a minute per project, with FACTORY_HOME set"
     delta = json.loads(get("/delta/settings.json")[1])
     assert delta["readiness"] == {"error": "factory: delta has no clone; onboard it again"}, delta
-    assert "took longer than 2s" in json.loads(get("/beta/settings.json")[1])["readiness"]["error"], "a slow check does not hang the page"
+    slow = []  # two requests during one slow check: the second waits for the first instead of starting another
+    pair = [threading.Thread(target=lambda: slow.append(json.loads(get("/beta/settings.json")[1]))) for _ in range(2)]
+    for t in pair:
+        t.start()
+    for t in pair:
+        t.join()
+    assert len(slow) == 2 and all("took longer than 2s" in r["readiness"]["error"] for r in slow), "a slow check does not hang the page"
+    assert sum(" beta " in c for c in (tmp / "check-calls.txt").read_text().splitlines()) == 1, "one check at a time per project"
+    fd.time.sleep(2)
+    assert not (tmp / "orphan.txt").exists(), "the gh a timed-out check was waiting on kept running"
     assert "error" in json.loads(get("/alpha/settings.json")[1]), "a registry-only project has no central config"
     assert get("/nope/settings.json")[0] == 404
     try:
