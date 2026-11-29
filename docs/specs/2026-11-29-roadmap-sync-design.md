@@ -25,7 +25,7 @@ All of them live in the private factory home, under `projects/<project>/`. No jo
 | `roadmap.json` | The operator now; the autopilot's later slices | The items: what is wanted, in what order of importance, and what depends on what |
 | `roadmap.status.json` | `factory roadmap sync` only | Everything computed: status, evidence, linked issues and PRs, rank, mismatches |
 | `ROADMAP.md` | `factory roadmap sync` only | The readable roadmap, generated from the two files above |
-| `roadmap.runs.jsonl` | `factory roadmap sync` only | One line per sync run, including a run that was halted or refused: time, outcome, counts, mismatches. The switch-on test reads it |
+| `roadmap.runs.jsonl` | `factory roadmap sync` only | One line per sync run, including a run that was halted or refused: time, origin (`run` or `manual`), outcome, counts, mismatches. The switch-on test reads it |
 
 Keeping authored and computed data in separate files is what makes "status is never typed" true: nobody edits the computed file, and the sync never edits the authored one.
 
@@ -62,7 +62,7 @@ JSON, read with the standard library.
 
 | Field | Rule |
 |---|---|
-| `id` | Unique, never reused, never changed. Letters, digits, `.` and `-` |
+| `id` | Unique, never reused, never changed. Letters, digits, `.` and `-`, starting with a capital letter and containing a digit, so that every valid ID can be cited in an issue title |
 | `stage` | Optional. If present it is one of `stages`. A project with no stages leaves both out |
 | `value` | 1 to 5. What "value" means for the project is written in its policy, not here |
 | `confidence` | 0 to 1 |
@@ -89,7 +89,7 @@ An issue belongs to an item when its title ends with the item's ID in parenthese
 
 ## Computed status
 
-The sync reads every issue and PR of the project, in every state, and the project's job records. If any read is incomplete it stops and writes no status file and no view: a source that could not be read is never treated as empty. The one thing it still writes is a line in `roadmap.runs.jsonl` saying the run was halted.
+The sync reads every issue and PR of the project, in every state, and the project's job records. If any read is incomplete it stops and writes no status file and no view: a source that could not be read is never treated as empty. The one thing it still writes is a line in `roadmap.runs.jsonl` saying the run was halted. The run log arrives with slice 4.
 
 | Status | Rule |
 |---|---|
@@ -167,12 +167,12 @@ Each slice is one issue and one PR.
 | # | Slice | Done when |
 |---|---|---|
 | 1 | The roadmap file format and `factory roadmap check` | Every field rule and mismatches 1 to 3 are enforced and tested |
-| 2 | `factory roadmap sync`: read issues, PRs and job records, write the status file | Every status rule and mismatches 4 to 6 and 8 are tested; a halted read writes nothing |
+| 2 | `factory roadmap sync`: read issues, PRs and job records, write the status file | Every status rule and mismatches 4 to 6 and 8 are tested; a halted read writes no status file |
 | 3 | Rank and the generated views | `ROADMAP.md` and the backlog table are generated; output is byte-identical for the same inputs |
 | 4 | Sync at the start of `factory run`, in dry-run, with `roadmap.runs.jsonl` | A run reports the sync's counts and continues when the sync fails |
 | 5 | The factory's own roadmap file, and the build plan's table as a snapshot | Mismatch 7 is tested; the operator has merged the first generated table |
 
-**RA-1 is finished** when the factory's own project has completed twenty runs in a row with no validator failure and zero mismatches. A halted or refused run is a line in the run log, and it breaks the count.
+**RA-1 is finished** when the factory's own project has completed twenty runs in a row with no validator failure and zero mismatches. A halted or refused run is a line in the run log, and it breaks the count. Only lines written by `factory run` count; a sync started by hand does not.
 
 ## Not in this design
 
