@@ -1,6 +1,6 @@
 # Roadmap format, validator and status sync — design
 
-**Status:** draft for operator review, 2026-11-29. Nothing here is built.
+**Status:** approved by the operator, 2026-11-29. Nothing here is built.
 **Build plan:** slice RA-1 of the roadmap autopilot (decision 11 of the v6.9 proposal).
 **Scope:** the read-only part of the roadmap autopilot. A roadmap file per project, a validator, and a script that computes each item's status from GitHub and the job records. It queues nothing and calls no model.
 
@@ -75,7 +75,9 @@ JSON, read with the standard library.
 | `closed` | `null`, or `{"as": "done"}`, or `{"as": "superseded", "reason": "..."}`. An item is never deleted |
 | `evidence` | Entries the operator records for levels a script cannot compute: `{"level": "real-project verified", "ref": "..."}` or `{"level": "release gate met", "ref": "..."}` |
 
-There is no `status` field and no `score` field. A file that has either is invalid.
+There is no `status` field and no `score` field. A file that has either is invalid, and so is a file with any other field this design does not name: a misspelt `pinned` must not be ignored silently.
+
+One optional top-level field, `snapshot`, names a file in the project's repo that carries a published copy of the roadmap table (see "The factory's own roadmap").
 
 ## Linking issues to items
 
@@ -123,7 +125,7 @@ An item is **ready** when it is not closed, not `never_queue`, and everything it
 
 1. A duplicate ID.
 2. A dependency on an ID that does not exist, or a dependency cycle.
-3. A field outside its allowed values, or a `status` or `score` field in the roadmap file.
+3. A field outside its allowed values, an unknown field, or a `status` or `score` field in the roadmap file.
 4. An issue title that cites an ID not in the roadmap.
 5. An item closed as done that still has an open linked issue or PR.
 6. An item closed as superseded with no reason.
@@ -145,9 +147,9 @@ The code is one new script, `factory/bin/roadmap`, standard library only. It rea
 
 ## The factory's own roadmap
 
-The factory's own project is the pilot. Its roadmap file is written once from the 22 rows of the build plan's priority backlog, keeping their IDs, by an assistant session with the operator, in the factory home. It is not a factory job, because the factory home is private.
+The factory's own project is the pilot. Its roadmap file is written once by an assistant session with the operator, in the factory home. It holds the 22 rows of the build plan's priority backlog, keeping their IDs, plus one item for every other identifier an issue title already cites (two issues cite `E6.3`) and one for this slice, `RA-1`. Without those, the first sync would report mismatch 4 on every run. It is not a factory job, because the factory home is private.
 
-After that, the backlog table in `reference/build-plan.md` is a dated snapshot printed by `factory roadmap view --table` and published by a PR the operator merges. The build plan keeps the releases, the exit criteria, the decisions and the safety rules. The sync compares the published table with what it would generate and reports a stale snapshot as mismatch 7.
+After that, the backlog table in `reference/build-plan.md` is a dated snapshot printed by `factory roadmap view --table` and published by a PR the operator merges. The roadmap file's `snapshot` field names that file, and the table sits between two marker comments in it. An item added to the roadmap later appears in the next snapshot. The build plan keeps the releases, the exit criteria, the decisions and the safety rules. The sync compares the published table with what it would generate and reports a stale snapshot as mismatch 7.
 
 ## How it is proved
 
@@ -180,7 +182,7 @@ Each slice is one issue and one PR.
 - GitHub milestones and GitHub Projects. The ID in the issue title, read by the sync, replaces both.
 - Importing a roadmap a project already has in another format. That belongs to that project's onboarding.
 
-## Open questions
+## Decided at approval
 
-1. **Old planning issue.** The issue that proposed a GitHub Project and milestones for this repo is superseded by this design. Close it when this design is approved.
-2. **Priority classes.** The build plan's P0, P1 and P2 are not a field here. `blocker`, the stage and the score carry the same intent. If the operator wants the class kept for display, it becomes an optional text field with no effect on rank.
+1. **Old planning issue.** The issue that proposed a GitHub Project and milestones for this repo is superseded by this design and is closed.
+2. **Priority classes.** The build plan's P0, P1 and P2 are not a field here. `blocker`, the stage and the score carry the same intent.
