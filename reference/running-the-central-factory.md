@@ -7,6 +7,7 @@ How to run the factory from its own checkout against projects kept in a factory 
 ```text
 factory onboard <owner/repo | git URL | path> [--name <project>]   register a project and clone it
 factory run <project> [<issue>]                                    work the project's queue, or one issue
+factory loop <project> --every <seconds>                           run the queue every <seconds> until work/<project>/stop exists
 factory status [<project>]                                         jobs by stage, cost and time
 factory check <project> [--json]                                   the readiness checklist again
 ```
@@ -15,6 +16,7 @@ Run it from the factory's checkout as `python factory/bin/factory ...`.
 
 - `onboard` clones the project into the factory home and writes its config folder. A git URL or a local path is cloned with `git`; `<owner/repo>` is cloned with `gh repo clone`. Without `--name`, the project name is the repo's name in lower case, with anything other than letters and digits turned into `-`. If `work/<project>/repo/` already exists, it skips the clone and uses that one, whatever you onboarded from, so give a different project a different name. It copies the `config.json` and `checks.sh` templates only where they don't exist yet. When it creates `config.json`, it adds `repo` (what you onboarded from) and sets `base_branch` from the clone's default branch (`origin/HEAD`), keeping the template's `main` when that can't be read, so check it; an existing `config.json` is left as it is. It then prints a readiness checklist.
 - `run <project>` works every labelled issue in the project's queue; `run <project> <issue>` works one issue. It first looks at jobs waiting for a person, in case their pull request asks for another round (see below).
+- `loop <project> --every <seconds>` starts `run <project>`, waits `<seconds>` (a whole number above 0) after it exits, and repeats; the interval counts from the end of one run to the start of the next, and only one run is in progress at a time. Before each run, and at least once a second while it waits, it looks for the stop file `work/<project>/stop`; when the file exists it prints `loop: stop file found, stopping` and exits 0. It never interrupts a run, and it never creates or deletes the stop file, so remove it before starting the loop again. Each run is logged as `loop: run <n> started <time>` and `loop: run <n> ended <time>, exit <code>`, in UTC. A failed run does not end the loop: its exit code is logged and the loop waits as usual.
 - `check <project>` prints the readiness checklist for an onboarded project, from its clone and config folder, as `onboard` does at the end. It clones nothing, creates no labels and writes nothing. With `--json` it prints the rows as `[{"ok": true, "what": "...", "fix": "..."}]`; the dashboard's Settings page shows them.
 - `status <project>` runs `job summary` for that project: a table of its jobs with issue, stage, PR, cost and time. `status` with no project does the same for every project in the factory home.
 
@@ -25,7 +27,7 @@ Run it from the factory's checkout as `python factory/bin/factory ...`.
 | Folder | What it holds |
 |---|---|
 | `projects/<project>/` | The project's settings: `config.json`, `checks.sh` and an optional `setup.sh` |
-| `work/<project>/` | What the factory works in: `repo/` (the clone), `worktrees/` (one per job) and `jobs/` (each job's state and files) |
+| `work/<project>/` | What the factory works in: `repo/` (the clone), `worktrees/` (one per job) and `jobs/` (each job's state and files), and the optional `stop` file that ends `factory loop` |
 
 A project is registered when `projects/<project>/config.json` exists. Nothing of the factory's goes inside the project's repo. The factory home names real projects, so keep it out of any public repo.
 
