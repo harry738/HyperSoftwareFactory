@@ -1115,8 +1115,10 @@ def run_with_a_ci_wait(n, **fakes):
     before = config()
     config(unattended_merge=True, ci_settle_seconds=0)
     label(n)
+    # A moved base makes `job merge` commit a real merge, which needs the identity a host has and CI does not.
+    who = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.test", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.test"}
     try:
-        res = factory("run", "demo", **fakes)
+        res = factory("run", "demo", **who, **fakes)
     finally:
         (CONF / "config.json").write_text(json.dumps(before))
     assert res.returncode == 0, res.stdout + res.stderr
