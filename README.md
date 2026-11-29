@@ -382,7 +382,7 @@ The target is to enforce these by the platform (branch protection, token scopes,
 
 ## Roadmap
 
-One roadmap: the [build plan](reference/build-plan.md). It sets the release sequence, decisions and engine tasks. Its [product direction](reference/build-plan.md#product-direction) says who the factory is for. Its [roadmap management operating model](reference/build-plan.md#roadmap-management--operating-model) keeps direction and status in the build plan and traces issues to it by milestone and roadmap ID. The release names and exit criteria are summarised here.
+One roadmap: the [build plan](reference/build-plan.md). It sets the release sequence, decisions and engine tasks. Its [product direction](reference/build-plan.md#product-direction) says who the factory is for. Its [roadmap autopilot](reference/build-plan.md#roadmap-management--the-roadmap-autopilot) section says how the factory will keep a roadmap for each project. The release names and exit criteria are summarised here.
 
 **Now: R1, the reliable factory.** Next is E1.6, the first job on a real project, which needs the operator. Then CI classification (R1.3), the PR policy (R1.7) and the rest of serial merging (R1.9).
 
@@ -397,7 +397,7 @@ One roadmap: the [build plan](reference/build-plan.md). It sets the release sequ
 
 Autonomy levels L1–L4 are earned per project on real jobs and are defined in the build plan.
 
-Now–Next–Later is a view of R1–R6, not a new release sequence. The existing queue label remains the execution authorisation mechanism; portfolio rank cannot bypass engine policy. A GitHub Project is optional. Roadmap automation is not built; each part waits for the release it belongs to.
+Now–Next–Later is a view of R1–R6, not a new release sequence. The existing queue label remains the execution authorisation mechanism; portfolio rank cannot bypass engine policy. The roadmap autopilot is designed and not built.
 
 This is a product summary, not a change to the delivery order. Alternative builders, mid-run steering, a merge queue, webhook server and mobile app are not in scope.
 

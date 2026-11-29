@@ -1,6 +1,6 @@
 # Software Factory — Build Plan
 
-**Version:** v6.9 (proposed 2026-11-29) — product direction, backlog status and evidence columns, roadmap management adopted at reduced scope. No status promoted, no release reordered. Earlier versions: [Version history](#version-history).
+**Version:** v6.9 (proposed 2026-11-29) — product direction, backlog status and evidence columns, the roadmap autopilot, the tighten-only control model and Docker Desktop as the runtime. No status promoted, no release reordered. Earlier versions: [Version history](#version-history).
 
 This repo is public. Nothing here names a real project, a private repo or a local path; those live in the factory's private home (see below).
 
@@ -80,7 +80,10 @@ Taken in v6.6 unless marked. Each can be reversed by a reviewed change to this f
 | 8 | What happens to the Gemini plans? | 1.1 and 1.3 go to R2.4; 2.3 to R2.1; 3.2 to R2.3; 4.1 to R5.1; 4.2 to R5.2. Not adopted: the pnpm/Vitest/`tsc` stack rule, a global 90% coverage gate, multi-tenant scope, and the "autonomous" wording. Own projects only. |
 | 9 | Where do the contested features go? | F5 holdout checks in R2. F7 second project and E5 concurrency in R3. F2 Hermes and F6 deploy in R4. F4 market watch and F8 intake in R6. |
 | 10 | Which headline metric and thresholds? | The North Star in the measurement section. The L1–L4 thresholds in the evidence track of this file, not the README. Serial merging (R1.9) is not a merge queue. |
-| 11 | How is the roadmap administered? (v6.9) | By the [operating model](#roadmap-management--operating-model) below, at reduced scope. This file holds direction and status. GitHub milestones R1–R6 and the roadmap ID in the issue title trace issues to it. The queue label authorises work. A GitHub Project is optional. RM-M2 to RM-M5 are built in their own releases, not ahead of them. |
+| 11 | How is a roadmap kept? (v6.9) | By the [roadmap autopilot](#roadmap-management--the-roadmap-autopilot) below. Each project has its own roadmap, kept in the private factory home and maintained by the factory. It is automatic for a project once the operator switches it on, inside central limits, a written policy and a self-stop. This replaces the manual model proposed in v6.8. |
+| 12 | Where does the factory run? (v6.9) | On local Docker Desktop: a control container, a launcher that holds the Docker socket, and a new job container for each stage run. Design in `docs/specs/2026-11-29-container-isolation-design.md`; built as R1.5. No private project runs before its first eight slices. |
+| 13 | Who can change a control? (v6.9) | The central configuration states the most any project may do. A project chooses at or below that and can tighten a control, never loosen it. A project that says nothing gets the safest setting. Six hard controls have no setting at all: agents hold no GitHub token or project secret; every job is isolated; a failed gate or a protected path never merges; every PR gets an independent review with evidence; only a person switches a mode or edits a policy; every automatic decision is logged. |
+| 14 | Which engine? (v6.9) | Claude, on the operator's subscription, is the only engine for now. Other engines come through the provider layer (R5.3). A manager agent that runs the factory day to day arrives with R4, working through the operator's own commands. |
 
 ### Mapping of retired items
 
@@ -132,47 +135,63 @@ Two v6.4 conflicts require an explicit policy decision: council rewrites beyond 
 
 Source-level review: [aa8fe5e](https://github.com/harry738/HyperSoftwareFactory/commit/aa8fe5e0b83778bab4fead22e51b8619d4e43d6b). Not a live execution or penetration test; recheck the latest code before closing findings.
 
-## Roadmap management — operating model
+## Roadmap management — the roadmap autopilot
 
-The R1–R6 release sequence, exit criteria and existing R/E/F/A identifiers remain authoritative. This section governs how that roadmap is administered; it does not create a competing roadmap, promote any implementation status, approve new execution, or change the operator's merge policy.
+Each project has its own roadmap, and the factory maintains it. For this repo the R1–R6 sequence, the exit criteria and the R/E/F/A identifiers stay authoritative. The autopilot manages backlog items; it never touches a release gate. Nothing in this section is built yet.
 
-Proposed in v6.8 and adopted at reduced scope in v6.9 (decision 11). The reductions: milestones are the release view and a GitHub Project is optional; the field and view lists are cut; scoring waits for R3.1; RM-M2 starts as an ID check, not a generated index.
+### What is automatic, and what bounds it
+
+- **A mode per project, off by default.** The operator switches it on by writing the project's policy in the private factory home: its goals, its limits and what must never be queued. No agent can switch it on or edit the policy.
+- **Automatic up to the queue.** With the mode on, the factory changes the roadmap and queues work with no approval. Merging stays under the merge rules (R1.7 and the autonomy level).
+- **What it may change.** It may add items, re-rank them and rewrite any item the operator has not pinned. It never deletes an item: a dropped one is marked superseded, with the reason. It never edits goals, a policy, an exit criterion or a safety rule.
+- **The operator can always steer.** Pin an item to the top, block one for good, or add one by hand, and the autopilot obeys.
+- **Central limits.** The control model of decision 13 applies: queue size, new items per day and the risk tier of automatic work have central limits, and a project chooses at or below them.
+- **It stops itself.** After three failures in its last ten queued jobs it stops queueing and tells the operator. A failure is a job rejected at intake, a PR closed unmerged, or a merge reverted within 14 days.
+- **Trusted sources first.** Ideas come from the operator's notes and issues, the reviewers' follow-up notes, and failed jobs and CI. Text from outside waits for R1.5 isolation and still passes through a summariser with no tools (F4, F8).
 
 ### Source-of-truth contract
 
 | Information | Authoritative source |
 |---|---|
-| Product direction, release gates, scope, priority class, approved roadmap changes | This build plan, via operator-reviewed PR |
-| Work packages, acceptance criteria, dependencies, assignee and issue/PR state | GitHub Issues, native issue relationships and PRs |
-| Which release and roadmap ID an issue belongs to | GitHub milestones R1–R6 and the roadmap ID in the issue title. A GitHub Project, if the operator creates one, is a view over the same issues and holds nothing that this plan or the issues do not |
-| Execution, budgets, stage state, candidate SHA and assurance | Existing factory job records and event logs in the private factory home; GitHub CI/PR evidence |
-| Public README and future HSF roadmap panel | Derived summaries, never independently edited strategic plans |
+| Product direction, release gates, decisions, safety rules | This build plan, via operator-reviewed PR |
+| A project's roadmap items, their rank, status and evidence | The roadmap file in the private factory home, written only by the engine. Status and evidence are computed from GitHub and the job records, never typed |
+| Work packages, acceptance criteria, issue and PR state | GitHub issues and PRs |
+| Execution, budgets, stage state, candidate SHA and assurance | The job records and event log in the private factory home; GitHub CI and PR evidence |
+| The README, the backlog table in this file, the dashboard's roadmap page | Generated summaries and dated snapshots. Until status sync exists, the Status and Evidence columns are changed by hand in the PR that changes the facts |
 
-Each project keeps its roadmap and issues in its own repository; this plan covers the public engine only. Never sync private names, URLs, paths, logs, credentials or raw telemetry into public artefacts. A GitHub Project is an optional view, not a prerequisite for running the factory. Do not introduce Linear, Jira or a new planning database unless a measured requirement warrants it.
+The engine and this roadmap never contain a project's specifics. A project's goals, weights, never-rules and any roadmap it brings with it live in that project's policy. Never sync private names, URLs, paths, logs, credentials or raw telemetry into public artefacts.
 
-### Portfolio and planning workflow
+### The loop
 
-- Preserve R1–R6 as the release spine. Now = current approved release and explicitly approved dependency/urgent work; Next = following release preparation, not automatically queued; Later = subsequent releases and unscheduled candidates. Do not assign arbitrary calendar dates or move exit gates to make a timeline look green.
-- Use the existing R/E/F/A IDs; map each issue to a primary roadmap ID (or an explicit unmapped triage state) and retain related IDs. Use repository-qualified issue numbers as unique work-package keys, not a second RM counter. One job, one issue, one PR remains the execution contract.
-- Give each issue one milestone (R1–R6) and put its primary roadmap ID in the title, as in `(R1.7, first slice)`. Native issue dependencies and sub-issues are preferred over copied dependency text. If a Project is created, add only what GitHub does not already hold, such as relative rank; do not copy release, priority or status into fields that can drift.
-- Intake proposals remain unqueued. The operator approves the scope and acceptance criteria; only authorised intake applies the configured queue label (default `factory`). Project status and model recommendations never substitute for that label or the engine's policy. Rejected, deferred and superseded proposals retain decision rationale.
-- Keep current release and hard security/CI blockers ahead of discretionary work. Until R3.1 the operator orders work by hand and no score is kept. From R3.1 (RM-M3), within an eligible priority class, use lightweight WSJF-style ranking: weighted value (business/customer 25%, engineering acceleration 25%, risk reduction 20%, strategic enablement 20%, urgency 10%), each rated 0–10, multiplied by confidence (0–1), divided by positive relative effort (1/2/3/5/8/13). Weights are provisional; unknown inputs remain unscored. Dependencies, operator decisions, budget and capacity override score. Do not use this to select a job automatically before R3.1.
-- Define status separately from evidence, and record both in the backlog table. Status: planned / in progress / blocked / implemented / verified / released. Evidence: documented / stand-in tested / real-project verified / release gate met. GitHub merge or issue closure is not automatically verified or released. Cite evidence and SHA; record unknowns explicitly.
-- Weekly: operator reviews outcomes, blocked work, capacity and proposed rank changes. Daily or on demand: reconcile open issues, PRs and CI; report stale or orphan work, never change strategic intent silently. At release exit: review evidence against the unchanged gate. Monthly: review realised benefits and the North Star, not issue count. Quarterly: review the product direction section and the comparable systems. Use existing cost, operator time, quality and lead-time measures; add queue age, WIP, blocked time and forecast accuracy once baseline data is available.
-
-### Incremental adoption (proposed work, not new release gates)
-
-| Slice | Existing release alignment | Acceptance |
+| Step | Done by | What it does |
 |---|---|---|
-| RM-M1 — lightweight portfolio | R1, after immediate safety work; operator administration only | Create milestones R1–R6. Give every open issue a milestone and a primary roadmap ID in its title, or mark it unmapped. Flag duplicate work and record explicit approval before queueing. A GitHub Project is optional; no runtime changes. |
-| RM-M2 — machine-readable roadmap and reconciliation | R2.1/R2.3 | A report-only CI check: backlog IDs in this plan are unique, and every roadmap ID cited in an issue title exists here. No generated index until RM-M3 or RM-M4 needs one to read. Keep strategic edits in the reviewed build plan; no second editable plan. |
-| RM-M3 — capacity-aware prioritisation | R3.1/R3.2 | Scheduler consumes validated approved issue rank and dependencies, retains resume/recovery precedence, fails closed on unknown required dependency/approval, respects host/project capacity, budgets and WIP. Deterministic tie-break and stand-in tests for conflicts, missing data, lease recovery and budget limits. |
-| RM-M4 — portfolio dashboard | R4.2/E6.4/F10 | Extend existing dashboard with read-only roadmap, live execution/evidence states, blocked work and decision queue. Test redaction, access and stale/unavailable data. Do not create a new frontend stack or expose private data. |
-| RM-M5 — evidence-led recommendations | R5.1/R5.2/F1 | Use existing knowledge packs, Kaizen and shadow council to propose changes with provenance, expected value, confidence and dependencies. Operator reviews; no agent grants approval, edits policy or queues work. External signals remain R6.2/F4/F8, with untrusted-input controls. |
+| Sync | Script | Computes each item's status and evidence from issues, PRs, CI and job records, and regenerates the readable roadmap |
+| Intake | Model | Turns new signals into proposed items, each citing its source |
+| Rank | Script | Applies one scoring formula (value × confidence ÷ effort, with the project's own meaning of value and its weights) and the dependency order |
+| Slice | Model | Cuts the top ready items into issues with acceptance criteria |
+| Queue | Script | Labels issues for the factory in rank order, up to the limits |
+| Check | Script | Validates everything, counts mismatches, and stops queueing if a check fails |
 
-The RM-M identifiers identify adoption slices only, not replacements for delivery IDs. Schedule them by reviewed changes to this plan; keep them unqueued until approved. No new agent services, direct agent GitHub credentials, multi-tenancy, alternative builders or autonomous merges are authorised by this section. Use the existing engine as the integration boundary and read-only credentials for observation; keep project updates, if later approved, scoped and audited through the engine/operator. No missing API permission may cause the runtime to bypass a gate.
+The control flow is a script. A model fills in content at two steps and decides nothing about what happens next. Every model output is checked by a script before it is applied, and a second, independent read-only stage reviews new items and issues. Sync runs on every run. The model steps run at most once a day per project, on that project's budget.
 
-Implementation references: [GitHub Projects](https://docs.github.com/en/issues/planning-and-tracking-with-projects/learning-about-projects/about-projects), [Projects automation](https://docs.github.com/en/issues/planning-and-tracking-with-projects/automating-your-project/using-the-api-to-manage-projects), [WSJF](https://scaledagileframework.com/wsjf/), [DORA metrics](https://dora.dev/guides/dora-metrics-four-keys/).
+### Accuracy
+
+Three numbers, counted on every run: zero mismatches between roadmap status and GitHub; at least eight of every ten queued jobs merged; zero duplicate issues created.
+
+### Switching a project on
+
+The autopilot runs in dry-run for a project, logging what it would do, until it has completed twenty runs with no check failure, twenty spot-checked statuses are all right, and the operator would have accepted at least eight of its first ten proposed issues. Then the operator switches the mode on once. That is a test of the autopilot, not an approval of each change.
+
+### Delivery
+
+| Slice | When | Acceptance |
+|---|---|---|
+| RA-1 — format, validator and status sync | Now. Read-only, on the factory's own repo, in dry-run | A roadmap file with unique IDs, valid dependencies and one scoring formula; status and evidence for every item computed; the backlog table of this file generated as a dated snapshot; zero mismatches |
+| RA-2 — slice and queue | After RA-1. On a private project only after the first eight R1.5 slices | The top ready items become issues with acceptance criteria and are queued up to the limits; the self-stop works |
+| RA-3 — intake | After RA-2 | Trusted signals become proposed items that cite their source; a duplicate is refused |
+| RA-4 — ranking inputs and self-grading | After RA-3 | Each automatic decision is graded later by what happened to the job; the grades feed the self-stop and the reports |
+
+The RA identifiers name adoption slices only. Each gets its own design before any issue is written. The dashboard's roadmap page arrives with R4.2, and recommendations drawn from the knowledge packs and Kaizen with R5.
 
 ## Project run profiles (R3.2)
 
@@ -437,7 +456,7 @@ Hermes starts `factory run` on a schedule and tells the operator when a job need
 - A market watch per project, run by Hermes: competitor changelogs, release notes and blogs, GitHub, Hacker News and Reddit to begin with. Sources that need a login or paid access come later.
 - Hermes writes its output to a drop folder in a fixed format. The engine reads it and makes every GitHub call.
 - An active competitor list, kept as a tracked file in the project's repo. The factory is registered as one of its own projects; its list is [competitors.md](competitors.md).
-- Each week the engine opens one PR with the dated digest and any changes to the list, and files the ideas as proposal issues. A proposal is never queued automatically: the operator decides, and the Dev council may take over triage for a project once it has merge power there.
+- Each week the engine opens one PR with the dated digest and any changes to the list, and files the ideas as proposal issues. A proposal is never queued automatically, except in a project where the operator has switched the roadmap autopilot on. Elsewhere the operator decides, and the Dev council may take over triage for a project once it has merge power there.
 - External text passes through a summariser with no tools before any agent that can act sees it.
 
 ### F5 — Holdout checks
@@ -530,7 +549,7 @@ Three items from the 23 Nov run need no work:
 ## Non-goals
 
 - Steering a run while it is in progress. Feedback goes in between rounds.
-- Other models for the builder or the reviewers. Only council seats use other vendors.
+- Other models for the builder or the reviewers, for now. Claude is the only engine until the provider layer (R5.3). Before then only council seats use other vendors.
 - A merge queue, a webhook server, a mobile app.
 - Parallel builders inside one spec, Prometheus metrics, microVM isolation. Each waits for evidence that it is needed.
 
@@ -549,7 +568,7 @@ Three items from the 23 Nov run need no work:
 
 ## Version history
 
-- v6.9 (proposed 2026-11-29) — adds the product direction section and the Status and Evidence columns of the backlog; adopts roadmap management at reduced scope (decision 11); moves this history out of the header. No status promoted, no release reordered.
+- v6.9 (proposed 2026-11-29) — adds the product direction section and the Status and Evidence columns of the backlog; replaces the v6.8 roadmap management proposal with the roadmap autopilot (decision 11); records Docker Desktop as the runtime (decision 12), the tighten-only control model (decision 13) and Claude as the only engine for now (decision 14); moves this history out of the header. No status promoted, no release reordered.
 - v6.8 (proposed 2026-11-29) — roadmap management, GitHub Projects and release-aligned adoption; no status promotion or release reordering.
 - v6.7 (2026-11-28) — adds R3.2, project run profiles: per-project schedule, test, PR and merge policy.
 - v6.6 (2026-11-25) — the one roadmap. F9 to F11 (model router, kanban job view, plugin distribution) are added from the model-router branch. It consolidates the v6.5 release sequence, the deployable-roadmap phases, the agent roster, the feature list, the provider spec and the two Gemini plans; their decisions are in [Roadmap decisions](#roadmap-decisions) and the old files are archived under `docs/archive/roadmap-proposals-2026-11-25/`.
