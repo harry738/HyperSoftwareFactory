@@ -64,6 +64,10 @@ with tempfile.TemporaryDirectory() as tmp:
         assert e.code == 403
     assert get("/gamma/jobs/002-y/job.json") == (200, '{"id": "002-y"}')
     assert "002-y/" in get("/gamma/jobs/")[1]
+    (central / "mcp-builder.json").write_text('{"mcpServers": {"docs": {"headers": {"Authorization": "private"}}}}')
+    for spelling in ("mcp-builder.json", "MCP-Builder.json", "%6dcp-builder.json", "mcp-builder.json/"):
+        assert get(f"/gamma/jobs/002-y/{spelling}")[0] == 404, f"{spelling}: a stage's MCP headers and env were served"
+    assert "mcp-builder.json" in get("/gamma/jobs/002-y/")[1], "the listing still shows the file is there"
     assert get("/delta/jobs/")[0] == 404, "no job yet: the page shows an empty board"
     for escape in ("/gamma/jobs/../../../projects/gamma/config.json",
                    "/gamma/jobs/%2e%2e/%2e%2e/%2e%2e/projects/gamma/config.json"):
@@ -72,6 +76,83 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "001-x/" in get("/alpha/jobs/")[1], "the board reads the directory listing"
     assert get("/") == (200, (fd.FACTORY_ROOT / "factory" / "dashboard-pixel.html").read_bytes().decode()), "/ serves the current layout"
     assert get("/dashboard.html")[0] == 200, "the previous layout stays reachable"
+
+    # /<slug>/settings.json: the config with its secrets hidden, the readiness rows, today's spend.
+    secrets = ["s-top", "s-nested", "s-list", "s-dash", "s-auth", "s-cred", "s-header", "s-env", "s-flat-env", "s-pkey", "s-docker"]
+    (fd.HOME / "projects" / "gamma" / "config.json").write_text(json.dumps({
+        "repo": "o/gamma", "note": "private", "github_token": "s-top", "daily_budget_usd": 50, "job_budget_usd": 15,
+        "deploy": {"Password": "s-nested", "hosts": [{"apiKey": "s-list"}, {"api-key": "s-dash"}], "private_key": "s-pkey"},
+        "gate_env": {"DOCKER_AUTH_CONFIG": "s-docker", "CI": "1"},
+        "AUTHORIZATION": "s-auth", "store": {"credentials": {"user": "s-cred"}},
+        "mcp": {"docs": {"why": "library docs", "stages": ["builder"],
+                         "server": {"type": "http", "url": "https://docs.example", "headers": {"X-Custom": "s-header"},
+                                    "env": {"PLAIN": "s-env"}}},
+                "flat": {"why": "w", "stages": ["intake"], "server": {"command": "x"}, "env": {"OTHER": "s-flat-env"}}},
+    }))
+    today = fd.datetime.now(fd.timezone.utc).strftime("%Y-%m-%d")
+    (central / "usage.jsonl").write_text("\n".join([
+        json.dumps({"cost_usd": 1.25, "day": today}), json.dumps({"cost_usd": 100, "day": "2001-01-01"}),
+        json.dumps({"cost_usd": 100}), '{"cost_usd": 3, "day": "' + today + '"', ""]))  # the last row is half-written
+    (central.parent / "003-z").mkdir()
+    (central.parent / "003-z" / "usage.jsonl").write_text(json.dumps({"cost_usd": 0.5, "day": today}) + "\n")
+    stub = tmp / "factory_stub.py"  # stands in for factory/bin/factory: no gh, no claude
+    stub.write_text(
+        "import json, os, sys, time\n"
+        "from pathlib import Path\n"
+        "with open(Path(__file__).with_name('check-calls.txt'), 'a') as f: f.write(' '.join(sys.argv[1:]) + ' ' + os.environ['FACTORY_HOME'] + '\\n')\n"
+        "if sys.argv[2] == 'delta': sys.exit('factory: delta has no clone; onboard it again')\n"
+        "if sys.argv[2] == 'beta': import subprocess; subprocess.run([sys.executable, '-c',"
+        " 'import sys, time; time.sleep(3); open(sys.argv[1], \"w\")', str(Path(__file__).with_name('orphan.txt'))])\n"
+        "print(json.dumps([{'ok': True, 'what': 'GitHub CLI signed in', 'fix': 'set GH_TOKEN'},"
+        " {'ok': False, 'what': 'CONTEXT.md', 'fix': 'add <b>one</b>'}]))\n")
+    fd.FACTORY, fd.CHECK_TIMEOUT = [sys.executable, str(stub)], 2
+    for name in ("beta", "delta"):
+        (fd.HOME / "projects" / name / "config.json").write_text('{"note": "private"}')
+    status, body = get("/gamma/settings.json")
+    assert status == 200, status
+    for secret in secrets:
+        assert secret not in body, f"{secret} was served"
+    s = json.loads(body)
+    c = s["config"]
+    assert c["github_token"] == c["AUTHORIZATION"] == c["deploy"]["Password"] == c["store"]["credentials"] == "[hidden]", c
+    assert c["deploy"]["hosts"] == [{"apiKey": "[hidden]"}, {"api-key": "[hidden]"}], c
+    assert c["mcp"]["docs"]["server"]["headers"] == {"X-Custom": "[hidden]"} and c["mcp"]["docs"]["server"]["env"] == {"PLAIN": "[hidden]"}
+    assert c["mcp"]["flat"]["env"] == {"OTHER": "[hidden]"}, c["mcp"]["flat"]
+    assert c["mcp"]["docs"]["why"] == "library docs" and c["mcp"]["docs"]["stages"] == ["builder"], "a grant's why and stages stay"
+    assert c["mcp"]["docs"]["server"]["url"] == "https://docs.example" and c["job_budget_usd"] == 15 and c["repo"] == "o/gamma"
+    assert c["gate_env"] == {"DOCKER_AUTH_CONFIG": "[hidden]", "CI": "1"} and c["deploy"]["private_key"] == "[hidden]", c
+    assert s["spend"] == {"day": today, "today_usd": 1.75, "daily_budget_usd": 50}, s["spend"]
+    assert s["readiness"] == [{"ok": True, "what": "GitHub CLI signed in", "fix": "set GH_TOKEN"},
+                              {"ok": False, "what": "CONTEXT.md", "fix": "add <b>one</b>"}], s["readiness"]
+    assert get("/gamma/settings.json")[1] == body, "the cached answer"
+    calls = (tmp / "check-calls.txt").read_text().splitlines()
+    assert calls == [f"check gamma --json {fd.HOME}"], "the checklist runs once a minute per project, with FACTORY_HOME set"
+    delta = json.loads(get("/delta/settings.json")[1])
+    assert delta["readiness"] == {"error": "factory: delta has no clone; onboard it again"}, delta
+    slow = []  # two requests during one slow check: the second waits for the first instead of starting another
+    pair = [threading.Thread(target=lambda: slow.append(json.loads(get("/beta/settings.json")[1]))) for _ in range(2)]
+    for t in pair:
+        t.start()
+    for t in pair:
+        t.join()
+    assert len(slow) == 2 and all("took longer than 2s" in r["readiness"]["error"] for r in slow), "a slow check does not hang the page"
+    assert sum(" beta " in c for c in (tmp / "check-calls.txt").read_text().splitlines()) == 1, "one check at a time per project"
+    fd.time.sleep(2)
+    assert not (tmp / "orphan.txt").exists(), "the gh a timed-out check was waiting on kept running"
+    assert "error" in json.loads(get("/alpha/settings.json")[1]), "a registry-only project has no central config"
+    assert get("/nope/settings.json")[0] == 404
+    try:
+        urllib.request.urlopen(urllib.request.Request(base + "/gamma/settings.json", headers={"Host": "evil.example"}))
+        raise AssertionError("a foreign Host header was served settings")
+    except urllib.error.HTTPError as e:
+        assert e.code == 403
+    try:
+        urllib.request.urlopen(urllib.request.Request(base + "/gamma/settings.json", data=b"{}", method="POST"))
+        raise AssertionError("settings accepted a POST")
+    except urllib.error.HTTPError as e:
+        assert e.code == 501
+    assert len((tmp / "check-calls.txt").read_text().splitlines()) == 3, "the refused requests ran nothing"
+
     fd.HOME = tmp / "none"
     assert fd.load_projects()["beta"]["jobs"] is None, "no checkout, no board"
     for escape in ("/alpha/jobs/../config.json", "/alpha/jobs/%2e%2e/config.json",
