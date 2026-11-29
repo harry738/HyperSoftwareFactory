@@ -1,6 +1,6 @@
 # Software Factory — Build Plan
 
-**Version:** v6.7 (2026-11-28) — adds R3.2, project run profiles: per-project schedule, test, PR and merge policy. v6.6 (2026-11-25) — the one roadmap. F9 to F11 (model router, kanban job view, plugin distribution) are added from the model-router branch. It consolidates the v6.5 release sequence, the deployable-roadmap phases, the agent roster, the feature list, the provider spec and the two Gemini plans; their decisions are in [Roadmap decisions](#roadmap-decisions) and the old files are archived under `docs/archive/roadmap-proposals-2026-11-25/`. v6.5 (2026-11-25) — six evidence-gated releases; assurance, isolation, scale and delivery engineering prioritised. v6.4 (2026-11-24) — adds four engine tasks from Binley's 24 Nov run (E2.5, E2.6, E3.5, E5.5). v6.3 (2026-11-24) adds FullAuto mode: an option the operator selects for a job, a run or a project, under which no job waits for a person, inside a policy the operator writes. v6.2 (2026-11-24) adds the lessons from Binley's second overnight run (23 Nov) to the engine track. v6.1 (2026-11-23) sets the operating model (a central factory, deployed as a container), puts the core engine first on a three-week timebox, and orders the features that follow. It was checked against thirteen comparable systems ([feature comparison](feature-comparison.md)). v5 closed Binley as the idea validation.
+**Version:** v6.8 (proposed 2026-11-29) — roadmap management, GitHub Projects and release-aligned adoption; no status promotion or release reordering. v6.7 (2026-11-28) — adds R3.2, project run profiles: per-project schedule, test, PR and merge policy. v6.6 (2026-11-25) — the one roadmap. F9 to F11 (model router, kanban job view, plugin distribution) are added from the model-router branch. It consolidates the v6.5 release sequence, the deployable-roadmap phases, the agent roster, the feature list, the provider spec and the two Gemini plans; their decisions are in [Roadmap decisions](#roadmap-decisions) and the old files are archived under `docs/archive/roadmap-proposals-2026-11-25/`. v6.5 (2026-11-25) — six evidence-gated releases; assurance, isolation, scale and delivery engineering prioritised. v6.4 (2026-11-24) — adds four engine tasks from Binley's 24 Nov run (E2.5, E2.6, E3.5, E5.5). v6.3 (2026-11-24) adds FullAuto mode: an option the operator selects for a job, a run or a project, under which no job waits for a person, inside a policy the operator writes. v6.2 (2026-11-24) adds the lessons from Binley's second overnight run (23 Nov) to the engine track. v6.1 (2026-11-23) sets the operating model (a central factory, deployed as a container), puts the core engine first on a three-week timebox, and orders the features that follow. It was checked against thirteen comparable systems ([feature comparison](feature-comparison.md)). v5 closed Binley as the idea validation.
 
 This repo is public. Nothing here names a real project, a private repo or a local path; those live in the factory's private home (see below).
 
@@ -87,6 +87,46 @@ Taken in v6.6. Each can be reversed by a reviewed change to this file, not by a 
 Two v6.4 conflicts require an explicit policy decision: council rewrites beyond the three-round cap, and FullAuto judgement of sensitive/always-stop paths. Until a separately reviewed policy change, the stricter CONTEXT.md rules govern: no extra autonomous round and no override of always-stop paths. No council or model can override mechanical controls. Decline or operator handoff is preferable to an unsafe merge.
 
 Source-level review: [aa8fe5e](https://github.com/harry738/HyperSoftwareFactory/commit/aa8fe5e0b83778bab4fead22e51b8619d4e43d6b). Not a live execution or penetration test; recheck the latest code before closing findings.
+
+## Roadmap management — operating model (v6.8 proposal)
+
+The R1–R6 release sequence, exit criteria and existing R/E/F/A identifiers remain authoritative. This section governs how that roadmap is administered; it does not create a competing roadmap, promote any implementation status, approve new execution, or change the operator's merge policy.
+
+### Source-of-truth contract
+
+| Information | Authoritative source |
+|---|---|
+| Product direction, release gates, scope, priority class, approved roadmap changes | This build plan, via operator-reviewed PR |
+| Work packages, acceptance criteria, dependencies, assignee and issue/PR state | GitHub Issues, native issue relationships and PRs |
+| Live portfolio views, horizon, triage and relative rank within a release | GitHub Projects V2, once configured; derived release/priority fields are reconciled against this plan |
+| Execution, budgets, stage state, candidate SHA and assurance | Existing factory job records and event logs in the private factory home; GitHub CI/PR evidence |
+| Public README and future HSF roadmap panel | Derived summaries, never independently edited strategic plans |
+
+Use one HSF GitHub Project for the public engine backlog. Use a separate private project or per-repository views for private delivery portfolios; never sync private names, URLs, paths, logs, credentials or raw telemetry into public artefacts. GitHub Projects is a proposed operational view, not a prerequisite for running the factory. Do not introduce Linear, Jira or a new planning database unless a measured requirement warrants it.
+
+### Portfolio and planning workflow
+
+- Preserve R1–R6 as the release spine. Now = current approved release and explicitly approved dependency/urgent work; Next = following release preparation, not automatically queued; Later = subsequent releases and unscheduled candidates. Do not assign arbitrary calendar dates or move exit gates to make a timeline look green.
+- Use the existing R/E/F/A IDs; map each issue to a primary roadmap ID (or an explicit unmapped triage state) and retain related IDs. Use repository-qualified issue numbers as unique work-package keys, not a second RM counter. One job, one issue, one PR remains the execution contract.
+- Suggested project fields: Roadmap ID, release, horizon, priority class (P0/P1/P2), relative rank, effort, confidence, risk, approval, execution status, evidence state, target milestone. Native issue dependencies and sub-issues are preferred over copied dependency text. Create views for release roadmap, approved backlog, blocked/at risk, delivery, assurance and Kaizen; derive views over the same items.
+- Intake proposals remain unqueued. The operator approves the scope and acceptance criteria; only authorised intake applies the configured queue label (default `factory`). Project status and model recommendations never substitute for that label or the engine's policy. Rejected, deferred and superseded proposals retain decision rationale.
+- Keep current release and hard security/CI blockers ahead of discretionary work. Within an eligible priority class use lightweight WSJF-style ranking: weighted value (business/customer 25%, engineering acceleration 25%, risk reduction 20%, strategic enablement 20%, urgency 10%), each rated 0–10, multiplied by confidence (0–1), divided by positive relative effort (1/2/3/5/8/13). Weights are provisional; unknown inputs remain unscored. Dependencies, operator decisions, budget and capacity override score. Do not use this to select a job automatically before R3.1.
+- Define status separately from evidence: proposed / approved / in progress / blocked / implemented / verified / released; evidence levels documented / stand-in tested / real-project verified / release gate met. GitHub merge or issue closure is not automatically verified or released. Cite evidence and SHA; record unknowns explicitly.
+- Weekly: operator reviews outcomes, blocked work, capacity and proposed rank changes. Daily or on demand: reconcile open issues, PRs and CI; report stale or orphan work, never change strategic intent silently. At release exit: review evidence against the unchanged gate. Monthly: review realised benefits and the North Star, not issue count. Use existing cost, operator time, quality and lead-time measures; add queue age, WIP, blocked time and forecast accuracy once baseline data is available.
+
+### Incremental adoption (proposed work, not new release gates)
+
+| Slice | Existing release alignment | Acceptance |
+|---|---|---|
+| RM-M1 — lightweight portfolio | R1, after immediate safety work; operator administration only | Reconcile all open issues to existing IDs, flag unresolved mappings and duplicate work, create optional GitHub Project views and record explicit approval before queueing; no runtime changes. |
+| RM-M2 — machine-readable roadmap and reconciliation | R2.1/R2.3 | Schema-validated JSON index derived from this plan (IDs, release, priority, evidence references), reproducible generation, duplicate/unknown-ID and invalid dependency detection, report-only drift check in CI. Keep strategic edits in the reviewed build plan; no second editable plan. |
+| RM-M3 — capacity-aware prioritisation | R3.1/R3.2 | Scheduler consumes validated approved issue rank and dependencies, retains resume/recovery precedence, fails closed on unknown required dependency/approval, respects host/project capacity, budgets and WIP. Deterministic tie-break and stand-in tests for conflicts, missing data, lease recovery and budget limits. |
+| RM-M4 — portfolio dashboard | R4.2/E6.4/F10 | Extend existing dashboard with read-only roadmap, live execution/evidence states, blocked work and decision queue. Test redaction, access and stale/unavailable data. Do not create a new frontend stack or expose private data. |
+| RM-M5 — evidence-led recommendations | R5.1/R5.2/F1 | Use existing knowledge packs, Kaizen and shadow council to propose changes with provenance, expected value, confidence and dependencies. Operator reviews; no agent grants approval, edits policy or queues work. External signals remain R6.2/F4/F8, with untrusted-input controls. |
+
+The RM-M identifiers identify adoption slices only, not replacements for delivery IDs. Schedule them by reviewed changes to this plan; keep them unqueued until approved. No new agent services, direct agent GitHub credentials, multi-tenancy, alternative builders or autonomous merges are authorised by this section. Use the existing engine as the integration boundary and read-only credentials for observation; keep project updates, if later approved, scoped and audited through the engine/operator. No missing API permission may cause the runtime to bypass a gate.
+
+Implementation references: [GitHub Projects](https://docs.github.com/en/issues/planning-and-tracking-with-projects/learning-about-projects/about-projects), [Projects automation](https://docs.github.com/en/issues/planning-and-tracking-with-projects/automating-your-project/using-the-api-to-manage-projects), [WSJF](https://scaledagileframework.com/wsjf/), [DORA metrics](https://dora.dev/guides/dora-metrics-four-keys/).
 
 ## Project run profiles (R3.2)
 
