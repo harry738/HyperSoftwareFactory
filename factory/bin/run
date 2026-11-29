@@ -42,7 +42,7 @@ proc.setup()
 
 BIN = Path(__file__).resolve().parent
 AGENTS = BIN.parents[1] / ".claude" / "agents"
-LAYOUT = proc.layout(__file__)
+LAYOUT = proc.layout()
 REPO, JOBS = LAYOUT["repo"], LAYOUT["jobs"]
 CONFIG = json.loads(LAYOUT["config"].read_text())
 CLAUDE = shlex.split(os.environ.get("FACTORY_CLAUDE", "claude"))  # tests point this at a stand-in

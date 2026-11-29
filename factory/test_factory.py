@@ -21,6 +21,11 @@ import proc  # noqa: E402
 
 proc.setup()
 TMP = Path(tempfile.mkdtemp(prefix="factory-test-"))
+# The scripts need a central home. Override any real one: the tests must not read or write it.
+HOME = Path(tempfile.mkdtemp(prefix="factory-home-"))
+(HOME / "projects" / "test").mkdir(parents=True)
+(HOME / "projects" / "test" / "config.json").write_bytes((ROOT / "factory" / "config.json").read_bytes())
+os.environ.update(FACTORY_HOME=str(HOME), FACTORY_PROJECT="test")
 
 
 def load_script(name):
