@@ -819,19 +819,24 @@ def test_the_pr_policy_reports_a_rule_for_every_open_pr():
         res = policy(FAKE_GH_FAIL="pr list")
         assert res.returncode == 0 and "policy: could not list open PRs:" in res.stdout, res.stdout + res.stderr
         branches = {json.loads(f.read_text())["branch"] for f in JOBS.glob("*/job.json")}
-        others = [p for p in gh_state()["prs"] if p["state"] == "OPEN" and p["number"] not in {801, 802, 803}]
-        assert others and all(p["head"] in branches for p in others), others
+        unseeded = [p for p in gh_state()["prs"] if p["state"] == "OPEN" and p["number"] not in {801, 802, 803}]
+        others = [p for p in unseeded if p["head"] in branches]  # job PRs: no rule matches them
+        # Open PRs earlier tests left that no job owns (other_pr()) are ready outsiders, so rule 1 labels them.
+        outsiders = [p["number"] for p in unseeded if p["head"] not in branches]
+        assert others, unseeded
         for _ in range(2):  # the second run adds no label again
             res = factory("run", "demo")
             assert res.returncode == 0, res.stdout + res.stderr
             assert all(line in res.stdout for line in lines), res.stdout
             assert all(f"policy: PR #{p['number']} no rule matched (notify)" in res.stdout for p in others), res.stdout
+            assert all(f"policy: PR #{n} rule 1 (label): a ready PR no job owns" in res.stdout for n in outsiders), res.stdout
             labelled = {p["number"]: p.get("labels", []) for p in gh_state()["prs"] if p["number"] in {801, 803}}
             assert labelled == {801: ["needs-triage"], 803: ["needs-triage"]}, labelled
-            assert gh_state()["pr_edits"] == [801, 803], gh_state()["pr_edits"]
+            assert sorted(gh_state()["pr_edits"]) == sorted([801, 803, *outsiders]), gh_state()["pr_edits"]
     finally:
         config(pr={"rules": []})
-        gh_state(lambda s: s.update(prs=[p for p in s["prs"] if p["number"] not in {801, 802, 803}]))
+        gh_state(lambda s: s.update(prs=[{**p, "labels": [l for l in p.get("labels", []) if l != "needs-triage"]}
+                                         for p in s["prs"] if p["number"] not in {801, 802, 803}], pr_edits=[]))
 
 
 def test_an_invalid_pr_policy_refuses_the_run():
