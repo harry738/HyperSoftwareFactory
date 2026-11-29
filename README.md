@@ -382,7 +382,7 @@ The target is to enforce these by the platform (branch protection, token scopes,
 
 ## Roadmap
 
-One roadmap: the [build plan](reference/build-plan.md), v6.6. It sets the release sequence, the decisions taken and the engine tasks. The release names and exit criteria are summarised here.
+One roadmap: the [build plan](reference/build-plan.md). It sets the release sequence, decisions and engine tasks. The [roadmap management operating model](reference/build-plan.md#roadmap-management--operating-model-v68-proposal) proposes GitHub Projects V2 as the operational portfolio view, with issue-to-roadmap traceability, evidence-led prioritisation and phased automation. The release names and exit criteria are summarised here.
 
 **Now: R1, the reliable factory.** Next is E1.6, the first job on a real project, which needs the operator. Then CI classification (R1.3), the PR policy (R1.7) and serial merging (R1.9).
 
@@ -390,12 +390,14 @@ One roadmap: the [build plan](reference/build-plan.md), v6.6. It sets the releas
 |---|---|---|
 | R1 Reliable | First real run, fail-closed merge, CI classification, bounded checks, isolation, PR policy | Ten supervised jobs, including a seeded gate failure, a CHANGES round and a runaway-stage kill |
 | R2 Verified | Specification contract, holdout tests, commit-bound evidence, project standards | Every accepted criterion has evidence |
-| R3 Scalable | Durable scheduler, concurrency, second project, conflict resolution | Three concurrent jobs across two projects |
+| R3 Scalable | Durable scheduler, project run profiles, concurrency, second project, conflict resolution | Three concurrent jobs across two projects |
 | R4 Delivery | Hermes, operations console, deploy and rollback | One issue reaches healthy staging |
 | R5 Learning | Knowledge packs, Kaizen, the shadow Dev council, the provider layer | Measured improvement against a baseline |
 | R6 Autonomous | FullAuto, LOW-tier unattended merge, market watch, external intake | Per-project evidence gates met |
 
 Autonomy levels L1–L4 are earned per project on real jobs and are defined in the build plan.
+
+Now–Next–Later is a view of R1–R6, not a new release sequence. The existing queue label remains the execution authorisation mechanism; portfolio rank cannot bypass engine policy. GitHub Projects and roadmap automation are proposed, not configured or implemented by this documentation change.
 
 This is a product summary, not a change to the delivery order. Alternative builders, mid-run steering, a merge queue, webhook server and mobile app are not in scope.
 
