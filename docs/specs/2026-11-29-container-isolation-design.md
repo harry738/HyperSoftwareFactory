@@ -18,7 +18,7 @@ This design delivers the R1 exit line "demonstrate credential/workspace isolatio
 
 ## The rule everything follows from
 
-**No model and no project code runs where a secret or the Docker socket is.**
+**No model and no project code runs where the GitHub token, a project secret or the Docker socket is.** The model login is the one exception, and the Secrets section says how it is limited.
 
 Three things run untrusted content today: agent stages (`claude -p`), `checks.sh` and `setup.sh`. All three move into job containers. The engine stays in the control container and treats everything a job container wrote as data.
 
@@ -29,7 +29,7 @@ Three things run untrusted content today: agent stages (`claude -p`), `checks.sh
 | `control` | The engine scripts: `factory`, `run`, `job`, `gate`, `route` | The GitHub token, the factory home, the main clone of each project, job records | Egress proxy, control list |
 | `launcher` | One small script that starts job containers | The Docker socket | None |
 | `egress` | `proxy.py`, as today | The allowlists | Inside and outside |
-| job container, a new one for each stage run | One agent stage, or `checks.sh`, or `setup.sh` | Its own job's working copy and job folder, and the model login | Egress proxy, job list |
+| job container, a new one for each stage run | One agent stage, or `checks.sh`, or `setup.sh` | Its own job's working copy, an output folder for that run, and the model login | Egress proxy, job list |
 
 `control`, `launcher` and `egress` are long-lived services in `deploy/compose.yaml`. A job container lives for one stage run and is removed when it exits.
 
@@ -45,7 +45,7 @@ A general Docker socket proxy was considered and rejected: such proxies filter b
 
 - **Image:** the project's image from the central configuration. The default is the factory's base image.
 - **User:** the unprivileged factory user, all capabilities dropped, `no-new-privileges`, read-only root filesystem, a `tmpfs` for `/tmp`.
-- **Mounts:** this job's working copy (read-write for the builder, read-only for reviewers), this job's folder (read-write), this job's Claude session folder (read-write, so a retried stage can resume), and the package caches (read-only, except in a `setup` run). Nothing else. Not the factory home, not the main clone, not another job's files, not the Docker socket.
+- **Mounts:** this job's working copy (read-write for the builder, read-only for reviewers), an empty output folder for this run (read-write), the inputs this stage needs from the job's records (read-only), this job's Claude session folder (read-write, so a retried stage can resume), and the package caches as described under Volumes. Nothing else. Not the job's engine records, not the factory home, not the main clone, not another job's files, not the Docker socket.
 - **Network:** an internal network whose only other member is `egress`. No route to the host or to any other container. Job containers get a shorter allowlist than `control`: the model service and the project's package registries, and not GitHub. The engine does every GitHub call and hands a job its code, so a job has no use for GitHub, and GitHub is the easiest allowed host to carry data out through.
 - **Claude Code settings:** a root-owned managed settings file in the image carries the permission rules a project's own settings cannot override. Stages keep today's flags: only the tools the stage is granted, no project or operator settings for narrowed agents, and no MCP server the project configuration did not grant.
 - **Environment:** an explicit list. Everything else is dropped.
@@ -53,6 +53,12 @@ A general Docker socket proxy was considered and rejected: such proxies filter b
 - **Lifetime:** the container is removed on exit, and killed when the caller hangs up, which is how stage time limits and stall kills keep working.
 
 ## Files and git
+
+### Job records
+
+`job.json`, the cost and event rows, and each stage's accepted output are engine records. They stay in the control container and are never mounted writable into a job container, so `factory/bin/job` remains the only writer of job state in fact, not only by convention.
+
+A stage run gets an empty output folder. When the run ends, the engine copies in only the files that role is expected to write, by name and within a size limit, and ignores everything else. A stage cannot change its own stage, its review routing or another stage's review.
 
 ### Working copies
 
@@ -62,19 +68,23 @@ Each job gets its own clone, made by the control container from its main clone, 
 
 The job's clone is writable by the agent, so its git configuration and hooks are untrusted. A git command run inside it by the engine could execute what the agent put there, and a push from it could hand the GitHub token to a credential helper the agent configured.
 
-So the engine never runs git with a job's clone as its repository. When a stage that commits ends, the launcher runs one fixed command in a job container that writes the new commits to a bundle file in the job folder. The control container fetches that bundle into its own main clone with object checking on, and does every diff, protected-path check and push from there.
+So the engine never runs git with a job's clone as its repository. When a stage that commits ends, the launcher runs one fixed command in a job container that writes the new commits to a bundle file in that run's output folder. The control container fetches that bundle into its own main clone with object checking on, and does every diff, protected-path check and push from there.
 
 ### The gate runs in a fresh container
 
 Today the gate runs `checks.sh` in the folder the builder worked in, so a builder could leave altered dependencies behind and pass its own gate. The gate will instead check out the candidate commit from the control container's clone into a clean working copy, run `setup.sh`, then run `checks.sh`, each in a new job container. The builder's own pre-check keeps using its working copy.
 
-This is slower, because dependencies install twice. A shared read-only package cache limits the cost. Security outranks speed here.
+This is slower, because dependencies install twice. The project's trusted cache limits the cost. Security outranks speed here.
 
 ### Volumes
 
 - `work`: clones, job folders and job records, in a Docker named volume. Not a Windows folder: bind-mounted Windows paths are slow and their file locks have broken test runs on this machine.
 - Factory home (project configuration, policies): the operator's private git repository, mounted into `control` only.
-- Package caches: a named volume, written only by `setup` runs.
+- Package caches: one per project, never shared between projects.
+  - The **trusted cache** is written only by a setup run on a commit that is already on the base branch. It is read-only everywhere else.
+  - A job's own setup runs project code from a branch, so it writes to a **private cache** that starts from the trusted one and is thrown away with the job.
+  - The gate's clean run reads the trusted cache only. It never consumes anything a job's setup wrote.
+  - The design does not rely on a package manager checking a cached file before it uses it.
 
 ## Secrets
 
@@ -133,7 +143,7 @@ The other changes are the ones described above: a clone per job instead of a wor
 
 1. The GitHub token is not in the environment and not on any readable path.
 2. The Docker socket is absent.
-3. The factory home, the main clone and another job's folder are not visible.
+3. The factory home, the main clone, the job's engine records and another job's files are not visible.
 4. The root filesystem is read-only.
 5. A host outside the job allowlist cannot be reached, by name or by address. GitHub is one of them.
 6. The Docker host and other containers on the engine cannot be reached.
@@ -148,9 +158,9 @@ Each slice is one issue and one PR, in this order. The factory builds them on it
 | # | Slice | Done when |
 |---|---|---|
 | 1 | The run-a-command seam, `local` mode only | The existing suite passes with every stage, check and setup going through the seam |
-| 2 | The launcher service and `docker` mode for agent stages | An agent stage runs in a job container; isolation checks 1 to 4 pass |
+| 2 | The launcher service and `docker` mode for agent stages, with engine records kept out of job containers | An agent stage runs in a job container; isolation checks 1 to 4 pass; a stage cannot change job state |
 | 3 | Job network through `egress` only, with separate allowlists for `control` and for jobs | Isolation checks 5 and 6 pass |
-| 4 | `setup.sh` and the builder's `checks.sh` in job containers | No project code runs in `control` during a build |
+| 4 | `setup.sh` and the builder's `checks.sh` in job containers, with a trusted cache per project and a private cache per job | No project code runs in `control` during a build; a job's setup cannot change what another job or the gate installs |
 | 5 | A clone per job, and commits imported as bundles | The engine runs no git command inside a job-writable repository |
 | 6 | The gate in a fresh container from a clean checkout | A builder that tampers with its dependencies still fails the gate |
 | 7 | Central `containers` limits and per-job resource limits | A project setting above a limit refuses the run |
@@ -158,7 +168,7 @@ Each slice is one issue and one PR, in this order. The factory builds them on it
 | 9 | Test services | A project whose checks need a database passes the gate |
 | 10 | Run the factory's own jobs from Docker; retire the Windows loop and patches (E6.3) | Real jobs on the factory's own repo complete from containers |
 
-Slices 1 to 6 are the minimum before any private project runs.
+Slices 1 to 8 are the minimum before any private project runs. The accepted model login gap assumes slice 8 is in place.
 
 ## Not in this design
 
