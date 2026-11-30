@@ -56,7 +56,7 @@ The wall-clock limit for one stage, in minutes. Default: `60` (also `run`'s fall
 
 ### `stage_command_timeout_minutes`
 
-The longest one shell command in a stage may run, in minutes, so a long test suite can run as one command. `factory/bin/run` passes it to the CLI as `BASH_MAX_TIMEOUT_MS` and `BASH_DEFAULT_TIMEOUT_MS`, over any inherited value, capped at `stage_timeout_minutes` and `stage_stall_minutes`. Default: `30` (also `run`'s fallback). Read by `factory/bin/run`.
+The longest one shell command in a stage may run, in minutes, so a long test suite can run as one command. `factory/bin/run` passes it to the CLI as `BASH_MAX_TIMEOUT_MS` and `BASH_DEFAULT_TIMEOUT_MS`, both in the stage's environment, over any inherited value, and through `--settings`, so a project's own settings cannot override it; capped at `stage_timeout_minutes` and `stage_stall_minutes`. Default: `30` (also `run`'s fallback). Read by `factory/bin/run`.
 
 ### `stage_stall_minutes`
 
