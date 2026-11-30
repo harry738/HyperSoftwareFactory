@@ -146,7 +146,7 @@ CASES = [
     ("depends_on unknown ID", setter([1, "depends_on"], ["R9.9"]), "R1.2", "depends_on"),
     ("depends_on not a list", setter([1, "depends_on"], "R1.1"), "R1.2", "depends_on"),
     ("depends_on self", setter([0, "depends_on"], ["R1.1"]), "R1.1", "depends_on"),
-    ("depends_on cycle", setter([0, "depends_on"], ["R1.2"]), None, "depends_on"),  # either item may be named
+    ("depends_on cycle", setter([0, "depends_on"], ["R1.2"]), "R1.1", "depends_on"),  # the search starts at R1.1
     ("blocker 1", setter([0, "blocker"], 1), "R1.1", "blocker"),
     ("blocker 0", setter([0, "blocker"], 0), "R1.1", "blocker"),
     ("pinned 1", setter([0, "pinned"], 1), "R1.1", "pinned"),
@@ -204,11 +204,6 @@ def test_each_rule_refuses_its_case():
         res = check(broken(change))
         if field is None:  # an entry that is not an object names only its index
             assert res.returncode == 1 and res.stdout == f"{item_id}: not an object\n", (name, res.stdout)
-        elif item_id is None:  # a cycle names one of the items in it
-            lines = res.stdout.splitlines()
-            assert res.returncode == 1 and len(lines) == 1, (name, lines)
-            assert any(lines[0].startswith(f"{i}: {field}:") for i in ("R1.1", "R1.2")) or \
-                lines[0].startswith(f"{field}:"), (name, lines)
         else:
             assert_one_problem(name, res, item_id, field)
 
@@ -221,18 +216,37 @@ def test_two_problems_print_two_lines():
     assert res.stdout.splitlines()[1].startswith("R1.2: value:"), res.stdout
 
 
+def test_stages_without_current_stage_still_checks_stages():
+    res = check(broken(lambda d: (deleter(["current_stage"])(d), setter([0, "stage"], "R9")(d))))
+    lines = res.stdout.splitlines()
+    assert res.returncode == 1 and len(lines) == 2, lines
+    assert lines[0].startswith("current_stage:") and lines[1].startswith("R1.1: stage:"), lines
+    res = check(broken(lambda d: (deleter(["current_stage"])(d), setter(["stages"], [])(d))))
+    lines = res.stdout.splitlines()
+    assert res.returncode == 1 and [line.split(":")[0] for line in lines] == ["current_stage", "stages"], lines
+
+
+def test_every_bad_evidence_entry_is_reported():
+    res = check(broken(setter([0, "evidence"], [{"level": "shipped", "ref": "x"}, {"level": "release gate met", "ref": 1},
+                                                {"level": "shipped", "ref": 2}])))
+    lines = res.stdout.splitlines()
+    assert res.returncode == 1 and len(lines) == 4, lines
+    assert all(line.startswith("R1.1: evidence: entry ") for line in lines), lines
+
+
 def test_top_level_not_an_object():
     res = check([BASE])
     assert res.returncode == 1 and len(res.stdout.splitlines()) == 1, res.stdout
 
 
 def test_missing_and_unparsable_file():
-    for text in (None, "{not json", "﻿﻿"):
+    for text, word in ((None, "missing"), ("{not json", "unparsable"), ("﻿﻿", "unparsable"),
+                       ('{"version": NaN}', "unparsable"), ('{"version": 1, "x": Infinity}', "unparsable")):
         root = home(text=text)
         res = run(root)
         assert res.returncode == 1, (text, res.stdout, res.stderr)
         assert str(root / "projects" / "project-alpha" / "roadmap.json") in res.stdout, (text, res.stdout)
-        assert len(res.stdout.splitlines()) == 1, (text, res.stdout)
+        assert len(res.stdout.splitlines()) == 1 and res.stdout.startswith(f"{word}: "), (text, res.stdout)
 
 
 def test_unknown_project():

@@ -55,7 +55,7 @@ def check_top(doc, problems):
     if ("stages" in doc) != ("current_stage" in doc):
         have, lack = ("stages", "current_stage") if "stages" in doc else ("current_stage", "stages")
         problems.append(f"{lack}: missing; {have} and {lack} come together")
-    elif "stages" in doc:
+    if "stages" in doc:
         s = doc["stages"]
         if not (isinstance(s, list) and s and all(isinstance(x, str) and x for x in s)):
             problems.append("stages: must be a non-empty list of non-empty strings")
@@ -63,7 +63,7 @@ def check_top(doc, problems):
             problems.append("stages: names must be distinct")
         else:
             stages = s
-            if doc["current_stage"] not in s:
+            if "current_stage" in doc and doc["current_stage"] not in s:
                 problems.append(f"current_stage: {json.dumps(doc['current_stage'])} is not one of stages")
     if "scoring" not in doc:
         problems.append("scoring: missing")
@@ -105,16 +105,19 @@ def check_closed(v):
 
 
 def check_evidence(v):
+    """One message per problem, so every bad entry is reported in one run."""
     if not isinstance(v, list):
-        return "must be a list"
+        return ["must be a list"]
+    out = []
     for n, e in enumerate(v):
         if not (isinstance(e, dict) and set(e) == {"level", "ref"}):
-            return f'entry {n} must be an object with exactly "level" and "ref"'
+            out.append(f'entry {n} must be an object with exactly "level" and "ref"')
+            continue
         if e["level"] not in LEVELS:
-            return f"entry {n}: level must be one of {', '.join(LEVELS)}"
+            out.append(f"entry {n}: level must be one of {', '.join(LEVELS)}")
         if not isinstance(e["ref"], str):
-            return f"entry {n}: ref must be a string"
-    return None
+            out.append(f"entry {n}: ref must be a string")
+    return out
 
 
 def check_item(item, name, stages, has_stages, ids):
@@ -161,7 +164,7 @@ def check_item(item, name, stages, has_stages, ids):
         bad("source", f"must be one of {', '.join(SOURCES)}")
     if "closed" in item and (msg := check_closed(item["closed"])):
         bad("closed", msg)
-    if "evidence" in item and (msg := check_evidence(item["evidence"])):
+    for msg in check_evidence(item["evidence"]) if "evidence" in item else ():
         bad("evidence", msg)
     return out
 
@@ -212,11 +215,15 @@ def check(doc):
     return problems
 
 
+def not_json(name):  # json.loads takes NaN and Infinity, which are not JSON
+    raise ValueError(f"{name} is not JSON")
+
+
 def main(argv):
     if argv != ["check"]:
         sys.exit(__doc__.strip())
     try:
-        doc = json.loads(ROADMAP.read_text(encoding="utf-8"))
+        doc = json.loads(ROADMAP.read_text(encoding="utf-8"), parse_constant=not_json)
     except FileNotFoundError:
         print(f"missing: {ROADMAP} does not exist")
         sys.exit(1)
