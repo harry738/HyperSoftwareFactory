@@ -1,0 +1,235 @@
+#!/usr/bin/env python
+"""Check the project's roadmap file (RA-1, first slice).
+
+Usage: roadmap check
+
+Reads <home>/projects/<project>/roadmap.json and checks it against the format in
+reference/roadmap.md. Prints `ok: <path>` and exits 0 when the file is valid.
+Otherwise prints one line per problem, `<field>: <what is wrong>` for the top
+level and `<item id>: <field>: <what is wrong>` for an item, and exits 1; a
+missing or unparsable file is one line with its path, and exit 1. It only reads:
+no process, no network, no file written.
+"""
+
+import json
+import re
+import sys
+
+import proc  # Windows process helpers, factory/bin/proc.py
+
+proc.setup()
+
+LAYOUT = proc.layout()  # <home>/projects/<project>/ and <home>/work/<project>/
+ROADMAP = LAYOUT["config"].parent / "roadmap.json"
+
+TOP = ("version", "stages", "current_stage", "scoring", "items", "snapshot")
+FIELDS = ("id", "title", "stage", "value", "confidence", "effort", "depends_on", "blocker", "pinned",
+          "never_queue", "source", "closed", "evidence", "notes")
+SOURCES = ("operator", "import", "review-followup", "failed-job", "ci", "external")
+EFFORTS = (1, 2, 3, 5, 8, 13)
+LEVELS = ("real-project verified", "release gate met")
+ID = re.compile(r"[A-Z][A-Za-z0-9.-]*")
+
+
+def is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def is_number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def valid_id(v):
+    return isinstance(v, str) and v.isascii() and ID.fullmatch(v) is not None and any(c.isdigit() for c in v)
+
+
+def check_top(doc, problems):
+    for key in doc:
+        if key not in TOP:
+            problems.append(f"{key}: not a roadmap field")
+    if "version" not in doc:
+        problems.append("version: missing")
+    elif not (is_int(doc["version"]) and doc["version"] == 1):
+        problems.append(f"version: must be the integer 1, not {json.dumps(doc['version'])}")
+    stages = None
+    if ("stages" in doc) != ("current_stage" in doc):
+        have, lack = ("stages", "current_stage") if "stages" in doc else ("current_stage", "stages")
+        problems.append(f"{lack}: missing; {have} and {lack} come together")
+    elif "stages" in doc:
+        s = doc["stages"]
+        if not (isinstance(s, list) and s and all(isinstance(x, str) and x for x in s)):
+            problems.append("stages: must be a non-empty list of non-empty strings")
+        elif len(set(s)) != len(s):
+            problems.append("stages: names must be distinct")
+        else:
+            stages = s
+            if doc["current_stage"] not in s:
+                problems.append(f"current_stage: {json.dumps(doc['current_stage'])} is not one of stages")
+    if "scoring" not in doc:
+        problems.append("scoring: missing")
+    elif not isinstance(doc["scoring"], dict):
+        problems.append("scoring: must be an object")
+    else:
+        for key in doc["scoring"]:
+            if key not in ("value", "confidence", "effort"):
+                problems.append(f"scoring.{key}: not a scoring weight")
+        for key in ("value", "confidence", "effort"):
+            if key not in doc["scoring"]:
+                problems.append(f"scoring.{key}: missing")
+            elif not (is_number(doc["scoring"][key]) and doc["scoring"][key] >= 0):
+                problems.append(f"scoring.{key}: must be a number of zero or more")
+    if "items" not in doc:
+        problems.append("items: missing")
+    elif not isinstance(doc["items"], list):
+        problems.append("items: must be a list")
+    if "snapshot" in doc and not isinstance(doc["snapshot"], str):
+        problems.append("snapshot: must be a string")
+    return stages
+
+
+def check_closed(v):
+    if v is None:
+        return None
+    if not isinstance(v, dict):
+        return 'must be null or an object with "as"'
+    if v.get("as") == "done":
+        return None if set(v) == {"as"} else '{"as": "done"} takes no other key'
+    if v.get("as") == "superseded":
+        extra = set(v) - {"as", "reason"}
+        if extra:
+            return f'{{"as": "superseded"}} takes only "reason", not {", ".join(sorted(extra))}'
+        if "reason" in v and not isinstance(v["reason"], str):
+            return "reason must be a string"
+        return None
+    return 'as must be "done" or "superseded"'
+
+
+def check_evidence(v):
+    if not isinstance(v, list):
+        return "must be a list"
+    for n, e in enumerate(v):
+        if not (isinstance(e, dict) and set(e) == {"level", "ref"}):
+            return f'entry {n} must be an object with exactly "level" and "ref"'
+        if e["level"] not in LEVELS:
+            return f"entry {n}: level must be one of {', '.join(LEVELS)}"
+        if not isinstance(e["ref"], str):
+            return f"entry {n}: ref must be a string"
+    return None
+
+
+def check_item(item, name, stages, has_stages, ids):
+    out = []
+
+    def bad(field, msg):
+        out.append(f"{name}: {field}: {msg}")
+
+    for key in item:
+        if key not in FIELDS:
+            bad(key, "not an item field")
+    for key in FIELDS:
+        if key != "stage" and key not in item:
+            bad(key, "missing")
+    if "id" in item and not valid_id(item["id"]):
+        bad("id", "must be ASCII letters, digits, . and -, start with a capital letter and contain a digit")
+    if "title" in item and not (isinstance(item["title"], str) and item["title"]):
+        bad("title", "must be a non-empty string")
+    if "notes" in item and not isinstance(item["notes"], str):
+        bad("notes", "must be a string")
+    if "stage" in item:
+        if not has_stages:
+            bad("stage", "the file has no stages")
+        elif stages is not None and item["stage"] not in stages:
+            bad("stage", f"{json.dumps(item['stage'])} is not one of stages")
+    if "value" in item and not (is_int(item["value"]) and 1 <= item["value"] <= 5):
+        bad("value", "must be an integer from 1 to 5")
+    if "confidence" in item and not (is_number(item["confidence"]) and 0 <= item["confidence"] <= 1):
+        bad("confidence", "must be a number from 0 to 1")
+    if "effort" in item and not (is_int(item["effort"]) and item["effort"] in EFFORTS):
+        bad("effort", f"must be one of {', '.join(map(str, EFFORTS))}")
+    if "depends_on" in item:
+        deps = item["depends_on"]
+        if not (isinstance(deps, list) and all(isinstance(d, str) for d in deps)):
+            bad("depends_on", "must be a list of item IDs")
+        else:
+            for d in deps:
+                if d not in ids:
+                    bad("depends_on", f"{d} is not an item in this file")
+    for key in ("blocker", "pinned", "never_queue"):
+        if key in item and not isinstance(item[key], bool):
+            bad(key, "must be true or false")
+    if "source" in item and item["source"] not in SOURCES:
+        bad("source", f"must be one of {', '.join(SOURCES)}")
+    if "closed" in item and (msg := check_closed(item["closed"])):
+        bad("closed", msg)
+    if "evidence" in item and (msg := check_evidence(item["evidence"])):
+        bad("evidence", msg)
+    return out
+
+
+def cycles(graph):
+    """One item per cycle in the depends_on graph, found by depth-first search."""
+    found, state = [], {}  # state: 1 on the current path, 2 finished
+
+    def visit(node):
+        state[node] = 1
+        for d in graph.get(node, ()):
+            if state.get(d) == 1:
+                found.append(d)
+            elif d in graph and d not in state:
+                visit(d)
+        state[node] = 2
+
+    for node in graph:  # ponytail: recursive, so a chain deeper than Python's recursion limit fails
+        if node not in state:
+            visit(node)
+    return found
+
+
+def check(doc):
+    if not isinstance(doc, dict):
+        return ["roadmap: the top level must be a JSON object"]
+    problems = []
+    stages = check_top(doc, problems)
+    items = doc.get("items") if isinstance(doc.get("items"), list) else []
+    ids = {i["id"] for i in items if isinstance(i, dict) and isinstance(i.get("id"), str)}
+    graph = {}
+    for item in items:
+        if isinstance(item, dict) and isinstance(item.get("id"), str) and isinstance(item.get("depends_on"), list):
+            graph.setdefault(item["id"], [d for d in item["depends_on"] if isinstance(d, str)])
+    in_cycle, seen = set(cycles(graph)), set()
+    for n, item in enumerate(items):
+        if not isinstance(item, dict):
+            problems.append(f"items[{n}]: not an object")
+            continue
+        named = isinstance(item.get("id"), str)
+        name = item["id"] if named else f"items[{n}]"
+        problems += check_item(item, name, stages, "stages" in doc, ids)
+        if named and name in seen:
+            problems.append(f"{name}: id: used by an earlier item")
+        elif named and name in in_cycle:
+            problems.append(f"{name}: depends_on: is part of a dependency cycle")
+        seen.add(name)
+    return problems
+
+
+def main(argv):
+    if argv != ["check"]:
+        sys.exit(__doc__.strip())
+    try:
+        doc = json.loads(ROADMAP.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        print(f"missing: {ROADMAP} does not exist")
+        sys.exit(1)
+    except (OSError, ValueError) as e:
+        print(f"unparsable: {ROADMAP} is not readable JSON ({e})")
+        sys.exit(1)
+    problems = check(doc)
+    for line in problems:
+        print(line)
+    if problems:
+        sys.exit(1)
+    print(f"ok: {ROADMAP}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

@@ -14,7 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "factory" / "bin"
-SCRIPTS = [["job", "queue"], ["gate", "1"], ["route", "1"], ["frontier"], ["run"]]
+SCRIPTS = [["job", "queue"], ["gate", "1"], ["route", "1"], ["frontier"], ["run"], ["roadmap", "check"]]
 LEGACY = ["factory/jobs/", ".worktrees", "factory/checks.sh", "Legacy", "the factory inside the project's repo"]
 
 
