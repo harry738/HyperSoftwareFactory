@@ -48,6 +48,8 @@ now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 if os.environ.get("FAKE_GH_FAIL") and " ".join(a).startswith(os.environ["FAKE_GH_FAIL"]):
     sys.exit("fake gh: %s failed" % " ".join(a))
 if a[:2] == ["api", "user"]:
+    if "-i" in a and os.environ.get("FAKE_SCOPES"):  # a classic token's scopes come back as a header
+        print("HTTP/2.0 200 OK\nX-Oauth-Scopes: %s\n" % os.environ["FAKE_SCOPES"])
     out("operator")
 elif a[0] == "api" and "/actions/jobs/" in a[1]:
     ran = not a[1].endswith("/901")  # job 901 is the one GitHub never started
@@ -93,8 +95,9 @@ elif a[:2] == ["pr", "list"]:
         sys.exit("HTTP 502: Bad Gateway")
     out([{"number": p["number"], "url": p["url"], "headRefName": p["head"], "isDraft": p.get("isDraft", False),
           "isCrossRepository": p.get("isCrossRepository", False), "labels": [{"name": l} for l in p.get("labels", [])],
-          "author": {"login": p.get("author", "operator")}}
-         for p in s["prs"] if opt("--head") in {None, p["head"]} and p["state"] == "OPEN"])
+          "author": {"login": p.get("author", "operator")}, "headRefOid": p.get("headRefOid", "sha0")}
+         for p in (s["prs"][::-1] if opt("--state") == "merged" else s["prs"])  # merged: newest first, as GitHub lists them
+         if opt("--head") in {None, p["head"]} and p["state"] == (opt("--state") or "open").upper()])
 elif a[:2] == ["pr", "edit"]:
     p = pr()
     p["labels"] = sorted(set(p.get("labels", [])) | {opt("--add-label")})
@@ -140,6 +143,45 @@ elif a[:2] == ["label", "create"]:
     if any(l["name"] == a[2] for l in s.setdefault("labels", [])):
         sys.exit("label with name %r already exists; use `--force` to update its color and description" % a[2])
     s["labels"].append({"name": a[2], "color": opt("--color"), "description": opt("--description")})
+elif a[0] == "api" and a[1] == "repos/{owner}/{repo}":  # the repo's settings; a login without admin sees none
+    r = s.setdefault("repo", {"html_url": "https://example.test/o/demo", "delete_branch_on_merge": True,
+                              "allow_merge_commit": True, "allow_squash_merge": True, "allow_rebase_merge": True})
+    if "PATCH" in a:
+        if os.environ.get("FAKE_NOT_ADMIN") or os.environ.get("FAKE_NO_WRITE"):
+            sys.exit("gh: Resource not accessible by personal access token (HTTP 403)")
+        k, v = a[a.index("-F") + 1].split("=")
+        r[k] = v == "true"
+    else:
+        out({k: v for k, v in r.items() if not (os.environ.get("FAKE_NOT_ADMIN") and k.startswith(("allow_", "delete_")))})
+elif a[0] == "api" and a[1].endswith("/protection"):  # stored as GitHub answers a GET
+    if os.environ.get("FAKE_NOT_ADMIN") or ("PUT" in a and os.environ.get("FAKE_NO_WRITE")):
+        sys.exit("gh: Resource not accessible by personal access token (HTTP 403)")
+    if "PUT" in a:
+        b = s["protection_put"] = json.loads(sys.stdin.read() if opt("--input") == "-" else Path(opt("--input")).read_text())
+        st = b["required_status_checks"]
+        s["protection"] = {"required_status_checks": st and {"strict": st["strict"], "contexts": [c["context"] for c in st["checks"]],
+                                                             "checks": [{"context": c["context"], "app_id": c.get("app_id")} for c in st["checks"]]},
+                           "required_pull_request_reviews": b["required_pull_request_reviews"], "enforce_admins": {"enabled": b["enforce_admins"]},
+                           **{k: {"enabled": b[k]} for k in ("allow_force_pushes", "allow_deletions", "required_linear_history",
+                                                             "block_creations", "required_conversation_resolution", "lock_branch")}}
+    elif s.get("protection"):
+        out(s["protection"])
+    else:
+        sys.exit("gh: Branch not protected (HTTP 404)")
+elif a[0] == "api" and "/check-runs" in a[1]:  # check_runs: {commit or branch: [runs]}
+    out({"check_runs": s.get("check_runs", {}).get(a[1].split("/commits/")[1].split("/")[0], [])})
+elif a[0] == "api" and "/contents/" in a[1]:  # GitHub's copy of the clone's origin
+    from urllib.parse import unquote, urlsplit
+    u = urlsplit(a[1])
+    spot = "refs/remotes/origin/%s:%s" % (unquote(u.query.split("ref=", 1)[1]), unquote(u.path.split("/contents/", 1)[1]))
+    subprocess.run(["git", "fetch", "-q", "--prune", "origin"], capture_output=True)
+    kind = subprocess.run(["git", "cat-file", "-t", spot], capture_output=True, text=True).stdout.strip()
+    if kind == "tree":
+        out([{"name": n} for n in subprocess.run(["git", "ls-tree", "--name-only", spot], capture_output=True, text=True).stdout.split()])
+    elif kind == "blob":
+        out({"name": spot.rsplit("/", 1)[-1]})
+    else:
+        sys.exit("gh: Not Found (HTTP 404)")
 else:
     sys.exit("fake gh: unhandled " + " ".join(a))
 path.write_text(json.dumps(s, indent=1))
@@ -1263,9 +1305,11 @@ def test_check_prints_the_readiness_checklist_and_changes_nothing():
         res = factory("check", "demo", "--json")
         assert res.returncode == 0, res.stdout + res.stderr
         rows = json.loads(res.stdout)
-        assert rows and all(set(r) == {"ok", "what", "fix"} and isinstance(r["ok"], bool)
-                            and isinstance(r["what"], str) and isinstance(r["fix"], str) for r in rows), rows
-        assert {"ok": True, "what": "AGENTS.md or CLAUDE.md", "fix": "the agents read the project's rules from it"} in rows, rows
+        assert rows and all(set(r) == {"id", "ok", "what", "fix", "change"} and isinstance(r["ok"], bool)
+                            and all(isinstance(r[k], str) for k in ("id", "what", "fix", "change")) for r in rows), rows
+        assert len({r["id"] for r in rows}) == len(rows), "every row has its own id"
+        assert {"id": "agents", "ok": True, "what": "AGENTS.md or CLAUDE.md", "fix": "the agents read the project's rules from it",
+                "change": ""} in rows, rows
         labels = next(r for r in rows if r["what"] == "the factory's labels exist")
         assert labels["ok"] is False and labels["fix"].startswith("missing human-merge"), labels
         assert "human-merge" not in {l["name"] for l in gh_state()["labels"]}, "check created a label"
@@ -1406,6 +1450,184 @@ def test_a_human_merge_label_added_during_the_ci_wait_stops_the_merge():
     assert j["always_stop"] == ["the issue is labelled `human-merge`"], j
     assert "human-merge" in pr["comments"][-1]["body"], pr["comments"][-1]
     assert events(62)[-1]["to"] == "needs-human" and events(62)[-1]["always_stop"], events(62)[-1]
+
+
+def setup_cmd(*args, answers=None, **extra):
+    return subprocess.run([sys.executable, str(BIN / "factory"), "setup", *args], env=env(**extra), input=answers or "",
+                          capture_output=True, text=True)
+
+
+def rows_by_id(name="demo", **extra):
+    res = factory("check", name, "--json", **extra)
+    assert res.returncode == 0, res.stdout + res.stderr
+    return {r["id"]: r for r in json.loads(res.stdout)}
+
+
+def test_setup_fixes_repo_settings_and_only_tightens_protection():
+    def state(s):
+        s["repo"] = {"html_url": "https://example.test/o/demo", "delete_branch_on_merge": False, "allow_merge_commit": False,
+                     "allow_squash_merge": True, "allow_rebase_merge": False}
+        s["protection"] = {"required_status_checks": {"strict": False, "contexts": ["lint"], "checks": [{"context": "lint", "app_id": 7}]},
+                           "enforce_admins": {"enabled": True}, "allow_force_pushes": {"enabled": True}, "allow_deletions": {"enabled": False},
+                           "required_conversation_resolution": {"enabled": True},
+                           "required_pull_request_reviews": {"required_approving_review_count": 2, "dismiss_stale_reviews": True,
+                                                             "dismissal_restrictions": {"users": [{"login": "lead"}], "teams": [], "apps": []}}}
+        actions = lambda name, **more: {"name": name, "app": {"slug": "github-actions", "id": 15368}, **more}
+        # Only a check every recent PR got is required: not main's push-only deploy, not the docs job one PR
+        # happened to trigger, not a skipped job, not another app's check.
+        s["check_runs"] = {"main": [actions("test (ubuntu-latest)"), actions("deploy")],
+                           "pr1": [actions("test (ubuntu-latest)"), actions("docs"), actions("deploy", conclusion="skipped")],
+                           "pr2": [actions("test (ubuntu-latest)"), {"name": "preview", "app": {"slug": "some-host", "id": 8}}]}
+        s["saved_prs"], s["prs"] = s["prs"], [
+            {"number": 900 + n, "url": f"https://example.test/pull/{900 + n}", "head": f"merged-{n}", "state": "MERGED",
+             "headRefOid": f"pr{n}", "comments": []} for n in (1, 2)]
+    gh_state(state)
+    try:
+        rows = rows_by_id()
+        assert not rows["auto-delete"]["ok"] and rows["auto-delete"]["change"] == "PATCH repos/{owner}/{repo} delete_branch_on_merge=true", rows
+        assert not rows["merge-method"]["ok"] and "allow_merge_commit=true" in rows["merge-method"]["change"], rows["merge-method"]
+        assert not rows["protection"]["ok"] and "force-pushes allowed" in rows["protection"]["fix"], rows["protection"]
+        assert "the checks test (ubuntu-latest), forbid" in rows["protection"]["change"], rows["protection"]
+        assert rows["token"]["ok"] and "fine-grained" in rows["token"]["what"], rows["token"]
+        token = rows_by_id(FAKE_SCOPES="repo, delete_repo, admin:org")["token"]
+        assert not token["ok"] and "delete_repo, admin:org reach further" in token["fix"] and token["change"] == "", token
+
+        # A login that cannot read the settings offers no change: one built on settings nobody read could loosen them.
+        rows = rows_by_id(FAKE_NOT_ADMIN="1")
+        for i in ("auto-delete", "merge-method", "protection"):
+            assert not rows[i]["ok"] and rows[i]["change"] == "" and "factory setup demo` under a gh login with Administration" in rows[i]["fix"], rows[i]
+        for i in ("auto-delete", "protection"):
+            res = setup_cmd("demo", "--fix", i, FAKE_NOT_ADMIN="1")
+            assert res.returncode != 0 and "not a row factory setup can fix now" in res.stderr, res.stdout + res.stderr
+        # One that can read them but not write them: the fix stops and says how to make it, changing nothing.
+        res = setup_cmd("demo", "--fix", "auto-delete", FAKE_NO_WRITE="1")
+        assert res.returncode != 0 and "could not: gh: Resource not accessible" in res.stdout, res.stdout + res.stderr
+        assert "Administration: write: run `factory setup demo` under" in res.stdout and "https://example.test/o/demo/settings" in res.stdout, res.stdout
+        res = setup_cmd("demo", "--fix", "protection", FAKE_NO_WRITE="1")
+        assert res.returncode != 0 and "https://example.test/o/demo/settings/branches" in res.stdout, res.stdout
+        assert gh_state()["repo"]["delete_branch_on_merge"] is False and "protection_put" not in gh_state()
+        assert not (CONF / "protection.json").exists(), "a body for a PUT that was not made was left behind"
+
+        for fix in ("auto-delete", "merge-method", "protection"):
+            res = setup_cmd("demo", "--fix", fix)
+            assert res.returncode == 0 and "done" in res.stdout, (fix, res.stdout + res.stderr)
+        s = gh_state()
+        assert s["repo"]["delete_branch_on_merge"] is True and s["repo"]["allow_merge_commit"] is True, s["repo"]
+        assert s["repo"]["allow_rebase_merge"] is False, "the other merge methods are left as they were"
+        put = s["protection_put"]
+        assert put["required_status_checks"] == {"strict": False, "checks": [{"context": "lint", "app_id": 7},
+                                                                              {"context": "test (ubuntu-latest)", "app_id": 15368}]}, put
+        assert put["required_pull_request_reviews"] == {"required_approving_review_count": 2, "dismiss_stale_reviews": True,
+                                                        "dismissal_restrictions": {"users": ["lead"], "teams": [], "apps": []}}, put
+        assert put["enforce_admins"] is True and put["required_conversation_resolution"] is True, "a stricter setting was dropped"
+        assert put["allow_force_pushes"] is False and put["allow_deletions"] is False, put
+        rows = rows_by_id()
+        assert all(rows[i]["ok"] and rows[i]["change"] == "" for i in ("auto-delete", "merge-method", "protection")), rows
+        res = setup_cmd("demo", "--fix", "protection")
+        assert res.returncode != 0 and "already done" in res.stderr, res.stdout + res.stderr
+
+        # No protection at all: a PR is required with no approvals, and the CI checks that run on PRs.
+        gh_state(lambda s: s.pop("protection"))
+        assert setup_cmd("demo", "--fix", "protection").returncode == 0
+        put = gh_state()["protection_put"]
+        assert put["required_pull_request_reviews"]["required_approving_review_count"] == 0, put
+        assert put["required_status_checks"] == {"strict": True, "checks": [{"context": "test (ubuntu-latest)", "app_id": 15368}]}, put
+        assert put["enforce_admins"] is False and put["restrictions"] is None, put
+        res = setup_cmd("demo", "--fix", "nope")
+        assert res.returncode != 0 and "not a row" in res.stderr, res.stderr
+    finally:
+        def reset(s):
+            for key in ("repo", "protection", "protection_put", "check_runs"):
+                s.pop(key, None)
+            s["prs"] = s.pop("saved_prs")
+        gh_state(reset)
+
+
+def test_setup_asks_before_each_fix_and_files_go_to_one_onboarding_pr():
+    bare, seed = TMP / "wiz.git", TMP / "wiz-seed"
+    git("init", "-q", "--bare", "-b", "main", str(bare))
+    git("clone", "-q", str(bare), str(seed))
+    (seed / "package.json").write_text('{"scripts": {"test": "node test.js"}}\n')  # no lockfile: npm install, not npm ci
+    git("add", "-A", cwd=seed)
+    git("commit", "-q", "-m", "seed", cwd=seed)
+    git("push", "-q", "origin", "HEAD:main", cwd=seed)
+    conf, prs = HOME / "projects" / "wiz", len(gh_state()["prs"])
+    gh_state(lambda s: s.update(protection={"required_status_checks": {"strict": True, "contexts": ["test"], "checks": [{"context": "test"}]},
+                                            "required_pull_request_reviews": {"required_approving_review_count": 0},
+                                            "allow_force_pushes": {"enabled": False}, "allow_deletions": {"enabled": False}}))
+    try:
+        res = factory("onboard", bare.as_posix(), "--name", "wiz")
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert "Run the setup wizard now" not in res.stdout and "`factory setup wiz` offers to fix" in res.stdout, res.stdout
+        # Failing rows with a fix, in order: checks.sh, setup.sh, CI, AGENTS.md, CONTEXT.md. Yes with an edited
+        # command, yes keeping the detected one, no, yes, yes.
+        res = setup_cmd("wiz", answers="y\nnpm run check\ny\n\nn\ny\ny\n")
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert "change: write `npm test` into" in res.stdout and "change: add .github/workflows/checks.yml running `npm run check`" in res.stdout, res.stdout  # read after checks.sh changed
+        checks = (conf / "checks.sh").read_text()
+        assert "npm run check" in checks and "export PORT" in checks and "has no checks yet" not in checks, checks
+        assert (conf / "setup.sh").read_text().endswith("npm install\n")
+        branch = lambda: subprocess.run(["git", "--git-dir", str(bare), "ls-tree", "-r", "--name-only", "factory/onboarding"],
+                                        capture_output=True, text=True).stdout.split()
+        assert sorted(branch()) == ["AGENTS.md", "CONTEXT.md", "package.json"], branch()
+        mine = [p for p in gh_state()["prs"] if p["head"] == "factory/onboarding" and p["state"] == "OPEN"]
+        assert len(mine) == 1 and len(gh_state()["prs"]) == prs + 1, gh_state()["prs"][prs:]
+        rows = rows_by_id("wiz")
+        assert rows["checks-sh"]["ok"] and rows["setup-sh"]["ok"], rows
+        assert not rows["context"]["ok"] and f"CONTEXT.md is on {mine[0]['url']}, waiting for you to merge it" in rows["context"]["fix"], rows
+        assert rows["context"]["change"] == "", rows["context"]
+
+        # The dashboard's way: one fix, no questions, onto the same PR, with the detected command.
+        res = setup_cmd("wiz", "--fix", "ci")
+        assert res.returncode == 0 and mine[0]["url"] in res.stdout, res.stdout + res.stderr
+        assert "factory/onboarding" in {p["head"] for p in gh_state()["prs"][prs:]} and len(gh_state()["prs"]) == prs + 1
+        flow = subprocess.run(["git", "--git-dir", str(bare), "show", "factory/onboarding:.github/workflows/checks.yml"],
+                              capture_output=True, text=True).stdout
+        # CI runs what checks.sh and setup.sh run, edits included, so the gate and CI agree.
+        assert "branches: [main]" in flow and "setup-node" in flow, flow
+        assert "run: |\n          npm install\n" in flow and "run: |\n          npm run check\n" in flow, flow
+        agents = subprocess.run(["git", "--git-dir", str(bare), "show", "factory/onboarding:AGENTS.md"], capture_output=True, text=True).stdout
+        assert "```bash\nnpm run check\n```" in agents, agents
+        assert subprocess.run(["git", "--git-dir", str(bare), "rev-parse", "--verify", "-q", "refs/heads/main:AGENTS.md"],
+                              capture_output=True).returncode != 0, "the base branch was written to"
+        assert "factory/onboarding" not in subprocess.run(["git", "-C", str(HOME / "work" / "wiz" / "repo"), "branch"],
+                                                          capture_output=True, text=True).stdout, "the clone kept a branch"
+        res = setup_cmd("wiz", "--fix", "context")
+        assert res.returncode != 0 and "not a row" in res.stderr, res.stdout + res.stderr
+
+        # The operator closes the PR unmerged and GitHub keeps the branch: the rows offer the files again, and the next
+        # fix starts the branch afresh from main, replacing the old one, with a new PR.
+        old = subprocess.run(["git", "--git-dir", str(bare), "rev-parse", "factory/onboarding"], capture_output=True, text=True).stdout.strip()
+        gh_state(lambda s: [p.update(state="CLOSED") for p in s["prs"] if p["head"] == "factory/onboarding"])
+        rows = rows_by_id("wiz")
+        assert all(rows[i]["change"] for i in ("ci", "agents", "context")), rows
+        for fix in ("context", "agents", "ci"):
+            res = setup_cmd("wiz", "--fix", fix)
+            assert res.returncode == 0, (fix, res.stdout + res.stderr)
+        log = subprocess.run(["git", "--git-dir", str(bare), "log", "--format=%s", "main..factory/onboarding"],
+                             capture_output=True, text=True).stdout.split("\n")
+        assert [l for l in log if l] == ["Add .github/workflows/checks.yml (factory setup)", "Add AGENTS.md (factory setup)",
+                                         "Add CONTEXT.md (factory setup)"], log
+        assert subprocess.run(["git", "--git-dir", str(bare), "merge-base", "--is-ancestor", old, "factory/onboarding"]).returncode != 0
+        mine = [p for p in gh_state()["prs"] if p["head"] == "factory/onboarding" and p["state"] == "OPEN"]
+        assert len(mine) == 1 and len(gh_state()["prs"]) == prs + 2, gh_state()["prs"][prs:]
+
+        # The PR merged on GitHub, which deleted its branch: the base branch's files count before the clone is pulled.
+        subprocess.run(["git", "--git-dir", str(bare), "update-ref", "refs/heads/main", "factory/onboarding"], check=True)
+        subprocess.run(["git", "--git-dir", str(bare), "branch", "-D", "factory/onboarding"], capture_output=True, check=True)
+        gh_state(lambda s: [p.update(state="MERGED") for p in s["prs"] if p["head"] == "factory/onboarding"])
+        rows = rows_by_id("wiz")  # nobody pulled the clone: GitHub's copy of main counts
+        assert all(rows[i]["ok"] for i in ("ci", "agents", "context")), rows
+        res = setup_cmd("wiz", "--fix", "context")
+        assert res.returncode != 0 and "already done" in res.stderr, res.stdout + res.stderr
+    finally:
+        def close(s):
+            for p in s["prs"]:
+                if p["head"] == "factory/onboarding":
+                    p["state"] = "CLOSED"
+            s.pop("protection", None)
+        gh_state(close)
+        (conf / "config.json").unlink(missing_ok=True)  # only demo stays registered
 
 
 if __name__ == "__main__":

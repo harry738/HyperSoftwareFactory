@@ -180,6 +180,63 @@ def test_settings_keyboard_focus():
         shutil.rmtree(site, ignore_errors=True)
 
 
+def test_settings_fix_button():
+    """FIX shows the exact change, sends nothing when dismissed, and on OK POSTs JSON, then shows the result."""
+    from playwright.sync_api import sync_playwright
+
+    site = Path(tempfile.mkdtemp(prefix="dash-browser-"))
+    make_hub_site(site)
+    row = {"id": "auto-delete", "ok": False, "what": "head branches deleted on merge", "fix": "turn it on",
+           "change": "PATCH repos/{owner}/{repo} delete_branch_on_merge=true"}
+    settings = site / "alpha" / "settings.json"
+    settings.write_text(json.dumps({**json.loads(settings.read_text()), "readiness": [row]}), encoding="utf-8")
+    posts = []
+
+    class Fixer(SimpleHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            posts.append((self.path, self.headers["Content-Type"], json.loads(body)))
+            data = json.loads(settings.read_text())
+            data["readiness"] = [{**row, "ok": True, "change": ""}]
+            settings.write_text(json.dumps(data), encoding="utf-8")
+            out = json.dumps({"ok": True, "output": "head branches deleted on merge: done"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(Fixer, directory=str(site)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page()
+            page.goto(f"http://127.0.0.1:{server.server_address[1]}/dashboard.html")
+            page.wait_for_selector("#settings:not([hidden])")
+            page.click("#settings")
+            page.wait_for_selector("#s-body .s-fix")
+            asked = []
+            page.once("dialog", lambda d: (asked.append(d.message), d.dismiss()))
+            page.click("#s-body .s-fix")
+            page.wait_for_timeout(300)
+            assert asked and row["change"] in asked[0], asked
+            assert posts == [], "a dismissed FIX sent the change"
+            page.once("dialog", lambda d: d.accept())
+            page.click("#s-body .s-fix")
+            page.wait_for_selector("#s-body .s-fixed")
+            assert posts == [("/alpha/fix", "application/json", {"id": "auto-delete"})], posts
+            assert "Done: head branches deleted on merge: done" in page.inner_text("#s-body .s-fixed")
+            assert page.locator("#s-body .s-fix").count() == 0, "the row is fixed: no FIX button"
+            browser.close()
+    finally:
+        server.shutdown()
+        shutil.rmtree(site, ignore_errors=True)
+
+
 def main() -> int:
     if os.environ.get("FACTORY_BROWSER_TESTS") != "1":
         print("skipped: set FACTORY_BROWSER_TESTS=1 to run the browser check")
@@ -188,6 +245,8 @@ def main() -> int:
     print("ok  browser: focus on open, Tab trap, focus back on close")
     test_settings_keyboard_focus()
     print("ok  browser: the same for the Settings drawer")
+    test_settings_fix_button()
+    print("ok  browser: FIX asks first, then posts the change")
     return 0
 
 
