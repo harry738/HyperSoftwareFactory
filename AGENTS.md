@@ -6,7 +6,7 @@ Rules for changing this repo, for people and agents. What the product is and its
 
 | Path | What's in it |
 |---|---|
-| `factory/bin/` | The engine: `factory` (command line), `run` (the loop), `job` (state machine), `gate`, `route`, `frontier`, `proc.py` |
+| `factory/bin/` | The engine: `factory` (command line), `run` (the loop), `job` (state machine), `gate`, `route`, `frontier`, `roadmap`, `proc.py` |
 | `factory/config.json`, `factory/checks.sh` | Templates that `factory onboard` copies into a project's config folder |
 | `.claude/agents/`, `.claude/skills/factory/`, `.claude/hooks/` | The stage agents, the `/factory` skill and the hook that blocks hand merges |
 | `scripts/` | The registry wizard, the multi-project dashboard, and `test.sh` |
