@@ -1423,6 +1423,97 @@ def test_a_human_merge_label_added_during_the_ci_wait_stops_the_merge():
     assert events(62)[-1]["to"] == "needs-human" and events(62)[-1]["always_stop"], events(62)[-1]
 
 
+REPO = HOME / "work" / "demo" / "repo"
+
+
+def rev(*args, cwd=REPO):
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+
+
+def move_base(name):
+    """Someone pushes a commit with one new file to origin's main. Returns the new commit."""
+    clone = TMP / f"push-{name}"
+    git("clone", "-q", str(TMP / "origin.git"), str(clone))
+    (clone / f"{name}.txt").write_text(f"{name}\n")
+    git("add", f"{name}.txt", cwd=clone)
+    git("commit", "-q", "-m", f"add {name}", cwd=clone)
+    git("push", "-q", "origin", "HEAD:main", cwd=clone)
+    return rev("--git-dir", str(TMP / "origin.git"), "rev-parse", "main")
+
+
+def test_a_dirty_checkout_stops_the_run_and_is_left_as_it_was():
+    label(70)  # a queued issue: without the stop, intake would run
+    agents_md = REPO / "AGENTS.md"
+    original = agents_md.read_text()
+    head, made = rev("rev-parse", "HEAD"), len(calls())
+    try:
+        agents_md.write_text(original + "an edit in progress\n")
+        res = factory("run", "demo")
+        assert res.returncode != 0, res.stdout + res.stderr
+        assert "checkout:" in res.stdout and "uncommitted changes" in res.stdout, res.stdout + res.stderr
+        assert len(calls()) == made, calls()[made:]
+        assert rev("rev-parse", "HEAD") == head and rev("symbolic-ref", "--short", "HEAD") == "main"
+        assert agents_md.read_text() == original + "an edit in progress\n"
+    finally:
+        agents_md.write_text(original)
+        gh_state(lambda s: s["issues"][69].update(labels=[]))
+
+
+def test_a_checkout_on_another_branch_stops_the_run_and_is_left_as_it_was():
+    label(70)
+    head, made = rev("rev-parse", "HEAD"), len(calls())
+    git("checkout", "-q", "-b", "elsewhere", cwd=REPO)
+    try:
+        res = factory("run", "demo")
+        assert res.returncode != 0, res.stdout + res.stderr
+        assert "on another branch" in res.stdout and "elsewhere" in res.stdout, res.stdout + res.stderr
+        assert len(calls()) == made, calls()[made:]
+        assert rev("symbolic-ref", "--short", "HEAD") == "elsewhere" and rev("rev-parse", "HEAD") == head
+    finally:
+        git("checkout", "-q", "main", cwd=REPO)
+        git("branch", "-q", "-D", "elsewhere", cwd=REPO)
+        gh_state(lambda s: s["issues"][69].update(labels=[]))
+
+
+def test_a_diverged_checkout_stops_the_run_and_is_left_as_it_was():
+    label(70)
+    before, made = rev("rev-parse", "HEAD"), len(calls())
+    (REPO / "local-only.txt").write_text("local\n")
+    git("add", "local-only.txt", cwd=REPO)
+    git("commit", "-q", "-m", "a local commit", cwd=REPO)
+    head = rev("rev-parse", "HEAD")
+    try:
+        move_base("diverged")
+        res = factory("run", "demo")
+        assert res.returncode != 0, res.stdout + res.stderr
+        assert "cannot fast-forward" in res.stdout, res.stdout + res.stderr
+        assert len(calls()) == made, calls()[made:]
+        assert rev("rev-parse", "HEAD") == head
+    finally:
+        git("reset", "-q", "--hard", before, cwd=REPO)
+        gh_state(lambda s: s["issues"][69].update(labels=[]))
+
+
+def test_a_checkout_behind_the_base_is_fast_forwarded_before_intake():
+    moved = move_base("behind")
+    assert rev("rev-parse", "HEAD") != moved
+    label(71)
+    res = factory("run", "demo")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert rev("rev-parse", "HEAD") == moved and (REPO / "behind.txt").exists()
+    lines = res.stdout.splitlines()
+    assert lines.index(f"checkout: main at {moved}") < min(i for i, l in enumerate(lines) if l.startswith(("policy:", "frontier:"))), lines
+    assert stages_run(71)[0] == "intake", stages_run(71)
+
+
+def test_an_up_to_date_checkout_runs_as_before_with_one_checkout_line():
+    head = rev("rev-parse", "HEAD")
+    res = factory("run", "demo")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert [l for l in res.stdout.splitlines() if l.startswith("checkout: ")] == [f"checkout: main at {head}"], res.stdout
+    assert rev("rev-parse", "HEAD") == head
+
+
 if __name__ == "__main__":
     began = time.monotonic()
     set_up()
