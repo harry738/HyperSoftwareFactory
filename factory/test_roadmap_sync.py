@@ -33,7 +33,7 @@ state = json.loads((here / "gh-state.json").read_text())
 if call not in ("issue list", "pr list"):
     sys.exit(f"fake gh: no such call {a}")
 if os.environ.get("FAKE_GH_FAIL") == call:
-    sys.exit("fake gh: failed")
+    sys.exit("fake gh: failed\n  To get started with GitHub CLI, run:  gh auth login")
 if os.environ.get("FAKE_GH_JUNK") == call:
     print("this is not JSON")
     sys.exit(0)
@@ -306,7 +306,7 @@ def test_mismatch_8_until_the_item_returns():
 def assert_halted(h, before, **env):
     res = h.run(**env)
     assert res.returncode == 2, (env, res.returncode, res.stdout, res.stderr)
-    assert res.stderr.startswith("roadmap: "), (env, res.stderr)
+    assert res.stderr.startswith("roadmap: ") and len(res.stderr.splitlines()) == 1, (env, res.stderr)
     if before is None:
         assert not h.status.exists(), env
     else:
