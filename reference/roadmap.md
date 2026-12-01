@@ -68,7 +68,7 @@ Every field is required except `stage`.
 
 | Field | Rule |
 |---|---|
-| `id` | A string of ASCII letters, digits, `.` and `-`, starting with a capital letter and containing a digit, such as `R1.7`. Unique in the file |
+| `id` | A string of ASCII letters, digits, `.` and `-`, starting with a capital letter and containing a digit, such as `R1.7`. Unique in the file. For this repo, use the RM-NNN numbers from the [Feature register](build-plan.md#feature-register), such as `RM-007`. Old IDs such as `R1.7` still pass this format check, but the sync does not treat them as aliases: an issue links only to the item whose `id` matches its cited ID exactly, so moving a file to RM-NNN ids means retitling the issues that cite the old ones |
 | `title` | A non-empty string |
 | `stage` | Optional. One of `stages`; a file with no `stages` has no item `stage` |
 | `value` | An integer from 1 to 5 |
