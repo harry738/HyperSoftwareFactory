@@ -19,6 +19,7 @@
   ],
   "model_ladder": ["fable", "opus", "sonnet", "haiku"],
   "mcp": {},
+  "containers": {},
   "pr": {
     "rules": []
   },

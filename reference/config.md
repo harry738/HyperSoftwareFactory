@@ -74,6 +74,10 @@ An ordered list of model names, best first. When the CLI reports that a stage's 
 
 The MCP servers each stage may load. An object from server name to an object with the keys `server` (the server definition), `why` (the reason) and `stages` (the agent names that load it). A stage gets no other server, and an invalid entry grants nothing. Default: `{}`. Read by `factory/bin/run` and `factory/bin/factory` (the readiness checklist lists each grant and its reason).
 
+### `containers`
+
+The project's job containers: which image they run, which hosts it may add to the job allowlist, and lower resource limits. An object with any of the keys `image` (one image name), `hosts` (a list of host names), `cpus` (a positive number), `memory_mb` and `pids` (positive whole numbers: megabytes of memory, which is also the most memory plus swap, and processes). Each is chosen at or below the [central limits](#central-container-limits); a value outside them, an unknown key or a wrong type refuses onboarding and every run, naming the setting, and the launcher refuses the project's job containers. A key left out takes the safest value: the first permitted image, no hosts beyond the base ones, and `cpus` 2, `memory_mb` 4096 and `pids` 512, or the central limit where that is lower. Default: `{}`. Read by `factory/bin/factory` (onboard), `factory/bin/run` and `factory/bin/launcher` (through `proc.containers`).
+
 ### `pr`
 
 The PR policy. Its only key is `rules`: an ordered list, checked for every open PR at the start of each run, where the first rule whose `if` holds wins. A rule has `if` (optional; `draft` and `factory`, each `true` or `false`, where a factory PR is a same-repo PR on a job's branch), `then` (`notify`, or `label` with a `label` to add) and `why`. A PR no rule matches is notified. An invalid block refuses the run and names the rule and the field. A missing block, or one with no `rules`, is an empty list. Default: `{"rules": []}`. Read by `factory/bin/policy` and `factory/bin/factory` (the readiness checklist shows the rule count or the problem).
@@ -129,3 +133,32 @@ The source the project was onboarded from: a GitHub `owner/name` or a git URL or
 ### `council`
 
 The template has no such key. When it is present, a job that reaches needs-human through `advance` in `factory/bin/job` passes through the `council` stage first. A job that is stopped instead, by `job stop` or by the engine stopping it directly, goes straight to needs-human. `factory/bin/run` currently passes that stage straight through to needs-human.
+
+## Central container limits
+
+`$FACTORY_HOME/config.json` is the factory-wide configuration, next to `projects/` and `work/`. Besides `runner`, it has a `containers` block that states the most any project's job containers may do. Only the operator edits it: no job container mounts the factory home, and a project's `config.json` can only choose at or below each limit. A missing file or block, or a missing key, takes the default.
+
+```json
+{
+  "runner": "docker",
+  "containers": {
+    "images": ["software-factory:local"],
+    "hosts": ["registry.npmjs.org"],
+    "cpus": 2,
+    "memory_mb": 4096,
+    "pids": 512,
+    "service_images": []
+  }
+}
+```
+
+| Key | Means | Default |
+|---|---|---|
+| `images` | The images any project may run jobs in. The first is the factory's base image, which a project that names none gets | `["software-factory:local"]`, the launcher's `FACTORY_JOB_IMAGE` |
+| `hosts` | The hosts any project may add to its job allowlist, one name each, as in `deploy/allow` | `[]` |
+| `cpus`, `memory_mb`, `pids` | The most one job container may use: CPUs, megabytes of memory (and of memory plus swap) and processes | `2`, `4096`, `512` |
+| `service_images` | The images a project's tests may start as services | `[]` |
+
+An invalid block, or an unknown key in it, refuses every run and onboarding, naming the setting as `central containers.<key>`. The launcher reads both files at every request, so a lowered limit applies to the next job container, and passes `--cpus`, `--memory`, `--memory-swap` and `--pids-limit` to every one. Nothing in the factory raises a limit.
+
+The proxy's job allowlist still comes from the files in `deploy/allow`: `hosts` is checked, but a project's chosen hosts do not yet reach the proxy. Test services start in a later slice; until then `service_images` is checked and not used.
