@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Check the project's roadmap file, compute each item's status and rank, and print the roadmap (RA-1, slices 1 to 4).
+"""Check the project's roadmap file, compute each item's status and rank, and print the roadmap (RA-1, slices 1 to 5).
 
 Usage: roadmap check
        roadmap sync [--run]
@@ -22,6 +22,12 @@ incomplete it prints `roadmap: <which read failed>` to stderr, writes nothing
 and exits 2. Any other error prints `roadmap: unexpected error: ...` and a
 traceback to stderr and exits 3. It never writes roadmap.json, a job record or
 anything on GitHub.
+
+When roadmap.json has `snapshot`, sync also reads that file from the project's
+clone at origin/<base> (`git show`, nothing written) and compares the text between
+its two marker lines, after the date line, with the table view --table would
+print now. A file that cannot be read, markers that are not one pair, or any
+difference is mismatch 7. With no `snapshot` it reads nothing from the repo.
 
 Every sync of an existing roadmap.json, whatever its outcome, appends one line
 to roadmap.runs.jsonl beside it: the time, the origin (`run` with --run, which
@@ -431,6 +437,7 @@ def table(head, lines):
 
 
 HEAD = ["Rank", "ID", "Title", "Stage", "Status", "Evidence"]
+SNAP_START, SNAP_END = "<!-- roadmap snapshot: start -->", "<!-- roadmap snapshot: end -->"
 
 
 def render_table(doc, out):
@@ -463,7 +470,42 @@ def mismatch_line(m):
         return f"mismatch 5: {m['id']} is closed as done with open work: {work}"
     if m["kind"] == 6:
         return f"mismatch 6: {m['id']} is closed as superseded with no reason"
+    if m["kind"] == 7:
+        return f"mismatch 7: {m['file']} {m['reason']}"
     return f"mismatch 8: {m['id']} was in the last status file and is not in the roadmap"
+
+
+def stale_snapshot(path, table):
+    """Why the published snapshot in the repo's <path> at origin/<base> is not `table`, or None when it is.
+    Between its two markers it holds a date line, which is not compared, an empty line and the table."""
+    base = json.loads(LAYOUT["config"].read_text(encoding="utf-8")).get("base_branch", "main")
+    try:  # git show reads the object store only: nothing in the clone is written
+        res = subprocess.run(["git", "--no-optional-locks", "show", f"origin/{base}:{path}"], cwd=LAYOUT["repo"],
+                             capture_output=True)
+    except OSError as e:
+        return f"cannot be read at origin/{base} ({e})"
+    if res.returncode != 0:
+        err = res.stderr.decode("utf-8", "replace").strip().splitlines()
+        return f"cannot be read at origin/{base} ({err[-1] if err else f'git exit {res.returncode}'})"
+    try:
+        lines = res.stdout.decode("utf-8").replace("\r\n", "\n").split("\n")
+    except UnicodeDecodeError:
+        return "is not UTF-8 text"
+    starts = [n for n, line in enumerate(lines) if line == SNAP_START]
+    ends = [n for n, line in enumerate(lines) if line == SNAP_END]
+    if len(starts) > 1 or len(ends) > 1:
+        return "has more than one pair of snapshot markers"
+    if not starts and not ends:
+        return "has no snapshot markers"
+    if not (starts and ends and starts[0] < ends[0]):
+        return "does not have a start marker followed by an end marker"
+    block = lines[starts[0] + 1:ends[0]]
+    want = block[:1] + [""] + table.split("\n")[:-1]  # the table ends with a newline
+    if block != want:
+        n = next((n for n, (a, b) in enumerate(zip(block, want)) if a != b), min(len(block), len(want)))
+        return (f"is stale: the published table differs from what view --table prints now, from line {n + 1} "
+                "between the markers")
+    return None
 
 
 def write(path, text):
@@ -533,11 +575,15 @@ def sync(doc):
 
     missing = sorted(known - set(ids))
     mismatches += [{"kind": 8, "id": m} for m in missing]
-    mismatches.sort(key=lambda m: (m["kind"], m["id"], m.get("issue", 0)))
-    counts = {k: sum(1 for m in mismatches if str(m["kind"]) == k) for k in ("4", "5", "6", "8")}
+    out = {"version": 1, "items": items, "missing": missing, "unmapped": unmapped, "mismatches": mismatches}
+    if "snapshot" in doc:  # the table needs only items, rank and ready, so it can be rendered here
+        reason = stale_snapshot(doc["snapshot"], render_table(doc, out))
+        if reason:
+            mismatches.append({"kind": 7, "file": doc["snapshot"], "reason": reason})
+    mismatches.sort(key=lambda m: (m["kind"], m.get("id", ""), m.get("issue", 0)))
+    counts = {k: sum(1 for m in mismatches if str(m["kind"]) == k) for k in ("4", "5", "6", "7", "8")}
     counts["total"] = len(mismatches)
-    out = {"version": 1, "items": items, "missing": missing, "unmapped": unmapped, "mismatches": mismatches,
-           "mismatch_counts": counts}
+    out["mismatch_counts"] = counts
 
     write(STATUS, json.dumps(out, indent=1, ensure_ascii=False) + "\n")
     write(VIEW, render_view(doc, out))
