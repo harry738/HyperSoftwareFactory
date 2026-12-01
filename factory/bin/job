@@ -626,9 +626,11 @@ def advance(job, stage):
                 run(["git", "worktree", "add", "-b", job["branch"], job["worktree"], f"origin/{BASE}"])
             setup = LAYOUT["setup"]
             if setup.exists() and not (d / "setup.ok").exists():  # the project's one-off setup, once per worktree
-                res = subprocess.run([proc.bash(), setup.as_posix()], cwd=job["worktree"], capture_output=True, text=True)
-                (d / "setup.log").write_text(res.stdout + res.stderr)
-                require(res.returncode == 0, f"setup.sh failed with exit {res.returncode}; see setup.log in the job folder")
+                p = proc.run_command("setup", job["id"], [proc.bash(), setup.as_posix()], job["worktree"],
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                out, err = p.communicate()
+                (d / "setup.log").write_text(out + err)
+                require(p.returncode == 0, f"setup.sh failed with exit {p.returncode}; see setup.log in the job folder")
                 (d / "setup.ok").write_text("")
 
     elif old == "needs-info":

@@ -1,0 +1,144 @@
+"""Agent stages, checks.sh and setup.sh start only through proc.run_command, and `runner` in
+$FACTORY_HOME/config.json picks how: "local" is the default and the only mode.
+
+Run from anywhere: python factory/test_runner.py
+Reuses the stand-ins for gh and claude from test_run.py, without editing it. Needs git and bash.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import test_run as t
+
+BIN = t.BIN
+RECORDS = t.TMP / "run-commands"
+HOOK = t.TMP / "hook"
+# Loaded by every Python process started with HOOK on PYTHONPATH, before its script runs: the engine scripts
+# then import this wrapped proc instead of their own copy, so each call is recorded and still goes through.
+SITECUSTOMIZE = r'''
+import importlib.util, json, os, sys, time
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("proc", %r)
+proc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(proc)
+real = proc.run_command
+def run_command(role, job_id, *args, **kwargs):
+    folder = Path(%r)
+    folder.mkdir(exist_ok=True)
+    (folder / ("%%020d-%%d.json" %% (time.time_ns(), os.getpid()))).write_text(json.dumps({"role": role, "job": job_id}))
+    return real(role, job_id, *args, **kwargs)
+proc.run_command = run_command
+sys.modules["proc"] = proc
+''' % ((BIN / "proc.py").as_posix(), RECORDS.as_posix())
+
+
+def records():
+    return [json.loads(f.read_text()) for f in sorted(RECORDS.glob("*.json"))]
+
+
+def python(code, home, *args):
+    """Run code that imports factory/bin/proc.py, with FACTORY_HOME set to home."""
+    return subprocess.run([sys.executable, "-c", code, *args], capture_output=True, text=True,
+                          env={**os.environ, "PYTHONPATH": str(BIN), "FACTORY_HOME": str(home)})
+
+
+def test_all_three_roles_go_through_run_command_in_one_job():
+    t.test_onboard_registers_clones_and_reports()
+    HOOK.mkdir()
+    (HOOK / "sitecustomize.py").write_text(SITECUSTOMIZE)
+    res = t.factory("run", "demo", PYTHONPATH=str(HOOK))
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = t.job(1)
+    assert j["stage"] == "needs-human" and j["pr"] == 10, j  # where test_run.py's first run ends
+    made = records()
+    roles = {r["role"] for r in made}
+    assert {"agent", "checks", "setup"} <= roles, made
+    assert all(r["job"] == j["id"] for r in made), made
+    assert sum(r["role"] == "agent" for r in made) == len(t.calls()) == 5, (made, len(t.calls()))
+    assert (t.HOME / "setup-ran.txt").read_text().split() == ["ran"], "setup.sh should run once"
+
+
+def test_run_gate_and_job_start_work_only_through_run_command():
+    run, gate, job = ((BIN / name).read_text(encoding="utf-8") for name in ("run", "gate", "job"))
+    assert "Popen" not in run
+    for name, source in (("gate", gate), ("job", job)):
+        assert "subprocess.run([bash()" not in source and "subprocess.run([proc.bash()" not in source, name
+    assert 'proc.run_command("agent"' in run and 'proc.run_command("checks"' in gate
+    assert 'proc.run_command("setup"' in job
+
+
+def test_an_unknown_role_starts_nothing():
+    made = t.TMP / "made-by-unknown-role.txt"
+    code = ("import sys, proc; proc.run_command('build', 'job-1', "
+            "[sys.executable, '-c', 'open(sys.argv[1], \"w\")', sys.argv[1]], '.')")
+    res = python(code, t.TMP / "no-such-home", made.as_posix())
+    assert res.returncode != 0 and "'build'" in res.stderr and "agent, checks, setup" in res.stderr, res.stderr
+    time.sleep(1)
+    assert not made.exists(), "a refused role must start nothing"
+
+
+def test_runner_is_local_by_default_and_refuses_anything_else():
+    home = Path(tempfile.mkdtemp(prefix="factory-runner-test-"))
+    conf, code = home / "config.json", "import proc; print(proc.runner())"
+    for content in (None, '{"other": 1}', '{"runner": "local"}'):
+        if content is not None:
+            conf.write_text(content)
+        res = python(code, home)
+        assert res.returncode == 0 and res.stdout.strip() == "local", (content, res.stdout + res.stderr)
+    conf.write_text('{"runner": "docker"}')
+    res = python(code, home)
+    assert res.returncode != 0 and not res.stdout, res.stdout
+    assert "runner" in res.stderr and "docker" in res.stderr and str(conf) in res.stderr, res.stderr
+    for content in ("runner: docker", '["local"]', '{"runner": 5}'):
+        conf.write_text(content)
+        res = python(code, home)
+        assert res.returncode != 0 and not res.stdout and str(conf) in res.stderr, (content, res.stdout + res.stderr)
+
+
+def test_an_unsupported_runner_refuses_the_run():
+    t.label(2)
+    jobs = {f: f.read_bytes() for f in t.JOBS.glob("*/job.json")}
+    before = len(t.calls())
+    (t.HOME / "config.json").write_text('{"runner": "docker"}')
+    try:
+        res = t.factory("run", "demo")
+        out = res.stdout + res.stderr
+        assert res.returncode != 0, out
+        assert "runner" in out and "docker" in out and str(t.HOME / "config.json") in out, out
+        assert not list(t.JOBS.glob("002-*")) and len(t.calls()) == before, "the run must not start"
+        assert {f: f.read_bytes() for f in t.JOBS.glob("*/job.json")} == jobs, "no job changes"
+    finally:
+        (t.HOME / "config.json").unlink()
+        t.gh_state(lambda s: s["issues"][1].update(labels=[]))
+
+
+def test_an_unsupported_runner_refuses_a_direct_checks_run():
+    checks = (t.CONF / "checks.sh").read_text()
+    ran = t.TMP / "checks-ran.txt"
+    (t.CONF / "checks.sh").write_text(f'#!/usr/bin/env bash\ntouch "{ran.as_posix()}"\n')
+    (t.HOME / "config.json").write_text('{"runner": "docker"}')
+    try:
+        res = subprocess.run([sys.executable, str(BIN / "gate"), "--checks"], cwd=t.job(1)["worktree"],
+                             env=t.env(FACTORY_PROJECT="demo"), capture_output=True, text=True)
+        assert res.returncode != 0 and "runner" in res.stdout + res.stderr, res.stdout + res.stderr
+        assert not ran.exists(), "checks.sh must not run"
+    finally:
+        (t.HOME / "config.json").unlink()
+        (t.CONF / "checks.sh").write_text(checks)
+
+
+if __name__ == "__main__":
+    began = time.monotonic()
+    t.set_up()
+    for name, test in list(globals().items()):
+        if name.startswith("test_"):
+            start = time.monotonic()
+            test()
+            print(f"ok  {name}  ({time.monotonic() - start:.0f}s)", flush=True)
+    print(f"total  {time.monotonic() - began:.0f}s")
+    print("all passed")
