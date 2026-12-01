@@ -1,5 +1,3 @@
-# Hosts every project needs. HTTPS only; one host per line.
-github.com
-api.github.com
+# The model service: on both lists, control and job. HTTPS only; one host per line.
 api.anthropic.com
 platform.claude.com
