@@ -42,7 +42,7 @@ proc.setup()
 
 BIN = Path(__file__).resolve().parent
 AGENTS = BIN.parents[1] / ".claude" / "agents"
-LAYOUT = proc.layout(__file__)
+LAYOUT = proc.layout()
 REPO, JOBS = LAYOUT["repo"], LAYOUT["jobs"]
 CONFIG = json.loads(LAYOUT["config"].read_text())
 CLAUDE = shlex.split(os.environ.get("FACTORY_CLAUDE", "claude"))  # tests point this at a stand-in
@@ -233,6 +233,8 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
         mcp.write_text(json.dumps({"mcpServers": servers}, indent=1), encoding="utf-8")
     exe = shutil.which(CLAUDE[0]) or CLAUDE[0]
     env = {k: v for k, v in os.environ.items() if k not in TOKENS}  # agents hold no GitHub token
+    # The command limit goes in both ways: the environment overrides an inherited value, and --settings
+    # outranks the env block of the project's settings, which the branch under build could edit.
     env.update(BASH_MAX_TIMEOUT_MS=COMMAND_TIMEOUT_MS, BASH_DEFAULT_TIMEOUT_MS=COMMAND_TIMEOUT_MS)  # over any inherited value
     tried = models_to_try(model or definition["model"])
     for m in tried:
@@ -241,6 +243,8 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
                 "--append-system-prompt-file", instructions.as_posix(), "--model", m,
                 "--output-format", "stream-json", "--verbose",
                 *(["--setting-sources="] if allow else ["--setting-sources", "project"]), "--strict-mcp-config",
+                "--settings", json.dumps({"env": {"BASH_MAX_TIMEOUT_MS": COMMAND_TIMEOUT_MS,
+                                                  "BASH_DEFAULT_TIMEOUT_MS": COMMAND_TIMEOUT_MS}}),
                 *(["--mcp-config", mcp.as_posix()] if servers else []),
                 "--max-turns", str(MAX_TURNS), "--max-budget-usd", str(STAGE_BUDGET),
                 "--permission-mode", "dontAsk", "--tools", *(tools or definition["tools"]),
@@ -483,6 +487,10 @@ def waiting(only):
 
 def main(argv):
     only = int(argv[0]) if argv else None
+    res = script("policy")
+    print((res.stdout + res.stderr).strip(), flush=True)
+    if res.returncode != 0:  # an invalid policy, or a crash: fail closed before anything runs
+        sys.exit(res.returncode)
     res = script("frontier")
     print((res.stdout + res.stderr).strip(), flush=True)
     waiting(only)

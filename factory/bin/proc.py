@@ -1,7 +1,7 @@
 """Process helpers shared by the factory scripts. binley: added for Windows; none of this is upstream.
 
   setup()                 call first in every script: UTF-8, no git prompts, children die with the script
-  layout(script)          where the project's repo, jobs, worktrees and config are
+  layout()                where the project's repo, jobs, worktrees and config are, in the central home
   bash()                  the bash to run checks.sh and setup.sh with
   lock(f)                 wait for an exclusive lock on an open file, as flock does
   spawn_detached(...)     start a process that outlives the script (the review dev server)
@@ -45,6 +45,45 @@ def mcp_problem(name, entry):
     return None
 
 
+def pr_rules_problem(pr):
+    """Why the `pr` block of config.json is invalid, or None when it is valid (a missing block is). factory/bin/policy
+    and the readiness checklist both ask this, so a policy the operator is shown as valid is the one that runs."""
+    if pr is None:
+        return None
+    if not isinstance(pr, dict):
+        return "pr: give it as an object"
+    for key in pr:
+        if key != "rules":
+            return f"pr: unknown key {key}"
+    rules = pr.get("rules", [])
+    if not isinstance(rules, list):
+        return "pr: rules: give them as a list"
+    for k, rule in enumerate(rules, 1):
+        if not isinstance(rule, dict):
+            return f"pr rule {k}: give it as an object"
+        then = rule.get("then")
+        for key in rule:
+            if key not in {"if", "then", "why", "label"} or (key == "label" and then != "label"):
+                return f"pr rule {k}: {key}: unknown key"
+        if then in ("rerun", "update", "round", "merge", "stop-line"):
+            return f"pr rule {k}: then: {then} is not built yet"
+        if then not in ("notify", "label"):
+            return f"pr rule {k}: then: unknown action {then}"
+        if not (isinstance(rule.get("why"), str) and rule["why"].strip()):
+            return f"pr rule {k}: why: give it a reason"
+        if then == "label" and not (isinstance(rule.get("label"), str) and rule["label"].strip()):
+            return f"pr rule {k}: label: name the label to add"
+        cond = rule.get("if", {})
+        if not isinstance(cond, dict):
+            return f"pr rule {k}: if: give it as an object"
+        for key, value in cond.items():
+            if key not in {"draft", "factory"}:
+                return f"pr rule {k}: if: unknown key {key}"
+            if not isinstance(value, bool):
+                return f"pr rule {k}: if: {key} must be true or false"
+    return None
+
+
 def setup():
     # Before the UTF-8 re-exec, so the re-exec'd copy is also killed if this one is stopped.
     if WINDOWS:
@@ -56,24 +95,29 @@ def setup():
     os.environ["GCM_INTERACTIVE"] = "never"
 
 
-def layout(script):
+def layout():
     """Where the factory's files are.
 
-    Central: FACTORY_HOME and FACTORY_PROJECT are set. The engine stays where it
+    FACTORY_HOME and FACTORY_PROJECT must both be set. The engine stays where it
     is installed. A project's config is in <home>/projects/<project>/, and its
     clone, worktrees and jobs are in <home>/work/<project>/, so nothing of the
     factory's is inside the project's repo.
-    Legacy: the factory was copied into the project's repo, at <repo>/factory/.
+    When either is unset or empty, this prints how to set them and exits 1,
+    before reading or writing anything.
     """
     home, project = os.environ.get("FACTORY_HOME"), os.environ.get("FACTORY_PROJECT")
-    if home and project:
-        conf, work = Path(home) / "projects" / project, Path(home) / "work" / project
-        return {"repo": work / "repo", "jobs": work / "jobs", "worktrees": work / "worktrees",
-                "config": conf / "config.json", "checks": conf / "checks.sh", "setup": conf / "setup.sh"}
-    repo = Path(script).resolve().parents[2]
-    f = repo / "factory"
-    return {"repo": repo, "jobs": f / "jobs", "worktrees": repo / ".worktrees",
-            "config": f / "config.json", "checks": f / "checks.sh", "setup": f / "setup.sh"}
+    if not (home and project):
+        print("factory: set FACTORY_HOME and FACTORY_PROJECT first.\n"
+              "  FACTORY_HOME is the factory home, the folder with projects/ and work/.\n"
+              "  FACTORY_PROJECT is the project's folder name under <home>/projects/.\n"
+              "`factory run <project>` sets both. To run a job command by hand, use\n"
+              "`factory job <project> <command>`, or set both yourself:\n"
+              "  FACTORY_HOME=<home> FACTORY_PROJECT=<project> python factory/bin/job feedback <id>",
+              file=sys.stderr)
+        sys.exit(1)
+    conf, work = Path(home) / "projects" / project, Path(home) / "work" / project
+    return {"repo": work / "repo", "jobs": work / "jobs", "worktrees": work / "worktrees",
+            "config": conf / "config.json", "checks": conf / "checks.sh", "setup": conf / "setup.sh"}
 
 
 def bash():  # binley: outside Git Bash, "bash" on PATH is WSL, which can't read E:/ paths

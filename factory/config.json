@@ -19,6 +19,9 @@
   ],
   "model_ladder": ["fable", "opus", "sonnet", "haiku"],
   "mcp": {},
+  "pr": {
+    "rules": []
+  },
   "trusted_logins": [],
   "labels": {
     "queue": "factory",

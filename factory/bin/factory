@@ -187,6 +187,8 @@ def readiness_rows(repo, conf):
         problem = proc.mcp_problem(name, e)
         rows.append((problem is None, f"MCP {name}" + (f" for {', '.join(e['stages'])}: {e['why']}" if problem is None
                      else " (no stage loads it)"), problem or ""))
+    problem = proc.pr_rules_problem(config.get("pr"))
+    rows.append((problem is None, "PR policy" + ("" if problem else f": {len((config.get('pr') or {}).get('rules', []))} rules"), problem or ""))
     return rows
 
 

@@ -45,6 +45,8 @@ issue = lambda: next(i for i in s["issues"] if i["number"] == int(a[2]))
 pr = lambda n=None: next(p for p in s["prs"] if p["number"] == int(n or a[2]))
 out = lambda x: print(x if isinstance(x, str) else json.dumps(x))
 now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+if os.environ.get("FAKE_GH_FAIL") and " ".join(a).startswith(os.environ["FAKE_GH_FAIL"]):
+    sys.exit("fake gh: %s failed" % " ".join(a))
 if a[:2] == ["api", "user"]:
     out("operator")
 elif a[0] == "api" and "/actions/jobs/" in a[1]:
@@ -89,7 +91,14 @@ elif a[:2] == ["issue", "edit"]:
 elif a[:2] == ["pr", "list"]:
     if not opt("--head") and os.environ.get("FAKE_PR_LIST_FAIL"):
         sys.exit("HTTP 502: Bad Gateway")
-    out([{"number": p["number"], "url": p["url"]} for p in s["prs"] if opt("--head") in {None, p["head"]} and p["state"] == "OPEN"])
+    out([{"number": p["number"], "url": p["url"], "headRefName": p["head"], "isDraft": p.get("isDraft", False),
+          "isCrossRepository": p.get("isCrossRepository", False), "labels": [{"name": l} for l in p.get("labels", [])],
+          "author": {"login": p.get("author", "operator")}}
+         for p in s["prs"] if opt("--head") in {None, p["head"]} and p["state"] == "OPEN"])
+elif a[:2] == ["pr", "edit"]:
+    p = pr()
+    p["labels"] = sorted(set(p.get("labels", [])) | {opt("--add-label")})
+    s.setdefault("pr_edits", []).append(p["number"])
 elif a[:2] == ["pr", "create"]:
     n = 10 + len(s["prs"])
     s["prs"].append({"number": n, "url": "https://example.test/pull/%d" % n, "head": opt("--head"), "title": opt("--title"),
@@ -154,7 +163,8 @@ log.mkdir(exist_ok=True)
 (log / ("%020d-%d.json" % (time.time_ns(), os.getpid()))).write_text(json.dumps(
     {"agent": agent, "cwd": Path.cwd().as_posix(), "args": a,
      "token": bool(os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")),
-     "bash_timeouts": [os.environ.get("BASH_MAX_TIMEOUT_MS", ""), os.environ.get("BASH_DEFAULT_TIMEOUT_MS", "")]}))
+     "bash_timeouts": [os.environ.get("BASH_MAX_TIMEOUT_MS", ""), os.environ.get("BASH_DEFAULT_TIMEOUT_MS", "")],
+     "settings": json.loads(a[a.index("--settings") + 1]) if "--settings" in a else None}))
 folder = Path(re.search(r"Job folder: (.+?)/\. ", prompt).group(1))
 worktree = Path(re.search(r"Worktree: (.+?)\. Branch", prompt).group(1))
 print(json.dumps({"type": "system", "subtype": "init"}), flush=True)
@@ -226,7 +236,7 @@ JOBS = HOME / "work" / "demo" / "jobs"
 
 def env(**extra):
     # UTF-8 mode on, so proc.setup() starts each engine script once rather than twice on Windows.
-    return {**os.environ, "PYTHONUTF8": "1", "FACTORY_HOME": str(HOME), "GH_TOKEN": "secret", "FAKE_FAIL": "", "FAKE_UNAVAILABLE": "", "FAKE_STALL": "", "FAKE_FLAKY": "", "FAKE_INTAKE": "", "FAKE_TOUCH": "", "FAKE_SILENT": "", "FAKE_EDIT": "", "FAKE_SPEC": "", "FAKE_CHECKS": "", "FAKE_MERGEABLE": "", "FAKE_HEAD_MOVED": "", "FAKE_GATE_FAIL": "", "FAKE_PR_LIST_FAIL": "",
+    return {**os.environ, "PYTHONUTF8": "1", "FACTORY_HOME": str(HOME), "GH_TOKEN": "secret", "FAKE_FAIL": "", "FAKE_UNAVAILABLE": "", "FAKE_STALL": "", "FAKE_FLAKY": "", "FAKE_INTAKE": "", "FAKE_TOUCH": "", "FAKE_SILENT": "", "FAKE_EDIT": "", "FAKE_SPEC": "", "FAKE_CHECKS": "", "FAKE_MERGEABLE": "", "FAKE_HEAD_MOVED": "", "FAKE_GATE_FAIL": "", "FAKE_GH_FAIL": "", "FAKE_PR_LIST_FAIL": "",
             "FAKE_BASE_MOVES": "", "FAKE_CI_LABEL": "", "FAKE_CI_HEADS": "", "FAKE_MERGE_BASE": "",
             "FACTORY_GH": f"{PY} {(TMP / 'fake_gh.py').as_posix()}", "FACTORY_CLAUDE": f"{PY} {(TMP / 'fake_claude.py').as_posix()}", **extra}
 
@@ -782,6 +792,81 @@ def test_a_stage_loads_only_the_mcp_servers_granted_to_it():
     assert used["builder"] == ["docs"] and used["intake"] == [], used
 
 
+def policy(**extra):
+    return subprocess.run([sys.executable, str(BIN / "policy")], env=env(FACTORY_PROJECT="demo", **extra),
+                          capture_output=True, text=True)
+
+
+def test_the_pr_policy_reports_a_rule_for_every_open_pr():
+    config(pr={"rules": [
+        {"if": {"factory": False, "draft": False}, "then": "label", "label": "needs-triage", "why": "a ready PR no job owns"},
+        {"if": {"factory": False}, "then": "notify", "why": "a draft PR no job owns"}]})
+    seeded = [{"number": 801, "head": "feature/outsider", "isDraft": False},
+              {"number": 802, "head": "feature/sketch", "isDraft": True},
+              # A fork that names its branch after a job is not a factory PR.
+              {"number": 803, "head": job(1)["branch"], "isDraft": False, "isCrossRepository": True}]
+    gh_state(lambda s: s["prs"].extend({"url": "https://example.test/pull/%d" % p["number"], "state": "OPEN", "comments": [], **p}
+                                       for p in seeded))
+    lines = ["policy: PR #802 rule 2 (notify): a draft PR no job owns", "policy: PR #803 rule 1 (label): a ready PR no job owns"]
+    try:
+        out = factory("onboard", (TMP / "origin.git").as_posix(), "--name", "demo").stdout
+        assert "yes  PR policy: 2 rules" in out, out
+        res = policy(FAKE_GH_FAIL="pr edit")
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert "policy: PR #801 rule 1 (label): a ready PR no job owns" in res.stdout, res.stdout
+        assert "policy: PR #801 could not add label needs-triage" in res.stdout, res.stdout
+        assert all(line in res.stdout for line in lines), res.stdout
+        assert not gh_state().get("pr_edits") and not any(p.get("labels") for p in gh_state()["prs"]), "no label is added"
+        res = policy(FAKE_GH_FAIL="pr list")
+        assert res.returncode == 0 and "policy: could not list open PRs:" in res.stdout, res.stdout + res.stderr
+        branches = {json.loads(f.read_text())["branch"] for f in JOBS.glob("*/job.json")}
+        unseeded = [p for p in gh_state()["prs"] if p["state"] == "OPEN" and p["number"] not in {801, 802, 803}]
+        others = [p for p in unseeded if p["head"] in branches]  # job PRs: no rule matches them
+        # Open PRs earlier tests left that no job owns (other_pr()) are ready outsiders, so rule 1 labels them.
+        outsiders = [p["number"] for p in unseeded if p["head"] not in branches]
+        assert others, unseeded
+        for _ in range(2):  # the second run adds no label again
+            res = factory("run", "demo")
+            assert res.returncode == 0, res.stdout + res.stderr
+            assert all(line in res.stdout for line in lines), res.stdout
+            assert all(f"policy: PR #{p['number']} no rule matched (notify)" in res.stdout for p in others), res.stdout
+            assert all(f"policy: PR #{n} rule 1 (label): a ready PR no job owns" in res.stdout for n in outsiders), res.stdout
+            labelled = {p["number"]: p.get("labels", []) for p in gh_state()["prs"] if p["number"] in {801, 803}}
+            assert labelled == {801: ["needs-triage"], 803: ["needs-triage"]}, labelled
+            assert sorted(gh_state()["pr_edits"]) == sorted([801, 803, *outsiders]), gh_state()["pr_edits"]
+    finally:
+        config(pr={"rules": []})
+        gh_state(lambda s: s.update(prs=[{**p, "labels": [l for l in p.get("labels", []) if l != "needs-triage"]}
+                                         for p in s["prs"] if p["number"] not in {801, 802, 803}], pr_edits=[]))
+
+
+def test_an_invalid_pr_policy_refuses_the_run():
+    label(20)
+    jobs = {f: f.read_bytes() for f in JOBS.glob("*/job.json")}
+    before = len(calls())
+    config(pr={"rules": [{"then": "merge", "why": "it passed"}]})
+    try:
+        res = factory("run", "demo")
+        assert res.returncode != 0 and "pr rule 1: then: merge is not built yet" in res.stdout, res.stdout + res.stderr
+        assert not list(JOBS.glob("020-*")) and len(calls()) == before, "the run must not start"
+        assert {f: f.read_bytes() for f in JOBS.glob("*/job.json")} == jobs, "no job changes"
+        out = factory("onboard", (TMP / "origin.git").as_posix(), "--name", "demo").stdout
+        assert "NO   PR policy: pr rule 1: then: merge is not built yet" in out, out
+        for pr, message in [({"rules": [{"then": "bogus", "why": "x"}]}, "pr rule 1: then:"),
+                            ({"rules": [{"if": {"ci": "green"}, "then": "notify", "why": "x"}]}, "pr rule 1: if:"),
+                            ({"rules": [{"if": {"draft": "yes"}, "then": "notify", "why": "x"}]}, "pr rule 1: if:"),
+                            ({"rules": [{"then": "notify", "why": " "}]}, "pr rule 1: why:"),
+                            ({"rules": [{"then": "label", "why": "x"}]}, "pr rule 1: label:"),
+                            ({"max_open": 3}, "pr: unknown key max_open")]:
+            config(pr=pr)
+            res = policy()
+            assert res.returncode == 2 and message in res.stdout + res.stderr, (pr, res.stdout + res.stderr)
+    finally:
+        config(pr={"rules": []})
+        gh_state(lambda s: s["issues"][19].update(labels=[]))
+    assert config()["pr"] == {"rules": []} and gh_state()["issues"][19]["labels"] == []
+
+
 def test_a_retry_does_not_start_once_the_job_budget_is_spent():
     config(job_budget_usd=1)
     try:
@@ -1169,6 +1254,20 @@ def test_a_stage_command_may_run_as_long_as_the_project_allows():
     assert res.returncode == 0, res.stdout + res.stderr
     mine = [c for c in calls() if "Issue: #32." in c["args"][c["args"].index("-p") + 1]]
     assert mine and all(c["bash_timeouts"] == ["60000", "60000"] for c in mine), [(c["agent"], c["bash_timeouts"]) for c in mine]
+
+
+def test_the_command_limit_also_outranks_the_project_settings():
+    # --settings outranks a project's settings env block, which the branch under build could edit.
+    limit = {"env": {"BASH_MAX_TIMEOUT_MS": "120000", "BASH_DEFAULT_TIMEOUT_MS": "120000"}}
+    builder, reviewer = calls()[2:4]
+    assert (builder["agent"], reviewer["agent"]) == ("builder", "reviewer-code"), (builder["agent"], reviewer["agent"])
+    assert builder["settings"] == limit and reviewer["settings"] == limit, (builder["settings"], reviewer["settings"])
+    sources = builder["args"].index("--setting-sources")
+    assert builder["args"][sources + 1] == "project", builder["args"]  # which settings load is unchanged
+    assert "--setting-sources=" in reviewer["args"], reviewer["args"]
+    drift = [(c["agent"], c["settings"], c["bash_timeouts"]) for c in calls() if not c["settings"]
+             or [c["settings"]["env"]["BASH_MAX_TIMEOUT_MS"], c["settings"]["env"]["BASH_DEFAULT_TIMEOUT_MS"]] != c["bash_timeouts"]]
+    assert not drift, drift  # every stage, and both routes carry the same limit
 
 
 def test_check_prints_the_readiness_checklist_and_changes_nothing():

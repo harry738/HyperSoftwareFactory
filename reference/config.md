@@ -56,7 +56,7 @@ The wall-clock limit for one stage, in minutes. Default: `60` (also `run`'s fall
 
 ### `stage_command_timeout_minutes`
 
-The longest one shell command in a stage may run, in minutes, so a long test suite can run as one command. `factory/bin/run` passes it to the CLI as `BASH_MAX_TIMEOUT_MS` and `BASH_DEFAULT_TIMEOUT_MS`, over any inherited value, capped at `stage_timeout_minutes` and `stage_stall_minutes`. Default: `30` (also `run`'s fallback). Read by `factory/bin/run`.
+The longest one shell command in a stage may run, in minutes, so a long test suite can run as one command. `factory/bin/run` passes it to the CLI as `BASH_MAX_TIMEOUT_MS` and `BASH_DEFAULT_TIMEOUT_MS`, both in the stage's environment, over any inherited value, and through `--settings`, so a project's own settings cannot override it; capped at `stage_timeout_minutes` and `stage_stall_minutes`. Default: `30` (also `run`'s fallback). Read by `factory/bin/run`.
 
 ### `stage_stall_minutes`
 
@@ -73,6 +73,10 @@ An ordered list of model names, best first. When the CLI reports that a stage's 
 ### `mcp`
 
 The MCP servers each stage may load. An object from server name to an object with the keys `server` (the server definition), `why` (the reason) and `stages` (the agent names that load it). A stage gets no other server, and an invalid entry grants nothing. Default: `{}`. Read by `factory/bin/run` and `factory/bin/factory` (the readiness checklist lists each grant and its reason).
+
+### `pr`
+
+The PR policy. Its only key is `rules`: an ordered list, checked for every open PR at the start of each run, where the first rule whose `if` holds wins. A rule has `if` (optional; `draft` and `factory`, each `true` or `false`, where a factory PR is a same-repo PR on a job's branch), `then` (`notify`, or `label` with a `label` to add) and `why`. A PR no rule matches is notified. An invalid block refuses the run and names the rule and the field. A missing block, or one with no `rules`, is an empty list. Default: `{"rules": []}`. Read by `factory/bin/policy` and `factory/bin/factory` (the readiness checklist shows the rule count or the problem).
 
 ### `trusted_logins`
 
