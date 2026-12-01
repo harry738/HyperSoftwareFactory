@@ -621,7 +621,8 @@ def advance(job, stage):
             label("issue", job["issue"], remove=f"{LABELS['queue']},{LABELS['ready']}")  # binley: see above
         else:
             run(["git", "fetch", "origin", BASE])
-            if not Path(job["worktree"]).exists():  # binley: a re-run may find it made
+            # binley: a re-run may find it made. In docker mode intake ran with an empty folder in its place.
+            if not Path(job["worktree"]).exists() or not any(Path(job["worktree"]).iterdir()):
                 Path(job["worktree"]).parent.mkdir(parents=True, exist_ok=True)
                 run(["git", "worktree", "add", "-b", job["branch"], job["worktree"], f"origin/{BASE}"])
             setup = LAYOUT["setup"]

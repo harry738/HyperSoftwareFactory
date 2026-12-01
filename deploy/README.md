@@ -1,26 +1,56 @@
 # The factory container
 
-Two containers from one image. `factory` is on a Docker network with no route out; `egress` (a small proxy, `proxy.py`) forwards HTTPS to listed hosts and nothing else. If the proxy is down, nothing leaves.
+Three services from one image, and a job container for each agent stage:
+
+- `control` runs the engine (`factory`, `run`, `job`, `gate`) and holds the GitHub token, the factory home and the job records. It is on a Docker network with no route out, and has no Docker socket.
+- `launcher` (`factory/bin/launcher`) holds the Docker socket and has no network at all. It listens on a Unix socket in the `launcher` volume, which only `control` shares, and starts job containers.
+- `egress` (a small proxy, `proxy.py`) forwards HTTPS to listed hosts and nothing else. If the proxy is down, nothing leaves.
 
 From the repo root:
 
 ```sh
 docker compose -f deploy/compose.yaml up -d --build
-docker compose -f deploy/compose.yaml exec factory python /opt/factory/deploy/verify.py   # no token needed; exit 0
+docker compose -f deploy/compose.yaml exec control python /opt/factory/deploy/verify.py   # no token needed; exit 0
 docker compose -f deploy/compose.yaml logs egress                                         # ALLOW / DENY lines
 ```
 
 Then, once per project:
 
 ```sh
-docker compose -f deploy/compose.yaml exec -e GH_TOKEN factory factory onboard <owner/repo>
-docker compose -f deploy/compose.yaml exec -T factory sh -c 'cat > factory-home/projects/<project>/checks.sh' < checks.sh
-docker compose -f deploy/compose.yaml exec -e GH_TOKEN factory factory run <project>
+docker compose -f deploy/compose.yaml exec -e GH_TOKEN control factory onboard <owner/repo>
+docker compose -f deploy/compose.yaml exec -T control sh -c 'cat > factory-home/projects/<project>/checks.sh' < checks.sh
+docker compose -f deploy/compose.yaml exec -e GH_TOKEN control factory run <project>
 ```
 
 `setup.sh` and `config.json` in the same folder are written the same way. Save them with LF line endings.
 
 Tokens are passed at run time, from the shell or `deploy/.env` (ignored by git): `CLAUDE_CODE_OAUTH_TOKEN` and the project's `GH_TOKEN`. `CLAUDE_VERSION` pins Claude Code (the apt version, such as `2.1.323-1`); `PLAYWRIGHT_VERSION` adds Chromium for projects with pages.
+
+Clones, worktrees and job records are in the `software-factory-work` volume, mounted at `factory-home/work` in `control`. An install from before the launcher kept them in the `home` volume, where the new mount hides them: copy that folder into the new volume before upgrading, or let running jobs finish first.
+
+## Job containers
+
+With `{"runner": "docker"}` in `factory-home/config.json`, each agent stage runs in a new container that the launcher starts and removes when it exits. A request from `control` names a project, a job, a role (the stage's agent), a command and values for `CLAUDE_CODE_OAUTH_TOKEN` and the two shell time limits, and nothing else. The launcher refuses any other field, any other environment name, and a project or job that is not a plain folder name. It decides the rest itself: this image, user 10001, no capabilities, `no-new-privileges`, a read-only root filesystem, a `tmpfs` for `/tmp`, no network, and these mounts from the work volume:
+
+| In the container | From | |
+|---|---|---|
+| `/work` | the job's worktree | writable for the builder, read-only for every other stage |
+| `/out` | an empty folder for this run | writable |
+| `/job` | a copy of the job folder without `job.json` and the cost rows | read-only |
+| `/home/factory/.claude` | the job's Claude session folder | writable, so a retried stage resumes |
+
+After the stage, `run` copies in only the one file that stage writes (`intake.md`, `spec.md`, `build.md`, its own review, `decision.md`), up to 1 MB and never through a link. When `run` stops a stage for its time limit or a stall, the launcher sees the caller hang up and kills the container.
+
+Before a job's first stage in a run, `run` starts `verify.py job` in a job container with the builder's mounts. It checks that there is no GitHub token in the environment or in a readable file, no Docker socket, no sign of the factory home, the main clone, the job records or other jobs' files, and a read-only root filesystem. If a check fails, the run stops before any stage.
+
+Not done yet, so docker mode is not ready for real jobs: a job container has no network, so Claude Code cannot reach the model (slice 3 adds the job network through `egress`); the builder cannot commit, because a worktree's git data is in the main clone (slice 5 gives each job its own clone); intake sees an empty `/work`, since the worktree is made after it; and `checks.sh` and `setup.sh` still run in `control` (slice 4). The design is `docs/specs/2026-11-29-container-isolation-design.md`.
+
+## Checked on Docker Desktop for Windows
+
+On Docker Desktop for Windows with Engine 29.8.2, `factory/test_launcher_docker.py` ran the launcher and an engine container as above and took two issues through intake in job containers:
+
+- **The socket mount.** `/var/run/docker.sock:/var/run/docker.sock` works from a Windows host. In the container the socket is `root:root` with mode 660, so the launcher runs as user 10001 with group 0 added (`group_add` in `compose.yaml`). On a Linux host the socket's group is usually `docker`: set `DOCKER_GID` to its number.
+- **The volume mounts for one job.** `--mount type=volume,...,volume-subpath=<project>/...` mounted the worktree, the output folder, the inputs (read-only) and the session folder of one job from one named volume. A read-only subpath refused writes, and a subpath that does not exist refuses to start the container, so `run` makes each folder first.
 
 ## Hosts
 
@@ -31,7 +61,8 @@ Tokens are passed at run time, from the shell or `deploy/.env` (ignored by git):
 
 ## What it does not protect against
 
-- **Engine, agents and project code are one user.** Agents can likely read the tokens through `/proc`, and can write review files, project config and job state in the volume. The container limits where traffic can go; it is not a boundary between agent and engine.
+- **In `local` mode, engine, agents and project code are one user.** Agents can likely read the tokens through `/proc`, and can write review files, project config and job state in the volume. In `docker` mode agent stages run in job containers without those, but `checks.sh` and `setup.sh` still run in `control` until slice 4.
 - **Allowed hosts can carry data out:** any GitHub repository or gist, the model API with another key, a registry publish.
 - **The proxy checks the requested host name only.** It does not read the TLS traffic.
+- **The launcher holds the Docker socket,** which is root on the Docker host. It takes only the one request above, has no network, and talks only to `control`.
 - Image builds and the proxy container have ordinary network access.

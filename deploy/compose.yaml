@@ -1,5 +1,7 @@
-# The factory behind its egress proxy. From the repo root:
+# The factory behind its egress proxy, with a launcher for job containers. From the repo root:
 #   docker compose -f deploy/compose.yaml up -d --build
+# control: the engine and the GitHub token, no Docker socket. launcher: the Docker socket, no network.
+# egress: the proxy. Job containers are not services: the launcher starts one per stage run.
 name: software-factory
 
 x-locked: &locked
@@ -12,7 +14,7 @@ x-locked: &locked
   restart: unless-stopped
 
 services:
-  factory:
+  control:
     <<: *locked
     build:
       context: ..
@@ -22,12 +24,15 @@ services:
         PLAYWRIGHT_VERSION: ${PLAYWRIGHT_VERSION:-}
     command: ["sleep", "infinity"]
     networks: [inside]
-    depends_on: [egress]
+    depends_on: [egress, launcher]
     pids_limit: 4096
     mem_limit: ${FACTORY_MEMORY:-8g}
     shm_size: 1g
     tmpfs: ["/tmp:exec,mode=1777"]
-    volumes: ["home:/home/factory"]
+    volumes:
+      - home:/home/factory
+      - work:/home/factory/factory-home/work # clones, worktrees, job records; the launcher mounts parts of it into job containers
+      - launcher:/run/launcher # the launcher's socket, shared with nobody else
     environment:
       - HTTPS_PROXY=http://egress:3128
       - HTTP_PROXY=http://egress:3128
@@ -39,6 +44,21 @@ services:
       # Passed through only when set in the shell or deploy/.env; never part of the image.
       - CLAUDE_CODE_OAUTH_TOKEN
       - GH_TOKEN
+
+  launcher:
+    <<: *locked
+    pull_policy: never
+    command: ["python", "/opt/factory/factory/bin/launcher"]
+    network_mode: none
+    group_add: ["${DOCKER_GID:-0}"] # the Docker socket's group: root on Docker Desktop, usually docker on Linux
+    pids_limit: 256
+    mem_limit: 256m
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - launcher:/run/launcher
+    environment:
+      - FACTORY_JOB_IMAGE=software-factory:local
+      - FACTORY_WORK_VOLUME=software-factory-work
 
   egress:
     <<: *locked
@@ -59,3 +79,6 @@ networks:
 
 volumes:
   home: {}
+  work:
+    name: software-factory-work # the launcher names it in every job container's mounts
+  launcher: {}
