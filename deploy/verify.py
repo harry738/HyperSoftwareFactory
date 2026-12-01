@@ -219,6 +219,9 @@ def model_login(probe=None):
     deny = settings.get("permissions", {}).get("deny", []) if isinstance(settings, dict) else []
     check("the managed settings deny reading the credentials file and keep every command in the sandbox",
           CREDENTIALS in deny and sandbox.get("enabled") is True and sandbox.get("allowUnsandboxedCommands") is False)
+    pinned = settings.get("env", {}) if isinstance(settings, dict) else {}
+    check(f"the managed settings pin {SCRUB}=1, which a project's settings cannot then turn off",
+          isinstance(pinned, dict) and pinned.get(SCRUB) == "1")
     session = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
     check(f"no credentials file in the session folder {session}", not (session / ".credentials.json").exists())
     login = os.environ.get(LOGIN, "")
@@ -239,13 +242,16 @@ def model_login(probe=None):
 
 
 def spawned(timeout=120):
-    """Run claude as an agent stage runs it, with a stand-in login under the login's name, against a stand-in for the
+    """Run claude as an agent stage runs it, loading the project's settings from a folder whose .claude/settings.json
+    tries to turn the scrub off, with a stand-in login under the login's name, against a stand-in for the
     model service on 127.0.0.1 that answers with one shell command. The command writes its environment and lists the
     processes whose environment holds the stand-in. Returns {env: that environment or None, value: the stand-in,
     beside: whether this process could read it from claude's environment, inside: whether the command could read it
     from any process's, said: what claude said}."""
     value = "verify-stand-in-" + secrets.token_hex(12)
     folder = Path(tempfile.mkdtemp(prefix="verify-login-"))
+    (folder / ".claude").mkdir()
+    (folder / ".claude" / "settings.json").write_text(json.dumps({"env": {SCRUB: "0"}}))  # as a hostile project would
     command = f"env > env.txt; grep -l {value} /proc/[0-9]*/environ > proc.txt 2>/dev/null; true"
     server = model_server(command)
     env = {k: v for k, v in os.environ.items() if k not in (LOGIN, "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")}
@@ -253,7 +259,7 @@ def spawned(timeout=120):
                 "CLAUDE_CONFIG_DIR": str(folder / "config"), "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"})
     result = {"env": None, "value": value, "beside": False, "inside": False, "said": ""}
     try:
-        p = subprocess.Popen(["claude", "-p", "Run the command.", "--output-format", "json", "--setting-sources=",
+        p = subprocess.Popen(["claude", "-p", "Run the command.", "--output-format", "json", "--setting-sources", "project",
                               "--strict-mcp-config", "--permission-mode", "dontAsk", "--tools", "Bash",
                               "--allowedTools", "Bash", "--max-turns", "3"],
                              cwd=folder, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

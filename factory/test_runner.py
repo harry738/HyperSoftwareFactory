@@ -5,6 +5,7 @@ Run from anywhere: python factory/test_runner.py
 Reuses the stand-ins for gh and claude from test_run.py, without editing it. Needs git and bash.
 """
 
+import ast
 import json
 import os
 import subprocess
@@ -177,7 +178,12 @@ def test_a_failing_isolation_check_stops_the_run_before_any_stage():
 NOTED_CHECK = FAILING_CHECK.replace(
     """print('FAIL  no Docker socket'); raise SystemExit(1)""",
     """print('ok    no Docker socket'); print('-- reported, not checked'); """
-    """print('note  the login is readable from the Claude Code process: yes, the accepted gap')""")
+    """print('note  the login is readable from the Claude Code process: yes, the accepted gap')""").replace(
+    "    if role == \"agent\" and proc.runner() == \"docker\":\n",
+    "    if role == \"agent\" and \"verify.py\" not in str(cmd):  # a stage: record its command, and fail it\n"
+    "        open(%r, 'a').write(repr(cmd) + '\\n')\n"
+    "        return subprocess.Popen([sys.executable, '-c', 'raise SystemExit(1)'], **kwargs)\n"
+    "    if role == \"agent\" and proc.runner() == \"docker\":\n" % (t.TMP / "noted-stages.txt").as_posix())
 
 
 def test_the_run_records_what_the_isolation_check_reports_and_goes_on():
@@ -197,6 +203,13 @@ def test_the_run_records_what_the_isolation_check_reports_and_goes_on():
         assert "- the login is readable from the Claude Code process: yes, the accepted gap" in record, record
         inputs = t.HOME / "work" / "demo" / "runs" / made[0].parent.name / "intake" / "in"
         assert inputs.is_dir() and not (inputs / "isolation.md").exists(), "an engine record, never a stage's input"
+        # A stage loads the project's settings, whose env block the branch under build can edit: --settings
+        # outranks it, so the scrub is pinned there as well as in the launcher's environment and the managed settings.
+        stages = [ast.literal_eval(line) for line in (t.TMP / "noted-stages.txt").read_text().splitlines()]
+        assert stages and all(c[c.index("--setting-sources") + 1] == "project" for c in stages), stages
+        for c in stages:
+            pinned = json.loads(c[c.index("--settings") + 1])["env"]
+            assert pinned["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] == "1" and "BASH_MAX_TIMEOUT_MS" in pinned, pinned
     finally:
         (t.HOME / "config.json").unlink()
         t.gh_state(lambda s: s["issues"][2].update(labels=[]))

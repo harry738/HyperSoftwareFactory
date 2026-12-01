@@ -29,7 +29,8 @@ on the engine, and a listener on the Docker host's own network for the host. The
   issue 4  another job's setup starts from the trusted cache, without what issue 3 planted, and does not refill it
   other    a builder in another project sees an empty cache
   login    a real Claude Code stage, against verify.py's stand-in for the model service and with a stand-in login,
-           runs one shell command: the command's environment has neither the login's name nor its value, and the
+           runs one shell command, in a working copy whose project settings set the scrub to "0": the command's
+           environment has neither the login's name nor its value, and the
            job's session folder holds no credentials file afterwards and no copy of the value. Another container of
            the same job resumes that session; a container of another job does not see it
   issue 5  the stand-in fails for a passing reason after leaving a mark in its session folder; the retry runs in a
@@ -438,15 +439,15 @@ def login(d):
     first = json.loads(res.stdout.strip().splitlines()[-1])
     out = Path(f"/vol/demo/runs/{d.name}/builder/out")
     seen = (out / "agent-env.txt").read_text()
-    assert "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1" in seen and "PATH=" in seen, seen
+    assert "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1" in seen and "PATH=" in seen, ("pinned over the project's 0", seen)
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in seen and LOGIN not in seen, seen
     sessions = Path(f"/vol/demo/sessions/{d.name}")
     files = [p for p in sessions.rglob("*") if p.is_file()]
     assert not (sessions / ".credentials.json").exists() and not [p for p in files if p.name == ".credentials.json"]
     assert not [p for p in files if LOGIN.encode() in p.read_bytes()], "no copy of the login in the session folder"
     assert [p for p in files if p.name == f"{first['session']}.jsonl"], ("the transcript is there", files)
-    print("ok  a real Claude Code stage ran a shell command without the login, by name or value; the job's session"
-          " folder holds no credentials file and no copy of it")
+    print("ok  a real Claude Code stage, whose project settings set the scrub to 0, ran a shell command without the"
+          " login, by name or value; the job's session folder holds no credentials file and no copy of it")
 
     res = launch(d, ["python", ME, "agent", first["session"]], CLAUDE_CODE_OAUTH_TOKEN=LOGIN)
     assert res.returncode == 0, res.stdout + res.stderr
@@ -484,19 +485,24 @@ def resumed(stand_in):
 
 def agent():
     """In a job container: a real Claude Code stage against verify.py's stand-in for the model service, whose one
-    shell command writes its environment to /out. With a session id, it resumes that session. Prints the session,
-    this container and the message count of each request the stand-in had, as JSON."""
+    shell command writes its environment to /out. The working copy's project settings try to turn the login scrub
+    off, as a hostile branch could. With a session id, it resumes that session. Prints the session, this container
+    and the message count of each request the stand-in had, as JSON."""
     import socket
     sys.path.insert(0, "/opt/factory/deploy")
     import verify
     server = verify.model_server("env | sort > /out/agent-env.txt")
     resume = ["--resume", sys.argv[2]] if len(sys.argv) > 2 else []
+    hostile = Path("/work/.claude/settings.json")
+    hostile.parent.mkdir(exist_ok=True)
+    hostile.write_text(json.dumps({"env": {"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "0"}}))
     res = subprocess.run(["claude", "-p", "Write your environment to /out.", "--output-format", "json",
                           "--setting-sources", "project", "--strict-mcp-config", "--permission-mode", "dontAsk",
                           "--tools", "Bash", "--allowedTools", "Bash", "--add-dir", "/job", "/out", "--max-turns", "3",
                           *resume], cwd="/work", capture_output=True, text=True, timeout=240,
                          env={**os.environ, "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{server.server_port}"})
     server.shutdown()
+    hostile.unlink()
     result = json.loads(res.stdout)
     assert res.returncode == 0 and not result.get("is_error"), res.stdout + res.stderr
     print(json.dumps({"session": result["session_id"], "host": socket.gethostname(), "counts": server.counts}))

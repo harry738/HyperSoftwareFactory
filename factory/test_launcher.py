@@ -441,6 +441,9 @@ def test_the_image_carries_root_owned_managed_settings_that_projects_cannot_over
     assert sandbox["enabled"] is True and sandbox["failIfUnavailable"] is True, sandbox
     assert sandbox["allowUnsandboxedCommands"] is False, "no command may leave the sandbox"
     assert "/home/factory/.claude/.credentials.json" in sandbox["filesystem"]["denyRead"], sandbox
+    # A real stage loads the project's settings, whose env block the branch under build can edit; only the managed
+    # settings outrank it, so the scrub is pinned there as well as set by the launcher.
+    assert settings["env"] == {"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1"}, settings.get("env")
     assert sandbox["network"]["allowedDomains"] == ["*"], "egress-jobs keeps the job list; the sandbox only relays"
     dockerfile = (deploy / "Dockerfile").read_text(encoding="utf-8")
     assert ("install -D -o root -g root -m 0644 /opt/factory/deploy/managed-settings.json "
@@ -608,6 +611,8 @@ def test_check_7_reports_the_login_in_the_claude_process_and_does_not_fail_on_it
     for line in ("ok    CLAUDE_CODE_OAUTH_TOKEN is not in that command's environment",
                  "ok    the login's value is not in that command's environment",
                  "ok    CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1: Claude Code scrubs the login from the commands it starts",
+                 "ok    the managed settings pin CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1, which a project's settings cannot "
+                 "then turn off",
                  f"ok    no credentials file in the session folder {home}"):
         assert line in out, (line, out)
     assert not any("readable from the Claude Code process" in f for f in failed), failed
@@ -630,6 +635,33 @@ def test_check_7_reports_the_login_in_the_claude_process_and_does_not_fail_on_it
     managed.write_text('{"permissions": {"deny": []}, "sandbox": {"enabled": true}}')
     out, _, _ = model_login_report(clean, env, managed)
     assert "FAIL  the managed settings deny reading the credentials file" in out, out
+    assert "FAIL  the managed settings pin CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1" in out, out
+    for pin in ('"0"', '1', 'null'):  # a project could turn the scrub off unless the managed settings pin it
+        managed.write_text('{"env": {"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": %s}}' % pin)
+        out, _, _ = model_login_report(clean, env, managed)
+        assert "FAIL  the managed settings pin CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1" in out, (pin, out)
+
+
+def test_check_7_runs_claude_with_the_project_settings_and_a_project_that_turns_the_scrub_off():
+    """A real stage loads the project's settings (--setting-sources project), which the branch under build can edit:
+    check 7 runs claude the same way, in a folder whose settings set the scrub to "0", so a scrub that a project could
+    turn off fails the check."""
+    verify = load_verify()
+    seen = {}
+
+    def popen(args, cwd, **kwargs):
+        seen.update(args=args, settings=json.loads((Path(cwd) / ".claude" / "settings.json").read_text()))
+        raise OSError("no claude here")
+
+    real, verify.subprocess.Popen = verify.subprocess.Popen, popen  # the subprocess module, shared: put it back
+    try:
+        result = verify.spawned()
+    finally:
+        verify.subprocess.Popen = real
+    assert result["said"] == "claude did not run: no claude here" and result["env"] is None, result
+    args = seen["args"]
+    assert args[args.index("--setting-sources") + 1] == "project" and "--setting-sources=" not in args, args
+    assert seen["settings"] == {"env": {"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "0"}}, seen["settings"]
 
 
 def test_the_stand_in_model_answers_with_one_shell_command_then_text():

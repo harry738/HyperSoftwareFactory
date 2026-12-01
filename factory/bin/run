@@ -264,6 +264,9 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
     # The command limit goes in both ways: the environment overrides an inherited value, and --settings
     # outranks the env block of the project's settings, which the branch under build could edit.
     env.update(BASH_MAX_TIMEOUT_MS=COMMAND_TIMEOUT_MS, BASH_DEFAULT_TIMEOUT_MS=COMMAND_TIMEOUT_MS)  # over any inherited value
+    pinned = {"BASH_MAX_TIMEOUT_MS": COMMAND_TIMEOUT_MS, "BASH_DEFAULT_TIMEOUT_MS": COMMAND_TIMEOUT_MS}
+    if DOCKER:  # the login scrub, which the launcher sets, is pinned the same way (and in the managed settings)
+        pinned["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "1"
     tried = models_to_try(model or definition["model"])
     for m in tried:
         definition["model"] = m
@@ -271,8 +274,7 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
                 "--append-system-prompt-file", f"{jd}/{instructions.name}", "--model", m,
                 "--output-format", "stream-json", "--verbose",
                 *(["--setting-sources="] if allow else ["--setting-sources", "project"]), "--strict-mcp-config",
-                "--settings", json.dumps({"env": {"BASH_MAX_TIMEOUT_MS": COMMAND_TIMEOUT_MS,
-                                                  "BASH_DEFAULT_TIMEOUT_MS": COMMAND_TIMEOUT_MS}}),
+                "--settings", json.dumps({"env": pinned}),
                 *(["--mcp-config", f"{jd}/{mcp.name}"] if servers else []),
                 "--max-turns", str(MAX_TURNS), "--max-budget-usd", str(STAGE_BUDGET),
                 "--permission-mode", "dontAsk", "--tools", *(tools or definition["tools"]),
