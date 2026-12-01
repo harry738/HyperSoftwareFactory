@@ -176,10 +176,11 @@ def last_session(j, agent):
     return sessions[-1] if sessions else None
 
 
-def watch(job_id, cmd, cwd, env, stage):
+def watch(job_id, cmd, cwd, env, stage, stall=None):
     """Run one stage and read its event stream. Kills it when it runs past the stage
-    timeout or prints nothing for the stall limit. Returns (how it ended, its final
-    result event, its last lines of output)."""
+    timeout or prints nothing for the stall limit (stall, or the stage's). Returns (how it ended,
+    its final result event, its last lines of output)."""
+    stall = stall or STALL
     p = proc.run_command("agent", job_id, cmd, cwd, env, stage=stage, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                          encoding="utf-8", errors="replace", start_new_session=not proc.WINDOWS)
     start = time.monotonic()
@@ -202,7 +203,7 @@ def watch(job_id, cmd, cwd, env, stage):
     while p.poll() is None and not how:
         time.sleep(0.5)
         now = time.monotonic()
-        how = "timeout" if now - start > TIMEOUT else "stall" if now - last[0] > STALL else None
+        how = "timeout" if now - start > TIMEOUT else "stall" if now - last[0] > stall else None
     if how:
         proc.kill_tree(p.pid)
         p.wait()
@@ -516,7 +517,9 @@ def isolated(j):
     proc.stage_folders(JOBS / j["id"], "builder", LAYOUT["checks"])
     hidden = [os.environ["FACTORY_HOME"], REPO.as_posix(), JOBS.as_posix(), LAYOUT["worktrees"].as_posix()]
     env = {k: v for k, v in os.environ.items() if k not in TOKENS}
-    how, _, tail = watch(j["id"], ["python", VERIFY, "job", *hidden], REPO, env, "builder")
+    # Check 7 runs Claude Code and prints nothing for up to its own two-minute limit, so a short stage stall limit
+    # must not kill the check that guards every stage.
+    how, _, tail = watch(j["id"], ["python", VERIFY, "job", *hidden], REPO, env, "builder", stall=max(STALL, 300))
     if how != "ok":
         print("\n".join(tail), flush=True)
         sys.exit(f"isolation: a check failed in {j['id']}'s job container ({how}), so this run stops before any stage")
