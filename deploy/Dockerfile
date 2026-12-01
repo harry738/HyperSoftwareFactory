@@ -1,6 +1,7 @@
-# One image for both services: the factory and its egress proxy.
+# One image for every container: control, the launcher, egress, and the job container of each stage run.
 # Build context is the repo root; Dockerfile.dockerignore limits what goes in.
 FROM node:24-bookworm-slim AS node
+FROM docker:29-cli AS docker
 
 FROM python:3.14-slim-bookworm
 
@@ -42,9 +43,14 @@ RUN git config --system user.name "Software Factory" \
  && git config --system user.email "factory@localhost" \
  && git config --system credential.https://github.com.helper '!gh auth git-credential'
 
+# The docker command, for the launcher. Without the socket, which only the launcher has, it can do nothing.
+COPY --from=docker /usr/local/bin/docker /usr/local/bin/docker
+
+# Named volumes mounted on these folders take their owner, so the factory user can write in them.
 RUN groupadd -g 10001 factory \
  && useradd -u 10001 -g 10001 -m -s /bin/bash factory \
- && install -d -o factory -g factory /home/factory/factory-home /home/factory/.claude
+ && install -d -o factory -g factory /home/factory/factory-home /home/factory/factory-home/work /home/factory/.claude \
+      /run/launcher
 
 # The engine: root-owned, so the factory user cannot change it.
 # factory/ and .claude/agents/ must stay siblings.

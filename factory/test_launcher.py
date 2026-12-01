@@ -1,0 +1,223 @@
+"""The launcher's argument builder and docker mode's file handling, with a stand-in for the docker command.
+
+Run from anywhere: python factory/test_launcher.py
+Needs no Docker. factory/test_launcher_docker.py runs the same parts for real where Docker is available.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+BIN = Path(__file__).resolve().parent / "bin"
+TMP = Path(tempfile.mkdtemp(prefix="factory-launcher-test-"))
+RECORD = TMP / "docker-argv.json"
+FAKE_DOCKER = TMP / "fake_docker.py"
+# The stand-in records the arguments and the named environment values it was started with, and prints a line.
+FAKE_DOCKER.write_text(r'''
+import json, os, sys
+names = [sys.argv[i + 1] for i, a in enumerate(sys.argv) if a == "-e"]
+with open(os.environ["FAKE_DOCKER_RECORD"], "w") as f:
+    json.dump({"argv": sys.argv[1:], "env": {n: os.environ.get(n) for n in names}}, f)
+print("container output")
+''')
+os.environ.update(FACTORY_DOCKER=f"{Path(sys.executable).as_posix()} {FAKE_DOCKER.as_posix()}", FAKE_DOCKER_RECORD=str(RECORD),
+                  FACTORY_JOB_IMAGE="factory-image:test", FACTORY_WORK_VOLUME="factory-work-test")
+sys.path.insert(0, str(BIN))
+loader = importlib.machinery.SourceFileLoader("launcher", str(BIN / "launcher"))
+launcher = importlib.util.module_from_spec(importlib.util.spec_from_loader("launcher", loader))
+loader.exec_module(launcher)
+import proc  # noqa: E402  (the launcher put BIN on the path first)
+
+
+def request(**changes):
+    return {"project": "project-alpha", "job": "007-add-a-page", "role": "builder",
+            "command": ["claude", "-p", "build it"], "env": {"BASH_MAX_TIMEOUT_MS": "1000"}, **changes}
+
+
+def refused(req):
+    try:
+        launcher.docker_args(req)
+    except launcher.Refused as e:
+        return str(e)
+    return None
+
+
+def mounts(args):
+    """{target: (volume subpath, read-only)} for every --mount in the arguments."""
+    found = {}
+    for i, a in enumerate(args):
+        if a == "--mount":
+            fields = dict(f.split("=", 1) if "=" in f else (f, "") for f in args[i + 1].split(","))
+            assert fields["type"] == "volume" and fields["src"] == "factory-work-test", fields
+            found[fields["dst"]] = (fields["volume-subpath"], "readonly" in fields)
+    return found
+
+
+def started(req):
+    """Start the request through the launcher with the stand-in docker; its output and what docker was given."""
+    RECORD.unlink(missing_ok=True)
+    p, name = launcher.start(req)
+    out = p.stdout.read().decode()
+    p.wait()
+    return out, json.loads(RECORD.read_text()), name
+
+
+def test_the_launcher_fixes_the_image_user_network_and_flags():
+    args, values = launcher.docker_args(request())
+    image = args.index("factory-image:test")
+    flags = args[:image]
+    assert args[image + 1:] == ["claude", "-p", "build it"], args
+    for pair in (["--network", "none"], ["--user", "10001:10001"], ["--cap-drop", "ALL"],
+                 ["--security-opt", "no-new-privileges:true"], ["--tmpfs", "/tmp:exec,mode=1777"]):
+        assert any(flags[i:i + 2] == pair for i in range(len(flags))), (pair, flags)
+    assert "--rm" in flags and "--read-only" in flags and "--privileged" not in flags, flags
+    # A command that looks like a flag is still only the command: it comes after the image.
+    args, _ = launcher.docker_args(request(command=["--privileged", "-v", "/:/host"]))
+    assert args[args.index("factory-image:test") + 1:] == ["--privileged", "-v", "/:/host"], args
+    assert args.index("--privileged") > args.index("factory-image:test")
+
+
+def test_a_request_cannot_choose_a_mount_image_network_user_or_flag():
+    for field, value in (("image", "alpine"), ("mounts", ["/:/host"]), ("volumes", ["/:/host"]), ("network", "host"),
+                         ("user", "0"), ("flags", ["--privileged"]), ("privileged", True), ("workdir", "/")):
+        why = refused(request(**{field: value}))
+        assert why and field in why, (field, why)
+    for missing in ("project", "job", "role", "command", "env"):
+        req = request()
+        del req[missing]
+        assert refused(req), missing
+    for command in ([], "claude -p x", ["claude", 5]):
+        assert refused(request(command=command)), command
+    assert refused(request(role="root")) and refused(request(role="checks")), "only agent stages run in this slice"
+    assert refused([]) and refused("x"), "a request is an object"
+
+
+def test_a_refused_request_starts_no_container():
+    RECORD.unlink(missing_ok=True)
+    for req in (request(image="alpine"), request(job=".."), request(env={"GH_TOKEN": "x"})):
+        try:
+            launcher.start(req)
+            raise AssertionError(f"started {req}")
+        except launcher.Refused:
+            pass
+    time.sleep(0.5)
+    assert not RECORD.exists(), "docker must not be started for a refused request"
+
+
+def test_project_and_job_names_must_be_plain_folder_names():
+    for bad in ("..", ".", "a/b", "a\\b", "", "../alpha", "/abs", "C:alpha", ".hidden", 5, None):
+        assert refused(request(project=bad)), ("project", bad)
+        assert refused(request(job=bad)), ("job", bad)
+    assert refused(request()) is None and refused(request(project="alpha_2.x", job="012-fix-it")) is None
+
+
+def test_a_builder_mounts_its_working_copy_writable_and_nothing_else():
+    args, _ = launcher.docker_args(request())
+    assert mounts(args) == {
+        "/work": ("project-alpha/worktrees/007-add-a-page", False),
+        "/out": ("project-alpha/runs/007-add-a-page/builder/out", False),
+        "/job": ("project-alpha/runs/007-add-a-page/builder/in", True),
+        "/home/factory/.claude": ("project-alpha/sessions/007-add-a-page", False),
+    }, mounts(args)
+    assert not any(a in ("-v", "--volume", "--volumes-from") or a.startswith("--volume") for a in args), args
+    assert "/var/run/docker.sock" not in " ".join(args)
+
+
+def test_a_reviewer_mounts_the_working_copy_read_only():
+    for role in ("reviewer-code", "reviewer-security", "intake", "spec-writer", "approver"):
+        args, _ = launcher.docker_args(request(role=role))
+        assert mounts(args) == {
+            "/work": ("project-alpha/worktrees/007-add-a-page", True),
+            "/out": (f"project-alpha/runs/007-add-a-page/{role}/out", False),
+            "/job": (f"project-alpha/runs/007-add-a-page/{role}/in", True),
+            "/home/factory/.claude": ("project-alpha/sessions/007-add-a-page", False),
+        }, (role, mounts(args))
+
+
+def test_only_allowed_environment_names_reach_the_container():
+    assert not {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN"} & set(proc.JOB_ENV), proc.JOB_ENV
+    assert not [n for n in proc.JOB_ENV if "GH" in n or "GITHUB" in n], proc.JOB_ENV
+    for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "PATH", "LD_PRELOAD", "DOCKER_HOST"):
+        assert refused(request(env={name: "x"})), name
+    assert refused(request(env={"BASH_MAX_TIMEOUT_MS": 5})), "values are strings"
+    values = {"CLAUDE_CODE_OAUTH_TOKEN": "login-123", "BASH_DEFAULT_TIMEOUT_MS": "1000"}
+    out, seen, _ = started(request(env=values))
+    assert out.strip() == "container output", out
+    assert seen["env"] == values, seen
+    assert "login-123" not in " ".join(seen["argv"]), "a value goes in the environment, never on the command line"
+    names = [seen["argv"][i + 1] for i, a in enumerate(seen["argv"]) if a == "-e"]
+    assert sorted(names) == sorted(values), names
+
+
+def test_docker_gets_the_arguments_the_builder_made_and_a_name_to_kill():
+    out, seen, name = started(request(role="reviewer-code"))
+    assert seen["argv"][0] == "run" and seen["argv"][seen["argv"].index("--name") + 1] == name, seen
+    assert name.startswith("factory-project-alpha-007-add-a-page-reviewer-code-"), name
+    assert mounts(seen["argv"])["/work"][1] is True, seen
+
+
+def test_a_stage_cannot_change_job_state_or_another_stage_review():
+    jobs = TMP / "work" / "project-alpha" / "jobs"
+    d = jobs / "007-add-a-page"
+    (d / "round-1").mkdir(parents=True)
+    (d / "job.json").write_text('{"stage": "review"}')
+    (d / "usage.jsonl").write_text('{"cost_usd": 1}\n')
+    (d / "round-1" / "review-code.md").write_text("VERDICT: CHANGES\n")
+    (d / "spec.md").write_text("# The spec\n")
+    inputs, out = proc.stage_folders(d, "builder")
+    assert sorted(p.relative_to(inputs).as_posix() for p in inputs.rglob("*")) == [
+        "round-1", "round-1/review-code.md", "spec.md"], "inputs hold no engine records"
+    assert not list(out.iterdir()), "the output folder starts empty"
+    assert (d.parents[1] / "sessions" / d.name).is_dir() and (d.parents[1] / "worktrees" / d.name).is_dir()
+    # The stand-in stage writes what it may, and also tries job.json and another stage's review.
+    (out / "round-1").mkdir()
+    (out / "build.md").write_text("STATUS: READY\n")
+    (out / "job.json").write_text('{"stage": "approve"}')
+    (out / "usage.jsonl").write_text("")
+    (out / "round-1" / "review-code.md").write_text("VERDICT: PASS\n")
+    (out / "spec.md").write_text("# Rewritten\n")
+    assert proc.collect(out, d, ["build.md"]) == ["build.md"]
+    assert (d / "build.md").read_text() == "STATUS: READY\n"
+    assert (d / "job.json").read_text() == '{"stage": "review"}' and (d / "usage.jsonl").read_text() == '{"cost_usd": 1}\n'
+    assert (d / "round-1" / "review-code.md").read_text() == "VERDICT: CHANGES\n"
+    assert (d / "spec.md").read_text() == "# The spec\n"
+
+
+def test_only_expected_files_within_the_limit_are_copied_in():
+    d = TMP / "work" / "p" / "jobs" / "001-x"
+    d.mkdir(parents=True)
+    _, out = proc.stage_folders(d, "reviewer-code")
+    (out / "round-2").mkdir()
+    (out / "round-2" / "review-code.md").write_text("x" * 2000)
+    assert proc.collect(out, d, ["round-2/review-code.md"], limit=1000) == [], "over the limit"
+    assert not (d / "round-2" / "review-code.md").exists()
+    assert proc.collect(out, d, ["round-2/review-code.md"]) == ["round-2/review-code.md"]
+    assert proc.collect(out, d, ["intake.md"]) == [], "a file the stage did not write"
+    (d / "job.json").write_text("{}")
+    try:
+        os.symlink(d / "job.json", out / "decision.md")
+    except OSError:  # Windows without the right to make links
+        return
+    assert proc.collect(out, d, ["decision.md"]) == [], "a link is not followed"
+    assert (d / "job.json").read_text() == "{}"
+
+
+def test_the_client_refuses_cleanly_without_a_launcher():
+    res = subprocess.run([sys.executable, str(BIN / "proc.py"), "launch", "builder", "001-x", '["true"]'],
+                         capture_output=True, text=True,
+                         env={**os.environ, "FACTORY_LAUNCHER": str(TMP / "no-such.sock"), "FACTORY_PROJECT": "p"})
+    assert res.returncode == 1 and "launcher" in res.stderr, res.stdout + res.stderr
+
+
+if __name__ == "__main__":
+    for name, test in list(globals().items()):
+        if name.startswith("test_"):
+            test()
+            print(f"ok  {name}", flush=True)
+    print("all passed")

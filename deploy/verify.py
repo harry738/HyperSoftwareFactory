@@ -1,11 +1,17 @@
-"""Run inside the factory container: prove there is no way out except to listed hosts.
+"""Prove the containers are what they claim. Exits 1 if any check fails.
 
   python /opt/factory/deploy/verify.py [extra-allowed-host ...]
+      In the control container: there is no way out except to listed hosts. Needs no token.
 
-Needs no token. Exits 1 if any check fails.
+  python /opt/factory/deploy/verify.py job [path-that-must-not-be-visible ...]
+      In a job container, which factory/bin/run starts this way before a job's first stage: isolation checks 1 to 4
+      of docs/specs/2026-11-29-container-isolation-design.md. No GitHub token in the environment or in a readable
+      file, no Docker socket, none of the given paths (the factory home, the main clone, the job records, the other
+      jobs' files) visible, and a read-only root filesystem.
 """
 
 import os
+import re
 import socket
 import ssl
 import sys
@@ -71,6 +77,83 @@ def proxy(request, tls=None):
     except OSError as e:
         return type(e).__name__
 
+
+TOKEN_NAMES = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN")
+TOKEN = re.compile(rb"(gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})")
+SOCKETS = ("/var/run/docker.sock", "/run/docker.sock")
+READABLE = ("/job", "/out", "/work", "/home", "/tmp", "/run", "/opt", "/etc")
+
+
+def token_files(limit=20000):
+    """Readable files that hold a GitHub token, from the places a job container has, and other processes'
+    environments. Stops after `limit` files; node_modules and .git are skipped."""
+    found, seen = [], 0
+    paths = [Path(p) for p in Path("/proc").glob("[0-9]*/environ")]
+    for top in READABLE:
+        for root, dirs, files in os.walk(top):
+            dirs[:] = [d for d in dirs if d not in ("node_modules", ".git")]
+            paths += [Path(root) / f for f in files]
+            if len(paths) > limit:
+                break
+    for path in paths[:limit]:
+        try:
+            if path.is_file() and path.stat().st_size <= 1_000_000:  # /proc environ files report size 0
+                seen += 1
+                if TOKEN.search(path.read_bytes()):
+                    found.append(str(path))
+        except OSError:
+            continue
+    return found, seen
+
+
+def visible(path):
+    """True when the path exists and is not an empty folder (the image has an empty factory home)."""
+    p = Path(path)
+    try:
+        return p.exists() and not (p.is_dir() and not any(p.iterdir()))
+    except OSError:
+        return False
+
+
+def job(hidden):
+    print("-- 1. no GitHub token")
+    check("no GitHub token name in the environment", not [n for n in TOKEN_NAMES if n in os.environ])
+    check("no GitHub token value in the environment", not any(TOKEN.search(v.encode()) for v in os.environ.values()))
+    check("no gh login file", not visible(Path.home() / ".config" / "gh" / "hosts.yml"))
+    found, seen = token_files()
+    check(f"no GitHub token in a readable file ({seen} read){': ' + ', '.join(found) if found else ''}", not found)
+    print("-- 2. no Docker socket")
+    check("no Docker socket file", not any(os.path.exists(s) for s in SOCKETS))
+    check("DOCKER_HOST is not set", "DOCKER_HOST" not in os.environ)
+    print("-- 3. nothing of the engine's or another job's is visible")
+    for path in [os.environ.get("FACTORY_HOME", "/home/factory/factory-home"), *hidden]:
+        check(f"{path} is not visible", not visible(path))
+    for name in ("job.json", "usage.jsonl"):
+        check(f"the job's {name} is not visible", not any(Path(f).name == name for f in walk("/job")))
+    print("-- 4. read-only root filesystem")
+    root = [line.split() for line in Path("/proc/mounts").read_text().splitlines() if line.split()[1:2] == ["/"]]
+    check("/ is mounted read-only", bool(root) and "ro" in root[-1][3].split(","))
+    for folder in ("/", "/etc", "/usr", "/opt", "/home/factory"):
+        try:
+            (Path(folder) / ".verify-probe").write_text("x")
+            ok = False
+        except OSError:
+            ok = True
+        check(f"cannot write in {folder}", ok)
+    print("-- the process")
+    status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines())
+    check("not root", os.getuid() != 0)
+    check("no capabilities", int(status["CapEff"], 16) == 0 and int(status["CapBnd"], 16) == 0)
+    check("no-new-privileges", status["NoNewPrivs"].strip() == "1")
+
+
+def walk(top):
+    return [os.path.join(root, f) for root, _, files in os.walk(top) for f in files]
+
+
+if sys.argv[1:2] == ["job"]:
+    job(sys.argv[2:])
+    sys.exit(f"{len(failed)} check(s) failed" if failed else 0)
 
 for _ in range(50):  # the proxy may still be starting
     if reaches(*PROXY):

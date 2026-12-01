@@ -3,8 +3,10 @@
   setup()                 call first in every script: UTF-8, no git prompts, children die with the script
   layout()                where the project's repo, jobs, worktrees and config are, in the central home
   bash()                  the bash to run checks.sh and setup.sh with
-  runner()                how stages, checks and setup run: `runner` in <home>/config.json, only "local" today
+  runner()                how stages, checks and setup run: `runner` in <home>/config.json, "local" or "docker"
   run_command(role, ...)  start an agent stage, checks.sh or setup.sh for a job; the one place they start
+  stage_folders(...)      docker mode: a stage run's fresh inputs and empty output folder, from the job folder
+  collect(...)            docker mode: copy the files a stage may write from its output folder into the job folder
   lock(f)                 wait for an exclusive lock on an open file, as flock does
   spawn_detached(...)     start a process that outlives the script (the review dev server)
   listening(port)         PIDs listening on a TCP port
@@ -12,12 +14,17 @@
   kill_tree(pid)          stop a process and everything it started
 
 As a script: `python factory/bin/proc.py stop-port <port>`, for agents stopping their dev server.
+`python factory/bin/proc.py launch <stage> <job> <command-json>` is docker mode's client: it asks the launcher
+(factory/bin/launcher) to run the command in a job container, prints its output and exits with its exit code.
+Hanging up, by killing this process, kills the container.
 """
 
 import json
 import os
 import re
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -124,11 +131,16 @@ def layout():
 
 
 ROLES = ("agent", "checks", "setup")
+RUNNERS = ("local", "docker")
+# The only environment names a job container gets, with the caller's values. No GitHub token is on it.
+JOB_ENV = ("CLAUDE_CODE_OAUTH_TOKEN", "BASH_MAX_TIMEOUT_MS", "BASH_DEFAULT_TIMEOUT_MS")
+ENGINE_RECORDS = {"job.json", "usage.jsonl"}  # never copied into a stage's inputs
+OUTPUT_LIMIT = 1_000_000  # bytes: a larger file in a stage's output folder is not copied in
 
 
 def runner():
     """The mode from `runner` in <FACTORY_HOME>/config.json, the factory-wide configuration: "local" when the
-    file or the key is missing. Any other value, or a file it cannot read as a JSON object, exits 1."""
+    file or the key is missing, or "docker". Any other value, or a file it cannot read as a JSON object, exits 1."""
     path = Path(os.environ["FACTORY_HOME"]) / "config.json"
     if not path.exists():
         return "local"
@@ -139,20 +151,81 @@ def runner():
     if not isinstance(conf, dict):
         sys.exit(f"factory: {path} must be a JSON object")
     mode = conf.get("runner", "local")
-    if not isinstance(mode, str):
-        sys.exit(f"factory: runner in {path} must be a string; only \"local\" is supported")
-    if mode != "local":
-        sys.exit(f"factory: runner \"{mode}\" in {path} is not supported; only \"local\" is supported")
+    if mode not in RUNNERS:
+        sys.exit(f"factory: runner {json.dumps(mode)} in {path} is not supported; use \"local\" or \"docker\"")
     return mode
 
 
-def run_command(role, job_id, cmd, cwd, env=None, **popen_kwargs):
+def run_command(role, job_id, cmd, cwd, env=None, stage=None, **popen_kwargs):
     """Start an agent stage, checks.sh or setup.sh for job_id and return its Popen; the caller waits and reads.
-    In local mode it is subprocess.Popen with the arguments unchanged. job_id is for the modes still to come."""
+    In local mode it is subprocess.Popen with the arguments unchanged. In docker mode an agent stage (`stage` is
+    its agent name) goes to the launcher through this file's `launch` client, which the caller kills to stop it."""
     if role not in ROLES:
         sys.exit(f"factory: unknown role {role!r} for run_command; the roles are {', '.join(ROLES)}")
-    runner()
+    if runner() == "docker" and role == "agent":
+        if not stage:
+            sys.exit("factory: run_command needs the stage name for an agent in docker mode")
+        return subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "launch", stage, job_id, json.dumps(cmd)],
+                                cwd=cwd, env=env, **popen_kwargs)
+    # ponytail: in docker mode checks.sh and setup.sh still run here, in control; slice 4 moves them into job containers.
     return subprocess.Popen(cmd, cwd=cwd, env=env, **popen_kwargs)
+
+
+def launch(stage, job_id, cmd):
+    """docker mode's client: send one request to the launcher, write the container's output to stdout as it comes,
+    and return its exit code. The request carries only the JOB_ENV values that are set in this environment."""
+    request = {"project": os.environ.get("FACTORY_PROJECT", ""), "job": job_id, "role": stage, "command": cmd,
+               "env": {k: os.environ[k] for k in JOB_ENV if k in os.environ}}
+    path = os.environ.get("FACTORY_LAUNCHER", "/run/launcher/launcher.sock")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.connect(path)
+            s.sendall(json.dumps(request).encode() + b"\n")
+            f, out = s.makefile("rb"), sys.stdout.buffer
+            while True:
+                head = f.read(4)
+                if len(head) < 4:
+                    raise OSError("the launcher hung up")
+                (n,) = struct.unpack(">I", head)
+                if n == 0:
+                    return struct.unpack(">i", f.read(4))[0]
+                out.write(f.read(n))
+                out.flush()
+    except (OSError, AttributeError, struct.error) as e:  # AttributeError: no AF_UNIX on this system
+        print(f"factory: the launcher at {path}: {e}", file=sys.stderr)
+        return 1
+
+
+def stage_folders(job_folder, role):
+    """docker mode: make a stage run's folders fresh and return (inputs, output). The inputs are a copy of the job
+    folder without the engine records; the output folder is empty. They are <work>/<project>/runs/<job>/<role>/in
+    and /out, where the launcher mounts them from. Also makes the job's Claude session folder and its working
+    copy's folder, which intake runs before the worktree exists in."""
+    job_folder = Path(job_folder)
+    work, job_id = job_folder.parents[1], job_folder.name
+    run = work / "runs" / job_id / role
+    shutil.rmtree(run, ignore_errors=True)
+    shutil.copytree(job_folder, run / "in",
+                    ignore=lambda d, names: ENGINE_RECORDS & set(names) if Path(d) == job_folder else ())
+    (run / "out").mkdir()
+    for folder in (work / "sessions" / job_id, work / "worktrees" / job_id):
+        folder.mkdir(parents=True, exist_ok=True)
+    return run / "in", run / "out"
+
+
+def collect(output, job_folder, names, limit=OUTPUT_LIMIT):
+    """Copy the named files, the only ones this stage may write, from its output folder into the job folder, and
+    return the names copied. A missing file, one reached through a link, or one over the limit is left out."""
+    copied, root = [], Path(output).resolve()
+    for name in names:
+        src = Path(output) / name
+        if src.resolve() != root / name or not src.is_file() or src.stat().st_size > limit:
+            continue
+        dest = Path(job_folder) / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(src.read_bytes())
+        copied.append(name)
+    return copied
 
 
 def bash():  # binley: outside Git Bash, "bash" on PATH is WSL, which can't read E:/ paths
@@ -260,6 +333,8 @@ def stop_port(port):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 5 and sys.argv[1] == "launch":
+        sys.exit(launch(sys.argv[2], sys.argv[3], json.loads(sys.argv[4])))
     if len(sys.argv) == 3 and sys.argv[1] == "stop-port" and sys.argv[2].isdigit():
         stopped = stop_port(int(sys.argv[2]))
         print(f"port {sys.argv[2]}: " + (f"stopped {', '.join(map(str, sorted(stopped)))}" if stopped else "nothing listening"))

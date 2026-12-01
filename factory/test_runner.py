@@ -1,5 +1,5 @@
 """Agent stages, checks.sh and setup.sh start only through proc.run_command, and `runner` in
-$FACTORY_HOME/config.json picks how: "local" is the default and the only mode.
+$FACTORY_HOME/config.json picks how: "local" is the default, and "docker" sends agent stages to the launcher.
 
 Run from anywhere: python factory/test_runner.py
 Reuses the stand-ins for gh and claude from test_run.py, without editing it. Needs git and bash.
@@ -92,8 +92,11 @@ def test_runner_is_local_by_default_and_refuses_anything_else():
         assert res.returncode == 0 and res.stdout.strip() == "local", (content, res.stdout + res.stderr)
     conf.write_text('{"runner": "docker"}')
     res = python(code, home)
+    assert res.returncode == 0 and res.stdout.strip() == "docker", res.stdout + res.stderr
+    conf.write_text('{"runner": "podman"}')
+    res = python(code, home)
     assert res.returncode != 0 and not res.stdout, res.stdout
-    assert "runner" in res.stderr and "docker" in res.stderr and str(conf) in res.stderr, res.stderr
+    assert "runner" in res.stderr and "podman" in res.stderr and str(conf) in res.stderr, res.stderr
     for content in ("runner: docker", '["local"]', '{"runner": 5}'):
         conf.write_text(content)
         res = python(code, home)
@@ -104,12 +107,12 @@ def test_an_unsupported_runner_refuses_the_run():
     t.label(2)
     jobs = {f: f.read_bytes() for f in t.JOBS.glob("*/job.json")}
     before = len(t.calls())
-    (t.HOME / "config.json").write_text('{"runner": "docker"}')
+    (t.HOME / "config.json").write_text('{"runner": "podman"}')
     try:
         res = t.factory("run", "demo")
         out = res.stdout + res.stderr
         assert res.returncode != 0, out
-        assert "runner" in out and "docker" in out and str(t.HOME / "config.json") in out, out
+        assert "runner" in out and "podman" in out and str(t.HOME / "config.json") in out, out
         assert not list(t.JOBS.glob("002-*")) and len(t.calls()) == before, "the run must not start"
         assert {f: f.read_bytes() for f in t.JOBS.glob("*/job.json")} == jobs, "no job changes"
     finally:
@@ -121,7 +124,7 @@ def test_an_unsupported_runner_refuses_a_direct_checks_run():
     checks = (t.CONF / "checks.sh").read_text()
     ran = t.TMP / "checks-ran.txt"
     (t.CONF / "checks.sh").write_text(f'#!/usr/bin/env bash\ntouch "{ran.as_posix()}"\n')
-    (t.HOME / "config.json").write_text('{"runner": "docker"}')
+    (t.HOME / "config.json").write_text('{"runner": "podman"}')
     try:
         res = subprocess.run([sys.executable, str(BIN / "gate"), "--checks"], cwd=t.job(1)["worktree"],
                              env=t.env(FACTORY_PROJECT="demo"), capture_output=True, text=True)
@@ -130,6 +133,44 @@ def test_an_unsupported_runner_refuses_a_direct_checks_run():
     finally:
         (t.HOME / "config.json").unlink()
         (t.CONF / "checks.sh").write_text(checks)
+
+
+# Docker mode without Docker: the launcher's client is replaced, and the isolation check in the job container fails.
+FAILING_CHECK = r'''
+import importlib.util, subprocess, sys
+spec = importlib.util.spec_from_file_location("proc", %r)
+proc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(proc)
+real = proc.run_command
+def run_command(role, job_id, cmd, cwd, env=None, stage=None, **kwargs):
+    if role == "agent" and proc.runner() == "docker":
+        assert stage == "builder" and cmd[1].endswith("deploy/verify.py") and cmd[2] == "job", (stage, cmd)
+        return subprocess.Popen([sys.executable, "-c", "print('FAIL  no Docker socket'); raise SystemExit(1)"], **kwargs)
+    return real(role, job_id, cmd, cwd, env, stage=stage, **kwargs)
+proc.run_command = run_command
+sys.modules["proc"] = proc
+''' % (BIN / "proc.py").as_posix()
+
+
+def test_a_failing_isolation_check_stops_the_run_before_any_stage():
+    hook = t.TMP / "hook-failing-check"
+    hook.mkdir()
+    (hook / "sitecustomize.py").write_text(FAILING_CHECK)
+    t.label(3)
+    before = len(t.calls())
+    (t.HOME / "config.json").write_text('{"runner": "docker"}')
+    try:
+        res = t.factory("run", "demo", PYTHONPATH=str(hook))
+        out = res.stdout + res.stderr
+        assert res.returncode != 0, out
+        assert "FAIL  no Docker socket" in out and "isolation: a check failed" in out, out
+        assert len(t.calls()) == before, "no stage may run"
+        made = [j for j in t.JOBS.glob("*/job.json") if json.loads(j.read_text())["issue"] == 3]
+        assert len(made) == 1 and json.loads(made[0].read_text())["stage"] == "intake", made
+        assert not (made[0].parent / "intake.md").exists()
+    finally:
+        (t.HOME / "config.json").unlink()
+        t.gh_state(lambda s: s["issues"][2].update(labels=[]))
 
 
 if __name__ == "__main__":

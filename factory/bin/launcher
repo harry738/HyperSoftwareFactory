@@ -1,0 +1,163 @@
+#!/usr/bin/env python
+"""The one process that holds the Docker socket. It starts a job container for each stage run the engine asks for.
+
+Usage: launcher [<socket>]        default /run/launcher/launcher.sock; deploy/compose.yaml runs it as a service
+
+It listens on a Unix socket that only the control container shares. Each connection carries one request, a JSON
+line with exactly these fields and no others:
+
+  project, job   plain folder names
+  role           the stage's agent name, such as builder or reviewer-code
+  command        the command to run in the container, a list of strings
+  env            values for names on proc.JOB_ENV only
+
+The launcher, not the caller, decides everything else: the image, the unprivileged user, no capabilities,
+no-new-privileges, a read-only root filesystem, a tmpfs for /tmp, no network (until the job network lands),
+removal on exit, and the mounts, all from the work volume:
+
+  /work                   the job's working copy, writable for the builder and read-only for every other role
+  /out                    an empty output folder for this run, writable
+  /job                    the stage's inputs, a copy of the job folder without the engine records, read-only
+  /home/factory/.claude   the job's Claude session folder, writable, so a retried stage can resume
+
+The engine makes those folders (proc.stage_folders) and copies in only the files the role may write (proc.collect).
+The reply is the container's output in frames (4-byte length, then the bytes), then a zero length and the 4-byte
+exit code. A refused request gets one frame saying why and exit code 2. When the caller hangs up first, the
+container is killed, and removed because it runs with --rm: that is how stage time limits and stall kills work.
+
+FACTORY_JOB_IMAGE (default software-factory:local) and FACTORY_WORK_VOLUME (default software-factory-work) are
+set where the service is defined, never by a request. FACTORY_DOCKER replaces the docker command, for tests.
+"""
+
+import json
+import os
+import re
+import secrets
+import shlex
+import socket
+import struct
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import proc
+
+IMAGE = os.environ.get("FACTORY_JOB_IMAGE", "software-factory:local")
+VOLUME = os.environ.get("FACTORY_WORK_VOLUME", "software-factory-work")
+DOCKER = shlex.split(os.environ.get("FACTORY_DOCKER", "docker"))
+FIELDS = {"project", "job", "role", "command", "env"}
+ROLES = sorted(p.stem for p in proc.AGENTS.glob("*.md"))
+WRITES_WORK = {"builder"}  # the only role whose working copy is writable
+
+
+class Refused(Exception):
+    pass
+
+
+def plain(name):
+    """A plain folder name: no separator, not . or .., not empty, not hidden."""
+    return isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name) is not None
+
+
+def docker_args(req):
+    """The `docker run` arguments for a request, and the environment values to start docker with (passed by name
+    with -e, so no value is on a command line). Raises Refused for anything but a valid request."""
+    if not isinstance(req, dict):
+        raise Refused("a request is a JSON object")
+    if set(req) != FIELDS:
+        extra, missing = sorted(set(req) - FIELDS), sorted(FIELDS - set(req))
+        raise Refused("; ".join([*(f"unknown field {f}" for f in extra), *(f"missing field {f}" for f in missing)]))
+    project, job, role, command, env = (req[f] for f in ("project", "job", "role", "command", "env"))
+    for field, value in (("project", project), ("job", job)):
+        if not plain(value):
+            raise Refused(f"{field} must be a plain folder name, not {value!r}")
+    if role not in ROLES:
+        raise Refused(f"unknown role {role!r}; the roles are {', '.join(ROLES)}")
+    if not (isinstance(command, list) and command and all(isinstance(a, str) for a in command)):
+        raise Refused("command must be a non-empty list of strings")
+    if not (isinstance(env, dict) and all(isinstance(v, str) for v in env.values())):
+        raise Refused("env must map names to strings")
+    if unknown := sorted(set(env) - set(proc.JOB_ENV)):
+        raise Refused(f"environment names not allowed: {', '.join(unknown)}; allowed: {', '.join(proc.JOB_ENV)}")
+
+    def mount(target, subpath, readonly):
+        return ["--mount", f"type=volume,src={VOLUME},dst={target},volume-subpath={project}/{subpath}"
+                + (",readonly" if readonly else "")]
+
+    name = f"factory-{project}-{job}-{role}-{secrets.token_hex(4)}"
+    run = f"runs/{job}/{role}"
+    args = [*DOCKER, "run", "--rm", "--name", name, "--label", f"factory.project={project}",
+            "--label", f"factory.job={job}", "--label", f"factory.role={role}",
+            "--network", "none", "--user", "10001:10001", "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges:true", "--read-only", "--tmpfs", "/tmp:exec,mode=1777", "--init",
+            *mount("/work", f"worktrees/{job}", role not in WRITES_WORK),
+            *mount("/out", f"{run}/out", False),
+            *mount("/job", f"{run}/in", True),
+            *mount("/home/factory/.claude", f"sessions/{job}", False),
+            "--workdir", "/work", *(a for k in sorted(env) for a in ("-e", k)),
+            IMAGE, *command]
+    return args, dict(env)
+
+
+def start(req):
+    """Start the container for a request: (its docker process, with output on stdout, and the container's name)."""
+    args, values = docker_args(req)
+    p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         env={**os.environ, **values})
+    return p, args[args.index("--name") + 1]
+
+
+def kill(name):
+    subprocess.run([*DOCKER, "kill", name], capture_output=True)
+    subprocess.run([*DOCKER, "rm", "-f", name], capture_output=True)
+
+
+def frame(conn, data):
+    conn.sendall(struct.pack(">I", len(data)) + data)
+
+
+def handle(conn):
+    with conn:
+        try:
+            p, name = start(json.loads(conn.makefile("rb").readline(4_000_000) or b"null"))
+        except (ValueError, Refused) as e:
+            frame(conn, f"launcher: refused: {e}\n".encode())
+            conn.sendall(struct.pack(">Ii", 0, 2))
+            return
+
+        def caller():  # the caller sends nothing more: the read returns when it hangs up
+            try:
+                while conn.recv(1024):
+                    pass
+            except OSError:
+                pass
+            if p.poll() is None:
+                kill(name)
+
+        threading.Thread(target=caller, daemon=True).start()
+        try:
+            for chunk in iter(lambda: p.stdout.read1(65536), b""):
+                frame(conn, chunk)
+            conn.sendall(struct.pack(">Ii", 0, p.wait()))
+        except OSError:  # the caller is gone
+            kill(name)
+            p.wait()
+
+
+def serve(path):
+    Path(path).unlink(missing_ok=True)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.bind(path)
+        os.chmod(path, 0o600)  # control runs as the same user; nobody else may connect
+        s.listen()
+        print(f"launcher: listening on {path}; image {IMAGE}, volume {VOLUME}", flush=True)
+        while True:
+            conn, _ = s.accept()
+            threading.Thread(target=handle, args=(conn,), daemon=True).start()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 2 or sys.argv[1:2] in (["-h"], ["--help"]):
+        sys.exit(__doc__.strip())
+    serve(sys.argv[1] if len(sys.argv) == 2 else "/run/launcher/launcher.sock")

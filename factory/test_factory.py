@@ -106,6 +106,7 @@ def test_advance_can_be_rerun():  # fix 8
         if cmd[:3] == ["git", "worktree", "add"]:
             worktree_adds.append(cmd)
             Path(cmd[-2]).mkdir(parents=True)
+            (Path(cmd[-2]) / ".git").write_text("gitdir: elsewhere\n")  # as a real worktree has
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     job.gh, job.run = fake_gh, fake_run
