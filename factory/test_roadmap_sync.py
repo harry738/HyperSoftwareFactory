@@ -303,27 +303,29 @@ def test_mismatch_8_until_the_item_returns():
 
 
 # 12
-def assert_halted(h, before, **env):
+def assert_halted(h, before, view_before=None, **env):
     res = h.run(**env)
     assert res.returncode == 2, (env, res.returncode, res.stdout, res.stderr)
     assert res.stderr.startswith("roadmap: ") and len(res.stderr.splitlines()) == 1, (env, res.stderr)
+    view = h.conf / "ROADMAP.md"
     if before is None:
-        assert not h.status.exists(), env
+        assert not h.status.exists() and not view.exists(), env
     else:
         assert h.status.read_bytes() == before, env
-    assert not (h.conf / "roadmap.status.json.tmp").exists(), env
+        assert (view.read_bytes() if view.exists() else None) == view_before, env
+    assert not (h.conf / "roadmap.status.json.tmp").exists() and not (h.conf / "ROADMAP.md.tmp").exists(), env
 
 
 def test_halted_reads_write_nothing():
     h = Home(roadmap(item("R1.1")), issues=[issue(12, "Thing (R1.1)")])
     h.sync()
-    before = h.status.read_bytes()
-    h.set_gh([issue(12, "Thing (R1.1)", "CLOSED")])  # a completed sync would change the file
+    before, view_before = h.status.read_bytes(), (h.conf / "ROADMAP.md").read_bytes()
+    h.set_gh([issue(12, "Thing (R1.1)", "CLOSED")])  # a completed sync would change both files
     for env in ({"FAKE_GH_FULL": "issue list"}, {"FAKE_GH_FULL": "pr list"}, {"FAKE_GH_FAIL": "issue list"},
                 {"FAKE_GH_FAIL": "pr list"}, {"FAKE_GH_JUNK": "issue list"}, {"FAKE_GH_JUNK": "pr list"}):
-        assert_halted(h, before, **env)
+        assert_halted(h, before, view_before, **env)
     h.add_job(None, text="{not json")
-    assert_halted(h, before)
+    assert_halted(h, before, view_before)
 
 
 def test_halted_read_with_no_previous_file():
@@ -355,7 +357,8 @@ def test_writes_only_the_status_file():
     h.sync()
     after = snapshot(h.root)
     changed = {k for k in before.keys() | after.keys() if before.get(k) != after.get(k)}
-    assert changed == {str(Path("projects/project-alpha/roadmap.status.json"))}, changed
+    assert changed == {str(Path("projects/project-alpha/roadmap.status.json")),
+                       str(Path("projects/project-alpha/ROADMAP.md"))}, changed
     assert not any(k.endswith(".lock") for k in after), after.keys()
 
 
@@ -394,7 +397,7 @@ def test_entry_contents():
         "issues": [{"number": 12, "state": "CLOSED", "title": "Do the thing (R1.1, first slice)"}],
         "prs": [{"number": 30, "state": "MERGED"}],
         "jobs": [{"id": "004-do-the-thing", "issue": 12, "stage": "merged", "cost_usd": 2.5}],
-        "last_activity": "2026-01-04T05:06:07Z"}, out
+        "last_activity": "2026-01-04T05:06:07Z", "rank": 1, "ready": True}, out
     assert entry(out, "R1.2")["last_activity"] is None, out
 
 
