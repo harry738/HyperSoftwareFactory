@@ -1,0 +1,3 @@
+# GitHub: on the control list only. The engine does every GitHub call; job containers never reach it.
+github.com
+api.github.com

@@ -8,6 +8,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -18,16 +19,17 @@ BIN = Path(__file__).resolve().parent / "bin"
 TMP = Path(tempfile.mkdtemp(prefix="factory-launcher-test-"))
 RECORD = TMP / "docker-argv.json"
 FAKE_DOCKER = TMP / "fake_docker.py"
-# The stand-in records the arguments and the named environment values it was started with, and prints a line.
+# The stand-in records the arguments and the values of the environment names passed without a value, and prints a line.
 FAKE_DOCKER.write_text(r'''
 import json, os, sys
-names = [sys.argv[i + 1] for i, a in enumerate(sys.argv) if a == "-e"]
+names = [sys.argv[i + 1] for i, a in enumerate(sys.argv) if a == "-e" and "=" not in sys.argv[i + 1]]
 with open(os.environ["FAKE_DOCKER_RECORD"], "w") as f:
     json.dump({"argv": sys.argv[1:], "env": {n: os.environ.get(n) for n in names}}, f)
 print("container output")
 ''')
 os.environ.update(FACTORY_DOCKER=f"{Path(sys.executable).as_posix()} {FAKE_DOCKER.as_posix()}", FAKE_DOCKER_RECORD=str(RECORD),
-                  FACTORY_JOB_IMAGE="factory-image:test", FACTORY_WORK_VOLUME="factory-work-test")
+                  FACTORY_JOB_IMAGE="factory-image:test", FACTORY_WORK_VOLUME="factory-work-test",
+                  FACTORY_JOB_NETWORK="factory-jobs-test")
 sys.path.insert(0, str(BIN))
 loader = importlib.machinery.SourceFileLoader("launcher", str(BIN / "launcher"))
 launcher = importlib.util.module_from_spec(importlib.util.spec_from_loader("launcher", loader))
@@ -73,7 +75,7 @@ def test_the_launcher_fixes_the_image_user_network_and_flags():
     image = args.index("factory-image:test")
     flags = args[:image]
     assert args[image + 1:] == ["claude", "-p", "build it"], args
-    for pair in (["--network", "none"], ["--user", "10001:10001"], ["--cap-drop", "ALL"],
+    for pair in (["--network", "factory-jobs-test"], ["--user", "10001:10001"], ["--cap-drop", "ALL"],
                  ["--security-opt", "no-new-privileges:true"], ["--tmpfs", "/tmp:exec,mode=1777"]):
         assert any(flags[i:i + 2] == pair for i in range(len(flags))), (pair, flags)
     assert "--rm" in flags and "--read-only" in flags and "--privileged" not in flags, flags
@@ -81,6 +83,21 @@ def test_the_launcher_fixes_the_image_user_network_and_flags():
     args, _ = launcher.docker_args(request(command=["--privileged", "-v", "/:/host"]))
     assert args[args.index("factory-image:test") + 1:] == ["--privileged", "-v", "/:/host"], args
     assert args.index("--privileged") > args.index("factory-image:test")
+
+
+def test_a_job_container_joins_the_job_network_and_reaches_out_only_through_its_proxy():
+    args, values = launcher.docker_args(request())
+    flags = args[:args.index("factory-image:test")]
+    assert [flags[i + 1] for i, a in enumerate(flags) if a in ("--network", "--net")] == ["factory-jobs-test"], flags
+    assert not any(a.startswith(("--network=", "--net=", "--add-host", "--dns", "-p", "--publish")) for a in flags), flags
+    fixed = dict(flags[i + 1].split("=", 1) for i, a in enumerate(flags) if a == "-e" and "=" in flags[i + 1])
+    proxy = "http://egress-jobs:3128"
+    assert fixed == {"HTTPS_PROXY": proxy, "HTTP_PROXY": proxy, "https_proxy": proxy, "http_proxy": proxy,
+                     "NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1",
+                     "NODE_USE_ENV_PROXY": "1"}, fixed
+    assert set(values) == {"BASH_MAX_TIMEOUT_MS"}, "the proxy values are the launcher's, not the caller's"
+    for name in ("HTTPS_PROXY", "NO_PROXY", "http_proxy"):
+        assert refused(request(env={name: "http://elsewhere:3128"})), name
 
 
 def test_a_request_cannot_choose_a_mount_image_network_user_or_flag():
@@ -152,7 +169,8 @@ def test_only_allowed_environment_names_reach_the_container():
     assert seen["env"] == values, seen
     assert "login-123" not in " ".join(seen["argv"]), "a value goes in the environment, never on the command line"
     names = [seen["argv"][i + 1] for i, a in enumerate(seen["argv"]) if a == "-e"]
-    assert sorted(names) == sorted(values), names
+    assert sorted(n for n in names if "=" not in n) == sorted(values), names
+    assert {n.split("=", 1)[0] for n in names if "=" in n} == set(launcher.PROXY_ENV), "only the launcher's own values"
 
 
 def test_docker_gets_the_arguments_the_builder_made_and_a_name_to_kill():
@@ -246,11 +264,42 @@ def test_a_link_that_appears_after_any_check_is_never_followed():
         assert proc.collect(out, d, ["build.md"]) == [], "a pipe is not a file, and opening it does not hang"
 
 
-def test_verify_counts_a_tree_of_empty_folders_as_not_visible():
-    """The image's factory home holds an empty work/, the mount point for the work volume."""
+def load_verify():
     spec = importlib.util.spec_from_file_location("verify", BIN.parents[1] / "deploy" / "verify.py")
     verify = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(verify)
+    return verify
+
+
+def test_verify_finds_where_the_docker_host_would_be_on_each_network():
+    routes = ("Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n"
+              "eth0\t000014AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n"  # 172.20.0.0/16
+              "eth1\t0040A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n")  # 192.168.64.0/24
+    assert load_verify().own_gateways(routes) == ["172.20.0.1", "192.168.64.1"]
+    with_default = routes + "eth0\t00000000\t010014AC\t0003\t0\t0\t0\t00000000\t0\t0\t0\n"
+    assert load_verify().own_gateways(with_default) == ["172.20.0.1", "192.168.64.1"], "a default route is check 5's"
+
+
+def test_verify_counts_a_refusal_as_an_answer():
+    verify = load_verify()
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]  # bound but not listening: the connection is refused
+        assert verify.answers("127.0.0.1", port), "a refusal means the address can be reached"
+        s.listen()
+        assert verify.answers("127.0.0.1", port)
+
+
+def test_verify_job_refuses_an_unknown_option():
+    for bad in ("--allows=pypi.org", "--allow=", "--network=host"):
+        res = subprocess.run([sys.executable, str(BIN.parents[1] / "deploy" / "verify.py"), "job", bad],
+                             capture_output=True, text=True)
+        assert res.returncode == 1 and "unknown option" in res.stderr and "-- 1." not in res.stdout, (bad, res)
+
+
+def test_verify_counts_a_tree_of_empty_folders_as_not_visible():
+    """The image's factory home holds an empty work/, the mount point for the work volume."""
+    verify = load_verify()
     home = TMP / "factory-home"
     (home / "work" / "empty").mkdir(parents=True)
     assert not verify.visible(home), "only empty folders"

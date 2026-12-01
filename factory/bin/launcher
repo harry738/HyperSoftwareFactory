@@ -12,8 +12,9 @@ line with exactly these fields and no others:
   env            values for names on proc.JOB_ENV only
 
 The launcher, not the caller, decides everything else: the image, the unprivileged user, no capabilities,
-no-new-privileges, a read-only root filesystem, a tmpfs for /tmp, no network (until the job network lands),
-removal on exit, and the mounts, all from the work volume:
+no-new-privileges, a read-only root filesystem, a tmpfs for /tmp, removal on exit, the job network (internal; its
+only other member is the egress-jobs proxy, which serves the job allowlist) with the proxy settings that point at
+that proxy, and the mounts, all from the work volume:
 
   /work                   the job's working copy, writable for the builder and read-only for every other role
   /out                    an empty output folder for this run, writable
@@ -25,8 +26,8 @@ The reply is the container's output in frames (4-byte length, then the bytes), t
 exit code. A refused request gets one frame saying why and exit code 2. When the caller hangs up first, the
 container is killed, and removed because it runs with --rm: that is how stage time limits and stall kills work.
 
-FACTORY_JOB_IMAGE (default software-factory:local) and FACTORY_WORK_VOLUME (default software-factory-work) are
-set where the service is defined, never by a request. FACTORY_DOCKER replaces the docker command, for tests.
+FACTORY_JOB_IMAGE (default software-factory:local), FACTORY_WORK_VOLUME (default software-factory-work) and
+FACTORY_JOB_NETWORK (default software-factory-jobs) are set where the service is defined, never by a request. FACTORY_DOCKER replaces the docker command, for tests.
 """
 
 import json
@@ -45,6 +46,10 @@ import proc
 
 IMAGE = os.environ.get("FACTORY_JOB_IMAGE", "software-factory:local")
 VOLUME = os.environ.get("FACTORY_WORK_VOLUME", "software-factory-work")
+NETWORK = os.environ.get("FACTORY_JOB_NETWORK", "software-factory-jobs")
+PROXY = "http://egress-jobs:3128"
+PROXY_ENV = {"HTTPS_PROXY": PROXY, "HTTP_PROXY": PROXY, "https_proxy": PROXY, "http_proxy": PROXY,
+             "NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1", "NODE_USE_ENV_PROXY": "1"}
 DOCKER = shlex.split(os.environ.get("FACTORY_DOCKER", "docker"))
 FIELDS = {"project", "job", "role", "command", "env"}
 ROLES = sorted(p.stem for p in proc.AGENTS.glob("*.md"))
@@ -89,13 +94,14 @@ def docker_args(req):
     run = f"runs/{job}/{role}"
     args = [*DOCKER, "run", "--rm", "--name", name, "--label", f"factory.project={project}",
             "--label", f"factory.job={job}", "--label", f"factory.role={role}",
-            "--network", "none", "--user", "10001:10001", "--cap-drop", "ALL",
+            "--network", NETWORK, "--user", "10001:10001", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges:true", "--read-only", "--tmpfs", "/tmp:exec,mode=1777", "--init",
             *mount("/work", f"worktrees/{job}", role not in WRITES_WORK),
             *mount("/out", f"{run}/out", False),
             *mount("/job", f"{run}/in", True),
             *mount("/home/factory/.claude", f"sessions/{job}", False),
-            "--workdir", "/work", *(a for k in sorted(env) for a in ("-e", k)),
+            "--workdir", "/work", *(a for k, v in PROXY_ENV.items() for a in ("-e", f"{k}={v}")),
+            *(a for k in sorted(env) for a in ("-e", k)),
             IMAGE, *command]
     return args, dict(env)
 
@@ -151,7 +157,7 @@ def serve(path):
         s.bind(path)
         os.chmod(path, 0o600)  # control runs as the same user; nobody else may connect
         s.listen()
-        print(f"launcher: listening on {path}; image {IMAGE}, volume {VOLUME}", flush=True)
+        print(f"launcher: listening on {path}; image {IMAGE}, volume {VOLUME}, network {NETWORK}", flush=True)
         while True:
             conn, _ = s.accept()
             threading.Thread(target=handle, args=(conn,), daemon=True).start()
