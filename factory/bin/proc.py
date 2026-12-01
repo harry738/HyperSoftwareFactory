@@ -363,7 +363,7 @@ def _read_no_links(root, name, limit):
     if not (hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd):
         # binley: Windows has neither; docker mode's control always runs on Linux, so this path is for tests only.
         src = root / name
-        if src.resolve() != root.resolve() / name or not src.is_file():
+        if any((root / "/".join(parts[:i])).is_symlink() for i in range(1, len(parts) + 1)) or not src.is_file():
             return None
         data = src.read_bytes()
         return data if len(data) <= limit else None

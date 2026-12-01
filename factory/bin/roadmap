@@ -1,8 +1,9 @@
 #!/usr/bin/env python
-"""Check the project's roadmap file and compute each item's status (RA-1, slices 1 and 2).
+"""Check the project's roadmap file, compute each item's status and rank, and print the roadmap (RA-1, slices 1 to 5).
 
 Usage: roadmap check
-       roadmap sync
+       roadmap sync [--run]
+       roadmap view [--table]
 
 check reads <home>/projects/<project>/roadmap.json and checks it against the
 format in reference/roadmap.md. Prints `ok: <path>` and exits 0 when the file is
@@ -14,10 +15,32 @@ no process, no network, no file written.
 sync refuses a file check refuses, with the same lines and exit 1. Otherwise it
 reads every issue and PR with `gh issue list` and `gh pr list` (all states), the
 job records under <home>/work/<project>/jobs/ and the previous status file, and
-writes <home>/projects/<project>/roadmap.status.json in one step. It prints one
-line per mismatch, then `synced: <path>: ...`, and exits 0. When any read is
+writes <home>/projects/<project>/roadmap.status.json, with each item's rank and
+readiness, and then ROADMAP.md beside it, each in one step. It prints one line
+per mismatch, then `synced: <path>: ...`, and exits 0. When any read is
 incomplete it prints `roadmap: <which read failed>` to stderr, writes nothing
-and exits 2. It never writes roadmap.json, a job record or anything on GitHub.
+and exits 2. Any other error prints `roadmap: unexpected error: ...` and a
+traceback to stderr and exits 3. It never writes roadmap.json, a job record or
+anything on GitHub.
+
+When roadmap.json has `snapshot`, sync also reads that file from the project's
+clone at origin/<base> (`git show`, nothing written) and compares the text between
+its two marker lines, after the date line, with the table view --table would
+print now. A file that cannot be read, markers that are not one pair, or any
+difference is mismatch 7. With no `snapshot` it reads nothing from the repo.
+
+Every sync of an existing roadmap.json, whatever its outcome, appends one line
+to roadmap.runs.jsonl beside it: the time, the origin (`run` with --run, which
+factory/bin/run passes, otherwise `manual`), the outcome (`ok`, `invalid`,
+`halted` or `error`), the count of items by status, the count of unmapped issues
+and of each kind of mismatch (null unless ok), and the reason (null when ok).
+Nothing else writes that file.
+
+view prints ROADMAP.md as the last sync wrote it. view --table prints one
+Markdown table of every item, ready items first, from roadmap.json and the status
+file, for a published snapshot. Both only read: no process, no network. Either
+exits 1 when there is nothing to print yet, or when the status file is behind
+roadmap.json.
 """
 
 import json
@@ -26,6 +49,8 @@ import re
 import shlex
 import subprocess
 import sys
+import traceback
+from datetime import datetime, timezone
 
 import proc  # Windows process helpers, factory/bin/proc.py
 
@@ -34,10 +59,15 @@ proc.setup()
 LAYOUT = proc.layout()  # <home>/projects/<project>/ and <home>/work/<project>/
 ROADMAP = LAYOUT["config"].parent / "roadmap.json"
 STATUS = LAYOUT["config"].parent / "roadmap.status.json"
+VIEW = LAYOUT["config"].parent / "ROADMAP.md"
+RUNS = LAYOUT["config"].parent / "roadmap.runs.jsonl"
+ORIGIN = None  # "run" or "manual" while a sync runs: only a sync writes the run log
 GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))  # tests point this at a stand-in
 LIMIT = 1000  # ponytail: one list call per kind, so a project with this many issues or PRs cannot be synced
 WAITING = {"needs-info", "needs-human"}  # the waiting stages, as in factory/bin/job
 GREEN = {"SUCCESS", "NEUTRAL", "SKIPPED"}
+IMPLEMENTED = {"implemented", "verified", "released"}  # verified and released are implemented, with more evidence
+STATUSES = ("planned", "in progress", "blocked", "implemented", "superseded", "verified", "released")
 
 TOP = ("version", "stages", "current_stage", "scoring", "items", "snapshot")
 FIELDS = ("id", "title", "stage", "value", "confidence", "effort", "depends_on", "blocker", "pinned",
@@ -236,20 +266,35 @@ def not_json(name):  # json.loads takes NaN and Infinity, which are not JSON
     raise ValueError(f"{name} is not JSON")
 
 
+def log_run(outcome, reason=None, out=None):
+    """One line in roadmap.runs.jsonl, appended, during a sync only. The counts are null unless the sync is ok."""
+    if ORIGIN is None:
+        return
+    line = {"time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "origin": ORIGIN, "outcome": outcome,
+            "items": None, "unmapped": None, "mismatches": None, "reason": reason}
+    if out is not None:
+        line["items"] = {s: sum(1 for e in out["items"] if e["status"] == s) for s in STATUSES}
+        line["unmapped"], line["mismatches"] = len(out["unmapped"]), out["mismatch_counts"]
+    with open(RUNS, "a", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(line, ensure_ascii=False) + "\n")
+
+
 def load():
     """roadmap.json, valid; or the lines check prints, and exit 1."""
     try:
         doc = json.loads(ROADMAP.read_text(encoding="utf-8"), parse_constant=not_json)
     except FileNotFoundError:
         print(f"missing: {ROADMAP} does not exist")
-        sys.exit(1)
+        sys.exit(1)  # no roadmap: nothing to sync, so no line in the run log
     except (OSError, ValueError) as e:
         print(f"unparsable: {ROADMAP} is not readable JSON ({e})")
+        log_run("invalid", f"{ROADMAP.name} is not readable JSON")
         sys.exit(1)
     problems = check(doc)
     for line in problems:
         print(line)
     if problems:
+        log_run("invalid", f"{len(problems)} problems, the first: {problems[0]}")
         sys.exit(1)
     return doc
 
@@ -257,6 +302,7 @@ def load():
 def halt(what):
     what = " ".join(line.strip() for line in what.splitlines() if line.strip())  # gh's errors span lines; this is one
     print(f"roadmap: {what}; nothing written", file=sys.stderr)
+    log_run("halted", what)
     sys.exit(2)
 
 
@@ -340,6 +386,136 @@ def status_of(item, issues, prs, jobs):
     return "released" if "release gate met" in levels else "verified"
 
 
+def score(item, weights):
+    """value x confidence / effort, each raised to its weight; 0 ** 0 is 1, so a weight of zero removes its factor."""
+    return (item["value"] ** weights["value"] * item["confidence"] ** weights["confidence"]
+            / item["effort"] ** weights["effort"])
+
+
+def rank_key(item, doc):
+    """Pinned, blockers, then the current stage and earlier ones as one group, later stages in order,
+    no stage; then score, highest first; then lower effort; then ID."""
+    stages = doc.get("stages") or []
+    if item.get("stage") in stages:
+        group = max(0, stages.index(item["stage"]) - stages.index(doc["current_stage"]))
+    else:
+        group = len(stages)  # after every later stage
+    return (not item["pinned"], not item["blocker"], group, -score(item, doc["scoring"]), item["effort"],
+            id_key(item["id"]))
+
+
+def id_key(text):
+    """Number parts compare as numbers, so R1.9 comes before R1.10."""
+    return [(0, int(p), "") if p.isdigit() else (1, 0, p) for p in re.split(r"(\d+)", text) if p]
+
+
+def cell(text):
+    return str(text).replace("\r", " ").replace("\n", " ").replace("|", "\\|")
+
+
+def untrusted(text):
+    """An issue title anyone can write: Markdown and HTML punctuation escaped, control characters dropped,
+    so it renders as plain text and cannot add a link, an image or a tag."""
+    text = "".join(c if c.isprintable() else " " for c in str(text or ""))
+    return re.sub(r"([\\`*_\[\]<>!|~&])", r"\\\1", text)  # never at a line start, so - + # need nothing
+
+
+def rows(doc, out):
+    """One row per item, ready items first and then by rank: the roadmap item joined with its status entry."""
+    found = {e["id"]: e for e in out["items"]}
+    joined = [(item, found[item["id"]]) for item in doc["items"]]
+    joined.sort(key=lambda pair: (not pair[1]["ready"], pair[1]["rank"]))
+    for item, e in joined:
+        levels = ([] if e["evidence"] == "none" else [e["evidence"]]) + [x["level"] for x in item["evidence"]]
+        yield item, e, [str(e["rank"]), item["id"], cell(item["title"]), cell(item.get("stage", "-")), e["status"],
+                        ", ".join(levels) or "none"]
+
+
+def table(head, lines):
+    rule = "|" + "---|" * len(head) + "\n"
+    return "".join(("| " + " | ".join(r) + " |\n") + (rule if n == 0 else "") for n, r in enumerate([head] + lines))
+
+
+HEAD = ["Rank", "ID", "Title", "Stage", "Status", "Evidence"]
+SNAP_START, SNAP_END = "<!-- roadmap snapshot: start -->", "<!-- roadmap snapshot: end -->"
+
+
+def render_table(doc, out):
+    """The snapshot table: every item, ready items first."""
+    return table(HEAD + ["Ready"], [r + ["yes" if e["ready"] else "no"] for _, e, r in rows(doc, out)])
+
+
+def render_view(doc, out):
+    """ROADMAP.md: ready items, the others, the unmapped issues and the mismatches."""
+    ready, other = [], []
+    for _, e, r in rows(doc, out):
+        links = [", ".join(f"#{x['number']}" for x in e[k]) or "-" for k in ("issues", "prs")]
+        (ready if e["ready"] else other).append(r + links)
+    head = HEAD + ["Issues", "PRs"]
+    parts = ["# Roadmap\n\nGenerated by `factory roadmap sync` from roadmap.json and roadmap.status.json. Do not edit it.\n"]
+    for title, lines in (("Ready", ready), ("Not ready", other)):
+        parts.append(f"## {title}\n\n" + (table(head, lines) if lines else "None.\n"))
+    unmapped = "".join(f"- #{u['number']} ({u['state']}) {untrusted(u['title'])}\n" for u in out["unmapped"])
+    parts.append("## Unmapped issues\n\n" + (unmapped or "None.\n"))
+    mismatches = "".join(f"- {mismatch_line(m)}\n" for m in out["mismatches"])
+    parts.append("## Mismatches\n\n" + (mismatches or "None.\n"))
+    return "\n".join(parts)
+
+
+def mismatch_line(m):
+    if m["kind"] == 4:
+        return f"mismatch 4: issue #{m['issue']} cites {m['id']}, which is not in the roadmap"
+    if m["kind"] == 5:
+        work = ", ".join(f"#{n}" for n in sorted(m["issues"] + m["prs"]))
+        return f"mismatch 5: {m['id']} is closed as done with open work: {work}"
+    if m["kind"] == 6:
+        return f"mismatch 6: {m['id']} is closed as superseded with no reason"
+    if m["kind"] == 7:
+        return f"mismatch 7: {m['file']} {m['reason']}"
+    return f"mismatch 8: {m['id']} was in the last status file and is not in the roadmap"
+
+
+def stale_snapshot(path, table):
+    """Why the published snapshot in the repo's <path> at origin/<base> is not `table`, or None when it is.
+    Between its two markers it holds a date line, which is not compared, an empty line and the table."""
+    base = json.loads(LAYOUT["config"].read_text(encoding="utf-8")).get("base_branch", "main")
+    try:  # git show reads the object store only: nothing in the clone is written
+        res = subprocess.run(["git", "--no-optional-locks", "show", f"origin/{base}:{path}"], cwd=LAYOUT["repo"],
+                             capture_output=True)
+    except OSError as e:
+        return f"cannot be read at origin/{base} ({e})"
+    if res.returncode != 0:
+        err = res.stderr.decode("utf-8", "replace").strip().splitlines()
+        return f"cannot be read at origin/{base} ({err[-1] if err else f'git exit {res.returncode}'})"
+    try:
+        lines = res.stdout.decode("utf-8").replace("\r\n", "\n").split("\n")
+    except UnicodeDecodeError:
+        return "is not UTF-8 text"
+    starts = [n for n, line in enumerate(lines) if line == SNAP_START]
+    ends = [n for n, line in enumerate(lines) if line == SNAP_END]
+    if len(starts) > 1 or len(ends) > 1:
+        return "has more than one pair of snapshot markers"
+    if not starts and not ends:
+        return "has no snapshot markers"
+    if not (starts and ends and starts[0] < ends[0]):
+        return "does not have a start marker followed by an end marker"
+    block = lines[starts[0] + 1:ends[0]]
+    want = block[:1] + [""] + table.split("\n")[:-1]  # the table ends with a newline
+    if block != want:
+        n = next((n for n, (a, b) in enumerate(zip(block, want)) if a != b), min(len(block), len(want)))
+        return (f"is stale: the published table differs from what view --table prints now, from line {n + 1} "
+                "between the markers")
+    return None
+
+
+def write(path, text):
+    """The whole file at once: through <name>.tmp beside it and one rename."""
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
 def sync(doc):
     issues = gh_list("issue", "number,title,state,updatedAt")
     prs = gh_list("pr", "number,title,state,updatedAt,closingIssuesReferences,statusCheckRollup")
@@ -389,40 +565,82 @@ def sync(doc):
                 and not (item["closed"].get("reason") or "").strip():
             mismatches.append({"kind": 6, "id": item["id"]})
 
+    status = {e["id"]: e["status"] for e in items}
+    order = sorted(doc["items"], key=lambda i: rank_key(i, doc))
+    rank = {i["id"]: n for n, i in enumerate(order, 1)}
+    for item, e in zip(doc["items"], items):
+        e["rank"] = rank[item["id"]]
+        e["ready"] = item["closed"] is None and not item["never_queue"] and all(
+            status[d] in IMPLEMENTED for d in item["depends_on"])
+
     missing = sorted(known - set(ids))
     mismatches += [{"kind": 8, "id": m} for m in missing]
-    mismatches.sort(key=lambda m: (m["kind"], m["id"], m.get("issue", 0)))
-    counts = {k: sum(1 for m in mismatches if str(m["kind"]) == k) for k in ("4", "5", "6", "8")}
+    out = {"version": 1, "items": items, "missing": missing, "unmapped": unmapped, "mismatches": mismatches}
+    if "snapshot" in doc:  # the table needs only items, rank and ready, so it can be rendered here
+        reason = stale_snapshot(doc["snapshot"], render_table(doc, out))
+        if reason:
+            mismatches.append({"kind": 7, "file": doc["snapshot"], "reason": reason})
+    mismatches.sort(key=lambda m: (m["kind"], m.get("id", ""), m.get("issue", 0)))
+    counts = {k: sum(1 for m in mismatches if str(m["kind"]) == k) for k in ("4", "5", "6", "7", "8")}
     counts["total"] = len(mismatches)
-    out = {"version": 1, "items": items, "missing": missing, "unmapped": unmapped, "mismatches": mismatches,
-           "mismatch_counts": counts}
+    out["mismatch_counts"] = counts
 
-    tmp = STATUS.with_name(STATUS.name + ".tmp")
-    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-        f.write(json.dumps(out, indent=1, ensure_ascii=False) + "\n")
-    os.replace(tmp, STATUS)  # the one write: the whole file appears at once
+    write(STATUS, json.dumps(out, indent=1, ensure_ascii=False) + "\n")
+    write(VIEW, render_view(doc, out))
 
+    log_run("ok", out=out)
     for m in mismatches:
-        if m["kind"] == 4:
-            print(f"mismatch 4: issue #{m['issue']} cites {m['id']}, which is not in the roadmap")
-        elif m["kind"] == 5:
-            work = ", ".join(f"#{n}" for n in sorted(m["issues"] + m["prs"]))
-            print(f"mismatch 5: {m['id']} is closed as done with open work: {work}")
-        elif m["kind"] == 6:
-            print(f"mismatch 6: {m['id']} is closed as superseded with no reason")
-        else:
-            print(f"mismatch 8: {m['id']} was in the last status file and is not in the roadmap")
+        print(mismatch_line(m))
     print(f"synced: {STATUS}: {len(items)} items, {len(unmapped)} unmapped, {len(mismatches)} mismatches")
 
 
-def main(argv):
-    if argv not in (["check"], ["sync"]):
-        sys.exit(__doc__.strip())
+def emit(text):
+    sys.stdout.flush()
+    sys.stdout.buffer.write(text.encode("utf-8"))  # the same bytes as the file, with LF, on every system
+
+
+def view(table_only):
+    if not table_only:
+        try:
+            text = VIEW.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            print(f"missing: {VIEW} does not exist; run factory roadmap <project> sync first")
+            sys.exit(1)
+        return emit(text)
     doc = load()
-    if argv == ["sync"]:
-        sync(doc)
-    else:
-        print(f"ok: {ROADMAP}")
+    try:
+        out = json.loads(STATUS.read_text(encoding="utf-8"), parse_constant=not_json)
+    except FileNotFoundError:
+        print(f"missing: {STATUS} does not exist; run factory roadmap <project> sync first")
+        sys.exit(1)
+    except (OSError, ValueError) as e:
+        print(f"unparsable: {STATUS} is not readable JSON ({e})")
+        sys.exit(1)
+    known = {e.get("id") for e in out.get("items", []) if isinstance(e, dict) and {"rank", "ready"} <= set(e)} \
+        if isinstance(out, dict) and isinstance(out.get("items"), list) else set()
+    if not {i["id"] for i in doc["items"]} <= known:
+        print(f"stale: {STATUS} is behind {ROADMAP}; run factory roadmap <project> sync first")
+        sys.exit(1)
+    emit(render_table(doc, out))
+
+
+def main(argv):
+    global ORIGIN
+    if argv not in (["check"], ["sync"], ["sync", "--run"], ["view"], ["view", "--table"]):
+        sys.exit(__doc__.strip())
+    if argv[0] == "view":
+        return view(argv == ["view", "--table"])
+    if argv[0] == "check":
+        load()
+        return print(f"ok: {ROADMAP}")
+    ORIGIN = "run" if argv == ["sync", "--run"] else "manual"
+    try:
+        sync(load())
+    except Exception as e:  # a refused file or a halted read exits through sys.exit, which is not caught here
+        print(f"roadmap: unexpected error: {type(e).__name__}: {e}", file=sys.stderr)
+        traceback.print_exc()
+        log_run("error", f"{type(e).__name__}: {e}")
+        sys.exit(3)
 
 
 if __name__ == "__main__":
