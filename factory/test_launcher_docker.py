@@ -33,7 +33,8 @@ FROM python:3.14-slim
 COPY --from=docker /usr/local/bin/docker /usr/local/bin/docker
 RUN apt-get update && apt-get install -y --no-install-recommends git lsof && rm -rf /var/lib/apt/lists/*
 RUN groupadd -g 10001 factory && useradd -u 10001 -g 10001 -m -s /bin/bash factory \\
- && install -d -o factory -g factory /home/factory/factory-home /home/factory/.claude /run/launcher /vol
+ && install -d -o factory -g factory /home/factory/factory-home /home/factory/factory-home/work /home/factory/.claude \\
+      /run/launcher /vol
 COPY factory /opt/factory/factory
 COPY .claude/agents /opt/factory/.claude/agents
 COPY deploy/verify.py /opt/factory/deploy/verify.py

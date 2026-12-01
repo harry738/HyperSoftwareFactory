@@ -208,6 +208,58 @@ def test_only_expected_files_within_the_limit_are_copied_in():
     assert (d / "job.json").read_text() == "{}"
 
 
+def links_allowed():
+    try:
+        os.symlink(TMP, TMP / "link-probe")
+        os.remove(TMP / "link-probe")
+        return True
+    except OSError:  # Windows without the right to make links
+        return False
+
+
+def test_a_link_that_appears_after_any_check_is_never_followed():
+    """A stage that is stalled can still be running while control collects, and swap a file for a link. Here
+    resolve() is fooled, as if the link appeared after it ran; collect must still not read through the link."""
+    if not links_allowed():
+        return
+    d = TMP / "work" / "p" / "jobs" / "002-x"
+    d.mkdir(parents=True)
+    _, out = proc.stage_folders(d, "builder")
+    secret = TMP / "control-secret"
+    secret.write_text("GH_TOKEN=ghp_secret\n")
+    os.symlink(secret, out / "build.md")
+    outside = TMP / "outside"
+    (outside / "round-1").mkdir(parents=True)
+    (outside / "round-1" / "review-code.md").write_text("VERDICT: PASS\n")
+    os.symlink(outside / "round-1", out / "round-1", target_is_directory=True)
+    real = Path.resolve
+    Path.resolve = lambda self, strict=False: Path(os.path.abspath(self))
+    try:
+        assert proc.collect(out, d, ["build.md"]) == [], "a link to a file outside the output folder"
+        assert proc.collect(out, d, ["round-1/review-code.md"]) == [], "a folder that is a link"
+    finally:
+        Path.resolve = real
+    assert not (d / "build.md").exists() and not (d / "round-1").exists()
+    if hasattr(os, "mkfifo"):
+        os.remove(out / "build.md")
+        os.mkfifo(out / "build.md")
+        assert proc.collect(out, d, ["build.md"]) == [], "a pipe is not a file, and opening it does not hang"
+
+
+def test_verify_counts_a_tree_of_empty_folders_as_not_visible():
+    """The image's factory home holds an empty work/, the mount point for the work volume."""
+    spec = importlib.util.spec_from_file_location("verify", BIN.parents[1] / "deploy" / "verify.py")
+    verify = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verify)
+    home = TMP / "factory-home"
+    (home / "work" / "empty").mkdir(parents=True)
+    assert not verify.visible(home), "only empty folders"
+    assert not verify.visible(TMP / "no-such-folder")
+    (home / "work" / "empty" / "job.json").write_text("{}")
+    assert verify.visible(home), "a file deep inside"
+    assert verify.visible(home / "work" / "empty" / "job.json")
+
+
 def test_the_client_refuses_cleanly_without_a_launcher():
     res = subprocess.run([sys.executable, str(BIN / "proc.py"), "launch", "builder", "001-x", '["true"]'],
                          capture_output=True, text=True,

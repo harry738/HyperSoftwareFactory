@@ -24,6 +24,7 @@ import os
 import re
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -216,16 +217,49 @@ def stage_folders(job_folder, role):
 def collect(output, job_folder, names, limit=OUTPUT_LIMIT):
     """Copy the named files, the only ones this stage may write, from its output folder into the job folder, and
     return the names copied. A missing file, one reached through a link, or one over the limit is left out."""
-    copied, root = [], Path(output).resolve()
+    copied = []
     for name in names:
-        src = Path(output) / name
-        if src.resolve() != root / name or not src.is_file() or src.stat().st_size > limit:
+        data = _read_no_links(Path(output), name, limit)
+        if data is None:
             continue
         dest = Path(job_folder) / name
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(src.read_bytes())
+        dest.write_bytes(data)
         copied.append(name)
     return copied
+
+
+def _read_no_links(root, name, limit):
+    """The bytes of the regular file root/name, or None when it is missing, over the limit, or any part of the path
+    under root is a link. A stalled stage's container can still be running while this reads, so nothing is checked
+    and then opened again: each part is opened without following a link, and the file is read from what was opened."""
+    parts = name.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    if not (hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd):
+        # binley: Windows has neither; docker mode's control always runs on Linux, so this path is for tests only.
+        src = root / name
+        if src.resolve() != root.resolve() / name or not src.is_file():
+            return None
+        data = src.read_bytes()
+        return data if len(data) <= limit else None
+    fds = []
+    try:
+        fds.append(os.open(root, os.O_RDONLY | os.O_DIRECTORY))
+        for part in parts[:-1]:
+            fds.append(os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fds[-1]))
+        # O_NONBLOCK: opening a pipe the stage left there must not wait for a writer.
+        fds.append(os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fds[-1]))
+        if not stat.S_ISREG(os.fstat(fds[-1]).st_mode):
+            return None
+        with os.fdopen(os.dup(fds[-1]), "rb") as f:
+            data = f.read(limit + 1)
+        return data if len(data) <= limit else None
+    except OSError:  # missing, or a link (ELOOP), or not a folder
+        return None
+    finally:
+        for fd in fds:
+            os.close(fd)
 
 
 def bash():  # binley: outside Git Bash, "bash" on PATH is WSL, which can't read E:/ paths
