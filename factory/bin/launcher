@@ -8,20 +8,24 @@ line with exactly these fields and no others:
 
   project, job   plain folder names
   role           the stage's agent name, such as builder or reviewer-code; or setup (the job's setup.sh), setup-base
-                 (setup.sh on a clean copy of a commit already on the base branch) or checks (the gate's checks.sh)
-  command        the command to run in the container, a list of strings
-  env            values for names on proc.JOB_ENV only, for agent stages; empty for setup, setup-base and checks
+                 (setup.sh on a clean copy of a commit already on the base branch) or checks (the gate's checks.sh);
+                 or bundle or sync, the two git commands that run in the job's clone
+  command        the command to run in the container, a list of strings; for bundle and sync, exactly
+                 proc.git_command's for that role and job (sync: with a plain base branch name), and nothing else
+  env            values for names on proc.JOB_ENV only, for agent stages; empty for setup, setup-base, checks, bundle
+                 and sync
 
 The launcher, not the caller, decides everything else: the image, the unprivileged user, no capabilities,
 no-new-privileges, a read-only root filesystem, a tmpfs for /tmp, removal on exit, the job network (internal; its
 only other member is the egress-jobs proxy, which serves the job allowlist) with the proxy settings that point at
 that proxy, and the mounts, all from the work volume:
 
-  /work                   the job's working copy, writable for the builder, setup and checks and read-only for every
-                          other role; for setup-base, the clean copy of the base commit the engine made
+  /work                   the job's working copy, its own git clone, writable for the builder, setup, checks and sync
+                          and read-only for every other role; for setup-base, the clean copy of the base commit the
+                          engine made
   /out                    an empty output folder for this run, writable
   /job                    the stage's inputs, a copy of the job folder without the engine records, read-only; for
-                          setup, setup-base and checks, only the script
+                          setup, setup-base and checks, only the script; for sync, only the bundle it fetches
   /home/factory/.claude   the job's Claude session folder, writable, so a retried stage can resume (agent stages)
   /checks                 the builder only: the project's checks.sh and nothing else of its config folder, read-only
   /cache                  the project's package cache, with XDG_CACHE_HOME and npm_config_cache pointing into it:
@@ -31,8 +35,9 @@ that proxy, and the mounts, all from the work volume:
 Caches are one per project, in that project's part of the work volume, never shared. Only setup-base writes the
 trusted cache; a job's private cache starts as a copy of it (proc.private_cache) and is deleted when the job ends.
 Nothing relies on a package manager checking a cached file: what a job's setup or builder wrote never reaches the
-trusted cache. The engine makes the folders (proc.stage_folders, proc.script_run) and copies in only the files the
-role may write (proc.collect).
+trusted cache. The engine makes the folders (proc.stage_folders, proc.script_run, proc.git_run) and copies in only the
+files the role may write (proc.collect). A job's commits leave its clone only as bundle's /out/job.bundle, which the
+engine checks before it takes them (factory/bin/job), so the engine never runs git in a clone an agent could write.
 The reply is the container's output in frames (4-byte length, then the bytes), then a zero length and the 4-byte
 exit code. A refused request gets one frame saying why and exit code 2. When the caller hangs up first, the
 container is killed, and removed because it runs with --rm: that is how stage time limits and stall kills work.
@@ -63,10 +68,12 @@ PROXY_ENV = {"HTTPS_PROXY": PROXY, "HTTP_PROXY": PROXY, "https_proxy": PROXY, "h
              "NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1", "NODE_USE_ENV_PROXY": "1"}
 DOCKER = shlex.split(os.environ.get("FACTORY_DOCKER", "docker"))
 FIELDS = {"project", "job", "role", "command", "env"}
-SCRIPTS = {"setup", "setup-base", "checks"}  # setup.sh and checks.sh runs; every other role is an agent stage
+GIT = {"bundle", "sync"}  # the fixed git commands in a job's clone (proc.git_command)
+SCRIPTS = {"setup", "setup-base", "checks", *GIT}  # no agent, no model login; every other role is an agent stage
 ROLES = sorted([*(p.stem for p in proc.AGENTS.glob("*.md")), *SCRIPTS])
 # ponytail: the gate's checks write in the builder's working copy, as in local mode; slice 6 gives it a clean one.
-WRITES_WORK = {"builder", *SCRIPTS}  # every other role's working copy is read-only
+WRITES_WORK = {"builder", "setup", "setup-base", "checks", "sync"}  # every other role's working copy is read-only
+BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*")
 CACHE_ENV = {"XDG_CACHE_HOME": "/cache", "npm_config_cache": "/cache/npm"}
 
 
@@ -101,6 +108,11 @@ def docker_args(req):
         raise Refused(f"environment names not allowed: {', '.join(unknown)}; allowed: {', '.join(proc.JOB_ENV)}")
     if env and role in SCRIPTS:  # setup.sh and checks.sh run project and branch code: no model login, no values
         raise Refused(f"a {role} run takes no environment values, not {', '.join(sorted(env))}")
+    if role in GIT:  # one fixed command each; sync's base must be a plain branch name, without ..
+        base, merge = (command[4:6] if role == "sync" and len(command) == 6 else ("", ""))
+        fixed = proc.git_command(role, job, base, merge)
+        if command != fixed or (role == "sync" and (not BRANCH.fullmatch(base) or ".." in base or merge not in ("", "yes"))):
+            raise Refused(f"a {role} run runs only its own git command")
 
     def mount(target, subpath, readonly):
         # volume-nocopy: an empty folder mounted on a path the container has (/work is the working directory) would

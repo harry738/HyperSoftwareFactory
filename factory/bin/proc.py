@@ -7,6 +7,9 @@
   run_command(role, ...)  start an agent stage, checks.sh or setup.sh for a job; the one place they start
   stage_folders(...)      docker mode: a stage run's fresh inputs and empty output folder, from the job folder
   script_run(...)         docker mode: a checks.sh or setup.sh run's folders, and the command its container runs
+  git_run(...)            docker mode: a bundle or sync run's fresh input and output folders
+  git_command(...)        docker mode: the fixed command a bundle or sync run's container runs in the job's clone
+  read_output(...)        docker mode: read one file from a run's output folder without following a link
   private_cache(...)      docker mode: a job's private package cache, which starts as a copy of the trusted one
   collect(...)            docker mode: copy the files a stage may write from its output folder into the job folder
   lock(f)                 wait for an exclusive lock on an open file, as flock does
@@ -133,10 +136,11 @@ def layout():
             "config": conf / "config.json", "checks": conf / "checks.sh", "setup": conf / "setup.sh"}
 
 
-ROLES = ("agent", "checks", "setup")
-# docker mode: the launcher roles a checks.sh or setup.sh run may take. setup-base is setup.sh on a clean copy of a
-# commit already on the base branch, the only run that writes the project's trusted package cache.
-SCRIPT_STAGES = {"checks": ("checks",), "setup": ("setup", "setup-base")}
+ROLES = ("agent", "checks", "setup", "git")
+# docker mode: the launcher roles a checks.sh, setup.sh or git run may take. setup-base is setup.sh on a clean copy of
+# a commit already on the base branch, the only run that writes the project's trusted package cache. bundle and sync
+# are the two fixed git commands (git_command) that run in a job's clone, so the engine never runs git there.
+SCRIPT_STAGES = {"checks": ("checks",), "setup": ("setup", "setup-base"), "git": ("bundle", "sync")}
 RUNNERS = ("local", "docker")
 # The only environment names a job container gets, with the caller's values. No GitHub token is on it.
 JOB_ENV = ("CLAUDE_CODE_OAUTH_TOKEN", "BASH_MAX_TIMEOUT_MS", "BASH_DEFAULT_TIMEOUT_MS")
@@ -175,7 +179,9 @@ def run_command(role, job_id, cmd, cwd, env=None, stage=None, values=None, **pop
     if runner() == "docker":
         if role == "agent" and not stage:
             sys.exit("factory: run_command needs the stage name for an agent in docker mode")
-        if role != "agent":
+        if role == "git":
+            stage = stage or "bundle"
+        elif role != "agent":
             stage = stage or role
             cmd = script_run(stage, job_id, Path(cmd[-1]), values)
         return subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "launch", stage, job_id, json.dumps(cmd)],
@@ -185,7 +191,7 @@ def run_command(role, job_id, cmd, cwd, env=None, stage=None, values=None, **pop
 
 def launch_request(stage, job_id, cmd):
     """The launcher request for one run. An agent stage carries the JOB_ENV values that are set in this
-    environment; a checks.sh or setup.sh run carries none, so project and branch code never gets the model login."""
+    environment; a checks.sh, setup.sh or git run carries none, so project and branch code never gets the model login."""
     scripts = {s for stages in SCRIPT_STAGES.values() for s in stages}
     env = {} if stage in scripts else {k: os.environ[k] for k in JOB_ENV if k in os.environ}
     return {"project": os.environ.get("FACTORY_PROJECT", ""), "job": job_id, "role": stage, "command": cmd, "env": env}
@@ -255,6 +261,37 @@ def script_run(role, job_id, script, values=None):
     return ["env", *(f"{k}={v}" for k, v in (values or {}).items()), "bash", f"/job/{script.name}"]
 
 
+def git_run(role, job_id):
+    """docker mode: make a bundle or sync run's input and output folders fresh, <work>/runs/<job>/<role>/in and /out,
+    and return them. The engine puts sync's bundle in the input folder; bundle writes job.bundle to the output one."""
+    run = layout()["jobs"].parent / "runs" / job_id / role
+    for folder in (run / "in", run / "out"):
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True)
+    return run / "in", run / "out"
+
+
+# The bundle run's exit code when the job's working copy has uncommitted changes.
+UNCOMMITTED = 3
+
+
+def git_command(role, job_id, base="", merge=""):
+    """docker mode: the one command a bundle or sync run's container may run, in the job's clone at /work. The
+    launcher refuses any other. bundle writes the job's branch, factory/<job>, with its whole history, to
+    /out/job.bundle, and exits UNCOMMITTED when the working copy has uncommitted changes. sync fetches origin/<base>
+    from /job/sync.bundle, which the engine wrote from its own clone, and with `merge` "yes" merges it into the job's
+    branch. Values go to sh as arguments, never into the script."""
+    if role == "bundle":
+        return ["sh", "-c", 'test -z "$(git --no-optional-locks status --porcelain)" || '
+                f'{{ echo "the working copy has uncommitted changes"; exit {UNCOMMITTED}; }}; '
+                'git bundle create -q /out/job.bundle "$1"', "bundle", f"refs/heads/factory/{job_id}"]
+    if role == "sync":
+        return ["sh", "-c", 'git fetch -q --no-tags /job/sync.bundle "+refs/remotes/origin/$1:refs/remotes/origin/$1" '
+                '&& if [ -n "$2" ]; then git merge -q --no-edit "origin/$1" || { git merge --abort; exit 1; }; fi',
+                "sync", base, merge]
+    sys.exit(f"factory: no git command for {role!r}")
+
+
 def private_cache(work, job_id, fresh=False):
     """docker mode: the job's private package cache, <work>/caches/jobs/<job>. The first call, and every call with
     `fresh`, makes it a copy of the project's trusted cache, <work>/caches/trusted, which it makes when missing;
@@ -284,6 +321,12 @@ def collect(output, job_folder, names, limit=OUTPUT_LIMIT):
         dest.write_bytes(data)
         copied.append(name)
     return copied
+
+
+def read_output(output, name, limit=OUTPUT_LIMIT):
+    """The bytes of the file `name` in a run's output folder, or None when it is missing, over the limit or reached
+    through a link."""
+    return _read_no_links(Path(output), name, limit)
 
 
 def _read_no_links(root, name, limit):

@@ -20,6 +20,7 @@ Usage:
   job line                       recount the checks that stopped the line and clear the ones that recovered
   job agents <job> <json>        record the routed agent set (called by factory/bin/route)
   job sync <job>                 refresh reviews, gate and cost from the job's files
+  job import <job>               docker mode: take the commits in the job's clone into the engine's clone
   job serve <job>                start the review dev server if it isn't running (when resuming a review)
   job summary [<job>...]         table of jobs: issue, stage, PR, cost, time
 
@@ -30,6 +31,14 @@ cache was not filled from origin/<base>'s current commit, setup.sh first runs on
 setup-base, setup-base.log in the job folder), the only run that writes the trusted cache. The job's own setup then
 runs in its working copy with a private cache that starts as a copy of the trusted one and is deleted when the job
 is merged or rejected.
+
+With `runner` "docker", each job's working copy is its own clone of the engine's clone, made when the job enters spec,
+not a git worktree, and the engine never runs git in it: its config and hooks are the agent's. The job's commits come
+back as a bundle that a job container writes (launcher role bundle); the engine takes them into its own clone under
+the job's branch only when the bundle carries that branch alone and git's object checks pass, and does every diff,
+protected-path check and push from there. A bundle that fails sends the job to a person, with the reason. Before a
+merge, origin/<base> goes into the job's clone as a bundle and is merged there (role sync), and the result comes back
+the same way; merge-main sends the base the same way, for the builder to merge.
 """
 
 import fnmatch
@@ -39,6 +48,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -78,10 +88,16 @@ TERMINAL = {"merged", "rejected"}
 # whether the factory merged it or a person did mid-round.
 WAITING = {"needs-info", "needs-human"}
 CONCURRENCY = CONFIG["concurrency"]
+DOCKER = proc.runner() == "docker"
+BUNDLE_LIMIT = 500_000_000  # ponytail: bytes; the bundle carries the branch's whole history and is read into memory
 
 
 class Refused(Exception):
     pass
+
+
+class BundleRefused(Refused):
+    """docker mode: the commits from a job's clone failed their checks, so a person looks at the job."""
 
 
 def die(msg):
@@ -215,7 +231,7 @@ def section(path, heading):
 
 
 def changed_files(job):
-    return git(job, "diff", "--name-only", f"origin/{BASE}...HEAD").stdout.split()
+    return git(job, "diff", "--name-only", f"origin/{BASE}...{head(job)}").stdout.split()
 
 
 def matches(name, patterns):
@@ -550,7 +566,79 @@ def file_follow_ups(job):
 
 
 def git(job, *args, check=True):
-    return run(["git", *args], cwd=job["worktree"], check=check)
+    """git on the job's commits: in its worktree, or in docker mode in the engine's own clone, never the job's."""
+    return run(["git", *args], cwd=REPO if DOCKER else job["worktree"], check=check)
+
+
+def head(job):
+    """Where git(job, ...) finds the job's newest commit: the worktree's HEAD, or in docker mode the job's branch in the
+    engine's clone, where import_commits puts it."""
+    return job["branch"] if DOCKER else "HEAD"
+
+
+def import_commits(job):
+    """docker mode: take the job's branch from its clone into the engine's clone, and return its commit. A job
+    container writes the bundle (launcher role bundle); here it is read as data. Refused when the working copy has
+    uncommitted changes; BundleRefused when the bundle step fails, or the bundle is not a full bundle of the job's
+    branch alone, or git's object checks (index-pack --strict) fail."""
+    _, out = proc.git_run("bundle", job["id"])
+    p = proc.run_command("git", job["id"], proc.git_command("bundle", job["id"]), REPO, stage="bundle",
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    said = p.communicate()[0].strip()
+    require(p.returncode != proc.UNCOMMITTED, "the worktree has uncommitted changes")
+    if p.returncode != 0:
+        raise BundleRefused(f"the bundle step failed with exit {p.returncode}: {said[-2000:]}")
+    data = proc.read_output(out, "job.bundle", BUNDLE_LIMIT)
+    if data is None:
+        raise BundleRefused("the bundle step wrote no job.bundle, a link, or one over the size limit")
+    ref = f"refs/heads/{job['branch']}"
+    top, blank, pack = data.partition(b"\n\n")
+    lines = top.decode("utf-8", "replace").split("\n")
+    if not blank or lines[0] != "# v2 git bundle":
+        raise BundleRefused("job.bundle is not a version 2 git bundle")
+    if any(line.startswith("-") for line in lines[1:]):
+        raise BundleRefused("job.bundle needs commits it does not carry")
+    refs = [line.split(" ", 1) for line in lines[1:]]
+    if [r[-1] for r in refs] != [ref] or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", refs[0][0]):
+        raise BundleRefused(f"job.bundle carries {', '.join(r[-1] for r in refs) or 'no ref'}, not only {ref}")
+    # Object checks done here, not left to fetch.fsckObjects: before git 2.46, fetch from a bundle skipped them.
+    checked = subprocess.run(["git", "index-pack", "--stdin", "--strict"], cwd=REPO, input=pack, capture_output=True)
+    if checked.returncode != 0:
+        raise BundleRefused("git's object checks refused job.bundle: "
+                            + checked.stderr.decode("utf-8", "replace").strip()[-2000:])
+    commit = refs[0][0]
+    if run(["git", "cat-file", "-t", commit], check=False).stdout.strip() != "commit":
+        raise BundleRefused(f"job.bundle's {ref} is not a commit")
+    run(["git", "update-ref", ref, commit])
+    return commit
+
+
+def sync_clone(job, merge=False):
+    """docker mode: send origin/<base> from the engine's clone into the job's clone as a bundle (launcher role sync),
+    and with `merge`, merge it into the job's branch there. Returns (exit code, output)."""
+    inputs, _ = proc.git_run("sync", job["id"])
+    run(["git", "bundle", "create", "-q", str(inputs / "sync.bundle"), f"refs/remotes/origin/{BASE}"])
+    p = proc.run_command("git", job["id"], proc.git_command("sync", job["id"], BASE, "yes" if merge else ""), REPO,
+                         stage="sync", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    said = p.communicate()[0].strip()
+    return p.returncode, said
+
+
+def merged_faithfully(reviewed, base, got):
+    """docker mode: whether `got`, the commit the job's clone made by merging `base` into `reviewed`, is that merge
+    and nothing else. The clone's hooks, config and merge drivers are the agent's, so its merge is checked here, in
+    the engine's clone: `reviewed` itself when it already contains `base`, `base` for a fast-forward, else a commit
+    whose parents are exactly `reviewed` and `base` and whose tree is the one git merge-tree makes from them."""
+    def contains(a, b):
+        return run(["git", "merge-base", "--is-ancestor", b, a], check=False).returncode == 0
+    if contains(reviewed, base):
+        return got == reviewed
+    if contains(base, reviewed):
+        return got == base
+    parents = run(["git", "rev-list", "--parents", "-n", "1", got], check=False).stdout.split()[1:]
+    tree = run(["git", "merge-tree", "--write-tree", reviewed, base], check=False)
+    return (parents == [reviewed, base] and tree.returncode == 0
+            and tree.stdout.split()[:1] == [run(["git", "rev-parse", f"{got}^{{tree}}"]).stdout.strip()])
 
 
 def pr_state(job):
@@ -573,7 +661,7 @@ def check_reviews_done(job):
     require(not missing, f"round {job['round']} is missing reviews from: {', '.join(missing)}")
     # `run` stamps each review with the commit it read. A review from the in-session skill has no stamp.
     stamps = {r: header(rd / f"review-{r}.md").get("COMMIT") for r in reviewers(job)}
-    stale = [r for r, c in stamps.items() if c and c != git(job, "rev-parse", "HEAD").stdout.strip()]
+    stale = [r for r, c in stamps.items() if c and c != git(job, "rev-parse", head(job)).stdout.strip()]
     require(not stale, f"review-{stale[0]}.md was written for another commit" if stale else "")
     blocked = "BLOCKED" in job["reviews"].values()  # a blocked job goes to a human anyway
     thin = [] if blocked else [r for r, v in job["reviews"].items() if v == "no-evidence"]
@@ -632,7 +720,13 @@ def advance(job, stage):
             # binley: a re-run may find it made. In docker mode intake ran with an empty folder in its place.
             if not Path(job["worktree"]).exists() or not any(Path(job["worktree"]).iterdir()):
                 Path(job["worktree"]).parent.mkdir(parents=True, exist_ok=True)
-                run(["git", "worktree", "add", "-b", job["branch"], job["worktree"], f"origin/{BASE}"])
+                if DOCKER:  # the job's own clone; the job's branch in the engine's clone is the one kept for it
+                    run(["git", "branch", "-f", job["branch"], f"origin/{BASE}"])
+                    run(["git", "clone", "-q", "--no-hardlinks", "-o", "engine", "-b", job["branch"], "-c",
+                         f"remote.engine.fetch=+refs/remotes/origin/{BASE}:refs/remotes/origin/{BASE}",
+                         REPO.as_posix(), job["worktree"]])
+                else:
+                    run(["git", "worktree", "add", "-b", job["branch"], job["worktree"], f"origin/{BASE}"])
             setup = LAYOUT["setup"]
             if setup.exists() and not (d / "setup.ok").exists():  # the project's one-off setup, once per worktree
                 if proc.runner() == "docker":
@@ -663,8 +757,11 @@ def advance(job, stage):
     elif old == "build" and stage == "gate":
         status = first_line(d / "build.md")
         require(status == "STATUS: READY", f"build.md starts with {status!r}, not STATUS: READY")
-        require(not git(job, "status", "--porcelain").stdout.strip(), "the worktree has uncommitted changes")
-        require(int(git(job, "rev-list", "--count", f"origin/{BASE}..HEAD").stdout) > 0,
+        if DOCKER:
+            import_commits(job)
+        else:
+            require(not git(job, "status", "--porcelain").stdout.strip(), "the worktree has uncommitted changes")
+        require(int(git(job, "rev-list", "--count", f"origin/{BASE}..{head(job)}").stdout) > 0,
                 f"{job['branch']} has no commits on top of origin/{BASE}")
         # The factory pushes and opens the PR itself, so no agent needs a GitHub token.
         git(job, "push", "-u", "origin", job["branch"])
@@ -687,7 +784,7 @@ def advance(job, stage):
         checks = round_dir(job) / "checks.md"
         require(checks.exists(), f"run the gate first: factory/bin/gate {job['id']}")
         h = header(checks)
-        require(h.get("COMMIT") == git(job, "rev-parse", "HEAD").stdout.strip(),
+        require(h.get("COMMIT") == git(job, "rev-parse", head(job)).stdout.strip(),
                 "checks.md was written for another commit; run the gate again")
         if stage == "review":
             require(h.get("GATE") == "PASS", "the gate didn't pass")
@@ -824,9 +921,20 @@ def remove_worktree(job):
     path = Path(job["worktree"])
     for offset in (0, 1):  # a dev server still running there holds files open
         proc.stop_port(port(job, offset))
-    run(["git", "worktree", "remove", "--force", str(path)], check=False)
-    if path.exists():
+    if not DOCKER:  # a clone is not the engine's worktree: it is only deleted
+        run(["git", "worktree", "remove", "--force", str(path)], check=False)
+    if path.exists() and os.name != "nt":  # the clone is agent-written: no handler that could chmod through a link
         shutil.rmtree(path, ignore_errors=True)
+    elif path.exists():  # binley: a clone's git objects are read-only files, which Windows will not delete as they are
+        def writable(func, name, _):
+            link = os.path.islink(name) or getattr(os.path, "isjunction", lambda _: False)(name)
+            try:
+                if not link:  # a link's target may be anything outside the clone: never chmod through it
+                    os.chmod(name, stat.S_IWRITE)
+                    func(name)
+            except OSError:
+                pass
+        shutil.rmtree(path, **({"onexc": writable} if sys.version_info >= (3, 12) else {"onerror": writable}))
     run(["git", "worktree", "prune"], check=False)
     run(["git", "branch", "-D", job["branch"]], check=False)
     shutil.rmtree(WORKTREES.parent / "caches" / "jobs" / job["id"], ignore_errors=True)  # docker mode's private cache
@@ -978,18 +1086,33 @@ def cmd_merge(job):
 
     for cycle in range(1, MERGE_CYCLES + 1):
         git(job, "fetch", "origin", BASE)
-        merged = git(job, "merge", "--no-edit", f"origin/{BASE}", check=False)
-        if merged.returncode != 0:
-            git(job, "merge", "--abort", check=False)
-            return fail(f"The branch conflicts with {BASE}:\n\n```\n{merged.stdout.strip()}\n```")
+        if DOCKER:  # merged in the job's clone, taken back like any other commit, and checked against the engine's
+            reviewed = git(job, "rev-parse", head(job)).stdout.strip()
+            code, said = sync_clone(job, merge=True)
+            if code != 0:
+                return fail(f"The branch conflicts with {BASE}:\n\n```\n{said}\n```")
+            try:
+                got = import_commits(job)
+            except Refused as e:
+                return fail(f"The commits from the job's working copy were refused after merging {BASE}, so nothing "
+                            f"was merged:\n\n```\n{e}\n```")
+            if not merged_faithfully(reviewed, git(job, "rev-parse", f"origin/{BASE}").stdout.strip(), got):
+                run(["git", "update-ref", f"refs/heads/{job['branch']}", reviewed])  # the clone's commit is not kept
+                return fail(f"The branch from the job's working copy is not the merge of {reviewed} and origin/{BASE} "
+                            f"that the engine expects, so nothing was merged. It is {got}.")
+        else:
+            merged = git(job, "merge", "--no-edit", f"origin/{BASE}", check=False)
+            if merged.returncode != 0:
+                git(job, "merge", "--abort", check=False)
+                return fail(f"The branch conflicts with {BASE}:\n\n```\n{merged.stdout.strip()}\n```")
         gate = subprocess.run([sys.executable, str(BIN / "gate"), job["id"], "--merge"], capture_output=True, text=True)
         if gate.returncode != 0:
             return fail(f"The gate failed after syncing with {BASE}. "
                         f"See round-{job['round']}/merge-checks.md.\n\n{gate.stdout.strip()}")
         gated = header(round_dir(job) / "merge-checks.md").get("COMMIT")  # GitHub merges this commit or nothing
-        head = git(job, "rev-parse", "HEAD").stdout.strip()
-        if not gated or gated != head:
-            return fail(f"The merge gate passed commit {gated or '(none recorded)'}, but the branch head is {head}, "
+        tip = git(job, "rev-parse", head(job)).stdout.strip()
+        if not gated or gated != tip:
+            return fail(f"The merge gate passed commit {gated or '(none recorded)'}, but the branch head is {tip}, "
                         "so nothing was merged.")
         try:
             git(job, "push", "origin", job["branch"])
@@ -1008,7 +1131,7 @@ def cmd_merge(job):
                     return fail("An always-stop rule applies, so nothing was merged:\n\n"
                                 + "\n".join(f"- {s}" for s in stops))
                 git(job, "fetch", "origin", BASE)
-                if git(job, "merge-base", "--is-ancestor", f"origin/{BASE}", "HEAD", check=False).returncode != 0:
+                if git(job, "merge-base", "--is-ancestor", f"origin/{BASE}", head(job), check=False).returncode != 0:
                     if cycle < MERGE_CYCLES:
                         continue
                     return fail(f"{BASE} kept moving during the merge: the branch was synced with it, gated and "
@@ -1308,6 +1431,9 @@ def cmd_merge_main(job, tries=3, pause=5):
             or job.get("conflict_sha") == head or job["round"] >= job["round_limit"]):
         return print(f"{job['id']}: nothing")
     git(job, "fetch", "origin", BASE)  # the builder merges origin/<base> and has no token to fetch it with
+    if DOCKER:
+        code, said = sync_clone(job)
+        require(code == 0, f"could not send origin/{BASE} to the job's working copy: {said}")
     d = job_dir(job["id"])
     k = len(list(d.glob("feedback-*.md"))) + 1
     (d / f"feedback-{k}.md").write_text(
@@ -1364,6 +1490,12 @@ def cmd_summary(args):
     print(f"total ${sum(j['cost_usd'] for j in jobs):.2f} (API-equivalent, factory agents only)")
 
 
+def refuse_bundle(job, e):
+    """The job goes to a person with the reason its commits were refused; the command still fails."""
+    cmd_stop(job, f"The commits from the job's working copy were refused, so nothing was taken from it:\n\n```\n{e}\n```")
+    sys.exit(1)
+
+
 def main(argv):
     if not argv or argv[0] in {"-h", "--help"}:
         print(__doc__.strip())
@@ -1375,7 +1507,11 @@ def main(argv):
         elif cmd == "create" and len(args) == 1 and args[0].isdigit():
             cmd_create(args[0])
         elif cmd == "advance" and len(args) == 2:
-            job = advance(sync(resolve(args[0])), args[1])
+            job = sync(resolve(args[0]))
+            try:
+                job = advance(job, args[1])
+            except BundleRefused as e:
+                refuse_bundle(job, e)
             save(sync(job))
             print(f"{job['id']}: {job['stage']} (round {job['round']})")
         elif cmd == "merge" and len(args) == 1:
@@ -1401,6 +1537,13 @@ def main(argv):
             save(job)
             reviews = " ".join(f"{k}:{v}" for k, v in job["reviews"].items())
             print(f"{job['id']}: {job['stage']} round {job['round']} gate {job['gate'] or '-'} {reviews}".rstrip())
+        elif cmd == "import" and len(args) == 1:
+            require(DOCKER, "job import is for runner docker, where each job has its own clone")
+            job = sync(resolve(args[0]))
+            try:
+                print(f"{job['id']}: imported {import_commits(job)}")
+            except BundleRefused as e:
+                refuse_bundle(job, e)
         elif cmd == "summary":
             cmd_summary(args)
         elif cmd == "serve" and len(args) == 1:
