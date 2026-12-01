@@ -29,7 +29,9 @@ services:
     pids_limit: 4096
     mem_limit: ${FACTORY_MEMORY:-8g}
     shm_size: 1g
-    tmpfs: ["/tmp:exec,mode=1777"]
+    # An empty /etc/claude-code that nobody can write to hides the image's managed settings, which are for job
+    # containers: their sandbox cannot start under control's seccomp profile, so local mode's stages would fail.
+    tmpfs: ["/tmp:exec,mode=1777", "/etc/claude-code:mode=0755"]
     volumes:
       - home:/home/factory
       - work:/home/factory/factory-home/work # clones, worktrees, job records; the launcher mounts parts of it into job containers

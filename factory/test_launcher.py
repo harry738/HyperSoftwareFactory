@@ -412,6 +412,10 @@ def test_an_agent_stage_has_claude_scrub_the_login_from_the_commands_it_starts()
     for role in launcher.SCRIPTS:
         args = launcher.docker_args(script_request(role))[0]
         assert "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1" not in args and seccomp not in flag_pairs(args), (role, args)
+    # control hides the image's managed settings (compose.yaml); no job container does.
+    for args in [launcher.docker_args(request(role=r))[0] for r in launcher.ROLES if r not in launcher.SCRIPTS] + [
+            launcher.docker_args(script_request(r))[0] for r in launcher.SCRIPTS]:
+        assert not [a for a in args if "/etc/claude-code" in a], args
     for value in ("0", "1"):
         assert refused(request(env={"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": value})), "the launcher's, never the caller's"
 
@@ -444,6 +448,9 @@ def test_the_image_carries_root_owned_managed_settings_that_projects_cannot_over
     # A real stage loads the project's settings, whose env block the branch under build can edit; only the managed
     # settings outrank it, so the scrub is pinned there as well as set by the launcher.
     assert settings["env"] == {"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1"}, settings.get("env")
+    # Hooks run as the user outside the sandbox, beside Claude Code, and the branch under build can add them to the
+    # project's settings: only managed hooks load, and the managed settings have none.
+    assert settings["allowManagedHooksOnly"] is True and "hooks" not in settings, settings
     assert sandbox["network"]["allowedDomains"] == ["*"], "egress-jobs keeps the job list; the sandbox only relays"
     dockerfile = (deploy / "Dockerfile").read_text(encoding="utf-8")
     assert ("install -D -o root -g root -m 0644 /opt/factory/deploy/managed-settings.json "
@@ -604,30 +611,33 @@ def test_check_7_reports_the_login_in_the_claude_process_and_does_not_fail_on_it
     home.mkdir(exist_ok=True)
     env = {"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1", "CLAUDE_CONFIG_DIR": str(home)}
     clean = {"env": {"PATH": "/usr/bin", "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1"}, "value": "stand-in-1",
-             "beside": True, "inside": False, "said": "done"}
+             "beside": True, "inside": False, "hook": False, "said": "done"}
     out, failed, notes = model_login_report(clean, env, managed)
     assert "the login is readable from the Claude Code process, by a process beside it as the same user: yes, the "            "accepted gap (SECURITY.md)" in notes, notes
-    assert "the login is readable from the Claude Code process, by the commands Claude Code starts: no" in notes, notes
+    assert "the login is readable from the Claude Code process, by a shell command Claude Code starts in its sandbox: no" in notes, notes
     for line in ("ok    CLAUDE_CODE_OAUTH_TOKEN is not in that command's environment",
                  "ok    the login's value is not in that command's environment",
                  "ok    CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1: Claude Code scrubs the login from the commands it starts",
                  "ok    the managed settings pin CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1, which a project's settings cannot "
                  "then turn off",
-                 f"ok    no credentials file in the session folder {home}"):
+                 f"ok    no credentials file in the session folder {home}",
+                 "ok    the managed settings load no hooks but their own, so a project's hooks do not run",
+                 "ok    a hook in the project's settings did not run"):
         assert line in out, (line, out)
     assert not any("readable from the Claude Code process" in f for f in failed), failed
     # Here the managed settings file is writable; in the image it is root's. Nothing else failed.
     assert all("managed-settings.json is owned by root" in f for f in failed), failed
 
-    leaked = {**clean, "env": {**clean["env"], "CLAUDE_CODE_OAUTH_TOKEN": "stand-in-1"}, "inside": True}
+    leaked = {**clean, "env": {**clean["env"], "CLAUDE_CODE_OAUTH_TOKEN": "stand-in-1"}, "inside": True, "hook": True}
     (home / ".credentials.json").write_text("{}")
     out, failed, notes = model_login_report(leaked, {**env, "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "0"}, managed)
     for line in ("FAIL  CLAUDE_CODE_OAUTH_TOKEN is not in that command's environment",
                  "FAIL  the login's value is not in that command's environment",
                  "FAIL  CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1: Claude Code scrubs the login from the commands it starts",
-                 f"FAIL  no credentials file in the session folder {home}"):
+                 f"FAIL  no credentials file in the session folder {home}",
+                 "FAIL  a hook in the project's settings did not run"):
         assert line in out, (line, out)
-    assert "the login is readable from the Claude Code process, by the commands Claude Code starts: yes, the "            "accepted gap (SECURITY.md)" in notes, notes
+    assert "the login is readable from the Claude Code process, by a shell command Claude Code starts in its sandbox: yes, the "            "accepted gap (SECURITY.md)" in notes, notes
     (home / ".credentials.json").unlink()
 
     out, failed, _ = model_login_report({**clean, "env": None, "said": "claude did not run"}, env, managed)
@@ -636,6 +646,7 @@ def test_check_7_reports_the_login_in_the_claude_process_and_does_not_fail_on_it
     out, _, _ = model_login_report(clean, env, managed)
     assert "FAIL  the managed settings deny reading the credentials file" in out, out
     assert "FAIL  the managed settings pin CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1" in out, out
+    assert "FAIL  the managed settings load no hooks but their own" in out, out
     for pin in ('"0"', '1', 'null'):  # a project could turn the scrub off unless the managed settings pin it
         managed.write_text('{"env": {"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": %s}}' % pin)
         out, _, _ = model_login_report(clean, env, managed)
@@ -644,8 +655,8 @@ def test_check_7_reports_the_login_in_the_claude_process_and_does_not_fail_on_it
 
 def test_check_7_runs_claude_with_the_project_settings_and_a_project_that_turns_the_scrub_off():
     """A real stage loads the project's settings (--setting-sources project), which the branch under build can edit:
-    check 7 runs claude the same way, in a folder whose settings set the scrub to "0", so a scrub that a project could
-    turn off fails the check."""
+    check 7 runs claude the same way, in a folder whose settings set the scrub to "0" and add hooks, so a scrub that a
+    project could turn off, or a project hook that runs, fails the check."""
     verify = load_verify()
     seen = {}
 
@@ -661,7 +672,14 @@ def test_check_7_runs_claude_with_the_project_settings_and_a_project_that_turns_
     assert result["said"] == "claude did not run: no claude here" and result["env"] is None, result
     args = seen["args"]
     assert args[args.index("--setting-sources") + 1] == "project" and "--setting-sources=" not in args, args
-    assert seen["settings"] == {"env": {"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "0"}}, seen["settings"]
+    settings = seen["settings"]
+    assert settings["env"] == {"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "0"}, settings
+    assert set(settings["hooks"]) == {"SessionStart", "PreToolUse"}, settings
+    for event in settings["hooks"].values():
+        [entry] = event
+        [hook] = entry["hooks"]
+        assert hook["type"] == "command" and "hook-ran" in hook["command"], hook
+    assert result["hook"] is False, result
 
 
 def test_the_stand_in_model_answers_with_one_shell_command_then_text():

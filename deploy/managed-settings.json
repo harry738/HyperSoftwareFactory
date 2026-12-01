@@ -1,5 +1,6 @@
 {
   "env": {"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1"},
+  "allowManagedHooksOnly": true,
   "permissions": {
     "deny": [
       "Read(//home/factory/.claude/.credentials.json)",

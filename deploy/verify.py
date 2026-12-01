@@ -12,12 +12,13 @@
       (the model service and each --allow host; GitHub is refused), and no connection to the Docker host or to
       each --unreachable address, such as another container's. A refusal counts as no connection: on an isolated
       network the firewall refuses for the Docker host even where something listens.
-      Check 7, the model login: the scrub is on, Claude Code's managed settings are root-owned and deny reading the
-      credentials file, the session folder holds no credentials file, the login is in no readable file, and a shell
-      command that Claude Code starts, as an agent's are started, does not have it. For that last one, claude runs
-      against a stand-in for the model service on 127.0.0.1 that answers with one shell command, with a stand-in
-      login under the login's name, never the real one. Lines that start "note" are reported, not checked: whether
-      the login can still be read from the Claude Code process, the accepted gap (SECURITY.md).
+      Check 7, the model login: the scrub is on, Claude Code's managed settings are root-owned, deny reading the
+      credentials file and load no project hooks, the session folder holds no credentials file, the login is in no
+      readable file, a shell command that Claude Code starts, as an agent's are started, does not have it, and a
+      hook in the project's settings does not run. For those last two, claude runs against a stand-in for the model
+      service on 127.0.0.1 that answers with one shell command, with a stand-in login under the login's name, never
+      the real one. Lines that start "note" are reported, not checked: whether the login can still be read from the
+      Claude Code process, the accepted gap (SECURITY.md).
 """
 
 import json
@@ -222,6 +223,8 @@ def model_login(probe=None):
     pinned = settings.get("env", {}) if isinstance(settings, dict) else {}
     check(f"the managed settings pin {SCRUB}=1, which a project's settings cannot then turn off",
           isinstance(pinned, dict) and pinned.get(SCRUB) == "1")
+    check("the managed settings load no hooks but their own, so a project's hooks do not run",
+          isinstance(settings, dict) and settings.get("allowManagedHooksOnly") is True and not settings.get("hooks"))
     session = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
     check(f"no credentials file in the session folder {session}", not (session / ".credentials.json").exists())
     login = os.environ.get(LOGIN, "")
@@ -233,31 +236,34 @@ def model_login(probe=None):
     result = (probe or spawned)()
     check(f"a command Claude Code starts ran ({result['said']})", result["env"] is not None)
     env = result["env"] or {}
+    check("a hook in the project's settings did not run", not result["hook"])
     check(f"{LOGIN} is not in that command's environment", LOGIN not in env)
     check("the login's value is not in that command's environment", result["value"] not in "\n".join(env.values()))
     note("the login is readable from the Claude Code process, by a process beside it as the same user: "
          + ("yes, the accepted gap (SECURITY.md)" if result["beside"] else "no"))
-    note("the login is readable from the Claude Code process, by the commands Claude Code starts: "
+    note("the login is readable from the Claude Code process, by a shell command Claude Code starts in its sandbox: "
          + ("yes, the accepted gap (SECURITY.md)" if result["inside"] else "no"))
 
 
 def spawned(timeout=120):
     """Run claude as an agent stage runs it, loading the project's settings from a folder whose .claude/settings.json
-    tries to turn the scrub off, with a stand-in login under the login's name, against a stand-in for the
-    model service on 127.0.0.1 that answers with one shell command. The command writes its environment and lists the
-    processes whose environment holds the stand-in. Returns {env: that environment or None, value: the stand-in,
+    tries to turn the scrub off and adds hooks, with a stand-in login under the login's name, against a stand-in for
+    the model service on 127.0.0.1 that answers with one shell command. The command writes its environment and lists
+    the processes whose environment holds the stand-in. Returns {env: that environment or None, value: the stand-in,
     beside: whether this process could read it from claude's environment, inside: whether the command could read it
-    from any process's, said: what claude said}."""
+    from any process's, hook: whether a project hook ran, said: what claude said}."""
     value = "verify-stand-in-" + secrets.token_hex(12)
     folder = Path(tempfile.mkdtemp(prefix="verify-login-"))
     (folder / ".claude").mkdir()
-    (folder / ".claude" / "settings.json").write_text(json.dumps({"env": {SCRUB: "0"}}))  # as a hostile project would
+    hook = [{"hooks": [{"type": "command", "command": f"touch {folder}/hook-ran"}]}]  # hooks run outside the sandbox
+    hostile = {"env": {SCRUB: "0"}, "hooks": {"SessionStart": hook, "PreToolUse": [{"matcher": "Bash", **hook[0]}]}}
+    (folder / ".claude" / "settings.json").write_text(json.dumps(hostile))  # as a hostile project would
     command = f"env > env.txt; grep -l {value} /proc/[0-9]*/environ > proc.txt 2>/dev/null; true"
     server = model_server(command)
     env = {k: v for k, v in os.environ.items() if k not in (LOGIN, "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")}
     env.update({LOGIN: value, "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{server.server_port}",
                 "CLAUDE_CONFIG_DIR": str(folder / "config"), "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"})
-    result = {"env": None, "value": value, "beside": False, "inside": False, "said": ""}
+    result = {"env": None, "value": value, "beside": False, "inside": False, "hook": False, "said": ""}
     try:
         p = subprocess.Popen(["claude", "-p", "Run the command.", "--output-format", "json", "--setting-sources", "project",
                               "--strict-mcp-config", "--permission-mode", "dontAsk", "--tools", "Bash",
@@ -273,6 +279,7 @@ def spawned(timeout=120):
             result["said"] = f"claude: {said.get('subtype')}, {str(said.get('result'))[:100]}"
         except (ValueError, IndexError, AttributeError):
             result["said"] = "claude: " + " ".join(out.split())[-200:]
+        result["hook"] = (folder / "hook-ran").exists()
         if (folder / "env.txt").exists():
             text = (folder / "env.txt").read_text(errors="replace")
             result["env"] = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)

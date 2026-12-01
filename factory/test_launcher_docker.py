@@ -398,6 +398,7 @@ def control():
                  "ok    CLAUDE_CODE_OAUTH_TOKEN is not in that command's environment",
                  "ok    the login's value is not in that command's environment",
                  "ok    no credentials file in the session folder /home/factory/.claude",
+                 "ok    a hook in the project's settings did not run",
                  "note  the login is readable from the Claude Code process, by a process beside it as the same user: "):
         assert line in out, (line, out)
     assert re.search(r"ok    the login is in no readable file \((\d{2,}) read\)", out), out
