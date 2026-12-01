@@ -200,17 +200,31 @@ def test_the_gate_cache_off_values_reach_the_checks_container():
     before = json.loads((t.CONF / "config.json").read_text())
     t.config(gate_env={"MY_CACHE": "off"})
     (t.HOME / "config.json").write_text('{"runner": "docker"}')
-    try:
+    setup = (t.CONF / "setup.sh").read_text()
+
+    def gate():
+        for f in (t.TMP / "launches").glob("*.json"):
+            f.unlink()
         res = subprocess.run([sys.executable, str(BIN / "gate"), t.job(1)["id"]], capture_output=True, text=True,
                              env=t.env(FACTORY_PROJECT="demo", PYTHONPATH=str(hook),
                                        FACTORY_LAUNCHER=str(t.TMP / "no-such.sock")))
         made = [json.loads(f.read_text()) for f in sorted((t.TMP / "launches").glob("*.json"))]
         assert made, res.stdout + res.stderr
-        for r in made:  # the first run and the gate's retry, both through the launcher's client
+        return made
+
+    try:
+        # The gate's setup.sh runs first, on its clean checkout, with no values; with no launcher it fails, and the
+        # gate does not run checks.sh.
+        made = gate()
+        assert [(r["role"], r["args"][2:5]) for r in made] == [("setup", ["launch", "setup-gate", t.job(1)["id"]])], made
+        assert json.loads(made[0]["args"][5]) == ["env", "bash", "/job/setup.sh"], made
+        (t.CONF / "setup.sh").unlink()
+        for r in gate():  # the first run and the gate's retry, both through the launcher's client
             assert r["role"] == "checks" and r["args"][2:5] == ["launch", "checks", t.job(1)["id"]], r
             assert json.loads(r["args"][5]) == ["env", "FACTORY_GATE=1", "TURBO_FORCE=true", "NX_SKIP_NX_CACHE=true",
                                                 "MY_CACHE=off", "bash", "/job/checks.sh"], r
     finally:
+        (t.CONF / "setup.sh").write_text(setup)
         (t.HOME / "config.json").unlink()
         (t.CONF / "config.json").write_text(json.dumps(before))
 

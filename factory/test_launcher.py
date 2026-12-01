@@ -184,17 +184,33 @@ def test_only_a_setup_on_the_base_commit_writes_the_trusted_cache():
         "/job": ("project-alpha/runs/007-add-a-page/setup-base/in", True),
         "/cache": ("project-alpha/caches/trusted", False),
     }, mounts(args)
+    for role in launcher.ROLES:
+        found = mounts(launcher.docker_args(script_request(role))[0])
+        writable = {sub for sub, ro in found.values() if not ro}
+        assert ("project-alpha/caches/trusted" in writable) == (role == "setup-base"), (role, found)
+
+
+def test_the_gates_setup_and_checks_get_the_clean_checkout_not_the_working_copy():
+    """The gate's setup.sh and checks.sh run on the clean checkout the gate made, never the job's working copy. Its
+    setup writes a throwaway copy of the trusted cache; its checks read the trusted cache itself, read-only."""
+    args, _ = launcher.docker_args(script_request("setup-gate"))
+    assert mounts(args) == {
+        "/work": ("project-alpha/runs/007-add-a-page/gate/work", False),
+        "/out": ("project-alpha/runs/007-add-a-page/setup-gate/out", False),
+        "/job": ("project-alpha/runs/007-add-a-page/setup-gate/in", True),
+        "/cache": ("project-alpha/caches/gate/007-add-a-page", False),
+    }, mounts(args)
     args, _ = launcher.docker_args(script_request("checks"))
     assert mounts(args) == {
-        "/work": ("project-alpha/worktrees/007-add-a-page", False),
+        "/work": ("project-alpha/runs/007-add-a-page/gate/work", False),
         "/out": ("project-alpha/runs/007-add-a-page/checks/out", False),
         "/job": ("project-alpha/runs/007-add-a-page/checks/in", True),
         "/cache": ("project-alpha/caches/trusted", True),
     }, mounts(args)
     for role in launcher.ROLES:
         found = mounts(launcher.docker_args(script_request(role))[0])
-        writable = {sub for sub, ro in found.values() if not ro}
-        assert ("project-alpha/caches/trusted" in writable) == (role == "setup-base"), (role, found)
+        gate = found.get("/work", ("", True))[0].endswith("/gate/work")
+        assert gate == (role in ("setup-gate", "checks")), (role, found)
 
 
 def test_the_git_runs_get_the_clone_their_folders_and_no_cache_or_session():
@@ -297,6 +313,15 @@ def test_a_script_run_gets_only_its_script_and_the_values_it_is_given():
         assert (first / "planted.tgz").exists(), "the builder keeps what the job wrote"
         proc.script_run("setup", "001-x", conf / "checks.sh")
         assert sorted(p.name for p in first.iterdir()) == ["pkg.tgz"] and (first / "pkg.tgz").read_text() == "trusted",             "a job's setup always starts from the trusted cache"
+        # The gate's setup gets a fresh copy of the trusted cache, never what the job's setup or builder wrote.
+        (first / "planted.tgz").write_text("planted")
+        proc.script_run("setup-gate", "001-x", conf / "checks.sh")
+        gate = work / "caches" / "gate" / "001-x"
+        assert sorted(p.name for p in gate.iterdir()) == ["pkg.tgz"] and (gate / "pkg.tgz").read_text() == "trusted"
+        (gate / "pkg.tgz").write_text("written by the gate's setup")
+        proc.script_run("setup-gate", "001-x", conf / "checks.sh")
+        assert (gate / "pkg.tgz").read_text() == "trusted", "each gate run starts from the trusted cache again"
+        assert (work / "caches" / "trusted" / "pkg.tgz").read_text() == "trusted"
     finally:
         del os.environ["FACTORY_HOME"], os.environ["FACTORY_PROJECT"]
 
@@ -319,6 +344,10 @@ def test_docker_mode_sends_checks_and_setup_to_the_launcher_with_their_values():
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         p.communicate()
         assert p.args[3] == "setup-base", p.args
+        p = proc.run_command("setup", "001-x", ["bash", (conf / "checks.sh").as_posix()], str(TMP), stage="setup-gate",
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p.communicate()
+        assert p.args[3] == "setup-gate", p.args
         for role, stage in (("setup", "checks"), ("checks", "setup-base"), ("setup", "builder")):
             res = subprocess.run([sys.executable, "-c", f"import proc; proc.run_command({role!r}, '001-x', "
                                   f"['true'], '.', stage={stage!r})"], capture_output=True, text=True,
@@ -355,7 +384,7 @@ def test_a_script_run_never_gets_the_model_login():
     # The engine's own environment holds the login; the client leaves it out of every script run's request.
     os.environ.update(CLAUDE_CODE_OAUTH_TOKEN="login-123", BASH_MAX_TIMEOUT_MS="1000", FACTORY_PROJECT="project-alpha")
     try:
-        for stage in ("setup", "setup-base", "checks"):
+        for stage in ("setup", "setup-base", "setup-gate", "checks"):
             req = proc.launch_request(stage, "001-x", ["env", "bash", "/job/setup.sh"])
             assert req["env"] == {}, (stage, req)
             launcher.docker_args(req)

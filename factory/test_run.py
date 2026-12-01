@@ -920,10 +920,11 @@ def test_a_head_that_moved_after_the_gate_is_not_merged():
 
 
 def run_with_checks_that_fail_once(n, **changes):
-    """Run issue n with a checks.sh whose first gate run in the job's worktree fails and every later one passes."""
+    """Run issue n with a checks.sh whose first gate run for the job's branch fails and every later one passes. The
+    mark is kept by branch, outside the checkout: in docker mode each gate run gets a fresh clean checkout."""
     checks = (CONF / "checks.sh").read_text()
     (CONF / "checks.sh").write_text('#!/usr/bin/env bash\ntest -f feature.txt || exit 1\n'
-                                    'once="$(git rev-parse --absolute-git-dir)/failed-once"\n'
+                                    f'once="{TMP.as_posix()}/failed-once-$(git rev-parse --abbrev-ref HEAD | tr / -)"\n'
                                     'if [ "$FACTORY_GATE" = 1 ] && [ ! -e "$once" ]; then touch "$once"; echo flaked; exit 3; fi\n'
                                     'echo steady\n')
     before = config()

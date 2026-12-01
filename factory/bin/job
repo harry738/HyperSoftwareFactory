@@ -48,7 +48,6 @@ import os
 import re
 import shlex
 import shutil
-import stat
 import subprocess
 import sys
 import tarfile
@@ -923,21 +922,12 @@ def remove_worktree(job):
         proc.stop_port(port(job, offset))
     if not DOCKER:  # a clone is not the engine's worktree: it is only deleted
         run(["git", "worktree", "remove", "--force", str(path)], check=False)
-    if path.exists() and os.name != "nt":  # the clone is agent-written: no handler that could chmod through a link
-        shutil.rmtree(path, ignore_errors=True)
-    elif path.exists():  # binley: a clone's git objects are read-only files, which Windows will not delete as they are
-        def writable(func, name, _):
-            link = os.path.islink(name) or getattr(os.path, "isjunction", lambda _: False)(name)
-            try:
-                if not link:  # a link's target may be anything outside the clone: never chmod through it
-                    os.chmod(name, stat.S_IWRITE)
-                    func(name)
-            except OSError:
-                pass
-        shutil.rmtree(path, **({"onexc": writable} if sys.version_info >= (3, 12) else {"onerror": writable}))
+    proc.remove_tree(path)  # the clone is agent-written: never through a link in it
     run(["git", "worktree", "prune"], check=False)
     run(["git", "branch", "-D", job["branch"]], check=False)
     shutil.rmtree(WORKTREES.parent / "caches" / "jobs" / job["id"], ignore_errors=True)  # docker mode's private cache
+    proc.remove_tree(WORKTREES.parent / "runs" / job["id"] / "gate")  # the gate's clean checkout, if a gate was killed
+    shutil.rmtree(WORKTREES.parent / "caches" / "gate" / job["id"], ignore_errors=True)
     if path.exists():
         print(f"job: warning: couldn't delete {path}; delete it by hand", file=sys.stderr)
 
