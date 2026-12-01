@@ -1,0 +1,20 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(//home/factory/.claude/.credentials.json)",
+      "Edit(//home/factory/.claude/.credentials.json)",
+      "Read(//home/factory/.config/gh/**)"
+    ],
+    "disableBypassPermissionsMode": "disable"
+  },
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "allowUnsandboxedCommands": false,
+    "network": {"allowedDomains": ["*"]},
+    "filesystem": {
+      "allowWrite": ["/out", "/cache"],
+      "denyRead": ["/home/factory/.claude/.credentials.json", "/home/factory/.config/gh"]
+    }
+  }
+}

@@ -173,6 +173,35 @@ def test_a_failing_isolation_check_stops_the_run_before_any_stage():
         t.gh_state(lambda s: s["issues"][2].update(labels=[]))
 
 
+# A passing isolation check that reports the accepted gap: the run records the notes and goes on to the job's stages.
+NOTED_CHECK = FAILING_CHECK.replace(
+    """print('FAIL  no Docker socket'); raise SystemExit(1)""",
+    """print('ok    no Docker socket'); print('-- reported, not checked'); """
+    """print('note  the login is readable from the Claude Code process: yes, the accepted gap')""")
+
+
+def test_the_run_records_what_the_isolation_check_reports_and_goes_on():
+    hook = t.TMP / "hook-noted-check"
+    hook.mkdir()
+    (hook / "sitecustomize.py").write_text(NOTED_CHECK)
+    t.label(3)
+    (t.HOME / "config.json").write_text('{"runner": "docker"}')
+    try:
+        res = t.factory("run", "demo", PYTHONPATH=str(hook), FACTORY_LAUNCHER=str(t.TMP / "no-such.sock"))
+        out = res.stdout + res.stderr
+        assert "passed its checks" in out, out
+        assert "isolation: note: the login is readable from the Claude Code process: yes, the accepted gap" in out, out
+        made = [j for j in t.JOBS.glob("*/job.json") if json.loads(j.read_text())["issue"] == 3]
+        assert len(made) == 1, made
+        record = (made[0].parent / "isolation.md").read_text()
+        assert "- the login is readable from the Claude Code process: yes, the accepted gap" in record, record
+        inputs = t.HOME / "work" / "demo" / "runs" / made[0].parent.name / "intake" / "in"
+        assert inputs.is_dir() and not (inputs / "isolation.md").exists(), "an engine record, never a stage's input"
+    finally:
+        (t.HOME / "config.json").unlink()
+        t.gh_state(lambda s: s["issues"][2].update(labels=[]))
+
+
 # Docker mode without Docker: each run_command call is recorded with the command it sent to the launcher's client.
 RECORD_LAUNCH = r'''
 import importlib.util, json, os, sys, time

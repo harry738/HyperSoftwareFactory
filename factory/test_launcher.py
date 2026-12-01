@@ -94,7 +94,7 @@ def test_a_job_container_joins_the_job_network_and_reaches_out_only_through_its_
     proxy = "http://egress-jobs:3128"
     assert fixed == {"HTTPS_PROXY": proxy, "HTTP_PROXY": proxy, "https_proxy": proxy, "http_proxy": proxy,
                      "NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1",
-                     "NODE_USE_ENV_PROXY": "1"}, fixed
+                     "NODE_USE_ENV_PROXY": "1", "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1"}, fixed
     assert set(values) == {"BASH_MAX_TIMEOUT_MS"}, "the proxy values are the launcher's, not the caller's"
     for name in ("HTTPS_PROXY", "NO_PROXY", "http_proxy"):
         assert refused(request(env={name: "http://elsewhere:3128"})), name
@@ -258,7 +258,7 @@ def test_cache_settings_point_into_the_cache_only_where_one_is_mounted():
         args, _ = launcher.docker_args(script_request(role))
         flags = args[:args.index("factory-image:test")]
         fixed = dict(flags[i + 1].split("=", 1) for i, a in enumerate(flags) if a == "-e" and "=" in flags[i + 1])
-        cache = {k: v for k, v in fixed.items() if k not in launcher.PROXY_ENV}
+        cache = {k: v for k, v in fixed.items() if k not in {*launcher.PROXY_ENV, *launcher.SCRUB_ENV}}
         if "/cache" in mounts(args):
             assert cache == {"XDG_CACHE_HOME": "/cache", "npm_config_cache": "/cache/npm"}, (role, cache)
         else:
@@ -371,7 +371,7 @@ def test_only_allowed_environment_names_reach_the_container():
     assert "login-123" not in " ".join(seen["argv"]), "a value goes in the environment, never on the command line"
     names = [seen["argv"][i + 1] for i, a in enumerate(seen["argv"]) if a == "-e"]
     assert sorted(n for n in names if "=" not in n) == sorted(values), names
-    assert {n.split("=", 1)[0] for n in names if "=" in n} == {*launcher.PROXY_ENV, *launcher.CACHE_ENV},         "only the launcher's own values"
+    assert {n.split("=", 1)[0] for n in names if "=" in n} == {*launcher.PROXY_ENV, *launcher.CACHE_ENV, *launcher.SCRUB_ENV},         "only the launcher's own values"
 
 
 def test_a_script_run_never_gets_the_model_login():
@@ -393,6 +393,61 @@ def test_a_script_run_never_gets_the_model_login():
     finally:
         for k in ("CLAUDE_CODE_OAUTH_TOKEN", "BASH_MAX_TIMEOUT_MS", "FACTORY_PROJECT"):
             del os.environ[k]
+
+
+def flag_pairs(args):
+    flags = args[:args.index("factory-image:test")]
+    return [flags[i:i + 2] for i in range(len(flags) - 1)]
+
+
+def test_an_agent_stage_has_claude_scrub_the_login_from_the_commands_it_starts():
+    """The login reaches an agent stage in its environment only. With the scrub on, Claude Code leaves it out of the
+    shell commands, hooks and MCP servers it starts; the scrub needs Claude Code's bubblewrap sandbox, and that needs
+    the job seccomp profile. setup.sh, checks.sh and the git runs get no login and no claude, so neither."""
+    seccomp = ["--security-opt", f"seccomp={launcher.SECCOMP}"]
+    assert Path(launcher.SECCOMP).is_file(), launcher.SECCOMP
+    for role in ("builder", "reviewer-code", "intake", "spec-writer", "approver"):
+        pairs = flag_pairs(launcher.docker_args(request(role=role))[0])
+        assert ["-e", "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1"] in pairs and seccomp in pairs, (role, pairs)
+    for role in launcher.SCRIPTS:
+        args = launcher.docker_args(script_request(role))[0]
+        assert "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1" not in args and seccomp not in flag_pairs(args), (role, args)
+    for value in ("0", "1"):
+        assert refused(request(env={"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": value})), "the launcher's, never the caller's"
+
+
+def test_the_job_seccomp_profile_is_dockers_default_plus_what_the_sandbox_needs():
+    profile = json.loads(Path(launcher.SECCOMP).read_text(encoding="utf-8"))
+    assert profile["defaultAction"] == "SCMP_ACT_ERRNO", "anything not listed is refused"
+    *default, extra = profile["syscalls"]
+    assert sorted(extra["names"]) == ["clone", "mount", "pivot_root", "umount2", "unshare"], extra
+    assert extra["action"] == "SCMP_ACT_ALLOW" and not {"args", "includes", "excludes"} & set(extra), extra
+    # Docker's default keeps these for a capability, such as CAP_SYS_ADMIN, that no job container has; the sandbox
+    # does not need them.
+    for name in ("bpf", "setns", "perf_event_open", "open_tree", "move_mount", "fsopen", "syslog"):
+        rules = [r for r in default if name in r["names"] and r["action"] == "SCMP_ACT_ALLOW"]
+        assert rules and all(r.get("includes", {}).get("caps") for r in rules), (name, rules)
+    assert not [r for r in default if "pivot_root" in r["names"]], "pivot_root only in the sandbox's rule"
+
+
+def test_the_image_carries_root_owned_managed_settings_that_projects_cannot_override():
+    deploy = BIN.parents[1] / "deploy"
+    settings = json.loads((deploy / "managed-settings.json").read_text(encoding="utf-8"))
+    deny = settings["permissions"]["deny"]
+    for rule in ("Read(//home/factory/.claude/.credentials.json)", "Edit(//home/factory/.claude/.credentials.json)",
+                 "Read(//home/factory/.config/gh/**)"):
+        assert rule in deny, (rule, deny)
+    sandbox = settings["sandbox"]
+    assert sandbox["enabled"] is True and sandbox["failIfUnavailable"] is True, sandbox
+    assert sandbox["allowUnsandboxedCommands"] is False, "no command may leave the sandbox"
+    assert "/home/factory/.claude/.credentials.json" in sandbox["filesystem"]["denyRead"], sandbox
+    assert sandbox["network"]["allowedDomains"] == ["*"], "egress-jobs keeps the job list; the sandbox only relays"
+    dockerfile = (deploy / "Dockerfile").read_text(encoding="utf-8")
+    assert ("install -D -o root -g root -m 0644 /opt/factory/deploy/managed-settings.json "
+            "/etc/claude-code/managed-settings.json") in dockerfile, "root-owned, readable, not writable by the factory user"
+    assert "bubblewrap" in dockerfile and "socat" in dockerfile, "the sandbox's own tools"
+    ignore = (deploy / "Dockerfile.dockerignore").read_text(encoding="utf-8").split()
+    assert "!deploy/managed-settings.json" in ignore and "!deploy/job-seccomp.json" in ignore, ignore
 
 
 def test_docker_gets_the_arguments_the_builder_made_and_a_name_to_kill():
@@ -519,6 +574,89 @@ def test_verify_counts_a_tree_of_empty_folders_as_not_visible():
     (home / "work" / "empty" / "job.json").write_text("{}")
     assert verify.visible(home), "a file deep inside"
     assert verify.visible(home / "work" / "empty" / "job.json")
+
+
+def model_login_report(probe, env, managed):
+    """verify.py's check 7 with `probe` for the claude run: (its output, the checks that failed, the notes)."""
+    import contextlib
+    import io
+    verify = load_verify()
+    verify.MANAGED = managed
+    saved = dict(os.environ)
+    os.environ.update(env)
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            verify.model_login(probe=lambda: probe)
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+    return out.getvalue(), verify.failed, verify.notes
+
+
+def test_check_7_reports_the_login_in_the_claude_process_and_does_not_fail_on_it():
+    managed = TMP / "managed-settings.json"
+    managed.write_text((BIN.parents[1] / "deploy" / "managed-settings.json").read_text(encoding="utf-8"))
+    home = TMP / "claude-session"
+    home.mkdir(exist_ok=True)
+    env = {"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1", "CLAUDE_CONFIG_DIR": str(home)}
+    clean = {"env": {"PATH": "/usr/bin", "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1"}, "value": "stand-in-1",
+             "beside": True, "inside": False, "said": "done"}
+    out, failed, notes = model_login_report(clean, env, managed)
+    assert "the login is readable from the Claude Code process, by a process beside it as the same user: yes, the "            "accepted gap (SECURITY.md)" in notes, notes
+    assert "the login is readable from the Claude Code process, by the commands Claude Code starts: no" in notes, notes
+    for line in ("ok    CLAUDE_CODE_OAUTH_TOKEN is not in that command's environment",
+                 "ok    the login's value is not in that command's environment",
+                 "ok    CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1: Claude Code scrubs the login from the commands it starts",
+                 f"ok    no credentials file in the session folder {home}"):
+        assert line in out, (line, out)
+    assert not any("readable from the Claude Code process" in f for f in failed), failed
+    # Here the managed settings file is writable; in the image it is root's. Nothing else failed.
+    assert all("managed-settings.json is owned by root" in f for f in failed), failed
+
+    leaked = {**clean, "env": {**clean["env"], "CLAUDE_CODE_OAUTH_TOKEN": "stand-in-1"}, "inside": True}
+    (home / ".credentials.json").write_text("{}")
+    out, failed, notes = model_login_report(leaked, {**env, "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "0"}, managed)
+    for line in ("FAIL  CLAUDE_CODE_OAUTH_TOKEN is not in that command's environment",
+                 "FAIL  the login's value is not in that command's environment",
+                 "FAIL  CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1: Claude Code scrubs the login from the commands it starts",
+                 f"FAIL  no credentials file in the session folder {home}"):
+        assert line in out, (line, out)
+    assert "the login is readable from the Claude Code process, by the commands Claude Code starts: yes, the "            "accepted gap (SECURITY.md)" in notes, notes
+    (home / ".credentials.json").unlink()
+
+    out, failed, _ = model_login_report({**clean, "env": None, "said": "claude did not run"}, env, managed)
+    assert "FAIL  a command Claude Code starts ran (claude did not run)" in out, out
+    managed.write_text('{"permissions": {"deny": []}, "sandbox": {"enabled": true}}')
+    out, _, _ = model_login_report(clean, env, managed)
+    assert "FAIL  the managed settings deny reading the credentials file" in out, out
+
+
+def test_the_stand_in_model_answers_with_one_shell_command_then_text():
+    import urllib.request
+    server = load_verify().model_server("env > env.txt")
+
+    def ask(body):
+        req = urllib.request.Request(f"http://127.0.0.1:{server.server_port}/v1/messages?beta=true",
+                                     data=json.dumps(body).encode(), headers={"content-type": "application/json"})
+        with urllib.request.urlopen(req, timeout=10) as res:
+            return res.read().decode()
+
+    try:
+        bash = [{"name": "Bash"}]
+        first = json.loads(ask({"messages": [{"role": "user", "content": "go"}], "tools": bash}))
+        assert first["stop_reason"] == "tool_use" and first["content"][0]["input"]["command"] == "env > env.txt", first
+        result = [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_verify", "content": ""}]}]
+        assert json.loads(ask({"messages": result, "tools": bash}))["content"] == [{"type": "text", "text": "done"}]
+        assert json.loads(ask({"messages": []}))["stop_reason"] == "end_turn", "no Bash tool offered: text"
+        stream = ask({"messages": [{"role": "user", "content": "go"}], "tools": bash, "stream": True})
+        events = [line[7:] for line in stream.splitlines() if line.startswith("event: ")]
+        assert events == ["message_start", "content_block_start", "content_block_delta", "content_block_stop",
+                          "message_delta", "message_stop"], events
+        assert '"partial_json": "{\\"command\\": \\"env > env.txt\\"' in stream, stream
+        assert server.counts == [1, 1, 0, 1], server.counts
+    finally:
+        server.shutdown()
 
 
 def test_the_client_refuses_cleanly_without_a_launcher():

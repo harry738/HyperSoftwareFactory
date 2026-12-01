@@ -495,7 +495,9 @@ def step(j):
 
 def isolated(j):
     """docker mode: run deploy/verify.py's job checks in a job container with the builder's mounts. A failing
-    check ends the run here, before the job's next stage."""
+    check ends the run here, before the job's next stage. What the checks report without checking (lines that
+    start "note", such as whether the model login can be read from the Claude Code process) is printed and kept in
+    the job folder's isolation.md, an engine record."""
     proc.stage_folders(JOBS / j["id"], "builder", LAYOUT["checks"])
     hidden = [os.environ["FACTORY_HOME"], REPO.as_posix(), JOBS.as_posix(), LAYOUT["worktrees"].as_posix()]
     env = {k: v for k, v in os.environ.items() if k not in TOKENS}
@@ -504,6 +506,12 @@ def isolated(j):
         print("\n".join(tail), flush=True)
         sys.exit(f"isolation: a check failed in {j['id']}'s job container ({how}), so this run stops before any stage")
     print(f"isolation: {j['id']}'s job container passed its checks", flush=True)
+    notes = [line[6:] for line in tail if line.startswith("note  ")]  # verify.py prints them last
+    for text in notes:
+        print(f"isolation: note: {text}", flush=True)
+    with (JOBS / j["id"] / "isolation.md").open("a", encoding="utf-8") as f:
+        f.write(f"## {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC: checks passed\n\n"
+                + "".join(f"- {text}\n" for text in notes) + "\n")
 
 
 def process(job_id):

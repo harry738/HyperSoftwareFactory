@@ -147,7 +147,7 @@ SCRIPT_STAGES = {"checks": ("checks",), "setup": ("setup", "setup-base", "setup-
 RUNNERS = ("local", "docker")
 # The only environment names a job container gets, with the caller's values. No GitHub token is on it.
 JOB_ENV = ("CLAUDE_CODE_OAUTH_TOKEN", "BASH_MAX_TIMEOUT_MS", "BASH_DEFAULT_TIMEOUT_MS")
-ENGINE_RECORDS = {"job.json", "usage.jsonl"}  # never copied into a stage's inputs
+ENGINE_RECORDS = {"job.json", "usage.jsonl", "isolation.md"}  # never copied into a stage's inputs
 OUTPUT_LIMIT = 1_000_000  # bytes: a larger file in a stage's output folder is not copied in
 
 

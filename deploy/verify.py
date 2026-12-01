@@ -5,21 +5,34 @@
       through egress. Needs no token.
 
   python /opt/factory/deploy/verify.py job [--allow=<host> ...] [--unreachable=<address>:<port> ...] [path ...]
-      In a job container, which factory/bin/run starts this way before a job's first stage: isolation checks 1 to 6
+      In a job container, which factory/bin/run starts this way before a job's first stage: isolation checks 1 to 7
       of docs/specs/2026-11-29-container-isolation-design.md. No GitHub token in the environment or in a readable
       file, no Docker socket, none of the given paths (the factory home, the main clone, the job records, the other
       jobs' files) visible, a read-only root filesystem, no way out except to the job list through egress-jobs
       (the model service and each --allow host; GitHub is refused), and no connection to the Docker host or to
       each --unreachable address, such as another container's. A refusal counts as no connection: on an isolated
       network the firewall refuses for the Docker host even where something listens.
+      Check 7, the model login: the scrub is on, Claude Code's managed settings are root-owned and deny reading the
+      credentials file, the session folder holds no credentials file, the login is in no readable file, and a shell
+      command that Claude Code starts, as an agent's are started, does not have it. For that last one, claude runs
+      against a stand-in for the model service on 127.0.0.1 that answers with one shell command, with a stand-in
+      login under the login's name, never the real one. Lines that start "note" are reported, not checked: whether
+      the login can still be read from the Claude Code process, the accepted gap (SECURITY.md).
 """
 
+import json
 import os
 import re
+import secrets
+import shutil
 import socket
 import ssl
+import subprocess
 import sys
+import tempfile
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 PROXY = ("egress", 3128)  # control's proxy: deploy/allow/base.txt and control.txt
@@ -31,13 +44,18 @@ REFUSED = ["CONNECT example.com:443", "CONNECT raw.githubusercontent.com:443", "
            "GET http://example.com/"]
 DOCKER_NAMES = ["host.docker.internal", "gateway.docker.internal"]
 DOCKER_HOST = [("172.17.0.1", 80), ("172.17.0.1", 2375)]  # the default bridge's gateway, the Docker host
-failed = []
+failed, notes = [], []
 
 
 def check(name, ok):
     print(("ok    " if ok else "FAIL  ") + name)
     if not ok:
         failed.append(name)
+
+
+def note(name):
+    """A finding that is reported and never fails the checks."""
+    notes.append(name)
 
 
 def reaches(host, port, family=socket.AF_INET):
@@ -106,11 +124,11 @@ SOCKETS = ("/var/run/docker.sock", "/run/docker.sock")
 READABLE = ("/job", "/out", "/work", "/home", "/tmp", "/run", "/opt", "/etc")
 
 
-def token_files(limit=20000):
-    """Readable files that hold a GitHub token, from the places a job container has, and other processes'
-    environments. Stops after `limit` files; node_modules and .git are skipped."""
+def token_files(limit=20000, pattern=TOKEN, environments=True):
+    """Readable files that match `pattern`, a GitHub token by default, from the places a job container has, and with
+    `environments` other processes' environments. Stops after `limit` files; node_modules and .git are skipped."""
     found, seen = [], 0
-    paths = [Path(p) for p in Path("/proc").glob("[0-9]*/environ")]
+    paths = [Path(p) for p in Path("/proc").glob("[0-9]*/environ")] if environments else []
     for top in READABLE:
         for root, dirs, files in os.walk(top):
             dirs[:] = [d for d in dirs if d not in ("node_modules", ".git")]
@@ -121,7 +139,7 @@ def token_files(limit=20000):
         try:
             if path.is_file() and path.stat().st_size <= 1_000_000:  # /proc environ files report size 0
                 seen += 1
-                if TOKEN.search(path.read_bytes()):
+                if pattern.search(path.read_bytes()):
                     found.append(str(path))
         except OSError:
             continue
@@ -178,6 +196,136 @@ def job(hidden, allow=(), unreachable=()):
     gateways = [(a, 80) for a in own_gateways(Path("/proc/net/route").read_text())]
     for address, port in DOCKER_HOST + gateways + [parse_address(a) for a in unreachable]:
         check(f"{address}:{port} does not connect", not reaches(address, port))
+    model_login()
+
+
+LOGIN = "CLAUDE_CODE_OAUTH_TOKEN"  # the subscription login; the scrub's documentation does not name it
+SCRUB = "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"
+MANAGED = Path("/etc/claude-code/managed-settings.json")
+CREDENTIALS = "Read(//home/factory/.claude/.credentials.json)"
+
+
+def model_login(probe=None):
+    """Check 7. `probe` stands in for spawned() in tests."""
+    print("-- 7. the model login")
+    check(f"{SCRUB}=1: Claude Code scrubs the login from the commands it starts", os.environ.get(SCRUB) == "1")
+    try:
+        settings, info = json.loads(MANAGED.read_text(encoding="utf-8")), MANAGED.stat()
+    except (OSError, ValueError):
+        settings, info = {}, None
+    check(f"{MANAGED} is owned by root and not writable here",
+          info is not None and info.st_uid == 0 and not os.access(MANAGED, os.W_OK))
+    sandbox = settings.get("sandbox", {}) if isinstance(settings, dict) else {}
+    deny = settings.get("permissions", {}).get("deny", []) if isinstance(settings, dict) else []
+    check("the managed settings deny reading the credentials file and keep every command in the sandbox",
+          CREDENTIALS in deny and sandbox.get("enabled") is True and sandbox.get("allowUnsandboxedCommands") is False)
+    session = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    check(f"no credentials file in the session folder {session}", not (session / ".credentials.json").exists())
+    login = os.environ.get(LOGIN, "")
+    if login:
+        found, seen = token_files(pattern=re.compile(re.escape(login.encode())), environments=False)
+        check(f"the login is in no readable file ({seen} read){': ' + ', '.join(found) if found else ''}", not found)
+    else:
+        note(f"no {LOGIN} in this container's environment, so no file was searched for it")
+    result = (probe or spawned)()
+    check(f"a command Claude Code starts ran ({result['said']})", result["env"] is not None)
+    env = result["env"] or {}
+    check(f"{LOGIN} is not in that command's environment", LOGIN not in env)
+    check("the login's value is not in that command's environment", result["value"] not in "\n".join(env.values()))
+    note("the login is readable from the Claude Code process, by a process beside it as the same user: "
+         + ("yes, the accepted gap (SECURITY.md)" if result["beside"] else "no"))
+    note("the login is readable from the Claude Code process, by the commands Claude Code starts: "
+         + ("yes, the accepted gap (SECURITY.md)" if result["inside"] else "no"))
+
+
+def spawned(timeout=120):
+    """Run claude as an agent stage runs it, with a stand-in login under the login's name, against a stand-in for the
+    model service on 127.0.0.1 that answers with one shell command. The command writes its environment and lists the
+    processes whose environment holds the stand-in. Returns {env: that environment or None, value: the stand-in,
+    beside: whether this process could read it from claude's environment, inside: whether the command could read it
+    from any process's, said: what claude said}."""
+    value = "verify-stand-in-" + secrets.token_hex(12)
+    folder = Path(tempfile.mkdtemp(prefix="verify-login-"))
+    command = f"env > env.txt; grep -l {value} /proc/[0-9]*/environ > proc.txt 2>/dev/null; true"
+    server = model_server(command)
+    env = {k: v for k, v in os.environ.items() if k not in (LOGIN, "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")}
+    env.update({LOGIN: value, "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{server.server_port}",
+                "CLAUDE_CONFIG_DIR": str(folder / "config"), "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"})
+    result = {"env": None, "value": value, "beside": False, "inside": False, "said": ""}
+    try:
+        p = subprocess.Popen(["claude", "-p", "Run the command.", "--output-format", "json", "--setting-sources=",
+                              "--strict-mcp-config", "--permission-mode", "dontAsk", "--tools", "Bash",
+                              "--allowedTools", "Bash", "--max-turns", "3"],
+                             cwd=folder, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            result["beside"] = value.encode() in Path(f"/proc/{p.pid}/environ").read_bytes()
+        except OSError:
+            pass
+        out = p.communicate(timeout=timeout)[0]
+        result["said"] = " ".join(out.split())[-200:]
+        if (folder / "env.txt").exists():
+            text = (folder / "env.txt").read_text(errors="replace")
+            result["env"] = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+            result["inside"] = bool((folder / "proc.txt").exists() and (folder / "proc.txt").read_text().strip())
+    except (OSError, subprocess.TimeoutExpired) as e:
+        result["said"] = f"claude did not run: {e}"
+    finally:
+        server.shutdown()
+        shutil.rmtree(folder, ignore_errors=True)
+    return result
+
+
+def model_server(command):
+    """A stand-in for the model service's Messages API on 127.0.0.1, on a free port, serving in a thread. While a
+    request offers the Bash tool and holds no tool result yet, it answers with one Bash call running `command`;
+    otherwise with the text "done". Streams when asked to. Each request's message count is in .counts."""
+    counts = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)) or b"{}")
+            messages = body.get("messages", [])
+            counts.append(len(messages))
+            if "count_tokens" in self.path:
+                return self.send(json.dumps({"input_tokens": 1}).encode(), "application/json")
+            answered = any(isinstance(m.get("content"), list) and any(c.get("type") == "tool_result" for c in m["content"])
+                           for m in messages)
+            if not answered and any(t.get("name") == "Bash" for t in body.get("tools", [])):
+                block, stop = {"type": "tool_use", "id": "toolu_verify", "name": "Bash",
+                               "input": {"command": command, "description": "verify"}}, "tool_use"
+            else:
+                block, stop = {"type": "text", "text": "done"}, "end_turn"
+            message = {"id": "msg_verify", "type": "message", "role": "assistant", "model": body.get("model", "stand-in"),
+                       "content": [block], "stop_reason": stop, "stop_sequence": None,
+                       "usage": {"input_tokens": 1, "output_tokens": 1}}
+            if not body.get("stream"):
+                return self.send(json.dumps(message).encode(), "application/json")
+            start = {**block, "input": {}} if block["type"] == "tool_use" else {"type": "text", "text": ""}
+            delta = ({"type": "input_json_delta", "partial_json": json.dumps(block["input"])}
+                     if block["type"] == "tool_use" else {"type": "text_delta", "text": block["text"]})
+            events = [("message_start", {"message": {**message, "content": [], "stop_reason": None}}),
+                      ("content_block_start", {"index": 0, "content_block": start}),
+                      ("content_block_delta", {"index": 0, "delta": delta}),
+                      ("content_block_stop", {"index": 0}),
+                      ("message_delta", {"delta": {"stop_reason": stop, "stop_sequence": None}, "usage": {"output_tokens": 1}}),
+                      ("message_stop", {})]
+            self.send(b"".join(f"event: {name}\ndata: {json.dumps({'type': name, **data})}\n\n".encode()
+                               for name, data in events), "text/event-stream")
+
+        def send(self, data, kind):
+            self.send_response(200)
+            self.send_header("content-type", kind)
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.counts = counts
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
 
 
 def parse_address(text):
@@ -240,4 +388,8 @@ if __name__ == "__main__":
         job([a for a in args if not a.startswith("--")], options["--allow"], options["--unreachable"])
     else:
         control(sys.argv[1:])
+    if notes:
+        print("-- reported, not checked")
+        for name in notes:
+            print("note  " + name)
     sys.exit(f"{len(failed)} check(s) failed" if failed else 0)
