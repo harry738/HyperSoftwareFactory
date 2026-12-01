@@ -20,9 +20,12 @@ on the engine, and a listener on the Docker host's own network for the host. The
            then in the job's working copy, where it plants a file in its private cache; the builder runs the
            project's checks.sh from /checks and finds no config.json, setup.sh or path rules; a builder's container
            commits in the job's own clone, and the commit comes into the engine's clone as a bundle written by a
-           job container (role bundle); the gate's checks.sh
-           gets the cache-off values and sees the trusted cache read-only, without the planted file. Each script
-           records the container it ran in, never control's. Rejecting the job deletes its private cache
+           job container (role bundle); the gate fetches that commit into a clean checkout, runs setup.sh on it in
+           a new container and checks.sh in another, which gets the cache-off values and sees the trusted cache
+           read-only, without the planted file. A builder's container then commits a test that only an edited
+           installed dependency passes, and edits it: checks.sh passes in its working copy and the gate, which
+           installs the dependency afresh, fails. Each script records the container it ran in, never control's.
+           Rejecting the job deletes its private cache
   issue 4  another job's setup starts from the trusted cache, without what issue 3 planted, and does not refill it
   other    a builder in another project sees an empty cache
   issue 2  the stand-in goes silent; the stall kill hangs up, and the launcher kills and removes the container
@@ -178,20 +181,23 @@ def host():
             docker("volume", "rm", "-f", v)
 
 
-def launch(job_folder, cmd, project="demo"):
-    """Make the builder's folders for the job (a rejected job's working copy is gone), then send one request to the
-    launcher through the engine's client, as that job's builder in the project."""
+def launch(job_folder, cmd, project="demo", checks=None):
+    """Make the builder's folders for the job (a rejected job's working copy is gone), with `checks` as its checks.sh,
+    then send one request to the launcher through the engine's client, as that job's builder in the project."""
     sys.path.insert(0, "/opt/factory/factory/bin")
     import proc
-    proc.stage_folders(job_folder, "builder")
+    proc.stage_folders(job_folder, "builder", checks)
     return subprocess.run([sys.executable, "/opt/factory/factory/bin/proc.py", "launch", "builder", job_folder.name,
                            json.dumps(cmd)], env={**os.environ, "FACTORY_PROJECT": project}, capture_output=True,
                           text=True, timeout=300)
 
 
-# The operator's scripts for issues 3 and 4. A job's working copy is a git clone; the clean copy of main has no .git.
+# The operator's scripts for issues 3 and 4. A job's working copy and the gate's clean checkout are git repositories;
+# the clean copy of main has no .git. setup.sh installs a dependency into deps/, which git ignores, and checks.sh runs
+# the branch's own test.sh when it has one.
 SETUP = """#!/usr/bin/env bash
 echo "setup ran in $(cat /etc/hostname)"
+mkdir -p deps && echo answer=1 > deps/lib.sh && echo "*" > deps/.gitignore
 echo "cache before: $(ls "$XDG_CACHE_HOME" | tr '\\n' ' ')"
 if [ -e .git ]; then echo planted > "$XDG_CACHE_HOME/planted.txt" && echo "planted in its cache"
 else echo trusted > "$XDG_CACHE_HOME/trusted.txt" && echo "filled its cache"; fi
@@ -204,8 +210,13 @@ echo "checks ran in $(cat /etc/hostname)"
 echo "values: $FACTORY_GATE $TURBO_FORCE $NX_SKIP_NX_CACHE $MY_CACHE"
 echo "cache holds: $(ls "$XDG_CACHE_HOME" | tr '\\n' ' ')"
 touch "$XDG_CACHE_HOME/written-by-checks" 2>/dev/null && echo "cache writable" || echo "cache read-only"
-test -f feature.txt
+test -f feature.txt || exit 1
+if [ -f test.sh ]; then bash test.sh; fi
 """
+# A builder's commit: a test that only an edited installed dependency passes, then the edit, then its own checks.
+TAMPER = ("printf '%s\\n' '. deps/lib.sh' 'echo \"answer is $answer\"' 'test \"$answer\" = 42' > test.sh && "
+          "git add test.sh && git -c user.email=b@example.test -c user.name=builder commit -q -m 'Add a test' && "
+          "echo answer=42 > deps/lib.sh && bash /checks/checks.sh && git rev-parse HEAD")
 
 
 def setup_and_checks(stand_in):
@@ -268,8 +279,32 @@ def setup_and_checks(stand_in):
     gate_host = re.search(r"checks ran in (\S+)", log).group(1)
     assert gate_host != me and gate_host not in hosts | {builder_host}, log
     assert sorted(p.name for p in (caches / "trusted").iterdir()) == ["trusted.txt"]
-    print("ok  the gate's checks.sh ran in a job container with the cache-off values, and saw the trusted cache"
-          " read-only, without what the job's setup planted")
+    gate_setup = (d / "round-1" / "checks-setup.log").read_text()
+    setup_host = re.search(r"setup ran in (\S+)", gate_setup).group(1)
+    assert setup_host not in hosts | {me, builder_host, gate_host}, gate_setup
+    assert f"- Clean checkout of commit {committed}" in (d / "round-1" / "checks.md").read_text()
+    leftovers = [p for p in (Path(f"/vol/demo/runs/{j['id']}/gate"), caches / "gate" / j["id"]) if p.exists()]
+    assert not leftovers, leftovers
+    print("ok  the gate checked out the commit afresh and ran setup.sh and checks.sh on it in two new job containers;"
+          " checks.sh had the cache-off values and saw the trusted cache read-only, without what the job's setup"
+          " planted; the clean checkout is gone")
+
+    res = launch(d, ["sh", "-c", TAMPER], checks=t.CONF / "checks.sh")
+    assert res.returncode == 0 and "answer is 42" in res.stdout, res.stdout + res.stderr
+    tampered = res.stdout.split()[-1]
+    res = subprocess.run([sys.executable, str(t.BIN / "job"), "import", j["id"]], capture_output=True, text=True,
+                         env=t.env(FACTORY_PROJECT="demo"), timeout=300)
+    assert res.returncode == 0 and res.stdout.split()[-1] == tampered, res.stdout + res.stderr
+    res = subprocess.run([sys.executable, str(t.BIN / "gate"), j["id"]], capture_output=True, text=True,
+                         env=t.env(FACTORY_PROJECT="demo"), timeout=300)
+    checks = (d / "round-1" / "checks.md").read_text()
+    assert res.returncode == 1 and "GATE: FAIL" in res.stdout, res.stdout + res.stderr + checks
+    assert f"COMMIT: {tampered}" in checks and f"- Clean checkout of commit {tampered}" in checks, checks
+    assert "answer is 1" in (d / "round-1" / "checks.log").read_text()
+    leftovers = [p for p in (Path(f"/vol/demo/runs/{j['id']}/gate"), caches / "gate" / j["id"]) if p.exists()]
+    assert not leftovers, leftovers
+    print("ok  a builder that edited an installed dependency passed its own checks.sh in its working copy, and the"
+          " gate, which installed the dependency afresh on a clean checkout, failed it")
 
     t.label(4)
     res = t.factory("run", "demo", "4", **stand_in)
