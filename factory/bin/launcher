@@ -89,6 +89,9 @@ CACHE_ENV = {"XDG_CACHE_HOME": "/cache", "npm_config_cache": "/cache/npm"}
 # without CAP_SYS_ADMIN: job-seccomp.json is that profile plus the five calls the sandbox makes.
 SCRUB_ENV = {"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1"}
 SECCOMP = (Path(__file__).resolve().parents[2] / "deploy" / "job-seccomp.json").as_posix()
+# The sandbox also mounts, which Docker's default AppArmor profile (docker-default) denies on hosts that run AppArmor.
+# ponytail: agent stages run without AppArmor; a factory profile (docker-default plus bubblewrap's mounts) is the upgrade.
+AGENT_APPARMOR = ["--security-opt", "apparmor=unconfined"]
 
 
 class Refused(Exception):
@@ -145,7 +148,7 @@ def docker_args(req):
             "--label", f"factory.job={job}", "--label", f"factory.role={role}",
             "--network", NETWORK, "--user", "10001:10001", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges:true", "--read-only", "--tmpfs", "/tmp:exec,mode=1777", "--init",
-            *([] if role in SCRIPTS else ["--security-opt", f"seccomp={SECCOMP}"]),
+            *([] if role in SCRIPTS else ["--security-opt", f"seccomp={SECCOMP}", *AGENT_APPARMOR]),
             "--cpus", str(limits["cpus"]), "--memory", f"{limits['memory_mb']}m",
             "--memory-swap", f"{limits['memory_mb']}m", "--pids-limit", str(limits["pids"]),
             *mount("/work", work, role not in WRITES_WORK),
