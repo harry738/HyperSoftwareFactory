@@ -116,6 +116,18 @@ class Home:
         return subprocess.run([sys.executable, str(FACTORY), "roadmap", "project-alpha", *(args or ("sync",))],
                               env=full, capture_output=True, text=True, timeout=60)
 
+    def run_script(self, *args, **env):
+        """factory/bin/roadmap itself, as factory/bin/run calls it: `sync --run`."""
+        full = {**os.environ, "FACTORY_HOME": str(self.root), "FACTORY_PROJECT": "project-alpha",
+                "PYTHONDONTWRITEBYTECODE": "1", "FACTORY_GH": f"{PY} {(self.stand / 'fake_gh.py').as_posix()}",
+                "FAKE_GH_FAIL": "", "FAKE_GH_JUNK": "", "FAKE_GH_FULL": "", **env}
+        return subprocess.run([sys.executable, str(ROOT / "factory" / "bin" / "roadmap"), *args],
+                              env=full, capture_output=True, text=True, timeout=60)
+
+    def runs(self):
+        log = self.conf / "roadmap.runs.jsonl"
+        return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+
     def sync(self, **env):
         res = self.run(**env)
         assert res.returncode == 0, (res.returncode, res.stdout, res.stderr)
@@ -146,7 +158,7 @@ def test_sync_writes_the_status_file():
     assert last.startswith("synced: ") and str(h.status) in last, res.stdout
     assert last.endswith(": 1 items, 0 unmapped, 0 mismatches"), last
     assert list(out) == ["version", "items", "missing", "unmapped", "mismatches", "mismatch_counts"], out
-    assert out["mismatch_counts"] == {"4": 0, "5": 0, "6": 0, "8": 0, "total": 0}, out
+    assert out["mismatch_counts"] == {"4": 0, "5": 0, "6": 0, "7": 0, "8": 0, "total": 0}, out
 
 
 # 2
@@ -303,27 +315,29 @@ def test_mismatch_8_until_the_item_returns():
 
 
 # 12
-def assert_halted(h, before, **env):
+def assert_halted(h, before, view_before=None, **env):
     res = h.run(**env)
     assert res.returncode == 2, (env, res.returncode, res.stdout, res.stderr)
     assert res.stderr.startswith("roadmap: ") and len(res.stderr.splitlines()) == 1, (env, res.stderr)
+    view = h.conf / "ROADMAP.md"
     if before is None:
-        assert not h.status.exists(), env
+        assert not h.status.exists() and not view.exists(), env
     else:
         assert h.status.read_bytes() == before, env
-    assert not (h.conf / "roadmap.status.json.tmp").exists(), env
+        assert (view.read_bytes() if view.exists() else None) == view_before, env
+    assert not (h.conf / "roadmap.status.json.tmp").exists() and not (h.conf / "ROADMAP.md.tmp").exists(), env
 
 
 def test_halted_reads_write_nothing():
     h = Home(roadmap(item("R1.1")), issues=[issue(12, "Thing (R1.1)")])
     h.sync()
-    before = h.status.read_bytes()
-    h.set_gh([issue(12, "Thing (R1.1)", "CLOSED")])  # a completed sync would change the file
+    before, view_before = h.status.read_bytes(), (h.conf / "ROADMAP.md").read_bytes()
+    h.set_gh([issue(12, "Thing (R1.1)", "CLOSED")])  # a completed sync would change both files
     for env in ({"FAKE_GH_FULL": "issue list"}, {"FAKE_GH_FULL": "pr list"}, {"FAKE_GH_FAIL": "issue list"},
                 {"FAKE_GH_FAIL": "pr list"}, {"FAKE_GH_JUNK": "issue list"}, {"FAKE_GH_JUNK": "pr list"}):
-        assert_halted(h, before, **env)
+        assert_halted(h, before, view_before, **env)
     h.add_job(None, text="{not json")
-    assert_halted(h, before)
+    assert_halted(h, before, view_before)
 
 
 def test_halted_read_with_no_previous_file():
@@ -355,7 +369,9 @@ def test_writes_only_the_status_file():
     h.sync()
     after = snapshot(h.root)
     changed = {k for k in before.keys() | after.keys() if before.get(k) != after.get(k)}
-    assert changed == {str(Path("projects/project-alpha/roadmap.status.json"))}, changed
+    assert changed == {str(Path("projects/project-alpha/roadmap.status.json")),
+                       str(Path("projects/project-alpha/ROADMAP.md")),
+                       str(Path("projects/project-alpha/roadmap.runs.jsonl"))}, changed
     assert not any(k.endswith(".lock") for k in after), after.keys()
 
 
@@ -394,8 +410,89 @@ def test_entry_contents():
         "issues": [{"number": 12, "state": "CLOSED", "title": "Do the thing (R1.1, first slice)"}],
         "prs": [{"number": 30, "state": "MERGED"}],
         "jobs": [{"id": "004-do-the-thing", "issue": 12, "stage": "merged", "cost_usd": 2.5}],
-        "last_activity": "2026-01-04T05:06:07Z"}, out
+        "last_activity": "2026-01-04T05:06:07Z", "rank": 1, "ready": True}, out
     assert entry(out, "R1.2")["last_activity"] is None, out
+
+
+# 18: the run log, roadmap.runs.jsonl (slice 4)
+STATUSES = {"planned": 0, "in progress": 0, "blocked": 0, "implemented": 0, "superseded": 0, "verified": 0,
+            "released": 0}
+KEYS = ["time", "origin", "outcome", "items", "unmapped", "mismatches", "reason"]
+
+
+def test_a_sync_appends_one_line_with_its_counts():
+    h = Home(roadmap(item("R1.1"), item("R1.2", {"as": "done"})),
+             issues=[issue(12, "Thing (R1.1)"), issue(14, "Tidy up"), issue(15, "Odd (R9.9)")])
+    h.sync()
+    [line] = h.runs()
+    assert list(line) == KEYS, line
+    assert line["origin"] == "manual" and line["outcome"] == "ok" and line["reason"] is None, line
+    assert line["items"] == {**STATUSES, "in progress": 1, "implemented": 1}, line
+    assert line["unmapped"] == 1, line
+    assert line["mismatches"] == {"4": 1, "5": 0, "6": 0, "7": 0, "8": 0, "total": 1}, line
+    assert len(line["time"]) == 20 and line["time"].endswith("Z"), line
+
+
+def test_the_run_log_is_only_appended_to():
+    h = Home(roadmap(item("R1.1")))
+    h.sync()
+    first = (h.conf / "roadmap.runs.jsonl").read_bytes()
+    h.sync()
+    after = (h.conf / "roadmap.runs.jsonl").read_bytes()
+    assert after.startswith(first) and len(h.runs()) == 2 and b"\r" not in after, after
+    for args in (("check",), ("view",), ("view", "--table")):  # only the sync writes it
+        assert h.run(*args).returncode == 0, args
+    assert (h.conf / "roadmap.runs.jsonl").read_bytes() == after
+
+
+def test_each_line_records_its_origin():
+    h = Home(roadmap(item("R1.1")))
+    h.sync()
+    res = h.run_script("sync", "--run")
+    assert res.returncode == 0 and "synced: " in res.stdout, (res.stdout, res.stderr)
+    assert [r["origin"] for r in h.runs()] == ["manual", "run"], h.runs()
+    assert h.run_script("sync").returncode == 0  # without --run, a sync is manual
+    assert [r["origin"] for r in h.runs()] == ["manual", "run", "manual"], h.runs()
+
+
+def assert_failed_line(line, outcome, origin="manual"):
+    assert list(line) == KEYS, line
+    assert line["outcome"] == outcome != "ok" and line["origin"] == origin, line
+    assert line["items"] is None and line["unmapped"] is None and line["mismatches"] is None, line
+    assert isinstance(line["reason"], str) and line["reason"], line
+
+
+def test_an_invalid_roadmap_logs_a_line():
+    for doc, text in ((dict(roadmap(item("R1.1")), version=2), None), (None, "{not json")):
+        h = Home(doc, text=text)
+        res = h.run_script("sync", "--run")
+        assert res.returncode == 1 and not h.status.exists(), (res.stdout, res.stderr)
+        [line] = h.runs()
+        assert_failed_line(line, "invalid", "run")
+    h = Home()  # no roadmap.json: nothing to sync and nothing logged
+    assert h.run().returncode == 1 and h.runs() == []
+
+
+def test_a_halted_read_logs_a_line():
+    h = Home(roadmap(item("R1.1")))
+    for env in ({"FAKE_GH_FAIL": "issue list"}, {"FAKE_GH_FULL": "pr list"}):
+        assert h.run(**env).returncode == 2, env
+    assert not h.status.exists()
+    lines = h.runs()
+    assert len(lines) == 2, lines
+    for line in lines:
+        assert_failed_line(line, "halted")
+    assert "gh issue list failed" in lines[0]["reason"], lines[0]
+
+
+def test_an_unexpected_error_logs_a_line():
+    h = Home(roadmap(item("R1.1")))
+    (h.conf / "ROADMAP.md").mkdir()  # the view cannot be written over a folder
+    res = h.run_script("sync", "--run")
+    assert res.returncode == 3, (res.returncode, res.stdout, res.stderr)
+    assert "roadmap: unexpected error" in res.stderr, res.stderr
+    [line] = h.runs()
+    assert_failed_line(line, "error", "run")
 
 
 if __name__ == "__main__":

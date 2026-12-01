@@ -88,7 +88,8 @@ python factory/bin/factory run project-alpha 42
 python factory/bin/factory status project-alpha
 python factory/bin/factory check project-alpha   # the readiness checklist again; --json for the rows
 python factory/bin/factory roadmap project-alpha check   # check projects/project-alpha/roadmap.json; reads only
-python factory/bin/factory roadmap project-alpha sync    # compute each item's status into roadmap.status.json
+python factory/bin/factory roadmap project-alpha sync    # compute each item's status and rank into roadmap.status.json; write ROADMAP.md; log the sync in roadmap.runs.jsonl; report a stale published snapshot
+python factory/bin/factory roadmap project-alpha view    # print ROADMAP.md; --table prints the snapshot table; reads only
 # Process the project's queue when ready:
 python factory/bin/factory run project-alpha
 # Or work it every 600 seconds until a stop file appears:
@@ -415,7 +416,7 @@ This is a product summary, not a change to the delivery order. Alternative build
 | [Integrations](INTEGRATIONS.md) | Current, planned and candidate components |
 | [Security](SECURITY.md) | Trust boundaries and residual risk |
 | [Build plan](reference/build-plan.md) | Authoritative implementation roadmap |
-| [Roadmap file](reference/roadmap.md) | The per-project `roadmap.json` format, `factory roadmap check`, and the computed `roadmap.status.json` that `factory roadmap sync` writes |
+| [Roadmap file](reference/roadmap.md) | The per-project `roadmap.json` format, `factory roadmap check`, the computed `roadmap.status.json` and `ROADMAP.md` that `factory roadmap sync` writes, the run log `roadmap.runs.jsonl`, the sync at the start of `factory run`, `factory roadmap view`, and how to publish a snapshot of the table |
 | [Reference architecture](reference/software-factory-reference-architecture.md) | Target design, security and observability |
 | [Multi-project architecture](reference/factory-multi-project-architecture.md) | One factory, many repositories |
 | [Competitor analysis](reference/feature-comparison.md) | Comparative research |
