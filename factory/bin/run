@@ -147,11 +147,11 @@ def last_session(j, agent):
     return sessions[-1] if sessions else None
 
 
-def watch(cmd, cwd, env):
+def watch(job_id, cmd, cwd, env):
     """Run one stage and read its event stream. Kills it when it runs past the stage
     timeout or prints nothing for the stall limit. Returns (how it ended, its final
     result event, its last lines of output)."""
-    p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    p = proc.run_command("agent", job_id, cmd, cwd, env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                          encoding="utf-8", errors="replace", start_new_session=not proc.WINDOWS)
     start = time.monotonic()
     last, result, tail = [start], {}, []
@@ -256,7 +256,7 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
             if over := over_budget(j, agent):
                 return stop(j, over)
             start = time.monotonic()
-            how, result, tail = watch(base + (["--resume", resume] if resume else []),
+            how, result, tail = watch(j["id"], base + (["--resume", resume] if resume else []),
                                       worktree if worktree.exists() else REPO, env)
             said = str(result.get("result") or " ".join(tail))[-300:].strip()
             # A stage that reported no cost (killed, stalled, crashed) is charged its whole stage budget,
@@ -487,6 +487,7 @@ def waiting(only):
 
 def main(argv):
     only = int(argv[0]) if argv else None
+    proc.runner()  # an unsupported runner refuses the whole run, before any job moves
     res = script("policy")
     print((res.stdout + res.stderr).strip(), flush=True)
     if res.returncode != 0:  # an invalid policy, or a crash: fail closed before anything runs

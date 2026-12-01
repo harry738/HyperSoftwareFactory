@@ -3,6 +3,8 @@
   setup()                 call first in every script: UTF-8, no git prompts, children die with the script
   layout()                where the project's repo, jobs, worktrees and config are, in the central home
   bash()                  the bash to run checks.sh and setup.sh with
+  runner()                how stages, checks and setup run: `runner` in <home>/config.json, only "local" today
+  run_command(role, ...)  start an agent stage, checks.sh or setup.sh for a job; the one place they start
   lock(f)                 wait for an exclusive lock on an open file, as flock does
   spawn_detached(...)     start a process that outlives the script (the review dev server)
   listening(port)         PIDs listening on a TCP port
@@ -12,6 +14,7 @@
 As a script: `python factory/bin/proc.py stop-port <port>`, for agents stopping their dev server.
 """
 
+import json
 import os
 import re
 import shutil
@@ -118,6 +121,38 @@ def layout():
     conf, work = Path(home) / "projects" / project, Path(home) / "work" / project
     return {"repo": work / "repo", "jobs": work / "jobs", "worktrees": work / "worktrees",
             "config": conf / "config.json", "checks": conf / "checks.sh", "setup": conf / "setup.sh"}
+
+
+ROLES = ("agent", "checks", "setup")
+
+
+def runner():
+    """The mode from `runner` in <FACTORY_HOME>/config.json, the factory-wide configuration: "local" when the
+    file or the key is missing. Any other value, or a file it cannot read as a JSON object, exits 1."""
+    path = Path(os.environ["FACTORY_HOME"]) / "config.json"
+    if not path.exists():
+        return "local"
+    try:
+        conf = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as e:
+        sys.exit(f"factory: {path} is not valid JSON ({e}); fix or remove it")
+    if not isinstance(conf, dict):
+        sys.exit(f"factory: {path} must be a JSON object")
+    mode = conf.get("runner", "local")
+    if not isinstance(mode, str):
+        sys.exit(f"factory: runner in {path} must be a string; only \"local\" is supported")
+    if mode != "local":
+        sys.exit(f"factory: runner \"{mode}\" in {path} is not supported; only \"local\" is supported")
+    return mode
+
+
+def run_command(role, job_id, cmd, cwd, env=None, **popen_kwargs):
+    """Start an agent stage, checks.sh or setup.sh for job_id and return its Popen; the caller waits and reads.
+    In local mode it is subprocess.Popen with the arguments unchanged. job_id is for the modes still to come."""
+    if role not in ROLES:
+        sys.exit(f"factory: unknown role {role!r} for run_command; the roles are {', '.join(ROLES)}")
+    runner()
+    return subprocess.Popen(cmd, cwd=cwd, env=env, **popen_kwargs)
 
 
 def bash():  # binley: outside Git Bash, "bash" on PATH is WSL, which can't read E:/ paths

@@ -97,14 +97,17 @@ def run_checks(worktree, capture=True, env=None):
         proc.lock(f)
         start = time.monotonic()
         head = clean_head(worktree)
-        res = subprocess.run([bash(), CHECKS.as_posix()], cwd=worktree, capture_output=capture, text=True, env=env)
+        pipe = subprocess.PIPE if capture else None
+        p = proc.run_command("checks", Path(worktree).name, [bash(), CHECKS.as_posix()], worktree, env,
+                             stdout=pipe, stderr=pipe, text=True)
+        out, err = p.communicate()
         # binley: remember a clean pass, so the Stop hook needn't run the same checks again
-        if res.returncode == 0 and head and clean_head(worktree) == head:
+        if p.returncode == 0 and head and clean_head(worktree) == head:
             marker.write_text(head)
         else:
             marker.unlink(missing_ok=True)
     end = time.monotonic()
-    return res.returncode, (res.stdout or "") + (res.stderr or ""), int(end - start), int(start - asked)
+    return p.returncode, (out or "") + (err or ""), int(end - start), int(start - asked)
 
 
 def passed_on_head(worktree):
