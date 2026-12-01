@@ -432,6 +432,7 @@ def control():
 
 def login(d):
     """A real Claude Code stage with the stand-in login: see `login` in the module docstring."""
+    import test_run as t
     res = launch(d, ["python", ME, "agent"], CLAUDE_CODE_OAUTH_TOKEN=LOGIN)
     assert res.returncode == 0, res.stdout + res.stderr
     first = json.loads(res.stdout.strip().splitlines()[-1])
@@ -465,6 +466,7 @@ def login(d):
 
 def resumed(stand_in):
     """Issue 5: a stage that fails for a passing reason is retried in a new container, which resumes its session."""
+    import test_run as t
     t.config(retry_waits_seconds=[1])
     t.label(5)
     res = t.factory("run", "demo", "5", **stand_in)

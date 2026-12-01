@@ -18,7 +18,9 @@ line with exactly these fields and no others:
 The launcher, not the caller, decides everything else: the image and the CPU, memory and process limits, the
 unprivileged user, no capabilities, no-new-privileges, a read-only root filesystem, a tmpfs for /tmp, removal on exit,
 the job network (internal; its only other member is the egress-jobs proxy, which serves the job allowlist) with the
-proxy settings that point at that proxy, and the mounts, all from the work volume:
+proxy settings that point at that proxy, for agent stages CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 and the seccomp profile
+deploy/job-seccomp.json (SECCOMP), which Claude Code's sandbox needs for the scrub, and the mounts, all from the work
+volume:
 
   /work                   the job's working copy, its own git clone, writable for the builder, setup and sync and
                           read-only for every other role; for setup-base, the clean copy of the base commit the engine

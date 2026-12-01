@@ -262,7 +262,11 @@ def spawned(timeout=120):
         except OSError:
             pass
         out = p.communicate(timeout=timeout)[0]
-        result["said"] = " ".join(out.split())[-200:]
+        try:
+            said = json.loads(out.strip().splitlines()[-1])
+            result["said"] = f"claude: {said.get('subtype')}, {str(said.get('result'))[:100]}"
+        except (ValueError, IndexError, AttributeError):
+            result["said"] = "claude: " + " ".join(out.split())[-200:]
         if (folder / "env.txt").exists():
             text = (folder / "env.txt").read_text(errors="replace")
             result["env"] = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
