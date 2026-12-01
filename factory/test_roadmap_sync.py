@@ -158,7 +158,7 @@ def test_sync_writes_the_status_file():
     assert last.startswith("synced: ") and str(h.status) in last, res.stdout
     assert last.endswith(": 1 items, 0 unmapped, 0 mismatches"), last
     assert list(out) == ["version", "items", "missing", "unmapped", "mismatches", "mismatch_counts"], out
-    assert out["mismatch_counts"] == {"4": 0, "5": 0, "6": 0, "8": 0, "total": 0}, out
+    assert out["mismatch_counts"] == {"4": 0, "5": 0, "6": 0, "7": 0, "8": 0, "total": 0}, out
 
 
 # 2
@@ -429,7 +429,7 @@ def test_a_sync_appends_one_line_with_its_counts():
     assert line["origin"] == "manual" and line["outcome"] == "ok" and line["reason"] is None, line
     assert line["items"] == {**STATUSES, "in progress": 1, "implemented": 1}, line
     assert line["unmapped"] == 1, line
-    assert line["mismatches"] == {"4": 1, "5": 0, "6": 0, "8": 0, "total": 1}, line
+    assert line["mismatches"] == {"4": 1, "5": 0, "6": 0, "7": 0, "8": 0, "total": 1}, line
     assert len(line["time"]) == 20 and line["time"].endswith("Z"), line
 
 
