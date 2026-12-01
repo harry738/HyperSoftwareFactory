@@ -234,9 +234,9 @@ def containers(central, project):
     """The job container settings for a project, from the `containers` block of the central configuration (the most
     any project may do) and of the project's config.json (its choice at or below that), as (settings, None); or
     (None, why), naming the setting, when either block is invalid or the project's is outside a central limit.
-    settings has image, hosts, cpus, memory_mb and pids. A project that sets nothing gets the first permitted image
-    (the factory's base image unless the centre lists others), no hosts beyond the base ones, and DEFAULT_LIMITS, or
-    the central limit when that is lower. onboard, every run and the launcher ask this."""
+    settings has image, hosts, services, cpus, memory_mb and pids. A project that sets nothing gets the first permitted
+    image (the factory's base image unless the centre lists others), no hosts beyond the base ones, no services, and
+    DEFAULT_LIMITS, or the central limit when that is lower. onboard, every run and the launcher ask this."""
     top = central.get("containers", {})
     if not isinstance(top, dict):
         return None, "central containers: give it as an object"

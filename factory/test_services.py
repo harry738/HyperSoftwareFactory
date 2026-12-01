@@ -166,6 +166,7 @@ def test_a_page_reviewer_gets_its_own_jobs_dev_server_on_its_private_network():
     args, _, companions = launcher.plan(request(role="reviewer-ux", command=["claude"]))
     name = args[args.index("--name") + 1]
     dev = companions[-1][len(launcher.DOCKER):]
+    assert args[-1:] == ["claude"], "the reviewer runs its own command, beside the dev server"
     port = PORTS["base"] + PORTS["step"] * 7 + 1
     assert dev[-len(DEV) - 1:] == ["factory-image:test", "node", "server.js", "--port", str(port)], dev
     assert flag_values(dev, "--network") == [name] and flag_values(dev, "--network-alias") == [proc.DEV_SERVER], dev

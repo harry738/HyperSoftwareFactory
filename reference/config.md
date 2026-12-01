@@ -76,7 +76,19 @@ The MCP servers each stage may load. An object from server name to an object wit
 
 ### `containers`
 
-The project's job containers: which image they run, which hosts it may add to the job allowlist, and lower resource limits. An object with any of the keys `image` (one image name), `hosts` (a list of host names), `cpus` (a positive number), `memory_mb` and `pids` (positive whole numbers: megabytes of memory, which is also the most memory plus swap, and processes). Each is chosen at or below the [central limits](#central-container-limits); a value outside them, an unknown key or a wrong type refuses onboarding and every run, naming the setting, and the launcher refuses the project's job containers. A key left out takes the safest value: the first permitted image, no hosts beyond the base ones, and `cpus` 2, `memory_mb` 4096 and `pids` 512, or the central limit where that is lower. Default: `{}`. Read by `factory/bin/factory` (onboard), `factory/bin/run` and `factory/bin/launcher` (through `proc.containers`).
+The project's job containers: which image they run, which hosts it may add to the job allowlist, lower resource limits, and the services its checks need. An object with any of the keys `image` (one image name), `hosts` (a list of host names), `cpus` (a positive number), `memory_mb` and `pids` (positive whole numbers: megabytes of memory, which is also the most memory plus swap, and processes), and `services` (a list of test services, below). Each is chosen at or below the [central limits](#central-container-limits); a value outside them, an unknown key or a wrong type refuses onboarding and every run, naming the setting, and the launcher refuses the project's job containers. A key left out takes the safest value: the first permitted image, no hosts beyond the base ones, no services, and `cpus` 2, `memory_mb` 4096 and `pids` 512, or the central limit where that is lower. Default: `{}`. Read by `factory/bin/factory` (onboard), `factory/bin/run`, `factory/bin/gate` and `factory/bin/launcher` (through `proc.containers`).
+
+Each service is an object with `name`, `image` and optionally `env`:
+
+```json
+"containers": {
+  "services": [
+    {"name": "db", "image": "postgres:16", "env": {"POSTGRES_PASSWORD": "test"}}
+  ]
+}
+```
+
+`name` is how the checks reach it, such as `db:5432`: lowercase letters, digits and `-`, unique, and none of `dev-server`, `localhost`, `egress`, `egress-jobs`, `launcher` and `control`. `image` must be on the central `service_images` list; any other refuses onboarding and every run, naming `containers.services[<n>].image` and the central `containers.service_images`. `env` maps environment names to string values for the service; it gets no command, volume or port. In docker mode the launcher starts the services fresh for each run of the builder, `setup.sh` and `checks.sh` (the gate's included) and the page reviewers, on a network private to that run, with the project's resource limits, and removes them when the run ends, passes, fails or is killed. A run seeds what it needs, and `checks.sh` waits for a service to answer. A local run with services is refused: it would reach whatever already listens on the machine.
 
 ### `pr`
 
@@ -120,7 +132,7 @@ The ports a job's servers use. An object with the keys `base` and `step`: job `n
 
 ### `dev_server`
 
-The command that starts the reviewers' dev server, as an argv list, run in the worktree with `{port}` filled in. It is started only when a `ux` or `ui` reviewer runs. It can be left out when a project has no pages. Default: `["node", "node_modules/next/dist/bin/next", "dev", "-p", "{port}"]`, a Next.js dev server. Read by `factory/bin/job`.
+The command that starts the reviewers' dev server, as an argv list, run in the worktree with `{port}` filled in. It is started only when a `ux` or `ui` reviewer runs. It can be left out when a project has no pages. In docker mode the launcher runs it in a job container beside each page reviewer's, in the job's working copy, on the run's private network with the project's services, where the reviewer reaches it as `http://dev-server:<port>`; no other job and not `control` can. Default: `["node", "node_modules/next/dist/bin/next", "dev", "-p", "{port}"]`, a Next.js dev server. Read by `factory/bin/job` (local mode) and `factory/bin/launcher` (docker mode).
 
 ### `prices_usd_per_mtok`
 
@@ -157,8 +169,8 @@ The template has no such key. When it is present, a job that reaches needs-human
 | `images` | The images any project may run jobs in. The first is the factory's base image, which a project that names none gets | `["software-factory:local"]`, the launcher's `FACTORY_JOB_IMAGE` |
 | `hosts` | The hosts any project may add to its job allowlist, one name each, as in `deploy/allow` | `[]` |
 | `cpus`, `memory_mb`, `pids` | The most one job container may use: CPUs, megabytes of memory (and of memory plus swap) and processes | `2`, `4096`, `512` |
-| `service_images` | The images a project's tests may start as services | `[]` |
+| `service_images` | The images a project's test services may run, each named in full | `[]` |
 
 An invalid block, or an unknown key in it, refuses every run and onboarding, naming the setting as `central containers.<key>`. The launcher reads both files at every request, so a lowered limit applies to the next job container, and passes `--cpus`, `--memory`, `--memory-swap` and `--pids-limit` to every one. Nothing in the factory raises a limit.
 
-The proxy's job allowlist still comes from the files in `deploy/allow`: `hosts` is checked, but a project's chosen hosts do not yet reach the proxy. Test services start in a later slice; until then `service_images` is checked and not used.
+The proxy's job allowlist still comes from the files in `deploy/allow`: `hosts` is checked, but a project's chosen hosts do not yet reach the proxy.

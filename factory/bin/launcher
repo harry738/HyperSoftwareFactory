@@ -172,8 +172,8 @@ def plan(req):
                    *(a for k, v in sorted(s["env"].items()) for a in ("-e", f"{k}={v}")), s["image"]]
                   for s in (limits["services"] if hosts else [])]
     if proc.DEV_SERVER in hosts:
-        command = config["dev_server"]
-        if not (isinstance(command, list) and command and all(isinstance(a, str) for a in command)):
+        serve = config["dev_server"]
+        if not (isinstance(serve, list) and serve and all(isinstance(a, str) for a in serve)):
             raise Refused("dev_server: give it as a list of strings")
         try:
             port = proc.port(config, job, 1)
@@ -183,7 +183,7 @@ def plan(req):
                            "--label", f"factory.service={proc.DEV_SERVER}", "--network", name,
                            "--network-alias", proc.DEV_SERVER, *locked, *caps,
                            *mount("/work", f"worktrees/{job}", False), "--workdir", "/work",
-                           limits["image"], *(a.replace("{port}", str(port)) for a in command)])
+                           limits["image"], *(a.replace("{port}", str(port)) for a in serve)])
     if companions:  # first of all, the network they share with the job container and nothing else
         companions.insert(0, [*DOCKER, "network", "create", "--internal", "-o",
                               "com.docker.network.bridge.gateway_mode_ipv4=isolated", *labels, name])
