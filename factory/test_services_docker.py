@@ -15,7 +15,9 @@ containers on the job network stand for another job's, and on a network of their
   fail     the gate on a commit whose checks.sh fails after reaching db
   killed   a builder's run that the engine kills while its services run
   pages    two jobs' page reviewers at once, each with its own job's dev server: each reaches its own by name, and
-           not the other's by address
+           not the other's by address; and a job's two page reviewers at once share its one dev server, which, as
+           `next dev` does, marks the working copy and refuses to start where another already runs, and which stays
+           up until the last of them ends
 
 Afterwards no container or network of the project is left: the services and their networks went with each run.
 """
@@ -242,7 +244,8 @@ def control():
     (t.CONF / "setup.sh").unlink(missing_ok=True)
     (t.CONF / "checks.sh").write_text(CHECKS)
     c = t.config(containers={"services": [{"name": "db", "image": SERVICE_IMAGE, "env": {"GREETING": GREETING}}]},
-                 dev_server=["python", "-m", "http.server", "{port}"])
+                 # As `next dev`: one per working copy, so a second one there would fail and leave its reviewer no page.
+                 dev_server=["sh", "-c", "set -C && : > .dev-server.lock && exec python -m http.server {port}"])
     (home / "projects" / "demo").mkdir()
     (home / "projects" / "demo" / "config.json").write_text(json.dumps(c))
     main = git("rev-parse", f"origin/{c['base_branch']}")
@@ -290,24 +293,35 @@ def control():
         pages[job_id] = (job_on(job_id, main), c["ports"]["base"] + c["ports"]["step"] * int(job_id[:3]) + 1)
         (t.HOME / "work" / "demo" / "worktrees" / job_id).mkdir(parents=True, exist_ok=True)
         (t.HOME / "work" / "demo" / "worktrees" / job_id / "whoami.txt").write_text(job_id)
-    # The other page reviewer: waits for its own dev server, says where it is, and waits to be told to stop.
-    other_folder, other_port = pages[OTHER_PAGE]
-    other_out = Path(f"/vol/demo/runs/{OTHER_PAGE}/reviewer-ux/out")
-    waiting = launch("reviewer-ux", other_folder, ["python", "-c", (
-        "import os, socket, time, urllib.request\n"
-        "for _ in range(600):\n"
-        "  try:\n"
-        f"    said = urllib.request.urlopen('http://dev-server:{other_port}/whoami.txt', timeout=3).read().decode(); break\n"
-        "  except OSError: time.sleep(0.2)\n"
-        "open('/out/up', 'w').write(said + ' ' + socket.gethostbyname('dev-server'))\n"
-        "while not os.path.exists('/out/stop'): time.sleep(0.2)\n")], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    for _ in range(600):
-        if (other_out / "up").exists() and (other_out / "up").read_text():
-            break
-        assert waiting.poll() is None, waiting.stdout.read()
-        time.sleep(0.2)
-    said, other_address = (other_out / "up").read_text().split()
+    def waiter(role, job_id):
+        """A page reviewer that waits for its job's dev server, says where it is, waits to be told to stop, and then
+        reaches the dev server once more. Returns the process, its output folder and what it said: whose page it got
+        and the dev server's address."""
+        at = pages[job_id][1]
+        out = Path(f"/vol/demo/runs/{job_id}/{role}/out")
+        p = launch(role, pages[job_id][0], ["python", "-c", (
+            "import os, socket, time, urllib.request\n"
+            "for _ in range(600):\n"
+            "  try:\n"
+            f"    said = urllib.request.urlopen('http://dev-server:{at}/whoami.txt', timeout=3).read().decode(); break\n"
+            "  except OSError: time.sleep(0.2)\n"
+            "open('/out/up', 'w').write(said + ' ' + socket.gethostbyname('dev-server'))\n"
+            "while not os.path.exists('/out/stop'): time.sleep(0.2)\n"
+            f"print('still:', urllib.request.urlopen('http://dev-server:{at}/whoami.txt', timeout=3).read().decode())\n")],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        for _ in range(600):
+            if (out / "up").exists() and (out / "up").read_text():
+                break
+            assert p.poll() is None, p.stdout.read()
+            time.sleep(0.2)
+        return p, out, (out / "up").read_text().split()
+
+    other_port = pages[OTHER_PAGE][1]
+    waiting, other_out, (said, other_address) = waiter("reviewer-ux", OTHER_PAGE)
     assert said == OTHER_PAGE, said
+    # This job's ui reviewer: already running when its ux reviewer starts, and still running when that one ends.
+    beside, beside_out, (said, beside_address) = waiter("reviewer-ui", PAGE)
+    assert said == PAGE, said
     folder, port = pages[PAGE]
     res = launch("reviewer-ux", folder, ["python", "-c", (
         "import socket, time, urllib.request\n"
@@ -317,13 +331,20 @@ def control():
         "  except OSError: time.sleep(0.2)\n"
         "try:\n"
         f"  socket.create_connection(('{other_address}', {other_port}), 3).close(); print('other: connects')\n"
-        "except OSError: print('other: does not connect')\n")], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        "except OSError: print('other: does not connect')\n"
+        "print('at:', socket.gethostbyname('dev-server'))\n")], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     out, _ = res.communicate(timeout=300)
     (other_out / "stop").write_text("")
     waiting.communicate(timeout=120)
     assert res.returncode == 0 and f"own: {PAGE}" in out and "other: does not connect" in out, out
     assert waiting.returncode == 0
     print("ok  each page reviewer reached its own job's dev server by name, and not the other job's by address")
+    assert f"at: {beside_address}" in out, f"the job's page reviewers reach one dev server: {out} / {beside_address}"
+    (beside_out / "stop").write_text("")
+    said, _ = beside.communicate(timeout=120)
+    assert beside.returncode == 0 and f"still: {PAGE}" in said, said
+    print("ok  a job's two page reviewers at once shared its one dev server, which writes in the working copy, and it"
+          " stayed up until the last of them ended")
 
 
 if __name__ == "__main__":

@@ -947,7 +947,7 @@ def port(job, offset):
 def start_dev_server(job, wait_seconds=180):
     if not ({"ux", "ui"} & set(reviewers(job)) and CONFIG.get("dev_server")):
         return
-    if DOCKER:  # the launcher starts it in a job container beside each page reviewer's
+    if DOCKER:  # the launcher starts it in a job container that the page reviewers share
         return
     p = port(job, 1)
     if not proc.listening(p):

@@ -403,7 +403,7 @@ def review(j):
 
     def one(r, extra="", resume=None):
         page = f" Port: {port(j, 1)}." if r in {"ux", "ui"} else ""
-        if page and DOCKER:  # the launcher starts the dev server beside the reviewer's container, under this name
+        if page and DOCKER:  # the launcher starts the dev server beside the page reviewers' containers, under this name
             page += f" Dev server: http://{proc.DEV_SERVER}:{port(j, 1)}."
         path = rd / f"review-{r}.md"
         # Read-only: a reviewer reads the repo and writes its one review file. It has no shell, except that a

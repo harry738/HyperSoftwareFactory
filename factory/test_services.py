@@ -26,6 +26,7 @@ CALLS = TMP / "docker-calls.jsonl"
 FAKE_DOCKER = TMP / "fake_docker.py"
 # The stand-in appends each call's arguments as a line. An attached `run` prints a line and exits FAKE_EXIT, after
 # FAKE_SLEEP seconds unless `kill` stops it first; `run -d` of FAKE_FAIL_IMAGE fails; `ps` and `network ls` print FAKE_LEFT.
+# A dev server marks the working copy it mounts and fails when another already has, as `next dev` does.
 FAKE_DOCKER.write_text(r'''
 import json, os, sys, time
 args = sys.argv[1:]
@@ -42,6 +43,13 @@ if args[:1] == ["run"] and "-d" not in args:
             sys.exit(137)
         time.sleep(0.1)
     sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
+if args[:1] == ["run"] and "factory.service=dev-server" in args:
+    work = next(a for a in args if "dst=/work" in a).replace("/", "_").replace(",", "_").replace("=", "_")
+    try:
+        open(os.environ["FAKE_DOCKER_CALLS"] + ".dev-server-" + work, "x").close()
+    except FileExistsError:
+        print("another dev server is running in this folder", file=sys.stderr)
+        sys.exit(1)
 if args[:1] == ["run"] and os.environ.get("FAKE_FAIL_IMAGE") in args:
     print("Unable to find image", file=sys.stderr)
     sys.exit(125)
@@ -167,7 +175,11 @@ def test_a_service_image_outside_the_central_list_refuses_the_run_and_starts_not
 def test_a_page_reviewer_gets_its_own_jobs_dev_server_on_its_private_network():
     configure([DB], dev_server=DEV)
     args, _, companions = launcher.plan(request(role="reviewer-ux", command=["claude"]))
-    name = args[args.index("--name") + 1]
+    name = companions[0][-1]
+    assert name == "factory-project-alpha-007-add-a-page-pages", "named after the job: both page reviewers share it"
+    assert flag_values(job_flags(args), "--network") == ["factory-jobs-test", name], args
+    ui, _, ui_companions = launcher.plan(request(role="reviewer-ui", command=["claude"]))
+    assert [flag_values(c, "--name") + c[-1:] for c in ui_companions] == [flag_values(c, "--name") + c[-1:] for c in companions]         and flag_values(job_flags(ui), "--network") == ["factory-jobs-test", name],         "the job's other page reviewer joins the same network, with the same services and dev server"
     dev = companions[-1][len(launcher.DOCKER):]
     assert args[-1:] == ["claude"], "the reviewer runs its own command, beside the dev server"
     port = PORTS["base"] + PORTS["step"] * 7 + 1
@@ -258,6 +270,42 @@ def test_services_and_their_network_go_when_the_run_ends_passes_fails_or_is_kill
     name = run_name()
     assert any(c[:2] == ["kill", name] for c in calls()), calls()
     assert removed(name), calls()
+
+
+def test_a_jobs_two_page_reviewers_at_once_share_one_dev_server_until_the_last_ends():
+    configure([DB], dev_server=DEV)
+    CALLS.unlink(missing_ok=True)
+    for lock in TMP.glob(CALLS.name + ".dev-server-*"):
+        lock.unlink()
+    codes = {}
+    reviewers = [threading.Thread(target=lambda r=r: codes.update({r: served(request(role=r, command=["claude"]))}))
+                 for r in ("reviewer-ux", "reviewer-ui")]
+    os.environ["FAKE_SLEEP"] = "4"
+    try:
+        for t in reviewers:
+            t.start()
+            time.sleep(1)  # the second starts while the first runs
+        for t in reviewers:
+            t.join(60)
+    finally:
+        del os.environ["FAKE_SLEEP"]
+    assert codes == {"reviewer-ux": 0, "reviewer-ui": 0}, (codes, calls())
+    seen = calls()
+    net = "factory-project-alpha-007-add-a-page-pages"
+    creates = [c for c in seen if c[:2] == ["network", "create"]]
+    devs = [c for c in seen if c[:1] == ["run"] and "factory.service=dev-server" in c]
+    assert len(creates) == 1 and creates[0][-1] == net, creates
+    assert len(devs) == 1, "one dev server in the job's working copy, not one per reviewer"
+    jobs = [c for c in seen if c[:1] == ["run"] and "-d" not in c]
+    assert len(jobs) == 2 and all(flag_values(c, "--network")[-1] == net for c in jobs), jobs
+    downs = [c for c in seen if c[:2] == ["ps", "-aq"] and f"label=factory.run={net}" in c]
+    assert len(downs) == 1 and removed(net), "removed once, when the last reviewer ended, not when the first did"
+    assert not launcher.NETWORKS, "nothing is left on record"
+    CALLS.unlink(missing_ok=True)
+    for lock in TMP.glob(CALLS.name + ".dev-server-*"):
+        lock.unlink()
+    assert served(request(role="reviewer-ux", command=["claude"])) == 0, calls()
+    assert removed(net), "a later review starts it afresh and removes it again"
 
 
 def test_a_service_that_does_not_start_refuses_the_run_and_leaves_nothing():

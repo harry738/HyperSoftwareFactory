@@ -178,7 +178,8 @@ DEFAULT_LIMITS = {"cpus": 2, "memory_mb": 4096, "pids": 512}
 CENTRAL_LISTS = ("images", "hosts", "service_images")
 HOST = re.compile(r"\.?[a-z0-9-]+(\.[a-z0-9-]+)+")  # as in deploy/allow: ".example.com" means its subdomains
 # docker mode: the runs that get the project's test services, each started fresh on a network private to that run;
-# the page reviewers also get the project's dev server there, under the name DEV_SERVER.
+# the page reviewers also get the project's dev server there, under the name DEV_SERVER. A job's page reviewers
+# share that network, its services and its one dev server.
 SERVICE_ROLES = {"builder", "setup", "setup-base", "setup-gate", "checks", "reviewer-ux", "reviewer-ui"}
 DEV_SERVER_ROLES = {"reviewer-ux", "reviewer-ui"}
 DEV_SERVER = "dev-server"
