@@ -173,6 +173,48 @@ def test_a_failing_isolation_check_stops_the_run_before_any_stage():
         t.gh_state(lambda s: s["issues"][2].update(labels=[]))
 
 
+# Docker mode without Docker: each run_command call is recorded with the command it sent to the launcher's client.
+RECORD_LAUNCH = r'''
+import importlib.util, json, os, sys, time
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("proc", %r)
+proc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(proc)
+real = proc.run_command
+def run_command(role, job_id, *args, **kwargs):
+    p = real(role, job_id, *args, **kwargs)
+    folder = Path(%r)
+    folder.mkdir(exist_ok=True)
+    (folder / ("%%020d-%%d.json" %% (time.time_ns(), os.getpid()))).write_text(json.dumps(
+        {"role": role, "args": [str(a) for a in p.args]}))
+    return p
+proc.run_command = run_command
+sys.modules["proc"] = proc
+''' % ((BIN / "proc.py").as_posix(), (t.TMP / "launches").as_posix())
+
+
+def test_the_gate_cache_off_values_reach_the_checks_container():
+    hook = t.TMP / "hook-launches"
+    hook.mkdir()
+    (hook / "sitecustomize.py").write_text(RECORD_LAUNCH)
+    before = json.loads((t.CONF / "config.json").read_text())
+    t.config(gate_env={"MY_CACHE": "off"})
+    (t.HOME / "config.json").write_text('{"runner": "docker"}')
+    try:
+        res = subprocess.run([sys.executable, str(BIN / "gate"), t.job(1)["id"]], capture_output=True, text=True,
+                             env=t.env(FACTORY_PROJECT="demo", PYTHONPATH=str(hook),
+                                       FACTORY_LAUNCHER=str(t.TMP / "no-such.sock")))
+        made = [json.loads(f.read_text()) for f in sorted((t.TMP / "launches").glob("*.json"))]
+        assert made, res.stdout + res.stderr
+        for r in made:  # the first run and the gate's retry, both through the launcher's client
+            assert r["role"] == "checks" and r["args"][2:5] == ["launch", "checks", t.job(1)["id"]], r
+            assert json.loads(r["args"][5]) == ["env", "FACTORY_GATE=1", "TURBO_FORCE=true", "NX_SKIP_NX_CACHE=true",
+                                                "MY_CACHE=off", "bash", "/job/checks.sh"], r
+    finally:
+        (t.HOME / "config.json").unlink()
+        (t.CONF / "config.json").write_text(json.dumps(before))
+
+
 if __name__ == "__main__":
     began = time.monotonic()
     t.set_up()

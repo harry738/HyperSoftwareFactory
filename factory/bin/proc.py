@@ -6,6 +6,8 @@
   runner()                how stages, checks and setup run: `runner` in <home>/config.json, "local" or "docker"
   run_command(role, ...)  start an agent stage, checks.sh or setup.sh for a job; the one place they start
   stage_folders(...)      docker mode: a stage run's fresh inputs and empty output folder, from the job folder
+  script_run(...)         docker mode: a checks.sh or setup.sh run's folders, and the command its container runs
+  private_cache(...)      docker mode: a job's private package cache, which starts as a copy of the trusted one
   collect(...)            docker mode: copy the files a stage may write from its output folder into the job folder
   lock(f)                 wait for an exclusive lock on an open file, as flock does
   spawn_detached(...)     start a process that outlives the script (the review dev server)
@@ -132,6 +134,9 @@ def layout():
 
 
 ROLES = ("agent", "checks", "setup")
+# docker mode: the launcher roles a checks.sh or setup.sh run may take. setup-base is setup.sh on a clean copy of a
+# commit already on the base branch, the only run that writes the project's trusted package cache.
+SCRIPT_STAGES = {"checks": ("checks",), "setup": ("setup", "setup-base")}
 RUNNERS = ("local", "docker")
 # The only environment names a job container gets, with the caller's values. No GitHub token is on it.
 JOB_ENV = ("CLAUDE_CODE_OAUTH_TOKEN", "BASH_MAX_TIMEOUT_MS", "BASH_DEFAULT_TIMEOUT_MS")
@@ -157,18 +162,24 @@ def runner():
     return mode
 
 
-def run_command(role, job_id, cmd, cwd, env=None, stage=None, **popen_kwargs):
+def run_command(role, job_id, cmd, cwd, env=None, stage=None, values=None, **popen_kwargs):
     """Start an agent stage, checks.sh or setup.sh for job_id and return its Popen; the caller waits and reads.
-    In local mode it is subprocess.Popen with the arguments unchanged. In docker mode an agent stage (`stage` is
-    its agent name) goes to the launcher through this file's `launch` client, which the caller kills to stop it."""
+    In local mode it is subprocess.Popen with the arguments unchanged. In docker mode it goes to the launcher through
+    this file's `launch` client, which the caller kills to stop it: an agent stage as `stage`, its agent name; and
+    checks.sh or setup.sh (cmd is [bash, script]) as `stage` or else `role`, with only the script as input and
+    `values` set in the container. In local mode `values` is not used: env carries them."""
     if role not in ROLES:
         sys.exit(f"factory: unknown role {role!r} for run_command; the roles are {', '.join(ROLES)}")
-    if runner() == "docker" and role == "agent":
-        if not stage:
+    if role != "agent" and stage not in (None, *SCRIPT_STAGES[role]):
+        sys.exit(f"factory: {role} cannot run as {stage!r}; it runs as {' or '.join(SCRIPT_STAGES[role])}")
+    if runner() == "docker":
+        if role == "agent" and not stage:
             sys.exit("factory: run_command needs the stage name for an agent in docker mode")
+        if role != "agent":
+            stage = stage or role
+            cmd = script_run(stage, job_id, Path(cmd[-1]), values)
         return subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "launch", stage, job_id, json.dumps(cmd)],
                                 cwd=cwd, env=env, **popen_kwargs)
-    # ponytail: in docker mode checks.sh and setup.sh still run here, in control; slice 4 moves them into job containers.
     return subprocess.Popen(cmd, cwd=cwd, env=env, **popen_kwargs)
 
 
@@ -197,11 +208,12 @@ def launch(stage, job_id, cmd):
         return 1
 
 
-def stage_folders(job_folder, role):
+def stage_folders(job_folder, role, checks=None):
     """docker mode: make a stage run's folders fresh and return (inputs, output). The inputs are a copy of the job
     folder without the engine records; the output folder is empty. They are <work>/<project>/runs/<job>/<role>/in
     and /out, where the launcher mounts them from. Also makes the job's Claude session folder and its working
-    copy's folder, which intake runs before the worktree exists in."""
+    copy's folder, which intake runs before the worktree exists in. For the builder it also copies `checks`, the
+    project's checks.sh, alone into the run's checks/ folder, and makes the job's private cache."""
     job_folder = Path(job_folder)
     work, job_id = job_folder.parents[1], job_folder.name
     run = work / "runs" / job_id / role
@@ -211,7 +223,43 @@ def stage_folders(job_folder, role):
     (run / "out").mkdir()
     for folder in (work / "sessions" / job_id, work / "worktrees" / job_id):
         folder.mkdir(parents=True, exist_ok=True)
+    if role == "builder":  # its own checks command: the project's checks.sh alone, and the job's private cache
+        (run / "checks").mkdir()
+        if checks and Path(checks).exists():
+            shutil.copyfile(checks, run / "checks" / "checks.sh")
+        private_cache(work, job_id)
     return run / "in", run / "out"
+
+
+def script_run(role, job_id, script, values=None):
+    """docker mode: make a checks.sh or setup.sh run's input and output folders fresh, the input holding only a copy
+    of the script, make the cache the launcher mounts, and return the command the container runs: the script with
+    `values` set. For setup-base the engine has already put the clean copy of the base commit in the run's work/."""
+    work = layout()["jobs"].parent
+    run = work / "runs" / job_id / role
+    for folder in (run / "in", run / "out"):
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True)
+    shutil.copyfile(script, run / "in" / script.name)
+    if role == "setup":
+        private_cache(work, job_id)
+    else:  # setup-base writes the trusted cache, checks reads it
+        (work / "caches" / "trusted").mkdir(parents=True, exist_ok=True)
+    return ["env", *(f"{k}={v}" for k, v in (values or {}).items()), "bash", f"/job/{script.name}"]
+
+
+def private_cache(work, job_id):
+    """docker mode: the job's private package cache, <work>/caches/jobs/<job>. The first call copies the project's
+    trusted cache, <work>/caches/trusted, which it makes when missing; later calls keep what the job wrote.
+    factory/bin/job deletes it when the job ends."""
+    trusted, private = Path(work) / "caches" / "trusted", Path(work) / "caches" / "jobs" / job_id
+    trusted.mkdir(parents=True, exist_ok=True)
+    if not private.exists():
+        partial = private.with_name(private.name + ".partial")
+        shutil.rmtree(partial, ignore_errors=True)
+        shutil.copytree(trusted, partial, symlinks=True)  # a link is copied as a link, never followed
+        partial.rename(private)
+    return private
 
 
 def collect(output, job_folder, names, limit=OUTPUT_LIMIT):

@@ -24,9 +24,16 @@ Usage:
   job summary [<job>...]         table of jobs: issue, stage, PR, cost, time
 
 <job> is a job id (004-dark-mode) or an issue number (12).
+
+With `runner` "docker", setup.sh runs in job containers (factory/bin/launcher). When the project's trusted package
+cache was not filled from origin/<base>'s current commit, setup.sh first runs on a clean copy of that commit (role
+setup-base, setup-base.log in the job folder), the only run that writes the trusted cache. The job's own setup then
+runs in its working copy with a private cache that starts as a copy of the trusted one and is deleted when the job
+is merged or rejected.
 """
 
 import fnmatch
+import io
 import json
 import os
 import re
@@ -34,6 +41,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import time
 import urllib.error
 import urllib.request
@@ -627,6 +635,8 @@ def advance(job, stage):
                 run(["git", "worktree", "add", "-b", job["branch"], job["worktree"], f"origin/{BASE}"])
             setup = LAYOUT["setup"]
             if setup.exists() and not (d / "setup.ok").exists():  # the project's one-off setup, once per worktree
+                if proc.runner() == "docker":
+                    trusted_setup(job, setup)
                 p = proc.run_command("setup", job["id"], [proc.bash(), setup.as_posix()], job["worktree"],
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 out, err = p.communicate()
@@ -781,6 +791,31 @@ def advance(job, stage):
     return job
 
 
+def trusted_setup(job, setup):
+    """docker mode: fill the project's trusted package cache from origin/<base>'s current commit, unless it already
+    was. setup.sh runs as setup-base on a clean copy of that commit (git archive: no .git, nothing from the job),
+    the only run whose container may write the trusted cache."""
+    d, caches = JOBS / job["id"], WORKTREES.parent / "caches"
+    commit = run(["git", "rev-parse", f"origin/{BASE}"]).stdout.strip()
+    stamp = caches / "trusted-commit"
+    if stamp.exists() and stamp.read_text().strip() == commit:
+        return
+    checkout = WORKTREES.parent / "runs" / job["id"] / "setup-base" / "work"
+    shutil.rmtree(checkout, ignore_errors=True)
+    checkout.mkdir(parents=True)
+    tar = subprocess.run(["git", "archive", "--format=tar", commit], cwd=REPO, capture_output=True, check=True).stdout
+    with tarfile.open(fileobj=io.BytesIO(tar)) as t:
+        t.extractall(checkout, filter="data")
+    p = proc.run_command("setup", job["id"], [proc.bash(), setup.as_posix()], checkout, stage="setup-base",
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    out, err = p.communicate()
+    (d / "setup-base.log").write_text(out + err)
+    require(p.returncode == 0, f"setup.sh failed with exit {p.returncode} on origin/{BASE} ({commit[:7]}), filling "
+                               "the trusted cache; see setup-base.log in the job folder")
+    stamp.write_text(commit)
+    shutil.rmtree(checkout, ignore_errors=True)
+
+
 def remove_worktree(job):
     """Delete a finished job's worktree and branch. binley: safe to repeat, and
     never fails the transition: on Windows a file another process still holds
@@ -794,6 +829,7 @@ def remove_worktree(job):
         shutil.rmtree(path, ignore_errors=True)
     run(["git", "worktree", "prune"], check=False)
     run(["git", "branch", "-D", job["branch"]], check=False)
+    shutil.rmtree(WORKTREES.parent / "caches" / "jobs" / job["id"], ignore_errors=True)  # docker mode's private cache
     if path.exists():
         print(f"job: warning: couldn't delete {path}; delete it by hand", file=sys.stderr)
 
