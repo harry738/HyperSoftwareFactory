@@ -426,7 +426,8 @@ def test_the_login_route_an_agent_stage_pins_is_the_launchers_own():
     for name, value in launcher.PROXY_ENV.items():
         assert proc.LOGIN_ROUTE[name] == value, (name, proc.LOGIN_ROUTE.get(name), value)
     assert proc.LOGIN_ROUTE["ANTHROPIC_BASE_URL"] == "https://api.anthropic.com"
-    assert proc.LOGIN_ROUTE["NODE_TLS_REJECT_UNAUTHORIZED"] == "1" and proc.LOGIN_ROUTE["NODE_EXTRA_CA_CERTS"] == ""
+    assert proc.LOGIN_ROUTE["NODE_TLS_REJECT_UNAUTHORIZED"] == "1"
+    assert all(proc.LOGIN_ROUTE[f"CLAUDE_CODE_USE_{p}"] == "" for p in ("BEDROCK", "VERTEX", "FOUNDRY"))
 
 
 def test_the_job_seccomp_profile_is_dockers_default_plus_what_the_sandbox_needs():

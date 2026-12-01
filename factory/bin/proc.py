@@ -155,12 +155,14 @@ JOB_ENV = ("CLAUDE_CODE_OAUTH_TOKEN", "BASH_MAX_TIMEOUT_MS", "BASH_DEFAULT_TIMEO
 _JOB_PROXY = "http://egress-jobs:3128"
 LOGIN_ROUTE = {
     "ANTHROPIC_BASE_URL": "https://api.anthropic.com",
-    "ANTHROPIC_BEDROCK_BASE_URL": "", "ANTHROPIC_VERTEX_BASE_URL": "",
-    "CLAUDE_CODE_USE_BEDROCK": "", "CLAUDE_CODE_USE_VERTEX": "",
+    "ANTHROPIC_BEDROCK_BASE_URL": "", "ANTHROPIC_VERTEX_BASE_URL": "", "ANTHROPIC_FOUNDRY_BASE_URL": "",
+    "CLAUDE_CODE_USE_BEDROCK": "", "CLAUDE_CODE_USE_VERTEX": "", "CLAUDE_CODE_USE_FOUNDRY": "",
     "HTTPS_PROXY": _JOB_PROXY, "HTTP_PROXY": _JOB_PROXY, "https_proxy": _JOB_PROXY, "http_proxy": _JOB_PROXY,
     "NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1", "NODE_USE_ENV_PROXY": "1",
-    "NODE_TLS_REJECT_UNAUTHORIZED": "1", "NODE_EXTRA_CA_CERTS": "",
+    "NODE_TLS_REJECT_UNAUTHORIZED": "1",
 }
+# ponytail: this rests on Claude Code's documented settings order (--settings above project settings), checked by
+# unit tests only; a docker test with hostile project settings against real claude would prove it.
 ENGINE_RECORDS = {"job.json", "usage.jsonl", "isolation.md"}  # never copied into a stage's inputs
 OUTPUT_LIMIT = 1_000_000  # bytes: a larger file in a stage's output folder is not copied in
 
