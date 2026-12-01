@@ -24,6 +24,10 @@ origin/<base>: fetch, then fast-forward only, and print `checkout: <base> at
 files, that cannot fetch or that has diverged stops the run with a `checkout:`
 line and exit 1, before anything else runs, and is left untouched.
 
+A project with a roadmap.json then syncs its roadmap (factory/bin/roadmap sync
+--run), before any job. The sync drives nothing yet: a refused, halted or failed
+sync is reported and the run goes on.
+
 With `runner` "docker" in $FACTORY_HOME/config.json, each agent stage runs in its own job container, started
 by the launcher (factory/bin/launcher): it sees the job's working copy at /work, its inputs (the job folder without
 job.json and the cost rows) read-only at /job, and writes to an empty /out, from which this script copies in only
@@ -571,8 +575,20 @@ def update_checkout():
     print(f"checkout: {base} at {git('rev-parse', 'HEAD').stdout.strip()}", flush=True)
 
 
+def roadmap_sync():
+    """Sync the roadmap of a project that has one, before any work (RA-1). It drives nothing yet, so a refused,
+    halted or failed sync is reported and the run goes on. The sync writes its own line in roadmap.runs.jsonl."""
+    if not (LAYOUT["config"].parent / "roadmap.json").exists():
+        return
+    res = script("roadmap", "sync", "--run")
+    print((res.stdout + res.stderr).strip(), flush=True)
+    if res.returncode != 0:
+        print(f"roadmap: the sync failed (exit {res.returncode}); the run goes on", flush=True)
+
+
 def main(argv):
     update_checkout()
+    roadmap_sync()
     only = int(argv[0]) if argv else None
     res = script("policy")
     print((res.stdout + res.stderr).strip(), flush=True)

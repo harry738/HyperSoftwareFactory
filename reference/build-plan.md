@@ -100,6 +100,7 @@ Taken in v6.6 unless marked. Each can be reversed by a reviewed change to this f
 
 ### Priority engineering backlog
 
+<!-- roadmap snapshot: start -->
 | ID | Priority | Status | Evidence | Work item | Acceptance / dependency |
 |---|---|---|---|---|---|
 | R1.1 | P0 | in progress | stand-in tested (readiness checklist) | First real run (E1.6), readiness doctor, CI parity | Confirm target required checks and scoped credentials; capture complete issue-to-PR evidence. Done in part: the readiness checklist (E1.2), printed by `factory onboard` and `factory check`, including the Claude CLI's sign-in and version (#62). Tested in `factory/test_run.py`. Not yet: the first real run (E1.6) and CI parity. |
@@ -124,6 +125,7 @@ Taken in v6.6 unless marked. Each can be reversed by a reviewed change to this f
 | R5.3 | P1 | planned | — | Model-provider layer | Schema first, then adapters, per [reference/llm-provider-integration.md](llm-provider-integration.md). Retry the same model on 429 and 5xx; never fall back on 400, auth, policy or budget errors; data leaving the LAN denied by default. Not before R3.1. Moving a stage down to a cheaper Claude model when its own model is unavailable is already done (E2.2). |
 | R6.1 | P2 | planned | — | Governed autonomy (A1–A7) | Separate implementation and activation; LOW tier initially; isolation, required CI, assurance, rollback and per-project evidence before operator opt-in. |
 | R6.2 | P2 | planned | — | External intake (F4/F8) | Tool-less summarisation of untrusted inputs, provenance, deduplication, approved proposals; no automatic queueing before policy permits. |
+<!-- roadmap snapshot: end -->
 
 Status is one of planned, in progress, blocked, implemented, verified, released. Evidence is one of documented, stand-in tested, real-project verified, release gate met; a dash means none yet. The v6.9 values were copied from the "Done" notes in the last column and promote nothing: a row with no note is `planned` until the operator corrects it. `documented` on a planned row means its design is merged. Change both columns in the PR that changes the facts.
 

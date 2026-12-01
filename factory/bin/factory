@@ -11,8 +11,12 @@
                                                                      prints [{"ok": bool, "what": str, "fix": str}]
   factory job <project> <command> [<args>...]                        a factory/bin/job command for the project, with stdin
   factory roadmap <project> check                                    check projects/<project>/roadmap.json; reads only
-  factory roadmap <project> sync                                     compute each item's status from GitHub and the job
-                                                                     records into projects/<project>/roadmap.status.json
+  factory roadmap <project> sync                                     compute each item's status and rank from GitHub and
+                                                                     the job records into projects/<project>/
+                                                                     roadmap.status.json, write ROADMAP.md beside it and
+                                                                     append one line to roadmap.runs.jsonl
+  factory roadmap <project> view [--table]                           print ROADMAP.md, or with --table the roadmap as one
+                                                                     Markdown table for a published snapshot; reads only
 
 The factory home is $FACTORY_HOME (default ~/factory-home). It holds
 projects/<project>/ (config.json, checks.sh, an optional setup.sh) and
@@ -255,8 +259,8 @@ def main(argv):
         sys.exit(in_project(argv[1], "job", *argv[2:]))  # stdin is inherited, so feedback and reasons pass through
     elif argv[:1] == ["check"] and (len(argv) == 2 or argv[2:] == ["--json"]):
         check(argv[1], len(argv) == 3)
-    elif argv[:1] == ["roadmap"] and len(argv) == 3 and argv[2] in {"check", "sync"}:
-        sys.exit(in_project(argv[1], "roadmap", argv[2]))
+    elif argv[:1] == ["roadmap"] and argv[2:] in (["check"], ["sync"], ["view"], ["view", "--table"]):
+        sys.exit(in_project(argv[1], "roadmap", *argv[2:]))
     elif argv[:1] == ["status"] and len(argv) <= 2:
         for name in argv[1:] or projects():
             print(f"== {name}", flush=True)
