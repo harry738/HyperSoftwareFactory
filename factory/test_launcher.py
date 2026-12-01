@@ -309,6 +309,27 @@ def test_only_allowed_environment_names_reach_the_container():
     assert {n.split("=", 1)[0] for n in names if "=" in n} == {*launcher.PROXY_ENV, *launcher.CACHE_ENV},         "only the launcher's own values"
 
 
+def test_a_script_run_never_gets_the_model_login():
+    """setup.sh and checks.sh run project and branch code, with no claude parent to scrub the environment."""
+    for role in launcher.SCRIPTS:
+        for env in ({"CLAUDE_CODE_OAUTH_TOKEN": "login-123"}, {"BASH_MAX_TIMEOUT_MS": "1000"}):
+            assert refused({**script_request(role), "env": env}), (role, env)
+        assert refused(script_request(role)) is None, role
+    assert refused(request(role="builder", env={"CLAUDE_CODE_OAUTH_TOKEN": "login-123"})) is None
+    # The engine's own environment holds the login; the client leaves it out of every script run's request.
+    os.environ.update(CLAUDE_CODE_OAUTH_TOKEN="login-123", BASH_MAX_TIMEOUT_MS="1000", FACTORY_PROJECT="project-alpha")
+    try:
+        for stage in ("setup", "setup-base", "checks"):
+            req = proc.launch_request(stage, "001-x", ["env", "bash", "/job/setup.sh"])
+            assert req["env"] == {}, (stage, req)
+            launcher.docker_args(req)
+        req = proc.launch_request("builder", "001-x", ["claude", "-p", "x"])
+        assert req["env"] == {"CLAUDE_CODE_OAUTH_TOKEN": "login-123", "BASH_MAX_TIMEOUT_MS": "1000"}, req
+    finally:
+        for k in ("CLAUDE_CODE_OAUTH_TOKEN", "BASH_MAX_TIMEOUT_MS", "FACTORY_PROJECT"):
+            del os.environ[k]
+
+
 def test_docker_gets_the_arguments_the_builder_made_and_a_name_to_kill():
     out, seen, name = started(request(role="reviewer-code"))
     assert seen["argv"][0] == "run" and seen["argv"][seen["argv"].index("--name") + 1] == name, seen

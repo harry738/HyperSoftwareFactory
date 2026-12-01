@@ -10,7 +10,7 @@ line with exactly these fields and no others:
   role           the stage's agent name, such as builder or reviewer-code; or setup (the job's setup.sh), setup-base
                  (setup.sh on a clean copy of a commit already on the base branch) or checks (the gate's checks.sh)
   command        the command to run in the container, a list of strings
-  env            values for names on proc.JOB_ENV only
+  env            values for names on proc.JOB_ENV only, for agent stages; empty for setup, setup-base and checks
 
 The launcher, not the caller, decides everything else: the image, the unprivileged user, no capabilities,
 no-new-privileges, a read-only root filesystem, a tmpfs for /tmp, removal on exit, the job network (internal; its
@@ -99,6 +99,8 @@ def docker_args(req):
         raise Refused("env must map names to strings")
     if unknown := sorted(set(env) - set(proc.JOB_ENV)):
         raise Refused(f"environment names not allowed: {', '.join(unknown)}; allowed: {', '.join(proc.JOB_ENV)}")
+    if env and role in SCRIPTS:  # setup.sh and checks.sh run project and branch code: no model login, no values
+        raise Refused(f"a {role} run takes no environment values, not {', '.join(sorted(env))}")
 
     def mount(target, subpath, readonly):
         # volume-nocopy: an empty folder mounted on a path the container has (/work is the working directory) would

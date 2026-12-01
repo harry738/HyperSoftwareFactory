@@ -183,11 +183,18 @@ def run_command(role, job_id, cmd, cwd, env=None, stage=None, values=None, **pop
     return subprocess.Popen(cmd, cwd=cwd, env=env, **popen_kwargs)
 
 
+def launch_request(stage, job_id, cmd):
+    """The launcher request for one run. An agent stage carries the JOB_ENV values that are set in this
+    environment; a checks.sh or setup.sh run carries none, so project and branch code never gets the model login."""
+    scripts = {s for stages in SCRIPT_STAGES.values() for s in stages}
+    env = {} if stage in scripts else {k: os.environ[k] for k in JOB_ENV if k in os.environ}
+    return {"project": os.environ.get("FACTORY_PROJECT", ""), "job": job_id, "role": stage, "command": cmd, "env": env}
+
+
 def launch(stage, job_id, cmd):
-    """docker mode's client: send one request to the launcher, write the container's output to stdout as it comes,
-    and return its exit code. The request carries only the JOB_ENV values that are set in this environment."""
-    request = {"project": os.environ.get("FACTORY_PROJECT", ""), "job": job_id, "role": stage, "command": cmd,
-               "env": {k: os.environ[k] for k in JOB_ENV if k in os.environ}}
+    """docker mode's client: send launch_request's request to the launcher, write the container's output to stdout
+    as it comes, and return its exit code."""
+    request = launch_request(stage, job_id, cmd)
     path = os.environ.get("FACTORY_LAUNCHER", "/run/launcher/launcher.sock")
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
