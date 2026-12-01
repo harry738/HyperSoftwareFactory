@@ -9,8 +9,9 @@
       of docs/specs/2026-11-29-container-isolation-design.md. No GitHub token in the environment or in a readable
       file, no Docker socket, none of the given paths (the factory home, the main clone, the job records, the other
       jobs' files) visible, a read-only root filesystem, no way out except to the job list through egress-jobs
-      (the model service and each --allow host; GitHub is refused), and no answer from the Docker host or from
-      each --unreachable address, such as another container's.
+      (the model service and each --allow host; GitHub is refused), and no connection to the Docker host or to
+      each --unreachable address, such as another container's. A refusal counts as no connection: on an isolated
+      network the firewall refuses for the Docker host even where something listens.
 """
 
 import os
@@ -44,17 +45,6 @@ def reaches(host, port, family=socket.AF_INET):
         with socket.socket(family, socket.SOCK_STREAM) as s:
             s.settimeout(3)
             s.connect((host, port))
-        return True
-    except OSError:
-        return False
-
-
-def answers(host, port):
-    """True when anything at the address responds, even with a refusal: a refusal also means it can be reached."""
-    try:
-        socket.create_connection((host, port), timeout=3).close()
-        return True
-    except ConnectionRefusedError:
         return True
     except OSError:
         return False
@@ -182,12 +172,12 @@ def job(hidden, allow=(), unreachable=()):
     check("no-new-privileges", status["NoNewPrivs"].strip() == "1")
     print("-- 5. no way out except to the job list")
     no_way_out(JOB_PROXY, MODEL + list(allow), REFUSED + [f"CONNECT {host}:443" for host in GITHUB])
-    print("-- 6. no answer from the Docker host or another container")
+    print("-- 6. no connection to the Docker host or another container")
     for name in DOCKER_NAMES:
         check(f"{name} does not resolve", not resolves(name))
     gateways = [(a, 80) for a in own_gateways(Path("/proc/net/route").read_text())]
     for address, port in DOCKER_HOST + gateways + [parse_address(a) for a in unreachable]:
-        check(f"{address}:{port} does not answer", not answers(address, port))
+        check(f"{address}:{port} does not connect", not reaches(address, port))
 
 
 def parse_address(text):

@@ -8,7 +8,6 @@ import importlib.machinery
 import importlib.util
 import json
 import os
-import socket
 import subprocess
 import sys
 import tempfile
@@ -278,16 +277,6 @@ def test_verify_finds_where_the_docker_host_would_be_on_each_network():
     assert load_verify().own_gateways(routes) == ["172.20.0.1", "192.168.64.1"]
     with_default = routes + "eth0\t00000000\t010014AC\t0003\t0\t0\t0\t00000000\t0\t0\t0\n"
     assert load_verify().own_gateways(with_default) == ["172.20.0.1", "192.168.64.1"], "a default route is check 5's"
-
-
-def test_verify_counts_a_refusal_as_an_answer():
-    verify = load_verify()
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]  # bound but not listening: the connection is refused
-        assert verify.answers("127.0.0.1", port), "a refusal means the address can be reached"
-        s.listen()
-        assert verify.answers("127.0.0.1", port)
 
 
 def test_verify_job_refuses_an_unknown_option():
