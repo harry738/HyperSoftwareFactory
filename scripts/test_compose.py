@@ -30,11 +30,14 @@ def test_only_the_launcher_has_the_docker_socket():
         assert "DOCKER_HOST" not in str(SERVICES[name].get("environment", "")), name
 
 
-def test_control_and_launcher_share_only_the_launcher_socket_volume():
+def test_control_and_launcher_share_only_the_socket_volume_and_the_home_read_only():
     target = lambda service: {v.split(":")[0]: v.split(":")[1] for v in volumes(service)}
     control, launcher = target(SERVICES["control"]), target(SERVICES["launcher"])
     assert control["launcher"] == launcher["launcher"] == "/run/launcher", (control, launcher)
-    assert set(control) & set(launcher) == {"launcher"}, (control, launcher)
+    assert set(control) & set(launcher) == {"launcher", "home"}, (control, launcher)
+    # The launcher reads the central container limits and the projects' choices; it can change neither.
+    assert "home:/home/factory:ro" in volumes(SERVICES["launcher"]), volumes(SERVICES["launcher"])
+    assert "work" not in launcher, "job folders reach job containers by the volume's name, never through the launcher"
     assert "launcher" not in target(SERVICES["egress"]) and "launcher" not in target(SERVICES["egress-jobs"])
 
 

@@ -58,6 +58,7 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - launcher:/run/launcher
+      - home:/home/factory:ro # the central config and each project's config.json, for the image and limits; read-only
     environment:
       - FACTORY_JOB_IMAGE=software-factory:local
       - FACTORY_WORK_VOLUME=software-factory-work

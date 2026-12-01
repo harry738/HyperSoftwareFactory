@@ -87,6 +87,8 @@ def onboard(source, name):
                               capture_output=True, text=True).stdout.strip()
         config["base_branch"] = head.removeprefix("origin/") or config["base_branch"]
         (conf / "config.json").write_text(json.dumps({"repo": source, **config}, indent=2) + "\n")
+    if problem := proc.containers_problem(HOME, json.loads((conf / "config.json").read_text())):
+        die(f"{problem} ({conf / 'config.json'}); the central limits are in {HOME / 'config.json'}")
     create_labels(repo, json.loads((conf / "config.json").read_text()))
     print(f"Project {name}\n  config  {conf}\n  clone   {repo}\n")
     readiness(repo, conf)
