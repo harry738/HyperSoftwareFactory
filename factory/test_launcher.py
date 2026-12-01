@@ -56,6 +56,7 @@ def mounts(args):
         if a == "--mount":
             fields = dict(f.split("=", 1) if "=" in f else (f, "") for f in args[i + 1].split(","))
             assert fields["type"] == "volume" and fields["src"] == "factory-work-test", fields
+            assert "volume-nocopy" in fields, "an empty folder must keep its owner, not take the mount point's"
             found[fields["dst"]] = (fields["volume-subpath"], "readonly" in fields)
     return found
 
@@ -85,7 +86,7 @@ def test_the_launcher_fixes_the_image_user_network_and_flags():
 
 
 def test_a_job_container_joins_the_job_network_and_reaches_out_only_through_its_proxy():
-    args, values = launcher.docker_args(request())
+    args, values = launcher.docker_args(request(role="reviewer-code"))
     flags = args[:args.index("factory-image:test")]
     assert [flags[i + 1] for i, a in enumerate(flags) if a in ("--network", "--net")] == ["factory-jobs-test"], flags
     assert not any(a.startswith(("--network=", "--net=", "--add-host", "--dns", "-p", "--publish")) for a in flags), flags
@@ -110,7 +111,7 @@ def test_a_request_cannot_choose_a_mount_image_network_user_or_flag():
         assert refused(req), missing
     for command in ([], "claude -p x", ["claude", 5]):
         assert refused(request(command=command)), command
-    assert refused(request(role="root")) and refused(request(role="checks")), "only agent stages run in this slice"
+    assert refused(request(role="root")) and refused(request(role="control")), "only agent stages, setup and checks"
     assert refused([]) and refused("x"), "a request is an object"
 
 
@@ -140,6 +141,8 @@ def test_a_builder_mounts_its_working_copy_writable_and_nothing_else():
         "/out": ("project-alpha/runs/007-add-a-page/builder/out", False),
         "/job": ("project-alpha/runs/007-add-a-page/builder/in", True),
         "/home/factory/.claude": ("project-alpha/sessions/007-add-a-page", False),
+        "/checks": ("project-alpha/runs/007-add-a-page/builder/checks", True),
+        "/cache": ("project-alpha/caches/jobs/007-add-a-page", False),
     }, mounts(args)
     assert not any(a in ("-v", "--volume", "--volumes-from") or a.startswith("--volume") for a in args), args
     assert "/var/run/docker.sock" not in " ".join(args)
@@ -156,6 +159,140 @@ def test_a_reviewer_mounts_the_working_copy_read_only():
         }, (role, mounts(args))
 
 
+def script_request(role, project="project-alpha"):
+    return request(role=role, project=project, command=["env", "bash", "/job/setup.sh"], env={})
+
+
+def test_a_job_setup_writes_only_its_working_copy_and_its_private_cache():
+    args, _ = launcher.docker_args(script_request("setup"))
+    assert mounts(args) == {
+        "/work": ("project-alpha/worktrees/007-add-a-page", False),
+        "/out": ("project-alpha/runs/007-add-a-page/setup/out", False),
+        "/job": ("project-alpha/runs/007-add-a-page/setup/in", True),
+        "/cache": ("project-alpha/caches/jobs/007-add-a-page", False),
+    }, mounts(args)
+
+
+def test_only_a_setup_on_the_base_commit_writes_the_trusted_cache():
+    args, _ = launcher.docker_args(script_request("setup-base"))
+    assert mounts(args) == {
+        "/work": ("project-alpha/runs/007-add-a-page/setup-base/work", False),
+        "/out": ("project-alpha/runs/007-add-a-page/setup-base/out", False),
+        "/job": ("project-alpha/runs/007-add-a-page/setup-base/in", True),
+        "/cache": ("project-alpha/caches/trusted", False),
+    }, mounts(args)
+    args, _ = launcher.docker_args(script_request("checks"))
+    assert mounts(args) == {
+        "/work": ("project-alpha/worktrees/007-add-a-page", False),
+        "/out": ("project-alpha/runs/007-add-a-page/checks/out", False),
+        "/job": ("project-alpha/runs/007-add-a-page/checks/in", True),
+        "/cache": ("project-alpha/caches/trusted", True),
+    }, mounts(args)
+    for role in launcher.ROLES:
+        found = mounts(launcher.docker_args(script_request(role))[0])
+        writable = {sub for sub, ro in found.values() if not ro}
+        assert ("project-alpha/caches/trusted" in writable) == (role == "setup-base"), (role, found)
+
+
+def test_package_caches_are_never_shared_between_projects():
+    for role in launcher.ROLES:
+        for project in ("project-alpha", "project-beta"):
+            found = mounts(launcher.docker_args(script_request(role, project))[0])
+            assert all(sub.startswith(f"{project}/") for sub, _ in found.values()), (role, project, found)
+
+
+def test_cache_settings_point_into_the_cache_only_where_one_is_mounted():
+    for role in launcher.ROLES:
+        args, _ = launcher.docker_args(script_request(role))
+        flags = args[:args.index("factory-image:test")]
+        fixed = dict(flags[i + 1].split("=", 1) for i, a in enumerate(flags) if a == "-e" and "=" in flags[i + 1])
+        cache = {k: v for k, v in fixed.items() if k not in launcher.PROXY_ENV}
+        if "/cache" in mounts(args):
+            assert cache == {"XDG_CACHE_HOME": "/cache", "npm_config_cache": "/cache/npm"}, (role, cache)
+        else:
+            assert cache == {}, (role, cache)
+
+
+def test_the_builder_gets_the_checks_script_and_nothing_else_of_the_config_folder():
+    conf = TMP / "home" / "projects" / "project-alpha"
+    conf.mkdir(parents=True)
+    for name in ("config.json", "setup.sh", "paths.txt"):
+        (conf / name).write_text("secret-ish\n")
+    (conf / "checks.sh").write_text("#!/usr/bin/env bash\ntrue\n")
+    d = TMP / "work" / "project-alpha" / "jobs" / "009-x"
+    d.mkdir(parents=True)
+    proc.stage_folders(d, "builder", conf / "checks.sh")
+    run = d.parents[1] / "runs" / "009-x" / "builder"
+    assert [p.name for p in (run / "checks").iterdir()] == ["checks.sh"]
+    assert (d.parents[1] / "caches" / "jobs" / "009-x").is_dir(), "the builder's private cache"
+    for role in ("reviewer-code", "intake"):
+        proc.stage_folders(d, role, conf / "checks.sh")
+        assert not (d.parents[1] / "runs" / "009-x" / role / "checks").exists(), role
+
+
+def test_a_script_run_gets_only_its_script_and_the_values_it_is_given():
+    home = TMP / "script-home"
+    conf, work = home / "projects" / "project-alpha", home / "work" / "project-alpha"
+    conf.mkdir(parents=True)
+    (conf / "checks.sh").write_text("true\n")
+    (conf / "config.json").write_text("{}")
+    os.environ.update(FACTORY_HOME=str(home), FACTORY_PROJECT="project-alpha")
+    try:
+        values = {"FACTORY_GATE": "1", "TURBO_FORCE": "true", "NX_SKIP_NX_CACHE": "true", "MY_CACHE": "off"}
+        cmd = proc.script_run("checks", "001-x", conf / "checks.sh", values)
+        assert cmd == ["env", "FACTORY_GATE=1", "TURBO_FORCE=true", "NX_SKIP_NX_CACHE=true", "MY_CACHE=off",
+                       "bash", "/job/checks.sh"], cmd
+        run = work / "runs" / "001-x" / "checks"
+        assert [p.name for p in (run / "in").iterdir()] == ["checks.sh"] and not list((run / "out").iterdir())
+        # A job's private cache starts from the trusted one; what one job plants stays in its own.
+        (work / "caches" / "trusted").mkdir(parents=True, exist_ok=True)
+        (work / "caches" / "trusted" / "pkg.tgz").write_text("trusted")
+        proc.script_run("setup", "001-x", conf / "checks.sh")
+        first = work / "caches" / "jobs" / "001-x"
+        assert (first / "pkg.tgz").read_text() == "trusted"
+        (first / "pkg.tgz").write_text("planted")
+        (first / "planted.tgz").write_text("planted")
+        proc.script_run("setup", "002-y", conf / "checks.sh")
+        second = work / "caches" / "jobs" / "002-y"
+        assert sorted(p.name for p in second.iterdir()) == ["pkg.tgz"] and (second / "pkg.tgz").read_text() == "trusted"
+        assert sorted(p.name for p in (work / "caches" / "trusted").iterdir()) == ["pkg.tgz"]
+        (work / "jobs" / "001-x").mkdir(parents=True)
+        proc.stage_folders(work / "jobs" / "001-x", "builder")
+        assert (first / "planted.tgz").exists(), "the builder keeps what the job wrote"
+        proc.script_run("setup", "001-x", conf / "checks.sh")
+        assert sorted(p.name for p in first.iterdir()) == ["pkg.tgz"] and (first / "pkg.tgz").read_text() == "trusted",             "a job's setup always starts from the trusted cache"
+    finally:
+        del os.environ["FACTORY_HOME"], os.environ["FACTORY_PROJECT"]
+
+
+def test_docker_mode_sends_checks_and_setup_to_the_launcher_with_their_values():
+    home = TMP / "runner-home"
+    conf = home / "projects" / "project-alpha"
+    conf.mkdir(parents=True)
+    (conf / "checks.sh").write_text("true\n")
+    (home / "config.json").write_text('{"runner": "docker"}')
+    os.environ.update(FACTORY_HOME=str(home), FACTORY_PROJECT="project-alpha",
+                      FACTORY_LAUNCHER=str(TMP / "no-such.sock"))
+    try:
+        p = proc.run_command("checks", "001-x", ["bash", (conf / "checks.sh").as_posix()], str(TMP),
+                             values={"FACTORY_GATE": "1"}, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p.communicate()
+        assert p.args[2:5] == ["launch", "checks", "001-x"] and json.loads(p.args[5]) == [
+            "env", "FACTORY_GATE=1", "bash", "/job/checks.sh"], p.args
+        p = proc.run_command("setup", "001-x", ["bash", (conf / "checks.sh").as_posix()], str(TMP), stage="setup-base",
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p.communicate()
+        assert p.args[3] == "setup-base", p.args
+        for role, stage in (("setup", "checks"), ("checks", "setup-base"), ("setup", "builder")):
+            res = subprocess.run([sys.executable, "-c", f"import proc; proc.run_command({role!r}, '001-x', "
+                                  f"['true'], '.', stage={stage!r})"], capture_output=True, text=True,
+                                 env={**os.environ, "PYTHONPATH": str(BIN)})
+            assert res.returncode != 0 and stage in res.stderr, (role, stage, res.stderr)
+    finally:
+        for k in ("FACTORY_HOME", "FACTORY_PROJECT", "FACTORY_LAUNCHER"):
+            del os.environ[k]
+
+
 def test_only_allowed_environment_names_reach_the_container():
     assert not {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN"} & set(proc.JOB_ENV), proc.JOB_ENV
     assert not [n for n in proc.JOB_ENV if "GH" in n or "GITHUB" in n], proc.JOB_ENV
@@ -169,7 +306,28 @@ def test_only_allowed_environment_names_reach_the_container():
     assert "login-123" not in " ".join(seen["argv"]), "a value goes in the environment, never on the command line"
     names = [seen["argv"][i + 1] for i, a in enumerate(seen["argv"]) if a == "-e"]
     assert sorted(n for n in names if "=" not in n) == sorted(values), names
-    assert {n.split("=", 1)[0] for n in names if "=" in n} == set(launcher.PROXY_ENV), "only the launcher's own values"
+    assert {n.split("=", 1)[0] for n in names if "=" in n} == {*launcher.PROXY_ENV, *launcher.CACHE_ENV},         "only the launcher's own values"
+
+
+def test_a_script_run_never_gets_the_model_login():
+    """setup.sh and checks.sh run project and branch code, with no claude parent to scrub the environment."""
+    for role in launcher.SCRIPTS:
+        for env in ({"CLAUDE_CODE_OAUTH_TOKEN": "login-123"}, {"BASH_MAX_TIMEOUT_MS": "1000"}):
+            assert refused({**script_request(role), "env": env}), (role, env)
+        assert refused(script_request(role)) is None, role
+    assert refused(request(role="builder", env={"CLAUDE_CODE_OAUTH_TOKEN": "login-123"})) is None
+    # The engine's own environment holds the login; the client leaves it out of every script run's request.
+    os.environ.update(CLAUDE_CODE_OAUTH_TOKEN="login-123", BASH_MAX_TIMEOUT_MS="1000", FACTORY_PROJECT="project-alpha")
+    try:
+        for stage in ("setup", "setup-base", "checks"):
+            req = proc.launch_request(stage, "001-x", ["env", "bash", "/job/setup.sh"])
+            assert req["env"] == {}, (stage, req)
+            launcher.docker_args(req)
+        req = proc.launch_request("builder", "001-x", ["claude", "-p", "x"])
+        assert req["env"] == {"CLAUDE_CODE_OAUTH_TOKEN": "login-123", "BASH_MAX_TIMEOUT_MS": "1000"}, req
+    finally:
+        for k in ("CLAUDE_CODE_OAUTH_TOKEN", "BASH_MAX_TIMEOUT_MS", "FACTORY_PROJECT"):
+            del os.environ[k]
 
 
 def test_docker_gets_the_arguments_the_builder_made_and_a_name_to_kill():

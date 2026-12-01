@@ -31,7 +31,8 @@ sync is reported and the run goes on.
 With `runner` "docker" in $FACTORY_HOME/config.json, each agent stage runs in its own job container, started
 by the launcher (factory/bin/launcher): it sees the job's working copy at /work, its inputs (the job folder without
 job.json and the cost rows) read-only at /job, and writes to an empty /out, from which this script copies in only
-the files that stage writes. Before a job's first stage in a run, deploy/verify.py checks the job container's
+the files that stage writes. The builder's checks command is `bash /checks/checks.sh`: the project's checks.sh is
+mounted read-only, without the rest of its config folder. Before a job's first stage in a run, deploy/verify.py checks the job container's
 isolation; a failing check stops the run.
 
 A project can also have a daily budget (`daily_budget_usd`, UTC days). Once
@@ -243,7 +244,8 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
         jd = "/job"
         header = (f"Job: {j['id']}. Job folder: /job/ (read-only: write the files you are asked to write there in "
                   f"/out/ instead, at the same path). Worktree: /work. Branch: {j['branch']}. "
-                  f"Base: origin/{CONFIG['base_branch']}. Issue: #{j['issue']}.")
+                  f"Base: origin/{CONFIG['base_branch']}. Issue: #{j['issue']}."
+                  + (" Checks command: bash /checks/checks.sh." if agent == "builder" else ""))
     # The agent's instructions go in by file, and it gets exactly its own tools: nothing else is
     # available (--tools), and nothing needs a person to approve it (--allowedTools, dontAsk).
     # Only the project's own settings load, never the operator's personal plugins and hooks. A narrowed
@@ -283,7 +285,7 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
                 return stop(j, over)
             start = time.monotonic()
             if DOCKER:
-                _, out = proc.stage_folders(d, agent)
+                _, out = proc.stage_folders(d, agent, LAYOUT["checks"])
             how, result, tail = watch(j["id"], base + (["--resume", resume] if resume else []),
                                       worktree if worktree.exists() else REPO, env, agent)
             if DOCKER:
@@ -482,7 +484,7 @@ def step(j):
 def isolated(j):
     """docker mode: run deploy/verify.py's job checks in a job container with the builder's mounts. A failing
     check ends the run here, before the job's next stage."""
-    proc.stage_folders(JOBS / j["id"], "builder")
+    proc.stage_folders(JOBS / j["id"], "builder", LAYOUT["checks"])
     hidden = [os.environ["FACTORY_HOME"], REPO.as_posix(), JOBS.as_posix(), LAYOUT["worktrees"].as_posix()]
     env = {k: v for k, v in os.environ.items() if k not in TOKENS}
     how, _, tail = watch(j["id"], ["python", VERIFY, "job", *hidden], REPO, env, "builder")

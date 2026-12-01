@@ -19,6 +19,10 @@ replays results without running the tests. It sets FACTORY_GATE=1, TURBO_FORCE
 and NX_SKIP_NX_CACHE, plus config.json `gate_env` for any other tool's switch;
 checks.sh can test FACTORY_GATE for a cache that has no environment switch.
 
+With `runner` "docker", checks.sh runs in a job container in the launcher's checks
+role, with those values set, the job's working copy and the project's trusted
+package cache read-only (factory/bin/launcher).
+
 When checks.sh fails and no protected path changed, the gate runs it once more
 with the same environment (build plan E3.5). A fail then a pass is a flake:
 checks.md gets a second line `FLAKY: yes`, the second run's output goes to
@@ -87,8 +91,9 @@ def clean_head(worktree):
     return git(worktree, "rev-parse", "HEAD").strip()
 
 
-def run_checks(worktree, capture=True, env=None):
-    """Returns (exit code, log, seconds running, seconds waiting for the lock)."""
+def run_checks(worktree, capture=True, env=None, values=None):
+    """Returns (exit code, log, seconds running, seconds waiting for the lock). `values` are the variables the
+    gate sets, for docker mode's container; env already carries them for a local run."""
     # binley: one checks.sh at a time per worktree, so the builder's run and its
     # Stop hook's run never install node_modules at once. The lock waits.
     marker = git_dir(worktree) / "factory-checks-passed"
@@ -99,7 +104,7 @@ def run_checks(worktree, capture=True, env=None):
         head = clean_head(worktree)
         pipe = subprocess.PIPE if capture else None
         p = proc.run_command("checks", Path(worktree).name, [bash(), CHECKS.as_posix()], worktree, env,
-                             stdout=pipe, stderr=pipe, text=True)
+                             values=values, stdout=pipe, stderr=pipe, text=True)
         out, err = p.communicate()
         # binley: remember a clean pass, so the Stop hook needn't run the same checks again
         if p.returncode == 0 and head and clean_head(worktree) == head:
@@ -125,10 +130,10 @@ def gate(job_id, merge):
     round_dir = JOBS / job_id / f"round-{job['round']}"
     commit = git(worktree, "rev-parse", "HEAD").strip()
     protected = protected_changes(worktree)
-    code, log, seconds, waited = run_checks(worktree, env={**os.environ, **NO_CACHE})  # always run by the gate itself
+    code, log, seconds, waited = run_checks(worktree, env={**os.environ, **NO_CACHE}, values=NO_CACHE)  # always run by the gate itself
     retry = None
     if code != 0 and not protected:  # once more, same environment and worktree: a flake is not the change's fault
-        retry = run_checks(worktree, env={**os.environ, **NO_CACHE})
+        retry = run_checks(worktree, env={**os.environ, **NO_CACHE}, values=NO_CACHE)
     flaky = retry is not None and retry[0] == 0
     passed = code == 0 or (flaky and CONFIG.get("flaky_policy", "fail") == "pass")
     verdict = "PASS" if passed and not protected else "FAIL"
