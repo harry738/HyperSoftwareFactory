@@ -160,7 +160,10 @@ def test_a_reviewer_mounts_the_working_copy_read_only():
 
 
 def script_request(role, project="project-alpha"):
-    return request(role=role, project=project, command=["env", "bash", "/job/setup.sh"], env={})
+    command = ["env", "bash", "/job/setup.sh"]
+    if role in launcher.GIT:  # a git run's command is fixed
+        command = proc.git_command(role, "007-add-a-page", "main")
+    return request(role=role, project=project, command=command, env={})
 
 
 def test_a_job_setup_writes_only_its_working_copy_and_its_private_cache():
@@ -192,6 +195,39 @@ def test_only_a_setup_on_the_base_commit_writes_the_trusted_cache():
         found = mounts(launcher.docker_args(script_request(role))[0])
         writable = {sub for sub, ro in found.values() if not ro}
         assert ("project-alpha/caches/trusted" in writable) == (role == "setup-base"), (role, found)
+
+
+def test_the_git_runs_get_the_clone_their_folders_and_no_cache_or_session():
+    bundle = request(role="bundle", command=proc.git_command("bundle", "007-add-a-page"), env={})
+    assert mounts(launcher.docker_args(bundle)[0]) == {
+        "/work": ("project-alpha/worktrees/007-add-a-page", True),
+        "/out": ("project-alpha/runs/007-add-a-page/bundle/out", False),
+        "/job": ("project-alpha/runs/007-add-a-page/bundle/in", True),
+    }
+    sync = request(role="sync", command=proc.git_command("sync", "007-add-a-page", "main", "yes"), env={})
+    assert mounts(launcher.docker_args(sync)[0]) == {
+        "/work": ("project-alpha/worktrees/007-add-a-page", False),
+        "/out": ("project-alpha/runs/007-add-a-page/sync/out", False),
+        "/job": ("project-alpha/runs/007-add-a-page/sync/in", True),
+    }
+    assert proc.git_command("bundle", "007-add-a-page")[-1] == "refs/heads/factory/007-add-a-page"
+
+
+def test_a_git_run_runs_only_its_own_fixed_command():
+    def git_request(role, command):
+        return request(role=role, command=command, env={})
+    fixed = proc.git_command("bundle", "007-add-a-page")
+    for command in (["sh", "-c", "cat /work/.git/config"], fixed[:-1] + ["refs/heads/main"],
+                    proc.git_command("bundle", "008-other"), proc.git_command("sync", "007-add-a-page", "main")):
+        assert refused(git_request("bundle", command)), command
+    assert refused(git_request("bundle", fixed)) is None
+    for base, merge in (("main", ""), ("main", "yes"), ("release/2.0", "")):
+        assert refused(git_request("sync", proc.git_command("sync", "007-add-a-page", base, merge))) is None, base
+    for base, merge in (("main", "no"), ("../x", ""), ("a..b", ""), ("-x", ""), ("", ""), ("main;rm", "")):
+        assert refused(git_request("sync", proc.git_command("sync", "007-add-a-page", base, merge))), (base, merge)
+    assert refused(git_request("sync", ["sh", "-c", "git push", "sync", "main", ""]))
+    assert refused(request(role="bundle", command=fixed, env={"CLAUDE_CODE_OAUTH_TOKEN": "x"})), "no model login"
+    assert proc.launch_request("bundle", "001-x", fixed)["env"] == {}
 
 
 def test_package_caches_are_never_shared_between_projects():

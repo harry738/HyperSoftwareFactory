@@ -28,7 +28,9 @@ With `runner` "docker" in $FACTORY_HOME/config.json, each agent stage runs in it
 by the launcher (factory/bin/launcher): it sees the job's working copy at /work, its inputs (the job folder without
 job.json and the cost rows) read-only at /job, and writes to an empty /out, from which this script copies in only
 the files that stage writes. The builder's checks command is `bash /checks/checks.sh`: the project's checks.sh is
-mounted read-only, without the rest of its config folder. Before a job's first stage in a run, deploy/verify.py checks the job container's
+mounted read-only, without the rest of its config folder. The working copy is the job's own clone, and git
+runs there only in job containers: after the builder, `job` takes its commits into the engine's clone as a bundle, and
+the review's diff and its check that the branch did not change read that clone. Before a job's first stage in a run, deploy/verify.py checks the job container's
 isolation; a failing check stops the run.
 
 A project can also have a daily budget (`daily_budget_usd`, UTC days). Once
@@ -344,6 +346,9 @@ def build(j):
     if ok:
         print(why, flush=True)
         return True
+    if load(j["id"])["stage"] == "needs-human":  # docker mode: the commits were refused, and a person has the job
+        print(why, flush=True)
+        return False
     say(j, f"the gate step refused the build: {why}")  # nothing committed, or a dirty tree: tell the builder once
     return run_agent(j, "builder", f"Build round {n}. The factory refused to send your build to the gate: {why} "
                      "Fix that, commit, and update build.md.", resume=last_session(j, "builder")) and advance(j, "gate")
@@ -369,14 +374,16 @@ def review(j):
     reviewers = j["agents"]["reviewers"]
     commit = re.search(r"^COMMIT: (\w+)", (rd / "checks.md").read_text(), re.M).group(1)  # what the gate passed
 
+    here = REPO if DOCKER else j["worktree"]  # docker mode: the engine's clone, never the job's
+
     def git(*args):
-        return subprocess.run(["git", *args], cwd=j["worktree"], capture_output=True, text=True).stdout.strip()
+        return subprocess.run(["git", *args], cwd=here, capture_output=True, text=True).stdout.strip()
 
     # A reviewer runs no git: an allow rule such as `git diff *` also allows `--output=<file>`. The engine
     # writes the change out for them to read.
     span = f"origin/{CONFIG['base_branch']}...{commit}"
     (rd / "changes.diff").write_bytes(b"".join(
-        subprocess.run(["git", *args], cwd=j["worktree"], capture_output=True, check=True).stdout
+        subprocess.run(["git", *args], cwd=here, capture_output=True, check=True).stdout
         for args in (["log", "--oneline", span.replace("...", "..")], ["diff", "--no-color", "--no-ext-diff", "--no-textconv", span])))
 
     def one(r, extra="", resume=None):
@@ -403,7 +410,14 @@ def review(j):
         if not all(list(pool.map(one, missing))):
             return False
     for attempt in (1, 2):
-        heads, dirty = set(git("rev-parse", "HEAD", j["branch"]).split()), git("status", "--porcelain")
+        if DOCKER:  # what is in the job's clone now, taken into the engine's clone as after a build
+            ok, said = job("import", j["id"])
+            if not ok and load(j["id"])["stage"] == "needs-human":  # the bundle was refused
+                print(said, flush=True)
+                return False
+            heads, dirty = {git("rev-parse", j["branch"])}, "" if ok else said
+        else:
+            heads, dirty = set(git("rev-parse", "HEAD", j["branch"]).split()), git("status", "--porcelain")
         if heads != {commit} or dirty:  # a reviewer edited what it was reviewing: its verdict is for another state
             return stop(j, f"The branch or working tree changed during review round {n}. Reviewers read commit "
                            f"{commit}; the branch is now at {', '.join(sorted(heads))}. Uncommitted changes: {dirty or 'none'}.")

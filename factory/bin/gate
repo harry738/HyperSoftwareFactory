@@ -21,7 +21,9 @@ checks.sh can test FACTORY_GATE for a cache that has no environment switch.
 
 With `runner` "docker", checks.sh runs in a job container in the launcher's checks
 role, with those values set, the job's working copy and the project's trusted
-package cache read-only (factory/bin/launcher).
+package cache read-only (factory/bin/launcher). The commit and the protected
+paths are then read from the job's branch in the engine's own clone, where
+`job` imported the job's commits; no git runs in the job's clone.
 
 When checks.sh fails and no protected path changed, the gate runs it once more
 with the same environment (build plan E3.5). A fail then a pass is a flake:
@@ -50,6 +52,7 @@ CONFIG = json.loads(LAYOUT["config"].read_text())
 TAIL = 80
 # A cached PASS is not evidence (build plan E3.4): the gate's run bypasses the build caches.
 NO_CACHE = {"FACTORY_GATE": "1", "TURBO_FORCE": "true", "NX_SKIP_NX_CACHE": "true", **CONFIG.get("gate_env", {})}
+DOCKER = proc.runner() == "docker"
 
 
 def die(msg):
@@ -64,10 +67,10 @@ def git(worktree, *args):
     return res.stdout
 
 
-def protected_changes(worktree):
-    """Files under protected_paths that the branch added, modified, deleted, or
-    renamed or copied in or out of."""
-    diff = git(worktree, "diff", "--name-status", f"origin/{CONFIG['base_branch']}...HEAD")
+def protected_changes(worktree, ref="HEAD"):
+    """Files under protected_paths that the branch (`ref` in the repository at
+    `worktree`) added, modified, deleted, or renamed or copied in or out of."""
+    diff = git(worktree, "diff", "--name-status", f"origin/{CONFIG['base_branch']}...{ref}")
     hits = []
     for line in diff.splitlines():
         status, *paths = line.split("\t")
@@ -94,6 +97,12 @@ def clean_head(worktree):
 def run_checks(worktree, capture=True, env=None, values=None):
     """Returns (exit code, log, seconds running, seconds waiting for the lock). `values` are the variables the
     gate sets, for docker mode's container; env already carries them for a local run."""
+    if DOCKER:  # no git in the job's clone, so no lock or pass marker in its git folder: only the gate runs checks.sh
+        p = proc.run_command("checks", Path(worktree).name, [bash(), CHECKS.as_posix()], worktree, env,
+                             values=values, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        start = time.monotonic()
+        out, err = p.communicate()
+        return p.returncode, (out or "") + (err or ""), int(time.monotonic() - start), 0
     # binley: one checks.sh at a time per worktree, so the builder's run and its
     # Stop hook's run never install node_modules at once. The lock waits.
     marker = git_dir(worktree) / "factory-checks-passed"
@@ -128,8 +137,9 @@ def gate(job_id, merge):
     if job["round"] < 1:
         die(f"{job_id} hasn't started a build round")
     round_dir = JOBS / job_id / f"round-{job['round']}"
-    commit = git(worktree, "rev-parse", "HEAD").strip()
-    protected = protected_changes(worktree)
+    repo, ref = (REPO, job["branch"]) if DOCKER else (worktree, "HEAD")  # docker mode: the engine's clone
+    commit = git(repo, "rev-parse", ref).strip()
+    protected = protected_changes(repo, ref)
     code, log, seconds, waited = run_checks(worktree, env={**os.environ, **NO_CACHE}, values=NO_CACHE)  # always run by the gate itself
     retry = None
     if code != 0 and not protected:  # once more, same environment and worktree: a flake is not the change's fault

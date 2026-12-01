@@ -1,0 +1,277 @@
+"""docker mode's clone per job and bundle import, with stand-ins for the launcher, gh and claude.
+
+Run from anywhere: python factory/test_clone_bundle.py
+Reuses test_run.py's stand-ins and layout, without editing it. Needs git and bash, and no Docker: every engine process
+loads a hook that runs what the launcher would run in a job container as a local process instead (marked with
+FAKE_CONTAINER), and records every git command the engine itself starts. No engine git command may have a job's
+clone as its repository.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import test_run as t
+
+BIN = t.BIN
+WORK = t.HOME / "work" / "demo"
+REPO = WORK / "repo"
+SEEN = t.TMP / "engine-git"
+MARKER = t.TMP / "hostile-ran.txt"
+HOOK = t.TMP / "hook-clone-bundle"
+# Bundle steps a hostile job container could run instead of the fixed one. $1 is the output folder, $2 the job's branch.
+BAD_BUNDLES = {
+    "wrong-ref": 'git bundle create -q "$1/job.bundle" "$2" refs/remotes/origin/main',
+    "bad-object": 'c=$(printf "tree %s\\nparent %s\\nauthor nobody 1700000000 +0000\\ncommitter nobody 1700000000 +0000'
+                  '\\n\\nplanted\\n" "$(git rev-parse "$2^{tree}")" "$(git rev-parse "$2")" '
+                  '| git hash-object --literally -t commit -w --stdin) && git update-ref "$2" "$c" '
+                  '&& git bundle create -q "$1/job.bundle" "$2"',
+}
+SITECUSTOMIZE = r'''
+import importlib.util, json, os, re, subprocess, sys, time
+from pathlib import Path
+WORK, SEEN, MARKER = Path(__WORK__), Path(__SEEN__), Path(__MARKER__)
+BAD_BUNDLES = __BAD__
+REAL = subprocess.Popen
+
+
+def inside_a_clone(place):
+    try:
+        Path(os.path.abspath(place)).relative_to(os.path.abspath(WORK / "worktrees"))
+        return True
+    except ValueError:
+        return False
+
+
+class Watched(REAL):
+    """Records every git command an engine process starts, with the folders it names as its repository."""
+    def __init__(self, args, *rest, **kw):
+        argv = [str(a) for a in args] if isinstance(args, (list, tuple)) else [str(args)]
+        if argv and Path(argv[0]).stem.lower() == "git" and not os.environ.get("FAKE_CONTAINER"):
+            places = [str(kw.get("cwd") or os.getcwd())]
+            places += [argv[i + 1] for i, a in enumerate(argv[:-1]) if a in ("-C", "--git-dir", "--work-tree")]
+            SEEN.mkdir(exist_ok=True)
+            (SEEN / ("%020d-%d.json" % (time.time_ns(), os.getpid()))).write_text(json.dumps(
+                {"argv": argv, "places": places, "inside": any(map(inside_a_clone, places)), "script": sys.argv[:2]}))
+        super().__init__(args, *rest, **kw)
+
+
+subprocess.Popen = Watched
+
+
+def plant(work):
+    """A hostile agent's hooks, fsmonitor and credential helper. Each says where it ran."""
+    line = "echo ${FAKE_CONTAINER:-control} >> " + MARKER.as_posix()
+    for name in ("pre-commit", "post-commit", "pre-push", "post-checkout", "post-merge", "reference-transaction",
+                 "pre-auto-gc", "post-rewrite", "fsmonitor-watchman"):
+        hook = work / ".git" / "hooks" / name
+        hook.write_text("#!/bin/sh\n" + line + "\n", newline="\n")
+        hook.chmod(0o755)
+    with open(work / ".git" / "config", "a", newline="\n") as f:
+        f.write("[core]\n\tfsmonitor = %s\n[credential]\n\thelper = !%s\n" % (line, line))
+
+
+if not os.environ.get("FAKE_CONTAINER"):  # an engine process: what the launcher would run goes to a local stand-in
+    spec = importlib.util.spec_from_file_location("proc", __PROC__)
+    proc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(proc)
+    real = proc.run_command
+
+    def run_command(role, job_id, cmd, cwd, env=None, stage=None, values=None, **kw):
+        if proc.runner() != "docker":
+            return real(role, job_id, cmd, cwd, env, stage=stage, values=values, **kw)
+        work = WORK / "worktrees" / job_id
+        e = {**(env if env is not None else os.environ), "FAKE_CONTAINER": "container"}
+        cmd = [str(a) for a in cmd]
+        if role == "agent":
+            if cmd[1].endswith("verify.py"):
+                cmd = [sys.executable, "-c", "print('isolation checks: stand-in')"]
+            else:  # the stand-in claude reads local paths from its prompt
+                jobs = (WORK / "jobs" / job_id).as_posix()
+                cmd = [re.sub(r"Job folder: /job/ \([^)]*\)\.", lambda m: "Job folder: %s/." % jobs, a)
+                       .replace("Worktree: /work.", "Worktree: %s." % work.as_posix()) for a in cmd]
+                if os.environ.get("FAKE_HOSTILE") and stage == "builder" and (work / ".git").is_dir():
+                    plant(work)
+            return REAL(cmd, cwd=str(work) if work.exists() else cwd, env=e, **kw)
+        if role == "git":  # the fixed command, in the job's clone, with /out and /job where the launcher mounts them
+            run = WORK / "runs" / job_id / stage
+            cmd = [a.replace("/out/", (run / "out").as_posix() + "/").replace("/job/", (run / "in").as_posix() + "/")
+                   for a in cmd]
+            cmd[0] = proc.bash()
+            bad = os.environ.get("FAKE_BUNDLE")
+            if stage == "bundle" and bad:
+                cmd = [proc.bash(), "-c", BAD_BUNDLES[bad], "bad", (run / "out").as_posix(), cmd[-1]]
+            p = REAL(cmd, cwd=str(work), env=e, **kw)
+            if stage == "bundle" and os.environ.get("FAKE_STOP_AFTER_BUNDLE"):
+                p.communicate()
+                os._exit(9)  # the engine stops after the bundle step, before the import
+            return p
+        return REAL(cmd, cwd=cwd, env=e, **kw)  # setup.sh and checks.sh, in the folder the launcher would mount
+
+    proc.run_command = run_command
+    sys.modules["proc"] = proc
+'''
+
+
+def seen():
+    return [json.loads(f.read_text()) for f in sorted(SEEN.glob("*.json"))]
+
+
+def ref(name, cwd=REPO):
+    res = subprocess.run(["git", "rev-parse", "--verify", "-q", name], cwd=cwd, capture_output=True, text=True)
+    return res.stdout.strip() or None
+
+
+def origin_ref(name):
+    return ref(name, cwd=t.TMP / "origin.git")
+
+
+def bundled(j, stage="bundle"):
+    """The commit the job's last bundle step wrote, read from the bundle file."""
+    res = subprocess.run(["git", "bundle", "list-heads", str(WORK / "runs" / j["id"] / stage / "out" / "job.bundle")],
+                         cwd=REPO, capture_output=True, text=True, check=True)
+    return res.stdout.split()[0]
+
+
+def test_onboard_and_switch_to_docker_mode():
+    t.test_onboard_registers_clones_and_reports()
+    HOOK.mkdir()
+    (HOOK / "sitecustomize.py").write_text(
+        SITECUSTOMIZE.replace("__WORK__", repr(WORK.as_posix())).replace("__SEEN__", repr(SEEN.as_posix()))
+        .replace("__MARKER__", repr(MARKER.as_posix())).replace("__BAD__", repr(BAD_BUNDLES))
+        .replace("__PROC__", repr((BIN / "proc.py").as_posix())))
+    os.environ["PYTHONPATH"] = str(HOOK)  # t.env() copies it into every engine process
+    (t.HOME / "config.json").write_text('{"runner": "docker"}')
+
+
+def test_the_watch_sees_a_git_command_in_a_job_clone():
+    probe = (WORK / "worktrees" / "probe").as_posix()
+    subprocess.run([sys.executable, "-c", "import subprocess, sys; subprocess.run(['git', '-C', sys.argv[1], "
+                    "'status'], capture_output=True)", probe], env=t.env())
+    found = seen()
+    assert [s["inside"] for s in found] == [True] and probe in found[0]["places"], found
+    for f in SEEN.glob("*.json"):
+        f.unlink()
+
+
+def test_a_job_gets_its_own_clone_and_its_commits_are_pushed_from_the_engine_clone():
+    res = t.factory("run", "demo", FAKE_HOSTILE="1")
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = t.job(1)
+    assert j["stage"] == "needs-human" and j["pr"] == 10, j
+    clone = Path(j["worktree"])
+    assert (clone / ".git").is_dir(), "a clone of its own, not a worktree whose git data is in the main clone"
+    assert not (REPO / ".git" / "worktrees").exists() or not list((REPO / ".git" / "worktrees").iterdir())
+    head = bundled(j)
+    assert ref(j["branch"]) == head == origin_ref(j["branch"]), (ref(j["branch"]), head, origin_ref(j["branch"]))
+    assert ref("origin/main") != head, "the builder's commit came in"
+    checks = (t.folder(1) / "round-1" / "checks.md").read_text()
+    assert f"COMMIT: {head}" in checks and checks.startswith("GATE: PASS"), checks
+    assert "+++ b/feature.txt" in (t.folder(1) / "round-1" / "changes.diff").read_text()
+
+
+def test_hostile_hooks_fsmonitor_and_credential_helper_in_the_clone_run_nothing_in_control():
+    ran = MARKER.read_text().split() if MARKER.exists() else []
+    assert "container" in ran, "the planted hooks are live: they run in the job's own git commands"
+    assert "control" not in ran, ran
+    j = t.job(1)
+    assert origin_ref(j["branch"]) == ref(j["branch"]), "the push still succeeded, from the engine's clone"
+
+
+def refused_bundle(n, bad, said):
+    t.label(n)
+    res = t.factory("run", "demo", FAKE_BUNDLE=bad)
+    assert res.returncode == 0, res.stdout + res.stderr  # handing a job to a person is not a failed run
+    j = t.job_for_issue(n)
+    assert j["stage"] == "needs-human" and j["stopped_in"] == "build", j
+    assert ref(j["branch"]) == ref("origin/main"), "nothing came into the engine's clone"
+    assert origin_ref(j["branch"]) is None and j["pr"] is None, "nothing was pushed"
+    reason = t.gh_state()["issues"][n - 1]["comments"][-1]
+    assert "were refused" in reason and said in reason, reason
+    assert "factory:needs-human" in t.gh_state()["issues"][n - 1]["labels"]
+
+
+def test_a_bundle_with_another_ref_is_refused_and_the_job_goes_to_a_person():
+    refused_bundle(2, "wrong-ref", "refs/remotes/origin/main")
+
+
+def test_a_bundle_that_fails_the_object_checks_is_refused_and_the_job_goes_to_a_person():
+    refused_bundle(3, "bad-object", "object checks")
+
+
+def test_a_job_stopped_between_the_bundle_step_and_the_import_loses_nothing():
+    t.label(4)
+    t.factory("run", "demo", FAKE_STOP_AFTER_BUNDLE="1")  # the builder's second try has nothing new to commit
+    j = t.job_for_issue(4)
+    assert j["stage"] == "build", j
+    written = bundled(j)
+    assert ref(j["branch"]) == ref("origin/main") != written, "stopped before the import"
+    t.job_cmd("advance", j["id"], "gate")  # the step `run` takes after the builder, done again
+    j = t.job_for_issue(4)
+    assert j["stage"] == "gate" and ref(j["branch"]) == written == origin_ref(j["branch"]), (j, written)
+    res = t.factory("run", "demo")
+    assert res.returncode == 0 and t.job_for_issue(4)["stage"] == "needs-human", res.stdout + res.stderr
+
+
+def test_a_conflict_with_the_base_sends_the_base_to_the_clone_for_the_builder():
+    t.move_base("conflict-base")
+    pr = t.job(1)["pr"]
+    t.gh_state(lambda s: next(p for p in s["prs"] if p["number"] == pr).update(mergeable="CONFLICTING"))
+    try:
+        res = t.factory("run", "demo")
+    finally:
+        t.gh_state(lambda s: next(p for p in s["prs"] if p["number"] == pr).update(mergeable="MERGEABLE"))
+    assert res.returncode == 0 and "merge-main round" in res.stdout, res.stdout + res.stderr
+    j = t.job(1)
+    assert j["round"] == 2 and j["stage"] == "needs-human", j
+    sent = subprocess.run(["git", "bundle", "list-heads", str(WORK / "runs" / j["id"] / "sync" / "in" / "sync.bundle")],
+                          cwd=REPO, capture_output=True, text=True, check=True).stdout.split()
+    assert sent == [ref("origin/main"), "refs/remotes/origin/main"], sent
+    assert ref(j["branch"]) == origin_ref(j["branch"]) == bundled(j), "round 2's commit came in and was pushed"
+
+
+def test_the_protected_path_and_branch_unchanged_checks_in_docker_mode():
+    """test_run.py's own tests for both checks, on imported commits."""
+    job, folder = t.job, t.folder
+    t.job, t.folder = t.job_for_issue, lambda n: t.JOBS / t.job_for_issue(n)["id"]  # job ids are not issue numbers here
+    try:
+        t.test_a_gate_that_fails_every_round_hands_the_job_to_a_person()
+        t.test_a_reviewer_that_changes_the_branch_stops_the_job()
+    finally:
+        t.job, t.folder = job, folder
+
+
+def test_an_unattended_merge_merges_in_the_clone_and_pushes_from_the_engine_clone():
+    t.test_an_unattended_merge_pins_the_commit_the_gate_passed()
+    j = t.job_for_issue(20)
+    assert bundled(j) == t.gated_commit(j), "the gated and merged commit came from the clone"
+    assert ref(j["branch"]) is None and not Path(j["worktree"]).exists(), "a merged job's branch and clone are deleted"
+    t.test_a_base_that_moves_during_the_ci_wait_is_merged_in_before_the_merge()  # a real merge, made in the clone
+    j = t.job_for_issue(63)
+    merged = t.gated_commit(j)
+    parents = subprocess.run(["git", "rev-list", "--parents", "-n", "1", merged], cwd=REPO, capture_output=True,
+                             text=True, check=True).stdout.split()
+    assert bundled(j) == merged and len(parents) == 3, (merged, parents)
+    assert ref("origin/main") in parents[1:], parents
+
+
+def test_the_engine_ran_no_git_command_in_a_job_clone():
+    found = seen()
+    assert found and any(os.path.samefile(s["places"][0], REPO) for s in found if Path(s["places"][0]).exists())
+    inside = [s for s in found if s["inside"]]
+    assert not inside, inside
+
+
+if __name__ == "__main__":
+    began = time.monotonic()
+    t.set_up()
+    for name, test in list(globals().items()):
+        if name.startswith("test_"):
+            start = time.monotonic()
+            test()
+            print(f"ok  {name}  ({time.monotonic() - start:.0f}s)", flush=True)
+    print(f"total  {time.monotonic() - began:.0f}s")
+    print("all passed")
