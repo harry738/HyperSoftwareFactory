@@ -325,6 +325,9 @@ def run_hosts(role, settings, config):
 
 def no_proxy(names):
     """The NO_PROXY value of a job container that reaches `names` directly, on its private network."""
+    # ponytail: tools read a bare entry as a domain suffix, so a service named "com" sends .com hosts around the proxy.
+    # That fails closed (both job networks are --internal, so a direct connection has no route) and only breaks the
+    # project's own calls; refuse names that are a label of an allowed host if a project ever trips on it.
     return ",".join([LOCAL_HOSTS, *names])
 
 

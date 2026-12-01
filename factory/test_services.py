@@ -25,7 +25,8 @@ HOME = TMP / "factory-home"
 CALLS = TMP / "docker-calls.jsonl"
 FAKE_DOCKER = TMP / "fake_docker.py"
 # The stand-in appends each call's arguments as a line. An attached `run` prints a line and exits FAKE_EXIT, after
-# FAKE_SLEEP seconds unless `kill` stops it first; `run -d` of FAKE_FAIL_IMAGE fails; `ps` and `network ls` print FAKE_LEFT.
+# FAKE_SLEEP seconds unless `kill` stops it first; `run -d` of FAKE_FAIL_IMAGE fails; `ps` and `network ls` print FAKE_LEFT;
+# `network inspect` prints FAKE_GATEWAY.
 # A dev server marks the working copy it mounts and fails when another already has, as `next dev` does.
 FAKE_DOCKER.write_text(r'''
 import json, os, sys, time
@@ -55,6 +56,9 @@ if args[:1] == ["run"] and os.environ.get("FAKE_FAIL_IMAGE") in args:
     sys.exit(125)
 if args[:1] == ["ps"] or args[:2] == ["network", "ls"]:
     print(os.environ.get("FAKE_LEFT", ""))
+if args[:2] == ["network", "inspect"]:
+    gateway = os.environ.get("FAKE_GATEWAY")
+    print(json.dumps([{"Subnet": "192.168.0.0/20", **({"Gateway": gateway} if gateway else {})}]))
 ''')
 os.environ.update(FACTORY_DOCKER=f"{Path(sys.executable).as_posix()} {FAKE_DOCKER.as_posix()}",
                   FAKE_DOCKER_CALLS=str(CALLS), FACTORY_JOB_IMAGE="factory-image:test",
@@ -256,7 +260,7 @@ def test_services_and_their_network_go_when_the_run_ends_passes_fails_or_is_kill
             del os.environ["FAKE_EXIT"]
         seen = calls()
         order = [c[0] if c[0] != "network" else " ".join(c[:2]) for c in seen]
-        assert order[:4] == ["network create", "run", "run", "run"], order
+        assert order[:5] == ["network create", "network inspect", "run", "run", "run"], order
         assert [c for c in seen if c[:1] == ["run"]][-1][-3:] == request()["command"], "the job container comes last"
         assert removed(run_name()), seen
     CALLS.unlink(missing_ok=True)
@@ -318,6 +322,20 @@ def test_a_service_that_does_not_start_refuses_the_run_and_leaves_nothing():
         del os.environ["FAKE_FAIL_IMAGE"]
     seen = calls()
     assert not any(c[:1] == ["run"] and "-d" not in c for c in seen), "the job container never starts"
+    name = next(c[-1] for c in seen if c[:2] == ["network", "create"])
+    assert removed(name), seen
+
+
+def test_a_private_network_with_an_address_on_the_docker_host_refuses_the_run():
+    configure([DB])
+    CALLS.unlink(missing_ok=True)
+    os.environ["FAKE_GATEWAY"] = "192.168.0.1"  # an engine that ignored gateway_mode_ipv4=isolated
+    try:
+        assert served(request()) == 2
+    finally:
+        del os.environ["FAKE_GATEWAY"]
+    seen = calls()
+    assert not any(c[:1] == ["run"] for c in seen), "no service and no job container starts"
     name = next(c[-1] for c in seen if c[:2] == ["network", "create"])
     assert removed(name), seen
 

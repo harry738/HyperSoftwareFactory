@@ -274,15 +274,32 @@ def up(net, companions):
             if NETWORKS.get(net) is not shared:  # the last run left it while this one waited
                 continue
             if shared.runs == 0:
-                for companion in companions:
+                for i, companion in enumerate(companions):
                     res = subprocess.run(companion, stdin=subprocess.DEVNULL, capture_output=True, text=True)
-                    if res.returncode != 0:
+                    why = (f"a test service did not start: {(res.stdout + res.stderr).strip()[-500:]}"
+                           if res.returncode else gateway(net) if i == 0 else None)
+                    if why:
                         down(net)
                         with NETWORKS_LOCK:
                             del NETWORKS[net]
-                        raise Refused(f"a test service did not start: {(res.stdout + res.stderr).strip()[-500:]}")
+                        raise Refused(why)
             shared.runs += 1
             return
+
+
+def gateway(net):
+    """Why a just-created private network must not be used, or None. An engine that ignores
+    gateway_mode_ipv4=isolated gives the bridge an address on the Docker host, which would let the run reach the host."""
+    res = subprocess.run([*DOCKER, "network", "inspect", net, "--format", "{{json .IPAM.Config}}"],
+                         stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    try:
+        found = [c["Gateway"] for c in json.loads(res.stdout) or [] if c.get("Gateway")]
+    except (ValueError, TypeError, AttributeError):
+        return f"could not inspect the private network {net}: {(res.stdout + res.stderr).strip()[-500:]}"
+    if found:
+        return (f"the private network {net} has an address on the Docker host ({', '.join(found)}): this Docker "
+                f"engine ignored gateway_mode_ipv4=isolated, so the run is refused; upgrade Docker")
+    return None
 
 
 def release(net):
