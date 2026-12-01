@@ -1,6 +1,6 @@
 # The roadmap file
 
-A project's roadmap is one JSON file the operator writes and keeps: the items of work, how much each is worth, what each depends on, and which are closed. `factory roadmap <project> check` checks that the file follows the format below. The design behind it is [docs/specs/2026-11-29-roadmap-sync-design.md](../docs/specs/2026-11-29-roadmap-sync-design.md).
+A project's roadmap is one JSON file the operator writes and keeps: the items of work, how much each is worth, what each depends on, and which are closed. `factory roadmap <project> check` checks that the file follows the format below, and `factory roadmap <project> sync` computes each item's status into [a status file](#the-status-file). The design behind it is [docs/specs/2026-11-29-roadmap-sync-design.md](../docs/specs/2026-11-29-roadmap-sync-design.md).
 
 ## Where it lives
 
@@ -111,4 +111,102 @@ R1.7: pined: not an item field
 R1.7: depends_on: R9.9 is not an item in this file
 ```
 
-`factory roadmap sync` and `factory roadmap view` are not built yet.
+## The status file
+
+`$FACTORY_HOME/projects/<project>/roadmap.status.json`, next to `roadmap.json`. Only `factory roadmap <project> sync` writes it, and nobody edits it: each sync replaces it whole. It holds what the sync computed from `roadmap.json`, GitHub and the job records, and nothing that changes between two syncs of the same inputs (no time of the run, no path, no project name), so the same inputs give the same bytes.
+
+```json
+{
+ "version": 1,
+ "items": [
+  {
+   "id": "R1.1",
+   "status": "in progress",
+   "evidence": "none",
+   "issues": [{"number": 12, "state": "OPEN", "title": "Do the thing (R1.1, first slice)"}],
+   "prs": [{"number": 30, "state": "MERGED"}],
+   "jobs": [{"id": "004-do-the-thing", "issue": 12, "stage": "merged", "cost_usd": 1.25}],
+   "last_activity": "2026-01-02T03:04:05Z"
+  }
+ ],
+ "missing": ["R1.9"],
+ "unmapped": [{"number": 14, "state": "OPEN", "title": "Tidy up (follow-up)"}],
+ "mismatches": [
+  {"kind": 4, "issue": 15, "id": "R9.9"},
+  {"kind": 5, "id": "R1.2", "issues": [16], "prs": []},
+  {"kind": 6, "id": "R1.3"},
+  {"kind": 8, "id": "R1.9"}
+ ],
+ "mismatch_counts": {"4": 1, "5": 1, "6": 1, "8": 1, "total": 4}
+}
+```
+
+- `items`: one entry per item of `roadmap.json`, in file order. `issues` and `prs` are by number, `jobs` by ID. A job's `cost_usd` is the value in its record. `last_activity` is the latest of the linked issues' and PRs' `updatedAt` and the linked jobs' `started` and `ended`, or `null` when nothing is linked.
+- `missing`: IDs the previous status file knew that are not in `roadmap.json` (mismatch 8), sorted.
+- `unmapped`: issues whose title cites no ID, by number.
+- `mismatches`: by kind, then ID, then issue. `mismatch_counts` always has `"4"`, `"5"`, `"6"`, `"8"` and `"total"`.
+
+The file holds no rank, score or readiness.
+
+### Linking
+
+An issue is linked by its title. The sync takes the last `(...)` pair in the title that holds no other parenthesis; its token is the text inside, up to the first space or comma. The token is a citation when it starts with an ASCII capital letter and contains a digit, so `Do the thing (R1.1, first slice)` cites `R1.1`, and in `Fix (R1.2) the thing (R1.1)` only `R1.1` counts.
+
+- A title with no parentheses, or whose token is not a citation (`(urgent)`, `(follow-up)`), is unmapped. That is not a mismatch.
+- A citation of an item's `id` links the issue to that item.
+- A citation of an ID that is no item's is mismatch 4. The issue is not also listed as unmapped.
+
+A job is linked when its `issue` is a linked issue. A PR is linked when a job record names a linked issue and that PR, or when the PR's closing references name a linked issue. PR titles are not read.
+
+### Status
+
+| `closed` | Condition | Status |
+|---|---|---|
+| `null` | No linked issue or PR is open, and no linked PR is merged | `planned` |
+| `null` | A linked issue or PR is open, or a linked PR is merged; no linked job waits for a person | `in progress` |
+| `null` | As above, and a linked job is in `needs-info` or `needs-human` | `blocked` |
+| `{"as": "done"}` | A linked issue or PR is open | `in progress`, and mismatch 5 |
+| `{"as": "done"}` | Nothing open, no `real-project verified` entry | `implemented` |
+| `{"as": "done"}` | Nothing open, `real-project verified` but no `release gate met` | `verified` |
+| `{"as": "done"}` | Nothing open, both entries | `released` |
+| `{"as": "superseded"}` | Always | `superseded`, and mismatch 6 when `reason` is missing, empty or only spaces |
+
+A `release gate met` entry without `real-project verified` leaves the item `implemented`.
+
+### Evidence
+
+An item's computed `evidence` is `stand-in tested` when a linked PR is merged and every check in its status rollup passed (a check run that succeeded, was neutral or was skipped, or a status context that succeeded); a merged PR with no checks does not count. Otherwise it is `none`. The list call cannot tell required checks from optional ones, so every reported check counts.
+
+### Mismatches
+
+| Kind | When | Line |
+|---|---|---|
+| 4 | An issue cites an ID that is not in the roadmap | `mismatch 4: issue #<n> cites <id>, which is not in the roadmap` |
+| 5 | An item closed as done has an open linked issue or PR | `mismatch 5: <id> is closed as done with open work: #<n>, ...` |
+| 6 | An item closed as superseded has no reason | `mismatch 6: <id> is closed as superseded with no reason` |
+| 8 | An ID in the previous status file is not in the roadmap | `mismatch 8: <id> was in the last status file and is not in the roadmap` |
+
+An ID that disappears from `roadmap.json` goes into `missing` and is reported as mismatch 8 on every sync until an item with that ID is back. Mismatches are reported and counted; they do not change the exit code.
+
+## Sync
+
+```bash
+python factory/bin/factory roadmap project-alpha sync
+```
+
+It validates `roadmap.json` as `check` does, then reads, in the project's clone:
+
+- `gh issue list --state all --limit 1000 --json number,title,state,updatedAt`
+- `gh pr list --state all --limit 1000 --json number,title,state,updatedAt,closingIssuesReferences,statusCheckRollup`
+- every `work/<project>/jobs/*/job.json`, read-only and without a lock (no jobs folder means no jobs)
+- the previous `roadmap.status.json`, if there is one
+
+The read is incomplete, and the sync halts with nothing written, when a `gh` call cannot start or fails, prints something other than a JSON list, or returns 1000 rows or more (the list may be cut short), or when a `job.json` or the previous status file is not readable. Only after every read succeeds does it write the status file, through `roadmap.status.json.tmp` in the same folder and one rename. It makes no other `gh` call and no `git` call, and never writes `roadmap.json`, a job record or anything on GitHub.
+
+| Exit | Output |
+|---|---|
+| 0 | One line per mismatch, then `synced: <path>: <n> items, <u> unmapped, <m> mismatches` |
+| 1 | `roadmap.json` is missing, unparsable or invalid: the lines `check` prints; nothing read from GitHub, nothing written |
+| 2 | A read was incomplete: one line on stderr starting `roadmap: ` that names it; nothing written |
+
+`factory roadmap view` is not built yet, and neither are the rank, `ROADMAP.md` and the run log.

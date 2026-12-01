@@ -256,18 +256,19 @@ def test_unknown_project():
 
 
 def test_other_forms_print_the_usage():
-    for args in (("project-alpha", "sync"), ("project-alpha", "view"), ("project-alpha",),
-                 ("project-alpha", "check", "--json")):
+    for args in (("project-alpha", "view"), ("project-alpha",), ("project-alpha", "check", "--json"),
+                 ("project-alpha", "sync", "--json")):
         res = run(home(broken(setter(["version"], 2))), *args)
         assert res.returncode != 0, (args, res.returncode)
         assert res.stdout == "", (args, res.stdout)
         assert "factory roadmap <project> check" in res.stderr, (args, res.stderr)
+        assert "factory roadmap <project> sync" in res.stderr, (args, res.stderr)
 
 
-def test_script_takes_only_check():
+def test_script_takes_only_check_and_sync():
     root = home(text="{not json")
     env = {**os.environ, "FACTORY_HOME": str(root), "FACTORY_PROJECT": "project-alpha", "PYTHONDONTWRITEBYTECODE": "1"}
-    for args in ([], ["sync"], ["view"], ["check", "extra"]):
+    for args in ([], ["view"], ["check", "extra"], ["sync", "extra"]):
         res = subprocess.run([sys.executable, str(ROOT / "factory" / "bin" / "roadmap"), *args], env=env,
                              capture_output=True, text=True, timeout=60)
         assert res.returncode != 0 and res.stdout == "", (args, res.stdout)
@@ -275,7 +276,6 @@ def test_script_takes_only_check():
 
 
 def test_runs_no_gh_and_no_git():
-    assert "subprocess" not in (ROOT / "factory" / "bin" / "roadmap").read_text(encoding="utf-8")
     stand = Path(tempfile.mkdtemp())
     markers = stand / "markers"
     markers.mkdir()

@@ -88,6 +88,7 @@ python factory/bin/factory run project-alpha 42
 python factory/bin/factory status project-alpha
 python factory/bin/factory check project-alpha   # the readiness checklist again; --json for the rows
 python factory/bin/factory roadmap project-alpha check   # check projects/project-alpha/roadmap.json; reads only
+python factory/bin/factory roadmap project-alpha sync    # compute each item's status into roadmap.status.json
 # Process the project's queue when ready:
 python factory/bin/factory run project-alpha
 # Or work it every 600 seconds until a stop file appears:
@@ -100,7 +101,7 @@ python factory/bin/factory job project-alpha feedback 42 < note.md   # or, waiti
 
 The scripts in `factory/bin/` other than `factory` need both `FACTORY_HOME` and `FACTORY_PROJECT`, which `factory run` and `factory job` set for them; without both, a script stops and says how to set them.
 
-Replace 42 with your issue number. The loop waits 600 seconds after each run ends, then starts the next. The stop file, `$FACTORY_HOME/work/project-alpha/stop`, takes effect only after the current run exits. The loop does not delete it, so remove it before you start the loop again. To stop a hung run, create the stop file, then end the `run` process (or press Ctrl+C in the loop's terminal). The job stays in the stage it last recorded, as after a failed stage, and the next run resumes it. Review checks, PR evidence and the operator decision before merging. No packaged pip CLI or production-ready FullAuto is claimed. [Running the central factory](reference/running-the-central-factory.md) covers the full command line, the factory home, `job` commands for one project and asking for another round from a pull request.
+Replace 42 with your issue number. Every run first fast-forwards the project's clone to `origin/<base>` and prints the commit it reads from. A clone on another branch, with uncommitted changes, or diverged stops the run with a `checkout:` message and is left untouched. The loop waits 600 seconds after each run ends, then starts the next. The stop file, `$FACTORY_HOME/work/project-alpha/stop`, takes effect only after the current run exits. The loop does not delete it, so remove it before you start the loop again. To stop a hung run, create the stop file, then end the `run` process (or press Ctrl+C in the loop's terminal). The job stays in the stage it last recorded, as after a failed stage, and the next run resumes it. Review checks, PR evidence and the operator decision before merging. No packaged pip CLI or production-ready FullAuto is claimed. [Running the central factory](reference/running-the-central-factory.md) covers the full command line, the factory home, `job` commands for one project and asking for another round from a pull request.
 
 ### Control room
 
@@ -414,7 +415,7 @@ This is a product summary, not a change to the delivery order. Alternative build
 | [Integrations](INTEGRATIONS.md) | Current, planned and candidate components |
 | [Security](SECURITY.md) | Trust boundaries and residual risk |
 | [Build plan](reference/build-plan.md) | Authoritative implementation roadmap |
-| [Roadmap file](reference/roadmap.md) | The per-project `roadmap.json` format and `factory roadmap check` |
+| [Roadmap file](reference/roadmap.md) | The per-project `roadmap.json` format, `factory roadmap check`, and the computed `roadmap.status.json` that `factory roadmap sync` writes |
 | [Reference architecture](reference/software-factory-reference-architecture.md) | Target design, security and observability |
 | [Multi-project architecture](reference/factory-multi-project-architecture.md) | One factory, many repositories |
 | [Competitor analysis](reference/feature-comparison.md) | Comparative research |

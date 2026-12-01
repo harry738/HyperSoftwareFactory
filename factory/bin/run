@@ -18,6 +18,12 @@ across all its stages. Hitting any of them hands the job to a person
 (`job stop`); `job retry` puts it back. A stage that fails for a passing reason,
 such as a rate limit, is tried again after a wait.
 
+Every run starts by bringing the main checkout, which intake reads, up to
+origin/<base>: fetch, then fast-forward only, and print `checkout: <base> at
+<commit>`. A checkout on another branch, with uncommitted changes to tracked
+files, that cannot fetch or that has diverged stops the run with a `checkout:`
+line and exit 1, before anything else runs, and is left untouched.
+
 A project can also have a daily budget (`daily_budget_usd`, UTC days). Once
 today's spend across all its jobs reaches it, the run ends before the next stage
 and every job stays where it is, for the next run to pick up.
@@ -485,7 +491,33 @@ def waiting(only):
                     break  # a round started
 
 
+def update_checkout():
+    """Fast-forward the main checkout to origin/<base>, which intake reads. A checkout on another branch,
+    with uncommitted changes, that cannot fetch or has diverged stops the run and is left as it was."""
+    base = CONFIG["base_branch"]
+    git = lambda *args: subprocess.run(["git", "--no-optional-locks", *args], cwd=REPO, capture_output=True, text=True)
+
+    def halt(cause):
+        print(f"checkout: {cause}", flush=True)
+        sys.exit(1)
+
+    head = git("symbolic-ref", "--quiet", "--short", "HEAD")
+    if head.returncode != 0 or head.stdout.strip() != base:
+        found = f"branch {head.stdout.strip()}" if head.returncode == 0 else "a detached HEAD"
+        halt(f"{REPO} is on another branch: found {found}, expected {base}")
+    if git("status", "--porcelain", "--untracked-files=no").stdout.strip():
+        halt(f"{REPO} has uncommitted changes")
+    res = git("fetch", "origin", base)
+    if res.returncode != 0:
+        halt(f"fetch failed: {(res.stderr or res.stdout).strip()}")
+    res = git("merge", "--ff-only", f"origin/{base}")
+    if res.returncode != 0:
+        halt(f"cannot fast-forward {base} to origin/{base}: {(res.stderr or res.stdout).strip()}")
+    print(f"checkout: {base} at {git('rev-parse', 'HEAD').stdout.strip()}", flush=True)
+
+
 def main(argv):
+    update_checkout()
     only = int(argv[0]) if argv else None
     proc.runner()  # an unsupported runner refuses the whole run, before any job moves
     res = script("policy")
