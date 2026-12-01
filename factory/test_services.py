@@ -113,6 +113,8 @@ def test_each_service_starts_on_a_network_private_to_the_run_with_no_volume():
     create, *services = companions
     assert create[len(launcher.DOCKER):len(launcher.DOCKER) + 3] == ["network", "create", "--internal"], create
     assert create[-1] == name and "com.docker.network.bridge.gateway_mode_ipv4=isolated" in create, create
+    assert f"factory.run={name}" in create and "factory.volume=factory-work-test" in create, create
+    assert "factory.volume=factory-work-test" in job_flags(args), args
     assert len(services) == 2
     for svc, declared in zip(services, (DB, CACHE)):
         run = svc[len(launcher.DOCKER):]
@@ -127,6 +129,7 @@ def test_each_service_starts_on_a_network_private_to_the_run_with_no_volume():
         assert not any(a.startswith(("--network=", "--mount=", "--volume=", "--publish=")) for a in run), run
         assert "no-new-privileges:true" in run and flag_values(run, "--memory") == flag_values(args, "--memory"), run
         assert f"factory.run={name}" in run and f"factory.service={declared['name']}" in run, run
+        assert "factory.volume=factory-work-test" in run, "labelled with its launcher's work volume, for sweep"
     assert flag_values(job_flags(args), "--network") == ["factory-jobs-test", name], "the job joins it too"
     assert env_of(args)["NO_PROXY"] == env_of(args)["no_proxy"] == "localhost,127.0.0.1,::1,db,cache", \
         "its commands reach the services directly, not through the proxy"
@@ -279,9 +282,12 @@ def test_the_launcher_removes_what_a_previous_launcher_left_when_it_starts():
     finally:
         del os.environ["FAKE_LEFT"]
     seen = calls()
-    assert ["ps", "-aq", "--filter", "label=factory.run"] in seen, seen
+    # Only what launchers on its own work volume left: another launcher's live runs on the same Docker host stay.
+    mine = ["--filter", "label=factory.run", "--filter", "label=factory.volume=factory-work-test"]
+    assert ["ps", "-aq", *mine] in seen, seen
     assert ["rm", "-f", "-v", "left1", "left2"] in seen, seen
-    assert ["network", "ls", "-q", "--filter", "label=factory.run"] in seen, seen
+    assert ["network", "ls", "-q", *mine] in seen, seen
+    assert all(c[-1] == mine[-1] for c in seen if c[:1] == ["ps"] or c[:2] == ["network", "ls"]), seen
     assert ["network", "rm", "left1"] in seen and ["network", "rm", "left2"] in seen, seen
 
 

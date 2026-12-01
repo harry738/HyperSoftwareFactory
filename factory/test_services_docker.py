@@ -107,6 +107,7 @@ def host():
     work, sock, launcher = f"factory-test-work-{tag}", f"factory-test-sock-{tag}", f"factory-test-launcher-{tag}"
     jobs, inside, apart = f"factory-test-jobs-{tag}", f"factory-test-inside-{tag}", f"factory-test-apart-{tag}"
     bystander, old_db = f"factory-test-bystander-{tag}", f"factory-test-old-db-{tag}"
+    mine = f"label=factory.volume={work}"  # this run's launcher's, not another test run's on the same Docker host
     socket_mount = "/var/run/docker.sock:/var/run/docker.sock"
     gid = docker("run", "--rm", "-v", socket_mount, td.IMAGE, "python", "-c",
                  "import os; print(os.stat('/var/run/docker.sock').st_gid)")
@@ -151,7 +152,8 @@ def host():
         else:
             raise AssertionError("the gate's checks.sh never reached db")
         db_at = f"{res.stdout.strip()}:8080"
-        found = docker("ps", "-q", "--filter", f"label=factory.job={JOB}", "--filter", "label=factory.service=db").stdout.split()
+        found = docker("ps", "-q", "--filter", mine, "--filter", f"label=factory.job={JOB}",
+                       "--filter", "label=factory.service=db").stdout.split()
         assert len(found) == 1, found
         networks = json.loads(docker("inspect", "-f", "{{json .NetworkSettings.Networks}}", found[0]).stdout)
         assert jobs not in networks and len(networks) == 1, networks
@@ -171,8 +173,8 @@ def host():
 
         left = []
         for _ in range(30):
-            left = (docker("ps", "-aq", "--filter", "label=factory.project=demo").stdout.split()
-                    + docker("network", "ls", "-q", "--filter", "label=factory.project=demo").stdout.split())
+            left = (docker("ps", "-aq", "--filter", mine).stdout.split()
+                    + docker("network", "ls", "-q", "--filter", mine).stdout.split())
             if not left:
                 break
             time.sleep(0.5)
@@ -183,9 +185,9 @@ def host():
         if engine:
             engine.kill()
         docker("rm", "-f", launcher, bystander, old_db)
-        for c in docker("ps", "-aq", "--filter", "label=factory.project=demo").stdout.split():
+        for c in docker("ps", "-aq", "--filter", mine).stdout.split():
             docker("rm", "-f", "-v", c)
-        for net in (*docker("network", "ls", "-q", "--filter", "label=factory.project=demo").stdout.split(), jobs, inside, apart):
+        for net in (*docker("network", "ls", "-q", "--filter", mine).stdout.split(), jobs, inside, apart):
             docker("network", "rm", net)
         for v in (work, sock):
             docker("volume", "rm", "-f", v)

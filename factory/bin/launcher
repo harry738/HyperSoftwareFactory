@@ -47,7 +47,8 @@ there, as proc.DEV_SERVER: a job container of the job's image that runs that com
 port proc.port(config, job, 1). Nothing else is on the network, so no other job's container, and not control, can
 reach what is on it, and the job container reaches only the services started for it and the egress-jobs proxy. When
 the run ends, passes, fails or is killed, the launcher removes the services, the dev server and the network; at start
-it removes any a previous launcher left (label factory.run). Each run starts with fresh services: a run seeds what it
+it removes any a previous launcher on the same work volume left (labels factory.run and factory.volume), and leaves
+another launcher's alone. Each run starts with fresh services: a run seeds what it
 needs, and checks.sh waits for a service to answer.
 
 Caches are one per project, in that project's part of the work volume, never shared. Only setup-base writes the
@@ -161,7 +162,7 @@ def plan(req):
     name = f"factory-{project}-{job}-{role}-{secrets.token_hex(4)}"
     hosts = proc.run_hosts(role, limits, config)  # what the run reaches on its private network, which is `name`
     labels = ["--label", f"factory.project={project}", "--label", f"factory.job={job}", "--label", f"factory.role={role}",
-              *(["--label", f"factory.run={name}"] if hosts else [])]
+              "--label", f"factory.volume={VOLUME}", *(["--label", f"factory.run={name}"] if hosts else [])]
     caps = ["--cpus", str(limits["cpus"]), "--memory", f"{limits['memory_mb']}m",
             "--memory-swap", f"{limits['memory_mb']}m", "--pids-limit", str(limits["pids"])]
     locked = ["--user", "10001:10001", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--read-only",
@@ -258,11 +259,14 @@ def down(name):
 
 
 def sweep():
-    """Remove what a previous launcher left of its runs: every container and network labelled factory.run."""
-    found = subprocess.run([*DOCKER, "ps", "-aq", "--filter", "label=factory.run"], capture_output=True, text=True)
+    """Remove what a previous launcher on this work volume left of its runs: every container and network labelled
+    factory.run and factory.volume=VOLUME. Another launcher's runs on the same Docker host, on another work volume,
+    stay."""
+    mine = ["--filter", "label=factory.run", "--filter", f"label=factory.volume={VOLUME}"]
+    found = subprocess.run([*DOCKER, "ps", "-aq", *mine], capture_output=True, text=True)
     if ids := found.stdout.split():
         subprocess.run([*DOCKER, "rm", "-f", "-v", *ids], capture_output=True)
-    found = subprocess.run([*DOCKER, "network", "ls", "-q", "--filter", "label=factory.run"], capture_output=True, text=True)
+    found = subprocess.run([*DOCKER, "network", "ls", "-q", *mine], capture_output=True, text=True)
     for net in found.stdout.split():
         subprocess.run([*DOCKER, "network", "rm", net], capture_output=True)
 

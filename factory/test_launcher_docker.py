@@ -190,7 +190,7 @@ def host():
         assert res.returncode == 0, res.stdout + res.stderr + docker("logs", launcher).stdout
         left = []
         for _ in range(30):  # docker removes a killed container a moment after it stops
-            left = docker("ps", "-aq", "--filter", "label=factory.project=demo", "--filter", f"ancestor={IMAGE}").stdout.split()
+            left = docker("ps", "-aq", "--filter", f"label=factory.volume={work}").stdout.split()
             if not left:
                 break
             time.sleep(0.5)
