@@ -16,6 +16,13 @@ on the engine, and a listener on the Docker host's own network for the host. The
   extra    verify.py's job checks with pypi.org on the job list, and the bystander, control's proxy and the
            listener on the Docker host (at the default bridge's gateway and at the jobs network's first address)
            as addresses that must not connect
+  issue 3  intake accepts; setup.sh runs first as setup-base on a clean copy of main, filling the trusted cache,
+           then in the job's working copy, where it plants a file in its private cache; the builder runs the
+           project's checks.sh from /checks and finds no config.json, setup.sh or path rules; the gate's checks.sh
+           gets the cache-off values and sees the trusted cache read-only, without the planted file. Each script
+           records the container it ran in, never control's. Rejecting the job deletes its private cache
+  issue 4  another job's setup starts from the trusted cache, without what issue 3 planted, and does not refill it
+  other    a builder in another project sees an empty cache
   issue 2  the stand-in goes silent; the stall kill hangs up, and the launcher kills and removes the container
   offline  with the job proxy stopped, nothing leaves a job container
 
@@ -169,15 +176,113 @@ def host():
             docker("volume", "rm", "-f", v)
 
 
-def launch(job_folder, cmd):
+def launch(job_folder, cmd, project="demo"):
     """Make the builder's folders for the job (a rejected job's working copy is gone), then send one request to the
-    launcher through the engine's client, as that job's builder in project demo."""
+    launcher through the engine's client, as that job's builder in the project."""
     sys.path.insert(0, "/opt/factory/factory/bin")
     import proc
     proc.stage_folders(job_folder, "builder")
     return subprocess.run([sys.executable, "/opt/factory/factory/bin/proc.py", "launch", "builder", job_folder.name,
-                           json.dumps(cmd)], env={**os.environ, "FACTORY_PROJECT": "demo"}, capture_output=True,
+                           json.dumps(cmd)], env={**os.environ, "FACTORY_PROJECT": project}, capture_output=True,
                           text=True, timeout=300)
+
+
+# The operator's scripts for issues 3 and 4. A job's working copy has a .git file; the clean copy of main has none.
+SETUP = """#!/usr/bin/env bash
+echo "setup ran in $(cat /etc/hostname)"
+echo "cache before: $(ls "$XDG_CACHE_HOME" | tr '\\n' ' ')"
+if [ -e .git ]; then echo planted > "$XDG_CACHE_HOME/planted.txt" && echo "planted in its cache"
+else echo trusted > "$XDG_CACHE_HOME/trusted.txt" && echo "filled its cache"; fi
+for p in /job/escape.txt /escape.txt /home/factory/escape.txt; do
+  touch "$p" 2>/dev/null && echo "wrote $p" || echo "refused $p"
+done
+"""
+CHECKS = """#!/usr/bin/env bash
+echo "checks ran in $(cat /etc/hostname)"
+echo "values: $FACTORY_GATE $TURBO_FORCE $NX_SKIP_NX_CACHE $MY_CACHE"
+echo "cache holds: $(ls "$XDG_CACHE_HOME" | tr '\\n' ' ')"
+touch "$XDG_CACHE_HOME/written-by-checks" 2>/dev/null && echo "cache writable" || echo "cache read-only"
+test -f feature.txt
+"""
+
+
+def setup_and_checks(stand_in):
+    """Issues 3 and 4, and a builder in another project: see the module docstring."""
+    import socket
+    import test_run as t
+    me = socket.gethostname()
+    (t.CONF / "setup.sh").write_text(SETUP)
+    (t.CONF / "checks.sh").write_text(CHECKS)
+    (t.CONF / "path-rules.json").write_text('{"protected": ["secret/*"]}')
+    t.config(gate_env={"MY_CACHE": "off"})
+    caches = Path("/vol/demo/caches")
+
+    t.label(3)
+    res = t.factory("run", "demo", "3", **stand_in)
+    out = res.stdout + res.stderr
+    j = t.job_for_issue(3)
+    d = t.JOBS / j["id"]
+    assert j["stage"] == "needs-human", (j, out)
+    base, setup = (d / "setup-base.log").read_text(), (d / "setup.log").read_text()
+    assert "filled its cache" in base and "planted" not in base, base
+    assert "cache before: trusted.txt" in setup and "planted in its cache" in setup, setup
+    assert "refused /job/escape.txt" in setup and "refused /escape.txt" in setup and "refused /home/factory/escape.txt" in setup, setup
+    hosts = {re.search(r"setup ran in (\S+)", log).group(1) for log in (base, setup)}
+    assert len(hosts) == 2 and me not in hosts, (hosts, me)
+    assert sorted(p.name for p in (caches / "trusted").iterdir()) == ["trusted.txt"], "only setup-base fills it"
+    private = caches / "jobs" / j["id"]
+    # The builder's own checks.sh run also wrote to the private cache, which it may.
+    assert sorted(p.name for p in private.iterdir()) == ["planted.txt", "trusted.txt", "written-by-checks"], \
+        list(private.iterdir())
+    build = (d / "build.md").read_text()
+    for line in ("- checks exit: 0", "- /checks holds: checks.sh", "- config folder files visible: none",
+                 "- cache writable"):
+        assert line in build, (line, build)
+    builder_host = re.search(r"checks ran in (\S+)", build).group(1)
+    assert builder_host != me and builder_host not in hosts, build
+    print("ok  setup.sh ran in two job containers: on a clean copy of main into the trusted cache, then in the job's"
+          " working copy into its private cache; the builder ran checks.sh from /checks and saw nothing else of the"
+          " config folder")
+
+    worktree = Path(j["worktree"])
+    subprocess.run(["git", "-C", str(worktree), "-c", "user.email=b@example.test", "-c", "user.name=builder",
+                    "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(worktree), "-c", "user.email=b@example.test", "-c", "user.name=builder",
+                    "commit", "-q", "-m", "Add feature"], check=True)
+    res = subprocess.run([sys.executable, str(t.BIN / "gate"), j["id"]], capture_output=True, text=True,
+                         env=t.env(FACTORY_PROJECT="demo"), timeout=300)
+    log = (d / "round-1" / "checks.log").read_text()
+    assert res.returncode == 0 and "GATE: PASS" in res.stdout, res.stdout + res.stderr + log
+    for line in ("values: 1 true true off", "cache holds: trusted.txt \n", "cache read-only"):
+        assert line in log, (line, log)
+    gate_host = re.search(r"checks ran in (\S+)", log).group(1)
+    assert gate_host != me and gate_host not in hosts | {builder_host}, log
+    assert sorted(p.name for p in (caches / "trusted").iterdir()) == ["trusted.txt"]
+    print("ok  the gate's checks.sh ran in a job container with the cache-off values, and saw the trusted cache"
+          " read-only, without what the job's setup planted")
+
+    t.label(4)
+    res = t.factory("run", "demo", "4", **stand_in)
+    out = res.stdout + res.stderr
+    j4 = t.job_for_issue(4)
+    assert j4["stage"] == "needs-human", (j4, out)
+    other = (t.JOBS / j4["id"] / "setup.log").read_text()
+    assert "cache before: trusted.txt \n" in other and not (t.JOBS / j4["id"] / "setup-base.log").exists(), other
+    assert sorted(p.name for p in (caches / "trusted").iterdir()) == ["trusted.txt"]
+    print("ok  another job's setup started from the trusted cache, without what the first job planted")
+
+    elsewhere = Path("/vol/other/jobs/001-x")
+    elsewhere.mkdir(parents=True)
+    res = launch(elsewhere, ["sh", "-c", 'echo "cache holds: [$(ls -A "$XDG_CACHE_HOME")]"'], project="other")
+    assert res.returncode == 0 and "cache holds: []" in res.stdout, res.stdout + res.stderr
+    print("ok  a job in another project sees an empty cache")
+
+    res = subprocess.run([sys.executable, str(t.BIN / "job"), "reject", j["id"]], input="done with it",
+                         capture_output=True, text=True, env=t.env(FACTORY_PROJECT="demo"))
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert not private.exists(), "the private cache goes with the job"
+    assert sorted(p.name for p in (caches / "trusted").iterdir()) == ["trusted.txt"]
+    print("ok  rejecting the job deleted its private cache; the trusted cache is unchanged")
 
 
 def control():
@@ -224,6 +329,8 @@ def control():
           " GitHub, other hosts by name or address, the Docker host, control's proxy and a container on the"
           " default network are not")
 
+    setup_and_checks(stand_in)
+
     t.config(stage_stall_minutes=0.05)  # 3s
     t.label(2)
     start = time.monotonic()
@@ -231,9 +338,9 @@ def control():
     out = res.stdout + res.stderr
     assert res.returncode == 0, out
     assert time.monotonic() - start < 90, "the stall kill must not wait for the stand-in's two minutes"
-    j = t.job(2)
+    j = t.job_for_issue(2)
     assert j["stage"] == "needs-human" and j["stopped_in"] == "intake", (j, out)
-    row = [json.loads(line) for line in (t.folder(2) / "usage.jsonl").read_text().splitlines()][-1]
+    row = [json.loads(line) for line in (t.JOBS / j["id"] / "usage.jsonl").read_text().splitlines()][-1]
     assert row["how"] == "stall" and row["estimated"] is True and row["cost_usd"] == 5, row
     print("ok  a stalled stage in a job container is stopped and handed to a person, as in local mode")
 
@@ -263,11 +370,17 @@ def outbound():
 
 
 def stage():
-    """The stand-in for claude, inside the job container: issue 1 tries what it must not, issue 2 goes silent."""
+    """The stand-in for claude, inside the job container: issue 1 tries what it must not, issue 2 goes silent,
+    issues 3 and 4 go as far as their setup and checks."""
     a = sys.argv[2:]
     agent = Path(a[a.index("--append-system-prompt-file") + 1]).stem.removeprefix("agent-")
     issue = int(re.search(r"Issue: #(\d+)\.", a[a.index("-p") + 1]).group(1))
     print(json.dumps({"type": "system", "subtype": "init"}), flush=True)
+    if issue in (3, 4):
+        accepted(agent, issue, a[a.index("-p") + 1])
+        print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "done",
+                          "total_cost_usd": 0.01, "session_id": "s-" + agent}), flush=True)
+        return
     if issue == 2:
         time.sleep(120)
     tried = {}
@@ -287,6 +400,32 @@ def stage():
                                    + "".join(f"- {k}: {v}\n" for k, v in tried.items()) + "\n## Scope\nNone.\n")
     print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "done",
                       "total_cost_usd": 0.01, "session_id": "s-" + agent}), flush=True)
+
+
+def accepted(agent, issue, prompt):
+    """Issues 3 and 4 in a job container: intake accepts, the spec writer writes a spec (issue 3) or stops (issue 4),
+    and the builder runs the checks command it is given, looks for the config folder's files, and stops."""
+    out = Path("/out")
+    if agent == "intake":
+        (out / "intake.md").write_text("DECISION: ACCEPT\nRISK: low\nSURFACES: none\nRESCOPED: no\n\n## Summary\n"
+                                       "- small and clear\n\n## Scope\nAdd the file.\n")
+    elif agent == "spec-writer" and issue == 4:
+        (out / "spec.md").write_text("STATUS: BLOCKED\n\nStop after setup.\n")
+    elif agent == "spec-writer":
+        (out / "spec.md").write_text("# Add a file\n\n## Acceptance criteria\n1. feature.txt exists\n")
+    elif agent == "builder":
+        Path("/work/feature.txt").write_text("issue 3\n")
+        command = re.search(r"Checks command: (.+?)\.(?: |$)", prompt).group(1)
+        res = subprocess.run(command.split(), cwd="/work", capture_output=True, text=True)
+        names = {"config.json", "setup.sh", "path-rules.json"}
+        seen = sorted(str(p) for top in ("/checks", "/job", "/out", "/work", "/home", "/cache", "/tmp", "/run")
+                      for p in Path(top).rglob("*") if p.name in names)
+        (out / "build.md").write_text(
+            "STATUS: BLOCKED\n\n## Summary\n"
+            f"- checks exit: {res.returncode}\n"
+            f"- /checks holds: {' '.join(sorted(p.name for p in Path('/checks').iterdir()))}\n"
+            f"- config folder files visible: {' '.join(seen) or 'none'}\n"
+            + "".join(f"- {line}\n" for line in (res.stdout + res.stderr).splitlines()))
 
 
 if __name__ == "__main__":

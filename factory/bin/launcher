@@ -101,7 +101,9 @@ def docker_args(req):
         raise Refused(f"environment names not allowed: {', '.join(unknown)}; allowed: {', '.join(proc.JOB_ENV)}")
 
     def mount(target, subpath, readonly):
-        return ["--mount", f"type=volume,src={VOLUME},dst={target},volume-subpath={project}/{subpath}"
+        # volume-nocopy: an empty folder mounted on a path the container has (/work is the working directory) would
+        # otherwise take that path's owner, root, and the engine could no longer make the worktree in it.
+        return ["--mount", f"type=volume,src={VOLUME},dst={target},volume-subpath={project}/{subpath},volume-nocopy"
                 + (",readonly" if readonly else "")]
 
     name = f"factory-{project}-{job}-{role}-{secrets.token_hex(4)}"

@@ -31,20 +31,24 @@ Clones, worktrees and job records are in the `software-factory-work` volume, mou
 
 ## Job containers
 
-With `{"runner": "docker"}` in `factory-home/config.json`, each agent stage runs in a new container that the launcher starts and removes when it exits. A request from `control` names a project, a job, a role (the stage's agent), a command and values for `CLAUDE_CODE_OAUTH_TOKEN` and the two shell time limits, and nothing else. The launcher refuses any other field, any other environment name, and a project or job that is not a plain folder name. It decides the rest itself: this image, user 10001, no capabilities, `no-new-privileges`, a read-only root filesystem, a `tmpfs` for `/tmp`, the `software-factory-jobs` network with the proxy settings for `egress-jobs`, and these mounts from the work volume:
+With `{"runner": "docker"}` in `factory-home/config.json`, each agent stage, each `setup.sh` run and the gate's `checks.sh` run in a new container that the launcher starts and removes when it exits. A request from `control` names a project, a job, a role (the stage's agent, or `setup`, `setup-base` or `checks`), a command and values for `CLAUDE_CODE_OAUTH_TOKEN` and the two shell time limits, and nothing else. The launcher refuses any other field, any other environment name, and a project or job that is not a plain folder name. It decides the rest itself: this image, user 10001, no capabilities, `no-new-privileges`, a read-only root filesystem, a `tmpfs` for `/tmp`, the `software-factory-jobs` network with the proxy settings for `egress-jobs`, and these mounts from the work volume:
 
 | In the container | From | |
 |---|---|---|
-| `/work` | the job's worktree | writable for the builder, read-only for every other stage |
+| `/work` | the job's worktree; for `setup-base`, a clean copy of the base branch's commit | writable for the builder, `setup`, `setup-base` and `checks`, read-only for every other stage |
 | `/out` | an empty folder for this run | writable |
-| `/job` | a copy of the job folder without `job.json` and the cost rows | read-only |
-| `/home/factory/.claude` | the job's Claude session folder | writable, so a retried stage resumes |
+| `/job` | a copy of the job folder without `job.json` and the cost rows; for `setup`, `setup-base` and `checks`, only the script | read-only |
+| `/home/factory/.claude` | the job's Claude session folder (agent stages only) | writable, so a retried stage resumes |
+| `/checks` | the builder only: the project's `checks.sh`, without the rest of its config folder | read-only |
+| `/cache` | the project's package cache, with `XDG_CACHE_HOME` and `npm_config_cache` pointing into it: the job's private cache for the builder and `setup`, the trusted cache for `setup-base` and `checks` | writable, except the trusted cache for `checks` |
+
+Package caches are one per project, in the project's part of the work volume. The trusted cache is written only by `setup-base`: when it was not filled from the base branch's current commit, `job` runs `setup.sh` on a clean copy of that commit (from `git archive`, so nothing of a job's) before the job's own setup. A job's own `setup.sh` runs in its worktree with a private cache that starts as a copy of the trusted one and is deleted when the job is merged or rejected. The gate's `checks.sh` reads only the trusted cache. Nothing relies on a package manager checking a cached file: what a job wrote never reaches the trusted cache or another job. The builder's checks command is `bash /checks/checks.sh`. The gate's cache-off values (`FACTORY_GATE`, `TURBO_FORCE`, `NX_SKIP_NX_CACHE` and `gate_env`) are set in the command the container runs.
 
 After the stage, `run` copies in only the one file that stage writes (`intake.md`, `spec.md`, `build.md`, its own review, `decision.md`), up to 1 MB and never through a link. When `run` stops a stage for its time limit or a stall, the launcher sees the caller hang up and kills the container.
 
 Before a job's first stage in a run, `run` starts `verify.py job` in a job container with the builder's mounts. It checks that there is no GitHub token in the environment or in a readable file, no Docker socket, no sign of the factory home, the main clone, the job records or other jobs' files, a read-only root filesystem, no way out except the job list through `egress-jobs` (GitHub refused, by name and by address), and no connection to the Docker host. If a check fails, the run stops before any stage.
 
-Not done yet, so docker mode is not ready for real jobs: the builder cannot commit, because a worktree's git data is in the main clone (slice 5 gives each job its own clone); intake sees an empty `/work`, since the worktree is made after it; and `checks.sh` and `setup.sh` still run in `control` (slice 4), where the control list has no package registries, so a `setup.sh` that installs packages fails there until then. Job containers share one network, so two at once could reach each other; one job runs at a time. The design is `docs/specs/2026-11-29-container-isolation-design.md`.
+Not done yet, so docker mode is not ready for real jobs: the builder cannot commit, because a worktree's git data is in the main clone (slice 5 gives each job its own clone); intake sees an empty `/work`, since the worktree is made after it; and the gate still runs `checks.sh` in the builder's worktree, not a clean checkout (slice 6). Job containers share one network, so two at once could reach each other; one job runs at a time. The design is `docs/specs/2026-11-29-container-isolation-design.md`.
 
 ## Checked on Docker Desktop for Windows
 
@@ -70,7 +74,7 @@ So GitHub is reachable from `control` and not from a job container: the engine d
 
 ## What it does not protect against
 
-- **In `local` mode, engine, agents and project code are one user.** Agents can likely read the tokens through `/proc`, and can write review files, project config and job state in the volume. In `docker` mode agent stages run in job containers without those, but `checks.sh` and `setup.sh` still run in `control` until slice 4.
+- **In `local` mode, engine, agents and project code are one user.** Agents can likely read the tokens through `/proc`, and can write review files, project config and job state in the volume. In `docker` mode agent stages, `checks.sh` and `setup.sh` run in job containers without those.
 - **Allowed hosts can carry data out:** from `control`, any GitHub repository or gist; from `control` or a job, the model API with another key; from a job, a registry publish.
 - **The proxy checks the requested host name only.** It does not read the TLS traffic.
 - **The launcher holds the Docker socket,** which is root on the Docker host. It takes only the one request above, has no network, and talks only to `control`.

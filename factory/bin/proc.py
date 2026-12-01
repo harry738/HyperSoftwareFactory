@@ -241,19 +241,21 @@ def script_run(role, job_id, script, values=None):
         shutil.rmtree(folder, ignore_errors=True)
         folder.mkdir(parents=True)
     shutil.copyfile(script, run / "in" / script.name)
-    if role == "setup":
-        private_cache(work, job_id)
+    if role == "setup":  # the job's setup starts from the trusted cache, whatever was in its private one
+        private_cache(work, job_id, fresh=True)
     else:  # setup-base writes the trusted cache, checks reads it
         (work / "caches" / "trusted").mkdir(parents=True, exist_ok=True)
     return ["env", *(f"{k}={v}" for k, v in (values or {}).items()), "bash", f"/job/{script.name}"]
 
 
-def private_cache(work, job_id):
-    """docker mode: the job's private package cache, <work>/caches/jobs/<job>. The first call copies the project's
-    trusted cache, <work>/caches/trusted, which it makes when missing; later calls keep what the job wrote.
-    factory/bin/job deletes it when the job ends."""
+def private_cache(work, job_id, fresh=False):
+    """docker mode: the job's private package cache, <work>/caches/jobs/<job>. The first call, and every call with
+    `fresh`, makes it a copy of the project's trusted cache, <work>/caches/trusted, which it makes when missing;
+    other calls keep what the job wrote. factory/bin/job deletes it when the job ends."""
     trusted, private = Path(work) / "caches" / "trusted", Path(work) / "caches" / "jobs" / job_id
     trusted.mkdir(parents=True, exist_ok=True)
+    if fresh:
+        shutil.rmtree(private, ignore_errors=True)
     if not private.exists():
         partial = private.with_name(private.name + ".partial")
         shutil.rmtree(partial, ignore_errors=True)

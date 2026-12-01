@@ -56,6 +56,7 @@ def mounts(args):
         if a == "--mount":
             fields = dict(f.split("=", 1) if "=" in f else (f, "") for f in args[i + 1].split(","))
             assert fields["type"] == "volume" and fields["src"] == "factory-work-test", fields
+            assert "volume-nocopy" in fields, "an empty folder must keep its owner, not take the mount point's"
             found[fields["dst"]] = (fields["volume-subpath"], "readonly" in fields)
     return found
 
@@ -255,8 +256,11 @@ def test_a_script_run_gets_only_its_script_and_the_values_it_is_given():
         second = work / "caches" / "jobs" / "002-y"
         assert sorted(p.name for p in second.iterdir()) == ["pkg.tgz"] and (second / "pkg.tgz").read_text() == "trusted"
         assert sorted(p.name for p in (work / "caches" / "trusted").iterdir()) == ["pkg.tgz"]
+        (work / "jobs" / "001-x").mkdir(parents=True)
+        proc.stage_folders(work / "jobs" / "001-x", "builder")
+        assert (first / "planted.tgz").exists(), "the builder keeps what the job wrote"
         proc.script_run("setup", "001-x", conf / "checks.sh")
-        assert (first / "planted.tgz").exists(), "a job keeps its private cache until it ends"
+        assert sorted(p.name for p in first.iterdir()) == ["pkg.tgz"] and (first / "pkg.tgz").read_text() == "trusted",             "a job's setup always starts from the trusted cache"
     finally:
         del os.environ["FACTORY_HOME"], os.environ["FACTORY_PROJECT"]
 
