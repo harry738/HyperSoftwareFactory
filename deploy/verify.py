@@ -284,6 +284,9 @@ def spawned(timeout=120):
             text = (folder / "env.txt").read_text(errors="replace")
             result["env"] = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
             result["inside"] = bool((folder / "proc.txt").exists() and (folder / "proc.txt").read_text().strip())
+        else:
+            result["said"] += ("; the command's tool result: " + " | ".join(server.results) if server.results
+                               else f"; no tool result reached the model ({len(server.counts)} requests)")
     except (OSError, subprocess.TimeoutExpired) as e:
         result["said"] = f"claude did not run: {e}"
     finally:
@@ -295,8 +298,9 @@ def spawned(timeout=120):
 def model_server(command):
     """A stand-in for the model service's Messages API on 127.0.0.1, on a free port, serving in a thread. While a
     request offers the Bash tool and holds no tool result yet, it answers with one Bash call running `command`;
-    otherwise with the text "done". Streams when asked to. Each request's message count is in .counts."""
-    counts = []
+    otherwise with the text "done". Streams when asked to. Each request's message count is in .counts, and what each
+    tool result said is in .results, so a command that did not run says why."""
+    counts, results = [], []
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -308,8 +312,10 @@ def model_server(command):
             counts.append(len(messages))
             if "count_tokens" in self.path:
                 return self.send(json.dumps({"input_tokens": 1}).encode(), "application/json")
-            answered = any(isinstance(m.get("content"), list) and any(c.get("type") == "tool_result" for c in m["content"])
-                           for m in messages)
+            found = [c for m in messages if isinstance(m.get("content"), list) for c in m["content"]
+                     if isinstance(c, dict) and c.get("type") == "tool_result"]
+            answered = bool(found)
+            results.extend(json.dumps(c.get("content"))[:400] for c in found[len(results):])
             if not answered and any(t.get("name") == "Bash" for t in body.get("tools", [])):
                 block, stop = {"type": "tool_use", "id": "toolu_verify", "name": "Bash",
                                "input": {"command": command, "description": "verify"}}, "tool_use"
@@ -340,7 +346,7 @@ def model_server(command):
             self.wfile.write(data)
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server.counts = counts
+    server.counts, server.results = counts, results
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 
