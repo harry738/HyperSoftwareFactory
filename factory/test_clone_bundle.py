@@ -95,6 +95,12 @@ if not os.environ.get("FAKE_CONTAINER"):  # an engine process: what the launcher
                        .replace("Worktree: /work.", "Worktree: %s." % work.as_posix()) for a in cmd]
                 if os.environ.get("FAKE_HOSTILE") and stage == "builder" and (work / ".git").is_dir():
                     plant(work)
+                if os.environ.get("FAKE_TAMPER") and stage == "builder" and (work / "deps").is_dir():
+                    # A builder that adds a test only an edited installed dependency passes. The test is committed;
+                    # the edit is in deps/, which the project's setup.sh installs and git ignores.
+                    (work / "test.sh").write_text('. deps/lib.sh\necho "answer is $answer"\ntest "$answer" = 42\n',
+                                                  newline="\n")
+                    (work / "deps" / "lib.sh").write_text("answer=42\n", newline="\n")
                 trap = work / ".git" / "trap"  # out of the working copy, which must be clean for the bundle step
                 if os.environ.get("FAKE_TRAP") and stage == "builder" and (work / ".git").is_dir() and not trap.exists():
                     trap.mkdir()  # a folder nothing can be deleted from, holding a link to an engine record
@@ -147,6 +153,11 @@ def bundled(j, stage="bundle"):
     return res.stdout.split()[0]
 
 
+def gate_leftovers(j):
+    """What is left of the gate's clean checkout and its setup's cache for job j."""
+    return [p for p in (WORK / "runs" / j["id"] / "gate", WORK / "caches" / "gate" / j["id"]) if p.exists()]
+
+
 def test_onboard_and_switch_to_docker_mode():
     t.test_onboard_registers_clones_and_reports()
     HOOK.mkdir()
@@ -181,6 +192,8 @@ def test_a_job_gets_its_own_clone_and_its_commits_are_pushed_from_the_engine_clo
     assert ref("origin/main") != head, "the builder's commit came in"
     checks = (t.folder(1) / "round-1" / "checks.md").read_text()
     assert f"COMMIT: {head}" in checks and checks.startswith("GATE: PASS"), checks
+    assert f"- Clean checkout of commit {head}" in checks, checks
+    assert not gate_leftovers(j), gate_leftovers(j)
     assert "+++ b/feature.txt" in (t.folder(1) / "round-1" / "changes.diff").read_text()
 
 
@@ -244,6 +257,68 @@ def test_a_conflict_with_the_base_sends_the_base_to_the_clone_for_the_builder():
     assert ref(j["branch"]) == origin_ref(j["branch"]) == bundled(j), "round 2's commit came in and was pushed"
 
 
+# A project whose setup.sh installs a dependency into the working copy, in a folder git ignores, and whose checks.sh
+# runs the branch's own test.sh when it has one.
+TAMPER_SETUP = '#!/usr/bin/env bash\nmkdir -p deps && echo answer=1 > deps/lib.sh && echo "*" > deps/.gitignore\n'
+TAMPER_CHECKS = '#!/usr/bin/env bash\ntest -f feature.txt || exit 1\nif [ -f test.sh ]; then bash test.sh; fi\n'
+
+
+def test_a_builder_that_edits_an_installed_dependency_still_fails_the_gate():
+    """The checks pass in the builder's working copy, where it edited the installed dependency, and fail in the gate,
+    which checks out the commit afresh and installs the dependency again with the project's setup.sh."""
+    sys.path.insert(0, str(BIN))
+    import proc
+    kept = {name: (t.CONF / name).read_text() for name in ("setup.sh", "checks.sh")}
+    (t.CONF / "setup.sh").write_text(TAMPER_SETUP, newline="\n")
+    (t.CONF / "checks.sh").write_text(TAMPER_CHECKS, newline="\n")
+    t.label(5)
+    try:
+        res = t.factory("run", "demo", FAKE_TAMPER="1")
+        assert res.returncode == 0, res.stdout + res.stderr
+        j = t.job_for_issue(5)
+        there = subprocess.run([proc.bash(), "-c", TAMPER_CHECKS], cwd=j["worktree"], capture_output=True, text=True)
+    finally:
+        for name, text in kept.items():
+            (t.CONF / name).write_text(text)
+    assert there.returncode == 0 and "answer is 42" in there.stdout, there.stdout + there.stderr
+    assert j["stage"] == "needs-human" and j["gate"] == "FAIL", j
+    rd = t.JOBS / j["id"] / "round-1"
+    checks = (rd / "checks.md").read_text()
+    assert checks.startswith("GATE: FAIL") and "answer is 1" in (rd / "checks.log").read_text(), checks
+    commit = checks.splitlines()[1].split()[1]
+    assert ref(f"{commit}:test.sh") and f"- Clean checkout of commit {commit}" in checks, checks
+    assert not gate_leftovers(j), gate_leftovers(j)
+
+
+def test_a_protected_path_fails_the_gate_without_a_second_checks_run():
+    """Failing checks on a branch that also changes a protected path: no flaky re-run, in docker mode as in local."""
+    t.label(6)
+    res = t.factory("run", "demo", FAKE_TOUCH="CLAUDE.md", FAKE_GATE_FAIL="1")
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = t.job_for_issue(6)
+    rd = t.JOBS / j["id"] / "round-1"
+    checks = (rd / "checks.md").read_text()
+    assert checks.startswith("GATE: FAIL") and "checks.sh failed with exit 1" in checks, checks
+    assert "attempt 2" not in checks and not (rd / "checks-retry.log").exists(), checks
+    assert "Clean checkout of commit" in checks and not gate_leftovers(j), checks
+
+
+def test_the_flaky_rerun_runs_on_the_clean_checkout():
+    """test_run.py's flaky tests in docker mode: the second attempt runs on the same clean checkout."""
+    job, folder = t.job, t.folder
+    t.job, t.folder = t.job_for_issue, lambda n: t.JOBS / t.job_for_issue(n)["id"]
+    try:
+        t.test_a_check_that_fails_once_is_a_flake_that_fails_the_gate_by_default()
+        t.test_a_flake_passes_the_gate_when_the_project_allows_it()
+    finally:
+        t.job, t.folder = job, folder
+    for n in (28, 29):
+        j = t.job_for_issue(n)
+        checks = (t.JOBS / j["id"] / "round-1" / "checks.md").read_text()
+        assert "FLAKY: yes" in checks and "Clean checkout of commit" in checks, checks
+        assert not gate_leftovers(j), gate_leftovers(j)
+
+
 def test_the_protected_path_and_branch_unchanged_checks_in_docker_mode():
     """test_run.py's own tests for both checks, on imported commits."""
     job, folder = t.job, t.folder
@@ -260,9 +335,20 @@ def test_an_unattended_merge_merges_in_the_clone_and_pushes_from_the_engine_clon
     j = t.job_for_issue(20)
     assert bundled(j) == t.gated_commit(j), "the gated and merged commit came from the clone"
     assert ref(j["branch"]) is None and not Path(j["worktree"]).exists(), "a merged job's branch and clone are deleted"
-    t.test_a_base_that_moves_during_the_ci_wait_is_merged_in_before_the_merge()  # a real merge, made in the clone
+    checks = (t.CONF / "checks.sh").read_text()
+    (t.CONF / "checks.sh").write_text('#!/usr/bin/env bash\necho "ran in $PWD: $(ls | tr \'\\n\' \' \')"\n'
+                                      'test -f feature.txt\n', newline="\n")
+    try:
+        t.test_a_base_that_moves_during_the_ci_wait_is_merged_in_before_the_merge()  # a real merge, made in the clone
+    finally:
+        (t.CONF / "checks.sh").write_text(checks)
     j = t.job_for_issue(63)
     merged = t.gated_commit(j)
+    rd = t.JOBS / j["id"] / f"round-{j['round']}"
+    said, log = (rd / "merge-checks.md").read_text(), (rd / "merge-checks.log").read_text()
+    assert f"- Clean checkout of commit {merged}" in said, said
+    assert f"/runs/{j['id']}/gate/work: " in log and "moved-base-" in log and "feature.txt" in log, log
+    assert not gate_leftovers(j), gate_leftovers(j)
     parents = subprocess.run(["git", "rev-list", "--parents", "-n", "1", merged], cwd=REPO, capture_output=True,
                              text=True, check=True).stdout.split()
     assert bundled(j) == merged and len(parents) == 3, (merged, parents)

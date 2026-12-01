@@ -8,29 +8,32 @@ line with exactly these fields and no others:
 
   project, job   plain folder names
   role           the stage's agent name, such as builder or reviewer-code; or setup (the job's setup.sh), setup-base
-                 (setup.sh on a clean copy of a commit already on the base branch) or checks (the gate's checks.sh);
-                 or bundle or sync, the two git commands that run in the job's clone
+                 (setup.sh on a clean copy of a commit already on the base branch), setup-gate (the gate's setup.sh)
+                 or checks (the gate's checks.sh); or bundle or sync, the two git commands that run in the job's clone
   command        the command to run in the container, a list of strings; for bundle and sync, exactly
                  proc.git_command's for that role and job (sync: with a plain base branch name), and nothing else
-  env            values for names on proc.JOB_ENV only, for agent stages; empty for setup, setup-base, checks, bundle
-                 and sync
+  env            values for names on proc.JOB_ENV only, for agent stages; empty for setup, setup-base, setup-gate,
+                 checks, bundle and sync
 
 The launcher, not the caller, decides everything else: the image, the unprivileged user, no capabilities,
 no-new-privileges, a read-only root filesystem, a tmpfs for /tmp, removal on exit, the job network (internal; its
 only other member is the egress-jobs proxy, which serves the job allowlist) with the proxy settings that point at
 that proxy, and the mounts, all from the work volume:
 
-  /work                   the job's working copy, its own git clone, writable for the builder, setup, checks and sync
-                          and read-only for every other role; for setup-base, the clean copy of the base commit the
-                          engine made
+  /work                   the job's working copy, its own git clone, writable for the builder, setup and sync and
+                          read-only for every other role; for setup-base, the clean copy of the base commit the engine
+                          made; for setup-gate and checks, writable, the gate's clean checkout of the candidate commit
+                          (runs/<job>/gate/work), which the engine made and never the job's working copy
   /out                    an empty output folder for this run, writable
   /job                    the stage's inputs, a copy of the job folder without the engine records, read-only; for
-                          setup, setup-base and checks, only the script; for sync, only the bundle it fetches
+                          setup, setup-base, setup-gate and checks, only the script; for sync, only the bundle it
+                          fetches
   /home/factory/.claude   the job's Claude session folder, writable, so a retried stage can resume (agent stages)
   /checks                 the builder only: the project's checks.sh and nothing else of its config folder, read-only
   /cache                  the project's package cache, with XDG_CACHE_HOME and npm_config_cache pointing into it:
                           the job's private cache, writable, for the builder and setup; the project's trusted cache,
-                          writable for setup-base only and read-only for checks. Reviewers get none.
+                          writable for setup-base only and read-only for checks; for setup-gate, a fresh copy of the
+                          trusted cache that the gate deletes when it ends. Reviewers get none.
 
 Caches are one per project, in that project's part of the work volume, never shared. Only setup-base writes the
 trusted cache; a job's private cache starts as a copy of it (proc.private_cache) and is deleted when the job ends.
@@ -69,10 +72,10 @@ PROXY_ENV = {"HTTPS_PROXY": PROXY, "HTTP_PROXY": PROXY, "https_proxy": PROXY, "h
 DOCKER = shlex.split(os.environ.get("FACTORY_DOCKER", "docker"))
 FIELDS = {"project", "job", "role", "command", "env"}
 GIT = {"bundle", "sync"}  # the fixed git commands in a job's clone (proc.git_command)
-SCRIPTS = {"setup", "setup-base", "checks", *GIT}  # no agent, no model login; every other role is an agent stage
+SCRIPTS = {"setup", "setup-base", "setup-gate", "checks", *GIT}  # no agent, no model login; every other role is an agent stage
 ROLES = sorted([*(p.stem for p in proc.AGENTS.glob("*.md")), *SCRIPTS])
-# ponytail: the gate's checks write in the builder's working copy, as in local mode; slice 6 gives it a clean one.
-WRITES_WORK = {"builder", "setup", "setup-base", "checks", "sync"}  # every other role's working copy is read-only
+WRITES_WORK = {"builder", "setup", "setup-base", "setup-gate", "checks", "sync"}  # every other role's is read-only
+GATE = {"setup-gate", "checks"}  # the gate's runs: on its clean checkout, never the job's working copy
 BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*")
 CACHE_ENV = {"XDG_CACHE_HOME": "/cache", "npm_config_cache": "/cache/npm"}
 
@@ -122,9 +125,10 @@ def docker_args(req):
 
     name = f"factory-{project}-{job}-{role}-{secrets.token_hex(4)}"
     run = f"runs/{job}/{role}"
-    work = f"{run}/work" if role == "setup-base" else f"worktrees/{job}"
+    work = f"{run}/work" if role == "setup-base" else f"runs/{job}/gate/work" if role in GATE else f"worktrees/{job}"
     cache = {"builder": (f"caches/jobs/{job}", False), "setup": (f"caches/jobs/{job}", False),
-             "setup-base": ("caches/trusted", False), "checks": ("caches/trusted", True)}.get(role)
+             "setup-base": ("caches/trusted", False), "setup-gate": (f"caches/gate/{job}", False),
+             "checks": ("caches/trusted", True)}.get(role)
     args = [*DOCKER, "run", "--rm", "--name", name, "--label", f"factory.project={project}",
             "--label", f"factory.job={job}", "--label", f"factory.role={role}",
             "--network", NETWORK, "--user", "10001:10001", "--cap-drop", "ALL",

@@ -11,6 +11,7 @@
   git_command(...)        docker mode: the fixed command a bundle or sync run's container runs in the job's clone
   read_output(...)        docker mode: read one file from a run's output folder without following a link
   private_cache(...)      docker mode: a job's private package cache, which starts as a copy of the trusted one
+  remove_tree(path)       delete a folder a job container wrote, never changing anything a link in it points at
   collect(...)            docker mode: copy the files a stage may write from its output folder into the job folder
   lock(f)                 wait for an exclusive lock on an open file, as flock does
   spawn_detached(...)     start a process that outlives the script (the review dev server)
@@ -138,9 +139,10 @@ def layout():
 
 ROLES = ("agent", "checks", "setup", "git")
 # docker mode: the launcher roles a checks.sh, setup.sh or git run may take. setup-base is setup.sh on a clean copy of
-# a commit already on the base branch, the only run that writes the project's trusted package cache. bundle and sync
-# are the two fixed git commands (git_command) that run in a job's clone, so the engine never runs git there.
-SCRIPT_STAGES = {"checks": ("checks",), "setup": ("setup", "setup-base"), "git": ("bundle", "sync")}
+# a commit already on the base branch, the only run that writes the project's trusted package cache. setup-gate is the
+# gate's setup.sh on its clean checkout of the candidate commit. bundle and sync are the two fixed git commands
+# (git_command) that run in a job's clone, so the engine never runs git there.
+SCRIPT_STAGES = {"checks": ("checks",), "setup": ("setup", "setup-base", "setup-gate"), "git": ("bundle", "sync")}
 RUNNERS = ("local", "docker")
 # The only environment names a job container gets, with the caller's values. No GitHub token is on it.
 JOB_ENV = ("CLAUDE_CODE_OAUTH_TOKEN", "BASH_MAX_TIMEOUT_MS", "BASH_DEFAULT_TIMEOUT_MS")
@@ -247,7 +249,8 @@ def stage_folders(job_folder, role, checks=None):
 def script_run(role, job_id, script, values=None):
     """docker mode: make a checks.sh or setup.sh run's input and output folders fresh, the input holding only a copy
     of the script, make the cache the launcher mounts, and return the command the container runs: the script with
-    `values` set. For setup-base the engine has already put the clean copy of the base commit in the run's work/."""
+    `values` set. For setup-base the engine has already put the clean copy of the base commit in the run's work/, and
+    for setup-gate and checks the gate has put its clean checkout in runs/<job>/gate/work."""
     work = layout()["jobs"].parent
     run = work / "runs" / job_id / role
     for folder in (run / "in", run / "out"):
@@ -256,6 +259,8 @@ def script_run(role, job_id, script, values=None):
     shutil.copyfile(script, run / "in" / script.name)
     if role == "setup":  # the job's setup starts from the trusted cache, whatever was in its private one
         private_cache(work, job_id, fresh=True)
+    elif role == "setup-gate":  # the gate's setup too, in a copy of its own that nothing of the job's reaches
+        private_cache(work, job_id, fresh=True, kind="gate")
     else:  # setup-base writes the trusted cache, checks reads it
         (work / "caches" / "trusted").mkdir(parents=True, exist_ok=True)
     return ["env", *(f"{k}={v}" for k, v in (values or {}).items()), "bash", f"/job/{script.name}"]
@@ -292,11 +297,12 @@ def git_command(role, job_id, base="", merge=""):
     sys.exit(f"factory: no git command for {role!r}")
 
 
-def private_cache(work, job_id, fresh=False):
-    """docker mode: the job's private package cache, <work>/caches/jobs/<job>. The first call, and every call with
-    `fresh`, makes it a copy of the project's trusted cache, <work>/caches/trusted, which it makes when missing;
-    other calls keep what the job wrote. factory/bin/job deletes it when the job ends."""
-    trusted, private = Path(work) / "caches" / "trusted", Path(work) / "caches" / "jobs" / job_id
+def private_cache(work, job_id, fresh=False, kind="jobs"):
+    """docker mode: the job's private package cache, <work>/caches/jobs/<job>, or with `kind` "gate" the gate's,
+    <work>/caches/gate/<job>. The first call, and every call with `fresh`, makes it a copy of the project's trusted
+    cache, <work>/caches/trusted, which it makes when missing; other calls keep what the job wrote. factory/bin/job
+    deletes the job's when the job ends, and factory/bin/gate the gate's when the gate ends."""
+    trusted, private = Path(work) / "caches" / "trusted", Path(work) / "caches" / kind / job_id
     trusted.mkdir(parents=True, exist_ok=True)
     if fresh:
         shutil.rmtree(private, ignore_errors=True)
@@ -306,6 +312,24 @@ def private_cache(work, job_id, fresh=False):
         shutil.copytree(trusted, partial, symlinks=True)  # a link is copied as a link, never followed
         partial.rename(private)
     return private
+
+
+def remove_tree(path):
+    """Delete a folder a job container wrote, such as a job's clone or the gate's clean checkout. Safe to repeat, and
+    it never raises. A link in it is deleted, never followed, and nothing is chmod-ed through one."""
+    path = Path(path)
+    if path.exists() and not WINDOWS:  # no handler that could chmod through a link
+        shutil.rmtree(path, ignore_errors=True)
+    elif path.exists():  # binley: a clone's git objects are read-only files, which Windows will not delete as they are
+        def writable(func, name, _):
+            link = os.path.islink(name) or getattr(os.path, "isjunction", lambda _: False)(name)
+            try:
+                if not link:  # a link's target may be anything outside the folder: never chmod through it
+                    os.chmod(name, stat.S_IWRITE)
+                    func(name)
+            except OSError:
+                pass
+        shutil.rmtree(path, **({"onexc": writable} if sys.version_info >= (3, 12) else {"onerror": writable}))
 
 
 def collect(output, job_folder, names, limit=OUTPUT_LIMIT):
