@@ -267,6 +267,7 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
     pinned = {"BASH_MAX_TIMEOUT_MS": COMMAND_TIMEOUT_MS, "BASH_DEFAULT_TIMEOUT_MS": COMMAND_TIMEOUT_MS}
     if DOCKER:  # the login scrub, which the launcher sets, is pinned the same way (and in the managed settings)
         pinned["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "1"
+        pinned.update(proc.LOGIN_ROUTE)  # and so is where Claude Code sends the login, and how it checks that host
     tried = models_to_try(model or definition["model"])
     for m in tried:
         definition["model"] = m

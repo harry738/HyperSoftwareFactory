@@ -420,6 +420,15 @@ def test_an_agent_stage_has_claude_scrub_the_login_from_the_commands_it_starts()
         assert refused(request(env={"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": value})), "the launcher's, never the caller's"
 
 
+def test_the_login_route_an_agent_stage_pins_is_the_launchers_own():
+    """run pins where Claude Code sends the login (proc.LOGIN_ROUTE) over the project's settings. Its proxy values
+    must be exactly the ones the launcher gives a job container, or the pin would send the model traffic elsewhere."""
+    for name, value in launcher.PROXY_ENV.items():
+        assert proc.LOGIN_ROUTE[name] == value, (name, proc.LOGIN_ROUTE.get(name), value)
+    assert proc.LOGIN_ROUTE["ANTHROPIC_BASE_URL"] == "https://api.anthropic.com"
+    assert proc.LOGIN_ROUTE["NODE_TLS_REJECT_UNAUTHORIZED"] == "1" and proc.LOGIN_ROUTE["NODE_EXTRA_CA_CERTS"] == ""
+
+
 def test_the_job_seccomp_profile_is_dockers_default_plus_what_the_sandbox_needs():
     profile = json.loads(Path(launcher.SECCOMP).read_text(encoding="utf-8"))
     assert profile["defaultAction"] == "SCMP_ACT_ERRNO", "anything not listed is refused"

@@ -17,6 +17,8 @@ from pathlib import Path
 import test_run as t
 
 BIN = t.BIN
+sys.path.insert(0, str(BIN))
+import proc  # noqa: E402
 RECORDS = t.TMP / "run-commands"
 HOOK = t.TMP / "hook"
 # Loaded by every Python process started with HOOK on PYTHONPATH, before its script runs: the engine scripts
@@ -210,6 +212,9 @@ def test_the_run_records_what_the_isolation_check_reports_and_goes_on():
         for c in stages:
             pinned = json.loads(c[c.index("--settings") + 1])["env"]
             assert pinned["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] == "1" and "BASH_MAX_TIMEOUT_MS" in pinned, pinned
+            # So is where the login goes: the model endpoint, the proxy and the TLS checks.
+            assert all(pinned.get(k) == v for k, v in proc.LOGIN_ROUTE.items()), pinned
+            assert pinned["ANTHROPIC_BASE_URL"] == "https://api.anthropic.com" and pinned["NODE_TLS_REJECT_UNAUTHORIZED"] == "1"
     finally:
         (t.HOME / "config.json").unlink()
         t.gh_state(lambda s: s["issues"][2].update(labels=[]))
