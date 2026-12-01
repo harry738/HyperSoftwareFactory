@@ -106,9 +106,12 @@ CACHE_ENV = {"XDG_CACHE_HOME": "/cache", "npm_config_cache": "/cache/npm"}
 # without CAP_SYS_ADMIN: job-seccomp.json is that profile plus the five calls the sandbox makes.
 SCRUB_ENV = {"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1"}
 SECCOMP = (Path(__file__).resolve().parents[2] / "deploy" / "job-seccomp.json").as_posix()
-# The sandbox also mounts, which Docker's default AppArmor profile (docker-default) denies on hosts that run AppArmor.
-# ponytail: agent stages run without AppArmor; a factory profile (docker-default plus bubblewrap's mounts) is the upgrade.
-AGENT_APPARMOR = ["--security-opt", "apparmor=unconfined"]
+# The sandbox also mounts, which Docker's default AppArmor profile (docker-default) denies on hosts that run AppArmor,
+# and mounts a fresh /proc, which the kernel refuses while Docker masks paths in the container's /proc.
+# ponytail: agent stages run without AppArmor and without the /proc masks; a factory AppArmor profile (docker-default
+# plus bubblewrap's mounts) is the upgrade for the first. The second needs the masks gone; the stage is non-root with no
+# capabilities, so what they hid stays unreadable or read-only to it.
+AGENT_APPARMOR = ["--security-opt", "apparmor=unconfined", "--security-opt", "systempaths=unconfined"]
 
 
 class Refused(Exception):
