@@ -86,6 +86,7 @@ Label a small issue `factory` with acceptance criteria. Then run:
 python factory/bin/factory run project-alpha 42
 python factory/bin/factory status project-alpha
 python factory/bin/factory check project-alpha   # the readiness checklist again; --json for the rows
+python factory/bin/factory roadmap project-alpha check   # check projects/project-alpha/roadmap.json; reads only
 # Process the project's queue when ready:
 python factory/bin/factory run project-alpha
 # Or work it every 600 seconds until a stop file appears:
@@ -412,6 +413,7 @@ This is a product summary, not a change to the delivery order. Alternative build
 | [Integrations](INTEGRATIONS.md) | Current, planned and candidate components |
 | [Security](SECURITY.md) | Trust boundaries and residual risk |
 | [Build plan](reference/build-plan.md) | Authoritative implementation roadmap |
+| [Roadmap file](reference/roadmap.md) | The per-project `roadmap.json` format and `factory roadmap check` |
 | [Reference architecture](reference/software-factory-reference-architecture.md) | Target design, security and observability |
 | [Multi-project architecture](reference/factory-multi-project-architecture.md) | One factory, many repositories |
 | [Competitor analysis](reference/feature-comparison.md) | Comparative research |

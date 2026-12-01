@@ -195,7 +195,7 @@ field named.
 | A private factory home | A small private repo holds the real project registry and each project's `checks.sh`, `setup.sh` and path rules. This public repo holds the engine and examples only. Secrets are in neither. |
 | Project config stays out of the project | The builder cannot change the checks or rules it is judged by, because they are not in its worktree. |
 | What a project repo does hold | Its own `AGENTS.md`, a `CONTEXT.md` (what the product is, its hard rules), a learnings file and a competitor list. All four are protected paths: agents read them, and they change only through a reviewed PR. |
-| Interface | A command line (`factory onboard`, `factory run`, `factory loop`, `factory status`, `factory check`, `factory job`) and the dashboard page. The dashboard is also the web console: served from the container and reachable from the operator's other devices through a private tunnel (E6.4). A web app for onboarding is a later feature. |
+| Interface | A command line (`factory onboard`, `factory run`, `factory loop`, `factory status`, `factory check`, `factory job`, `factory roadmap`) and the dashboard page. The dashboard is also the web console: served from the container and reachable from the operator's other devices through a private tunnel (E6.4). A web app for onboarding is a later feature. |
 | Own projects only | Generality is added when a second project forces it. |
 | Our own engine | Kept under GPLv3 in `factory/`. Designs are borrowed from other projects; whole tools are adopted only for components such as the sandbox. |
 
