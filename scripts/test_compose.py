@@ -36,9 +36,26 @@ def test_control_and_launcher_share_only_the_socket_volume_and_the_home_read_onl
     assert control["launcher"] == launcher["launcher"] == "/run/launcher", (control, launcher)
     assert set(control) & set(launcher) == {"launcher", "home"}, (control, launcher)
     # The launcher reads the central container limits and the projects' choices; it can change neither.
-    assert "home:/home/factory:ro" in volumes(SERVICES["launcher"]), volumes(SERVICES["launcher"])
+    assert launcher["home"] == "/home/factory/factory-home", launcher
     assert "work" not in launcher, "job folders reach job containers by the volume's name, never through the launcher"
     assert "launcher" not in target(SERVICES["egress"]) and "launcher" not in target(SERVICES["egress-jobs"])
+
+
+def test_the_launcher_sees_only_the_factory_home_of_the_home_volume_read_only():
+    # The rest of home is the factory user's home: the model login in .claude and the GitHub login in .config.
+    [home] = [v for v in SERVICES["launcher"]["volumes"] if isinstance(v, dict) and v.get("source") == "home"]
+    assert home.get("type") == "volume" and home.get("read_only") is True, home
+    assert home.get("volume", {}).get("subpath") == "factory-home", home
+    assert home.get("target") == "/home/factory/factory-home", home
+    assert not [v for v in SERVICES["launcher"]["volumes"] if isinstance(v, str) and v.startswith("home:")]
+
+
+def test_control_starts_before_the_launcher_so_the_home_volume_holds_factory_home():
+    # A volume subpath that does not exist refuses to start the container, and control's mount of the whole home
+    # volume is the one that fills a new volume from the image.
+    depends = lambda service: set(SERVICES[service].get("depends_on", []))
+    assert "control" in depends("launcher"), depends("launcher")
+    assert "launcher" not in depends("control"), depends("control")
 
 
 def test_job_containers_mount_the_work_volume_by_its_fixed_name():

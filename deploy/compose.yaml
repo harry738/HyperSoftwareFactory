@@ -25,7 +25,7 @@ services:
         PLAYWRIGHT_VERSION: ${PLAYWRIGHT_VERSION:-}
     command: ["sleep", "infinity"]
     networks: [inside]
-    depends_on: [egress, launcher]
+    depends_on: [egress]
     pids_limit: 4096
     mem_limit: ${FACTORY_MEMORY:-8g}
     shm_size: 1g
@@ -51,14 +51,18 @@ services:
     pull_policy: never
     command: ["python", "/opt/factory/factory/bin/launcher"]
     network_mode: none
-    depends_on: [egress-jobs]
+    # control first: its mount of the whole home volume fills a new volume from the image, and the factory-home
+    # subpath below must exist before this container starts.
+    depends_on: [egress-jobs, control]
     group_add: ["${DOCKER_GID:-0}"] # the Docker socket's group: root on Docker Desktop, usually docker on Linux
     pids_limit: 256
     mem_limit: 256m
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - launcher:/run/launcher
-      - home:/home/factory:ro # the central config and each project's config.json, for the image and limits; read-only
+      # The central config and each project's config.json, for the image and limits; read-only. Only factory-home:
+      # the rest of home holds the model and GitHub logins (.claude, .config), which the launcher never needs.
+      - {type: volume, source: home, target: /home/factory/factory-home, read_only: true, volume: {subpath: factory-home}}
     environment:
       - FACTORY_JOB_IMAGE=software-factory:local
       - FACTORY_WORK_VOLUME=software-factory-work
