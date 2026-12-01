@@ -18,7 +18,9 @@ on the engine, and a listener on the Docker host's own network for the host. The
            as addresses that must not connect
   issue 3  intake accepts; setup.sh runs first as setup-base on a clean copy of main, filling the trusted cache,
            then in the job's working copy, where it plants a file in its private cache; the builder runs the
-           project's checks.sh from /checks and finds no config.json, setup.sh or path rules; the gate's checks.sh
+           project's checks.sh from /checks and finds no config.json, setup.sh or path rules; a builder's container
+           commits in the job's own clone, and the commit comes into the engine's clone as a bundle written by a
+           job container (role bundle); the gate's checks.sh
            gets the cache-off values and sees the trusted cache read-only, without the planted file. Each script
            records the container it ran in, never control's. Rejecting the job deletes its private cache
   issue 4  another job's setup starts from the trusted cache, without what issue 3 planted, and does not refill it
@@ -187,7 +189,7 @@ def launch(job_folder, cmd, project="demo"):
                           text=True, timeout=300)
 
 
-# The operator's scripts for issues 3 and 4. A job's working copy has a .git file; the clean copy of main has none.
+# The operator's scripts for issues 3 and 4. A job's working copy is a git clone; the clean copy of main has no .git.
 SETUP = """#!/usr/bin/env bash
 echo "setup ran in $(cat /etc/hostname)"
 echo "cache before: $(ls "$XDG_CACHE_HOME" | tr '\\n' ' ')"
@@ -244,15 +246,23 @@ def setup_and_checks(stand_in):
           " working copy into its private cache; the builder ran checks.sh from /checks and saw nothing else of the"
           " config folder")
 
-    worktree = Path(j["worktree"])
-    subprocess.run(["git", "-C", str(worktree), "-c", "user.email=b@example.test", "-c", "user.name=builder",
-                    "add", "-A"], check=True)
-    subprocess.run(["git", "-C", str(worktree), "-c", "user.email=b@example.test", "-c", "user.name=builder",
-                    "commit", "-q", "-m", "Add feature"], check=True)
+    # The job's clone is its own: a builder's container commits in it, and the commits come back as a bundle that
+    # another job container writes. The engine runs no git in the clone.
+    res = launch(d, ["sh", "-c", "git add -A && git -c user.email=b@example.test -c user.name=builder commit -q -m "
+                                 "'Add feature' && git rev-parse HEAD"])
+    assert res.returncode == 0, res.stdout + res.stderr
+    committed = res.stdout.split()[-1]
+    res = subprocess.run([sys.executable, str(t.BIN / "job"), "import", j["id"]], capture_output=True, text=True,
+                         env=t.env(FACTORY_PROJECT="demo"), timeout=300)
+    assert res.returncode == 0 and res.stdout.split()[-1] == committed, res.stdout + res.stderr
+    assert t.rev("rev-parse", j["branch"]) == committed, "the commit is in the engine's clone, under the job's branch"
+    print("ok  a builder's container committed in the job's own clone, and the commit came into the engine's clone"
+          " as a bundle written by a job container")
     res = subprocess.run([sys.executable, str(t.BIN / "gate"), j["id"]], capture_output=True, text=True,
                          env=t.env(FACTORY_PROJECT="demo"), timeout=300)
     log = (d / "round-1" / "checks.log").read_text()
     assert res.returncode == 0 and "GATE: PASS" in res.stdout, res.stdout + res.stderr + log
+    assert f"COMMIT: {committed}" in (d / "round-1" / "checks.md").read_text()
     for line in ("values: 1 true true off", "cache holds: trusted.txt \n", "cache read-only"):
         assert line in log, (line, log)
     gate_host = re.search(r"checks ran in (\S+)", log).group(1)
