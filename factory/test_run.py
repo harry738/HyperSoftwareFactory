@@ -163,7 +163,8 @@ log.mkdir(exist_ok=True)
 (log / ("%020d-%d.json" % (time.time_ns(), os.getpid()))).write_text(json.dumps(
     {"agent": agent, "cwd": Path.cwd().as_posix(), "args": a,
      "token": bool(os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")),
-     "bash_timeouts": [os.environ.get("BASH_MAX_TIMEOUT_MS", ""), os.environ.get("BASH_DEFAULT_TIMEOUT_MS", "")]}))
+     "bash_timeouts": [os.environ.get("BASH_MAX_TIMEOUT_MS", ""), os.environ.get("BASH_DEFAULT_TIMEOUT_MS", "")],
+     "settings": json.loads(a[a.index("--settings") + 1]) if "--settings" in a else None}))
 folder = Path(re.search(r"Job folder: (.+?)/\. ", prompt).group(1))
 worktree = Path(re.search(r"Worktree: (.+?)\. Branch", prompt).group(1))
 print(json.dumps({"type": "system", "subtype": "init"}), flush=True)
@@ -1253,6 +1254,20 @@ def test_a_stage_command_may_run_as_long_as_the_project_allows():
     assert res.returncode == 0, res.stdout + res.stderr
     mine = [c for c in calls() if "Issue: #32." in c["args"][c["args"].index("-p") + 1]]
     assert mine and all(c["bash_timeouts"] == ["60000", "60000"] for c in mine), [(c["agent"], c["bash_timeouts"]) for c in mine]
+
+
+def test_the_command_limit_also_outranks_the_project_settings():
+    # --settings outranks a project's settings env block, which the branch under build could edit.
+    limit = {"env": {"BASH_MAX_TIMEOUT_MS": "120000", "BASH_DEFAULT_TIMEOUT_MS": "120000"}}
+    builder, reviewer = calls()[2:4]
+    assert (builder["agent"], reviewer["agent"]) == ("builder", "reviewer-code"), (builder["agent"], reviewer["agent"])
+    assert builder["settings"] == limit and reviewer["settings"] == limit, (builder["settings"], reviewer["settings"])
+    sources = builder["args"].index("--setting-sources")
+    assert builder["args"][sources + 1] == "project", builder["args"]  # which settings load is unchanged
+    assert "--setting-sources=" in reviewer["args"], reviewer["args"]
+    drift = [(c["agent"], c["settings"], c["bash_timeouts"]) for c in calls() if not c["settings"]
+             or [c["settings"]["env"]["BASH_MAX_TIMEOUT_MS"], c["settings"]["env"]["BASH_DEFAULT_TIMEOUT_MS"]] != c["bash_timeouts"]]
+    assert not drift, drift  # every stage, and both routes carry the same limit
 
 
 def test_check_prints_the_readiness_checklist_and_changes_nothing():
