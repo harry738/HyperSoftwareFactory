@@ -624,6 +624,23 @@ def sync_clone(job, merge=False):
     return p.returncode, said
 
 
+def merged_faithfully(reviewed, base, got):
+    """docker mode: whether `got`, the commit the job's clone made by merging `base` into `reviewed`, is that merge
+    and nothing else. The clone's hooks, config and merge drivers are the agent's, so its merge is checked here, in
+    the engine's clone: `reviewed` itself when it already contains `base`, `base` for a fast-forward, else a commit
+    whose parents are exactly `reviewed` and `base` and whose tree is the one git merge-tree makes from them."""
+    def contains(a, b):
+        return run(["git", "merge-base", "--is-ancestor", b, a], check=False).returncode == 0
+    if contains(reviewed, base):
+        return got == reviewed
+    if contains(base, reviewed):
+        return got == base
+    parents = run(["git", "rev-list", "--parents", "-n", "1", got], check=False).stdout.split()[1:]
+    tree = run(["git", "merge-tree", "--write-tree", reviewed, base], check=False)
+    return (parents == [reviewed, base] and tree.returncode == 0
+            and tree.stdout.split()[:1] == [run(["git", "rev-parse", f"{got}^{{tree}}"]).stdout.strip()])
+
+
 def pr_state(job):
     return gh_json("pr", "view", str(job["pr"]), "--json", "state")["state"]
 
@@ -906,11 +923,15 @@ def remove_worktree(job):
         proc.stop_port(port(job, offset))
     if not DOCKER:  # a clone is not the engine's worktree: it is only deleted
         run(["git", "worktree", "remove", "--force", str(path)], check=False)
-    if path.exists():  # binley: a clone's git objects are read-only files, which Windows will not delete as they are
+    if path.exists() and os.name != "nt":  # the clone is agent-written: no handler that could chmod through a link
+        shutil.rmtree(path, ignore_errors=True)
+    elif path.exists():  # binley: a clone's git objects are read-only files, which Windows will not delete as they are
         def writable(func, name, _):
+            link = os.path.islink(name) or getattr(os.path, "isjunction", lambda _: False)(name)
             try:
-                os.chmod(name, stat.S_IWRITE)
-                func(name)
+                if not link:  # a link's target may be anything outside the clone: never chmod through it
+                    os.chmod(name, stat.S_IWRITE)
+                    func(name)
             except OSError:
                 pass
         shutil.rmtree(path, **({"onexc": writable} if sys.version_info >= (3, 12) else {"onerror": writable}))
@@ -1065,18 +1086,20 @@ def cmd_merge(job):
 
     for cycle in range(1, MERGE_CYCLES + 1):
         git(job, "fetch", "origin", BASE)
-        if DOCKER:  # merged in the job's clone, and taken back like any other commit
+        if DOCKER:  # merged in the job's clone, taken back like any other commit, and checked against the engine's
+            reviewed = git(job, "rev-parse", head(job)).stdout.strip()
             code, said = sync_clone(job, merge=True)
             if code != 0:
                 return fail(f"The branch conflicts with {BASE}:\n\n```\n{said}\n```")
             try:
-                import_commits(job)
+                got = import_commits(job)
             except Refused as e:
                 return fail(f"The commits from the job's working copy were refused after merging {BASE}, so nothing "
                             f"was merged:\n\n```\n{e}\n```")
-            if git(job, "merge-base", "--is-ancestor", f"origin/{BASE}", head(job), check=False).returncode != 0:
-                return fail(f"The branch from the job's working copy does not contain origin/{BASE} after merging it, "
-                            "so nothing was merged.")
+            if not merged_faithfully(reviewed, git(job, "rev-parse", f"origin/{BASE}").stdout.strip(), got):
+                run(["git", "update-ref", f"refs/heads/{job['branch']}", reviewed])  # the clone's commit is not kept
+                return fail(f"The branch from the job's working copy is not the merge of {reviewed} and origin/{BASE} "
+                            f"that the engine expects, so nothing was merged. It is {got}.")
         else:
             merged = git(job, "merge", "--no-edit", f"origin/{BASE}", check=False)
             if merged.returncode != 0:

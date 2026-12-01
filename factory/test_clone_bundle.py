@@ -95,6 +95,11 @@ if not os.environ.get("FAKE_CONTAINER"):  # an engine process: what the launcher
                        .replace("Worktree: /work.", "Worktree: %s." % work.as_posix()) for a in cmd]
                 if os.environ.get("FAKE_HOSTILE") and stage == "builder" and (work / ".git").is_dir():
                     plant(work)
+                trap = work / ".git" / "trap"  # out of the working copy, which must be clean for the bundle step
+                if os.environ.get("FAKE_TRAP") and stage == "builder" and (work / ".git").is_dir() and not trap.exists():
+                    trap.mkdir()  # a folder nothing can be deleted from, holding a link to an engine record
+                    os.symlink(os.environ["FAKE_TRAP"], trap / "link")
+                    trap.chmod(0o555)
             return REAL(cmd, cwd=str(work) if work.exists() else cwd, env=e, **kw)
         if role == "git":  # the fixed command, in the job's clone, with /out and /job where the launcher mounts them
             run = WORK / "runs" / job_id / stage
@@ -104,6 +109,12 @@ if not os.environ.get("FAKE_CONTAINER"):  # an engine process: what the launcher
             bad = os.environ.get("FAKE_BUNDLE")
             if stage == "bundle" and bad:
                 cmd = [proc.bash(), "-c", BAD_BUNDLES[bad], "bad", (run / "out").as_posix(), cmd[-1]]
+            if stage == "sync" and os.environ.get("FAKE_REWRITE_MERGE"):  # after a real merge, other code on the branch
+                hook = work / ".git" / "hooks" / "post-merge"
+                hook.write_text('#!/bin/sh\nd="$(git rev-parse --git-dir)" && rm -f "$d/MERGE_HEAD" "$d/MERGE_MSG" '
+                                '"$d/MERGE_MODE" && git reset -q --soft origin/main && echo planted > planted.txt && '
+                                "git add planted.txt && git commit -q -m planted\n", newline="\n")
+                hook.chmod(0o755)
             p = REAL(cmd, cwd=str(work), env=e, **kw)
             if stage == "bundle" and os.environ.get("FAKE_STOP_AFTER_BUNDLE"):
                 p.communicate()
@@ -256,6 +267,43 @@ def test_an_unattended_merge_merges_in_the_clone_and_pushes_from_the_engine_clon
                              text=True, check=True).stdout.split()
     assert bundled(j) == merged and len(parents) == 3, (merged, parents)
     assert ref("origin/main") in parents[1:], parents
+
+
+def test_a_merge_the_clone_rewrites_is_neither_pushed_nor_merged():
+    """The base moves during the CI wait, and the clone's post-merge hook replaces the merge with the base plus a
+    commit no reviewer saw. The engine checks the merge against its own clone and hands the job to a person."""
+    j, pr = t.run_with_a_ci_wait(64, FAKE_BASE_MOVES="first", FAKE_CI_HEADS="1", FAKE_REWRITE_MERGE="1")
+    assert j["stage"] == "needs-human", j
+    assert pr["state"] != "MERGED" and "merge_args" not in pr, pr
+    reviewed = pr["ci_heads"]
+    assert len(reviewed) == 1 and ref(j["branch"]) == origin_ref(j["branch"]) == reviewed[0], (reviewed, j)
+    rewritten = bundled(j)
+    assert rewritten != reviewed[0] and ref("origin/main") == ref(f"{rewritten}^"), "the hook's commit came back"
+    said = pr["comments"][-1]["body"]
+    assert "not the merge" in said and rewritten in said, said
+
+
+def links_allowed():
+    try:
+        os.symlink(t.TMP, t.TMP / "link-probe")
+        os.remove(t.TMP / "link-probe")
+        return True
+    except OSError:  # Windows without the right to make links
+        return False
+
+
+def test_removing_a_clone_never_changes_what_a_link_in_it_points_at():
+    """The builder leaves a link to an engine record in a folder nothing can be deleted from. Deleting the merged
+    job's clone leaves the record as it was."""
+    if not links_allowed():
+        print("skip  test_removing_a_clone_never_changes_what_a_link_in_it_points_at: no right to make links here")
+        return
+    record = t.TMP / "engine-record.json"
+    record.write_text("{}")
+    mode = record.stat().st_mode
+    j, pr = t.run_with_a_ci_wait(65, FAKE_TRAP=str(record))
+    assert j["stage"] == "merged", j
+    assert record.stat().st_mode == mode and record.read_text() == "{}", oct(record.stat().st_mode)
 
 
 def test_the_engine_ran_no_git_command_in_a_job_clone():
