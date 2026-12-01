@@ -13,7 +13,8 @@
   factory roadmap <project> check                                    check projects/<project>/roadmap.json; reads only
   factory roadmap <project> sync                                     compute each item's status and rank from GitHub and
                                                                      the job records into projects/<project>/
-                                                                     roadmap.status.json, and write ROADMAP.md beside it
+                                                                     roadmap.status.json, write ROADMAP.md beside it and
+                                                                     append one line to roadmap.runs.jsonl
   factory roadmap <project> view [--table]                           print ROADMAP.md, or with --table the roadmap as one
                                                                      Markdown table for a published snapshot; reads only
 

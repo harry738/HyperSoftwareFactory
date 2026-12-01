@@ -1,6 +1,6 @@
 # The roadmap file
 
-A project's roadmap is one JSON file the operator writes and keeps: the items of work, how much each is worth, what each depends on, and which are closed. `factory roadmap <project> check` checks that the file follows the format below, `factory roadmap <project> sync` computes each item's status and [rank](#rank-and-ready) into [a status file](#the-status-file) and writes [the readable roadmap](#roadmapmd), and `factory roadmap <project> view` prints it. The design behind it is [docs/specs/2026-11-29-roadmap-sync-design.md](../docs/specs/2026-11-29-roadmap-sync-design.md).
+A project's roadmap is one JSON file the operator writes and keeps: the items of work, how much each is worth, what each depends on, and which are closed. `factory roadmap <project> check` checks that the file follows the format below, `factory roadmap <project> sync` computes each item's status and [rank](#rank-and-ready) into [a status file](#the-status-file) and writes [the readable roadmap](#roadmapmd), and `factory roadmap <project> view` prints it. Every sync appends a line to [the run log](#the-run-log), and `factory run` [syncs at its start](#in-factory-run). The design behind it is [docs/specs/2026-11-29-roadmap-sync-design.md](../docs/specs/2026-11-29-roadmap-sync-design.md).
 
 ## Where it lives
 
@@ -208,8 +208,9 @@ The read is incomplete, and the sync halts with nothing written, when a `gh` cal
 | Exit | Output |
 |---|---|
 | 0 | One line per mismatch, then `synced: <path>: <n> items, <u> unmapped, <m> mismatches` |
-| 1 | `roadmap.json` is missing, unparsable or invalid: the lines `check` prints; nothing read from GitHub, nothing written |
-| 2 | A read was incomplete: one line on stderr starting `roadmap: ` that names it; nothing written |
+| 1 | `roadmap.json` is missing, unparsable or invalid: the lines `check` prints; nothing read from GitHub; nothing written but a line in [the run log](#the-run-log) when the file exists |
+| 2 | A read was incomplete: one line on stderr starting `roadmap: ` that names it; nothing written but a line in the run log |
+| 3 | Any other error: `roadmap: unexpected error: ...` and a traceback on stderr |
 
 After the status file, it writes `ROADMAP.md` the same way, through `ROADMAP.md.tmp`. A halted read writes neither.
 
@@ -250,4 +251,26 @@ python factory/bin/factory roadmap project-alpha view --table
 | 1 | `ROADMAP.md` or the status file does not exist yet, or the status file has no rank for an item of `roadmap.json`: one line that says to run `sync` |
 | 1 | `--table` only: the lines `check` prints for an invalid `roadmap.json` |
 
-The run log is not built yet.
+## The run log
+
+`$FACTORY_HOME/projects/<project>/roadmap.runs.jsonl`. Every `sync` of an existing `roadmap.json` appends one line to it, whatever the outcome: a refused file, a halted read and an unexpected error each get a line too. With no `roadmap.json` nothing is synced and nothing is logged. Only `sync` writes the file, and only by appending; `check` and `view` never touch it.
+
+```json
+{"time": "2026-01-01T00:00:00Z", "origin": "run", "outcome": "ok", "items": {"planned": 3, "in progress": 1, "blocked": 0, "implemented": 2, "superseded": 0, "verified": 0, "released": 0}, "unmapped": 4, "mismatches": {"4": 0, "5": 0, "6": 0, "8": 0, "total": 0}, "reason": null}
+```
+
+| Key | Holds |
+|---|---|
+| `time` | When the line was written, UTC |
+| `origin` | `run` for the sync `factory run` starts, `manual` for `factory roadmap <project> sync` |
+| `outcome` | `ok`; `invalid` when `roadmap.json` is unparsable or invalid (exit 1); `halted` when a read was incomplete (exit 2); `error` for anything else (exit 3) |
+| `items` | The count of items in each status. `null` unless `ok` |
+| `unmapped` | The count of unmapped issues. `null` unless `ok` |
+| `mismatches` | `mismatch_counts` from the status file. `null` unless `ok` |
+| `reason` | What went wrong, in one line. `null` when `ok` |
+
+Counting runs in a row reads only the `run` lines, and any outcome other than `ok` breaks the count.
+
+## In `factory run`
+
+`factory run <project>` syncs the roadmap of a project that has a `roadmap.json` right after it updates the main checkout, before the PR policy, the frontier and any job, and prints the sync's output. In this slice the sync drives nothing: when it exits with anything but 0, the run prints `roadmap: the sync failed (exit <n>); the run goes on` and does its jobs as usual. A project with no `roadmap.json` runs exactly as before. The sync is a plain script: it calls no model and adds nothing to any stage's environment.

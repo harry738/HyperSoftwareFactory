@@ -1,8 +1,8 @@
 #!/usr/bin/env python
-"""Check the project's roadmap file, compute each item's status and rank, and print the roadmap (RA-1, slices 1 to 3).
+"""Check the project's roadmap file, compute each item's status and rank, and print the roadmap (RA-1, slices 1 to 4).
 
 Usage: roadmap check
-       roadmap sync
+       roadmap sync [--run]
        roadmap view [--table]
 
 check reads <home>/projects/<project>/roadmap.json and checks it against the
@@ -19,7 +19,16 @@ writes <home>/projects/<project>/roadmap.status.json, with each item's rank and
 readiness, and then ROADMAP.md beside it, each in one step. It prints one line
 per mismatch, then `synced: <path>: ...`, and exits 0. When any read is
 incomplete it prints `roadmap: <which read failed>` to stderr, writes nothing
-and exits 2. It never writes roadmap.json, a job record or anything on GitHub.
+and exits 2. Any other error prints `roadmap: unexpected error: ...` and a
+traceback to stderr and exits 3. It never writes roadmap.json, a job record or
+anything on GitHub.
+
+Every sync of an existing roadmap.json, whatever its outcome, appends one line
+to roadmap.runs.jsonl beside it: the time, the origin (`run` with --run, which
+factory/bin/run passes, otherwise `manual`), the outcome (`ok`, `invalid`,
+`halted` or `error`), the count of items by status, the count of unmapped issues
+and of each kind of mismatch (null unless ok), and the reason (null when ok).
+Nothing else writes that file.
 
 view prints ROADMAP.md as the last sync wrote it. view --table prints one
 Markdown table of every item, ready items first, from roadmap.json and the status
@@ -34,6 +43,8 @@ import re
 import shlex
 import subprocess
 import sys
+import traceback
+from datetime import datetime, timezone
 
 import proc  # Windows process helpers, factory/bin/proc.py
 
@@ -43,11 +54,14 @@ LAYOUT = proc.layout()  # <home>/projects/<project>/ and <home>/work/<project>/
 ROADMAP = LAYOUT["config"].parent / "roadmap.json"
 STATUS = LAYOUT["config"].parent / "roadmap.status.json"
 VIEW = LAYOUT["config"].parent / "ROADMAP.md"
+RUNS = LAYOUT["config"].parent / "roadmap.runs.jsonl"
+ORIGIN = None  # "run" or "manual" while a sync runs: only a sync writes the run log
 GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))  # tests point this at a stand-in
 LIMIT = 1000  # ponytail: one list call per kind, so a project with this many issues or PRs cannot be synced
 WAITING = {"needs-info", "needs-human"}  # the waiting stages, as in factory/bin/job
 GREEN = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 IMPLEMENTED = {"implemented", "verified", "released"}  # verified and released are implemented, with more evidence
+STATUSES = ("planned", "in progress", "blocked", "implemented", "superseded", "verified", "released")
 
 TOP = ("version", "stages", "current_stage", "scoring", "items", "snapshot")
 FIELDS = ("id", "title", "stage", "value", "confidence", "effort", "depends_on", "blocker", "pinned",
@@ -246,20 +260,35 @@ def not_json(name):  # json.loads takes NaN and Infinity, which are not JSON
     raise ValueError(f"{name} is not JSON")
 
 
+def log_run(outcome, reason=None, out=None):
+    """One line in roadmap.runs.jsonl, appended, during a sync only. The counts are null unless the sync is ok."""
+    if ORIGIN is None:
+        return
+    line = {"time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "origin": ORIGIN, "outcome": outcome,
+            "items": None, "unmapped": None, "mismatches": None, "reason": reason}
+    if out is not None:
+        line["items"] = {s: sum(1 for e in out["items"] if e["status"] == s) for s in STATUSES}
+        line["unmapped"], line["mismatches"] = len(out["unmapped"]), out["mismatch_counts"]
+    with open(RUNS, "a", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(line, ensure_ascii=False) + "\n")
+
+
 def load():
     """roadmap.json, valid; or the lines check prints, and exit 1."""
     try:
         doc = json.loads(ROADMAP.read_text(encoding="utf-8"), parse_constant=not_json)
     except FileNotFoundError:
         print(f"missing: {ROADMAP} does not exist")
-        sys.exit(1)
+        sys.exit(1)  # no roadmap: nothing to sync, so no line in the run log
     except (OSError, ValueError) as e:
         print(f"unparsable: {ROADMAP} is not readable JSON ({e})")
+        log_run("invalid", f"{ROADMAP.name} is not readable JSON")
         sys.exit(1)
     problems = check(doc)
     for line in problems:
         print(line)
     if problems:
+        log_run("invalid", f"{len(problems)} problems, the first: {problems[0]}")
         sys.exit(1)
     return doc
 
@@ -267,6 +296,7 @@ def load():
 def halt(what):
     what = " ".join(line.strip() for line in what.splitlines() if line.strip())  # gh's errors span lines; this is one
     print(f"roadmap: {what}; nothing written", file=sys.stderr)
+    log_run("halted", what)
     sys.exit(2)
 
 
@@ -512,6 +542,7 @@ def sync(doc):
     write(STATUS, json.dumps(out, indent=1, ensure_ascii=False) + "\n")
     write(VIEW, render_view(doc, out))
 
+    log_run("ok", out=out)
     for m in mismatches:
         print(mismatch_line(m))
     print(f"synced: {STATUS}: {len(items)} items, {len(unmapped)} unmapped, {len(mismatches)} mismatches")
@@ -548,15 +579,22 @@ def view(table_only):
 
 
 def main(argv):
-    if argv not in (["check"], ["sync"], ["view"], ["view", "--table"]):
+    global ORIGIN
+    if argv not in (["check"], ["sync"], ["sync", "--run"], ["view"], ["view", "--table"]):
         sys.exit(__doc__.strip())
     if argv[0] == "view":
         return view(argv == ["view", "--table"])
-    doc = load()
-    if argv == ["sync"]:
-        sync(doc)
-    else:
-        print(f"ok: {ROADMAP}")
+    if argv[0] == "check":
+        load()
+        return print(f"ok: {ROADMAP}")
+    ORIGIN = "run" if argv == ["sync", "--run"] else "manual"
+    try:
+        sync(load())
+    except Exception as e:  # a refused file or a halted read exits through sys.exit, which is not caught here
+        print(f"roadmap: unexpected error: {type(e).__name__}: {e}", file=sys.stderr)
+        traceback.print_exc()
+        log_run("error", f"{type(e).__name__}: {e}")
+        sys.exit(3)
 
 
 if __name__ == "__main__":
