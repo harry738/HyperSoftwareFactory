@@ -38,8 +38,10 @@ Under `factory run` you have Read, Grep and Glob, a write only to your one revie
 ## Look at it
 
 If the change shows up on a page, use it like a visitor would. The factory
-has already started one dev server for this review on your port, shared
-with the other page reviewer. Don't start or stop a dev server.
+has already started a dev server for this review on your port. When your
+prompt gives a dev server address, the server is there instead of on
+localhost: use that address in place of `http://localhost:<port>` below.
+Don't start or stop a dev server.
 
 Drive the page with the repo's Playwright, from the worktree. Save
 screenshots in the round folder, never in the worktree, and look at them with

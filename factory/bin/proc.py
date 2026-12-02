@@ -4,7 +4,10 @@
   layout()                where the project's repo, jobs, worktrees and config are, in the central home
   bash()                  the bash to run checks.sh and setup.sh with
   runner()                how stages, checks and setup run: `runner` in <home>/config.json, "local" or "docker"
-  containers(...)         a project's job container image, hosts and limits, within the central `containers` block
+  containers(...)         a project's job container image, hosts, limits and test services, within the central block
+  run_hosts(...)          docker mode: the names a run reaches on its private network, its test services and dev server
+  no_proxy(...)           the NO_PROXY value of a job container that reaches those names
+  port(...)               a job's port: offset 0 for the builder, 1 for the reviewers' dev server
   run_command(role, ...)  start an agent stage, checks.sh or setup.sh for a job; the one place they start
   stage_folders(...)      docker mode: a stage run's fresh inputs and empty output folder, from the job folder
   script_run(...)         docker mode: a checks.sh or setup.sh run's folders, and the command its container runs
@@ -174,6 +177,17 @@ BASE_IMAGE = os.environ.get("FACTORY_JOB_IMAGE", "software-factory:local")
 DEFAULT_LIMITS = {"cpus": 2, "memory_mb": 4096, "pids": 512}
 CENTRAL_LISTS = ("images", "hosts", "service_images")
 HOST = re.compile(r"\.?[a-z0-9-]+(\.[a-z0-9-]+)+")  # as in deploy/allow: ".example.com" means its subdomains
+# docker mode: the runs that get the project's test services, each started fresh on a network private to that run;
+# the page reviewers also get the project's dev server there, under the name DEV_SERVER. A job's page reviewers
+# share that network, its services and its one dev server.
+SERVICE_ROLES = {"builder", "setup", "setup-base", "setup-gate", "checks", "reviewer-ux", "reviewer-ui"}
+DEV_SERVER_ROLES = {"reviewer-ux", "reviewer-ui"}
+DEV_SERVER = "dev-server"
+# A service's name is one DNS label, so it cannot stand for a host outside the run, and none of the engine's own.
+SERVICE_NAME = re.compile(r"[a-z]([a-z0-9-]{0,61}[a-z0-9])?")
+RESERVED_NAMES = {DEV_SERVER, "localhost", "egress", "egress-jobs", "launcher", "control"}
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+LOCAL_HOSTS = "localhost,127.0.0.1,::1"  # NO_PROXY of every job container, before the names on its private network
 
 
 def json_object(path):
@@ -221,9 +235,9 @@ def containers(central, project):
     """The job container settings for a project, from the `containers` block of the central configuration (the most
     any project may do) and of the project's config.json (its choice at or below that), as (settings, None); or
     (None, why), naming the setting, when either block is invalid or the project's is outside a central limit.
-    settings has image, hosts, cpus, memory_mb and pids. A project that sets nothing gets the first permitted image
-    (the factory's base image unless the centre lists others), no hosts beyond the base ones, and DEFAULT_LIMITS, or
-    the central limit when that is lower. onboard, every run and the launcher ask this."""
+    settings has image, hosts, services, cpus, memory_mb and pids. A project that sets nothing gets the first permitted
+    image (the factory's base image unless the centre lists others), no hosts beyond the base ones, no services, and
+    DEFAULT_LIMITS, or the central limit when that is lower. onboard, every run and the launcher ask this."""
     top = central.get("containers", {})
     if not isinstance(top, dict):
         return None, "central containers: give it as an object"
@@ -245,8 +259,9 @@ def containers(central, project):
     mine = project.get("containers", {})
     if not isinstance(mine, dict):
         return None, "containers: give it as an object"
-    if unknown := sorted(set(mine) - {"image", "hosts", *DEFAULT_LIMITS}):
-        return None, f"containers.{unknown[0]}: unknown setting; a project may set image, hosts, {', '.join(DEFAULT_LIMITS)}"
+    if unknown := sorted(set(mine) - {"image", "hosts", "services", *DEFAULT_LIMITS}):
+        return None, (f"containers.{unknown[0]}: unknown setting; a project may set image, hosts, services, "
+                      + ", ".join(DEFAULT_LIMITS))
     image = mine.get("image", most["images"][0])
     if image not in most["images"]:
         return None, f"containers.image: {json.dumps(image)} is not a permitted image; the central list has {', '.join(most['images'])}"
@@ -256,7 +271,10 @@ def containers(central, project):
     if outside := [h for h in hosts if h not in most["hosts"]]:
         return None, (f"containers.hosts: {outside[0]} is not a permitted host; the central list has "
                       + (", ".join(most["hosts"]) or "none"))
-    settings = {"image": image, "hosts": hosts}
+    services, why = _services(mine.get("services", []), most["service_images"])
+    if why:
+        return None, why
+    settings = {"image": image, "hosts": hosts, "services": services}
     for key, default in DEFAULT_LIMITS.items():
         settings[key] = mine.get(key, min(default, most[key]))
         if not _limit(settings[key], key):
@@ -264,6 +282,67 @@ def containers(central, project):
         if settings[key] > most[key]:
             return None, f"containers.{key}: {settings[key]} is above the central limit of {most[key]}"
     return settings, None
+
+
+def _services(services, permitted):
+    """A project's test services, each {name, image, env}, as (services, None), or (None, why) naming the setting.
+    Each image must be on the central `service_images` list."""
+    if not isinstance(services, list):
+        return None, "containers.services: give it as a list of services"
+    found, names = [], set()
+    for k, s in enumerate(services):
+        at = f"containers.services[{k}]"
+        if not isinstance(s, dict):
+            return None, f"{at}: give it as an object with name, image and env"
+        if unknown := sorted(set(s) - {"name", "image", "env"}):
+            return None, f"{at}.{unknown[0]}: unknown setting; a service has name, image and env"
+        name, image, env = s.get("name"), s.get("image"), s.get("env", {})
+        if not (isinstance(name, str) and SERVICE_NAME.fullmatch(name)) or name in RESERVED_NAMES:
+            return None, (f"{at}.name: {json.dumps(name)} is not a service name; use lowercase letters, digits and -, "
+                          f"and none of {', '.join(sorted(RESERVED_NAMES))}")
+        if name in names:
+            return None, f"{at}.name: {name} is already the name of another service"
+        if image not in permitted:
+            return None, (f"{at}.image: {json.dumps(image)} is not a permitted service image; the central "
+                          f"containers.service_images has {', '.join(permitted) or 'none'}")
+        if not (isinstance(env, dict) and all(isinstance(n, str) and ENV_NAME.fullmatch(n) and isinstance(v, str)
+                                              for n, v in env.items())):
+            return None, f"{at}.env: give it as an object from environment names to strings"
+        names.add(name)
+        found.append({"name": name, "image": image, "env": env})
+    return found, None
+
+
+def run_hosts(role, settings, config):
+    """docker mode: the names a run of `role` reaches on its private network: the project's test services (settings
+    from containers()), and for a page reviewer the dev server when the project's config.json has a dev_server.
+    Empty for every other run, which gets no private network."""
+    if role not in SERVICE_ROLES:
+        return []
+    return [*(s["name"] for s in settings["services"]),
+            *([DEV_SERVER] if role in DEV_SERVER_ROLES and config.get("dev_server") else [])]
+
+
+def no_proxy(names):
+    """The NO_PROXY value of a job container that reaches `names` directly, on its private network."""
+    # ponytail: tools read a bare entry as a domain suffix, so a service named "com" sends .com hosts around the proxy.
+    # That fails closed (both job networks are --internal, so a direct connection has no route) and only breaks the
+    # project's own calls; refuse names that are a label of an allowed host if a project ever trips on it.
+    return ",".join([LOCAL_HOSTS, *names])
+
+
+def login_route(names=()):
+    """LOGIN_ROUTE for an agent stage that reaches `names` on its private network (run_hosts): only NO_PROXY grows,
+    to the launcher's value for that run, so its commands reach the services directly and nothing else changes."""
+    return {**LOGIN_ROUTE, "NO_PROXY": no_proxy(names), "no_proxy": no_proxy(names)}
+
+
+def port(config, job_id, offset):
+    """Job job_id's port from the `ports` block of a project's config.json: offset 0 for the builder, 1 for the
+    reviewers' dev server. Raises ValueError for a job id that does not start with its number."""
+    if not job_id[:3].isdigit():
+        raise ValueError(f"job {job_id!r} does not start with its number")
+    return config["ports"]["base"] + config["ports"]["step"] * int(job_id[:3]) + offset
 
 
 def containers_problem(home, project):

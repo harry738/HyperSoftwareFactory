@@ -86,6 +86,10 @@ TOKENS = {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN"}
 DOCKER = proc.runner() == "docker"  # an unsupported runner refuses the whole run here, before any job moves
 if LIMITS := proc.containers_problem(os.environ["FACTORY_HOME"], CONFIG):  # and so does a project outside a central limit
     sys.exit(f"factory: {LIMITS} ({LAYOUT['config']}); this run does not start")
+CONTAINERS = proc.containers(proc.central_config(), CONFIG)[0]  # valid: checked just above
+if CONTAINERS["services"] and not DOCKER:  # a local run would reach whatever already listens on this machine
+    sys.exit(f"factory: containers.services: test services run only with runner \"docker\" ({LAYOUT['config']}); "
+             "this run does not start")
 VERIFY = (BIN.parents[1] / "deploy" / "verify.py").as_posix()  # the same path in the image's job containers
 # docker mode: the one file each stage may write, copied from its output folder into the job folder.
 OUTPUTS = {"intake": "intake.md", "spec-writer": "spec.md", "builder": "build.md", "approver": "decision.md"}
@@ -131,7 +135,7 @@ def stop(j, why):
 
 
 def port(j, offset):
-    return CONFIG["ports"]["base"] + offset + CONFIG["ports"]["step"] * int(j["id"][:3])
+    return proc.port(CONFIG, j["id"], offset)
 
 
 def usage(j):
@@ -272,7 +276,9 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
     pinned = {"BASH_MAX_TIMEOUT_MS": COMMAND_TIMEOUT_MS, "BASH_DEFAULT_TIMEOUT_MS": COMMAND_TIMEOUT_MS}
     if DOCKER:  # the login scrub, which the launcher sets, is pinned the same way (and in the managed settings)
         pinned["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "1"
-        pinned.update(proc.LOGIN_ROUTE)  # and so is where Claude Code sends the login, and how it checks that host
+        # and so is where Claude Code sends the login, and how it checks that host; NO_PROXY also has the names the
+        # stage reaches on its private network, as the launcher sets it
+        pinned.update(proc.login_route(proc.run_hosts(agent, CONTAINERS, CONFIG)))
     tried = models_to_try(model or definition["model"])
     for m in tried:
         definition["model"] = m
@@ -398,6 +404,8 @@ def review(j):
 
     def one(r, extra="", resume=None):
         page = f" Port: {port(j, 1)}." if r in {"ux", "ui"} else ""
+        if page and DOCKER:  # the launcher starts the dev server beside the page reviewers' containers, under this name
+            page += f" Dev server: http://{proc.DEV_SERVER}:{port(j, 1)}."
         path = rd / f"review-{r}.md"
         # Read-only: a reviewer reads the repo and writes its one review file. It has no shell, except that a
         # page reviewer gets node to drive the browser. node can write anywhere; the check below only catches

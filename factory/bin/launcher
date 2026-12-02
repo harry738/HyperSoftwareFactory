@@ -37,6 +37,22 @@ volume:
                           writable for setup-base only and read-only for checks; for setup-gate, a fresh copy of the
                           trusted cache that the gate deletes when it ends. Reviewers get none.
 
+Test services: a project's config.json can declare services in its `containers` block, each a name, an image from the
+central list of permitted service images and environment values (proc.containers). For a run that gets them
+(proc.SERVICE_ROLES: the builder, setup, setup-base, setup-gate, checks and the page reviewers), the launcher first
+makes a network private to that run (internal, with no address on the Docker host's side), starts each service on it
+as its own container from its image, reachable by its name, with no volume, mount or port, and then the job container
+on both the job network and this one. A page reviewer (proc.DEV_SERVER_ROLES) also gets the project's `dev_server`
+there, as proc.DEV_SERVER: a job container of the job's image that runs that command in the job's working copy, on
+port proc.port(config, job, 1). A job's page reviewers run at once, and two dev servers in one working copy would
+fight over what they write there, so they share one network, named after the job, with one set of services and one dev
+server, started by the first to start and removed when the last ends. Nothing else is on the network, so no other
+job's container, and not control, can reach what is on it, and the job container reaches only the services started for
+it and the egress-jobs proxy. When the run ends, passes, fails or is killed, the launcher removes the services, the dev
+server and the network (for page reviewers, when the last one ends); at start it removes any a previous launcher on
+the same work volume left (labels factory.run and factory.volume), and leaves another launcher's alone. Each run
+starts with fresh services: a run seeds what it needs, and checks.sh waits for a service to answer.
+
 Caches are one per project, in that project's part of the work volume, never shared. Only setup-base writes the
 trusted cache; a job's private cache starts as a copy of it (proc.private_cache) and is deleted when the job ends.
 Nothing relies on a package manager checking a cached file: what a job's setup or builder wrote never reaches the
@@ -66,6 +82,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import proc
@@ -103,6 +120,16 @@ def plain(name):
 def docker_args(req):
     """The `docker run` arguments for a request, and the environment values to start docker with (passed by name
     with -e, so no value is on a command line). Raises Refused for anything but a valid request."""
+    args, values, _ = plan(req)
+    return args, values
+
+
+def plan(req):
+    """docker_args's arguments and values, and the run's companions: the `docker network create` arguments of the
+    run's private network, named after the job container (for a page reviewer, after the job: both page reviewers
+    share it), then the `docker run` arguments of each test service and the dev server on it; or [] for a run with
+    none.
+    Raises Refused for anything but a valid request."""
     if not isinstance(req, dict):
         raise Refused("a request is a JSON object")
     if set(req) != FIELDS:
@@ -112,7 +139,7 @@ def docker_args(req):
     for field, value in (("project", project), ("job", job)):
         if not plain(value):
             raise Refused(f"{field} must be a plain folder name, not {value!r}")
-    limits = settings(project)
+    limits, config = settings(project)
     if role not in ROLES:
         raise Refused(f"unknown role {role!r}; the roles are {', '.join(ROLES)}")
     if not (isinstance(command, list) and command and all(isinstance(a, str) for a in command)):
@@ -136,52 +163,188 @@ def docker_args(req):
                 + (",readonly" if readonly else "")]
 
     name = f"factory-{project}-{job}-{role}-{secrets.token_hex(4)}"
+    hosts = proc.run_hosts(role, limits, config)  # what the run reaches on its private network, `net`
+    # A job's page reviewers run at once and share one network, with one set of services and one dev server: two
+    # dev servers in one working copy would fight over what they write there.
+    net = f"factory-{project}-{job}-pages" if role in proc.DEV_SERVER_ROLES else name
+    labels = ["--label", f"factory.project={project}", "--label", f"factory.job={job}", "--label", f"factory.role={role}",
+              "--label", f"factory.volume={VOLUME}", *(["--label", f"factory.run={net}"] if hosts else [])]
+    caps = ["--cpus", str(limits["cpus"]), "--memory", f"{limits['memory_mb']}m",
+            "--memory-swap", f"{limits['memory_mb']}m", "--pids-limit", str(limits["pids"])]
+    locked = ["--user", "10001:10001", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--read-only",
+              "--tmpfs", "/tmp:exec,mode=1777", "--init"]
+    companions = [[*DOCKER, "run", "-d", "--rm", "--name", f"{net}-{s['name']}", *labels,
+                   "--label", f"factory.service={s['name']}", "--network", net, "--network-alias", s["name"],
+                   "--security-opt", "no-new-privileges:true", *caps,
+                   *(a for k, v in sorted(s["env"].items()) for a in ("-e", f"{k}={v}")), s["image"]]
+                  for s in (limits["services"] if hosts else [])]
+    if proc.DEV_SERVER in hosts:
+        serve = config["dev_server"]
+        if not (isinstance(serve, list) and serve and all(isinstance(a, str) for a in serve)):
+            raise Refused("dev_server: give it as a list of strings")
+        try:
+            port = proc.port(config, job, 1)
+        except (KeyError, TypeError, ValueError) as e:
+            raise Refused(f"no port for the dev server: {e}")
+        companions.append([*DOCKER, "run", "-d", "--rm", "--name", f"{net}-{proc.DEV_SERVER}", *labels,
+                           "--label", f"factory.service={proc.DEV_SERVER}", "--network", net,
+                           "--network-alias", proc.DEV_SERVER, *locked, *caps,
+                           *mount("/work", f"worktrees/{job}", False), "--workdir", "/work",
+                           limits["image"], *(a.replace("{port}", str(port)) for a in serve)])
+    if companions:  # first of all, the network they share with the job container and nothing else
+        companions.insert(0, [*DOCKER, "network", "create", "--internal", "-o",
+                              "com.docker.network.bridge.gateway_mode_ipv4=isolated", *labels, net])
+    proxy_env = {**PROXY_ENV, "NO_PROXY": proc.no_proxy(hosts), "no_proxy": proc.no_proxy(hosts)}
     run = f"runs/{job}/{role}"
     work = f"{run}/work" if role == "setup-base" else f"runs/{job}/gate/work" if role in GATE else f"worktrees/{job}"
     cache = {"builder": (f"caches/jobs/{job}", False), "setup": (f"caches/jobs/{job}", False),
              "setup-base": ("caches/trusted", False), "setup-gate": (f"caches/gate/{job}", False),
              "checks": ("caches/trusted", True)}.get(role)
-    args = [*DOCKER, "run", "--rm", "--name", name, "--label", f"factory.project={project}",
-            "--label", f"factory.job={job}", "--label", f"factory.role={role}",
-            "--network", NETWORK, "--user", "10001:10001", "--cap-drop", "ALL",
-            "--security-opt", "no-new-privileges:true", "--read-only", "--tmpfs", "/tmp:exec,mode=1777", "--init",
-            *([] if role in SCRIPTS else ["--security-opt", f"seccomp={SECCOMP}"]),
-            "--cpus", str(limits["cpus"]), "--memory", f"{limits['memory_mb']}m",
-            "--memory-swap", f"{limits['memory_mb']}m", "--pids-limit", str(limits["pids"]),
+    args = [*DOCKER, "run", "--rm", "--name", name, *labels,
+            "--network", NETWORK, *(["--network", net] if hosts else []), *locked,
+            *([] if role in SCRIPTS else ["--security-opt", f"seccomp={SECCOMP}"]), *caps,
             *mount("/work", work, role not in WRITES_WORK),
             *mount("/out", f"{run}/out", False),
             *mount("/job", f"{run}/in", True),
             *([] if role in SCRIPTS else mount("/home/factory/.claude", f"sessions/{job}", False)),
             *(mount("/checks", f"{run}/checks", True) if role == "builder" else []),
             *(mount("/cache", *cache) if cache else []),
-            "--workdir", "/work", *(a for k, v in PROXY_ENV.items() for a in ("-e", f"{k}={v}")),
+            "--workdir", "/work", *(a for k, v in proxy_env.items() for a in ("-e", f"{k}={v}")),
             *(a for k, v in (CACHE_ENV.items() if cache else ()) for a in ("-e", f"{k}={v}")),
             *(a for k, v in (() if role in SCRIPTS else SCRUB_ENV.items()) for a in ("-e", f"{k}={v}")),
             *(a for k in sorted(env) for a in ("-e", k)),
             limits["image"], *command]
-    return args, dict(env)
+    return args, dict(env), companions
 
 
 def settings(project):
     """The image and limits for a project's job containers: proc.containers of the central configuration and the
     project's config.json, both read from the factory home (FACTORY_HOME), read-only here, at every request. Never from
-    the request. Raises Refused, naming the setting, for a project outside a central limit."""
+    the request. Returns them and the project's config.json. Raises Refused, naming the setting, for a project
+    outside a central limit."""
     home = Path(os.environ.get("FACTORY_HOME", "/home/factory/factory-home"))
     try:
-        found, why = proc.containers(proc.central_config(home), proc.json_object(home / "projects" / project / "config.json"))
+        config = proc.json_object(home / "projects" / project / "config.json")
+        found, why = proc.containers(proc.central_config(home), config)
     except ValueError as e:
         raise Refused(str(e))
     if why:
         raise Refused(why)
-    return found
+    return found, config
 
 
 def start(req):
-    """Start the container for a request: (its docker process, with output on stdout, and the container's name)."""
-    args, values = docker_args(req)
-    p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                         env={**os.environ, **values})
-    return p, args[args.index("--name") + 1]
+    """Start the container for a request: (its docker process, with output on stdout, and the container's name).
+    A run with companions joins its private network, which gets its services and dev server first unless another run
+    (the job's other page reviewer) already has them up, and p.network names the network; when one does not start,
+    what did is removed and the request is refused. The caller calls leave(p) when the run ends."""
+    args, values, companions = plan(req)
+    name = args[args.index("--name") + 1]
+    net = companions[0][-1] if companions else None
+    if net:
+        up(net, companions)
+    try:
+        p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             env={**os.environ, **values})
+    except BaseException:
+        if net:
+            release(net)
+        raise
+    p.network = net
+    return p, name
+
+
+class Shared:
+    """The runs on one private network: its lock and how many there are."""
+    def __init__(self):
+        self.lock, self.runs = threading.Lock(), 0
+
+
+NETWORKS = {}  # private network name -> Shared, while a run is on it
+NETWORKS_LOCK = threading.Lock()
+
+
+def up(net, companions):
+    """Join a private network: the first run on it creates it and starts its services and dev server. Raises Refused,
+    having removed what did start, when one does not."""
+    while True:
+        with NETWORKS_LOCK:
+            shared = NETWORKS.setdefault(net, Shared())
+        with shared.lock:
+            if NETWORKS.get(net) is not shared:  # the last run left it while this one waited
+                continue
+            if shared.runs == 0:
+                for i, companion in enumerate(companions):
+                    res = subprocess.run(companion, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+                    why = (f"a test service did not start: {(res.stdout + res.stderr).strip()[-500:]}"
+                           if res.returncode else gateway(net) if i == 0 else None)
+                    if why:
+                        down(net)
+                        with NETWORKS_LOCK:
+                            del NETWORKS[net]
+                        raise Refused(why)
+            shared.runs += 1
+            return
+
+
+def gateway(net):
+    """Why a just-created private network must not be used, or None. An engine that ignores
+    gateway_mode_ipv4=isolated gives the bridge an address on the Docker host, which would let the run reach the host."""
+    res = subprocess.run([*DOCKER, "network", "inspect", net, "--format", "{{json .IPAM.Config}}"],
+                         stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    try:
+        found = [c["Gateway"] for c in json.loads(res.stdout) or [] if c.get("Gateway")]
+    except (ValueError, TypeError, AttributeError):
+        return f"could not inspect the private network {net}: {(res.stdout + res.stderr).strip()[-500:]}"
+    if found:
+        return (f"the private network {net} has an address on the Docker host ({', '.join(found)}): this Docker "
+                f"engine ignored gateway_mode_ipv4=isolated, so the run is refused; upgrade Docker")
+    return None
+
+
+def release(net):
+    """Leave a private network: the last run on it removes it, with its services and dev server."""
+    with NETWORKS_LOCK:
+        shared = NETWORKS[net]
+    with shared.lock:
+        shared.runs -= 1
+        if shared.runs == 0:
+            down(net)
+            with NETWORKS_LOCK:
+                del NETWORKS[net]
+
+
+def leave(p):
+    """A run has ended: leave its private network, once."""
+    net, p.network = p.network, None
+    if net:
+        release(net)
+
+
+def down(name):
+    """Remove a run's services and dev server, its job container if it is still there, and its private network,
+    if it has them. Safe to repeat."""
+    found = subprocess.run([*DOCKER, "ps", "-aq", "--filter", f"label=factory.run={name}"], capture_output=True, text=True)
+    if ids := found.stdout.split():
+        subprocess.run([*DOCKER, "rm", "-f", "-v", *ids], capture_output=True)
+    for _ in range(20):  # a job container removed with --rm can still be leaving the network for a moment
+        res = subprocess.run([*DOCKER, "network", "rm", name], capture_output=True, text=True)
+        if res.returncode == 0 or "not found" in res.stderr or "No such network" in res.stderr:
+            return
+        time.sleep(0.5)
+
+
+def sweep():
+    """Remove what a previous launcher on this work volume left of its runs: every container and network labelled
+    factory.run and factory.volume=VOLUME. Another launcher's runs on the same Docker host, on another work volume,
+    stay."""
+    mine = ["--filter", "label=factory.run", "--filter", f"label=factory.volume={VOLUME}"]
+    found = subprocess.run([*DOCKER, "ps", "-aq", *mine], capture_output=True, text=True)
+    if ids := found.stdout.split():
+        subprocess.run([*DOCKER, "rm", "-f", "-v", *ids], capture_output=True)
+    found = subprocess.run([*DOCKER, "network", "ls", "-q", *mine], capture_output=True, text=True)
+    for net in found.stdout.split():
+        subprocess.run([*DOCKER, "network", "rm", net], capture_output=True)
 
 
 def kill(name):
@@ -215,13 +378,18 @@ def handle(conn):
         try:
             for chunk in iter(lambda: p.stdout.read1(65536), b""):
                 frame(conn, chunk)
-            conn.sendall(struct.pack(">Ii", 0, p.wait()))
+            code = p.wait()
+            leave(p)  # before the exit code, so a caller that has it finds nothing of the run left
+            conn.sendall(struct.pack(">Ii", 0, code))
         except OSError:  # the caller is gone
             kill(name)
             p.wait()
+        finally:
+            leave(p)
 
 
 def serve(path):
+    sweep()
     Path(path).unlink(missing_ok=True)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.bind(path)

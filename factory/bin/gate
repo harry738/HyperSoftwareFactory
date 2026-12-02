@@ -31,7 +31,9 @@ checks.sh in another (role checks, with those values set and the trusted cache
 read-only). setup.sh's output goes to checks-setup.log (merge-checks-setup.log);
 when it fails, the gate fails and checks.sh does not run. The clean working copy
 and the setup's cache are deleted when the gate ends, pass or fail. checks.md
-names the commit checked out. `gate --merge` takes the same path, on the merge
+names the commit checked out. The project's test services (config.json
+`containers.services`) start fresh with each of the two containers, on a
+network private to it, and go with it; checks.md lists them. `gate --merge` takes the same path, on the merge
 `job merge` imported.
 
 When checks.sh fails and no protected path changed, the gate runs it once more
@@ -229,6 +231,10 @@ def gate(job_id, merge):
         scripts = "setup.sh" if setup_failed else "setup.sh and checks.sh each" if setup else "checks.sh"
         summary.append(f"Clean checkout of commit {commit}, not the builder's working copy: {scripts} ran in a new "
                        "job container")
+        if services := (CONFIG.get("containers") or {}).get("services"):
+            names = ", ".join("{} ({})".format(s.get("name"), s.get("image")) for s in services)
+            summary.append(f"Test services: {names}, started fresh for each container on a network private to it, "
+                           "and removed with it")
     again = f", then exit {retry[0]} in {retry[2]}s on the second attempt" if retry else ""
     (round_dir / f"{name}.md").write_text(
         f"GATE: {verdict}\n" + ("FLAKY: yes\n" if flaky else "") + f"COMMIT: {commit}\n\n"
