@@ -173,8 +173,8 @@ async def forward_chunked(reader, upstream):
                 if not trailer:
                     raise EOFError("truncated chunk trailer")
                 upstream.write(trailer)
+                await upstream.drain()
                 if trailer == b"\r\n":
-                    await upstream.drain()
                     return
         await forward_length(reader, upstream, size)
         crlf = await asyncio.wait_for(reader.readexactly(2), 60)

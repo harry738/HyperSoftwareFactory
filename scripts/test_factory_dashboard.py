@@ -100,6 +100,7 @@ with tempfile.TemporaryDirectory() as tmp:
         "import json, os, sys, time\n"
         "from pathlib import Path\n"
         "with open(Path(__file__).with_name('check-calls.txt'), 'a') as f: f.write(' '.join(sys.argv[1:]) + ' ' + os.environ['FACTORY_HOME'] + '\\n')\n"
+        "if sys.argv[1] == 'setup': print('fixed ' + sys.argv[4]); sys.exit(0 if sys.argv[4] != 'labels' else 1)\n"
         "if sys.argv[2] == 'delta': sys.exit('factory: delta has no clone; onboard it again')\n"
         "if sys.argv[2] == 'beta': import subprocess; subprocess.run([sys.executable, '-c',"
         " 'import sys, time; time.sleep(3); open(sys.argv[1], \"w\")', str(Path(__file__).with_name('orphan.txt'))])\n"
@@ -146,12 +147,38 @@ with tempfile.TemporaryDirectory() as tmp:
         raise AssertionError("a foreign Host header was served settings")
     except urllib.error.HTTPError as e:
         assert e.code == 403
-    try:
-        urllib.request.urlopen(urllib.request.Request(base + "/gamma/settings.json", data=b"{}", method="POST"))
-        raise AssertionError("settings accepted a POST")
-    except urllib.error.HTTPError as e:
-        assert e.code == 501
+    def post(path, body=b'{"id": "auto-delete"}', **headers):
+        headers = {"Origin": base, "Content-Type": "application/json", **headers}
+        try:
+            with urllib.request.urlopen(urllib.request.Request(base + path, data=body, method="POST", headers=headers)) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, None
+
+    assert post("/gamma/settings.json")[0] == 501, "settings accepted a POST"
+    # POST /<slug>/fix runs one fix, and only for the page itself.
+    assert post("/gamma/fix", Origin="https://evil.example")[0] == 403, "another site's page sent a fix"
+    assert post("/gamma/fix", Origin="null")[0] == 403
+    assert post("/gamma/fix", Host="evil.example", Origin="http://evil.example")[0] == 403, "a rebound name sent a fix"
+    assert post("/gamma/fix", **{"Content-Type": "text/plain"})[0] == 415, "a form or no-cors fetch sent a fix"
+    assert post("/gamma/fix", **{"Content-Type": "application/x-www-form-urlencoded"})[0] == 415
+    for bad in (b'{"id": "--all"}', b'{"id": ["x"]}', b"not json", b"[]", b'{"id": "a b"}', b""):
+        assert post("/gamma/fix", bad)[0] == 400, bad
+    assert post("/gamma/fix", b'{"id": "' + b"a" * 5000 + b'"}')[0] == 413, "oversized POST body accepted"
+    assert post("/gamma/fix", b'{"id": "auto-delete"}', **{"Content-Length": "-1"})[0] == 400, "negative Content-Length accepted"
+    assert post("/nope/fix")[0] == 404 and post("/alpha/fix")[0] == 404, "a registry-only project has no setup"
     assert len((tmp / "check-calls.txt").read_text().splitlines()) == 3, "the refused requests ran nothing"
+    try:
+        urllib.request.urlopen(urllib.request.Request(base + "/gamma/fix", data=b"{}", method="POST"))
+        raise AssertionError("a POST with no Origin was served")
+    except urllib.error.HTTPError as e:
+        assert e.code == 403
+    assert post("/gamma/fix") == (200, {"ok": True, "output": "fixed auto-delete"})
+    assert post("/gamma/fix", b'{"id": "labels"}') == (200, {"ok": False, "output": "fixed labels"}), "a failed fix says so"
+    calls = (tmp / "check-calls.txt").read_text().splitlines()
+    assert calls[3:] == [f"setup gamma --fix auto-delete {fd.HOME}", f"setup gamma --fix labels {fd.HOME}"], calls
+    get("/gamma/settings.json")
+    assert (tmp / "check-calls.txt").read_text().splitlines()[-1] == f"check gamma --json {fd.HOME}", "a fix drops the cached checklist"
 
     fd.HOME = tmp / "none"
     assert fd.load_projects()["beta"]["jobs"] is None, "no checkout, no board"
