@@ -293,6 +293,12 @@ def test_write_row_patches_the_queue_label_with_its_own_values():
         assert calls == [(("api", "repos/{owner}/{repo}/labels/factory", "-X", "PATCH", "--input", "-"),
                           json.dumps({"color": "0e8a16", "description": "queued for the factory"}))], calls
 
+    # A label made by hand without a description: GitHub returns null, which the PATCH must not send.
+    calls = []
+    with patch.object(setup, "gh_json", return_value={**label, "description": None}),          patch.object(setup, "gh", side_effect=lambda _repo, *args, data=None: calls.append(data) or (True, "{}", "")):
+        assert setup.write_row(Path("."), "factory")["ok"] is True
+    assert calls == [json.dumps({"color": "0e8a16"})], calls
+
     # No label yet: nothing to write to, so no write is tried.
     with patch.object(setup, "gh_json", return_value=None),          patch.object(setup, "gh", side_effect=AssertionError("no write without the label")):
         row = setup.write_row(Path("."), "factory")

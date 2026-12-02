@@ -335,7 +335,7 @@ def write_row(repo, queue):
     if not isinstance(label, dict):
         return {**row, "fix": "cannot check until the factory's labels exist"}
     ok, _, err = gh(repo, "api", path, "-X", "PATCH", "--input", "-",
-                    data=json.dumps({k: label[k] for k in ("color", "description") if k in label}))
+                    data=json.dumps({k: label[k] for k in ("color", "description") if label.get(k) is not None}))
     if ok:
         return {**row, "ok": True, "fix": ""}
     refused = any(s in err for s in ("HTTP 403", "Resource not accessible"))
