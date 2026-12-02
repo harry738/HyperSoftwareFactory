@@ -63,7 +63,7 @@ if args[:2] == ["network", "inspect"]:
 os.environ.update(FACTORY_DOCKER=f"{Path(sys.executable).as_posix()} {FAKE_DOCKER.as_posix()}",
                   FAKE_DOCKER_CALLS=str(CALLS), FACTORY_JOB_IMAGE="factory-image:test",
                   FACTORY_WORK_VOLUME="factory-work-test", FACTORY_JOB_NETWORK="factory-jobs-test",
-                  FACTORY_HOME=str(HOME))
+                  FACTORY_MODEL_NETWORK="factory-model-test", FACTORY_HOME=str(HOME))
 sys.path.insert(0, str(BIN))
 loader = importlib.machinery.SourceFileLoader("launcher", str(BIN / "launcher"))
 launcher = importlib.util.module_from_spec(importlib.util.spec_from_loader("launcher", loader))
@@ -113,8 +113,10 @@ def test_a_run_without_services_gets_no_private_network():
     configure()
     for role in ("checks", "builder", "reviewer-ux"):
         args, _, companions = launcher.plan(request(role=role))
-        assert companions == [] and flag_values(args, "--network") == ["factory-jobs-test"], (role, args)
-        assert env_of(args)["NO_PROXY"] == "localhost,127.0.0.1,::1", args
+        expected_nets = ["factory-jobs-test"] if role in launcher.SCRIPTS else ["factory-jobs-test", "factory-model-test"]
+        expected_no_proxy = "localhost,127.0.0.1,::1" if role in launcher.SCRIPTS else "localhost,127.0.0.1,::1,egress-model"
+        assert companions == [] and flag_values(args, "--network") == expected_nets, (role, args)
+        assert env_of(args)["NO_PROXY"] == expected_no_proxy, args
         assert not any(a.startswith("factory.run=") for a in args), args
 
 
@@ -158,7 +160,7 @@ def test_only_runs_that_run_project_checks_or_pages_get_the_services():
         assert len(companions) == 2, role
     for role in ("reviewer-code", "reviewer-security", "intake", "spec-writer", "approver"):
         args, _, companions = launcher.plan(request(role=role, command=["true"]))
-        assert companions == [] and flag_values(args, "--network") == ["factory-jobs-test"], role
+        assert companions == [] and flag_values(args, "--network") == ["factory-jobs-test", "factory-model-test"], role
     for role in ("bundle", "sync"):
         cmd = proc.git_command(role, "007-add-a-page", "main", "") if role == "sync" else proc.git_command(role, "007-add-a-page")
         args, _, companions = launcher.plan(request(role=role, command=cmd))
@@ -181,9 +183,11 @@ def test_a_page_reviewer_gets_its_own_jobs_dev_server_on_its_private_network():
     args, _, companions = launcher.plan(request(role="reviewer-ux", command=["claude"]))
     name = companions[0][-1]
     assert name == "factory-project-alpha-007-add-a-page-pages", "named after the job: both page reviewers share it"
-    assert flag_values(job_flags(args), "--network") == ["factory-jobs-test", name], args
+    assert flag_values(job_flags(args), "--network") == ["factory-jobs-test", "factory-model-test", name], args
     ui, _, ui_companions = launcher.plan(request(role="reviewer-ui", command=["claude"]))
-    assert [flag_values(c, "--name") + c[-1:] for c in ui_companions] == [flag_values(c, "--name") + c[-1:] for c in companions]         and flag_values(job_flags(ui), "--network") == ["factory-jobs-test", name],         "the job's other page reviewer joins the same network, with the same services and dev server"
+    assert [flag_values(c, "--name") + c[-1:] for c in ui_companions] == [flag_values(c, "--name") + c[-1:] for c in companions] \
+        and flag_values(job_flags(ui), "--network") == ["factory-jobs-test", "factory-model-test", name], \
+        "the job's other page reviewer joins the same network, with the same services and dev server"
     dev = companions[-1][len(launcher.DOCKER):]
     assert args[-1:] == ["claude"], "the reviewer runs its own command, beside the dev server"
     port = PORTS["base"] + PORTS["step"] * 7 + 1

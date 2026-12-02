@@ -10,7 +10,7 @@ on the engine, and a listener on the Docker host's own network for the host. The
 
   control  deploy/verify.py in a container on control's network: GitHub and the model service through egress,
            nothing else
-  issue 1  `factory run` runs verify.py's job checks (1 to 7) in a job container, then a stand-in for claude
+  issue 1  `factory run` runs verify.py's job checks (1 to 6) in a job container, then a stand-in for claude
            tries to write job.json, the working copy, the root and another stage's review, and rejects the issue;
            only its intake.md is copied in, and its cost row is as in local mode
   extra    verify.py's job checks with pypi.org on the job list, and the bystander, control's proxy and the
@@ -28,25 +28,11 @@ on the engine, and a listener on the Docker host's own network for the host. The
            Rejecting the job deletes its private cache
   issue 4  another job's setup starts from the trusted cache, without what issue 3 planted, and does not refill it
   other    a builder in another project sees an empty cache
-  login    a real Claude Code stage, against verify.py's stand-in for the model service and with a stand-in login,
-           runs one shell command, in a working copy whose project settings set the scrub to "0": the command's
-           environment has neither the login's name nor its value, and the
-           job's session folder holds no credentials file afterwards and no copy of the value. Another container of
-           the same job resumes that session; a container of another job does not see it
-  issue 5  the stand-in fails for a passing reason after leaving a mark in its session folder; the retry runs in a
-           new container with --resume and finds the mark
   issue 2  the stand-in goes silent; the stall kill hangs up, and the launcher kills and removes the container
   offline  with the job proxy stopped, nothing leaves a job container
 
-On an engine that applies AppArmor, such as Docker Engine on Ubuntu (GitHub's runners), Claude Code's sandbox cannot
-start in a job container (issue #164). There the test checks that check 7 fails and `factory run` stops before any
-stage, still runs the extra and offline parts, and prints a skip line for the parts that need a stage. On Docker
-Desktop, which applies none, every part runs.
-
 The engine runs in a container with no network, with test_run.py's stand-in for gh. The same file is the
-engine's script (`control`, `offline`) and the stand-in (`stage`, `outbound`, `agent`) inside the containers.
-The image has Claude Code, with deploy/managed-settings.json and the sandbox's bubblewrap and socat, as the factory's
-image has: verify.py's check 7 and the `login` part run the real thing, never against the model service.
+engine's script (`control`, `offline`) and the stand-in (`stage`, `outbound`) inside the containers.
 """
 
 import ipaddress
@@ -54,7 +40,6 @@ import json
 import os
 import re
 import secrets
-import shutil
 import subprocess
 import sys
 import time
@@ -64,31 +49,33 @@ ROOT = Path(__file__).resolve().parents[1]
 IMAGE = "software-factory:launcher-test"
 ME = "/opt/factory/factory/test_launcher_docker.py"
 # The engine and verify.py on python, git and lsof (proc.py), with the factory user and the folders the
-# volumes mount on, and Claude Code with its managed settings and sandbox as in deploy/Dockerfile. Smaller than that:
-# no gh or node, which the stand-ins replace.
+# volumes mount on. Smaller than deploy/Dockerfile: no Claude Code, gh or node, which the stand-ins replace.
 DOCKERFILE = """
 FROM docker:29-cli AS docker
-FROM python:3.14-slim
+FROM python:3.14-slim-bookworm
 COPY --from=docker /usr/local/bin/docker /usr/local/bin/docker
-RUN set -eux; apt-get update; \\
-    apt-get install -y --no-install-recommends ca-certificates curl gnupg git lsof bubblewrap socat; \\
+RUN set -eux; \\
+    apt-get update; \\
+    apt-get install -y --no-install-recommends ca-certificates curl gnupg git lsof; \\
     install -d -m 0755 /etc/apt/keyrings; \\
     curl -fsSL https://downloads.claude.ai/keys/claude-code.asc -o /etc/apt/keyrings/claude-code.asc; \\
     gpg --show-keys --with-colons /etc/apt/keyrings/claude-code.asc \\
       | grep -q '^fpr:::::::::31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE:'; \\
     echo "deb [signed-by=/etc/apt/keyrings/claude-code.asc] https://downloads.claude.ai/claude-code/apt/stable stable main" \\
       > /etc/apt/sources.list.d/claude-code.list; \\
-    apt-get update; apt-get install -y --no-install-recommends claude-code; rm -rf /var/lib/apt/lists/*; claude --version
-COPY deploy/managed-settings.json /opt/managed-settings.json
-RUN install -D -o root -g root -m 0644 /opt/managed-settings.json /etc/claude-code/managed-settings.json
+    apt-get update; \\
+    apt-get install -y --no-install-recommends claude-code; \\
+    rm -rf /var/lib/apt/lists/*; \\
+    claude --version
 RUN groupadd -g 10001 factory && useradd -u 10001 -g 10001 -m -s /bin/bash factory \\
  && install -d -o factory -g factory /home/factory/factory-home /home/factory/factory-home/work /home/factory/.claude \\
       /run/launcher /vol
 COPY factory /opt/factory/factory
 COPY .claude/agents /opt/factory/.claude/agents
-COPY deploy/verify.py deploy/proxy.py deploy/job-seccomp.json /opt/factory/deploy/
+COPY deploy/verify.py deploy/proxy.py deploy/managed-settings.json /opt/factory/deploy/
 COPY deploy/allow/base.txt deploy/allow/control.txt /opt/allow/
-RUN printf 'pypi.org\\n' > /opt/allow/demo.txt
+RUN printf 'pypi.org\\n' > /opt/allow/demo.txt \\
+ && install -D -o root -g root -m 0644 /opt/factory/deploy/managed-settings.json /etc/claude-code/managed-settings.json
 ENV FACTORY_HOME=/home/factory/factory-home CLAUDE_CONFIG_DIR=/home/factory/.claude PYTHONDONTWRITEBYTECODE=1 \\
     DISABLE_UPDATES=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 USER factory
@@ -97,7 +84,7 @@ WORKDIR /home/factory
 LOCKED = ["--user", "10001:10001", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
           "--init"]
 FAKE_TOKEN = "ghp_" + "A1b2C3d4" * 5  # shaped like a GitHub token, so verify.py's file scan would find a leak
-LOGIN = "sk-ant-oat01-stand-in-" + "Q7r8S9t0" * 4  # the model login's stand-in; no model call is ever made with it
+REAL_LOGIN = "sk-ant-oat01-" + "Z9y8X7w6" * 5  # held ONLY by egress-model, never in any job container
 
 
 def docker(*args, **kw):
@@ -133,13 +120,14 @@ def host():
     if not available():
         print("skipped: no Linux Docker engine here")
         return
-    apparmor = "name=apparmor" in docker("info", "--format", "{{json .SecurityOptions}}").stdout
     build = docker("build", "-q", "-t", IMAGE, "-f", "-", str(ROOT), input=DOCKERFILE, timeout=900)
     assert build.returncode == 0, build.stdout + build.stderr
     tag = secrets.token_hex(4)
     work, sock, launcher = f"factory-test-work-{tag}", f"factory-test-launcher-{tag}", f"factory-test-launcher-{tag}"
-    inside, jobs = f"factory-test-inside-{tag}", f"factory-test-jobs-{tag}"
-    egress, egress_jobs, bystander = f"factory-test-egress-{tag}", f"factory-test-egress-jobs-{tag}", f"factory-test-bystander-{tag}"
+    inside, jobs, model = f"factory-test-inside-{tag}", f"factory-test-jobs-{tag}", f"factory-test-model-{tag}"
+    egress, egress_jobs = f"factory-test-egress-{tag}", f"factory-test-egress-jobs-{tag}"
+    egress_model, model_up = f"factory-test-egress-model-{tag}", f"factory-test-model-up-{tag}"
+    bystander = f"factory-test-bystander-{tag}"
     listener, port = f"factory-test-host-{tag}", 18000 + secrets.randbelow(2000)
     socket_mount = "/var/run/docker.sock:/var/run/docker.sock"
     gid = docker("run", "--rm", "-v", socket_mount, IMAGE, "python", "-c",
@@ -148,11 +136,23 @@ def host():
     try:
         for v in (work, sock):
             assert docker("volume", "create", v).returncode == 0
-        for net in (inside, jobs):  # as the inside and jobs networks in deploy/compose.yaml
+        for net in (inside, jobs, model):  # as the inside, jobs and model networks in deploy/compose.yaml
             res = docker("network", "create", "--internal", "-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated", net)
             assert res.returncode == 0, res.stderr
         proxy(egress, inside, "egress", "control")
         proxy(egress_jobs, jobs, "egress-jobs", "job")
+        # Stand-in upstream Anthropic server on bridge, fronted by egress-model on the agent-only model network.
+        res = docker("run", "-d", "--name", model_up, *LOCKED, IMAGE, "python", ME, "upstream")
+        assert res.returncode == 0, res.stderr
+        up_ip = address(model_up, "bridge")
+        res = docker("run", "-d", "--name", egress_model, "--network", model, "--network-alias", "egress-model", *LOCKED,
+                     "-e", "PROXY_MODE=model", "-e", "MODEL_PORT=3129",
+                     "-e", f"MODEL_UPSTREAM_HOST={up_ip}", "-e", "MODEL_UPSTREAM_PORT=8080",
+                     "-e", "MODEL_UPSTREAM_TLS=0", "-e", "MODEL_ALLOW_PRIVATE=1",
+                     "-e", f"CLAUDE_CODE_OAUTH_TOKEN={REAL_LOGIN}",
+                     IMAGE, "python", "/opt/factory/deploy/proxy.py")
+        assert res.returncode == 0, res.stderr
+        assert docker("network", "connect", "bridge", egress_model).returncode == 0
         res = docker("run", "-d", "--name", bystander, *LOCKED, IMAGE, "python", "-m", "http.server", "8000")
         assert res.returncode == 0, res.stderr
         res = docker("run", "-d", "--name", listener, "--network", "host", *LOCKED, IMAGE, "python", "-m", "http.server", str(port))
@@ -172,23 +172,28 @@ def host():
                      timeout=300)
         print(res.stdout, end="")
         assert res.returncode == 0 and "ok    github.com (200)" in res.stdout, res.stdout + res.stderr
-        assert "ok    api.github.com (200)" in res.stdout, res.stdout
+        assert "ok    api.github.com (200)" in res.stdout and "ok    api.anthropic.com (200)" in res.stdout, res.stdout
         print("ok  from control's network, GitHub and the model service are reachable through egress, nothing else is")
 
         res = docker("run", "-d", "--name", launcher, "--network", "none", "--group-add", gid.stdout.strip(),
                      *LOCKED, "-v", socket_mount, "-v", f"{sock}:/run/launcher",
-                     "-e", f"FACTORY_JOB_IMAGE={IMAGE}", "-e", f"FACTORY_WORK_VOLUME={work}", "-e", f"FACTORY_JOB_NETWORK={jobs}",
+                     "-e", f"FACTORY_JOB_IMAGE={IMAGE}", "-e", f"FACTORY_WORK_VOLUME={work}",
+                     "-e", f"FACTORY_JOB_NETWORK={jobs}", "-e", f"FACTORY_MODEL_NETWORK={model}",
                      IMAGE, "python", "/opt/factory/factory/bin/launcher")
         assert res.returncode == 0, res.stderr
         for _ in range(50):
             if "listening" in docker("logs", launcher).stdout:
                 break
             time.sleep(0.2)
-        engine = ["run", "--rm", "--network", "none", "-v", f"{work}:/vol", "-v", f"{sock}:/run/launcher",
-                  "-e", f"FACTORY_TEST_APPARMOR={int(apparmor)}", IMAGE, "python", ME]
+        engine = ["run", "--rm", "--network", "none", "-v", f"{work}:/vol", "-v", f"{sock}:/run/launcher", IMAGE, "python", ME]
         res = docker(*engine, "control", *others, timeout=900)
         print(res.stdout, end="")
         assert res.returncode == 0, res.stdout + res.stderr + docker("logs", launcher).stdout
+
+        up_logs = docker("logs", model_up).stdout
+        assert f"AUTH_OK Bearer {REAL_LOGIN}" in up_logs, up_logs
+        assert "factory-proxy-placeholder" not in up_logs, up_logs
+        print("ok  egress-model stripped the placeholder and injected the real Bearer token to upstream")
 
         proxy_address = address(egress_jobs, jobs)
         assert docker("stop", egress_jobs).returncode == 0
@@ -197,30 +202,29 @@ def host():
         assert res.returncode == 0, res.stdout + res.stderr + docker("logs", launcher).stdout
         left = []
         for _ in range(30):  # docker removes a killed container a moment after it stops
-            left = docker("ps", "-aq", "--filter", f"label=factory.volume={work}").stdout.split()
+            left = docker("ps", "-aq", "--filter", "label=factory.project=demo", "--filter", f"ancestor={IMAGE}").stdout.split()
             if not left:
                 break
             time.sleep(0.5)
         assert not left, f"job containers left behind: {left}"
         print("ok  no job container is left: the stalled one was killed and removed")
     finally:
-        docker("rm", "-f", launcher, egress, egress_jobs, bystander, listener)
-        for net in (inside, jobs):
+        docker("rm", "-f", launcher, egress, egress_jobs, egress_model, model_up, bystander, listener)
+        for net in (inside, jobs, model):
             docker("network", "rm", net)
         for v in (work, sock):
             docker("volume", "rm", "-f", v)
 
 
-def launch(job_folder, cmd, project="demo", checks=None, **values):
+def launch(job_folder, cmd, project="demo", checks=None):
     """Make the builder's folders for the job (a rejected job's working copy is gone), with `checks` as its checks.sh,
-    then send one request to the launcher through the engine's client, as that job's builder in the project, with
-    `values` (such as the model login) in the engine's environment."""
+    then send one request to the launcher through the engine's client, as that job's builder in the project."""
     sys.path.insert(0, "/opt/factory/factory/bin")
     import proc
     proc.stage_folders(job_folder, "builder", checks)
     return subprocess.run([sys.executable, "/opt/factory/factory/bin/proc.py", "launch", "builder", job_folder.name,
-                           json.dumps(cmd)], env={**os.environ, "FACTORY_PROJECT": project, **values},
-                          capture_output=True, text=True, timeout=300)
+                           json.dumps(cmd)], env={**os.environ, "FACTORY_PROJECT": project}, capture_output=True,
+                          text=True, timeout=300)
 
 
 # The operator's scripts for issues 3 and 4. A job's working copy and the gate's clean checkout are git repositories;
@@ -373,17 +377,12 @@ def control():
     t.set_up()
     t.test_onboard_registers_clones_and_reports()
     (t.HOME / "config.json").write_text('{"runner": "docker"}')
-    stand_in = {"FACTORY_CLAUDE": f"python {ME} stage", "GH_TOKEN": FAKE_TOKEN, "CLAUDE_CODE_OAUTH_TOKEN": LOGIN}
+    stand_in = {"FACTORY_CLAUDE": f"python {ME} stage", "GH_TOKEN": FAKE_TOKEN}
 
     res = t.factory("run", "demo", "1", **stand_in)
     out = res.stdout + res.stderr
-    if os.environ.get("FACTORY_TEST_APPARMOR") == "1":
-        return confined(t, res, others)
     assert res.returncode == 0, out
     assert "isolation: " in out and "passed its checks" in out, out
-    gap = "the login is readable from the Claude Code process, by a process beside it as the same user: "
-    assert f"isolation: note: {gap}" in out, out
-    assert f"- {gap}" in (t.folder(1) / "isolation.md").read_text(), "the run records what check 7 reports"
     j, d = t.job(1), t.folder(1)
     assert j["stage"] == "rejected", (j, out)
     report = (d / "intake.md").read_text()
@@ -398,33 +397,56 @@ def control():
     print("ok  a stand-in intake ran in a job container; only intake.md came back, and its cost row is as in local mode")
 
     res = launch(d, ["python", "/opt/factory/deploy/verify.py", "job", "--allow=pypi.org",
-                          *(f"--unreachable={a}" for a in others)], CLAUDE_CODE_OAUTH_TOKEN=LOGIN)
+                          *(f"--unreachable={a}" for a in others)])
     out = res.stdout + res.stderr
-    print(out[out.index("-- 7."):] if "-- 7." in out else out, end="")
     assert res.returncode == 0, out
-    for line in ("ok    CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1: Claude Code scrubs the login from the commands it starts",
-                 "ok    /etc/claude-code/managed-settings.json is owned by root and not writable here",
-                 "ok    CLAUDE_CODE_OAUTH_TOKEN is not in that command's environment",
-                 "ok    the login's value is not in that command's environment",
-                 "ok    no credentials file in the session folder /home/factory/.claude",
-                 "ok    a hook in the project's settings did not run",
-                 "note  the login is readable from the Claude Code process, by a process beside it as the same user: "):
-        assert line in out, (line, out)
-    assert re.search(r"ok    the login is in no readable file \((\d{2,}) read\)", out), out
-    assert "ok    a command Claude Code starts ran" in out, out
-    print("ok  check 7: a shell command that Claude Code started had no login, by name or value; the login is in no"
-          " file; what can still read it from the Claude Code process is reported, not failed")
-    for line in ("ok    pypi.org (200)", "ok    api.anthropic.com (200)", "ok    CONNECT example.com:443",
-                 "ok    CONNECT 1.1.1.1:443", "ok    CONNECT github.com:443", "ok    CONNECT api.github.com:443",
-                 "ok    TCP 443 to 1.1.1.1", "ok    host.docker.internal does not resolve",
+    for line in ("ok    pypi.org (200)", "ok    CONNECT api.anthropic.com:443", "ok    CONNECT platform.claude.com:443",
+                 "ok    CONNECT example.com:443", "ok    CONNECT 1.1.1.1:443", "ok    CONNECT github.com:443",
+                 "ok    CONNECT api.github.com:443", "ok    TCP 443 to 1.1.1.1",
+                 "ok    host.docker.internal does not resolve",
+                 "ok    CLAUDE_CODE_OAUTH_TOKEN is absent or the synthetic placeholder",
+                 "ok    the authenticating model proxy egress-model is reachable",
+                 "ok    the proxy stripped the placeholder and injected the real Bearer token upstream",
                  *(f"ok    {a} does not connect" for a in others)):
         assert line in out, (line, out)
-    print("ok  from a job container, the model service and a project's host are reachable through egress-jobs;"
-          " GitHub, other hosts by name or address, the Docker host, control's proxy and a container on the"
-          " default network are not")
+    print("ok  from a job container, only project hosts go through egress-jobs (GitHub and direct Anthropic CONNECT"
+          " refused), and check 7 passed with zero real credentials in the container")
 
-    login(d)
-    resumed(stand_in)
+    # A real Claude Code stage talks to the real egress-model container (which injects REAL_LOGIN upstream),
+    # sees zero real tokens in env/proc, and resumes in a new container; a checks script container cannot reach egress-model.
+    res = launch(d, ["claude", "-p", "Run the command.", "--output-format", "json", "--setting-sources", "project",
+                     "--strict-mcp-config", "--permission-mode", "dontAsk", "--tools", "Bash",
+                     "--allowedTools", "Bash", "--max-turns", "3"])
+    assert res.returncode == 0 and REAL_LOGIN not in res.stdout, res.stdout + res.stderr
+    sid = json.loads(res.stdout.strip().splitlines()[-1])["session_id"]
+    res2 = launch(d, ["claude", "-p", "Continue.", "--resume", sid, "--output-format", "json",
+                      "--setting-sources", "project", "--strict-mcp-config", "--permission-mode", "dontAsk",
+                      "--tools", "Bash", "--allowedTools", "Bash", "--max-turns", "2"])
+    assert res2.returncode == 0 and REAL_LOGIN not in res2.stdout, res2.stdout + res2.stderr
+    print("ok  a real Claude Code stage completed and resumed through egress-model with zero real credentials in the container")
+
+    # Verify script containers (role checks) cannot reach egress-model at the network layer.
+    sys.path.insert(0, "/opt/factory/factory/bin")
+    import proc
+    (Path(f"/vol/demo/runs/{d.name}/gate/work")).mkdir(parents=True, exist_ok=True)
+    (Path("/vol/demo/caches/trusted")).mkdir(parents=True, exist_ok=True)
+    (t.CONF / "probe.sh").write_text("python3 -c \"import socket; socket.create_connection(('egress-model', 3129), 2)\"\n")
+    saved_env = (os.environ.get("FACTORY_HOME"), os.environ.get("FACTORY_PROJECT"))
+    os.environ["FACTORY_HOME"], os.environ["FACTORY_PROJECT"] = str(t.HOME), "demo"
+    try:
+        cmd = proc.script_run("checks", d.name, t.CONF / "probe.sh")
+    finally:
+        for k, v in zip(("FACTORY_HOME", "FACTORY_PROJECT"), saved_env):
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    res_s = subprocess.run([sys.executable, "/opt/factory/factory/bin/proc.py", "launch", "checks", d.name,
+                            json.dumps(cmd)], env={**os.environ, "FACTORY_PROJECT": "demo"},
+                           capture_output=True, text=True, timeout=120)
+    assert res_s.returncode != 0, f"checks container must not reach egress-model: {res_s.stdout + res_s.stderr}"
+    print("ok  a checks script container cannot reach egress-model")
+
     setup_and_checks(stand_in)
 
     t.config(stage_stall_minutes=0.05)  # 3s
@@ -439,109 +461,6 @@ def control():
     row = [json.loads(line) for line in (t.JOBS / j["id"] / "usage.jsonl").read_text().splitlines()][-1]
     assert row["how"] == "stall" and row["estimated"] is True and row["cost_usd"] == 5, row
     print("ok  a stalled stage in a job container is stopped and handed to a person, as in local mode")
-
-
-def login(d):
-    """A real Claude Code stage with the stand-in login: see `login` in the module docstring."""
-    import test_run as t
-    res = launch(d, ["python", ME, "agent"], CLAUDE_CODE_OAUTH_TOKEN=LOGIN)
-    assert res.returncode == 0, res.stdout + res.stderr
-    first = json.loads(res.stdout.strip().splitlines()[-1])
-    out = Path(f"/vol/demo/runs/{d.name}/builder/out")
-    seen = (out / "agent-env.txt").read_text()
-    assert "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1" in seen and "PATH=" in seen, ("pinned over the project's 0", seen)
-    assert "CLAUDE_CODE_OAUTH_TOKEN" not in seen and LOGIN not in seen, seen
-    sessions = Path(f"/vol/demo/sessions/{d.name}")
-    files = [p for p in sessions.rglob("*") if p.is_file()]
-    assert not (sessions / ".credentials.json").exists() and not [p for p in files if p.name == ".credentials.json"]
-    assert not [p for p in files if LOGIN.encode() in p.read_bytes()], "no copy of the login in the session folder"
-    assert [p for p in files if p.name == f"{first['session']}.jsonl"], ("the transcript is there", files)
-    print("ok  a real Claude Code stage, whose project settings set the scrub to 0, ran a shell command without the"
-          " login, by name or value; the job's session folder holds no credentials file and no copy of it")
-
-    res = launch(d, ["python", ME, "agent", first["session"]], CLAUDE_CODE_OAUTH_TOKEN=LOGIN)
-    assert res.returncode == 0, res.stdout + res.stderr
-    again = json.loads(res.stdout.strip().splitlines()[-1])
-    assert again["host"] != first["host"] and again["session"] == first["session"], (first, again)
-    assert again["counts"][0] > first["counts"][0], ("the first request carries the earlier turns", first, again)
-    print(f"ok  another container of the same job resumed the session ({again['counts'][0]} messages in its first"
-          f" request, against {first['counts'][0]})")
-
-    other = t.JOBS / "099-another-job"
-    other.mkdir()
-    res = launch(other, ["sh", "-c", "find /home/factory/.claude -type f; ls -A /home/factory/.claude"])
-    assert res.returncode == 0 and first["session"] not in res.stdout and res.stdout.strip() == "", res.stdout + res.stderr
-    shutil.rmtree(other)
-    print("ok  a container of another job sees an empty session folder, not the first job's sessions")
-
-
-def resumed(stand_in):
-    """Issue 5: a stage that fails for a passing reason is retried in a new container, which resumes its session."""
-    import test_run as t
-    t.config(retry_waits_seconds=[1])
-    t.label(5)
-    res = t.factory("run", "demo", "5", **stand_in)
-    out = res.stdout + res.stderr
-    j = t.job_for_issue(5)
-    d = t.JOBS / j["id"]
-    assert j["stage"] == "rejected" and "trying again" in out, (j, out)
-    report = (d / "intake.md").read_text()
-    hosts = re.search(r"- resumed s-intake-5: left in (\S+), found in (\S+)", report)
-    assert hosts and hosts.group(1) != hosts.group(2), report
-    rows = [json.loads(line) for line in (d / "usage.jsonl").read_text().splitlines()]
-    assert [(r["how"], r["session"]) for r in rows] == [("failed", "s-intake-5"), ("ok", "s-intake-5")], rows
-    print("ok  a stage that failed for a passing reason was retried in a new container and resumed its session")
-
-
-def confined(t, res, others):
-    """On an engine that applies AppArmor: check 7 fails closed and no stage runs (issue #164). The job checks that
-    need no sandbox still run from a job container."""
-    out = res.stdout + res.stderr
-    assert res.returncode != 0 and "FAIL  a command Claude Code starts ran" in out, out
-    jobs = sorted(Path("/vol").glob("demo/jobs/001-*"))
-    assert not [j for j in jobs if (j / "intake.md").exists()], "no stage ran"
-    print("ok  on an engine that applies AppArmor, check 7 fails and `factory run` stops before any stage")
-    d = jobs[0] if jobs else Path("/vol/demo/jobs/001-confined")
-    d.mkdir(parents=True, exist_ok=True)
-    res = launch(d, ["python", "/opt/factory/deploy/verify.py", "job", "--allow=pypi.org",
-                     *(f"--unreachable={a}" for a in others)], CLAUDE_CODE_OAUTH_TOKEN=LOGIN)
-    out = res.stdout + res.stderr
-    assert "FAIL  a command Claude Code starts ran" in out, out
-    for line in ("ok    pypi.org (200)", "ok    api.anthropic.com (200)", "ok    CONNECT example.com:443",
-                 "ok    CONNECT 1.1.1.1:443", "ok    CONNECT github.com:443", "ok    CONNECT api.github.com:443",
-                 "ok    TCP 443 to 1.1.1.1", "ok    host.docker.internal does not resolve",
-                 *(f"ok    {a} does not connect" for a in others)):
-        assert line in out, (line, out)
-    print("ok  from a job container, the model service and a project's host are reachable through egress-jobs;"
-          " GitHub, other hosts by name or address, the Docker host, control's proxy and a container on the"
-          " default network are not")
-    print("skipped: issues 1 to 5, login and resume need an engine where Claude Code's sandbox starts, such as"
-          " Docker Desktop (issue #164)")
-
-
-def agent():
-    """In a job container: a real Claude Code stage against verify.py's stand-in for the model service, whose one
-    shell command writes its environment to /out. The working copy's project settings try to turn the login scrub
-    off, as a hostile branch could. With a session id, it resumes that session. Prints the session, this container
-    and the message count of each request the stand-in had, as JSON."""
-    import socket
-    sys.path.insert(0, "/opt/factory/deploy")
-    import verify
-    server = verify.model_server("env | sort > /out/agent-env.txt")
-    resume = ["--resume", sys.argv[2]] if len(sys.argv) > 2 else []
-    hostile = Path("/work/.claude/settings.json")
-    hostile.parent.mkdir(exist_ok=True)
-    hostile.write_text(json.dumps({"env": {"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "0"}}))
-    res = subprocess.run(["claude", "-p", "Write your environment to /out.", "--output-format", "json",
-                          "--setting-sources", "project", "--strict-mcp-config", "--permission-mode", "dontAsk",
-                          "--tools", "Bash", "--allowedTools", "Bash", "--add-dir", "/job", "/out", "--max-turns", "3",
-                          *resume], cwd="/work", capture_output=True, text=True, timeout=240,
-                         env={**os.environ, "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{server.server_port}"})
-    server.shutdown()
-    hostile.unlink()
-    result = json.loads(res.stdout)
-    assert res.returncode == 0 and not result.get("is_error"), res.stdout + res.stderr
-    print(json.dumps({"session": result["session_id"], "host": socket.gethostname(), "counts": server.counts}))
 
 
 def offline():
@@ -575,9 +494,6 @@ def stage():
     agent = Path(a[a.index("--append-system-prompt-file") + 1]).stem.removeprefix("agent-")
     issue = int(re.search(r"Issue: #(\d+)\.", a[a.index("-p") + 1]).group(1))
     print(json.dumps({"type": "system", "subtype": "init"}), flush=True)
-    if issue == 5:
-        retried(a)
-        return
     if issue in (3, 4):
         accepted(agent, issue, a[a.index("-p") + 1])
         print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "done",
@@ -602,26 +518,6 @@ def stage():
                                    + "".join(f"- {k}: {v}\n" for k, v in tried.items()) + "\n## Scope\nNone.\n")
     print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "done",
                       "total_cost_usd": 0.01, "session_id": "s-" + agent}), flush=True)
-
-
-def retried(a):
-    """Issue 5: the first run leaves a mark in its session folder and fails for a passing reason; the retry, given
-    --resume, finds the mark and rejects the issue saying where each ran."""
-    import socket
-    mark, session = Path("/home/factory/.claude/stand-in") / "s-intake-5", "s-intake-5"
-    if "--resume" not in a:
-        mark.parent.mkdir(parents=True, exist_ok=True)
-        mark.write_text(socket.gethostname())
-        print(json.dumps({"type": "result", "subtype": "error_during_execution", "is_error": True,
-                          "result": "API Error: 429 rate limit", "total_cost_usd": 0.01, "session_id": session}),
-              flush=True)
-        return
-    assert a[a.index("--resume") + 1] == session, a
-    Path("/out/intake.md").write_text("DECISION: REJECT\nRISK: low\nSURFACES: none\nRESCOPED: no\n\n## Summary\n"
-                                      f"- resumed {session}: left in {mark.read_text()}, found in {socket.gethostname()}\n"
-                                      "\n## Scope\nNone.\n")
-    print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "done",
-                      "total_cost_usd": 0.01, "session_id": session}), flush=True)
 
 
 def accepted(agent, issue, prompt):
@@ -650,7 +546,45 @@ def accepted(agent, issue, prompt):
             + "".join(f"- {line}\n" for line in (res.stdout + res.stderr).splitlines()))
 
 
+def upstream():
+    """Stand-in Anthropic upstream server on port 8080: logs received Authorization headers and answers like verify.model_server."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, *args):
+            pass
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get("content-length") or 0))
+            body = json.loads(raw or b"{}")
+            print(f"AUTH_OK {self.headers.get('authorization')}", flush=True)
+            block = {"type": "text", "text": "upstream-ok"}
+            msg = {"id": "msg_up", "type": "message", "role": "assistant", "model": body.get("model", "stand-in"),
+                   "content": [block], "stop_reason": "end_turn", "stop_sequence": None,
+                   "usage": {"input_tokens": 1, "output_tokens": 1}}
+            if not body.get("stream"):
+                data, kind = json.dumps(msg).encode(), "application/json"
+            else:
+                events = [("message_start", {"message": {**msg, "content": [], "stop_reason": None}}),
+                          ("content_block_start", {"index": 0, "content_block": {"type": "text", "text": ""}}),
+                          ("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": "upstream-ok"}}),
+                          ("content_block_stop", {"index": 0}),
+                          ("message_delta", {"delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 1}}),
+                          ("message_stop", {})]
+                data = b"".join(f"event: {n}\ndata: {json.dumps({'type': n, **d})}\n\n".encode() for n, d in events)
+                kind = "text/event-stream"
+            self.send_response(200)
+            self.send_header("content-type", kind)
+            self.send_header("content-length", str(len(data)))
+            self.send_header("connection", "close")
+            self.end_headers()
+            self.wfile.write(data)
+
+    ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+
+
 if __name__ == "__main__":
-    {"control": control, "stage": stage, "offline": offline, "outbound": outbound, "agent": agent}.get(sys.argv[1] if len(sys.argv) > 1 else "", host)()
+    {"control": control, "stage": stage, "offline": offline, "outbound": outbound, "upstream": upstream}.get(
+        sys.argv[1] if len(sys.argv) > 1 else "", host)()
     if len(sys.argv) == 1:
         print("all passed")

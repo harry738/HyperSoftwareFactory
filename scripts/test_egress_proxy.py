@@ -1,11 +1,13 @@
-"""The egress proxy: which hosts each list lets through. No network needed."""
+"""The egress proxy: CONNECT allowlists and the authenticating model reverse proxy. No network needed."""
 
 import asyncio
+import json
 import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "deploy"))
 import proxy  # noqa: E402
 
 proxy.ALLOW = Path(tempfile.mkdtemp())
@@ -26,6 +28,17 @@ def test_github_is_on_the_control_list_only():
     for host in ["github.com", "api.github.com"]:
         assert proxy.allowed(host, "control"), host
         assert not proxy.allowed(host, "job"), host
+
+
+def test_repo_allowlists_keep_anthropic_and_github_off_the_job_connect_list():
+    saved = proxy.ALLOW
+    try:
+        proxy.ALLOW = ROOT / "deploy" / "allow"
+        for host in ("github.com", "api.github.com", "api.anthropic.com", "platform.claude.com"):
+            assert proxy.allowed(host, "control"), host
+            assert not proxy.allowed(host, "job"), f"{host} must not be on the job CONNECT list"
+    finally:
+        proxy.ALLOW = saved
 
 
 def test_a_project_file_adds_to_the_job_list_only():
@@ -80,6 +93,171 @@ async def refusals():
 
 def test_the_proxy_refuses_what_is_not_listed_and_local_addresses():
     asyncio.run(refusals())
+
+
+async def raw_http(port, payload):
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.write(payload)
+    await writer.drain()
+    resp = await reader.read()
+    writer.close()
+    return resp
+
+
+async def run_model_proxy_tests():
+    seen = []
+
+    async def upstream_handler(reader, writer):
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+            lines = head[:-4].split(b"\r\n")
+            req_line = lines[0].decode("ascii")
+            hdrs = {}
+            for line in lines[1:]:
+                k, v = line.decode("latin1").split(":", 1)
+                hdrs[k.lower().strip()] = v.strip()
+            if "early413" in req_line:
+                err = b"too large"
+                writer.write(f"HTTP/1.1 413 Payload Too Large\r\nContent-Length: {len(err)}\r\nConnection: close\r\n\r\n".encode() + err)
+                await writer.drain()
+                return
+            if hdrs.get("transfer-encoding", "").lower() == "chunked":
+                chunks = []
+                while True:
+                    sz = int((await reader.readline()).strip().split(b";", 1)[0], 16)
+                    if sz == 0:
+                        await reader.readline()
+                        break
+                    chunks.append(await reader.readexactly(sz))
+                    await reader.readexactly(2)
+                body = b"".join(chunks)
+            else:
+                body = await reader.readexactly(int(hdrs.get("content-length", "0")))
+            seen.append({"req": req_line, "headers": hdrs, "body": body.decode("utf-8")})
+            if "stream" in req_line:
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: keep-alive\r\n\r\n")
+                await writer.drain()
+                writer.write(b"event: message_start\ndata: {\"a\":1}\n\n")
+                await writer.drain()
+                writer.write(b"event: message_stop\ndata: {}\n\n")
+                await writer.drain()
+            else:
+                out = json.dumps({"ok": True, "echo": body.decode("utf-8")}).encode()
+                writer.write(f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(out)}\r\n\r\n".encode() + out)
+                await writer.drain()
+        finally:
+            writer.close()
+
+    saved = (proxy.MODEL_HOST, proxy.MODEL_UPSTREAM_PORT, proxy.MODEL_UPSTREAM_TLS,
+             proxy.MODEL_ALLOW_PRIVATE, proxy.MODEL_TOKEN)
+    try:
+        async with await asyncio.start_server(upstream_handler, "127.0.0.1", 0) as up:
+            up_port = up.sockets[0].getsockname()[1]
+            proxy.MODEL_HOST = "127.0.0.1"
+            proxy.MODEL_UPSTREAM_PORT = up_port
+            proxy.MODEL_UPSTREAM_TLS = False
+            proxy.MODEL_ALLOW_PRIVATE = True
+            real_tok = "sk-ant-oat01-" + "testtoken1" * 3
+            proxy.MODEL_TOKEN = real_tok
+
+            async with await asyncio.start_server(proxy.handle_model, "127.0.0.1", 0) as srv:
+                port = srv.sockets[0].getsockname()[1]
+
+                # 1. Strips dummy Authorization + x-api-key + Host, injects real Bearer token, preserves query & beta headers
+                body = b'{"model":"claude","messages":[]}'
+                resp = await raw_http(port, (
+                    f"POST /v1/messages?beta=true HTTP/1.1\r\n"
+                    f"Host: egress-model:3129\r\n"
+                    f"Authorization: Bearer factory-proxy-placeholder\r\n"
+                    f"x-api-key: sk-ant-api03-dummy\r\n"
+                    f"anthropic-beta: oauth-2025-04-20\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(body)}\r\n\r\n"
+                ).encode() + body)
+                assert resp.startswith(b"HTTP/1.1 200 OK\r\n") and b"Connection: close\r\n" in resp, resp
+                assert json.loads(resp.split(b"\r\n\r\n", 1)[1])["echo"] == body.decode(), resp
+                req = seen[-1]
+                assert req["req"] == "POST /v1/messages?beta=true HTTP/1.1", req
+                assert req["headers"]["authorization"] == f"Bearer {real_tok}", req
+                assert "x-api-key" not in req["headers"], req
+                assert req["headers"]["host"] == "127.0.0.1", req
+                assert req["headers"]["anthropic-beta"] == "oauth-2025-04-20", req
+                assert req["headers"]["connection"] == "close", req
+
+                # 2. Chunked request body + SSE streaming response (and /v1/messages/count_tokens allowed)
+                chunked = (
+                    b"POST /v1/messages/count_tokens?stream=1 HTTP/1.1\r\n"
+                    b"Host: egress-model:3129\r\n"
+                    b"Transfer-Encoding: chunked\r\n\r\n"
+                    b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+                )
+                resp = await raw_http(port, chunked)
+                assert b"text/event-stream" in resp and b"event: message_start" in resp and b"event: message_stop" in resp, resp
+                assert b"Connection: close" in resp and b"keep-alive" not in resp.lower(), resp
+                assert seen[-1]["body"] == "hello world", seen[-1]
+
+                # 3. Disallowed methods, paths, fragments, and control chars refused with 403
+                for bad in (
+                    b"GET /v1/messages HTTP/1.1\r\nHost: x\r\n\r\n",
+                    b"GET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n",
+                    b"POST /v1/organizations HTTP/1.1\r\nHost: x\r\n\r\n",
+                    b"POST /v1/messages/../models HTTP/1.1\r\nHost: x\r\n\r\n",
+                    b"POST http://api.anthropic.com/v1/messages HTTP/1.1\r\nHost: x\r\n\r\n",
+                    b"POST /v1/messages#frag HTTP/1.1\r\nHost: x\r\n\r\n",
+                    b"POST /v1/messages?a=\x01 HTTP/1.1\r\nHost: x\r\n\r\n",
+                ):
+                    r = await raw_http(port, bad)
+                    assert r.startswith(b"HTTP/1.1 403 Forbidden\r\n"), (bad, r)
+
+                # 4. Smuggled framing (both CL and TE, duplicate CL/TE, framing header in Connection) refused with 400
+                for bad in (
+                    b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n",
+                    b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\n",
+                    b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n",
+                    b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+                    b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nConnection: content-length\r\nContent-Length: 2\r\n\r\n{}",
+                    b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nConnection: transfer-encoding\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+                ):
+                    r = await raw_http(port, bad)
+                    assert r.startswith(b"HTTP/1.1 400 Bad Request\r\n"), (bad, r)
+
+                # 4b. Malformed RFC 9112 chunk sizes (+5, 0x5) aborted without upstream completion
+                before_bad_chunk = len(seen)
+                for bad_sz in (b"+5", b"0x5"):
+                    r = await raw_http(port, (
+                        b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+                        + bad_sz + b"\r\nhello\r\n0\r\n\r\n"
+                    ))
+                    assert not r.startswith(b"HTTP/1.1 200"), (bad_sz, r)
+                assert len(seen) == before_bad_chunk, seen
+
+                # 4c. Early upstream rejection (413) mid-upload is relayed immediately without waiting for full body
+                r = await asyncio.wait_for(raw_http(port, (
+                    b"POST /v1/messages?early413=1 HTTP/1.1\r\n"
+                    b"Host: egress-model:3129\r\n"
+                    b"Content-Length: 10000000\r\n\r\n"
+                    b"partial..."
+                )), 5)
+                assert r.startswith(b"HTTP/1.1 413 Payload Too Large\r\n") and r.endswith(b"too large"), r
+
+                # 5. Missing token returns 503 and never contacts upstream
+                before = len(seen)
+                proxy.MODEL_TOKEN = ""
+                r = await raw_http(port, b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}")
+                assert r.startswith(b"HTTP/1.1 503 Service Unavailable\r\n") and len(seen) == before, (r, seen)
+
+                # 6. Private upstream refused when MODEL_ALLOW_PRIVATE is False (502)
+                proxy.MODEL_TOKEN = real_tok
+                proxy.MODEL_ALLOW_PRIVATE = False
+                r = await raw_http(port, b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}")
+                assert r.startswith(b"HTTP/1.1 502 Bad Gateway\r\n") and len(seen) == before, r
+    finally:
+        (proxy.MODEL_HOST, proxy.MODEL_UPSTREAM_PORT, proxy.MODEL_UPSTREAM_TLS,
+         proxy.MODEL_ALLOW_PRIVATE, proxy.MODEL_TOKEN) = saved
+
+
+def test_the_model_proxy_authenticates_streams_and_enforces_paths():
+    asyncio.run(run_model_proxy_tests())
 
 
 if __name__ == "__main__":

@@ -107,7 +107,8 @@ def host():
     assert build.returncode == 0, build.stdout + build.stderr
     tag = secrets.token_hex(4)
     work, sock, launcher = f"factory-test-work-{tag}", f"factory-test-sock-{tag}", f"factory-test-launcher-{tag}"
-    jobs, inside, apart = f"factory-test-jobs-{tag}", f"factory-test-inside-{tag}", f"factory-test-apart-{tag}"
+    jobs, model, inside, apart = (f"factory-test-jobs-{tag}", f"factory-test-model-{tag}",
+                                  f"factory-test-inside-{tag}", f"factory-test-apart-{tag}")
     bystander, old_db = f"factory-test-bystander-{tag}", f"factory-test-old-db-{tag}"
     mine = f"label=factory.volume={work}"  # this run's launcher's, not another test run's on the same Docker host
     socket_mount = "/var/run/docker.sock:/var/run/docker.sock"
@@ -118,7 +119,7 @@ def host():
     try:
         for v in (work, sock):
             assert docker("volume", "create", v).returncode == 0
-        for net in (jobs, inside, apart):
+        for net in (jobs, model, inside, apart):
             res = docker("network", "create", "--internal", "-o", "com.docker.network.bridge.gateway_mode_ipv4=isolated", net)
             assert res.returncode == 0, res.stderr
         for name, network in ((bystander, "bridge"), (old_db, apart)):
@@ -132,7 +133,8 @@ def host():
 
         res = docker("run", "-d", "--name", launcher, "--network", "none", "--group-add", gid.stdout.strip(),
                      *td.LOCKED, "-v", socket_mount, "-v", f"{sock}:/run/launcher",
-                     "-e", f"FACTORY_JOB_IMAGE={td.IMAGE}", "-e", f"FACTORY_WORK_VOLUME={work}", "-e", f"FACTORY_JOB_NETWORK={jobs}",
+                     "-e", f"FACTORY_JOB_IMAGE={td.IMAGE}", "-e", f"FACTORY_WORK_VOLUME={work}",
+                     "-e", f"FACTORY_JOB_NETWORK={jobs}", "-e", f"FACTORY_MODEL_NETWORK={model}",
                      "-e", "FACTORY_HOME=/vol/factory-home",
                      "-v", f"{work}:/vol:ro", td.IMAGE, "python", "/opt/factory/factory/bin/launcher")
         assert res.returncode == 0, res.stderr
@@ -189,7 +191,7 @@ def host():
         docker("rm", "-f", launcher, bystander, old_db)
         for c in docker("ps", "-aq", "--filter", mine).stdout.split():
             docker("rm", "-f", "-v", c)
-        for net in (*docker("network", "ls", "-q", "--filter", mine).stdout.split(), jobs, inside, apart):
+        for net in (*docker("network", "ls", "-q", "--filter", mine).stdout.split(), jobs, model, inside, apart):
             docker("network", "rm", net)
         for v in (work, sock):
             docker("volume", "rm", "-f", v)

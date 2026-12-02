@@ -140,6 +140,7 @@ def test_a_service_needs_a_plain_name_of_its_own_and_string_values():
              ([{**db, "name": "Db"}], "containers.services[0].name"),
              ([{**db, "name": "db.example.com"}], "containers.services[0].name"),
              ([{**db, "name": "egress-jobs"}], "containers.services[0].name"),
+             ([{**db, "name": "egress-model"}], "containers.services[0].name"),
              ([{**db, "name": "dev-server"}], "containers.services[0].name"),
              ([{**db, "name": "localhost"}], "containers.services[0].name"),
              ([db, db], "containers.services[1].name"),
