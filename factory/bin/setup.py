@@ -71,7 +71,8 @@ def detect(repo):
         package = json.loads((repo / "package.json").read_text(encoding="utf-8")) if (repo / "package.json").exists() else {}
     except ValueError:
         package = {}
-    test = ((package.get("scripts") if isinstance(package, dict) else None) or {}).get("test")
+    scripts = package.get("scripts") if isinstance(package, dict) else None
+    test = scripts.get("test") if isinstance(scripts, dict) else None
     if isinstance(test, str) and "no test specified" not in test:  # npm init's placeholder only fails
         if (repo / "pnpm-lock.yaml").exists():
             return {"kind": "corepack", "setup": "pnpm install --frozen-lockfile", "checks": "pnpm test"}
@@ -269,11 +270,14 @@ def ci_runs(repo, base, last=5):
     (even when they also fire on same-repo PR branches), path-filtered jobs and since-removed jobs are
     excluded so nothing that fails to report on a PR becomes required. None when unreadable."""
     merged = gh_json(repo, "pr", "list", "--state", "merged", "--base", base, "--limit", str(last), "--json", "headRefOid")
-    if merged is None:
+    if not isinstance(merged, list):
         return None
     common = None
     for pr in merged[:last]:
-        ran = actions_runs(repo, pr["headRefOid"])
+        sha = pr.get("headRefOid") if isinstance(pr, dict) else None
+        if not isinstance(sha, str) or not sha:
+            return None
+        ran = actions_runs(repo, sha)
         if ran is None:
             return None
         common = ran if common is None else {n: a for n, a in common.items() if n in ran}
@@ -413,7 +417,10 @@ def add_to_pr(repo, conf, config, say, path, text):
     its PR is open. A file the base branch already has is never overwritten. The clone gets no branch, so an
     interrupted run leaves nothing that blocks the next one."""
     base = config["base_branch"]
-    git(repo, "fetch", "-q", "--prune", "origin")  # a merged and deleted onboarding branch is started afresh
+    fetched = git(repo, "fetch", "-q", "--prune", "origin")  # a merged and deleted onboarding branch is started afresh
+    if fetched.returncode != 0:
+        say(f"  could not fetch origin: {fetched.stderr.strip()}")
+        return False
     if git(repo, "cat-file", "-e", f"refs/remotes/origin/{base}:{path}").returncode == 0:
         say(f"  {path} is already on {base}: left as it is")
         return False
@@ -432,11 +439,20 @@ def add_to_pr(repo, conf, config, say, path, text):
             say(f"  could not make a worktree: {made.stderr.strip()}")
             return False
         try:
-            if (tree / path).exists():
+            cur, dest = tree, tree / path
+            for part in Path(path).parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    say(f"  refusing to write {path}: {cur.relative_to(tree)} is a symlink")
+                    return False
+            if dest.exists():
                 say(f"  {path} is already on {BRANCH}")
             else:
-                (tree / path).parent.mkdir(parents=True, exist_ok=True)
-                (tree / path).write_text(text, encoding="utf-8", newline="\n")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if not dest.parent.resolve().is_relative_to(tree.resolve()):
+                    say(f"  refusing to write {path}: path escapes worktree")
+                    return False
+                dest.write_text(text, encoding="utf-8", newline="\n")
                 who = [] if git(tree, "config", "user.email").stdout.strip() else \
                     ["-c", "user.name=HyperSoftwareFactory", "-c", "user.email=factory@localhost"]
                 git(tree, "add", path)
@@ -486,7 +502,7 @@ def fix(id, repo, conf, config, say=print, edit=None):
         if not call(repo, conf, say, ["api", path, "-X", "PUT", "--input", "-"], data=body, page="/branches"):
             return False
         if ((current or {}).get("required_signatures") or {}).get("enabled"):  # its own endpoint: keep it on
-            call(repo, conf, say, ["api", f"{path}/required_signatures", "-X", "POST"])
+            return call(repo, conf, say, ["api", f"{path}/required_signatures", "-X", "POST"])
         return True
     if id == "labels":
         made = True

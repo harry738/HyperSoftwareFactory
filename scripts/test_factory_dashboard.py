@@ -162,8 +162,10 @@ with tempfile.TemporaryDirectory() as tmp:
     assert post("/gamma/fix", Host="evil.example", Origin="http://evil.example")[0] == 403, "a rebound name sent a fix"
     assert post("/gamma/fix", **{"Content-Type": "text/plain"})[0] == 415, "a form or no-cors fetch sent a fix"
     assert post("/gamma/fix", **{"Content-Type": "application/x-www-form-urlencoded"})[0] == 415
-    for bad in (b'{"id": "--all"}', b'{"id": ["x"]}', b"not json", b"[]", b'{"id": "a b"}'):
+    for bad in (b'{"id": "--all"}', b'{"id": ["x"]}', b"not json", b"[]", b'{"id": "a b"}', b""):
         assert post("/gamma/fix", bad)[0] == 400, bad
+    assert post("/gamma/fix", b'{"id": "' + b"a" * 5000 + b'"}')[0] == 413, "oversized POST body accepted"
+    assert post("/gamma/fix", b'{"id": "auto-delete"}', **{"Content-Length": "-1"})[0] == 400, "negative Content-Length accepted"
     assert post("/nope/fix")[0] == 404 and post("/alpha/fix")[0] == 404, "a registry-only project has no setup"
     assert len((tmp / "check-calls.txt").read_text().splitlines()) == 3, "the refused requests ran nothing"
     try:

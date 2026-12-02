@@ -272,9 +272,19 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_error(404)
         if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
             return self.send_error(415)
+        lengths = self.headers.get_all("Content-Length") or []
+        if len(lengths) != 1 or not lengths[0].strip().isdigit():
+            return self.send_error(400)
+        length = int(lengths[0].strip())
+        if length < 1 or length > 4096:
+            return self.send_error(413 if length > 4096 else 400)
         try:
-            row = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 4096)) or b"{}").get("id")
-        except (ValueError, AttributeError):
+            body = self.rfile.read(length)
+            if len(body) != length:
+                return self.send_error(400)
+            parsed = json.loads(body)
+            row = parsed.get("id") if isinstance(parsed, dict) else None
+        except ValueError:
             row = None
         if not isinstance(row, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", row):
             return self.send_error(400)

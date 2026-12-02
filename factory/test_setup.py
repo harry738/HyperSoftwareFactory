@@ -227,6 +227,53 @@ def test_ci_runs_excludes_push_only_workflows_on_same_repo_prs():
     with patch.object(setup, "gh_json", side_effect=failing_runs_gh_json):
         assert setup.ci_runs(repo, "main") is None
 
+    # Malformed merged PR payloads (non-list, missing headRefOid) -> returns None without raising.
+    for bad_merged in ({"error": "bad"}, [{}], [{"headRefOid": 123}], ["not-a-dict"]):
+        with patch.object(setup, "gh_json", return_value=bad_merged):
+            assert setup.ci_runs(repo, "main") is None, bad_merged
+
+
+def test_detect_handles_non_object_scripts_and_add_to_pr_stops_on_fetch_failure():
+    # Non-object scripts in package.json must not crash detection before falling through to go.mod.
+    with tempfile.TemporaryDirectory(prefix="setup-bad-scripts-") as d:
+        repo = Path(d)
+        (repo / "package.json").write_text(json.dumps({"scripts": "legacy"}), encoding="utf-8")
+        (repo / "go.mod").write_text("module example.test/demo\n", encoding="utf-8")
+        assert setup.detect(repo) == {"kind": "go", "setup": None, "checks": "go test ./..."}
+
+    # Failed git fetch in add_to_pr stops immediately without touching the remote branch.
+    with tempfile.TemporaryDirectory(prefix="setup-fetch-fail-") as d:
+        tmp = Path(d)
+        bare, clone, existing_sha = make_repo_with_onboarding_branch(tmp)
+        conf = tmp / "conf"
+        conf.mkdir()
+        said = []
+        failed = subprocess.CompletedProcess(["git"], 128, "", "fatal: could not read from remote")
+        with patch.object(setup, "git", return_value=failed):
+            ok = setup.add_to_pr(clone, conf, {"base_branch": "main"}, said.append, "CONTEXT.md", "# demo\n")
+        assert ok is False and any("could not fetch origin" in line for line in said), said
+        after_sha = subprocess.run(["git", "--git-dir", str(bare), "rev-parse", f"refs/heads/{setup.BRANCH}"],
+                                   capture_output=True, text=True, check=True).stdout.strip()
+        assert after_sha == existing_sha
+
+
+def test_protection_fix_returns_false_when_required_signatures_post_fails():
+    with tempfile.TemporaryDirectory(prefix="setup-req-sig-") as d:
+        conf = Path(d) / "demo"
+        conf.mkdir()
+        current = {"required_signatures": {"enabled": True}}
+        calls = []
+
+        def fake_call(_repo, _conf, _say, args, data=None, page=""):
+            calls.append(args)
+            return "/required_signatures" not in args[1]
+
+        with patch.object(setup, "read_protection", return_value=("set", current)), \
+             patch.object(setup, "ci_runs", return_value=[]), \
+             patch.object(setup, "call", side_effect=fake_call):
+            ok = setup.fix("protection", Path(d), conf, {"base_branch": "main"}, say=lambda _: None)
+        assert ok is False and len(calls) == 2, (ok, calls)
+
 
 if __name__ == "__main__":
     for name, fn in list(globals().items()):

@@ -246,8 +246,7 @@ def test_settings_fix_does_not_reopen_or_leak_after_close():
     projects = json.loads((site / "projects.json").read_text(encoding="utf-8"))
     beta = {**projects[0], "slug": "beta", "name": "Beta"}
     (site / "projects.json").write_text(json.dumps([projects[0], beta]), encoding="utf-8")
-    (site / "beta").mkdir()
-    shutil.copyfile(site / "alpha" / "jobs.json", site / "beta" / "jobs.json")
+    (site / "beta" / "jobs").mkdir(parents=True)
     row = {"id": "auto-delete", "ok": False, "what": "head branches deleted on merge", "fix": "turn it on",
            "change": "PATCH repos/{owner}/{repo} delete_branch_on_merge=true"}
     alpha_settings = json.loads((site / "alpha" / "settings.json").read_text(encoding="utf-8"))
@@ -299,7 +298,7 @@ def test_settings_fix_does_not_reopen_or_leak_after_close():
             page.click("#s-body .s-fix")
             assert posted.wait(timeout=5)
             page.click("#s-drawer .close")
-            page.click("#projects button:has-text('Beta')")
+            page.select_option("#project", "beta")
             page.click("#settings")
             page.wait_for_selector("#s-body .s-note")
             release.set()
