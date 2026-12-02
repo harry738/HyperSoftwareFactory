@@ -18,7 +18,8 @@ The project list is read at startup; restart after adding one.
 
 /<slug>/settings.json is a central project's settings, read-only: its config.json with
 secrets hidden, the readiness checklist from `factory check <project> --json`, and
-today's spend (UTC) against its daily budget. POST /<slug>/fix {"id": ...} is the one
+today's spend (UTC) against its daily budget. (Readiness's one write, a no-op PATCH
+of the queue label, proves the token can write issues.) POST /<slug>/fix {"id": ...} is the one
 write: the Settings page's Fix button runs `factory setup <project> --fix <id>` after the
 operator confirms the change it shows.
 
