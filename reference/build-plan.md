@@ -26,7 +26,7 @@ The rest of this file is the delivery roadmap. This section is the product roadm
 
 1. **A self-maintaining roadmap per project.** Status and evidence come from facts (GitHub, CI, job records); new signals are triaged, ranked and sliced into issues inside explicit caps.
 2. **Proof-carrying, cross-lab delivery.** Deterministic gates, unseen holdouts, mutation checks, ephemeral previews and cross-lab reviewers leave commit-bound signed evidence on every PR. No lab grades its own homework.
-3. **A zero-trust local environment.** Every untrusted stage runs in an isolated container on local Docker Desktop with egress allowlists and minimal or zero credentials inside job containers; code and secrets stay on the operator's machine.
+3. **A zero-trust local environment.** Every untrusted stage executes in an isolated container on local Docker Desktop with egress allowlists and minimal or zero credentials inside job containers; execution and secrets stay on the operator's machine (only pushed git branches go to GitHub, and stage prompts/diffs go to allowlisted model providers).
 4. **Tighten-only governance.** Central limits apply to every project; a project can tighten them, never loosen them. The operator sets direction and ceilings, and the factory stops itself when metrics degrade.
 
 **Lead claim.** Autonomy under control: rigorous planning, cross-lab proof-carrying verification, and deterministic governance.
@@ -177,12 +177,9 @@ Status values: `planned`, `proposed`, `in progress`, `blocked`, `implemented`, `
 
 ---
 
-## Priority snapshot
+## Priority backlog & snapshot
 
-This table is the published snapshot zone checked by `factory roadmap sync` (mismatch 7). Once the pilot `roadmap.json` switches to `RM-NNN` IDs, `factory roadmap view --table` regenerates the rows between the markers.
-
-<!-- roadmap snapshot: start -->
-Snapshot of 2026-12-02 (v7.0 proposed; pending pilot `roadmap.json` migration to `RM-NNN` IDs).
+Detailed delivery notes for the active and upcoming milestones across Phases 1–5 (maintained by hand alongside PRs that change the facts):
 
 | ID | Phase | Status | Evidence | Work item | Acceptance / notes |
 |---|---|---|---|---|---|
@@ -195,7 +192,7 @@ Snapshot of 2026-12-02 (v7.0 proposed; pending pilot `roadmap.json` migration to
 | RM-007 (R1.7) | P1 | in progress | stand-in tested (first slice) | PR policy (`pr.rules`) | `notify` and `label` on `draft`/`factory` done in `factory/bin/policy`. Remaining: `rerun`, `update`, `round`, `merge`, `stop-line` and CI conditions (`RM-003`). |
 | RM-008 (R1.8) | P1 | in progress | stand-in tested (cross-PR slice) | Stop the line | Cross-PR slice done (3+ PRs failing same check stops CI rounds, recorded in `stopped-checks.json`). Remaining: red base-branch slice and `RM-007` `stop-line` link. |
 | RM-009 (R1.9) | P1 | in progress | stand-in tested (base re-check before merge) | One PR at a time (serial merging) | `job merge` re-checks base and always-stop rules after CI (max 3 sync cycles). Remaining: merge lock, `RM-007` ordering, non-conflicting PR re-check. |
-| RM-023 (RA-1) | P1 | in progress | stand-in tested | Roadmap autopilot: format, validator and status sync | `factory roadmap check|sync|view`, `roadmap.runs.jsonl` and snapshot check built; 20 consecutive clean dry-run runs remaining. |
+| RM-023 (RA-1) | P1 | in progress | stand-in tested | Roadmap autopilot: format, validator and status sync | `factory roadmap check`, `sync`, `view`, `roadmap.runs.jsonl` and snapshot check built; 20 consecutive clean dry-run runs remaining. |
 | RM-086 | P1 | in progress | documented | Zero-Credential Authenticating Egress Proxy | Empirically validated offline against `claude -p` (zero calls outside `ANTHROPIC_BASE_URL`, eliminates nested bubblewrap/`apparmor=unconfined`/`systempaths=unconfined`/custom seccomp, closes credential-exposure gap); agent-only reverse proxy restricted to `/v1/messages` & `/v1/messages/count_tokens`; one live `api.anthropic.com` smoke test pending. |
 | RM-087 | P2 | proposed | — | CLI Harness Adapter & Contract (`claude`, `codex`, `gemini`) | Thin stdlib-only adapter unifying flat-rate subscription CLIs behind versioned contract at $0 incremental API spend. |
 | RM-074 (F9) | P2 | planned | — | Quota-aware & grade-based model router | Routes easy/medium/hard tasks across `claude`/`codex`/`gemini` while tracking subscription quota headroom. |
@@ -223,6 +220,16 @@ Snapshot of 2026-12-02 (v7.0 proposed; pending pilot `roadmap.json` migration to
 | RM-021 (R6.1) | P5 | planned | — | Governed autonomy & FullAuto (`RM-058`–`RM-064`) | Operator opt-in only, after per-project L3/L4 evidence gates; always-stop rules never bypassed. |
 | RM-020 (R5.3) | P5 | planned | documented | Paid multi-provider API layer | OpenRouter / LiteLLM / direct APIs per `reference/llm-provider-integration.md` for pay-per-token and open-standard adopters. |
 | RM-099 | P5 | proposed | — | Open Standard Contracts & Pluggable Assurance Packs (`RM-076`) | Publishes the 5 versioned contracts, reference Assurance Packs and thin plugin distribution. |
+
+### Published roadmap snapshot
+
+Reserved exclusively for the machine-generated seven-column table printed by `factory roadmap <project> view --table` and verified by `factory roadmap <project> sync` (mismatch 7, see [reference/roadmap.md](roadmap.md#publishing-a-snapshot)). Do not hand-edit between the markers; once the pilot `roadmap.json` enables `"snapshot": "reference/build-plan.md"` and migrates to `RM-NNN` IDs, replace the lines between the markers with a date line, a blank line and `view --table` output.
+
+<!-- roadmap snapshot: start -->
+Snapshot pending first `factory roadmap <project> view --table` publish.
+
+| Rank | ID | Title | Stage | Status | Evidence | Ready |
+|---|---|---|---|---|---|---|
 <!-- roadmap snapshot: end -->
 
 ---
@@ -424,7 +431,7 @@ Each project maintains its own roadmap in `$FACTORY_HOME/projects/<project>/road
 | Project roadmap items, computed rank, status, evidence | `$FACTORY_HOME/projects/<project>/roadmap.json` (authored) and `roadmap.status.json` (computed by `factory roadmap sync`, never hand-edited) |
 | Work packages, acceptance criteria, issue/PR state | GitHub issues and PRs |
 | Execution, budgets, stage state, SHA, evidence bundle | Job records, `events.jsonl` and `evidence-bundle.json` in `$FACTORY_HOME`; GitHub CI |
-| README, this file's Priority snapshot, dashboard roadmap page | Generated views and dated snapshots checked by mismatch 7 |
+| README, this file's Published roadmap snapshot, dashboard roadmap page | Generated views and dated snapshots checked by mismatch 7 |
 
 ### The loop & switch-on bar
 1. **Sync (script)** computes status/evidence from GitHub + job records on every run.
