@@ -38,6 +38,6 @@ The five-phase `RM-NNN` roadmap in the build plan governs delivery priority. Unt
 ## Not building
 
 - Steering a run while it is in progress. Feedback goes in between rounds.
-- A paid API / multi-provider gateway before Phase 5 (`RM-020`). Claude Code is the only engine in Phase 1; Phase 2 adds a thin CLI Harness Adapter (`RM-087`) for cross-lab verification across flat-rate subscriptions (`claude`, `codex`, `gemini`), and Phase 3 adds `cursor-agent` overflow (`RM-092`).
+- A paid API / multi-provider gateway before Phase 5 (`RM-020`). Claude Code is the only engine in Phase 1; Phase 2 adds a thin CLI Harness Adapter (`RM-088`) for cross-lab verification across flat-rate subscriptions (`claude`, `codex`, `gemini`), and Phase 3 adds `cursor-agent` overflow (`RM-093`).
 - Multi-tenant SaaS hosting, a merge queue, a webhook server, a mobile app.
-- Unstructured parallel builders editing overlapping files inside one spec (Phase 3 uses contract-first parallel DAG workstreams with disjoint file ownership, `RM-091`), Prometheus metrics, microVM isolation. Each waits for evidence that it is needed.
+- Unstructured parallel builders editing overlapping files inside one spec (Phase 3 uses contract-first parallel DAG workstreams with disjoint file ownership, `RM-092`), Prometheus metrics, microVM isolation. Each waits for evidence that it is needed.

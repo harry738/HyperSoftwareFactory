@@ -3,5 +3,7 @@
 !.claude/agents
 !deploy/proxy.py
 !deploy/verify.py
+!deploy/managed-settings.json
+!deploy/job-seccomp.json
 factory/jobs
 **/__pycache__

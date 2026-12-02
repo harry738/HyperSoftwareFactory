@@ -5,6 +5,7 @@ Run from anywhere: python factory/test_runner.py
 Reuses the stand-ins for gh and claude from test_run.py, without editing it. Needs git and bash.
 """
 
+import ast
 import json
 import os
 import subprocess
@@ -16,6 +17,8 @@ from pathlib import Path
 import test_run as t
 
 BIN = t.BIN
+sys.path.insert(0, str(BIN))
+import proc  # noqa: E402
 RECORDS = t.TMP / "run-commands"
 HOOK = t.TMP / "hook"
 # Loaded by every Python process started with HOOK on PYTHONPATH, before its script runs: the engine scripts
@@ -168,6 +171,50 @@ def test_a_failing_isolation_check_stops_the_run_before_any_stage():
         made = [j for j in t.JOBS.glob("*/job.json") if json.loads(j.read_text())["issue"] == 3]
         assert len(made) == 1 and json.loads(made[0].read_text())["stage"] == "intake", made
         assert not (made[0].parent / "intake.md").exists()
+    finally:
+        (t.HOME / "config.json").unlink()
+        t.gh_state(lambda s: s["issues"][2].update(labels=[]))
+
+
+# A passing isolation check that reports the accepted gap: the run records the notes and goes on to the job's stages.
+NOTED_CHECK = FAILING_CHECK.replace(
+    """print('FAIL  no Docker socket'); raise SystemExit(1)""",
+    """print('ok    no Docker socket'); print('-- reported, not checked'); """
+    """print('note  the login is readable from the Claude Code process: yes, the accepted gap')""").replace(
+    "    if role == \"agent\" and proc.runner() == \"docker\":\n",
+    "    if role == \"agent\" and \"verify.py\" not in str(cmd):  # a stage: record its command, and fail it\n"
+    "        open(%r, 'a').write(repr(cmd) + '\\n')\n"
+    "        return subprocess.Popen([sys.executable, '-c', 'raise SystemExit(1)'], **kwargs)\n"
+    "    if role == \"agent\" and proc.runner() == \"docker\":\n" % (t.TMP / "noted-stages.txt").as_posix())
+
+
+def test_the_run_records_what_the_isolation_check_reports_and_goes_on():
+    hook = t.TMP / "hook-noted-check"
+    hook.mkdir()
+    (hook / "sitecustomize.py").write_text(NOTED_CHECK)
+    t.label(3)
+    (t.HOME / "config.json").write_text('{"runner": "docker"}')
+    try:
+        res = t.factory("run", "demo", PYTHONPATH=str(hook), FACTORY_LAUNCHER=str(t.TMP / "no-such.sock"))
+        out = res.stdout + res.stderr
+        assert "passed its checks" in out, out
+        assert "isolation: note: the login is readable from the Claude Code process: yes, the accepted gap" in out, out
+        made = [j for j in t.JOBS.glob("*/job.json") if json.loads(j.read_text())["issue"] == 3]
+        assert len(made) == 1, made
+        record = (made[0].parent / "isolation.md").read_text()
+        assert "- the login is readable from the Claude Code process: yes, the accepted gap" in record, record
+        inputs = t.HOME / "work" / "demo" / "runs" / made[0].parent.name / "intake" / "in"
+        assert inputs.is_dir() and not (inputs / "isolation.md").exists(), "an engine record, never a stage's input"
+        # A stage loads the project's settings, whose env block the branch under build can edit: --settings
+        # outranks it, so the scrub is pinned there as well as in the launcher's environment and the managed settings.
+        stages = [ast.literal_eval(line) for line in (t.TMP / "noted-stages.txt").read_text().splitlines()]
+        assert stages and all(c[c.index("--setting-sources") + 1] == "project" for c in stages), stages
+        for c in stages:
+            pinned = json.loads(c[c.index("--settings") + 1])["env"]
+            assert pinned["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] == "1" and "BASH_MAX_TIMEOUT_MS" in pinned, pinned
+            # So is where the login goes: the model endpoint, the proxy and the TLS checks.
+            assert all(pinned.get(k) == v for k, v in proc.LOGIN_ROUTE.items()), pinned
+            assert pinned["ANTHROPIC_BASE_URL"] == "https://api.anthropic.com" and pinned["NODE_TLS_REJECT_UNAUTHORIZED"] == "1"
     finally:
         (t.HOME / "config.json").unlink()
         t.gh_state(lambda s: s["issues"][2].update(labels=[]))

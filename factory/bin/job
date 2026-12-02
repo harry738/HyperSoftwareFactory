@@ -941,11 +941,13 @@ def remove_worktree(job):
 
 def port(job, offset):
     """offset 0: the builder's port; 1: the reviewers' shared dev server."""
-    return CONFIG["ports"]["base"] + CONFIG["ports"]["step"] * int(job["id"][:3]) + offset
+    return proc.port(CONFIG, job["id"], offset)
 
 
 def start_dev_server(job, wait_seconds=180):
     if not ({"ux", "ui"} & set(reviewers(job)) and CONFIG.get("dev_server")):
+        return
+    if DOCKER:  # the launcher starts it in a job container that the page reviewers share
         return
     p = port(job, 1)
     if not proc.listening(p):

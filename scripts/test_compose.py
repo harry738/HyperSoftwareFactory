@@ -58,6 +58,16 @@ def test_control_starts_before_the_launcher_so_the_home_volume_holds_factory_hom
     assert "launcher" not in depends("control"), depends("control")
 
 
+def test_control_does_not_get_the_job_containers_managed_settings():
+    # The image's managed settings force Claude Code's sandbox, which cannot start under control's seccomp profile:
+    # in local mode every agent stage would fail. control hides them behind an empty folder nobody can write to; the
+    # launcher's job containers keep them.
+    tmpfs = SERVICES["control"].get("tmpfs", [])
+    assert "/etc/claude-code:mode=0755" in tmpfs, tmpfs
+    for name in ("launcher", "egress", "egress-jobs"):
+        assert not [t for t in SERVICES[name].get("tmpfs", []) if t.startswith("/etc/claude-code")], name
+
+
 def test_job_containers_mount_the_work_volume_by_its_fixed_name():
     env = dict(e.split("=", 1) for e in SERVICES["launcher"]["environment"])
     assert COMPOSE["volumes"]["work"]["name"] == env["FACTORY_WORK_VOLUME"], (COMPOSE["volumes"], env)
