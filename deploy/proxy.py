@@ -264,11 +264,43 @@ async def handle_model(reader, writer):
         ]
         upstream.write(("\r\n".join(out_head) + "\r\n\r\n").encode("latin1"))
         await upstream.drain()
-        if chunked:
-            await forward_chunked(reader, upstream)
-        elif content_length:
-            await forward_length(reader, upstream, content_length)
-        await forward_response(up_reader, writer)
+        async def send_body():
+            if chunked:
+                await forward_chunked(reader, upstream)
+            elif content_length:
+                await forward_length(reader, upstream, content_length)
+
+        upload = asyncio.create_task(send_body())
+        response = asyncio.create_task(forward_response(up_reader, writer))
+        try:
+            done, _ = await asyncio.wait({upload, response}, return_when=asyncio.FIRST_COMPLETED)
+            if response in done:
+                if not upload.done():
+                    upload.cancel()
+                    try:
+                        await upload
+                    except (asyncio.CancelledError, OSError, ValueError, EOFError, asyncio.TimeoutError):
+                        pass
+                response.result()
+            else:
+                try:
+                    upload.result()
+                except OSError:
+                    # Upstream may have closed write-side after sending an early error response; relay if readable.
+                    await response
+                except BaseException:
+                    response.cancel()
+                    try:
+                        await response
+                    except (asyncio.CancelledError, OSError, ValueError, EOFError, asyncio.TimeoutError):
+                        pass
+                    raise
+                else:
+                    await response
+        finally:
+            for task in (upload, response):
+                if not task.done():
+                    task.cancel()
     except (OSError, ValueError, EOFError, asyncio.TimeoutError, asyncio.LimitOverrunError):
         pass
     finally:

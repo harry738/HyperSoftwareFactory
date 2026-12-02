@@ -116,6 +116,11 @@ async def run_model_proxy_tests():
             for line in lines[1:]:
                 k, v = line.decode("latin1").split(":", 1)
                 hdrs[k.lower().strip()] = v.strip()
+            if "early413" in req_line:
+                err = b"too large"
+                writer.write(f"HTTP/1.1 413 Payload Too Large\r\nContent-Length: {len(err)}\r\nConnection: close\r\n\r\n".encode() + err)
+                await writer.drain()
+                return
             if hdrs.get("transfer-encoding", "").lower() == "chunked":
                 chunks = []
                 while True:
@@ -225,6 +230,15 @@ async def run_model_proxy_tests():
                     ))
                     assert not r.startswith(b"HTTP/1.1 200"), (bad_sz, r)
                 assert len(seen) == before_bad_chunk, seen
+
+                # 4c. Early upstream rejection (413) mid-upload is relayed immediately without waiting for full body
+                r = await asyncio.wait_for(raw_http(port, (
+                    b"POST /v1/messages?early413=1 HTTP/1.1\r\n"
+                    b"Host: egress-model:3129\r\n"
+                    b"Content-Length: 10000000\r\n\r\n"
+                    b"partial..."
+                )), 5)
+                assert r.startswith(b"HTTP/1.1 413 Payload Too Large\r\n") and r.endswith(b"too large"), r
 
                 # 5. Missing token returns 503 and never contacts upstream
                 before = len(seen)
