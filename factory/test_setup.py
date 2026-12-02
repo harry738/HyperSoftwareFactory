@@ -275,6 +275,30 @@ def test_protection_fix_returns_false_when_required_signatures_post_fails():
         assert ok is False and len(calls) == 2, (ok, calls)
 
 
+def test_write_row_patches_the_queue_label_with_its_own_values():
+    label = {"name": "factory", "color": "0e8a16", "description": "queued for the factory"}
+    for patch_result, ok, fix in (
+        ((True, "{}", ""), True, ""),
+        ((False, "", "gh: Resource not accessible by personal access token (HTTP 403)"), False, "Only select repositories"),
+    ):
+        calls = []
+
+        def fake_gh(_repo, *args, data=None):
+            calls.append((args, data))
+            return patch_result
+
+        with patch.object(setup, "gh_json", return_value=label), patch.object(setup, "gh", side_effect=fake_gh):
+            row = setup.write_row(Path("."), "factory")
+        assert row["id"] == "token-write" and row["ok"] is ok and fix in row["fix"], row
+        assert calls == [(("api", "repos/{owner}/{repo}/labels/factory", "-X", "PATCH", "--input", "-"),
+                          json.dumps({"color": "0e8a16", "description": "queued for the factory"}))], calls
+
+    # No label yet: nothing to write to, so no write is tried.
+    with patch.object(setup, "gh_json", return_value=None),          patch.object(setup, "gh", side_effect=AssertionError("no write without the label")):
+        row = setup.write_row(Path("."), "factory")
+    assert row["ok"] is False and "until the factory's labels exist" in row["fix"], row
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

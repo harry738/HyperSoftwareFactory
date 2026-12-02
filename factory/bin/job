@@ -539,7 +539,10 @@ def post_evidence(job):
 
 def file_follow_ups(job):
     """E4.4: the reviewers' non-blocking notes become one issue, without the queue label. Notes from
-    rounds after it was filed (feedback sent the job back) go on that issue as a comment."""
+    rounds after it was filed (feedback sent the job back) go on that issue as a comment. A job made from a
+    follow-up issue files none: its notes stay in its reviews and the PR's evidence, not a chain of issues."""
+    if job["title"].startswith("Follow-ups from #"):
+        return
     try:
         notes, done = {}, job.get("followup_round", 0)
         for r in reviewers(job):

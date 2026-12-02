@@ -1,10 +1,10 @@
 """The onboarding wizard: the readiness rows that can be fixed, and their fixes.
 
 `factory setup <project>` asks before each fix; `factory setup <project> --fix <id>` applies one (the
-dashboard's Fix button runs that after the operator confirms). Reading is done by `rows()`; only `fix()`
-writes. Settings fixes use whichever login gh has. A setting this login cannot read is not changed: the
-row says to run the wizard under an admin login, because a change built on a setting nobody read could
-loosen it. No token is asked for or printed.
+dashboard's Fix button runs that after the operator confirms). Reading is done by `rows()`, whose one write
+changes nothing; only `fix()` changes anything. Settings fixes use whichever login gh has. A setting this
+login cannot read is not changed: the row says to run the wizard under an admin login, because a change
+built on a setting nobody read could loosen it. No token is asked for or printed.
 """
 
 import json
@@ -326,9 +326,28 @@ def token_row(repo):
             + f"a classic token reaches every repo the account can: give the factory a fine-grained token with {NEED}"}
 
 
+def write_row(repo, queue):
+    """Whether the token can write issues, by PATCHing the queue label with its own color and description:
+    a write that changes nothing. A token limited to public repositories reads everything and writes nothing."""
+    path = f"repos/{{owner}}/{{repo}}/labels/{quote(queue, safe='')}"
+    label = gh_json(repo, "api", path)
+    row = {"id": "token-write", "ok": False, "what": "token can write issues"}
+    if not isinstance(label, dict):
+        return {**row, "fix": "cannot check until the factory's labels exist"}
+    ok, _, err = gh(repo, "api", path, "-X", "PATCH", "--input", "-",
+                    data=json.dumps({k: label[k] for k in ("color", "description") if k in label}))
+    if ok:
+        return {**row, "ok": True, "fix": ""}
+    refused = any(s in err for s in ("HTTP 403", "Resource not accessible"))
+    return {**row, "fix": 'give the token Issues and Pull requests: Read and write on this repo, and set Repository access '
+            'to "Only select repositories" (Public repositories is read-only)' if refused
+            else (err.strip().splitlines() or ["gh failed"])[-1]}
+
+
 def rows(repo, conf, config, labels_missing):
     """The wizard's own rows, as {"id", "ok", "what", "fix", "change"}. change is the exact change a fix
-    makes, or "" when there is none. Reads only. labels_missing: the missing label names, or None if unknown."""
+    makes, or "" when there is none. Reads only, but for one no-op write: write_row PATCHes the queue label with
+    its own values. labels_missing: the missing label names, or None if unknown."""
     base, name = config["base_branch"], conf.name
     info = gh_json(repo, "api", "repos/{owner}/{repo}") or {}
     found = detect(repo)
@@ -364,6 +383,7 @@ def rows(repo, conf, config, labels_missing):
     row("labels", labels_missing == [], "the factory's labels exist",
         (f"missing {', '.join(labels_missing)}" if labels_missing else "gh cannot list them")
         + "; give the token Issues: read and write", "create the missing labels" if labels_missing else "")
+    out.append({**write_row(repo, config["labels"]["queue"]), "change": ""})
     template = (Path(__file__).resolve().parent.parent / "checks.sh").read_text(encoding="utf-8")
     checks = command_in(conf / "checks.sh") or (found and found["checks"])
     row("checks-sh", (conf / "checks.sh").read_text(encoding="utf-8", errors="replace") != template, "checks.sh written",
