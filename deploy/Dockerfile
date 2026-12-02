@@ -61,8 +61,8 @@ RUN chmod -R u=rwX,go=rX /opt/factory \
  && chmod a+x /opt/factory/factory/bin/* \
  && ln -s /opt/factory/factory/bin/factory /usr/local/bin/factory
 
-# Claude Code's managed settings: pin ANTHROPIC_BASE_URL to egress-model, disable project hooks, and deny
-# credentials files. Root-owned: the factory user cannot change them.
+# Claude Code's managed settings: disable project hooks, disable bypass-permissions mode, and deny
+# credential files. Root-owned: the factory user cannot change them.
 RUN install -D -o root -g root -m 0644 /opt/factory/deploy/managed-settings.json /etc/claude-code/managed-settings.json
 
 ENV FACTORY_HOME=/home/factory/factory-home \

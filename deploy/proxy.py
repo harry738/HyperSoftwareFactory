@@ -97,8 +97,8 @@ def refuse(writer, status):
 
 
 def model_path_allowed(target):
-    """True only for plain origin-form paths on MODEL_PATHS (optional query string preserved)."""
-    if not target.startswith("/") or any(c in target for c in ("\r", "\n", "\x00", "\\")):
+    """True only for plain ASCII origin-form paths on MODEL_PATHS (optional query string preserved)."""
+    if not target.startswith("/") or any(ord(c) <= 0x20 or ord(c) >= 0x7F or c in ("\\", "#") for c in target):
         return False
     path = target.partition("?")[0]
     if ".." in path.split("/"):
@@ -124,19 +124,19 @@ def parse_model_headers(raw_lines):
             raise ValueError("invalid header")
         low = name.lower()
         if low == "connection":
-            hop.update(part.strip().lower() for part in val.split(",") if part.strip())
+            tokens = {part.strip().lower() for part in val.split(",") if part.strip()}
+            if tokens & {"content-length", "transfer-encoding"}:
+                raise ValueError("framing header listed in connection")
+            hop.update(tokens)
         elif low == "expect" and val.lower() == "100-continue":
             expect_continue = True
         elif low == "content-length":
-            if not val.isdigit():
-                raise ValueError("invalid content-length")
-            parsed = int(val)
-            if content_length is not None and content_length != parsed:
-                raise ValueError("conflicting content-length")
-            content_length = parsed
+            if content_length is not None or not val.isdigit():
+                raise ValueError("invalid or duplicate content-length")
+            content_length = int(val)
         elif low == "transfer-encoding":
-            if val.lower() != "chunked":
-                raise ValueError("unsupported transfer-encoding")
+            if chunked or val.lower() != "chunked":
+                raise ValueError("unsupported or duplicate transfer-encoding")
             chunked = True
         headers.append((name, val))
     if chunked and content_length is not None:
@@ -162,9 +162,9 @@ async def forward_chunked(reader, upstream):
         if not line.endswith(b"\r\n"):
             raise ValueError("bad chunk header")
         size_hex = line[:-2].split(b";", 1)[0].strip()
+        if not re.fullmatch(rb"[0-9A-Fa-f]+", size_hex):
+            raise ValueError("bad chunk size")
         size = int(size_hex, 16)
-        if size < 0:
-            raise ValueError("negative chunk size")
         upstream.write(line)
         await upstream.drain()
         if size == 0:

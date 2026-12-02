@@ -13,11 +13,11 @@
       host or to each --unreachable address, such as another container's. A refusal counts as no connection: on an
       isolated network the firewall refuses for the Docker host even where something listens.
       Check 7, the model login: zero real model credentials exist in the job container (environment, files or /proc),
-      ANTHROPIC_BASE_URL points to egress-model, root-owned managed settings pin ANTHROPIC_BASE_URL, deny credential
-      files and block project hooks, egress-model refuses disallowed paths/methods with 403, and a real Claude Code
-      run through deploy/proxy.py's authenticating reverse proxy against a local stand-in upstream confirms the proxy
-      strips the placeholder token, injects the real Bearer token upstream, runs a shell command cleanly without any
-      real token in env or /proc, and blocks hostile project hooks.
+      ANTHROPIC_BASE_URL points to egress-model, root-owned managed settings deny credential files, disable
+      bypass-permissions mode and block project hooks, egress-model refuses disallowed paths/methods with 403, and a
+      real Claude Code run through deploy/proxy.py's authenticating reverse proxy against a local stand-in upstream
+      confirms the proxy strips the placeholder token, injects the real Bearer token upstream, runs a shell command
+      cleanly without any real token in env or /proc, and blocks hostile project hooks.
 """
 
 import asyncio

@@ -30,8 +30,7 @@ services:
     pids_limit: 4096
     mem_limit: ${FACTORY_MEMORY:-8g}
     shm_size: 1g
-    # An empty /etc/claude-code hides the image's managed settings, which pin ANTHROPIC_BASE_URL to egress-model
-    # for job containers; local mode inside control still reaches api.anthropic.com through egress.
+    # An empty /etc/claude-code hides the job containers' managed settings so local mode in control stays unaffected.
     tmpfs: ["/tmp:exec,mode=1777", "/etc/claude-code:mode=0755"]
     volumes:
       - home:/home/factory

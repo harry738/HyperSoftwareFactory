@@ -73,8 +73,8 @@ def test_control_starts_before_the_launcher_so_the_home_volume_holds_factory_hom
 
 
 def test_control_does_not_get_the_job_containers_managed_settings():
-    # The image's managed settings pin ANTHROPIC_BASE_URL to egress-model for job containers; control hides them
-    # behind an empty folder so local mode in control still reaches api.anthropic.com through egress.
+    # Job containers get root-owned managed settings (blocking project hooks and credential file reads);
+    # control hides them behind an empty tmpfs so local mode in control stays unaffected.
     tmpfs = SERVICES["control"].get("tmpfs", [])
     assert "/etc/claude-code:mode=0755" in tmpfs, tmpfs
     for name in ("launcher", "egress", "egress-jobs", "egress-model"):

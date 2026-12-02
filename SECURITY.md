@@ -11,7 +11,7 @@ The factory is a supervised pilot, not a production security boundary or an auto
 | Independent reviews | Read-only tools and branch-unchanged checks; in docker mode, read-only `/work` mount |
 | Quality and risk gates | Scripted checks, protected paths, label/path policy and bounded repair |
 | Cost/time controls | Stage/job/daily budgets and stage time/turn limits in code |
-| Container and egress | Local Docker image/proxy checks passed; zero-credential model proxy implemented (slice 8); test services and host-loop retirement open (slices 9-10) |
+| Container and egress | Local Docker image/proxy checks passed; slices 1–9 implemented (zero-credential model proxy and test services); slice 10 (host-loop retirement) open |
 | Anti-slop complexity threshold, full secret isolation | Target controls, not fully implemented |
 | Audit evidence | Append-only events and PR evidence; not a cryptographically signed audit trail |
 

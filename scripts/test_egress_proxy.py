@@ -191,24 +191,40 @@ async def run_model_proxy_tests():
                 assert b"Connection: close" in resp and b"keep-alive" not in resp.lower(), resp
                 assert seen[-1]["body"] == "hello world", seen[-1]
 
-                # 3. Disallowed methods and paths refused with 403
+                # 3. Disallowed methods, paths, fragments, and control chars refused with 403
                 for bad in (
                     b"GET /v1/messages HTTP/1.1\r\nHost: x\r\n\r\n",
                     b"GET /v1/models HTTP/1.1\r\nHost: x\r\n\r\n",
                     b"POST /v1/organizations HTTP/1.1\r\nHost: x\r\n\r\n",
                     b"POST /v1/messages/../models HTTP/1.1\r\nHost: x\r\n\r\n",
                     b"POST http://api.anthropic.com/v1/messages HTTP/1.1\r\nHost: x\r\n\r\n",
+                    b"POST /v1/messages#frag HTTP/1.1\r\nHost: x\r\n\r\n",
+                    b"POST /v1/messages?a=\x01 HTTP/1.1\r\nHost: x\r\n\r\n",
                 ):
                     r = await raw_http(port, bad)
                     assert r.startswith(b"HTTP/1.1 403 Forbidden\r\n"), (bad, r)
 
-                # 4. Smuggled framing (both CL and TE, or conflicting CL) refused with 400
+                # 4. Smuggled framing (both CL and TE, duplicate CL/TE, framing header in Connection) refused with 400
                 for bad in (
                     b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n",
                     b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\n",
+                    b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n",
+                    b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+                    b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nConnection: content-length\r\nContent-Length: 2\r\n\r\n{}",
+                    b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nConnection: transfer-encoding\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
                 ):
                     r = await raw_http(port, bad)
                     assert r.startswith(b"HTTP/1.1 400 Bad Request\r\n"), (bad, r)
+
+                # 4b. Malformed RFC 9112 chunk sizes (+5, 0x5) aborted without upstream completion
+                before_bad_chunk = len(seen)
+                for bad_sz in (b"+5", b"0x5"):
+                    r = await raw_http(port, (
+                        b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+                        + bad_sz + b"\r\nhello\r\n0\r\n\r\n"
+                    ))
+                    assert not r.startswith(b"HTTP/1.1 200"), (bad_sz, r)
+                assert len(seen) == before_bad_chunk, seen
 
                 # 5. Missing token returns 503 and never contacts upstream
                 before = len(seen)
