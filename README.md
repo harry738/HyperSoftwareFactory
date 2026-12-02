@@ -116,7 +116,7 @@ python scripts/factory-dashboard.py
 # Open http://localhost:8020/
 ```
 
-The local dashboard (http://localhost:8020/, the pixel layout; the previous layout is at `/dashboard.html`) shows a board per project from the private factory home or legacy registry, plus GitHub PRs using authenticated gh. Restart after onboarding. Its Settings page (the SETTINGS button) shows a factory-home project's readiness checklist (`factory check`), with a FIX button on each row the wizard can fix: it shows the exact change and, when you confirm, runs `factory setup <project> --fix <id>` (only the page itself can send it: same Host, same Origin, a JSON body), its job, stage and daily budgets with today's spend, models, MCP grants, gate limits, paths and the full `config.json`, with secrets shown as `[hidden]`. Other settings are changed in `config.json` or with the `factory` command, not on the page. The container-hosted web console remains planned. [Use cases](USE_CASES.md).
+The local dashboard (`http://localhost:8020/`, the pixel layout; the previous layout is at `/dashboard.html`) shows a board per project from the private factory home or legacy registry, plus GitHub PRs using authenticated `gh`. Restart after onboarding. Its Settings page (the `SETTINGS` button) shows a factory-home project's readiness checklist (`factory check`), with a confirmed `FIX` button (`RM-086`) on each row the wizard can fix — showing the exact change and, when confirmed, running `factory setup <project> --fix <id>` (localhost `Host`, matching `Origin`, JSON body) — plus its job, stage and daily budgets with today's spend, models, MCP grants, gate limits, paths and the full `config.json`, with values under secret-looking keys and MCP `headers`/`env` values shown as `[hidden]` (MCP `url` and `args` are shown unchanged, so keep MCP credentials in `headers` or `env`, never in `url` or `args`). Other settings are changed in `config.json` or with the `factory` command. Under the v7.0 roadmap, localhost (`127.0.0.1`) will expand to further explicitly confirmed operator triage actions (Phase 3, `RM-094`) plus a Roadmap view (`RM-084`), while remote/tunnelled views (`RM-057`) remain read-only until authenticated audited actions in Phase 4 (`RM-096`). [Use cases](USE_CASES.md).
 
 ## Factory capabilities
 
@@ -134,10 +134,10 @@ The local dashboard (http://localhost:8020/, the pixel layout; the previous layo
 
 | Current | Validated in part | Planned / research |
 |---|---|---|
-| Claude Code, GitHub / gh, Git, Python, bash | Docker image and network proxy | Hermes, Context7, Modern Web Guidance, Crawl4AI, multi-model Dev council |
-| Local multi-project dashboard | Central runner stand-in tests | Prismor (candidate assessment only) |
+| Claude Code, GitHub / gh, Git, Python, bash | Docker image, launcher and network proxy | Codex CLI, Gemini CLI, Cursor CLI (flat-rate harnesses), Grok Bot (drop-folder market watch), Hermes on Telegram, 3-lab Dev council |
+| Local multi-project dashboard | Central runner stand-in tests | Context7, Modern Web Guidance, Crawl4AI, paid multi-provider API layer (Phase 5) |
 
-[Full integration matrix](INTEGRATIONS.md). Claude Code is the current development engine; alternative builder runtimes are not supported.
+[Full integration matrix](INTEGRATIONS.md). Claude Code is the current development engine; Phase 2 introduces a thin CLI Harness Adapter (`claude`, `codex`, `gemini`) for cross-lab verification on flat-rate subscriptions, Phase 3 adds `cursor-agent` overflow workers, and Phase 5 adds the paid multi-provider API layer.
 
 ## How it works
 
@@ -393,24 +393,23 @@ The target is to enforce these by the platform (branch protection, token scopes,
 
 ## Roadmap
 
-One roadmap: the [build plan](reference/build-plan.md). It sets the release sequence, decisions and engine tasks. Its [product direction](reference/build-plan.md#product-direction) says who the factory is for. Its [roadmap autopilot](reference/build-plan.md#roadmap-management--the-roadmap-autopilot) section says how the factory will keep a roadmap for each project. The release names and exit criteria are summarised here.
+One roadmap: the [build plan](reference/build-plan.md) (v7.0 proposed). It sets the 5-phase `RM-NNN` delivery sequence, contracts, decisions and feature register (`RM-001`–`RM-100`). Its [product direction](reference/build-plan.md#product-direction) sets the solo-founder-first, open-standard-by-contract strategy (Option C). Its [roadmap autopilot](reference/build-plan.md#roadmap-management--the-roadmap-autopilot) section describes how each project's roadmap stays current. The phases and exit criteria are summarised here.
 
-**Now: R1, the reliable factory.** Next is E1.6, the first job on a real project, which needs the operator. Then CI classification (R1.3), the PR policy (R1.7) and the rest of serial merging (R1.9).
+**Now: Phase 1 — Zero-Trust Kernel & First Live Proof.** Next are container isolation completion (`RM-005` slice 10 and upgrading slice 8 to the Zero-Credential Authenticating Egress Proxy `RM-087`), the onboarding wizard (`RM-086`), the first supervised jobs on a real project (`RM-001` / `RM-032`), CI classification (`RM-003`), PR policy (`RM-007`) and serial merging (`RM-009`).
 
-| Release | Focus | Exit |
+| Phase | Focus | Exit |
 |---|---|---|
-| R1 Reliable | First real run, fail-closed merge, CI classification, bounded checks, isolation, PR policy | Ten supervised jobs, including a seeded gate failure, a CHANGES round and a runaway-stage kill |
-| R2 Verified | Specification contract, holdout tests, commit-bound evidence, project standards | Every accepted criterion has evidence |
-| R3 Scalable | Durable scheduler, project run profiles, concurrency, second project, conflict resolution | Three concurrent jobs across two projects |
-| R4 Delivery | Hermes, operations console, deploy and rollback | One issue reaches healthy staging |
-| R5 Learning | Knowledge packs, Kaizen, the shadow Dev council, the provider layer | Measured improvement against a baseline |
-| R6 Autonomous | FullAuto, LOW-tier unattended merge, market watch, external intake | Per-project evidence gates met |
+| Phase 1 — Zero-Trust Kernel & First Live Proof | Container isolation (`RM-005`, slices 1–9 merged, slice 10 open), Zero-Credential Authenticating Egress Proxy (`RM-087`, offline spike validated), onboarding wizard (`RM-086`), fail-closed merge, CI classification, PR policy, stop-the-line, serial merge, RA-1 dry-run | Ten supervised real jobs from isolated containers, including a seeded gate failure, a `CHANGES` round, an escalation, a runaway-stage kill and restart recovery |
+| Phase 2 — Multi-Lab Proof-Carrying Delivery | CLI Harness Adapter (`claude`, `codex`, `gemini`; `RM-088`), quota-aware router (`RM-074`), cross-lab verification & red-team (`RM-089`), unseen holdouts (`RM-070`), mutation & ephemeral preview (`RM-090`), advisory security scan (`RM-085`), Signed Evidence Bundles (`RM-091`), 3-lab Shadow Dev Council (`RM-066`) | Every accepted PR carries a Signed Evidence Bundle with `builder_lab != verifier_lab` at $0 incremental API spend; shadow council logged over 20 jobs |
+| Phase 3 — Parallel Swarm, Multi-Project & Mission Control | Durable scheduler (`RM-014`), contract-first parallel DAGs (`RM-092`), project run profiles (`RM-015`), Cursor CLI overflow (`RM-093`), second project (`RM-072`), localhost interactive console & Roadmap/Kanban views (`RM-094`, `RM-084`, `RM-075`, `RM-057`) | Three concurrent jobs across two real projects without state corruption or budget violations; worker-loss recovery proved; localhost actions audited while remote console stays read-only |
+| Phase 4 — Autonomous Delivery, SRE & Remote Copilot | Staging/canary deploy & rehearsed automatic rollback (`RM-016`, `RM-071`, `RM-062`), autonomous incident-to-fix SRE loop (`RM-095`), Hermes on Telegram & authenticated remote actions (`RM-017`, `RM-067`, `RM-096`), Grok Bot drop-folder market watch (`RM-022`, `RM-069`) | One issue reaches healthy staging with rehearsed rollback; seeded incident opens isolated fix PR; Hermes & Grok operate with zero GitHub write tokens outside `control` |
+| Phase 5 — Outcome-Driven Portfolio OS & Open Packaging | Outcome-linked Roadmap Autopilot `RA-2`..`RA-4` (`RM-024`–`RM-026`, `RM-097`), Living Engineering Knowledge Graph (`RM-018`, `RM-098`), Kaizen replay evals (`RM-019`, `RM-099`), FullAuto earned autonomy (`RM-021`), paid multi-provider API layer (`RM-020`), Open Standard Contracts & Assurance Packs (`RM-100`) | Measured improvement on replay benchmarks; per-project L3/L4 evidence gates met before operator opt-in; 5 versioned contracts and reference Assurance Packs published |
 
 Autonomy levels L1–L4 are earned per project on real jobs and are defined in the build plan.
 
-Now–Next–Later is a view of R1–R6, not a new release sequence. The existing queue label remains the execution authorisation mechanism; portfolio rank cannot bypass engine policy. The roadmap autopilot is designed and not built.
+The existing queue label remains the execution authorisation mechanism; roadmap rank cannot bypass engine policy. `RA-1` (`factory roadmap check|sync|view`) is in dry-run; automatic queueing (`RA-2`–`RA-4`) is planned for Phase 5.
 
-This is a product summary, not a change to the delivery order. Alternative builders, mid-run steering, a merge queue, webhook server and mobile app are not in scope.
+This is a product summary, not a change to delivery order. Multi-tenant SaaS hosting, mid-run steering, a paid API gateway before Phase 5, a merge queue, a webhook server and a mobile app are not in scope.
 
 ## Documentation
 
