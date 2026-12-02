@@ -1,6 +1,6 @@
 # Software Factory — Build Plan
 
-**Version:** v6.10 (2026-12-01) — the feature register: a permanent RM-NNN number for every feature. No status promoted, no release reordered. Earlier versions: [Version history](#version-history).
+**Version:** v6.11 (proposed 2026-12-01) — proposes a Claude Security plugin scan of each job's diff as advisory reviewer evidence. No status promoted, no release reordered. Earlier versions: [Version history](#version-history).
 
 This repo is public. Nothing here names a real project, a private repo or a local path; those live in the factory's private home (see below).
 
@@ -153,6 +153,7 @@ Every feature has a permanent RM-NNN number. A number is never reused or renumbe
 | RM-081 | — | SQL checklist for the security reviewer, in the project's own rules | Not scheduled |
 | RM-082 | — | Copy the route label from the issue to the PR | Not scheduled |
 | RM-083 | — | Remove a merged job's worktree in the background | Not scheduled |
+| RM-085 | — | Claude Security plugin scan of each job's diff, recorded as advisory reviewer evidence | Proposed; not started |
 
 ## Roadmap decisions
 
@@ -442,6 +443,7 @@ Already done in this repo: the per-worktree checks lock, a re-runnable `job adva
 | RM-046 (E4.3) | The engine posts the reviewers' summaries, their evidence and the check log on the PR | Done: after each review round `job` posts each reviewer's summary and evidence, and the last 60 lines of the check log, in one comment on the PR. Tokens and local paths are removed and nobody is @mentioned |
 | RM-047 (E4.4) | Non-blocking reviewer notes become follow-up issues. They are not queued automatically | Done: the reviewers' `## Notes` become one issue per job, filed when the job leaves review for good, without the queue label |
 | RM-048 (E4.5) | A reviewer that ends without writing its review file is sent back once in the same run, as a review without evidence already is | Done: `run` resumes that reviewer's session once and asks for the file, in the same retry as a review without evidence |
+| RM-085 (E4 follow-on) | **Advisory security scan of each job's diff.** Proposed. The engine runs the Claude Security plugin ([documentation](https://code.claude.com/docs/en/claude-security)) on the job's diff after the gate passes and before the reviewers start, and writes its report into the round folder, the way it writes `changes.diff`. The security reviewer reads that report as one more input and answers it in `review-security.md`; the reviewer keeps its read-only tools and its verdict. **Advisory only.** The engine records each finding's severity and confidence, and the plugin's own run record, in the event log and in the summary it posts on the PR (E4.3). Nothing about a scan can fail the gate, change a verdict, stop a merge or move a job between autonomy levels, and it is not a required status check. Claude Security's own finding IDs are recorded so a finding can be followed from round to round. **Where it runs.** On the operator's machine, in the job's container with the job's other stages (R1.5), with no GitHub token and only the model host allowed through the egress proxy. The official GitHub Action is not added to any repository, this one included: it needs a GitHub-hosted runner and a model API credential, its review and report can disclose a live vulnerability on a public repository, and the factory's project token has no workflow scope. **Cost and trust.** The plugin is in beta, scans can use a lot of tokens, and its model calls would count against the project's daily budget (E5.2) and the engine's own usage cap. The documentation treats the scanned code as trusted, so the scan runs only on the operator's own projects. Findings and severities are non-deterministic between runs, and a clean scan is not proof that nothing is wrong. **Boundaries.** Suggested patches are never applied or committed by the scan; a fix still goes through a builder round, the gate and the reviewers, inside the rework limit. The deterministic checks (secret scan, dependency audit, complexity) stay in `checks.sh` and in RM-077; the scan does not replace them. SQL review rules stay in RM-081. **Order.** First an operator-run trial on one merged diff to measure time, tokens and false positives; then the engine step, advisory; then a later slice that feeds a scanner's SARIF file through the plugin's triage job, reading what triage rejects. Whether any severity may ever count towards a verdict or a merge rule (R1.7) is a separate decision for the operator, after the advisory record exists. It does not reopen the autonomy levels or FullAuto | Proposed. Not started. Blocked on the trial and on the operator's decision on spend |
 | **E5** | **Throughput** | |
 | RM-049 (E5.1) | `concurrency` 2, then 3, starting with jobs on disjoint packages | Open |
 | RM-050 (E5.2) | Daily USD budget per project | Done: `daily_budget_usd` in `config.json` (UTC days, 50 in the template). When today's spend across the project's jobs reaches it, `run` ends before the next stage and every job stays where it is for the next run |
@@ -643,6 +645,7 @@ Three items from the 23 Nov run need no work:
 - Steering a run while it is in progress. Feedback goes in between rounds.
 - Other models for the builder or the reviewers, for now. Claude is the only engine until the provider layer (R5.3). Before then only council seats use other vendors.
 - A merge queue, a webhook server, a mobile app.
+- The Claude Security GitHub Action in any repository, or any security scan as a required GitHub status check. The advisory scan (RM-085) runs inside the factory.
 - Parallel builders inside one spec, Prometheus metrics, microVM isolation. Each waits for evidence that it is needed.
 
 ## Open questions
@@ -651,6 +654,7 @@ Three items from the 23 Nov run need no work:
 2. Does the first real project have a deploy that can be rolled back (F6)?
 3. Do the model subscription's terms allow unattended runs? The documentation read for this plan does not say. FullAuto mode depends on the answer.
 4. Does the CLI's cost cap apply on a subscription login? Until that is known, the engine keeps its own cap computed from the run's usage.
+5. Can the Claude Security plugin run headless in a job container on the operator's subscription login, and what does one scan of a typical diff cost in time and tokens? The documentation says the plugin's scans in a session use the plan, and that the GitHub Action cannot sign in with a plan. Neither has been measured here. The trial answers it.
 
 ## What only the operator can do
 
@@ -660,6 +664,7 @@ Three items from the 23 Nov run need no work:
 
 ## Version history
 
+- v6.11 (proposed 2026-12-01) — adds RM-085, an advisory Claude Security plugin scan of each job's diff, as an E4 follow-on, with a non-goal against the GitHub Action and open question 5. No status promoted, no release reordered, no change to the merge rules or autonomy levels.
 - v6.10 (2026-12-01) — adds the [Feature register](#feature-register): every feature has a permanent RM-NNN number, RM-001 to RM-083, with the old R, RA, E, A and F IDs kept as aliases for readers (the roadmap sync does not map them; the roadmap file and issue titles move to RM-NNN together, later). The backlog, engine and FullAuto tables, the RA slices, the F headings and the carried-over items now lead with their number. No status promoted, no release reordered.
 - v6.9 (proposed 2026-11-29) — adds the product direction section and the Status and Evidence columns of the backlog; replaces the v6.8 roadmap management proposal with the roadmap autopilot (decision 11); records Docker Desktop as the runtime (decision 12), the tighten-only control model (decision 13) and Claude as the only engine for now (decision 14); moves this history out of the header. No status promoted, no release reordered.
 - v6.8 (proposed 2026-11-29) — roadmap management, GitHub Projects and release-aligned adoption; no status promotion or release reordering.
