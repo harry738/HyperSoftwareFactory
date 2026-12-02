@@ -8,7 +8,10 @@
   factory status [<project>]                                         jobs by stage, cost and time
   factory check <project> [--json]                                   the readiness checklist again, from the clone and
                                                                      config folder; clones and writes nothing. --json
-                                                                     prints [{"ok": bool, "what": str, "fix": str}]
+                                                                     prints [{"id", "ok", "what", "fix", "change"}]
+  factory setup <project> [--fix <id>]                               the onboarding wizard: for each row the checklist
+                                                                     can fix, explain it, show the change and ask y/N.
+                                                                     --fix makes one row's change without asking
   factory job <project> <command> [<args>...]                        a factory/bin/job command for the project, with stdin
   factory roadmap <project> check                                    check projects/<project>/roadmap.json; reads only
   factory roadmap <project> sync                                     compute each item's status and rank from GitHub and
@@ -33,11 +36,11 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timezone
-from fnmatch import fnmatchcase
 from pathlib import Path
 from urllib.parse import quote
 
 import proc  # factory/bin/proc.py: the MCP grant check shared with run
+import setup  # factory/bin/setup.py: the onboarding wizard's rows and fixes
 
 BIN = Path(__file__).resolve().parent
 TEMPLATES = BIN.parent  # config.json and checks.sh next to bin/ are the templates
@@ -96,6 +99,8 @@ def onboard(source, name):
     create_labels(repo, json.loads((conf / "config.json").read_text()))
     print(f"Project {name}\n  config  {conf}\n  clone   {repo}\n")
     readiness(repo, conf)
+    if sys.stdin.isatty() and sys.stdout.isatty() and ask("\nRun the setup wizard now? [y/N] ").lower() in ("y", "yes"):
+        wizard(name)
 
 
 def repo_labels(repo, names):
@@ -129,22 +134,10 @@ def create_labels(repo, config):
         except OSError:
             return
 
-def python_tests(repo):
-    """Whether git tracks a test_*.py or *_test.py at any depth. Untracked and ignored files do not count."""
-    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
-    try:
-        listed = subprocess.run(["git", "-C", str(repo), "ls-files", "-z"], capture_output=True, env=env)
-    except OSError:
-        return False
-    if listed.returncode != 0:
-        return False  # the files cannot be listed: the other markers decide
-    names = (f.decode("utf-8", "replace").rsplit("/", 1)[-1] for f in listed.stdout.split(b"\0"))
-    return any(fnmatchcase(n, "test_*.py") or fnmatchcase(n, "*_test.py") for n in names)
-
-
 def readiness_rows(repo, conf):
-    """What the factory needs before the first job, as (ok, what, fix) rows. A checklist, not a score.
-    It only reads: gh is asked GET requests and nothing is written."""
+    """What the factory needs before the first job, as {"id", "ok", "what", "fix", "change"} rows. A checklist,
+    not a score. change is what `factory setup` would do about the row, or "". It only reads: gh is asked GET
+    requests and nothing is written."""
     config = json.loads((conf / "config.json").read_text(encoding="utf-8"))
 
     def works(cmd):
@@ -167,58 +160,107 @@ def readiness_rows(repo, conf):
     version = output([*claude, "--version"])
     package = json.loads((repo / "package.json").read_text()) if (repo / "package.json").exists() else {}
     tests = ("test" in package.get("scripts", {}) or any((repo / p).exists() for p in ("tests", "test", "pytest.ini", "go.mod", "Cargo.toml"))
-             or python_tests(repo))
-    template = (TEMPLATES / "checks.sh").read_text() == (conf / "checks.sh").read_text()
+             or setup.python_tests(repo))
     wanted = set(config.get("labels", {}).values())
     have = repo_labels(repo, wanted)
-    missing = sorted(wanted - (have or set()))
+    row = lambda id, ok, what, fix: {"id": id, "ok": bool(ok), "what": what, "fix": fix, "change": ""}
     rows = [
-        (works([*GH, "api", "user"]), "GitHub CLI signed in", "set GH_TOKEN to the project's fine-grained token"),
-        (works([*GH, "api", "repos/{owner}/{repo}/actions/runs?per_page=1"]), "token can read CI runs",
-         "give the token Actions: read and write, so CI that never started is seen and re-run"),
-        (bool(shutil.which(CLAUDE[0])), "Claude Code installed", "install it and sign in (claude setup-token for a container)"),
-        (isinstance(auth, dict) and auth.get("loggedIn") is True, "Claude Code signed in",
-         "run claude auth login (claude setup-token for a container); a signed-in desktop app does not sign in the CLI"),
-        (bool(version), f"Claude Code version {version}".strip(), "claude --version gave nothing; a CLI too old for a model fails every stage"),
-        (not template, "checks.sh written", f"put the project's fast checks in {conf / 'checks.sh'}; the gate fails until you do"),
-        ((conf / "setup.sh").exists(), "setup.sh (optional)", "add one to install packages once per worktree"),
-        (tests, "tests in the repo", "the gate is only as good as the project's own tests"),
-        (any((repo / ".github" / "workflows").glob("*.y*ml")), "CI workflow", "add one that runs the same checks, as a required check"),
-        (have is not None and not missing, "the factory's labels exist",
-         (f"missing {', '.join(missing)}" if have is not None else "gh cannot list them")
-         + "; give the token Issues: read and write, then onboard again"),
-        (works([*GH, "api", f"repos/{{owner}}/{{repo}}/branches/{config['base_branch']}/protection"]),
-         f"branch protection on {config['base_branch']}", "require a PR and the CI check (or this token cannot see it)"),
-        (any((repo / f).exists() for f in ("AGENTS.md", "CLAUDE.md")), "AGENTS.md or CLAUDE.md", "the agents read the project's rules from it"),
-        ((repo / "CONTEXT.md").exists(), "CONTEXT.md", "what the product is and its hard rules; the Dev council reads it"),
+        row("gh", works([*GH, "api", "user"]), "GitHub CLI signed in", "set GH_TOKEN to the project's fine-grained token"),
+        row("ci-runs", works([*GH, "api", "repos/{owner}/{repo}/actions/runs?per_page=1"]), "token can read CI runs",
+            "give the token Actions: read and write, so CI that never started is seen and re-run"),
+        row("claude", shutil.which(CLAUDE[0]), "Claude Code installed", "install it and sign in (claude setup-token for a container)"),
+        row("claude-auth", isinstance(auth, dict) and auth.get("loggedIn") is True, "Claude Code signed in",
+            "run claude auth login (claude setup-token for a container); a signed-in desktop app does not sign in the CLI"),
+        row("claude-version", version, f"Claude Code version {version}".strip(),
+            "claude --version gave nothing; a CLI too old for a model fails every stage"),
+        row("tests", tests, "tests in the repo", "the gate is only as good as the project's own tests"),
+        *setup.rows(repo, conf, config, sorted(wanted - have) if have is not None else None),
     ]
     for name, e in config.get("mcp", {}).items():  # which stage loads which MCP server, and why
         problem = proc.mcp_problem(name, e)
-        rows.append((problem is None, f"MCP {name}" + (f" for {', '.join(e['stages'])}: {e['why']}" if problem is None
-                     else " (no stage loads it)"), problem or ""))
+        rows.append(row(f"mcp-{name}", problem is None, f"MCP {name}" + (f" for {', '.join(e['stages'])}: {e['why']}" if problem is None
+                        else " (no stage loads it)"), problem or ""))
     problem = proc.pr_rules_problem(config.get("pr"))
-    rows.append((problem is None, "PR policy" + ("" if problem else f": {len((config.get('pr') or {}).get('rules', []))} rules"), problem or ""))
+    rows.append(row("pr-policy", problem is None, "PR policy" + ("" if problem else f": {len((config.get('pr') or {}).get('rules', []))} rules"),
+                    problem or ""))
     return rows
 
 
 def readiness(repo, conf):
     print("Readiness")
-    for ok, what, fix in readiness_rows(repo, conf):
-        print(f"  {'yes' if ok else 'NO '}  {what}" + ("" if ok else f": {fix}"))
+    rows = readiness_rows(repo, conf)
+    for r in rows:
+        print(f"  {'yes' if r['ok'] else 'NO '}  {r['what']}" + ("" if r["ok"] else f": {r['fix']}"))
     print(f"\nAlso set protected_paths, sensitive_paths and dev_server in {conf / 'config.json'}.")
+    if any(r["change"] for r in rows):
+        print(f"`factory setup {conf.name}` offers to fix the rows it can, asking before each.")
 
 
-def check(name, as_json):
-    """The readiness checklist for an onboarded project, from its clone and config folder."""
+def onboarded(name):
+    """The clone and config folder of an onboarded project."""
     if name not in projects():
         die(f"no project {name!r} in {HOME / 'projects'}; onboard it first")
     repo, conf = HOME / "work" / name / "repo", HOME / "projects" / name
     if not repo.is_dir():
         die(f"{name} has no clone at {repo}; onboard it again")
+    return repo, conf
+
+
+def check(name, as_json):
+    """The readiness checklist for an onboarded project, from its clone and config folder."""
+    repo, conf = onboarded(name)
     if as_json:
-        print(json.dumps([{"ok": bool(ok), "what": what, "fix": fix} for ok, what, fix in readiness_rows(repo, conf)]))
+        print(json.dumps(readiness_rows(repo, conf)))
     else:
         readiness(repo, conf)
+
+
+def ask(question):
+    try:
+        return input(question).strip()
+    except EOFError:
+        return ""
+
+
+def wizard(name, only=None):
+    """Walk the failing rows that have a fix: explain each, show the exact change, ask before making it.
+    With only, apply that one fix without asking: the operator confirmed it on the dashboard. Exits 1
+    when that fix was not made."""
+    repo, conf = onboarded(name)
+    config = json.loads((conf / "config.json").read_text(encoding="utf-8"))
+    if only:
+        row = next((r for r in readiness_rows(repo, conf) if r["id"] == only), None)
+        if row is None or not row["change"]:
+            die(f"{only!r} is not a row factory setup can fix now" + (" (it is already done)" if row and row["ok"] else ""))
+        print(f"{row['what']}: {row['change']}", flush=True)
+        if not setup.fix(only, repo, conf, config):
+            sys.exit(1)
+        print("  done")
+        return
+    print(f"Setup for {name}: each fix is shown first and made only if you answer y.\n")
+    rows = readiness_rows(repo, conf)
+    for id in [r["id"] for r in rows]:
+        r = next((x for x in rows if x["id"] == id), None)
+        if r is None or r["ok"]:
+            continue
+        print(f"NO   {r['what']}\n     why: {r['fix']}")
+        if not r["change"]:
+            print("     no automatic fix: do it by hand\n")
+            continue
+        print(f"     change: {r['change']}")
+        if ask("     Fix? [y/N] ").lower() not in ("y", "yes"):
+            print()
+            continue
+
+        def edit(command):
+            return ask(f"     command [{command}] (Enter keeps it): ") or command
+
+        if setup.fix(r["id"], repo, conf, config, edit=edit):
+            print("  done\n")
+            rows = readiness_rows(repo, conf)  # a fix can change a later row: checks.sh feeds the CI workflow
+        else:
+            print()
+    print(f"Run `factory check {name}` to see the checklist again.")
 
 
 def loop(name, every):
@@ -257,6 +299,8 @@ def main(argv):
         loop(argv[1], int(argv[3]))
     elif argv[:1] == ["job"] and len(argv) >= 3:
         sys.exit(in_project(argv[1], "job", *argv[2:]))  # stdin is inherited, so feedback and reasons pass through
+    elif argv[:1] == ["setup"] and (len(argv) == 2 or (len(argv) == 4 and argv[2] == "--fix")):
+        wizard(argv[1], argv[3] if len(argv) == 4 else None)
     elif argv[:1] == ["check"] and (len(argv) == 2 or argv[2:] == ["--json"]):
         check(argv[1], len(argv) == 3)
     elif argv[:1] == ["roadmap"] and argv[2:] in (["check"], ["sync"], ["view"], ["view", "--table"]):

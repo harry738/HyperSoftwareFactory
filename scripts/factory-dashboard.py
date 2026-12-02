@@ -18,7 +18,9 @@ The project list is read at startup; restart after adding one.
 
 /<slug>/settings.json is a central project's settings, read-only: its config.json with
 secrets hidden, the readiness checklist from `factory check <project> --json`, and
-today's spend (UTC) against its daily budget.
+today's spend (UTC) against its daily budget. POST /<slug>/fix {"id": ...} is the one
+write: the Settings page's Fix button runs `factory setup <project> --fix <id>` after the
+operator confirms the change it shows.
 
 config/projects.yaml is gitignored: this repo is public, and the registry names
 real projects and paths on your machine. config/projects.example.yaml shows its shape.
@@ -44,6 +46,7 @@ PR_TTL = 60  # seconds; the page polls every 2s and GitHub rate-limits
 pr_cache = {}  # repo -> (fetched at, payload)
 FACTORY = [sys.executable, str(FACTORY_ROOT / "factory" / "bin" / "factory")]
 CHECK_TTL, CHECK_TIMEOUT = 60, 45  # seconds; the checklist asks gh several times, so a slow gh must not hang the page
+FIX_TIMEOUT = 120  # seconds; a fix re-reads the checklist, then may push a branch and open a PR
 check_cache = {}  # project -> (fetched at, rows or {"error": ...})
 check_locks = {}  # project -> Lock: one factory check at a time, so requests during a slow one wait for it
 SECRET = re.compile(r"token|secret|password|passwd|api[_-]?key|authorization|credential|private[_-]?key|auth[_-]?config", re.I)
@@ -153,6 +156,27 @@ def readiness(project):
         return payload
 
 
+def run_fix(project, row):
+    """Run `factory setup <project> --fix <row>`: {"ok", "output"}. The cached checklist is dropped, so the
+    page's next read shows the row as it is now."""
+    with check_locks.setdefault(project, threading.Lock()):  # not while a check of the same project runs
+        try:
+            with subprocess.Popen([*FACTORY, "setup", project, "--fix", row], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                                  env={**os.environ, "FACTORY_HOME": str(HOME)}, start_new_session=True) as child:
+                try:
+                    out, _ = child.communicate(timeout=FIX_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    proc.kill_tree(child.pid)
+                    child.communicate()
+                    return {"ok": False, "output": f"factory setup took longer than {FIX_TIMEOUT}s and was stopped"}
+        except OSError as e:
+            return {"ok": False, "output": str(e)}
+        finally:
+            check_cache.pop(project, None)
+    return {"ok": child.returncode == 0, "output": out.strip()}
+
+
 def run_check(project):
     """Run `factory check <project> --json`. On timeout the whole process tree is stopped, so the gh or
     claude it was waiting on is not left running."""
@@ -232,6 +256,39 @@ class Handler(SimpleHTTPRequestHandler):
         if path == "/":
             self.path = "/dashboard-pixel.html"  # the current layout; the previous one stays at /dashboard.html
         super().do_GET()
+
+    def do_POST(self):
+        """POST /<slug>/fix {"id": "<row id>"}: the Settings page's Fix button, after the operator confirmed it.
+        Runs `factory setup <project> --fix <id>`. Only the page itself can send it: the Host must be this
+        machine, the Origin this server, and the body JSON, which a form on another site cannot send."""
+        host = self.headers.get("Host", "")
+        if urlsplit("//" + host).hostname not in ("localhost", "127.0.0.1") or self.headers.get("Origin") != f"http://{host}":
+            return self.send_error(403)
+        slug, _, leaf = urlsplit(self.path).path.lstrip("/").partition("/")
+        if leaf != "fix":
+            return self.send_error(501)
+        project = self.projects.get(slug, {}).get("project")
+        if not project:
+            return self.send_error(404)
+        if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
+            return self.send_error(415)
+        lengths = self.headers.get_all("Content-Length") or []
+        if len(lengths) != 1 or not lengths[0].strip().isdigit():
+            return self.send_error(400)
+        length = int(lengths[0].strip())
+        if length < 1 or length > 4096:
+            return self.send_error(413 if length > 4096 else 400)
+        try:
+            body = self.rfile.read(length)
+            if len(body) != length:
+                return self.send_error(400)
+            parsed = json.loads(body)
+            row = parsed.get("id") if isinstance(parsed, dict) else None
+        except ValueError:
+            row = None
+        if not isinstance(row, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", row):
+            return self.send_error(400)
+        self.send_json(run_fix(project, row))
 
     def mcp_file(self, path):
         """Whether a jobs path names a job's mcp-<agent>.json, however it is spelled: the name is taken from

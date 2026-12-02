@@ -24,7 +24,7 @@ export FACTORY_HOME="$HOME/factory-home"
 python factory/bin/factory onboard your-org/project-alpha
 ```
 
-Use a real repository only in the operator's private environment. Review the readiness checklist. Configure the project's checks.sh (the template intentionally fails), optional setup.sh and config.json in the private factory home. Confirm the base branch, protected and sensitive paths, trusted logins, budgets and `unattended_merge: false`. Confirm project AGENTS.md or CLAUDE.md and CONTEXT.md. Ensure required CI is enabled. Do not change policy merely to get a passing run.
+Use a real repository only in the operator's private environment. Review the readiness checklist, then run `python factory/bin/factory setup project-alpha` with the operator: it shows each fix and makes it only on their `y`. Let the operator answer each question, and leave the onboarding PR for them to merge. Configure the project's checks.sh (the template intentionally fails), optional setup.sh and config.json in the private factory home. Confirm the base branch, protected and sensitive paths, trusted logins, budgets and `unattended_merge: false`. Confirm project AGENTS.md or CLAUDE.md and CONTEXT.md. Ensure required CI is enabled. Do not change policy merely to get a passing run.
 
 ## 3. Run one supervised job
 
