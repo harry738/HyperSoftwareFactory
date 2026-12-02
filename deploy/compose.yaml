@@ -1,8 +1,9 @@
-# The factory behind its egress proxy, with a launcher for job containers. From the repo root:
+# The factory behind its egress proxies, with a launcher for job containers. From the repo root:
 #   docker compose -f deploy/compose.yaml up -d --build
 # control: the engine and the GitHub token, no Docker socket. launcher: the Docker socket, no network.
-# egress: control's proxy (the control list). egress-jobs: the job containers' proxy (the job list, no GitHub).
-# Job containers are not services: the launcher starts one per stage run, on the jobs network.
+# egress: control's proxy (the control list). egress-jobs: the job containers' proxy (project registries only).
+# egress-model: authenticating reverse proxy for agent stages only (injects the model login outside job containers).
+# Job containers are not services: the launcher starts one per stage run.
 name: software-factory
 
 x-locked: &locked
@@ -29,8 +30,8 @@ services:
     pids_limit: 4096
     mem_limit: ${FACTORY_MEMORY:-8g}
     shm_size: 1g
-    # An empty /etc/claude-code that nobody can write to hides the image's managed settings, which are for job
-    # containers: their sandbox cannot start under control's seccomp profile, so local mode's stages would fail.
+    # An empty /etc/claude-code hides the image's managed settings, which pin ANTHROPIC_BASE_URL to egress-model
+    # for job containers; local mode inside control still reaches api.anthropic.com through egress.
     tmpfs: ["/tmp:exec,mode=1777", "/etc/claude-code:mode=0755"]
     volumes:
       - home:/home/factory
@@ -45,6 +46,7 @@ services:
       - no_proxy=localhost,127.0.0.1,::1
       - NODE_USE_ENV_PROXY=1
       # Passed through only when set in the shell or deploy/.env; never part of the image.
+      # In docker mode, job containers never receive CLAUDE_CODE_OAUTH_TOKEN; egress-model holds it instead.
       - CLAUDE_CODE_OAUTH_TOKEN
       - GH_TOKEN
 
@@ -55,7 +57,7 @@ services:
     network_mode: none
     # control first: its mount of the whole home volume fills a new volume from the image, and the factory-home
     # subpath below must exist before this container starts.
-    depends_on: [egress-jobs, control]
+    depends_on: [egress-jobs, egress-model, control]
     group_add: ["${DOCKER_GID:-0}"] # the Docker socket's group: root on Docker Desktop, usually docker on Linux
     pids_limit: 256
     mem_limit: 256m
@@ -69,6 +71,7 @@ services:
       - FACTORY_JOB_IMAGE=software-factory:local
       - FACTORY_WORK_VOLUME=software-factory-work
       - FACTORY_JOB_NETWORK=software-factory-jobs
+      - FACTORY_MODEL_NETWORK=software-factory-model
 
   egress:
     <<: *locked
@@ -92,6 +95,19 @@ services:
     environment:
       - ALLOW_LIST=job # allow/base.txt and the projects' files, never allow/control.txt
 
+  egress-model:
+    <<: *locked
+    pull_policy: never
+    command: ["python", "/opt/factory/deploy/proxy.py"]
+    networks: [model, outside] # the only member of model besides agent stage containers (never scripts or git)
+    pids_limit: 256
+    mem_limit: 256m
+    environment:
+      - PROXY_MODE=model
+      - MODEL_PORT=3129
+      # Passed through only when set in the shell or deploy/.env; never enters job containers.
+      - CLAUDE_CODE_OAUTH_TOKEN
+
 networks:
   inside:
     internal: true # no route out
@@ -102,6 +118,11 @@ networks:
     name: software-factory-jobs # the launcher names it for every job container
     # ponytail: job containers share this one network, so two at once could reach each other; one job runs at a time
     # until R3, which needs a network per job.
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+  model:
+    name: software-factory-model # the launcher adds agent stages only (never setup, checks, bundle or sync)
     internal: true
     driver_opts:
       com.docker.network.bridge.gateway_mode_ipv4: isolated

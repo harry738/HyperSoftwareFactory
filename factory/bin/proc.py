@@ -148,24 +148,26 @@ ROLES = ("agent", "checks", "setup", "git")
 # (git_command) that run in a job's clone, so the engine never runs git there.
 SCRIPT_STAGES = {"checks": ("checks",), "setup": ("setup", "setup-base", "setup-gate"), "git": ("bundle", "sync")}
 RUNNERS = ("local", "docker")
-# The only environment names a job container gets, with the caller's values. No GitHub token is on it.
-JOB_ENV = ("CLAUDE_CODE_OAUTH_TOKEN", "BASH_MAX_TIMEOUT_MS", "BASH_DEFAULT_TIMEOUT_MS")
-# Where Claude Code sends the login and how it checks that host. The project's settings, which the branch under build
-# can edit, could otherwise point the model endpoint or the proxy at a host on the job list, or turn TLS checks off,
-# and Claude Code would hand that host the login. An agent stage pins these in --settings, which outranks the
-# project's env block. The proxy values are the launcher's own (factory/bin/launcher PROXY_ENV; a test keeps them
-# equal). An empty value turns a variable off.
+# The only environment names a job container gets, with the caller's values. Neither GitHub tokens nor the model
+# login ever enter a job container: egress-model injects the model login outside it.
+JOB_ENV = ("BASH_MAX_TIMEOUT_MS", "BASH_DEFAULT_TIMEOUT_MS")
+# Where Claude Code sends model requests and proxy traffic in docker mode. Pinned in --settings so project settings on
+# the branch under build cannot redirect inference. The proxy values match factory/bin/launcher (a test keeps them equal).
 _JOB_PROXY = "http://egress-jobs:3128"
+MODEL_HOST = "egress-model"
+MODEL_PROXY = f"http://{MODEL_HOST}:3129"
+# Synthetic value set by the launcher inside agent job containers so Claude Code emits OAuth request headers;
+# egress-model strips it and injects the real CLAUDE_CODE_OAUTH_TOKEN before forwarding to api.anthropic.com.
+MODEL_PLACEHOLDER = "factory-proxy-placeholder"
 LOGIN_ROUTE = {
-    "ANTHROPIC_BASE_URL": "https://api.anthropic.com",
+    "ANTHROPIC_BASE_URL": MODEL_PROXY,
     "ANTHROPIC_BEDROCK_BASE_URL": "", "ANTHROPIC_VERTEX_BASE_URL": "", "ANTHROPIC_FOUNDRY_BASE_URL": "",
     "CLAUDE_CODE_USE_BEDROCK": "", "CLAUDE_CODE_USE_VERTEX": "", "CLAUDE_CODE_USE_FOUNDRY": "",
     "HTTPS_PROXY": _JOB_PROXY, "HTTP_PROXY": _JOB_PROXY, "https_proxy": _JOB_PROXY, "http_proxy": _JOB_PROXY,
-    "NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1", "NODE_USE_ENV_PROXY": "1",
+    "NO_PROXY": f"localhost,127.0.0.1,::1,{MODEL_HOST}", "no_proxy": f"localhost,127.0.0.1,::1,{MODEL_HOST}",
+    "NODE_USE_ENV_PROXY": "1",
     "NODE_TLS_REJECT_UNAUTHORIZED": "1",
 }
-# ponytail: this rests on Claude Code's documented settings order (--settings above project settings), checked by
-# unit tests only; a docker test with hostile project settings against real claude would prove it.
 ENGINE_RECORDS = {"job.json", "usage.jsonl", "isolation.md"}  # never copied into a stage's inputs
 OUTPUT_LIMIT = 1_000_000  # bytes: a larger file in a stage's output folder is not copied in
 
@@ -185,7 +187,7 @@ DEV_SERVER_ROLES = {"reviewer-ux", "reviewer-ui"}
 DEV_SERVER = "dev-server"
 # A service's name is one DNS label, so it cannot stand for a host outside the run, and none of the engine's own.
 SERVICE_NAME = re.compile(r"[a-z]([a-z0-9-]{0,61}[a-z0-9])?")
-RESERVED_NAMES = {DEV_SERVER, "localhost", "egress", "egress-jobs", "launcher", "control"}
+RESERVED_NAMES = {DEV_SERVER, "localhost", "egress", "egress-jobs", MODEL_HOST, "launcher", "control"}
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 LOCAL_HOSTS = "localhost,127.0.0.1,::1"  # NO_PROXY of every job container, before the names on its private network
 
@@ -332,9 +334,10 @@ def no_proxy(names):
 
 
 def login_route(names=()):
-    """LOGIN_ROUTE for an agent stage that reaches `names` on its private network (run_hosts): only NO_PROXY grows,
-    to the launcher's value for that run, so its commands reach the services directly and nothing else changes."""
-    return {**LOGIN_ROUTE, "NO_PROXY": no_proxy(names), "no_proxy": no_proxy(names)}
+    """LOGIN_ROUTE for an agent stage that reaches `egress-model` and `names` on its private network (run_hosts):
+    only NO_PROXY grows, to the launcher's value for that run, so its commands reach egress-model and the services
+    directly and nothing else changes."""
+    return {**LOGIN_ROUTE, "NO_PROXY": no_proxy([MODEL_HOST, *names]), "no_proxy": no_proxy([MODEL_HOST, *names])}
 
 
 def port(config, job_id, offset):

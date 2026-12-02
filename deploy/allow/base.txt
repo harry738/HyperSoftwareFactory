@@ -1,3 +1,2 @@
-# The model service: on both lists, control and job. HTTPS only; one host per line.
-api.anthropic.com
-platform.claude.com
+# Hosts on both lists (control and job). Empty by default: job containers reach the model through egress-model,
+# not CONNECT, and add only their project's package registries in allow/<project>.txt.

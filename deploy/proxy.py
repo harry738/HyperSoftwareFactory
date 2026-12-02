@@ -1,13 +1,21 @@
-"""The factory's only way out: an HTTPS (CONNECT, port 443) proxy for listed hosts.
+"""The factory's only way out:
 
-Rules are one host per line in $ALLOW_DIR/*.txt; ".example.com" matches its
-subdomains. The files are read on every request, so a change needs no restart.
-$ALLOW_LIST picks the list, and deploy/compose.yaml runs one proxy for each:
+  PROXY_MODE=connect (default, port 3128): an HTTPS (CONNECT, port 443) proxy
+  for listed hosts. Rules are one host per line in $ALLOW_DIR/*.txt;
+  ".example.com" matches its subdomains. The files are read on every request,
+  so a change needs no restart. $ALLOW_LIST picks the list:
 
-  control   base.txt and control.txt (the model service and GitHub)
-  job       base.txt and every other file, a project's registries (no GitHub)
+    control   base.txt and control.txt (the model service and GitHub)
+    job       base.txt and every other file, a project's registries (no GitHub, no model)
 
-Any other value gets the job list, the shorter one.
+  Any other value gets the job list, the shorter one.
+
+  PROXY_MODE=model (port $MODEL_PORT, default 3129): an authenticating HTTP/1.1
+  reverse proxy for agent stages only. It accepts POST to /v1/messages and
+  /v1/messages/count_tokens, strips client Authorization and x-api-key headers,
+  injects Authorization: Bearer $CLAUDE_CODE_OAUTH_TOKEN, and forwards over TLS
+  to $MODEL_UPSTREAM_HOST (default api.anthropic.com) after refusing private,
+  loopback and link-local addresses. Job containers never hold the real token.
 """
 
 import asyncio
@@ -15,11 +23,26 @@ import ipaddress
 import os
 import re
 import socket
+import ssl
 from pathlib import Path
 
 ALLOW = Path(os.environ.get("ALLOW_DIR", "/allow"))
 LIST = os.environ.get("ALLOW_LIST", "job")
+MODE = os.environ.get("PROXY_MODE", "connect")
 HOST = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)+")
+
+MODEL_PORT = int(os.environ.get("MODEL_PORT", "3129"))
+MODEL_HOST = os.environ.get("MODEL_UPSTREAM_HOST", "api.anthropic.com")
+MODEL_UPSTREAM_PORT = int(os.environ.get("MODEL_UPSTREAM_PORT", "443"))
+MODEL_UPSTREAM_TLS = os.environ.get("MODEL_UPSTREAM_TLS", "1") != "0"
+MODEL_ALLOW_PRIVATE = os.environ.get("MODEL_ALLOW_PRIVATE", "0") == "1"
+MODEL_TOKEN = None  # tests may override; production reads CLAUDE_CODE_OAUTH_TOKEN from the environment
+MODEL_PATHS = frozenset({"/v1/messages", "/v1/messages/count_tokens"})
+HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+STRIP_HEADERS = frozenset({
+    "host", "authorization", "x-api-key", "connection", "proxy-connection",
+    "keep-alive", "upgrade", "te", "trailer", "expect", "proxy-authorization",
+})
 
 
 def files(which):
@@ -44,13 +67,15 @@ def allowed(host, which=None):
     return False
 
 
-async def connect(host):
+async def connect(host, port=443, *, allow_private=False, tls=False):
     """Resolve here and refuse private, loopback and link-local addresses, so no
     listed name can be pointed at the Docker host or the local network."""
-    for *_, addr in await asyncio.get_running_loop().getaddrinfo(host, 443, type=socket.SOCK_STREAM):
-        if ipaddress.ip_address(addr[0]).is_global:
+    ssl_ctx = ssl.create_default_context() if tls else None
+    for *_, addr in await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM):
+        if allow_private or ipaddress.ip_address(addr[0]).is_global:
             try:
-                return await asyncio.wait_for(asyncio.open_connection(addr[0], 443), 10)
+                kw = {"ssl": ssl_ctx, "server_hostname": host} if tls else {}
+                return await asyncio.wait_for(asyncio.open_connection(addr[0], port, **kw), 10)
             except (OSError, asyncio.TimeoutError):
                 continue
     raise OSError(f"no usable address for {host}")
@@ -61,13 +86,117 @@ async def pipe(reader, writer):
         while data := await reader.read(65536):
             writer.write(data)
             await writer.drain()
-        writer.write_eof()
+        if writer.can_write_eof():
+            writer.write_eof()
     except OSError:
         writer.close()
 
 
 def refuse(writer, status):
     writer.write(f"HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode())
+
+
+def model_path_allowed(target):
+    """True only for plain origin-form paths on MODEL_PATHS (optional query string preserved)."""
+    if not target.startswith("/") or any(c in target for c in ("\r", "\n", "\x00", "\\")):
+        return False
+    path = target.partition("?")[0]
+    if ".." in path.split("/"):
+        return False
+    return path in MODEL_PATHS
+
+
+def parse_model_headers(raw_lines):
+    """Parse and validate HTTP/1.1 headers for model reverse proxying.
+    Returns (forwarded_headers, content_length, chunked, expect_continue). Raises ValueError on malformed/smuggled framing."""
+    headers = []
+    hop = set(STRIP_HEADERS)
+    content_length = None
+    chunked = False
+    expect_continue = False
+    for line in raw_lines:
+        if b":" not in line:
+            raise ValueError("malformed header")
+        raw_name, raw_val = line.split(b":", 1)
+        name = raw_name.decode("ascii")
+        val = raw_val.decode("latin1").strip()
+        if not HEADER_NAME.fullmatch(name) or "\r" in val or "\n" in val:
+            raise ValueError("invalid header")
+        low = name.lower()
+        if low == "connection":
+            hop.update(part.strip().lower() for part in val.split(",") if part.strip())
+        elif low == "expect" and val.lower() == "100-continue":
+            expect_continue = True
+        elif low == "content-length":
+            if not val.isdigit():
+                raise ValueError("invalid content-length")
+            parsed = int(val)
+            if content_length is not None and content_length != parsed:
+                raise ValueError("conflicting content-length")
+            content_length = parsed
+        elif low == "transfer-encoding":
+            if val.lower() != "chunked":
+                raise ValueError("unsupported transfer-encoding")
+            chunked = True
+        headers.append((name, val))
+    if chunked and content_length is not None:
+        raise ValueError("both transfer-encoding and content-length")
+    forwarded = [(n, v) for n, v in headers if n.lower() not in hop]
+    return forwarded, content_length, chunked, expect_continue
+
+
+async def forward_length(reader, upstream, length):
+    remaining = length
+    while remaining > 0:
+        data = await asyncio.wait_for(reader.read(min(65536, remaining)), 300)
+        if not data:
+            raise EOFError("truncated request body")
+        upstream.write(data)
+        await upstream.drain()
+        remaining -= len(data)
+
+
+async def forward_chunked(reader, upstream):
+    while True:
+        line = await asyncio.wait_for(reader.readline(), 300)
+        if not line.endswith(b"\r\n"):
+            raise ValueError("bad chunk header")
+        size_hex = line[:-2].split(b";", 1)[0].strip()
+        size = int(size_hex, 16)
+        if size < 0:
+            raise ValueError("negative chunk size")
+        upstream.write(line)
+        await upstream.drain()
+        if size == 0:
+            while True:
+                trailer = await asyncio.wait_for(reader.readline(), 60)
+                if not trailer:
+                    raise EOFError("truncated chunk trailer")
+                upstream.write(trailer)
+                if trailer == b"\r\n":
+                    await upstream.drain()
+                    return
+        await forward_length(reader, upstream, size)
+        crlf = await asyncio.wait_for(reader.readexactly(2), 60)
+        if crlf != b"\r\n":
+            raise ValueError("missing chunk terminator")
+        upstream.write(crlf)
+        await upstream.drain()
+
+
+async def forward_response(up_reader, writer):
+    """Forward response status, headers (forcing Connection: close), and stream body byte-for-byte."""
+    head = await asyncio.wait_for(up_reader.readuntil(b"\r\n\r\n"), 300)
+    lines = head[:-4].split(b"\r\n")
+    out = [lines[0]]
+    for line in lines[1:]:
+        if line.split(b":", 1)[0].strip().lower() in (b"connection", b"keep-alive"):
+            continue
+        out.append(line)
+    out.append(b"Connection: close")
+    writer.write(b"\r\n".join(out) + b"\r\n\r\n")
+    await writer.drain()
+    await pipe(up_reader, writer)
 
 
 async def handle(reader, writer):
@@ -96,9 +225,65 @@ async def handle(reader, writer):
             upstream.close()
 
 
+async def handle_model(reader, writer):
+    upstream = None
+    try:
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 30)
+        lines = head[:-4].split(b"\r\n")
+        parts = lines[0].decode("ascii").split(" ")
+        if len(parts) != 3 or parts[2] not in ("HTTP/1.1", "HTTP/1.0"):
+            return refuse(writer, "400 Bad Request")
+        method, target, _ = parts
+        if method != "POST" or not model_path_allowed(target):
+            print(f"DENY_MODEL {method[:20]!r} {target[:200]!r}", flush=True)
+            return refuse(writer, "403 Forbidden")
+        try:
+            headers, content_length, chunked, expect_continue = parse_model_headers(lines[1:])
+        except ValueError:
+            return refuse(writer, "400 Bad Request")
+        token = (MODEL_TOKEN if MODEL_TOKEN is not None else os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")).strip()
+        if not token:
+            print("FAIL_MODEL missing CLAUDE_CODE_OAUTH_TOKEN", flush=True)
+            return refuse(writer, "503 Service Unavailable")
+        try:
+            up_reader, upstream = await connect(MODEL_HOST, MODEL_UPSTREAM_PORT,
+                                                allow_private=MODEL_ALLOW_PRIVATE, tls=MODEL_UPSTREAM_TLS)
+        except OSError as e:
+            print(f"FAIL_MODEL {MODEL_HOST}: {e}", flush=True)
+            return refuse(writer, "502 Bad Gateway")
+        if expect_continue:
+            writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+            await writer.drain()
+        print(f"ALLOW_MODEL {method} {target[:200]}", flush=True)
+        out_head = [
+            f"POST {target} HTTP/1.1",
+            f"Host: {MODEL_HOST}",
+            f"Authorization: Bearer {token}",
+            "Connection: close",
+            *(f"{k}: {v}" for k, v in headers),
+        ]
+        upstream.write(("\r\n".join(out_head) + "\r\n\r\n").encode("latin1"))
+        await upstream.drain()
+        if chunked:
+            await forward_chunked(reader, upstream)
+        elif content_length:
+            await forward_length(reader, upstream, content_length)
+        await forward_response(up_reader, writer)
+    except (OSError, ValueError, EOFError, asyncio.TimeoutError, asyncio.LimitOverrunError):
+        pass
+    finally:
+        writer.close()
+        if upstream:
+            upstream.close()
+
+
 async def main():
-    async with await asyncio.start_server(handle, "0.0.0.0", 3128) as server:
-        await server.serve_forever()
+    if MODE == "model":
+        async with await asyncio.start_server(handle_model, "0.0.0.0", MODEL_PORT) as server:
+            await server.serve_forever()
+    else:
+        async with await asyncio.start_server(handle, "0.0.0.0", 3128) as server:
+            await server.serve_forever()
 
 
 if __name__ == "__main__":

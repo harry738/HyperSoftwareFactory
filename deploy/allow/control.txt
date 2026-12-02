@@ -1,3 +1,6 @@
-# GitHub: on the control list only. The engine does every GitHub call; job containers never reach it.
+# GitHub and the model service: on the control list only. The engine does every GitHub call; agent job containers
+# reach the model through egress-model (which injects the login outside the job container), never via CONNECT.
 github.com
 api.github.com
+api.anthropic.com
+platform.claude.com
