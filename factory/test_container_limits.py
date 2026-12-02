@@ -27,11 +27,12 @@ launcher = importlib.util.module_from_spec(importlib.util.spec_from_loader("laun
 loader.exec_module(launcher)
 import proc  # noqa: E402  (the launcher put BIN on the path first)
 
-DEFAULTS = {"image": "factory-image:test", "hosts": [], "cpus": 2, "memory_mb": 4096, "pids": 512}
+DEFAULTS = {"image": "factory-image:test", "hosts": [], "services": [], "cpus": 2, "memory_mb": 4096, "pids": 512}
 CENTRAL = {"images": ["factory-image:test", "factory-image:python"], "hosts": ["registry.npmjs.org", "pypi.org"],
-           "cpus": 4, "memory_mb": 8192, "pids": 1024}
+           "cpus": 4, "memory_mb": 8192, "pids": 1024, "service_images": ["postgres:16", "redis:7"]}
 OUTSIDE = {"image": ("containers.image", "alpine:3"), "hosts": ("containers.hosts", ["evil.example.com"]),
-           "memory_mb": ("containers.memory_mb", 16384)}
+           "memory_mb": ("containers.memory_mb", 16384),
+           "services": ("containers.service_images", [{"name": "db", "image": "mysql:8"}])}
 
 
 def write(path, data):
@@ -95,11 +96,13 @@ def test_a_project_that_sets_nothing_gets_the_base_image_hosts_and_default_limit
     assert proc.containers({"containers": CENTRAL}, {}) == (DEFAULTS, None)
     # A centre that allows less than a default gives it the central limit.
     low = proc.containers({"containers": {"cpus": 1, "memory_mb": 1024, "pids": 64, "images": ["slim:1"]}}, {})
-    assert low == ({"image": "slim:1", "hosts": [], "cpus": 1, "memory_mb": 1024, "pids": 64}, None), low
+    assert low == ({"image": "slim:1", "hosts": [], "services": [], "cpus": 1, "memory_mb": 1024, "pids": 64}, None), low
 
 
 def test_a_project_may_pick_from_the_central_lists_and_ask_for_less():
-    mine = {"image": "factory-image:python", "hosts": ["pypi.org"], "cpus": 0.5, "memory_mb": 2048, "pids": 128}
+    mine = {"image": "factory-image:python", "hosts": ["pypi.org"], "cpus": 0.5, "memory_mb": 2048, "pids": 128,
+            "services": [{"name": "db", "image": "postgres:16", "env": {"POSTGRES_PASSWORD": "test"}},
+                         {"name": "cache", "image": "redis:7", "env": {}}]}
     assert proc.containers({"containers": CENTRAL}, {"containers": mine}) == (mine, None)
     at_limit = {"cpus": 4, "memory_mb": 8192, "pids": 1024}
     found, problem = proc.containers({"containers": CENTRAL}, {"containers": at_limit})
@@ -117,6 +120,35 @@ def test_a_setting_outside_a_central_limit_is_refused_and_named():
         found, problem = proc.containers({"containers": CENTRAL}, {"containers": mine})
         assert found is None and problem and setting in problem, (mine, problem)
     assert "containers" in proc.containers({}, {"containers": []})[1]
+
+
+def test_a_service_image_outside_the_central_list_is_refused_naming_the_setting():
+    for services in ([{"name": "db", "image": "mysql:8"}], [{"name": "db", "image": "postgres:16"},
+                                                            {"name": "other", "image": "postgres:17"}]):
+        found, problem = proc.containers({"containers": CENTRAL}, {"containers": {"services": services}})
+        assert found is None and "containers.services[" in problem and "containers.service_images" in problem, problem
+    # A centre that lists no service images permits none.
+    found, problem = proc.containers({}, {"containers": {"services": [{"name": "db", "image": "postgres:16"}]}})
+    assert found is None and "containers.service_images has none" in problem, problem
+
+
+def test_a_service_needs_a_plain_name_of_its_own_and_string_values():
+    db = {"name": "db", "image": "postgres:16"}
+    cases = [("db", "containers.services"), ([5], "containers.services[0]"),
+             ([{**db, "command": ["sh"]}], "containers.services[0].command"),
+             ([{**db, "volumes": ["/:/host"]}], "containers.services[0].volumes"),
+             ([{**db, "name": "Db"}], "containers.services[0].name"),
+             ([{**db, "name": "db.example.com"}], "containers.services[0].name"),
+             ([{**db, "name": "egress-jobs"}], "containers.services[0].name"),
+             ([{**db, "name": "dev-server"}], "containers.services[0].name"),
+             ([{**db, "name": "localhost"}], "containers.services[0].name"),
+             ([db, db], "containers.services[1].name"),
+             ([{**db, "env": {"A": 1}}], "containers.services[0].env"),
+             ([{**db, "env": {"NOT A NAME": "x"}}], "containers.services[0].env"),
+             ([{**db, "env": ["A=1"]}], "containers.services[0].env")]
+    for services, setting in cases:
+        found, problem = proc.containers({"containers": CENTRAL}, {"containers": {"services": services}})
+        assert found is None and problem and problem.startswith(setting), (services, problem)
 
 
 def test_an_invalid_central_block_is_refused_and_named():
