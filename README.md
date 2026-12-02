@@ -405,7 +405,7 @@ The target is to enforce these by the platform (branch protection, token scopes,
 
 **Quality before scale.** Source requirements and dependencies responsibly, preserve architectural intent, reject unnecessary complexity and independently verify usable software. The 100× ambition is verified outcomes per operator hour, subject to quality, security and cost constraints — not a measured result or a claim about code-generation speed.
 
-**Reuse before reinvention.** Evaluate established open-source solutions and architectural patterns, including Paperclip as a possible organisational layer, through narrow replaceable interfaces. HSF retains authority over execution, security, evidence and merge decisions. Learn from upstream engineering experience, community pain points and internal telemetry; validate improvement proposals before adoption.
+**Reuse before reinvention.** Evaluate established open-source solutions and architectural patterns through narrow replaceable interfaces. HSF retains authority over execution, security, evidence and merge decisions. Learn from upstream engineering experience, community pain points and internal telemetry; validate improvement proposals before adoption.
 
 [Read the 100× strategic master plan](reference/build-plan.md#100-strategic-master-plan--crawl-walk-run) for the horizons, adoption candidates, Kaizen loop and future customer discovery hypotheses. These are long-term proposals, not new release commitments. The current five-phase delivery sequence and all autonomy gates remain unchanged.
 
