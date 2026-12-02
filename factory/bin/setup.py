@@ -9,6 +9,7 @@ loosen it. No token is asked for or printed.
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import tempfile
@@ -83,7 +84,7 @@ def detect(repo):
     if (repo / "Cargo.toml").exists():
         return {"kind": "rust", "setup": None, "checks": "cargo test"}
     if (repo / "pytest.ini").exists() or python_tests(repo):
-        need = "python -m pip install -r requirements.txt" if (repo / "requirements.txt").exists() else None
+        need = "python -m pip install pytest -r requirements.txt" if (repo / "requirements.txt").exists() else "python -m pip install pytest"
         return {"kind": "python", "setup": need, "checks": "python -m pytest"}
     return None
 
@@ -113,8 +114,7 @@ LANG_STEP = {
     "node": "      - uses: actions/setup-node@v5\n        with:\n          node-version: lts/*\n",
     "corepack": "      - uses: actions/setup-node@v5\n        with:\n          node-version: lts/*\n      - run: corepack enable\n",
     "go": "      - uses: actions/setup-go@v6\n        with:\n          go-version-file: go.mod\n",
-    "python": ("      - uses: actions/setup-python@v6\n        with:\n          python-version: \"3.x\"\n"
-               "      - run: python -m pip install pytest\n"),
+    "python": "      - uses: actions/setup-python@v6\n        with:\n          python-version: \"3.x\"\n",
     "rust": "",  # ponytail: ubuntu-latest has cargo; add dtolnay/rust-toolchain when a project pins one
 }
 
@@ -224,19 +224,50 @@ def protection_body(current, runs):
     }
 
 
+def pr_workflow_runs(repo, sha):
+    """(run_ids, suite_ids) of GitHub Actions workflow runs on sha triggered by pull_request, or None if unreadable."""
+    got = gh_json(repo, "api", f"repos/{{owner}}/{{repo}}/actions/runs?head_sha={quote(sha, safe='')}&event=pull_request&per_page=100")
+    if not isinstance(got, dict) or not isinstance(got.get("workflow_runs"), list):
+        return None
+    runs = [w for w in got["workflow_runs"] if isinstance(w, dict) and w.get("event") == "pull_request"]
+    run_ids = {w["id"] for w in runs if w.get("id") is not None}
+    suite_ids = {w["check_suite_id"] for w in runs if w.get("check_suite_id") is not None}
+    return run_ids, suite_ids
+
+
+def _from_pr_run(run, run_ids, suite_ids):
+    """Whether a GitHub Actions check-run belongs to one of the pull_request workflow runs."""
+    for key in ("details_url", "html_url"):
+        m = re.search(r"/actions/runs/(\d+)(?:/|$)", run.get(key) or "")
+        if m:
+            return int(m.group(1)) in run_ids
+    suite = (run.get("check_suite") or {}).get("id")
+    if suite is not None:
+        return suite in suite_ids
+    return False
+
+
 def actions_runs(repo, sha):
-    """{name: app id} of the GitHub Actions check runs on a commit, or None when they cannot be read."""
+    """{name: app id} of the GitHub Actions pull_request check runs on a commit, or None when unreadable."""
+    pr_runs = pr_workflow_runs(repo, sha)
+    if pr_runs is None:
+        return None
+    run_ids, suite_ids = pr_runs
+    if not run_ids and not suite_ids:
+        return {}
     got = gh_json(repo, "api", f"repos/{{owner}}/{{repo}}/commits/{quote(sha, safe='')}/check-runs?per_page=100")
     if not isinstance(got, dict):
         return None
     return {r["name"]: (r.get("app") or {}).get("id") for r in got.get("check_runs", [])
-            if (r.get("app") or {}).get("slug") == "github-actions" and r.get("conclusion") != "skipped"}
+            if (r.get("app") or {}).get("slug") == "github-actions" and r.get("conclusion") != "skipped"
+            and _from_pr_run(r, run_ids, suite_ids)}
 
 
 def ci_runs(repo, base, last=5):
-    """[(name, app id)] of the CI checks every PR gets: the Actions runs, not skipped, on the head commit of
-    each of the newest merged PRs (up to `last`). A push-only job (a deploy) never runs on a PR head, and a
-    path-filtered or since-removed one misses some of them, so neither is required. None when unreadable."""
+    """[(name, app id)] of the CI checks every PR gets: the GitHub Actions runs triggered by pull_request,
+    not skipped, on the head commit of each of the newest merged PRs (up to `last`). Push-only workflows
+    (even when they also fire on same-repo PR branches), path-filtered jobs and since-removed jobs are
+    excluded so nothing that fails to report on a PR becomes required. None when unreadable."""
     merged = gh_json(repo, "pr", "list", "--state", "merged", "--base", base, "--limit", str(last), "--json", "headRefOid")
     if merged is None:
         return None
@@ -266,7 +297,11 @@ def on_github(repo, path, ref):
 def open_pr(repo):
     """The open onboarding PR as {"number", "url"}, None when there is none, False when gh cannot tell."""
     listed = gh_json(repo, "pr", "list", "--head", BRANCH, "--state", "open", "--json", "number,url")
-    return False if listed is None else (listed[0] if listed else None)
+    if not isinstance(listed, list):
+        return False
+    if not listed:
+        return None
+    return listed[0] if isinstance(listed[0], dict) else False
 
 
 # ---- rows -------------------------------------------------------------------------------------------------

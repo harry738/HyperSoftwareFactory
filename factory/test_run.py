@@ -168,6 +168,14 @@ elif a[0] == "api" and a[1].endswith("/protection"):  # stored as GitHub answers
         out(s["protection"])
     else:
         sys.exit("gh: Branch not protected (HTTP 404)")
+elif a[0] == "api" and "/actions/runs" in a[1]:  # workflow_runs: {sha: [{id, event, check_suite_id}]}
+    from urllib.parse import parse_qs, urlsplit
+    q = parse_qs(urlsplit(a[1]).query)
+    sha, ev = q.get("head_sha", [None])[0], q.get("event", [None])[0]
+    runs = s.get("workflow_runs", {}).get(sha, []) if sha else [r for rs in s.get("workflow_runs", {}).values() for r in rs]
+    if ev:
+        runs = [r for r in runs if r.get("event") == ev]
+    out({"workflow_runs": runs})
 elif a[0] == "api" and "/check-runs" in a[1]:  # check_runs: {commit or branch: [runs]}
     out({"check_runs": s.get("check_runs", {}).get(a[1].split("/commits/")[1].split("/")[0], [])})
 elif a[0] == "api" and "/contents/" in a[1]:  # GitHub's copy of the clone's origin
@@ -1488,12 +1496,27 @@ def test_setup_fixes_repo_settings_and_only_tightens_protection():
                            "required_conversation_resolution": {"enabled": True},
                            "required_pull_request_reviews": {"required_approving_review_count": 2, "dismiss_stale_reviews": True,
                                                              "dismissal_restrictions": {"users": [{"login": "lead"}], "teams": [], "apps": []}}}
-        actions = lambda name, **more: {"name": name, "app": {"slug": "github-actions", "id": 15368}, **more}
-        # Only a check every recent PR got is required: not main's push-only deploy, not the docs job one PR
-        # happened to trigger, not a skipped job, not another app's check.
-        s["check_runs"] = {"main": [actions("test (ubuntu-latest)"), actions("deploy")],
-                           "pr1": [actions("test (ubuntu-latest)"), actions("docs"), actions("deploy", conclusion="skipped")],
-                           "pr2": [actions("test (ubuntu-latest)"), {"name": "preview", "app": {"slug": "some-host", "id": 8}}]}
+        actions = lambda name, run, suite, **more: {
+            "name": name, "app": {"slug": "github-actions", "id": 15368},
+            "details_url": f"https://example.test/o/demo/actions/runs/{run}/job/1",
+            "check_suite": {"id": suite}, **more,
+        }
+        # Only a check every recent PR got from a pull_request workflow is required: not main's push-only deploy,
+        # not a push-only workflow that also fired on same-repo PR branches, not the docs job one PR happened to
+        # trigger, not a skipped job, not another app's check.
+        s["workflow_runs"] = {
+            "pr1": [{"id": 101, "event": "pull_request", "check_suite_id": 201},
+                    {"id": 102, "event": "push", "check_suite_id": 202}],
+            "pr2": [{"id": 111, "event": "pull_request", "check_suite_id": 211},
+                    {"id": 112, "event": "push", "check_suite_id": 212}],
+        }
+        s["check_runs"] = {
+            "main": [actions("test (ubuntu-latest)", 1, 1), actions("deploy", 2, 2)],
+            "pr1": [actions("test (ubuntu-latest)", 101, 201), actions("docs", 101, 201),
+                    actions("deploy", 101, 201, conclusion="skipped"), actions("branch-deploy", 102, 202)],
+            "pr2": [actions("test (ubuntu-latest)", 111, 211), actions("branch-deploy", 112, 212),
+                    {"name": "preview", "app": {"slug": "some-host", "id": 8}, "check_suite": {"id": 211}}],
+        }
         s["saved_prs"], s["prs"] = s["prs"], [
             {"number": 900 + n, "url": f"https://example.test/pull/{900 + n}", "head": f"merged-{n}", "state": "MERGED",
              "headRefOid": f"pr{n}", "comments": []} for n in (1, 2)]
@@ -1553,7 +1576,7 @@ def test_setup_fixes_repo_settings_and_only_tightens_protection():
         assert res.returncode != 0 and "not a row" in res.stderr, res.stderr
     finally:
         def reset(s):
-            for key in ("repo", "protection", "protection_put", "check_runs"):
+            for key in ("repo", "protection", "protection_put", "check_runs", "workflow_runs"):
                 s.pop(key, None)
             s["prs"] = s.pop("saved_prs")
         gh_state(reset)

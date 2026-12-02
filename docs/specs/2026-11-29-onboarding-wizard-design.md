@@ -45,9 +45,9 @@ The command comes from the repo's markers, first match wins:
 | the same with no lockfile | `npm install` | `npm test` |
 | `go.mod` | none | `go test ./...` |
 | `Cargo.toml` | none | `cargo test` |
-| a tracked `test_*.py` or `*_test.py`, or `pytest.ini` | `python -m pip install -r requirements.txt` when that file exists, otherwise none | `python -m pytest` |
+| a tracked `test_*.py` or `*_test.py`, or `pytest.ini` | `python -m pip install pytest -r requirements.txt` when `requirements.txt` exists, otherwise `python -m pip install pytest` | `python -m pytest` |
 
-The CI workflow adds the toolchain step for each: `setup-node` (and `corepack enable` for pnpm and yarn), `setup-go`, `setup-python` with `pip install pytest`, or nothing for cargo.
+The CI workflow adds the toolchain step for each: `setup-node` (and `corepack enable` for pnpm and yarn), `setup-go`, `setup-python`, or nothing for cargo.
 
 npm's placeholder test script (`echo "Error: no test specified" && exit 1`) is not a test script. With no marker, the `checks-sh` and `ci` rows have no fix and keep their advice. In `factory setup` the operator can edit the command before it is written. The workflow writes each command as a YAML literal block, so an edited command cannot break the file, and the wizard re-reads the rows after each fix, so the CI row shows the command `checks.sh` now runs.
 
@@ -56,7 +56,7 @@ npm's placeholder test script (`echo "Error: no test specified" && exit 1`) is n
 A project can tighten controls, never loosen them. The PUT body starts from the current protection and only adds:
 
 - a required PR review block (0 approvals: the operator merges their own PRs), kept as it is when one exists;
-- required status checks: the existing ones, with their app ids, plus the GitHub Actions checks every recent PR got: those that ran, not skipped, on the head commit of each of the five newest merged PRs. A push-only job such as a deploy never runs on a PR head, and a path-filtered or removed job misses some of them, so neither becomes required: a required check no PR reports would block every merge. `strict` is kept, or true when new;
+- required status checks: the existing ones, with their app ids, plus the GitHub Actions checks every recent PR got: those triggered by `pull_request` (not skipped) on the head commit of each of the five newest merged PRs. Push-only jobs such as a deploy (even when triggered on same-repo PR branches), and path-filtered or removed jobs that miss some PRs, are excluded so nothing a PR fails to report becomes required. `strict` is kept, or true when new;
 - force-pushes and deletion forbidden.
 
 `enforce_admins`, push restrictions and any stricter existing setting are kept. With no CI check on a merged PR yet, the fix still requires a PR, and the row tells the operator to run the wizard again once one has merged; the onboarding PR is usually that one.

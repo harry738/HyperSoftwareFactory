@@ -237,6 +237,82 @@ def test_settings_fix_button():
         shutil.rmtree(site, ignore_errors=True)
 
 
+def test_settings_fix_does_not_reopen_or_leak_after_close():
+    """Closing Settings or switching projects while POST /<slug>/fix is in flight never reopens Settings or leaks output."""
+    from playwright.sync_api import sync_playwright
+
+    site = Path(tempfile.mkdtemp(prefix="dash-browser-"))
+    make_hub_site(site)
+    projects = json.loads((site / "projects.json").read_text(encoding="utf-8"))
+    beta = {**projects[0], "slug": "beta", "name": "Beta"}
+    (site / "projects.json").write_text(json.dumps([projects[0], beta]), encoding="utf-8")
+    (site / "beta").mkdir()
+    shutil.copyfile(site / "alpha" / "jobs.json", site / "beta" / "jobs.json")
+    row = {"id": "auto-delete", "ok": False, "what": "head branches deleted on merge", "fix": "turn it on",
+           "change": "PATCH repos/{owner}/{repo} delete_branch_on_merge=true"}
+    alpha_settings = json.loads((site / "alpha" / "settings.json").read_text(encoding="utf-8"))
+    (site / "alpha" / "settings.json").write_text(json.dumps({**alpha_settings, "readiness": [row]}), encoding="utf-8")
+    (site / "beta" / "settings.json").write_text(json.dumps({**alpha_settings, "readiness": []}), encoding="utf-8")
+
+    release = threading.Event()
+    posted = threading.Event()
+
+    class SlowFixer(SimpleHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            posted.set()
+            release.wait(timeout=5)
+            out = json.dumps({"ok": True, "output": "alpha fix output"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(SlowFixer, directory=str(site)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page()
+            page.goto(f"http://127.0.0.1:{server.server_address[1]}/dashboard.html")
+            page.wait_for_selector("#settings:not([hidden])")
+
+            page.click("#settings")
+            page.wait_for_selector("#s-body .s-fix")
+            page.once("dialog", lambda d: d.accept())
+            page.click("#s-body .s-fix")
+            assert posted.wait(timeout=5), "POST /alpha/fix was not sent"
+            page.click("#s-drawer .close")
+            release.set()
+            page.wait_for_timeout(300)
+            assert "settings-open" not in (page.get_attribute("body", "class") or ""), "Settings reopened after close"
+
+            posted.clear()
+            release.clear()
+            page.click("#settings")
+            page.wait_for_selector("#s-body .s-fix")
+            page.once("dialog", lambda d: d.accept())
+            page.click("#s-body .s-fix")
+            assert posted.wait(timeout=5)
+            page.click("#s-drawer .close")
+            page.click("#projects button:has-text('Beta')")
+            page.click("#settings")
+            page.wait_for_selector("#s-body .s-note")
+            release.set()
+            page.wait_for_timeout(300)
+            assert page.inner_text("#s-num") == "Beta"
+            assert page.locator("#s-body .s-fixed").count() == 0, "alpha fix result leaked into beta Settings"
+            browser.close()
+    finally:
+        release.set()
+        server.shutdown()
+        shutil.rmtree(site, ignore_errors=True)
+
+
 def main() -> int:
     if os.environ.get("FACTORY_BROWSER_TESTS") != "1":
         print("skipped: set FACTORY_BROWSER_TESTS=1 to run the browser check")
@@ -247,6 +323,8 @@ def main() -> int:
     print("ok  browser: the same for the Settings drawer")
     test_settings_fix_button()
     print("ok  browser: FIX asks first, then posts the change")
+    test_settings_fix_does_not_reopen_or_leak_after_close()
+    print("ok  browser: FIX never reopens closed Settings or leaks across projects")
     return 0
 
 

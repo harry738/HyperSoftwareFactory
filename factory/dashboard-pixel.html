@@ -939,7 +939,7 @@ function settingsHtml(data) {
   ].join('')
 }
 
-async function openSettings(from) {
+async function openSettings(from, fixedMessage = '') {
   if (!current.slug || openJobId) return
   const gen = ++settingsGen
   const p = current
@@ -955,8 +955,7 @@ async function openSettings(from) {
   for (const el of document.body.children) if (el.id !== 's-overlay') el.inert = true
   setTimeout(() => { if (settingsOpen && gen === settingsGen) $('s-drawer').querySelector('.close').focus() }, 260)
   let html, said
-  const fixed = lastFix ? `<pre class="s-note s-fixed">${esc(lastFix)}</pre>` : ''
-  lastFix = ''
+  const fixed = fixedMessage ? `<pre class="s-note s-fixed">${esc(fixedMessage)}</pre>` : ''
   try {
     const data = JSON.parse(await fetchText(`${p.slug}/settings.json`))
     html = data.error ? `<p class="note">${esc(data.error)}</p>` : settingsHtml(data)
@@ -965,21 +964,22 @@ async function openSettings(from) {
     html = `<p class="note">${esc(err.message)}</p>`
     said = `Settings could not be read: ${err.message}`
   }
-  if (gen !== settingsGen) return // closed, or opened again, while it loaded
+  if (!settingsOpen || gen !== settingsGen || current.slug !== p.slug) return // closed, switched project, or opened again while it loaded
   $('s-body').innerHTML = READ_ONLY + fixed + html
   $('s-body').removeAttribute('aria-busy')
   $('s-status').textContent = said // the drawer's live region: focus stays on Close while this loads
 }
 
 // FIX: confirm the exact change, POST it, then read the settings again (the server dropped its cached checklist).
-let lastFix = ''
 $('s-body').addEventListener('click', async (e) => {
   const b = e.target.closest('.s-fix')
-  if (!b || b.disabled || !window.confirm(`Make this change?\n\n${b.dataset.change}`)) return
+  if (!b || b.disabled) return
+  const slug = current.slug, gen = settingsGen
+  if (!slug || !settingsOpen || !window.confirm(`Make this change?\n\n${b.dataset.change}`)) return
+  if (!settingsOpen || gen !== settingsGen || current.slug !== slug) return
   for (const other of $('s-body').querySelectorAll('.s-fix')) other.disabled = true
   b.textContent = 'FIXING…'
   $('s-status').textContent = 'Making the change…'
-  const slug = current.slug, gen = settingsGen
   let said
   try {
     const res = await fetch(`${slug}/fix`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -991,9 +991,8 @@ $('s-body').addEventListener('click', async (e) => {
     said = `Not done: ${err.message}`
   }
   // Settings closed, or another project picked, while the fix ran: do not reopen it or show this result elsewhere.
-  if (gen !== settingsGen || current.slug !== slug) return
-  lastFix = said
-  openSettings($('settings'))
+  if (!settingsOpen || gen !== settingsGen || current.slug !== slug) return
+  openSettings(settingsOpener || $('settings'), said)
 })
 
 function closeSettings() {
