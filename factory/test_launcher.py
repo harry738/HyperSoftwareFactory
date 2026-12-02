@@ -405,15 +405,13 @@ def test_an_agent_stage_has_claude_scrub_the_login_from_the_commands_it_starts()
     shell commands, hooks and MCP servers it starts; the scrub needs Claude Code's bubblewrap sandbox, and that needs
     the job seccomp profile. setup.sh, checks.sh and the git runs get no login and no claude, so neither."""
     seccomp = ["--security-opt", f"seccomp={launcher.SECCOMP}"]
-    unconfined = ["--security-opt", "apparmor=unconfined"]
-    paths = ["--security-opt", "systempaths=unconfined"]
     assert Path(launcher.SECCOMP).is_file(), launcher.SECCOMP
     for role in ("builder", "reviewer-code", "intake", "spec-writer", "approver"):
         pairs = flag_pairs(launcher.docker_args(request(role=role))[0])
-        assert ["-e", "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1"] in pairs and seccomp in pairs and unconfined in pairs and paths in pairs, (role, pairs)
+        assert ["-e", "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1"] in pairs and seccomp in pairs, (role, pairs)
     for role in launcher.SCRIPTS:
         args = launcher.docker_args(script_request(role))[0]
-        assert "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1" not in args and seccomp not in flag_pairs(args)             and unconfined not in flag_pairs(args) and paths not in flag_pairs(args), (role, args)
+        assert "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1" not in args and seccomp not in flag_pairs(args), (role, args)
     # control hides the image's managed settings (compose.yaml); no job container does.
     for args in [launcher.docker_args(request(role=r))[0] for r in launcher.ROLES if r not in launcher.SCRIPTS] + [
             launcher.docker_args(script_request(r))[0] for r in launcher.SCRIPTS]:

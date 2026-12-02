@@ -38,6 +38,11 @@ on the engine, and a listener on the Docker host's own network for the host. The
   issue 2  the stand-in goes silent; the stall kill hangs up, and the launcher kills and removes the container
   offline  with the job proxy stopped, nothing leaves a job container
 
+On an engine that applies AppArmor, such as Docker Engine on Ubuntu (GitHub's runners), Claude Code's sandbox cannot
+start in a job container (issue #164). There the test checks that check 7 fails and `factory run` stops before any
+stage, still runs the extra and offline parts, and prints a skip line for the parts that need a stage. On Docker
+Desktop, which applies none, every part runs.
+
 The engine runs in a container with no network, with test_run.py's stand-in for gh. The same file is the
 engine's script (`control`, `offline`) and the stand-in (`stage`, `outbound`, `agent`) inside the containers.
 The image has Claude Code, with deploy/managed-settings.json and the sandbox's bubblewrap and socat, as the factory's
@@ -128,6 +133,7 @@ def host():
     if not available():
         print("skipped: no Linux Docker engine here")
         return
+    apparmor = "name=apparmor" in docker("info", "--format", "{{json .SecurityOptions}}").stdout
     build = docker("build", "-q", "-t", IMAGE, "-f", "-", str(ROOT), input=DOCKERFILE, timeout=900)
     assert build.returncode == 0, build.stdout + build.stderr
     tag = secrets.token_hex(4)
@@ -178,7 +184,8 @@ def host():
             if "listening" in docker("logs", launcher).stdout:
                 break
             time.sleep(0.2)
-        engine = ["run", "--rm", "--network", "none", "-v", f"{work}:/vol", "-v", f"{sock}:/run/launcher", IMAGE, "python", ME]
+        engine = ["run", "--rm", "--network", "none", "-v", f"{work}:/vol", "-v", f"{sock}:/run/launcher",
+                  "-e", f"FACTORY_TEST_APPARMOR={int(apparmor)}", IMAGE, "python", ME]
         res = docker(*engine, "control", *others, timeout=900)
         print(res.stdout, end="")
         assert res.returncode == 0, res.stdout + res.stderr + docker("logs", launcher).stdout
@@ -370,6 +377,8 @@ def control():
 
     res = t.factory("run", "demo", "1", **stand_in)
     out = res.stdout + res.stderr
+    if os.environ.get("FACTORY_TEST_APPARMOR") == "1":
+        return confined(t, res, others)
     assert res.returncode == 0, out
     assert "isolation: " in out and "passed its checks" in out, out
     gap = "the login is readable from the Claude Code process, by a process beside it as the same user: "
@@ -482,6 +491,32 @@ def resumed(stand_in):
     rows = [json.loads(line) for line in (d / "usage.jsonl").read_text().splitlines()]
     assert [(r["how"], r["session"]) for r in rows] == [("failed", "s-intake-5"), ("ok", "s-intake-5")], rows
     print("ok  a stage that failed for a passing reason was retried in a new container and resumed its session")
+
+
+def confined(t, res, others):
+    """On an engine that applies AppArmor: check 7 fails closed and no stage runs (issue #164). The job checks that
+    need no sandbox still run from a job container."""
+    out = res.stdout + res.stderr
+    assert res.returncode != 0 and "FAIL  a command Claude Code starts ran" in out, out
+    jobs = sorted(Path("/vol").glob("demo/jobs/001-*"))
+    assert not [j for j in jobs if (j / "intake.md").exists()], "no stage ran"
+    print("ok  on an engine that applies AppArmor, check 7 fails and `factory run` stops before any stage")
+    d = jobs[0] if jobs else Path("/vol/demo/jobs/001-confined")
+    d.mkdir(parents=True, exist_ok=True)
+    res = launch(d, ["python", "/opt/factory/deploy/verify.py", "job", "--allow=pypi.org",
+                     *(f"--unreachable={a}" for a in others)], CLAUDE_CODE_OAUTH_TOKEN=LOGIN)
+    out = res.stdout + res.stderr
+    assert "FAIL  a command Claude Code starts ran" in out, out
+    for line in ("ok    pypi.org (200)", "ok    api.anthropic.com (200)", "ok    CONNECT example.com:443",
+                 "ok    CONNECT 1.1.1.1:443", "ok    CONNECT github.com:443", "ok    CONNECT api.github.com:443",
+                 "ok    TCP 443 to 1.1.1.1", "ok    host.docker.internal does not resolve",
+                 *(f"ok    {a} does not connect" for a in others)):
+        assert line in out, (line, out)
+    print("ok  from a job container, the model service and a project's host are reachable through egress-jobs;"
+          " GitHub, other hosts by name or address, the Docker host, control's proxy and a container on the"
+          " default network are not")
+    print("skipped: issues 1 to 5, login and resume need an engine where Claude Code's sandbox starts, such as"
+          " Docker Desktop (issue #164)")
 
 
 def agent():

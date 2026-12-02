@@ -20,9 +20,5 @@ jobs:
         with:
           python-version: "3.x"
       - run: pip install -r requirements.txt
-      # Agent stages run unconfined by AppArmor, and Ubuntu 24.04 restricts user namespaces for unconfined processes;
-      # bubblewrap needs them. deploy/README.md lists this as a host requirement. Check 7 fails closed without it.
-      - if: runner.os == 'Linux'
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: bash scripts/test.sh
         shell: bash
