@@ -979,15 +979,20 @@ $('s-body').addEventListener('click', async (e) => {
   for (const other of $('s-body').querySelectorAll('.s-fix')) other.disabled = true
   b.textContent = 'FIXING…'
   $('s-status').textContent = 'Making the change…'
+  const slug = current.slug, gen = settingsGen
+  let said
   try {
-    const res = await fetch(`${current.slug}/fix`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    const res = await fetch(`${slug}/fix`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: b.dataset.fix }) })
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     const r = await res.json()
-    lastFix = `${r.ok ? 'Done' : 'Not done'}: ${r.output}`
+    said = `${r.ok ? 'Done' : 'Not done'}: ${r.output}`
   } catch (err) {
-    lastFix = `Not done: ${err.message}`
+    said = `Not done: ${err.message}`
   }
+  // Settings closed, or another project picked, while the fix ran: do not reopen it or show this result elsewhere.
+  if (gen !== settingsGen || current.slug !== slug) return
+  lastFix = said
   openSettings($('settings'))
 })
 

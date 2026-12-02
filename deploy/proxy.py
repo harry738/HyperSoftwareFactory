@@ -2,6 +2,12 @@
 
 Rules are one host per line in $ALLOW_DIR/*.txt; ".example.com" matches its
 subdomains. The files are read on every request, so a change needs no restart.
+$ALLOW_LIST picks the list, and deploy/compose.yaml runs one proxy for each:
+
+  control   base.txt and control.txt (the model service and GitHub)
+  job       base.txt and every other file, a project's registries (no GitHub)
+
+Any other value gets the job list, the shorter one.
 """
 
 import asyncio
@@ -12,12 +18,20 @@ import socket
 from pathlib import Path
 
 ALLOW = Path(os.environ.get("ALLOW_DIR", "/allow"))
+LIST = os.environ.get("ALLOW_LIST", "job")
 HOST = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)+")
 
 
-def allowed(host):
-    # base.txt first: a project's broken file must not take the base hosts with it.
-    for f in sorted(ALLOW.glob("*.txt"), key=lambda f: (f.name != "base.txt", f.name)):
+def files(which):
+    """The rule files of a list, base.txt first: a project's broken file must not take the base hosts with it."""
+    if which == "control":
+        return [ALLOW / "base.txt", ALLOW / "control.txt"]
+    projects = sorted(f for f in ALLOW.glob("*.txt") if f.name not in ("base.txt", "control.txt"))
+    return [ALLOW / "base.txt", *projects]
+
+
+def allowed(host, which=None):
+    for f in files(LIST if which is None else which):
         try:
             lines = f.read_text(encoding="utf-8-sig").splitlines()
         except (OSError, UnicodeError) as e:  # PowerShell's `>` writes UTF-16

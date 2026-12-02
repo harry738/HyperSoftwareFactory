@@ -28,7 +28,7 @@ The user is the operator: the one person who sets policy and decides every job t
 4. At most three review-fix rounds per job.
 5. All secrets stay outside the sandbox.
 6. Always-stop rules by label and path outrank everything, including the Dev council. A branch that fails the gate or touches a protected path does not merge in any mode.
-7. Autonomy is earned per project, on measured jobs on a real project. In the default mode, `supervised`, every job stops for the operator until the Dev council has earned merge power. Only a person can select FullAuto mode; no agent, and not the factory itself, can turn it on.
+7. Autonomy is earned per project, on measured jobs on a real project. In the default mode, `supervised`, every job stops for the operator until the Dev council has earned merge power. Only a person can select FullAuto mode or switch a project's roadmap autopilot on; no agent, and not the factory itself, can turn either on.
 8. Enforce in scripts and platform settings, not in prompts.
 9. Backpressure before forward pressure: checks, budgets and isolation land before anything that creates more work.
 10. This repo is public. Nothing in it names a real project, a private repo or a local path.
@@ -38,6 +38,6 @@ The six-release roadmap in the build plan governs delivery priority. Until a sep
 ## Not building
 
 - Steering a run while it is in progress. Feedback goes in between rounds.
-- Other models for the builder or the reviewers. Only council seats use other vendors.
+- Other models for the builder or the reviewers, for now. Claude is the only engine until the provider layer (R5.3). Before then only council seats use other vendors.
 - A merge queue, a webhook server, a mobile app.
 - Parallel builders inside one spec, Prometheus metrics, microVM isolation. Each waits for evidence that it is needed.

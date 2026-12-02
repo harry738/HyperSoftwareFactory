@@ -81,8 +81,9 @@ Before running:
 
 1. Implement the project's `checks.sh` under `$FACTORY_HOME/projects/project-alpha/` (the template deliberately fails).
 2. Review `config.json`, protected/sensitive paths, budgets and base branch; keep `unattended_merge: false`. An unattended merge needs the JSON boolean `true`: a missing key or any other value means a person merges, so a project that relied on the old default must set the key explicitly. `model_ladder` lists models best first: when a stage's model is unavailable (usage limit, no access, or a CLI too old for it), the stage moves to the next one down. A project onboarded before the key existed has no fallback until it adds it. `mcp` grants MCP servers stage by stage: each entry gives a `server` definition, a `why` and the `stages` that may use it (for example `builder`). No stage gets any other server, and the readiness checklist lists each grant and its reason. When `checks.sh` fails, the gate runs it once more; a fail then a pass is a flake, marked `FLAKY: yes` in `checks.md` and logged to `flakes.jsonl` in the jobs folder. `flaky_policy` decides it: `"fail"` (the default, and any value but `"pass"`) fails the gate, `"pass"` passes it. `stage_command_timeout_minutes` (default 30) is the longest one shell command in a stage may run, so a long test suite runs in one command; it is capped at `stage_timeout_minutes` and at `stage_stall_minutes` (default 35). The stall clock sees only the CLI's own events, and the CLI sends none while a command runs, even if the command prints, so a project that raises the command limit raises the stall limit above it too. A project onboarded with the old 20-minute stall limit gets 20-minute commands until it raises that limit. `pr.rules` is the PR policy: an ordered list, run for every open PR at the start of each run, where the first match wins. Each rule has an `if` (`draft`, `factory`, each `true` or `false`; a factory PR is a same-repo PR on a job's branch), a `then` (`notify`, or `label` with a `label` to add) and a `why`. A PR no rule matches is notified. An invalid policy refuses the run, and the readiness checklist names the rule and the field.
-3. Provide `AGENTS.md` or `CLAUDE.md` and `CONTEXT.md` in the project. Enable required CI and branch protection.
-4. Keep the factory home and credentials outside public repositories.
+3. `$FACTORY_HOME/config.json` is the factory-wide configuration, read by every project and never written by the engine. `runner` says how agent stages, `checks.sh` and `setup.sh` run: `local` (the default) starts them as local processes; `docker` runs each agent stage, each `setup.sh` run and the gate's `checks.sh` in its own job container through the launcher in [deploy/](deploy/README.md), with a trusted package cache per project, written only by `setup.sh` on the base branch's commit, and a private cache per job. In `docker` mode each job has its own git clone, in which the engine runs no git: its commits come back as a bundle that the engine checks before it takes them. The gate checks a clean checkout of the job's commit, with `setup.sh` and `checks.sh` each in a new job container, never the builder's clone. Any other value refuses the run. A project's `config.json` cannot set it. Its `containers` block states the most any project's job containers may do: the permitted images and hosts, and the CPU, memory and process limits. A project's own `containers` block picks at or below them, and a project that sets nothing gets the base image, the base hosts and the default limits; a project outside a limit is refused at onboarding and at the start of every run, naming the setting ([reference/config.md](reference/config.md#central-container-limits)).
+4. Provide `AGENTS.md` or `CLAUDE.md` and `CONTEXT.md` in the project. Enable required CI and branch protection.
+5. Keep the factory home and credentials outside public repositories.
 
 Label a small issue `factory` with acceptance criteria. Then run:
 
@@ -91,6 +92,9 @@ python factory/bin/factory run project-alpha 42
 python factory/bin/factory status project-alpha
 python factory/bin/factory check project-alpha   # the readiness checklist again; --json for the rows
 python factory/bin/factory setup project-alpha   # the onboarding wizard: fix each row it can, asking first
+python factory/bin/factory roadmap project-alpha check   # check projects/project-alpha/roadmap.json; reads only
+python factory/bin/factory roadmap project-alpha sync    # compute each item's status and rank into roadmap.status.json; write ROADMAP.md; log the sync in roadmap.runs.jsonl; report a stale published snapshot
+python factory/bin/factory roadmap project-alpha view    # print ROADMAP.md; --table prints the snapshot table; reads only
 # Process the project's queue when ready:
 python factory/bin/factory run project-alpha
 # Or work it every 600 seconds until a stop file appears:
@@ -103,7 +107,7 @@ python factory/bin/factory job project-alpha feedback 42 < note.md   # or, waiti
 
 The scripts in `factory/bin/` other than `factory` need both `FACTORY_HOME` and `FACTORY_PROJECT`, which `factory run` and `factory job` set for them; without both, a script stops and says how to set them.
 
-Replace 42 with your issue number. The loop waits 600 seconds after each run ends, then starts the next. The stop file, `$FACTORY_HOME/work/project-alpha/stop`, takes effect only after the current run exits. The loop does not delete it, so remove it before you start the loop again. To stop a hung run, create the stop file, then end the `run` process (or press Ctrl+C in the loop's terminal). The job stays in the stage it last recorded, as after a failed stage, and the next run resumes it. Review checks, PR evidence and the operator decision before merging. No packaged pip CLI or production-ready FullAuto is claimed. [Running the central factory](reference/running-the-central-factory.md) covers the full command line, the factory home, `job` commands for one project and asking for another round from a pull request.
+Replace 42 with your issue number. Every run first fast-forwards the project's clone to `origin/<base>` and prints the commit it reads from. A clone on another branch, with uncommitted changes, or diverged stops the run with a `checkout:` message and is left untouched. The loop waits 600 seconds after each run ends, then starts the next. The stop file, `$FACTORY_HOME/work/project-alpha/stop`, takes effect only after the current run exits. The loop does not delete it, so remove it before you start the loop again. To stop a hung run, create the stop file, then end the `run` process (or press Ctrl+C in the loop's terminal). The job stays in the stage it last recorded, as after a failed stage, and the next run resumes it. Review checks, PR evidence and the operator decision before merging. No packaged pip CLI or production-ready FullAuto is claimed. [Running the central factory](reference/running-the-central-factory.md) covers the full command line, the factory home, `job` commands for one project and asking for another round from a pull request.
 
 ### Control room
 
@@ -389,7 +393,7 @@ The target is to enforce these by the platform (branch protection, token scopes,
 
 ## Roadmap
 
-One roadmap: the [build plan](reference/build-plan.md). It sets the release sequence, decisions and engine tasks. The [roadmap management operating model](reference/build-plan.md#roadmap-management--operating-model-v68-proposal) proposes GitHub Projects V2 as the operational portfolio view, with issue-to-roadmap traceability, evidence-led prioritisation and phased automation. The release names and exit criteria are summarised here.
+One roadmap: the [build plan](reference/build-plan.md). It sets the release sequence, decisions and engine tasks. Its [product direction](reference/build-plan.md#product-direction) says who the factory is for. Its [roadmap autopilot](reference/build-plan.md#roadmap-management--the-roadmap-autopilot) section says how the factory will keep a roadmap for each project. The release names and exit criteria are summarised here.
 
 **Now: R1, the reliable factory.** Next is E1.6, the first job on a real project, which needs the operator. Then CI classification (R1.3), the PR policy (R1.7) and the rest of serial merging (R1.9).
 
@@ -404,7 +408,7 @@ One roadmap: the [build plan](reference/build-plan.md). It sets the release sequ
 
 Autonomy levels L1–L4 are earned per project on real jobs and are defined in the build plan.
 
-Now–Next–Later is a view of R1–R6, not a new release sequence. The existing queue label remains the execution authorisation mechanism; portfolio rank cannot bypass engine policy. GitHub Projects and roadmap automation are proposed, not configured or implemented by this documentation change.
+Now–Next–Later is a view of R1–R6, not a new release sequence. The existing queue label remains the execution authorisation mechanism; portfolio rank cannot bypass engine policy. The roadmap autopilot is designed and not built.
 
 This is a product summary, not a change to the delivery order. Alternative builders, mid-run steering, a merge queue, webhook server and mobile app are not in scope.
 
@@ -417,6 +421,7 @@ This is a product summary, not a change to the delivery order. Alternative build
 | [Integrations](INTEGRATIONS.md) | Current, planned and candidate components |
 | [Security](SECURITY.md) | Trust boundaries and residual risk |
 | [Build plan](reference/build-plan.md) | Authoritative implementation roadmap |
+| [Roadmap file](reference/roadmap.md) | The per-project `roadmap.json` format, `factory roadmap check`, the computed `roadmap.status.json` and `ROADMAP.md` that `factory roadmap sync` writes, the run log `roadmap.runs.jsonl`, the sync at the start of `factory run`, `factory roadmap view`, and how to publish a snapshot of the table |
 | [Reference architecture](reference/software-factory-reference-architecture.md) | Target design, security and observability |
 | [Multi-project architecture](reference/factory-multi-project-architecture.md) | One factory, many repositories |
 | [Competitor analysis](reference/feature-comparison.md) | Comparative research |

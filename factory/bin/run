@@ -18,6 +18,25 @@ across all its stages. Hitting any of them hands the job to a person
 (`job stop`); `job retry` puts it back. A stage that fails for a passing reason,
 such as a rate limit, is tried again after a wait.
 
+Every run starts by bringing the main checkout, which intake reads, up to
+origin/<base>: fetch, then fast-forward only, and print `checkout: <base> at
+<commit>`. A checkout on another branch, with uncommitted changes to tracked
+files, that cannot fetch or that has diverged stops the run with a `checkout:`
+line and exit 1, before anything else runs, and is left untouched.
+
+A project with a roadmap.json then syncs its roadmap (factory/bin/roadmap sync
+--run), before any job. The sync drives nothing yet: a refused, halted or failed
+sync is reported and the run goes on.
+
+With `runner` "docker" in $FACTORY_HOME/config.json, each agent stage runs in its own job container, started
+by the launcher (factory/bin/launcher): it sees the job's working copy at /work, its inputs (the job folder without
+job.json and the cost rows) read-only at /job, and writes to an empty /out, from which this script copies in only
+the files that stage writes. The builder's checks command is `bash /checks/checks.sh`: the project's checks.sh is
+mounted read-only, without the rest of its config folder. The working copy is the job's own clone, and git
+runs there only in job containers: after the builder, `job` takes its commits into the engine's clone as a bundle, and
+the review's diff and its check that the branch did not change read that clone. Before a job's first stage in a run, deploy/verify.py checks the job container's
+isolation; a failing check stops the run.
+
 A project can also have a daily budget (`daily_budget_usd`, UTC days). Once
 today's spend across all its jobs reaches it, the run ends before the next stage
 and every job stays where it is, for the next run to pick up.
@@ -64,6 +83,12 @@ DOWN = set()  # models found unavailable during this run, so later stages skip t
 DAILY_BUDGET = CONFIG.get("daily_budget_usd")  # None: no daily cap
 DONE = {"merged", "rejected", "needs-info", "needs-human"}
 TOKENS = {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN"}
+DOCKER = proc.runner() == "docker"  # an unsupported runner refuses the whole run here, before any job moves
+if LIMITS := proc.containers_problem(os.environ["FACTORY_HOME"], CONFIG):  # and so does a project outside a central limit
+    sys.exit(f"factory: {LIMITS} ({LAYOUT['config']}); this run does not start")
+VERIFY = (BIN.parents[1] / "deploy" / "verify.py").as_posix()  # the same path in the image's job containers
+# docker mode: the one file each stage may write, copied from its output folder into the job folder.
+OUTPUTS = {"intake": "intake.md", "spec-writer": "spec.md", "builder": "build.md", "approver": "decision.md"}
 # Reviewers run in parallel threads, and append mode on Windows is a seek and a write, not
 # one atomic append: two rows written at once can overwrite each other and break the file.
 USAGE_LOCK = threading.Lock()
@@ -147,11 +172,11 @@ def last_session(j, agent):
     return sessions[-1] if sessions else None
 
 
-def watch(cmd, cwd, env):
+def watch(job_id, cmd, cwd, env, stage):
     """Run one stage and read its event stream. Kills it when it runs past the stage
     timeout or prints nothing for the stall limit. Returns (how it ended, its final
     result event, its last lines of output)."""
-    p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    p = proc.run_command("agent", job_id, cmd, cwd, env, stage=stage, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                          encoding="utf-8", errors="replace", start_new_session=not proc.WINDOWS)
     start = time.monotonic()
     last, result, tail = [start], {}, []
@@ -218,6 +243,13 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
     header = (f"Job: {j['id']}. Job folder: {d.as_posix()}/. Main checkout: {REPO.as_posix()}. "
               f"Worktree: {j['worktree']}. Branch: {j['branch']}. Base: origin/{CONFIG['base_branch']}. "
               f"Issue: #{j['issue']}. Config: {LAYOUT['config'].as_posix()}. Checks command: {checks}.")
+    jd = d.as_posix()
+    if DOCKER:  # the paths the job container has; the main checkout, the config and the checks are not in it
+        jd = "/job"
+        header = (f"Job: {j['id']}. Job folder: /job/ (read-only: write the files you are asked to write there in "
+                  f"/out/ instead, at the same path). Worktree: /work. Branch: {j['branch']}. "
+                  f"Base: origin/{CONFIG['base_branch']}. Issue: #{j['issue']}."
+                  + (" Checks command: bash /checks/checks.sh." if agent == "builder" else ""))
     # The agent's instructions go in by file, and it gets exactly its own tools: nothing else is
     # available (--tools), and nothing needs a person to approve it (--allowedTools, dontAsk).
     # Only the project's own settings load, never the operator's personal plugins and hooks. A narrowed
@@ -231,29 +263,37 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
     mcp = d / f"mcp-{agent}.json"  # in the job folder, which only the factory and this job's agents read
     if servers:
         mcp.write_text(json.dumps({"mcpServers": servers}, indent=1), encoding="utf-8")
-    exe = shutil.which(CLAUDE[0]) or CLAUDE[0]
+    exe = CLAUDE[0] if DOCKER else shutil.which(CLAUDE[0]) or CLAUDE[0]
     env = {k: v for k, v in os.environ.items() if k not in TOKENS}  # agents hold no GitHub token
+    # The command limit goes in both ways: the environment overrides an inherited value, and --settings
+    # outranks the env block of the project's settings, which the branch under build could edit.
     env.update(BASH_MAX_TIMEOUT_MS=COMMAND_TIMEOUT_MS, BASH_DEFAULT_TIMEOUT_MS=COMMAND_TIMEOUT_MS)  # over any inherited value
     tried = models_to_try(model or definition["model"])
     for m in tried:
         definition["model"] = m
         base = [exe, *CLAUDE[1:], "-p", f"{header} {message}".strip(),
-                "--append-system-prompt-file", instructions.as_posix(), "--model", m,
+                "--append-system-prompt-file", f"{jd}/{instructions.name}", "--model", m,
                 "--output-format", "stream-json", "--verbose",
                 *(["--setting-sources="] if allow else ["--setting-sources", "project"]), "--strict-mcp-config",
-                *(["--mcp-config", mcp.as_posix()] if servers else []),
+                "--settings", json.dumps({"env": {"BASH_MAX_TIMEOUT_MS": COMMAND_TIMEOUT_MS,
+                                                  "BASH_DEFAULT_TIMEOUT_MS": COMMAND_TIMEOUT_MS}}),
+                *(["--mcp-config", f"{jd}/{mcp.name}"] if servers else []),
                 "--max-turns", str(MAX_TURNS), "--max-budget-usd", str(STAGE_BUDGET),
                 "--permission-mode", "dontAsk", "--tools", *(tools or definition["tools"]),
                 "--allowedTools", *(allow or definition["tools"]), *(f"mcp__{name}" for name in servers),
-                "--add-dir", d.as_posix(), REPO.as_posix()]
+                "--add-dir", *(["/job", "/out"] if DOCKER else [d.as_posix(), REPO.as_posix()])]
         for wait in [0, *RETRY_WAITS]:
             time.sleep(wait)
             # Every attempt, not only the first: a retry or a model further down the ladder spends too.
             if over := over_budget(j, agent):
                 return stop(j, over)
             start = time.monotonic()
-            how, result, tail = watch(base + (["--resume", resume] if resume else []),
-                                      worktree if worktree.exists() else REPO, env)
+            if DOCKER:
+                _, out = proc.stage_folders(d, agent, LAYOUT["checks"])
+            how, result, tail = watch(j["id"], base + (["--resume", resume] if resume else []),
+                                      worktree if worktree.exists() else REPO, env, agent)
+            if DOCKER:
+                proc.collect(out, d, [OUTPUTS.get(agent) or f"round-{j['round']}/review-{agent.removeprefix('reviewer-')}.md"])
             said = str(result.get("result") or " ".join(tail))[-300:].strip()
             # A stage that reported no cost (killed, stalled, crashed) is charged its whole stage budget,
             # marked as an estimate: it may have spent that much, and the job and daily budgets count it.
@@ -312,6 +352,9 @@ def build(j):
     if ok:
         print(why, flush=True)
         return True
+    if load(j["id"])["stage"] == "needs-human":  # docker mode: the commits were refused, and a person has the job
+        print(why, flush=True)
+        return False
     say(j, f"the gate step refused the build: {why}")  # nothing committed, or a dirty tree: tell the builder once
     return run_agent(j, "builder", f"Build round {n}. The factory refused to send your build to the gate: {why} "
                      "Fix that, commit, and update build.md.", resume=last_session(j, "builder")) and advance(j, "gate")
@@ -337,14 +380,16 @@ def review(j):
     reviewers = j["agents"]["reviewers"]
     commit = re.search(r"^COMMIT: (\w+)", (rd / "checks.md").read_text(), re.M).group(1)  # what the gate passed
 
+    here = REPO if DOCKER else j["worktree"]  # docker mode: the engine's clone, never the job's
+
     def git(*args):
-        return subprocess.run(["git", *args], cwd=j["worktree"], capture_output=True, text=True).stdout.strip()
+        return subprocess.run(["git", *args], cwd=here, capture_output=True, text=True).stdout.strip()
 
     # A reviewer runs no git: an allow rule such as `git diff *` also allows `--output=<file>`. The engine
     # writes the change out for them to read.
     span = f"origin/{CONFIG['base_branch']}...{commit}"
     (rd / "changes.diff").write_bytes(b"".join(
-        subprocess.run(["git", *args], cwd=j["worktree"], capture_output=True, check=True).stdout
+        subprocess.run(["git", *args], cwd=here, capture_output=True, check=True).stdout
         for args in (["log", "--oneline", span.replace("...", "..")], ["diff", "--no-color", "--no-ext-diff", "--no-textconv", span])))
 
     def one(r, extra="", resume=None):
@@ -354,6 +399,8 @@ def review(j):
         # page reviewer gets node to drive the browser. node can write anywhere; the check below only catches
         # writes to the branch and worktree.
         rule = re.sub(r"^(\w):", lambda m: "/" + m.group(1).lower(), path.as_posix())  # the CLI wants C:/x as /c/x
+        if DOCKER:
+            rule = f"/out/round-{n}/{path.name}"  # where the reviewer writes it in its job container
         allow = ["Read", "Grep", "Glob", f"Edit(/{rule})", *(["Bash(node *)"] if page else [])]
         tools = ["Read", "Grep", "Glob", "Write", *(["Bash"] if page else [])]
         read = f" You cannot run git: the commits and the diff are in round-{n}/changes.diff."
@@ -369,7 +416,14 @@ def review(j):
         if not all(list(pool.map(one, missing))):
             return False
     for attempt in (1, 2):
-        heads, dirty = set(git("rev-parse", "HEAD", j["branch"]).split()), git("status", "--porcelain")
+        if DOCKER:  # what is in the job's clone now, taken into the engine's clone as after a build
+            ok, said = job("import", j["id"])
+            if not ok and load(j["id"])["stage"] == "needs-human":  # the bundle was refused
+                print(said, flush=True)
+                return False
+            heads, dirty = {git("rev-parse", j["branch"])}, "" if ok else said
+        else:
+            heads, dirty = set(git("rev-parse", "HEAD", j["branch"]).split()), git("status", "--porcelain")
         if heads != {commit} or dirty:  # a reviewer edited what it was reviewing: its verdict is for another state
             return stop(j, f"The branch or working tree changed during review round {n}. Reviewers read commit "
                            f"{commit}; the branch is now at {', '.join(sorted(heads))}. Uncommitted changes: {dirty or 'none'}.")
@@ -443,8 +497,23 @@ def step(j):
     return say(j, f"nothing to do in stage {stage}")
 
 
+def isolated(j):
+    """docker mode: run deploy/verify.py's job checks in a job container with the builder's mounts. A failing
+    check ends the run here, before the job's next stage."""
+    proc.stage_folders(JOBS / j["id"], "builder", LAYOUT["checks"])
+    hidden = [os.environ["FACTORY_HOME"], REPO.as_posix(), JOBS.as_posix(), LAYOUT["worktrees"].as_posix()]
+    env = {k: v for k, v in os.environ.items() if k not in TOKENS}
+    how, _, tail = watch(j["id"], ["python", VERIFY, "job", *hidden], REPO, env, "builder")
+    if how != "ok":
+        print("\n".join(tail), flush=True)
+        sys.exit(f"isolation: a check failed in {j['id']}'s job container ({how}), so this run stops before any stage")
+    print(f"isolation: {j['id']}'s job container passed its checks", flush=True)
+
+
 def process(job_id):
     """Take one job as far as it goes: to done, to a person, or to a failed stage."""
+    if DOCKER and load(job_id)["stage"] not in DONE:
+        isolated(load(job_id))
     while True:
         j = load(job_id)
         if j["stage"] in DONE:
@@ -481,7 +550,45 @@ def waiting(only):
                     break  # a round started
 
 
+def update_checkout():
+    """Fast-forward the main checkout to origin/<base>, which intake reads. A checkout on another branch,
+    with uncommitted changes, that cannot fetch or has diverged stops the run and is left as it was."""
+    base = CONFIG["base_branch"]
+    git = lambda *args: subprocess.run(["git", "--no-optional-locks", *args], cwd=REPO, capture_output=True, text=True)
+
+    def halt(cause):
+        print(f"checkout: {cause}", flush=True)
+        sys.exit(1)
+
+    head = git("symbolic-ref", "--quiet", "--short", "HEAD")
+    if head.returncode != 0 or head.stdout.strip() != base:
+        found = f"branch {head.stdout.strip()}" if head.returncode == 0 else "a detached HEAD"
+        halt(f"{REPO} is on another branch: found {found}, expected {base}")
+    if git("status", "--porcelain", "--untracked-files=no").stdout.strip():
+        halt(f"{REPO} has uncommitted changes")
+    res = git("fetch", "origin", base)
+    if res.returncode != 0:
+        halt(f"fetch failed: {(res.stderr or res.stdout).strip()}")
+    res = git("merge", "--ff-only", f"origin/{base}")
+    if res.returncode != 0:
+        halt(f"cannot fast-forward {base} to origin/{base}: {(res.stderr or res.stdout).strip()}")
+    print(f"checkout: {base} at {git('rev-parse', 'HEAD').stdout.strip()}", flush=True)
+
+
+def roadmap_sync():
+    """Sync the roadmap of a project that has one, before any work (RA-1). It drives nothing yet, so a refused,
+    halted or failed sync is reported and the run goes on. The sync writes its own line in roadmap.runs.jsonl."""
+    if not (LAYOUT["config"].parent / "roadmap.json").exists():
+        return
+    res = script("roadmap", "sync", "--run")
+    print((res.stdout + res.stderr).strip(), flush=True)
+    if res.returncode != 0:
+        print(f"roadmap: the sync failed (exit {res.returncode}); the run goes on", flush=True)
+
+
 def main(argv):
+    update_checkout()
+    roadmap_sync()
     only = int(argv[0]) if argv else None
     res = script("policy")
     print((res.stdout + res.stderr).strip(), flush=True)

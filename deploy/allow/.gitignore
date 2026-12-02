@@ -1,3 +1,4 @@
-# Project lists can name real projects and private hosts; only the base list is committed.
+# Project lists can name real projects and private hosts; only the base and control lists are committed.
 *.txt
 !base.txt
+!control.txt

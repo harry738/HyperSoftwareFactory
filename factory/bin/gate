@@ -7,8 +7,9 @@ Usage:
   gate --hook              builder SubagentStop hook: run the checks once, exit 2 on failure
   gate --checks            run the checks in the current folder, as the builder does
 
-The gate runs the project's checks.sh inside the job's worktree,
-so a branch can't change the checks it is judged by. It also fails when the
+The gate runs the project's checks.sh inside the job's worktree (in docker mode,
+a clean checkout of its commit), so a branch can't change the checks it is
+judged by. It also fails when the
 branch adds, modifies, deletes or renames a file matching config.json
 `protected_paths` (fnmatch patterns, where `*` also matches `/`). A new file
 counts: a new CI workflow or agent definition changes what runs as much as an
@@ -19,8 +20,22 @@ replays results without running the tests. It sets FACTORY_GATE=1, TURBO_FORCE
 and NX_SKIP_NX_CACHE, plus config.json `gate_env` for any other tool's switch;
 checks.sh can test FACTORY_GATE for a cache that has no environment switch.
 
+With `runner` "docker", the gate never runs in the builder's working copy. The
+commit and the protected paths are read from the job's branch in the engine's
+own clone, where `job` imported the job's commits; no git runs in the job's
+clone. The gate fetches the job's branch and origin/<base> from the engine's
+clone into a new, clean working copy, runs/<job>/gate/work, and checks out that
+commit on the job's branch. setup.sh runs on it in a new job container (launcher
+role setup-gate, with a fresh copy of the project's trusted package cache), then
+checks.sh in another (role checks, with those values set and the trusted cache
+read-only). setup.sh's output goes to checks-setup.log (merge-checks-setup.log);
+when it fails, the gate fails and checks.sh does not run. The clean working copy
+and the setup's cache are deleted when the gate ends, pass or fail. checks.md
+names the commit checked out. `gate --merge` takes the same path, on the merge
+`job merge` imported.
+
 When checks.sh fails and no protected path changed, the gate runs it once more
-with the same environment (build plan E3.5). A fail then a pass is a flake:
+with the same environment and working copy (build plan E3.5). A fail then a pass is a flake:
 checks.md gets a second line `FLAKY: yes`, the second run's output goes to
 checks-retry.log, and a row goes to flakes.jsonl in the jobs folder. Whether a
 flake passes is config.json `flaky_policy`: "pass" passes it, and anything
@@ -30,6 +45,7 @@ else, the default "fail" included, fails it.
 import fnmatch
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -41,11 +57,13 @@ import proc  # binley: Windows process helpers, factory/bin/proc.py
 proc.setup()
 
 LAYOUT = proc.layout()  # <home>/projects/<project>/ and <home>/work/<project>/
-REPO, JOBS, CHECKS = LAYOUT["repo"], LAYOUT["jobs"], LAYOUT["checks"]
+REPO, JOBS, CHECKS, SETUP = LAYOUT["repo"], LAYOUT["jobs"], LAYOUT["checks"], LAYOUT["setup"]
+WORK = JOBS.parent  # <home>/work/<project>/
 CONFIG = json.loads(LAYOUT["config"].read_text())
 TAIL = 80
 # A cached PASS is not evidence (build plan E3.4): the gate's run bypasses the build caches.
 NO_CACHE = {"FACTORY_GATE": "1", "TURBO_FORCE": "true", "NX_SKIP_NX_CACHE": "true", **CONFIG.get("gate_env", {})}
+DOCKER = proc.runner() == "docker"
 
 
 def die(msg):
@@ -60,10 +78,10 @@ def git(worktree, *args):
     return res.stdout
 
 
-def protected_changes(worktree):
-    """Files under protected_paths that the branch added, modified, deleted, or
-    renamed or copied in or out of."""
-    diff = git(worktree, "diff", "--name-status", f"origin/{CONFIG['base_branch']}...HEAD")
+def protected_changes(worktree, ref="HEAD"):
+    """Files under protected_paths that the branch (`ref` in the repository at
+    `worktree`) added, modified, deleted, or renamed or copied in or out of."""
+    diff = git(worktree, "diff", "--name-status", f"origin/{CONFIG['base_branch']}...{ref}")
     hits = []
     for line in diff.splitlines():
         status, *paths = line.split("\t")
@@ -87,8 +105,40 @@ def clean_head(worktree):
     return git(worktree, "rev-parse", "HEAD").strip()
 
 
-def run_checks(worktree, capture=True, env=None):
-    """Returns (exit code, log, seconds running, seconds waiting for the lock)."""
+def clean_checkout(job, commit):
+    """docker mode: a new repository at runs/<job>/gate/work holding only the job's branch and origin/<base> from the
+    engine's clone, with `commit` checked out on the job's branch, for the gate's setup.sh and checks.sh. Fetched, so
+    nothing is hard-linked to the engine's clone, and no other job's branch is in it. The engine runs git in it only
+    here, before any job container has seen it."""
+    path, base, branch = WORK / "runs" / job["id"] / "gate" / "work", CONFIG["base_branch"], job["branch"]
+    proc.remove_tree(path.parent)
+    path.mkdir(parents=True)
+    git(path, "init", "-q")
+    git(path, "fetch", "-q", "--no-tags", REPO.as_posix(), f"+refs/heads/{branch}:refs/heads/{branch}",
+        f"+refs/remotes/origin/{base}:refs/remotes/origin/{base}")
+    git(path, "checkout", "-q", "-B", branch, commit)
+    return path
+
+
+def run_setup(job_id, checkout):
+    """docker mode: the project's setup.sh on the gate's clean checkout, in a new job container. Returns (exit code,
+    log, seconds)."""
+    p = proc.run_command("setup", job_id, [bash(), SETUP.as_posix()], checkout, stage="setup-gate",
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    start = time.monotonic()
+    out, err = p.communicate()
+    return p.returncode, (out or "") + (err or ""), int(time.monotonic() - start)
+
+
+def run_checks(worktree, capture=True, env=None, values=None, job_id=None):
+    """Returns (exit code, log, seconds running, seconds waiting for the lock). `values` are the variables the
+    gate sets, for docker mode's container; env already carries them for a local run."""
+    if DOCKER:  # the gate's clean checkout, which the launcher mounts for job_id: no lock or pass marker needed
+        p = proc.run_command("checks", job_id or Path(worktree).name, [bash(), CHECKS.as_posix()], worktree, env,
+                             values=values, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        start = time.monotonic()
+        out, err = p.communicate()
+        return p.returncode, (out or "") + (err or ""), int(time.monotonic() - start), 0
     # binley: one checks.sh at a time per worktree, so the builder's run and its
     # Stop hook's run never install node_modules at once. The lock waits.
     marker = git_dir(worktree) / "factory-checks-passed"
@@ -97,14 +147,17 @@ def run_checks(worktree, capture=True, env=None):
         proc.lock(f)
         start = time.monotonic()
         head = clean_head(worktree)
-        res = subprocess.run([bash(), CHECKS.as_posix()], cwd=worktree, capture_output=capture, text=True, env=env)
+        pipe = subprocess.PIPE if capture else None
+        p = proc.run_command("checks", Path(worktree).name, [bash(), CHECKS.as_posix()], worktree, env,
+                             values=values, stdout=pipe, stderr=pipe, text=True)
+        out, err = p.communicate()
         # binley: remember a clean pass, so the Stop hook needn't run the same checks again
-        if res.returncode == 0 and head and clean_head(worktree) == head:
+        if p.returncode == 0 and head and clean_head(worktree) == head:
             marker.write_text(head)
         else:
             marker.unlink(missing_ok=True)
     end = time.monotonic()
-    return res.returncode, (res.stdout or "") + (res.stderr or ""), int(end - start), int(start - asked)
+    return p.returncode, (out or "") + (err or ""), int(end - start), int(start - asked)
 
 
 def passed_on_head(worktree):
@@ -120,17 +173,32 @@ def gate(job_id, merge):
     if job["round"] < 1:
         die(f"{job_id} hasn't started a build round")
     round_dir = JOBS / job_id / f"round-{job['round']}"
-    commit = git(worktree, "rev-parse", "HEAD").strip()
-    protected = protected_changes(worktree)
-    code, log, seconds, waited = run_checks(worktree, env={**os.environ, **NO_CACHE})  # always run by the gate itself
-    retry = None
-    if code != 0 and not protected:  # once more, same environment and worktree: a flake is not the change's fault
-        retry = run_checks(worktree, env={**os.environ, **NO_CACHE})
+    repo, ref = (REPO, job["branch"]) if DOCKER else (worktree, "HEAD")  # docker mode: the engine's clone
+    commit = git(repo, "rev-parse", ref).strip()
+    protected = protected_changes(repo, ref)
+    name = "merge-checks" if merge else "checks"
+    env, retry, setup = {**os.environ, **NO_CACHE}, None, None
+    try:
+        checkout = clean_checkout(job, commit) if DOCKER else worktree
+        if DOCKER and SETUP.exists():
+            setup = run_setup(job_id, checkout)
+            (round_dir / f"{name}-setup.log").write_text(setup[1])
+        if setup and setup[0] != 0:  # nothing to check: the gate fails on the setup's exit code
+            code, log, seconds, waited = setup[0], setup[1], setup[2], 0
+        else:
+            code, log, seconds, waited = run_checks(checkout, env=env, values=NO_CACHE, job_id=job_id)  # the gate's own run
+            if code != 0 and not protected:  # once more, same environment and checkout: a flake is not the change's fault
+                retry = run_checks(checkout, env=env, values=NO_CACHE, job_id=job_id)
+    finally:
+        if DOCKER:  # pass or fail, the clean checkout and its setup's cache go
+            proc.remove_tree(WORK / "runs" / job_id / "gate")
+            shutil.rmtree(WORK / "caches" / "gate" / job_id, ignore_errors=True)
+    setup_failed = bool(setup and setup[0] != 0)
     flaky = retry is not None and retry[0] == 0
     passed = code == 0 or (flaky and CONFIG.get("flaky_policy", "fail") == "pass")
-    verdict = "PASS" if passed and not protected else "FAIL"
-    name = "merge-checks" if merge else "checks"
-    (round_dir / f"{name}.log").write_text(log)
+    verdict = "PASS" if passed and not protected and not setup_failed else "FAIL"
+    if not setup_failed:
+        (round_dir / f"{name}.log").write_text(log)
     if retry:
         (round_dir / f"{name}-retry.log").write_text(retry[1])
     if flaky:
@@ -144,6 +212,10 @@ def gate(job_id, merge):
                 + (f", after waiting {w}s for another checks run in this worktree" if w > 5 else ""))
 
     summary = [ran(" attempt 1" if retry else "", code, seconds, waited)]
+    if setup_failed:
+        summary = [f"setup.sh failed with exit {code} in {seconds}s on the clean checkout, so checks.sh did not run"]
+    elif setup:
+        summary.insert(0, f"setup.sh passed in {setup[2]}s on the clean checkout")
     if retry:
         summary.append(ran(" attempt 2", retry[0], retry[2], retry[3]))
         if flaky:
@@ -153,16 +225,23 @@ def gate(job_id, merge):
         f"Commit {commit[:7]}" + (", synced with the latest main before merging" if merge else ""),
         "Build caches off: " + ", ".join(f"{k}={v}" for k, v in NO_CACHE.items()),
     ]
+    if DOCKER:
+        scripts = "setup.sh" if setup_failed else "setup.sh and checks.sh each" if setup else "checks.sh"
+        summary.append(f"Clean checkout of commit {commit}, not the builder's working copy: {scripts} ran in a new "
+                       "job container")
     again = f", then exit {retry[0]} in {retry[2]}s on the second attempt" if retry else ""
     (round_dir / f"{name}.md").write_text(
         f"GATE: {verdict}\n" + ("FLAKY: yes\n" if flaky else "") + f"COMMIT: {commit}\n\n"
         "## Summary\n" + "\n".join(f"- {s}" for s in summary) + "\n\n"
         "## Protected paths\n"
         + ("\n".join(f"- {p}" for p in protected) if protected else "None changed.")
-        + f"\n\n## checks.sh\nExit {code} in {seconds}s{again}. "
-        f"Last {TAIL} lines of {name}.log:\n\n```\n{tail}\n```\n"
+        + (f"\n\n## setup.sh\nExit {code} in {seconds}s on the clean checkout; checks.sh did not run. "
+           f"Last {TAIL} lines of {name}-setup.log:" if setup_failed else
+           f"\n\n## checks.sh\nExit {code} in {seconds}s{again}. Last {TAIL} lines of {name}.log:")
+        + f"\n\n```\n{tail}\n```\n"
     )
-    print(f"GATE: {verdict} ({job_id} round {job['round']}, checks.sh exit {code} in {seconds}s{again}"
+    print(f"GATE: {verdict} ({job_id} round {job['round']}, {'setup' if setup_failed else 'checks'}.sh exit {code} "
+          f"in {seconds}s{again}"
           + (", flaky" if flaky else "")
           + (f", protected paths changed: {', '.join(protected)}" if protected else "") + ")")
     sys.exit(0 if verdict == "PASS" else 1)

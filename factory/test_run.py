@@ -205,7 +205,8 @@ log.mkdir(exist_ok=True)
 (log / ("%020d-%d.json" % (time.time_ns(), os.getpid()))).write_text(json.dumps(
     {"agent": agent, "cwd": Path.cwd().as_posix(), "args": a,
      "token": bool(os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")),
-     "bash_timeouts": [os.environ.get("BASH_MAX_TIMEOUT_MS", ""), os.environ.get("BASH_DEFAULT_TIMEOUT_MS", "")]}))
+     "bash_timeouts": [os.environ.get("BASH_MAX_TIMEOUT_MS", ""), os.environ.get("BASH_DEFAULT_TIMEOUT_MS", "")],
+     "settings": json.loads(a[a.index("--settings") + 1]) if "--settings" in a else None}))
 folder = Path(re.search(r"Job folder: (.+?)/\. ", prompt).group(1))
 worktree = Path(re.search(r"Worktree: (.+?)\. Branch", prompt).group(1))
 print(json.dumps({"type": "system", "subtype": "init"}), flush=True)
@@ -961,10 +962,11 @@ def test_a_head_that_moved_after_the_gate_is_not_merged():
 
 
 def run_with_checks_that_fail_once(n, **changes):
-    """Run issue n with a checks.sh whose first gate run in the job's worktree fails and every later one passes."""
+    """Run issue n with a checks.sh whose first gate run for the job's branch fails and every later one passes. The
+    mark is kept by branch, outside the checkout: in docker mode each gate run gets a fresh clean checkout."""
     checks = (CONF / "checks.sh").read_text()
     (CONF / "checks.sh").write_text('#!/usr/bin/env bash\ntest -f feature.txt || exit 1\n'
-                                    'once="$(git rev-parse --absolute-git-dir)/failed-once"\n'
+                                    f'once="{TMP.as_posix()}/failed-once-$(git rev-parse --abbrev-ref HEAD | tr / -)"\n'
                                     'if [ "$FACTORY_GATE" = 1 ] && [ ! -e "$once" ]; then touch "$once"; echo flaked; exit 3; fi\n'
                                     'echo steady\n')
     before = config()
@@ -1297,6 +1299,20 @@ def test_a_stage_command_may_run_as_long_as_the_project_allows():
     assert mine and all(c["bash_timeouts"] == ["60000", "60000"] for c in mine), [(c["agent"], c["bash_timeouts"]) for c in mine]
 
 
+def test_the_command_limit_also_outranks_the_project_settings():
+    # --settings outranks a project's settings env block, which the branch under build could edit.
+    limit = {"env": {"BASH_MAX_TIMEOUT_MS": "120000", "BASH_DEFAULT_TIMEOUT_MS": "120000"}}
+    builder, reviewer = calls()[2:4]
+    assert (builder["agent"], reviewer["agent"]) == ("builder", "reviewer-code"), (builder["agent"], reviewer["agent"])
+    assert builder["settings"] == limit and reviewer["settings"] == limit, (builder["settings"], reviewer["settings"])
+    sources = builder["args"].index("--setting-sources")
+    assert builder["args"][sources + 1] == "project", builder["args"]  # which settings load is unchanged
+    assert "--setting-sources=" in reviewer["args"], reviewer["args"]
+    drift = [(c["agent"], c["settings"], c["bash_timeouts"]) for c in calls() if not c["settings"]
+             or [c["settings"]["env"]["BASH_MAX_TIMEOUT_MS"], c["settings"]["env"]["BASH_DEFAULT_TIMEOUT_MS"]] != c["bash_timeouts"]]
+    assert not drift, drift  # every stage, and both routes carry the same limit
+
+
 def test_check_prints_the_readiness_checklist_and_changes_nothing():
     gone = next(l for l in gh_state()["labels"] if l["name"] == "human-merge")
     gh_state(lambda s: s["labels"].remove(gone))
@@ -1595,6 +1611,14 @@ def test_setup_asks_before_each_fix_and_files_go_to_one_onboarding_pr():
         res = setup_cmd("wiz", "--fix", "context")
         assert res.returncode != 0 and "not a row" in res.stderr, res.stdout + res.stderr
 
+        # gh cannot list PRs: "unknown" is not "no open PR". The fix stops and pushes nothing, rather than starting the
+        # branch afresh from main and force-pushing over the open PR's commits.
+        head = lambda: subprocess.run(["git", "--git-dir", str(bare), "rev-parse", "factory/onboarding"], capture_output=True, text=True).stdout.strip()
+        before = head()
+        res = setup_cmd("wiz", "--fix", "context", FAKE_GH_FAIL="pr list")
+        assert res.returncode != 0 and "could not tell whether factory/onboarding has an open PR" in res.stdout, res.stdout + res.stderr
+        assert head() == before and len(gh_state()["prs"]) == prs + 1, "a failed PR lookup pushed or opened a PR"
+
         # The operator closes the PR unmerged and GitHub keeps the branch: the rows offer the files again, and the next
         # fix starts the branch afresh from main, replacing the old one, with a new PR.
         old = subprocess.run(["git", "--git-dir", str(bare), "rev-parse", "factory/onboarding"], capture_output=True, text=True).stdout.strip()
@@ -1628,6 +1652,97 @@ def test_setup_asks_before_each_fix_and_files_go_to_one_onboarding_pr():
             s.pop("protection", None)
         gh_state(close)
         (conf / "config.json").unlink(missing_ok=True)  # only demo stays registered
+
+
+REPO = HOME / "work" / "demo" / "repo"
+
+
+def rev(*args, cwd=REPO):
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+
+
+def move_base(name):
+    """Someone pushes a commit with one new file to origin's main. Returns the new commit."""
+    clone = TMP / f"push-{name}"
+    git("clone", "-q", str(TMP / "origin.git"), str(clone))
+    (clone / f"{name}.txt").write_text(f"{name}\n")
+    git("add", f"{name}.txt", cwd=clone)
+    git("commit", "-q", "-m", f"add {name}", cwd=clone)
+    git("push", "-q", "origin", "HEAD:main", cwd=clone)
+    return rev("--git-dir", str(TMP / "origin.git"), "rev-parse", "main")
+
+
+def test_a_dirty_checkout_stops_the_run_and_is_left_as_it_was():
+    label(70)  # a queued issue: without the stop, intake would run
+    agents_md = REPO / "AGENTS.md"
+    original = agents_md.read_text()
+    head, made = rev("rev-parse", "HEAD"), len(calls())
+    try:
+        agents_md.write_text(original + "an edit in progress\n")
+        res = factory("run", "demo")
+        assert res.returncode != 0, res.stdout + res.stderr
+        assert "checkout:" in res.stdout and "uncommitted changes" in res.stdout, res.stdout + res.stderr
+        assert len(calls()) == made, calls()[made:]
+        assert rev("rev-parse", "HEAD") == head and rev("symbolic-ref", "--short", "HEAD") == "main"
+        assert agents_md.read_text() == original + "an edit in progress\n"
+    finally:
+        agents_md.write_text(original)
+        gh_state(lambda s: s["issues"][69].update(labels=[]))
+
+
+def test_a_checkout_on_another_branch_stops_the_run_and_is_left_as_it_was():
+    label(70)
+    head, made = rev("rev-parse", "HEAD"), len(calls())
+    git("checkout", "-q", "-b", "elsewhere", cwd=REPO)
+    try:
+        res = factory("run", "demo")
+        assert res.returncode != 0, res.stdout + res.stderr
+        assert "on another branch" in res.stdout and "elsewhere" in res.stdout, res.stdout + res.stderr
+        assert len(calls()) == made, calls()[made:]
+        assert rev("symbolic-ref", "--short", "HEAD") == "elsewhere" and rev("rev-parse", "HEAD") == head
+    finally:
+        git("checkout", "-q", "main", cwd=REPO)
+        git("branch", "-q", "-D", "elsewhere", cwd=REPO)
+        gh_state(lambda s: s["issues"][69].update(labels=[]))
+
+
+def test_a_diverged_checkout_stops_the_run_and_is_left_as_it_was():
+    label(70)
+    before, made = rev("rev-parse", "HEAD"), len(calls())
+    (REPO / "local-only.txt").write_text("local\n")
+    git("add", "local-only.txt", cwd=REPO)
+    git("commit", "-q", "-m", "a local commit", cwd=REPO)
+    head = rev("rev-parse", "HEAD")
+    try:
+        move_base("diverged")
+        res = factory("run", "demo")
+        assert res.returncode != 0, res.stdout + res.stderr
+        assert "cannot fast-forward" in res.stdout, res.stdout + res.stderr
+        assert len(calls()) == made, calls()[made:]
+        assert rev("rev-parse", "HEAD") == head
+    finally:
+        git("reset", "-q", "--hard", before, cwd=REPO)
+        gh_state(lambda s: s["issues"][69].update(labels=[]))
+
+
+def test_a_checkout_behind_the_base_is_fast_forwarded_before_intake():
+    moved = move_base("behind")
+    assert rev("rev-parse", "HEAD") != moved
+    label(71)
+    res = factory("run", "demo")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert rev("rev-parse", "HEAD") == moved and (REPO / "behind.txt").exists()
+    lines = res.stdout.splitlines()
+    assert lines.index(f"checkout: main at {moved}") < min(i for i, l in enumerate(lines) if l.startswith(("policy:", "frontier:"))), lines
+    assert stages_run(71)[0] == "intake", stages_run(71)
+
+
+def test_an_up_to_date_checkout_runs_as_before_with_one_checkout_line():
+    head = rev("rev-parse", "HEAD")
+    res = factory("run", "demo")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert [l for l in res.stdout.splitlines() if l.startswith("checkout: ")] == [f"checkout: main at {head}"], res.stdout
+    assert rev("rev-parse", "HEAD") == head
 
 
 if __name__ == "__main__":

@@ -1,5 +1,8 @@
-# The factory behind its egress proxy. From the repo root:
+# The factory behind its egress proxy, with a launcher for job containers. From the repo root:
 #   docker compose -f deploy/compose.yaml up -d --build
+# control: the engine and the GitHub token, no Docker socket. launcher: the Docker socket, no network.
+# egress: control's proxy (the control list). egress-jobs: the job containers' proxy (the job list, no GitHub).
+# Job containers are not services: the launcher starts one per stage run, on the jobs network.
 name: software-factory
 
 x-locked: &locked
@@ -12,7 +15,7 @@ x-locked: &locked
   restart: unless-stopped
 
 services:
-  factory:
+  control:
     <<: *locked
     build:
       context: ..
@@ -27,7 +30,10 @@ services:
     mem_limit: ${FACTORY_MEMORY:-8g}
     shm_size: 1g
     tmpfs: ["/tmp:exec,mode=1777"]
-    volumes: ["home:/home/factory"]
+    volumes:
+      - home:/home/factory
+      - work:/home/factory/factory-home/work # clones, worktrees, job records; the launcher mounts parts of it into job containers
+      - launcher:/run/launcher # the launcher's socket, shared with nobody else
     environment:
       - HTTPS_PROXY=http://egress:3128
       - HTTP_PROXY=http://egress:3128
@@ -40,6 +46,28 @@ services:
       - CLAUDE_CODE_OAUTH_TOKEN
       - GH_TOKEN
 
+  launcher:
+    <<: *locked
+    pull_policy: never
+    command: ["python", "/opt/factory/factory/bin/launcher"]
+    network_mode: none
+    # control first: its mount of the whole home volume fills a new volume from the image, and the factory-home
+    # subpath below must exist before this container starts.
+    depends_on: [egress-jobs, control]
+    group_add: ["${DOCKER_GID:-0}"] # the Docker socket's group: root on Docker Desktop, usually docker on Linux
+    pids_limit: 256
+    mem_limit: 256m
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - launcher:/run/launcher
+      # The central config and each project's config.json, for the image and limits; read-only. Only factory-home:
+      # the rest of home holds the model and GitHub logins (.claude, .config), which the launcher never needs.
+      - {type: volume, source: home, target: /home/factory/factory-home, read_only: true, volume: {subpath: factory-home}}
+    environment:
+      - FACTORY_JOB_IMAGE=software-factory:local
+      - FACTORY_WORK_VOLUME=software-factory-work
+      - FACTORY_JOB_NETWORK=software-factory-jobs
+
   egress:
     <<: *locked
     pull_policy: never
@@ -48,6 +76,19 @@ services:
     pids_limit: 256
     mem_limit: 256m
     volumes: ["./allow:/allow:ro"]
+    environment:
+      - ALLOW_LIST=control # allow/base.txt and allow/control.txt
+
+  egress-jobs:
+    <<: *locked
+    pull_policy: never
+    command: ["python", "/opt/factory/deploy/proxy.py"]
+    networks: [jobs, outside] # the only member of jobs besides the job containers
+    pids_limit: 256
+    mem_limit: 256m
+    volumes: ["./allow:/allow:ro"]
+    environment:
+      - ALLOW_LIST=job # allow/base.txt and the projects' files, never allow/control.txt
 
 networks:
   inside:
@@ -55,7 +96,17 @@ networks:
     driver_opts:
       # and no address on the Docker host's side of the bridge (needs a recent Engine; verified on 29.8.2)
       com.docker.network.bridge.gateway_mode_ipv4: isolated
+  jobs:
+    name: software-factory-jobs # the launcher names it for every job container
+    # ponytail: job containers share this one network, so two at once could reach each other; one job runs at a time
+    # until R3, which needs a network per job.
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
   outside: {}
 
 volumes:
   home: {}
+  work:
+    name: software-factory-work # the launcher names it in every job container's mounts
+  launcher: {}

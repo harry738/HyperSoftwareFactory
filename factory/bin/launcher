@@ -1,0 +1,230 @@
+#!/usr/bin/env python
+"""The one process that holds the Docker socket. It starts a job container for each stage run the engine asks for.
+
+Usage: launcher [<socket>]        default /run/launcher/launcher.sock; deploy/compose.yaml runs it as a service
+
+It listens on a Unix socket that only the control container shares. Each connection carries one request, a JSON
+line with exactly these fields and no others:
+
+  project, job   plain folder names
+  role           the stage's agent name, such as builder or reviewer-code; or setup (the job's setup.sh), setup-base
+                 (setup.sh on a clean copy of a commit already on the base branch), setup-gate (the gate's setup.sh)
+                 or checks (the gate's checks.sh); or bundle or sync, the two git commands that run in the job's clone
+  command        the command to run in the container, a list of strings; for bundle and sync, exactly
+                 proc.git_command's for that role and job (sync: with a plain base branch name), and nothing else
+  env            values for names on proc.JOB_ENV only, for agent stages; empty for setup, setup-base, setup-gate,
+                 checks, bundle and sync
+
+The launcher, not the caller, decides everything else: the image and the CPU, memory and process limits, the
+unprivileged user, no capabilities, no-new-privileges, a read-only root filesystem, a tmpfs for /tmp, removal on exit,
+the job network (internal; its only other member is the egress-jobs proxy, which serves the job allowlist) with the
+proxy settings that point at that proxy, and the mounts, all from the work volume:
+
+  /work                   the job's working copy, its own git clone, writable for the builder, setup and sync and
+                          read-only for every other role; for setup-base, the clean copy of the base commit the engine
+                          made; for setup-gate and checks, writable, the gate's clean checkout of the candidate commit
+                          (runs/<job>/gate/work), which the engine made and never the job's working copy
+  /out                    an empty output folder for this run, writable
+  /job                    the stage's inputs, a copy of the job folder without the engine records, read-only; for
+                          setup, setup-base, setup-gate and checks, only the script; for sync, only the bundle it
+                          fetches
+  /home/factory/.claude   the job's Claude session folder, writable, so a retried stage can resume (agent stages)
+  /checks                 the builder only: the project's checks.sh and nothing else of its config folder, read-only
+  /cache                  the project's package cache, with XDG_CACHE_HOME and npm_config_cache pointing into it:
+                          the job's private cache, writable, for the builder and setup; the project's trusted cache,
+                          writable for setup-base only and read-only for checks; for setup-gate, a fresh copy of the
+                          trusted cache that the gate deletes when it ends. Reviewers get none.
+
+Caches are one per project, in that project's part of the work volume, never shared. Only setup-base writes the
+trusted cache; a job's private cache starts as a copy of it (proc.private_cache) and is deleted when the job ends.
+Nothing relies on a package manager checking a cached file: what a job's setup or builder wrote never reaches the
+trusted cache. The engine makes the folders (proc.stage_folders, proc.script_run, proc.git_run) and copies in only the
+files the role may write (proc.collect). A job's commits leave its clone only as bundle's /out/job.bundle, which the
+engine checks before it takes them (factory/bin/job), so the engine never runs git in a clone an agent could write.
+The reply is the container's output in frames (4-byte length, then the bytes), then a zero length and the 4-byte
+exit code. A refused request gets one frame saying why and exit code 2. When the caller hangs up first, the
+container is killed, and removed because it runs with --rm: that is how stage time limits and stall kills work.
+
+The image and limits come from the `containers` block of $FACTORY_HOME/config.json, the central configuration, and
+the project's pick at or below it in $FACTORY_HOME/projects/<project>/config.json (proc.containers), read at every
+request from the factory home, which compose mounts here read-only and into no job container. A project outside a
+central limit is refused, naming the setting. With no block the image is the base image, FACTORY_JOB_IMAGE.
+
+FACTORY_JOB_IMAGE (default software-factory:local), FACTORY_WORK_VOLUME (default software-factory-work) and
+FACTORY_JOB_NETWORK (default software-factory-jobs) are set where the service is defined, never by a request. FACTORY_DOCKER replaces the docker command, for tests.
+"""
+
+import json
+import os
+import re
+import secrets
+import shlex
+import socket
+import struct
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import proc
+
+VOLUME = os.environ.get("FACTORY_WORK_VOLUME", "software-factory-work")
+NETWORK = os.environ.get("FACTORY_JOB_NETWORK", "software-factory-jobs")
+PROXY = "http://egress-jobs:3128"
+PROXY_ENV = {"HTTPS_PROXY": PROXY, "HTTP_PROXY": PROXY, "https_proxy": PROXY, "http_proxy": PROXY,
+             "NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1", "NODE_USE_ENV_PROXY": "1"}
+DOCKER = shlex.split(os.environ.get("FACTORY_DOCKER", "docker"))
+FIELDS = {"project", "job", "role", "command", "env"}
+GIT = {"bundle", "sync"}  # the fixed git commands in a job's clone (proc.git_command)
+SCRIPTS = {"setup", "setup-base", "setup-gate", "checks", *GIT}  # no agent, no model login; every other role is an agent stage
+ROLES = sorted([*(p.stem for p in proc.AGENTS.glob("*.md")), *SCRIPTS])
+WRITES_WORK = {"builder", "setup", "setup-base", "setup-gate", "checks", "sync"}  # every other role's is read-only
+GATE = {"setup-gate", "checks"}  # the gate's runs: on its clean checkout, never the job's working copy
+BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*")
+CACHE_ENV = {"XDG_CACHE_HOME": "/cache", "npm_config_cache": "/cache/npm"}
+
+
+class Refused(Exception):
+    pass
+
+
+def plain(name):
+    """A plain folder name: no separator, not . or .., not empty, not hidden."""
+    return isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name) is not None
+
+
+def docker_args(req):
+    """The `docker run` arguments for a request, and the environment values to start docker with (passed by name
+    with -e, so no value is on a command line). Raises Refused for anything but a valid request."""
+    if not isinstance(req, dict):
+        raise Refused("a request is a JSON object")
+    if set(req) != FIELDS:
+        extra, missing = sorted(set(req) - FIELDS), sorted(FIELDS - set(req))
+        raise Refused("; ".join([*(f"unknown field {f}" for f in extra), *(f"missing field {f}" for f in missing)]))
+    project, job, role, command, env = (req[f] for f in ("project", "job", "role", "command", "env"))
+    for field, value in (("project", project), ("job", job)):
+        if not plain(value):
+            raise Refused(f"{field} must be a plain folder name, not {value!r}")
+    limits = settings(project)
+    if role not in ROLES:
+        raise Refused(f"unknown role {role!r}; the roles are {', '.join(ROLES)}")
+    if not (isinstance(command, list) and command and all(isinstance(a, str) for a in command)):
+        raise Refused("command must be a non-empty list of strings")
+    if not (isinstance(env, dict) and all(isinstance(v, str) for v in env.values())):
+        raise Refused("env must map names to strings")
+    if unknown := sorted(set(env) - set(proc.JOB_ENV)):
+        raise Refused(f"environment names not allowed: {', '.join(unknown)}; allowed: {', '.join(proc.JOB_ENV)}")
+    if env and role in SCRIPTS:  # setup.sh and checks.sh run project and branch code: no model login, no values
+        raise Refused(f"a {role} run takes no environment values, not {', '.join(sorted(env))}")
+    if role in GIT:  # one fixed command each; sync's base must be a plain branch name, without ..
+        base, merge = (command[4:6] if role == "sync" and len(command) == 6 else ("", ""))
+        fixed = proc.git_command(role, job, base, merge)
+        if command != fixed or (role == "sync" and (not BRANCH.fullmatch(base) or ".." in base or merge not in ("", "yes"))):
+            raise Refused(f"a {role} run runs only its own git command")
+
+    def mount(target, subpath, readonly):
+        # volume-nocopy: an empty folder mounted on a path the container has (/work is the working directory) would
+        # otherwise take that path's owner, root, and the engine could no longer make the worktree in it.
+        return ["--mount", f"type=volume,src={VOLUME},dst={target},volume-subpath={project}/{subpath},volume-nocopy"
+                + (",readonly" if readonly else "")]
+
+    name = f"factory-{project}-{job}-{role}-{secrets.token_hex(4)}"
+    run = f"runs/{job}/{role}"
+    work = f"{run}/work" if role == "setup-base" else f"runs/{job}/gate/work" if role in GATE else f"worktrees/{job}"
+    cache = {"builder": (f"caches/jobs/{job}", False), "setup": (f"caches/jobs/{job}", False),
+             "setup-base": ("caches/trusted", False), "setup-gate": (f"caches/gate/{job}", False),
+             "checks": ("caches/trusted", True)}.get(role)
+    args = [*DOCKER, "run", "--rm", "--name", name, "--label", f"factory.project={project}",
+            "--label", f"factory.job={job}", "--label", f"factory.role={role}",
+            "--network", NETWORK, "--user", "10001:10001", "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges:true", "--read-only", "--tmpfs", "/tmp:exec,mode=1777", "--init",
+            "--cpus", str(limits["cpus"]), "--memory", f"{limits['memory_mb']}m",
+            "--memory-swap", f"{limits['memory_mb']}m", "--pids-limit", str(limits["pids"]),
+            *mount("/work", work, role not in WRITES_WORK),
+            *mount("/out", f"{run}/out", False),
+            *mount("/job", f"{run}/in", True),
+            *([] if role in SCRIPTS else mount("/home/factory/.claude", f"sessions/{job}", False)),
+            *(mount("/checks", f"{run}/checks", True) if role == "builder" else []),
+            *(mount("/cache", *cache) if cache else []),
+            "--workdir", "/work", *(a for k, v in PROXY_ENV.items() for a in ("-e", f"{k}={v}")),
+            *(a for k, v in (CACHE_ENV.items() if cache else ()) for a in ("-e", f"{k}={v}")),
+            *(a for k in sorted(env) for a in ("-e", k)),
+            limits["image"], *command]
+    return args, dict(env)
+
+
+def settings(project):
+    """The image and limits for a project's job containers: proc.containers of the central configuration and the
+    project's config.json, both read from the factory home (FACTORY_HOME), read-only here, at every request. Never from
+    the request. Raises Refused, naming the setting, for a project outside a central limit."""
+    home = Path(os.environ.get("FACTORY_HOME", "/home/factory/factory-home"))
+    try:
+        found, why = proc.containers(proc.central_config(home), proc.json_object(home / "projects" / project / "config.json"))
+    except ValueError as e:
+        raise Refused(str(e))
+    if why:
+        raise Refused(why)
+    return found
+
+
+def start(req):
+    """Start the container for a request: (its docker process, with output on stdout, and the container's name)."""
+    args, values = docker_args(req)
+    p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         env={**os.environ, **values})
+    return p, args[args.index("--name") + 1]
+
+
+def kill(name):
+    subprocess.run([*DOCKER, "kill", name], capture_output=True)
+    subprocess.run([*DOCKER, "rm", "-f", name], capture_output=True)
+
+
+def frame(conn, data):
+    conn.sendall(struct.pack(">I", len(data)) + data)
+
+
+def handle(conn):
+    with conn:
+        try:
+            p, name = start(json.loads(conn.makefile("rb").readline(4_000_000) or b"null"))
+        except (ValueError, Refused) as e:
+            frame(conn, f"launcher: refused: {e}\n".encode())
+            conn.sendall(struct.pack(">Ii", 0, 2))
+            return
+
+        def caller():  # the caller sends nothing more: the read returns when it hangs up
+            try:
+                while conn.recv(1024):
+                    pass
+            except OSError:
+                pass
+            if p.poll() is None:
+                kill(name)
+
+        threading.Thread(target=caller, daemon=True).start()
+        try:
+            for chunk in iter(lambda: p.stdout.read1(65536), b""):
+                frame(conn, chunk)
+            conn.sendall(struct.pack(">Ii", 0, p.wait()))
+        except OSError:  # the caller is gone
+            kill(name)
+            p.wait()
+
+
+def serve(path):
+    Path(path).unlink(missing_ok=True)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.bind(path)
+        os.chmod(path, 0o600)  # control runs as the same user; nobody else may connect
+        s.listen()
+        print(f"launcher: listening on {path}; base image {proc.BASE_IMAGE}, volume {VOLUME}, network {NETWORK}", flush=True)
+        while True:
+            conn, _ = s.accept()
+            threading.Thread(target=handle, args=(conn,), daemon=True).start()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 2 or sys.argv[1:2] in (["-h"], ["--help"]):
+        sys.exit(__doc__.strip())
+    serve(sys.argv[1] if len(sys.argv) == 2 else "/run/launcher/launcher.sock")

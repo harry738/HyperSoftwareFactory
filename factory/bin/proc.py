@@ -3,6 +3,17 @@
   setup()                 call first in every script: UTF-8, no git prompts, children die with the script
   layout()                where the project's repo, jobs, worktrees and config are, in the central home
   bash()                  the bash to run checks.sh and setup.sh with
+  runner()                how stages, checks and setup run: `runner` in <home>/config.json, "local" or "docker"
+  containers(...)         a project's job container image, hosts and limits, within the central `containers` block
+  run_command(role, ...)  start an agent stage, checks.sh or setup.sh for a job; the one place they start
+  stage_folders(...)      docker mode: a stage run's fresh inputs and empty output folder, from the job folder
+  script_run(...)         docker mode: a checks.sh or setup.sh run's folders, and the command its container runs
+  git_run(...)            docker mode: a bundle or sync run's fresh input and output folders
+  git_command(...)        docker mode: the fixed command a bundle or sync run's container runs in the job's clone
+  read_output(...)        docker mode: read one file from a run's output folder without following a link
+  private_cache(...)      docker mode: a job's private package cache, which starts as a copy of the trusted one
+  remove_tree(path)       delete a folder a job container wrote, never changing anything a link in it points at
+  collect(...)            docker mode: copy the files a stage may write from its output folder into the job folder
   lock(f)                 wait for an exclusive lock on an open file, as flock does
   spawn_detached(...)     start a process that outlives the script (the review dev server)
   listening(port)         PIDs listening on a TCP port
@@ -10,11 +21,18 @@
   kill_tree(pid)          stop a process and everything it started
 
 As a script: `python factory/bin/proc.py stop-port <port>`, for agents stopping their dev server.
+`python factory/bin/proc.py launch <stage> <job> <command-json>` is docker mode's client: it asks the launcher
+(factory/bin/launcher) to run the command in a job container, prints its output and exits with its exit code.
+Hanging up, by killing this process, kills the container.
 """
 
+import json
 import os
 import re
 import shutil
+import socket
+import stat
+import struct
 import subprocess
 import sys
 import time
@@ -118,6 +136,344 @@ def layout():
     conf, work = Path(home) / "projects" / project, Path(home) / "work" / project
     return {"repo": work / "repo", "jobs": work / "jobs", "worktrees": work / "worktrees",
             "config": conf / "config.json", "checks": conf / "checks.sh", "setup": conf / "setup.sh"}
+
+
+ROLES = ("agent", "checks", "setup", "git")
+# docker mode: the launcher roles a checks.sh, setup.sh or git run may take. setup-base is setup.sh on a clean copy of
+# a commit already on the base branch, the only run that writes the project's trusted package cache. setup-gate is the
+# gate's setup.sh on its clean checkout of the candidate commit. bundle and sync are the two fixed git commands
+# (git_command) that run in a job's clone, so the engine never runs git there.
+SCRIPT_STAGES = {"checks": ("checks",), "setup": ("setup", "setup-base", "setup-gate"), "git": ("bundle", "sync")}
+RUNNERS = ("local", "docker")
+# The only environment names a job container gets, with the caller's values. No GitHub token is on it.
+JOB_ENV = ("CLAUDE_CODE_OAUTH_TOKEN", "BASH_MAX_TIMEOUT_MS", "BASH_DEFAULT_TIMEOUT_MS")
+ENGINE_RECORDS = {"job.json", "usage.jsonl"}  # never copied into a stage's inputs
+OUTPUT_LIMIT = 1_000_000  # bytes: a larger file in a stage's output folder is not copied in
+
+
+# The factory's base image for job containers: the first permitted image when the central configuration lists none.
+BASE_IMAGE = os.environ.get("FACTORY_JOB_IMAGE", "software-factory:local")
+# The most one job container may use when the central configuration sets no limit, and what a project that sets none
+# gets, or the central limit when that is lower.
+DEFAULT_LIMITS = {"cpus": 2, "memory_mb": 4096, "pids": 512}
+CENTRAL_LISTS = ("images", "hosts", "service_images")
+HOST = re.compile(r"\.?[a-z0-9-]+(\.[a-z0-9-]+)+")  # as in deploy/allow: ".example.com" means its subdomains
+
+
+def json_object(path):
+    """The JSON object in the file at path, or {} when there is no file. Raises ValueError, naming the file, for
+    one it cannot read as a JSON object."""
+    path = Path(path)
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as e:
+        raise ValueError(f"{path} is not valid JSON ({e}); fix or remove it")
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} must be a JSON object")
+    return data
+
+
+def central_config(home=None):
+    """<home>/config.json, the factory-wide configuration (home defaults to FACTORY_HOME), or {} when it is missing.
+    Raises ValueError for a file that is not a JSON object."""
+    return json_object(Path(home or os.environ["FACTORY_HOME"]) / "config.json")
+
+
+def runner():
+    """The mode from `runner` in <FACTORY_HOME>/config.json, the factory-wide configuration: "local" when the
+    file or the key is missing, or "docker". Any other value, or a file it cannot read as a JSON object, exits 1."""
+    path = Path(os.environ["FACTORY_HOME"]) / "config.json"
+    try:
+        conf = central_config()
+    except ValueError as e:
+        sys.exit(f"factory: {e}")
+    mode = conf.get("runner", "local")
+    if mode not in RUNNERS:
+        sys.exit(f"factory: runner {json.dumps(mode)} in {path} is not supported; use \"local\" or \"docker\"")
+    return mode
+
+
+def _limit(value, key):
+    """Whether value is a valid resource limit: a positive number of CPUs, or a positive whole number otherwise."""
+    number = isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value < float("inf")
+    return number and (key == "cpus" or isinstance(value, int))
+
+
+def containers(central, project):
+    """The job container settings for a project, from the `containers` block of the central configuration (the most
+    any project may do) and of the project's config.json (its choice at or below that), as (settings, None); or
+    (None, why), naming the setting, when either block is invalid or the project's is outside a central limit.
+    settings has image, hosts, cpus, memory_mb and pids. A project that sets nothing gets the first permitted image
+    (the factory's base image unless the centre lists others), no hosts beyond the base ones, and DEFAULT_LIMITS, or
+    the central limit when that is lower. onboard, every run and the launcher ask this."""
+    top = central.get("containers", {})
+    if not isinstance(top, dict):
+        return None, "central containers: give it as an object"
+    if unknown := sorted(set(top) - {*CENTRAL_LISTS, *DEFAULT_LIMITS}):
+        return None, f"central containers.{unknown[0]}: unknown setting"
+    most = {}
+    for key in CENTRAL_LISTS:
+        value = top.get(key, [BASE_IMAGE] if key == "images" else [])
+        if not (isinstance(value, list) and all(isinstance(v, str) and v.strip() for v in value)) or (key == "images" and not value):
+            return None, f"central containers.{key}: give it as a list of names" + (", at least one" if key == "images" else "")
+        if key == "hosts" and (bad := [h for h in value if not HOST.fullmatch(h)]):
+            return None, f"central containers.hosts: {bad[0]!r} is not a host name"
+        most[key] = value
+    for key, default in DEFAULT_LIMITS.items():
+        most[key] = top.get(key, default)
+        if not _limit(most[key], key):
+            return None, f"central containers.{key}: give it as a positive {'number' if key == 'cpus' else 'whole number'}"
+
+    mine = project.get("containers", {})
+    if not isinstance(mine, dict):
+        return None, "containers: give it as an object"
+    if unknown := sorted(set(mine) - {"image", "hosts", *DEFAULT_LIMITS}):
+        return None, f"containers.{unknown[0]}: unknown setting; a project may set image, hosts, {', '.join(DEFAULT_LIMITS)}"
+    image = mine.get("image", most["images"][0])
+    if image not in most["images"]:
+        return None, f"containers.image: {json.dumps(image)} is not a permitted image; the central list has {', '.join(most['images'])}"
+    hosts = mine.get("hosts", [])
+    if not (isinstance(hosts, list) and all(isinstance(h, str) for h in hosts)):
+        return None, "containers.hosts: give it as a list of host names"
+    if outside := [h for h in hosts if h not in most["hosts"]]:
+        return None, (f"containers.hosts: {outside[0]} is not a permitted host; the central list has "
+                      + (", ".join(most["hosts"]) or "none"))
+    settings = {"image": image, "hosts": hosts}
+    for key, default in DEFAULT_LIMITS.items():
+        settings[key] = mine.get(key, min(default, most[key]))
+        if not _limit(settings[key], key):
+            return None, f"containers.{key}: give it as a positive {'number' if key == 'cpus' else 'whole number'}"
+        if settings[key] > most[key]:
+            return None, f"containers.{key}: {settings[key]} is above the central limit of {most[key]}"
+    return settings, None
+
+
+def containers_problem(home, project):
+    """Why a project's config.json is outside the central container limits in <home>/config.json, or None."""
+    try:
+        return containers(central_config(home), project)[1]
+    except ValueError as e:
+        return str(e)
+
+
+def run_command(role, job_id, cmd, cwd, env=None, stage=None, values=None, **popen_kwargs):
+    """Start an agent stage, checks.sh or setup.sh for job_id and return its Popen; the caller waits and reads.
+    In local mode it is subprocess.Popen with the arguments unchanged. In docker mode it goes to the launcher through
+    this file's `launch` client, which the caller kills to stop it: an agent stage as `stage`, its agent name; and
+    checks.sh or setup.sh (cmd is [bash, script]) as `stage` or else `role`, with only the script as input and
+    `values` set in the container. In local mode `values` is not used: env carries them."""
+    if role not in ROLES:
+        sys.exit(f"factory: unknown role {role!r} for run_command; the roles are {', '.join(ROLES)}")
+    if role != "agent" and stage not in (None, *SCRIPT_STAGES[role]):
+        sys.exit(f"factory: {role} cannot run as {stage!r}; it runs as {' or '.join(SCRIPT_STAGES[role])}")
+    if runner() == "docker":
+        if role == "agent" and not stage:
+            sys.exit("factory: run_command needs the stage name for an agent in docker mode")
+        if role == "git":
+            stage = stage or "bundle"
+        elif role != "agent":
+            stage = stage or role
+            cmd = script_run(stage, job_id, Path(cmd[-1]), values)
+        return subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "launch", stage, job_id, json.dumps(cmd)],
+                                cwd=cwd, env=env, **popen_kwargs)
+    return subprocess.Popen(cmd, cwd=cwd, env=env, **popen_kwargs)
+
+
+def launch_request(stage, job_id, cmd):
+    """The launcher request for one run. An agent stage carries the JOB_ENV values that are set in this
+    environment; a checks.sh, setup.sh or git run carries none, so project and branch code never gets the model login."""
+    scripts = {s for stages in SCRIPT_STAGES.values() for s in stages}
+    env = {} if stage in scripts else {k: os.environ[k] for k in JOB_ENV if k in os.environ}
+    return {"project": os.environ.get("FACTORY_PROJECT", ""), "job": job_id, "role": stage, "command": cmd, "env": env}
+
+
+def launch(stage, job_id, cmd):
+    """docker mode's client: send launch_request's request to the launcher, write the container's output to stdout
+    as it comes, and return its exit code."""
+    request = launch_request(stage, job_id, cmd)
+    path = os.environ.get("FACTORY_LAUNCHER", "/run/launcher/launcher.sock")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.connect(path)
+            s.sendall(json.dumps(request).encode() + b"\n")
+            f, out = s.makefile("rb"), sys.stdout.buffer
+            while True:
+                head = f.read(4)
+                if len(head) < 4:
+                    raise OSError("the launcher hung up")
+                (n,) = struct.unpack(">I", head)
+                if n == 0:
+                    return struct.unpack(">i", f.read(4))[0]
+                out.write(f.read(n))
+                out.flush()
+    except (OSError, AttributeError, struct.error) as e:  # AttributeError: no AF_UNIX on this system
+        print(f"factory: the launcher at {path}: {e}", file=sys.stderr)
+        return 1
+
+
+def stage_folders(job_folder, role, checks=None):
+    """docker mode: make a stage run's folders fresh and return (inputs, output). The inputs are a copy of the job
+    folder without the engine records; the output folder is empty. They are <work>/<project>/runs/<job>/<role>/in
+    and /out, where the launcher mounts them from. Also makes the job's Claude session folder and its working
+    copy's folder, which intake runs before the worktree exists in. For the builder it also copies `checks`, the
+    project's checks.sh, alone into the run's checks/ folder, and makes the job's private cache."""
+    job_folder = Path(job_folder)
+    work, job_id = job_folder.parents[1], job_folder.name
+    run = work / "runs" / job_id / role
+    shutil.rmtree(run, ignore_errors=True)
+    shutil.copytree(job_folder, run / "in",
+                    ignore=lambda d, names: ENGINE_RECORDS & set(names) if Path(d) == job_folder else ())
+    (run / "out").mkdir()
+    for folder in (work / "sessions" / job_id, work / "worktrees" / job_id):
+        folder.mkdir(parents=True, exist_ok=True)
+    if role == "builder":  # its own checks command: the project's checks.sh alone, and the job's private cache
+        (run / "checks").mkdir()
+        if checks and Path(checks).exists():
+            shutil.copyfile(checks, run / "checks" / "checks.sh")
+        private_cache(work, job_id)
+    return run / "in", run / "out"
+
+
+def script_run(role, job_id, script, values=None):
+    """docker mode: make a checks.sh or setup.sh run's input and output folders fresh, the input holding only a copy
+    of the script, make the cache the launcher mounts, and return the command the container runs: the script with
+    `values` set. For setup-base the engine has already put the clean copy of the base commit in the run's work/, and
+    for setup-gate and checks the gate has put its clean checkout in runs/<job>/gate/work."""
+    work = layout()["jobs"].parent
+    run = work / "runs" / job_id / role
+    for folder in (run / "in", run / "out"):
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True)
+    shutil.copyfile(script, run / "in" / script.name)
+    if role == "setup":  # the job's setup starts from the trusted cache, whatever was in its private one
+        private_cache(work, job_id, fresh=True)
+    elif role == "setup-gate":  # the gate's setup too, in a copy of its own that nothing of the job's reaches
+        private_cache(work, job_id, fresh=True, kind="gate")
+    else:  # setup-base writes the trusted cache, checks reads it
+        (work / "caches" / "trusted").mkdir(parents=True, exist_ok=True)
+    return ["env", *(f"{k}={v}" for k, v in (values or {}).items()), "bash", f"/job/{script.name}"]
+
+
+def git_run(role, job_id):
+    """docker mode: make a bundle or sync run's input and output folders fresh, <work>/runs/<job>/<role>/in and /out,
+    and return them. The engine puts sync's bundle in the input folder; bundle writes job.bundle to the output one."""
+    run = layout()["jobs"].parent / "runs" / job_id / role
+    for folder in (run / "in", run / "out"):
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True)
+    return run / "in", run / "out"
+
+
+# The bundle run's exit code when the job's working copy has uncommitted changes.
+UNCOMMITTED = 3
+
+
+def git_command(role, job_id, base="", merge=""):
+    """docker mode: the one command a bundle or sync run's container may run, in the job's clone at /work. The
+    launcher refuses any other. bundle writes the job's branch, factory/<job>, with its whole history, to
+    /out/job.bundle, and exits UNCOMMITTED when the working copy has uncommitted changes. sync fetches origin/<base>
+    from /job/sync.bundle, which the engine wrote from its own clone, and with `merge` "yes" merges it into the job's
+    branch. Values go to sh as arguments, never into the script."""
+    if role == "bundle":
+        return ["sh", "-c", 'test -z "$(git --no-optional-locks status --porcelain)" || '
+                f'{{ echo "the working copy has uncommitted changes"; exit {UNCOMMITTED}; }}; '
+                'git bundle create -q /out/job.bundle "$1"', "bundle", f"refs/heads/factory/{job_id}"]
+    if role == "sync":
+        return ["sh", "-c", 'git fetch -q --no-tags /job/sync.bundle "+refs/remotes/origin/$1:refs/remotes/origin/$1" '
+                '&& if [ -n "$2" ]; then git merge -q --no-edit "origin/$1" || { git merge --abort; exit 1; }; fi',
+                "sync", base, merge]
+    sys.exit(f"factory: no git command for {role!r}")
+
+
+def private_cache(work, job_id, fresh=False, kind="jobs"):
+    """docker mode: the job's private package cache, <work>/caches/jobs/<job>, or with `kind` "gate" the gate's,
+    <work>/caches/gate/<job>. The first call, and every call with `fresh`, makes it a copy of the project's trusted
+    cache, <work>/caches/trusted, which it makes when missing; other calls keep what the job wrote. factory/bin/job
+    deletes the job's when the job ends, and factory/bin/gate the gate's when the gate ends."""
+    trusted, private = Path(work) / "caches" / "trusted", Path(work) / "caches" / kind / job_id
+    trusted.mkdir(parents=True, exist_ok=True)
+    if fresh:
+        shutil.rmtree(private, ignore_errors=True)
+    if not private.exists():
+        partial = private.with_name(private.name + ".partial")
+        shutil.rmtree(partial, ignore_errors=True)
+        shutil.copytree(trusted, partial, symlinks=True)  # a link is copied as a link, never followed
+        partial.rename(private)
+    return private
+
+
+def remove_tree(path):
+    """Delete a folder a job container wrote, such as a job's clone or the gate's clean checkout. Safe to repeat, and
+    it never raises. A link in it is deleted, never followed, and nothing is chmod-ed through one."""
+    path = Path(path)
+    if path.exists() and not WINDOWS:  # no handler that could chmod through a link
+        shutil.rmtree(path, ignore_errors=True)
+    elif path.exists():  # binley: a clone's git objects are read-only files, which Windows will not delete as they are
+        def writable(func, name, _):
+            link = os.path.islink(name) or getattr(os.path, "isjunction", lambda _: False)(name)
+            try:
+                if not link:  # a link's target may be anything outside the folder: never chmod through it
+                    os.chmod(name, stat.S_IWRITE)
+                    func(name)
+            except OSError:
+                pass
+        shutil.rmtree(path, **({"onexc": writable} if sys.version_info >= (3, 12) else {"onerror": writable}))
+
+
+def collect(output, job_folder, names, limit=OUTPUT_LIMIT):
+    """Copy the named files, the only ones this stage may write, from its output folder into the job folder, and
+    return the names copied. A missing file, one reached through a link, or one over the limit is left out."""
+    copied = []
+    for name in names:
+        data = _read_no_links(Path(output), name, limit)
+        if data is None:
+            continue
+        dest = Path(job_folder) / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+        copied.append(name)
+    return copied
+
+
+def read_output(output, name, limit=OUTPUT_LIMIT):
+    """The bytes of the file `name` in a run's output folder, or None when it is missing, over the limit or reached
+    through a link."""
+    return _read_no_links(Path(output), name, limit)
+
+
+def _read_no_links(root, name, limit):
+    """The bytes of the regular file root/name, or None when it is missing, over the limit, or any part of the path
+    under root is a link. A stalled stage's container can still be running while this reads, so nothing is checked
+    and then opened again: each part is opened without following a link, and the file is read from what was opened."""
+    parts = name.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    if not (hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd):
+        # binley: Windows has neither; docker mode's control always runs on Linux, so this path is for tests only.
+        src = root / name
+        if any((root / "/".join(parts[:i])).is_symlink() for i in range(1, len(parts) + 1)) or not src.is_file():
+            return None
+        data = src.read_bytes()
+        return data if len(data) <= limit else None
+    fds = []
+    try:
+        fds.append(os.open(root, os.O_RDONLY | os.O_DIRECTORY))
+        for part in parts[:-1]:
+            fds.append(os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fds[-1]))
+        # O_NONBLOCK: opening a pipe the stage left there must not wait for a writer.
+        fds.append(os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fds[-1]))
+        if not stat.S_ISREG(os.fstat(fds[-1]).st_mode):
+            return None
+        with os.fdopen(os.dup(fds[-1]), "rb") as f:
+            data = f.read(limit + 1)
+        return data if len(data) <= limit else None
+    except OSError:  # missing, or a link (ELOOP), or not a folder
+        return None
+    finally:
+        for fd in fds:
+            os.close(fd)
 
 
 def bash():  # binley: outside Git Bash, "bash" on PATH is WSL, which can't read E:/ paths
@@ -225,6 +581,8 @@ def stop_port(port):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 5 and sys.argv[1] == "launch":
+        sys.exit(launch(sys.argv[2], sys.argv[3], json.loads(sys.argv[4])))
     if len(sys.argv) == 3 and sys.argv[1] == "stop-port" and sys.argv[2].isdigit():
         stopped = stop_port(int(sys.argv[2]))
         print(f"port {sys.argv[2]}: " + (f"stopped {', '.join(map(str, sorted(stopped)))}" if stopped else "nothing listening"))

@@ -383,7 +383,11 @@ def add_to_pr(repo, conf, config, say, path, text):
         say(f"  {path} is already on {base}: left as it is")
         return False
     old = git(repo, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{BRANCH}").stdout.strip()
-    on_branch = bool(old) and bool(open_pr(repo))  # a branch whose PR merged or closed is started again from base
+    pr = open_pr(repo) if old else None
+    if pr is False:  # unknown is not "no PR": restarting from base would force-push over an open PR's branch
+        say(f"  could not tell whether {BRANCH} has an open PR (gh pr list failed): nothing pushed; run it again")
+        return False
+    on_branch = bool(old) and bool(pr)  # a branch whose PR merged or closed is started again from base
     lease = [f"--force-with-lease=refs/heads/{BRANCH}:{old}"] if old and not on_branch else []
     git(repo, "worktree", "prune")
     with tempfile.TemporaryDirectory(prefix="factory-onboarding-") as tmp:
@@ -416,6 +420,9 @@ def add_to_pr(repo, conf, config, say, path, text):
     if pr:
         say(f"  {path} added to {pr['url']}")
         return True
+    if pr is False:  # do not open a second PR on a lookup that failed
+        say(f"  {path} pushed to {BRANCH}, but gh could not tell whether its PR is open: run it again to open one")
+        return False
     ok, out, err = gh(repo, "pr", "create", "--head", BRANCH, "--base", base, "--title", "Onboarding: files the factory reads",
                       "--body", "Added by `factory setup`: the files the factory and its agents read. Fill in the starter "
                       "text, then merge. Nothing here is merged by the factory.")
