@@ -4,6 +4,7 @@
   layout()                where the project's repo, jobs, worktrees and config are, in the central home
   bash()                  the bash to run checks.sh and setup.sh with
   runner()                how stages, checks and setup run: `runner` in <home>/config.json, "local" or "docker"
+  containers(...)         a project's job container image, hosts and limits, within the central `containers` block
   run_command(role, ...)  start an agent stage, checks.sh or setup.sh for a job; the one place they start
   stage_folders(...)      docker mode: a stage run's fresh inputs and empty output folder, from the job folder
   script_run(...)         docker mode: a checks.sh or setup.sh run's folders, and the command its container runs
@@ -150,22 +151,111 @@ ENGINE_RECORDS = {"job.json", "usage.jsonl"}  # never copied into a stage's inpu
 OUTPUT_LIMIT = 1_000_000  # bytes: a larger file in a stage's output folder is not copied in
 
 
+# The factory's base image for job containers: the first permitted image when the central configuration lists none.
+BASE_IMAGE = os.environ.get("FACTORY_JOB_IMAGE", "software-factory:local")
+# The most one job container may use when the central configuration sets no limit, and what a project that sets none
+# gets, or the central limit when that is lower.
+DEFAULT_LIMITS = {"cpus": 2, "memory_mb": 4096, "pids": 512}
+CENTRAL_LISTS = ("images", "hosts", "service_images")
+HOST = re.compile(r"\.?[a-z0-9-]+(\.[a-z0-9-]+)+")  # as in deploy/allow: ".example.com" means its subdomains
+
+
+def json_object(path):
+    """The JSON object in the file at path, or {} when there is no file. Raises ValueError, naming the file, for
+    one it cannot read as a JSON object."""
+    path = Path(path)
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as e:
+        raise ValueError(f"{path} is not valid JSON ({e}); fix or remove it")
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} must be a JSON object")
+    return data
+
+
+def central_config(home=None):
+    """<home>/config.json, the factory-wide configuration (home defaults to FACTORY_HOME), or {} when it is missing.
+    Raises ValueError for a file that is not a JSON object."""
+    return json_object(Path(home or os.environ["FACTORY_HOME"]) / "config.json")
+
+
 def runner():
     """The mode from `runner` in <FACTORY_HOME>/config.json, the factory-wide configuration: "local" when the
     file or the key is missing, or "docker". Any other value, or a file it cannot read as a JSON object, exits 1."""
     path = Path(os.environ["FACTORY_HOME"]) / "config.json"
-    if not path.exists():
-        return "local"
     try:
-        conf = json.loads(path.read_text(encoding="utf-8"))
+        conf = central_config()
     except ValueError as e:
-        sys.exit(f"factory: {path} is not valid JSON ({e}); fix or remove it")
-    if not isinstance(conf, dict):
-        sys.exit(f"factory: {path} must be a JSON object")
+        sys.exit(f"factory: {e}")
     mode = conf.get("runner", "local")
     if mode not in RUNNERS:
         sys.exit(f"factory: runner {json.dumps(mode)} in {path} is not supported; use \"local\" or \"docker\"")
     return mode
+
+
+def _limit(value, key):
+    """Whether value is a valid resource limit: a positive number of CPUs, or a positive whole number otherwise."""
+    number = isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value < float("inf")
+    return number and (key == "cpus" or isinstance(value, int))
+
+
+def containers(central, project):
+    """The job container settings for a project, from the `containers` block of the central configuration (the most
+    any project may do) and of the project's config.json (its choice at or below that), as (settings, None); or
+    (None, why), naming the setting, when either block is invalid or the project's is outside a central limit.
+    settings has image, hosts, cpus, memory_mb and pids. A project that sets nothing gets the first permitted image
+    (the factory's base image unless the centre lists others), no hosts beyond the base ones, and DEFAULT_LIMITS, or
+    the central limit when that is lower. onboard, every run and the launcher ask this."""
+    top = central.get("containers", {})
+    if not isinstance(top, dict):
+        return None, "central containers: give it as an object"
+    if unknown := sorted(set(top) - {*CENTRAL_LISTS, *DEFAULT_LIMITS}):
+        return None, f"central containers.{unknown[0]}: unknown setting"
+    most = {}
+    for key in CENTRAL_LISTS:
+        value = top.get(key, [BASE_IMAGE] if key == "images" else [])
+        if not (isinstance(value, list) and all(isinstance(v, str) and v.strip() for v in value)) or (key == "images" and not value):
+            return None, f"central containers.{key}: give it as a list of names" + (", at least one" if key == "images" else "")
+        if key == "hosts" and (bad := [h for h in value if not HOST.fullmatch(h)]):
+            return None, f"central containers.hosts: {bad[0]!r} is not a host name"
+        most[key] = value
+    for key, default in DEFAULT_LIMITS.items():
+        most[key] = top.get(key, default)
+        if not _limit(most[key], key):
+            return None, f"central containers.{key}: give it as a positive {'number' if key == 'cpus' else 'whole number'}"
+
+    mine = project.get("containers", {})
+    if not isinstance(mine, dict):
+        return None, "containers: give it as an object"
+    if unknown := sorted(set(mine) - {"image", "hosts", *DEFAULT_LIMITS}):
+        return None, f"containers.{unknown[0]}: unknown setting; a project may set image, hosts, {', '.join(DEFAULT_LIMITS)}"
+    image = mine.get("image", most["images"][0])
+    if image not in most["images"]:
+        return None, f"containers.image: {json.dumps(image)} is not a permitted image; the central list has {', '.join(most['images'])}"
+    hosts = mine.get("hosts", [])
+    if not (isinstance(hosts, list) and all(isinstance(h, str) for h in hosts)):
+        return None, "containers.hosts: give it as a list of host names"
+    if outside := [h for h in hosts if h not in most["hosts"]]:
+        return None, (f"containers.hosts: {outside[0]} is not a permitted host; the central list has "
+                      + (", ".join(most["hosts"]) or "none"))
+    settings = {"image": image, "hosts": hosts}
+    for key, default in DEFAULT_LIMITS.items():
+        settings[key] = mine.get(key, min(default, most[key]))
+        if not _limit(settings[key], key):
+            return None, f"containers.{key}: give it as a positive {'number' if key == 'cpus' else 'whole number'}"
+        if settings[key] > most[key]:
+            return None, f"containers.{key}: {settings[key]} is above the central limit of {most[key]}"
+    return settings, None
+
+
+def containers_problem(home, project):
+    """Why a project's config.json is outside the central container limits in <home>/config.json, or None."""
+    try:
+        return containers(central_config(home), project)[1]
+    except ValueError as e:
+        return str(e)
 
 
 def run_command(role, job_id, cmd, cwd, env=None, stage=None, values=None, **popen_kwargs):

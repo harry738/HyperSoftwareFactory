@@ -84,6 +84,8 @@ DAILY_BUDGET = CONFIG.get("daily_budget_usd")  # None: no daily cap
 DONE = {"merged", "rejected", "needs-info", "needs-human"}
 TOKENS = {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN"}
 DOCKER = proc.runner() == "docker"  # an unsupported runner refuses the whole run here, before any job moves
+if LIMITS := proc.containers_problem(os.environ["FACTORY_HOME"], CONFIG):  # and so does a project outside a central limit
+    sys.exit(f"factory: {LIMITS} ({LAYOUT['config']}); this run does not start")
 VERIFY = (BIN.parents[1] / "deploy" / "verify.py").as_posix()  # the same path in the image's job containers
 # docker mode: the one file each stage may write, copied from its output folder into the job folder.
 OUTPUTS = {"intake": "intake.md", "spec-writer": "spec.md", "builder": "build.md", "approver": "decision.md"}
