@@ -18,7 +18,9 @@ line with exactly these fields and no others:
 The launcher, not the caller, decides everything else: the image and the CPU, memory and process limits, the
 unprivileged user, no capabilities, no-new-privileges, a read-only root filesystem, a tmpfs for /tmp, removal on exit,
 the job network (internal; its only other member is the egress-jobs proxy, which serves the job allowlist) with the
-proxy settings that point at that proxy, and the mounts, all from the work volume:
+proxy settings that point at that proxy, for agent stages CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 and the seccomp profile
+deploy/job-seccomp.json (SECCOMP), which Claude Code's sandbox needs for the scrub, and the mounts, all from the work
+volume:
 
   /work                   the job's working copy, its own git clone, writable for the builder, setup and sync and
                           read-only for every other role; for setup-base, the clean copy of the base commit the engine
@@ -82,6 +84,11 @@ WRITES_WORK = {"builder", "setup", "setup-base", "setup-gate", "checks", "sync"}
 GATE = {"setup-gate", "checks"}  # the gate's runs: on its clean checkout, never the job's working copy
 BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*")
 CACHE_ENV = {"XDG_CACHE_HOME": "/cache", "npm_config_cache": "/cache/npm"}
+# Agent stages: Claude Code leaves the login out of the environment of the commands, hooks and MCP servers it starts.
+# The scrub needs its bubblewrap sandbox, which needs user namespaces, which Docker's default seccomp profile refuses
+# without CAP_SYS_ADMIN: job-seccomp.json is that profile plus the five calls the sandbox makes.
+SCRUB_ENV = {"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1"}
+SECCOMP = (Path(__file__).resolve().parents[2] / "deploy" / "job-seccomp.json").as_posix()
 
 
 class Refused(Exception):
@@ -138,6 +145,7 @@ def docker_args(req):
             "--label", f"factory.job={job}", "--label", f"factory.role={role}",
             "--network", NETWORK, "--user", "10001:10001", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges:true", "--read-only", "--tmpfs", "/tmp:exec,mode=1777", "--init",
+            *([] if role in SCRIPTS else ["--security-opt", f"seccomp={SECCOMP}"]),
             "--cpus", str(limits["cpus"]), "--memory", f"{limits['memory_mb']}m",
             "--memory-swap", f"{limits['memory_mb']}m", "--pids-limit", str(limits["pids"]),
             *mount("/work", work, role not in WRITES_WORK),
@@ -148,6 +156,7 @@ def docker_args(req):
             *(mount("/cache", *cache) if cache else []),
             "--workdir", "/work", *(a for k, v in PROXY_ENV.items() for a in ("-e", f"{k}={v}")),
             *(a for k, v in (CACHE_ENV.items() if cache else ()) for a in ("-e", f"{k}={v}")),
+            *(a for k, v in (() if role in SCRIPTS else SCRUB_ENV.items()) for a in ("-e", f"{k}={v}")),
             *(a for k in sorted(env) for a in ("-e", k)),
             limits["image"], *command]
     return args, dict(env)
