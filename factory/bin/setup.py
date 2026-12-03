@@ -331,8 +331,10 @@ def write_row(repo, queue):
     label (sending {} mutates nothing and replays no color or description). A token limited to public
     repositories reads everything and writes nothing. GitHub accepts either Issues: write or Pull requests:
     write for label updates, so this checks label-write access without claiming Issues: write alone."""
-    path = f"repos/{{owner}}/{{repo}}/labels/{quote(queue, safe='')}"
     row = {"id": "token-write", "ok": False, "what": "token can write labels (Issues or Pull requests)"}
+    if not queue:
+        return {**row, "fix": "cannot check until the factory's labels exist"}
+    path = f"repos/{{owner}}/{{repo}}/labels/{quote(queue, safe='')}"
     ok, _, err = gh(repo, "api", path, "-X", "PATCH", "--input", "-", data="{}")
     if ok:
         return {**row, "ok": True, "fix": ""}
@@ -383,7 +385,7 @@ def rows(repo, conf, config, labels_missing):
     row("labels", labels_missing == [], "the factory's labels exist",
         (f"missing {', '.join(labels_missing)}" if labels_missing else "gh cannot list them")
         + "; give the token Issues: read and write", "create the missing labels" if labels_missing else "")
-    out.append({**write_row(repo, config["labels"]["queue"]), "change": ""})
+    out.append({**write_row(repo, (config.get("labels") or {}).get("queue")), "change": ""})
     template = (Path(__file__).resolve().parent.parent / "checks.sh").read_text(encoding="utf-8")
     checks = command_in(conf / "checks.sh") or (found and found["checks"])
     row("checks-sh", (conf / "checks.sh").read_text(encoding="utf-8", errors="replace") != template, "checks.sh written",

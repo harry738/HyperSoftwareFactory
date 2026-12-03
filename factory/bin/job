@@ -551,7 +551,7 @@ def file_follow_ups(job):
     """E4.4: the reviewers' non-blocking notes become one issue, without the queue label. Notes from
     rounds after it was filed (feedback sent the job back) go on that issue as a comment. A job made from a
     follow-up issue files none: its notes stay in its reviews and the PR's evidence, not a chain of issues."""
-    if job.get("is_followup") or job["title"].startswith("Follow-ups from #"):
+    if job.get("is_followup") or (job.get("title") or "").startswith("Follow-ups from #"):
         return
     try:
         notes, done = {}, job.get("followup_round", 0)
@@ -982,14 +982,26 @@ def make_worktree(job):
     """The job's working copy at origin/<base>: in docker mode its own clone, otherwise a git worktree. binley: a
     re-run may find it made; an empty folder (one a stage's mounts made) counts as not made."""
     run(["git", "fetch", "origin", BASE])
-    if Path(job["worktree"]).exists() and any(Path(job["worktree"]).iterdir()):
+    wt = Path(job["worktree"])
+    if wt.exists() and any(wt.iterdir()):
         return
-    Path(job["worktree"]).parent.mkdir(parents=True, exist_ok=True)
-    if DOCKER:  # the job's own clone; the job's branch in the engine's clone is the one kept for it
+    wt.parent.mkdir(parents=True, exist_ok=True)
+    if DOCKER:  # the job's own clone; staged via .tmp so a hard-killed clone never looks complete to a retry
         run(["git", "branch", "-f", job["branch"], f"origin/{BASE}"])
-        run(["git", "clone", "-q", "--no-hardlinks", "-o", "engine", "-b", job["branch"], "-c",
-             f"remote.engine.fetch=+refs/remotes/origin/{BASE}:refs/remotes/origin/{BASE}",
-             REPO.as_posix(), job["worktree"]])
+        tmp = wt.with_name(wt.name + ".tmp")
+        if tmp.exists():
+            proc.remove_tree(tmp)
+        try:
+            run(["git", "clone", "-q", "--no-hardlinks", "-o", "engine", "-b", job["branch"], "-c",
+                 f"remote.engine.fetch=+refs/remotes/origin/{BASE}:refs/remotes/origin/{BASE}",
+                 REPO.as_posix(), tmp.as_posix()])
+            if wt.exists():
+                wt.rmdir()
+            tmp.rename(wt)
+        except BaseException:
+            if tmp.exists():
+                proc.remove_tree(tmp)
+            raise
     else:
         run(["git", "worktree", "add", "-b", job["branch"], job["worktree"], f"origin/{BASE}"])
 

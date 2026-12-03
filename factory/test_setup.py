@@ -294,6 +294,11 @@ def test_write_row_probes_with_empty_label_patch():
         assert row["what"] == "token can write labels (Issues or Pull requests)", row
         assert calls == [(("api", "repos/{owner}/{repo}/labels/factory", "-X", "PATCH", "--input", "-"), "{}")], calls
 
+    # Missing queue label in config: no API call is made.
+    with patch.object(setup, "gh", side_effect=AssertionError("no write without queue label")):
+        row = setup.write_row(Path("."), None)
+    assert row["ok"] is False and "until the factory's labels exist" in row["fix"], row
+
 
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
