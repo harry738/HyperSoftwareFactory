@@ -59,7 +59,8 @@ def make_hub_site(site: Path) -> None:
     (site / "alpha" / "settings.json").write_text(json.dumps({
         "config": {"repo": "o/alpha", "github_token": "[hidden]"},
         "readiness": [{"ok": True, "what": "GitHub CLI signed in", "fix": ""}],
-        "spend": {"day": "2026-11-27", "today_usd": 1.0, "daily_budget_usd": 10}}), encoding="utf-8")
+        "spend": {"day": "2026-11-27", "today_usd": 1.0, "daily_budget_usd": 10},
+        "quota": {"blind": False}}), encoding="utf-8")
 
 
 def serve(site: Path) -> ThreadingHTTPServer:
@@ -153,6 +154,7 @@ def test_settings_keyboard_focus():
             page.keyboard.press("Enter")
             page.wait_for_selector("#s-body .ready")  # settings.json loaded
             page.wait_for_timeout(400)  # the drawer slides in over .25s, then takes focus
+            assert "quota: no reading yet" in page.inner_text("#s-body"), "a quota status with no windows says so"
 
             opened = state(page)
             assert opened["open"], opened

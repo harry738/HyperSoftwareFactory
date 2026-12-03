@@ -227,10 +227,11 @@ def settings(p):
     day, spent = spent_today(p["jobs"])
     try:
         quota = json.loads((p["jobs"].parent / "quota-status.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError):
         quota = None
-    return {"quota": quota if isinstance(quota, dict) else None,"project": p["project"], "config": redact_config(config), "readiness": readiness(p["project"]),
-            "spend": {"day": day, "today_usd": spent, "daily_budget_usd": config.get("daily_budget_usd")}}
+    return {"project": p["project"], "config": redact_config(config), "readiness": readiness(p["project"]),
+            "spend": {"day": day, "today_usd": spent, "daily_budget_usd": config.get("daily_budget_usd")},
+            "quota": quota if isinstance(quota, dict) else None}
 
 
 class Handler(SimpleHTTPRequestHandler):

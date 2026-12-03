@@ -221,14 +221,14 @@ print(json.dumps({"type": "system", "subtype": "init"}), flush=True)
 if os.environ.get("FAKE_FAIL") == agent:
     print(json.dumps({"type": "result", "is_error": True, "result": "boom"}))
     sys.exit(1)
-if os.environ.get("FAKE_RESULT", "").partition("=")[0] == agent:  # agent=the CLI's error text
+if os.environ.get("FAKE_RESULT", "").partition("=")[0] == agent and ("--resume" in a or not os.environ.get("FAKE_CUT_ON_RESUME")):
     if os.environ.get("FAKE_TAIL"):  # output from the code under build, before the CLI's result
         print(json.dumps({"type": "user", "message": os.environ["FAKE_TAIL"]}), flush=True)
     print(json.dumps({"type": "result", "is_error": True, "result": os.environ["FAKE_RESULT"].partition("=")[2],
                       "session_id": "s-cut-" + agent}))
     sys.exit(1)
 if os.environ.get("FAKE_UNAVAILABLE") and a[a.index("--model") + 1] == os.environ["FAKE_UNAVAILABLE"]:
-    print(json.dumps({"type": "result", "is_error": True, "result": "You've hit your Fable limit, resets 7am"}))
+    print(json.dumps({"type": "result", "is_error": True, "result": os.environ.get("FAKE_UNAVAILABLE_SAYS") or "You've hit your Fable limit, resets 7am"}))
     sys.exit(1)
 if os.environ.get("FAKE_STALL") == agent:
     time.sleep(120)
@@ -1871,11 +1871,60 @@ def test_a_project_can_tighten_the_quota_gate_and_never_loosen_it():
     config(quota_7d_pct=40)  # tighter than the centre: a 50% reading now holds the run
     res = factory("run", "demo", QUOTA_FILE=quota_file(0.5, 3600))
     assert res.returncode == 0 and "the gate is at 40%" in res.stdout, res.stdout + res.stderr
+    for bad in (0.5, 101):  # a percentage from 1 to 100, as config.md says
+        config(quota_5h_pct=bad)
+        res = factory("run", "demo", QUOTA_FILE=quota_file(0.5, 3600))
+        assert res.returncode != 0 and "quota_5h_pct: give it as a percentage from 1 to 100" in res.stderr, res.stdout + res.stderr
     c = config()
     c.pop("quota_7d_pct")
+    c.pop("quota_5h_pct")
     (CONF / "config.json").write_text(json.dumps(c))
     res = factory("run", "demo", QUOTA_FILE=quota_file(0.5, 3600))
     assert res.returncode == 0 and job_for_issue(93)["stage"] == "needs-human", res.stdout + res.stderr
+
+
+def test_a_429_limit_with_room_in_both_windows_moves_down_the_ladder():
+    label(95)  # a model's own limit, in the CLI's 429 shape, while the subscription's windows have room
+    says = 'API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"You have hit your Fable limit"}}'
+    res = factory("run", "demo", FAKE_UNAVAILABLE="fable", FAKE_UNAVAILABLE_SAYS=says, QUOTA_FILE=quota_file(0.5, 3600))
+    assert res.returncode == 0 and "fable is not available" in res.stdout, res.stdout + res.stderr
+    assert job_for_issue(95)["stage"] == "needs-human", job_for_issue(95)  # not held
+    rows = [json.loads(line) for line in (JOBS / job_for_issue(95)["id"] / "usage.jsonl").read_text().splitlines()]
+    assert [(r["model"], r["class"]) for r in rows[:2]] == [("fable", "failed"), ("opus", "ok")], rows
+
+
+def test_a_job_held_three_times_for_the_usage_limit_fails_its_stage():
+    label(96)
+    full = 'builder=API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"Claude AI usage limit reached"}}'
+    for _ in range(3):  # no reading: each cut holds the job
+        res = factory("run", "demo", FAKE_RESULT=full)
+        assert res.returncode == 0 and "usage limit" in res.stdout and job_for_issue(96)["stage"] == "build", res.stdout + res.stderr
+    res = factory("run", "demo", FAKE_RESULT=full)  # the fourth cut is not held: the stage fails, saying why
+    assert res.returncode == 1 and "builder failed" in res.stdout and "held for the usage limit 3 times" in res.stdout, res.stdout
+    rows = [json.loads(line) for line in (JOBS / job_for_issue(96)["id"] / "usage.jsonl").read_text().splitlines()]
+    assert [r["class"] for r in rows] == ["ok", "ok", "quota", "quota", "quota", "failed"] and "why" in rows[-1], rows
+    res = factory("run", "demo")
+    assert res.returncode == 0 and job_for_issue(96)["stage"] == "needs-human", res.stdout + res.stderr
+
+
+def test_a_stage_that_ran_the_model_without_a_cost_still_makes_the_gate_blind():
+    label(97)
+    res = factory("run", "demo", FAKE_RESULT="intake=Execution error", QUOTA_FILE=quota_file(0.5, 3600))
+    assert res.returncode == 1 and "quota gate blind: " in res.stdout, res.stdout + res.stderr  # a session, no cost
+    assert json.loads((JOBS.parent / "quota-status.json").read_text())["blind"] is True
+    res = factory("run", "demo")
+    assert res.returncode == 0 and job_for_issue(97)["stage"] == "needs-human", res.stdout + res.stderr
+
+
+def test_a_stage_given_a_session_resumes_the_one_the_usage_limit_cut():
+    label(98)  # round 2 resumes round 1's builder session; the limit cuts it, and the next run resumes the cut one
+    full = 'builder=API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"Claude AI usage limit reached"}}'
+    res = factory("run", "demo", FAKE_GATE_FAIL="1", FAKE_RESULT=full, FAKE_CUT_ON_RESUME="1")
+    assert res.returncode == 0 and job_for_issue(98)["stage"] == "build" and job_for_issue(98)["round"] == 2, res.stdout
+    res = factory("run", "demo")
+    assert res.returncode == 0 and job_for_issue(98)["stage"] == "needs-human", res.stdout + res.stderr
+    again = [c["args"] for c in calls() if c["agent"] == "builder" and "Issue: #98." in c["args"][c["args"].index("-p") + 1]][-1]
+    assert again[again.index("--resume") + 1] == "s-cut-builder", again
 
 
 if __name__ == "__main__":

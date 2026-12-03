@@ -201,9 +201,9 @@ def record_quota(header_lines):
         name, value = name.strip().lower(), value.strip().decode("latin1")
         if not name.startswith(b"anthropic-ratelimit-"):
             continue
-        if name not in QUOTA_NAMES:  # names only, never values
+        if name not in QUOTA_NAMES:  # names only, never values, and only header-token characters of them
             QUOTA_NAMES.add(name)
-            print(f"QUOTA_HEADER {name.decode('ascii', 'replace')[:100]}", flush=True)
+            print(f"QUOTA_HEADER {''.join(HEADER_NAME.findall(name.decode('latin1')))[:100]}", flush=True)
         if not (m := QUOTA_HEADER.fullmatch(name)):
             continue
         window, field = m.group(1).decode(), m.group(2).decode()

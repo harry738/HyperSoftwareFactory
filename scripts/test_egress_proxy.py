@@ -1,6 +1,8 @@
 """The egress proxy: CONNECT allowlists and the authenticating model reverse proxy. No network needed."""
 
 import asyncio
+import contextlib
+import io
 import json
 import sys
 import tempfile
@@ -279,6 +281,17 @@ async def run_model_proxy_tests():
     finally:
         (proxy.MODEL_HOST, proxy.MODEL_UPSTREAM_PORT, proxy.MODEL_UPSTREAM_TLS,
          proxy.MODEL_ALLOW_PRIVATE, proxy.MODEL_TOKEN, proxy.QUOTA_FILE) = saved
+
+
+def test_a_rate_limit_header_name_is_logged_as_header_token_characters_only():
+    saved = proxy.QUOTA_FILE
+    proxy.QUOTA_FILE = Path(tempfile.mkdtemp()) / "quota.json"
+    try:
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            proxy.record_quota([b"anthropic-ratelimit-odd\x1b]0;x\x07 (name): 1"])
+    finally:
+        proxy.QUOTA_FILE = saved
+    assert out.getvalue() == "QUOTA_HEADER anthropic-ratelimit-odd0xname\n", out.getvalue()
 
 
 def test_the_model_proxy_authenticates_streams_and_enforces_paths():
