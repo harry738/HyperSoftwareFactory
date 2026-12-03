@@ -43,6 +43,73 @@ The rest of this file is the delivery roadmap. This section is the product roadm
 
 ---
 
+## 100× strategic master plan — Crawl, Walk, Run
+
+*Strategic direction recorded 2026-12-02. This is a long-horizon proposal, not a new execution queue or a revision to the five-phase delivery sequence below. The immediate demonstration and Phase 1 exit criteria remain unchanged.*
+
+**Mission:** Build a continuously improving, AI-native engineering company capable of transforming human ambition into secure, reliable, usable software at unprecedented scale, with minimal routine human intervention and without compromising accountability.
+
+The factory is the production engine; the longer-term company combines product management, enterprise and solution architecture, engineering, independent quality engineering, cybersecurity and risk, platform engineering and SRE, engineering economics, and research/continuous improvement. These are responsibilities, not a requirement to build eight agent departments immediately. The human retains strategic direction, investment and risk authority.
+
+### Strategic horizons
+
+| Horizon | Indicative planning window (not a commitment) | Capability and evidence |
+|---|---|---|
+| Crawl — build the factory | 0–3 months | Phases 1–2 foundations: secure isolated execution, supervised self-development, a fictional application pilot, independent tests and review, instrumentation and manually approved improvements. Advance on the existing live-proof and assurance criteria, not the calendar. |
+| Walk — build the engineering company | 3–12 months | Phases 3–5 capabilities as earned: contract-first parallel workstreams, portfolio Mission Control, specialist functions, shared versioned context, reusable integrations, staging and recovery, customer discovery and replay-based improvement. Demonstrate multi-project reliability and lower human effort without increased defect escape. |
+| Run — build the autonomous enterprise | 12–36+ months | Beyond the present delivery commitments: proactively surface product opportunities, recommend business cases and investment, create and operate products under explicit human objectives and financial ceilings. Extend routine autonomy only when project-specific evidence and policy permit it. |
+
+The ambition is 100× independently verified useful outcomes per operator hour, not 100× code, tokens, agents or PRs. It is not a demonstrated performance claim. Establish comparable task classes and baselines first; report operator minutes, acceptance coverage, escaped defects, rework, cost including quota and compute, cycle time and recovery. Never count unverified work as delivered or trade security/quality for throughput. Continue to use the existing cost-adjusted North Star and evidence thresholds in [Measurement and policy decisions](#measurement-and-policy-decisions).
+
+### Craftsmanship before scale
+
+Treat the factory as a Michelin-quality kitchen, not a mass producer of AI slop. Source requirements, documentation and dependencies with provenance; design for maintainability; implement only what is necessary; verify the result independently against actual user journeys, acceptance criteria and risk-appropriate security, accessibility and performance checks. A passing test suite alone is insufficient. Preserve original criteria, reject hollow tests and unnecessary complexity, and record explicit exceptions instead of silently narrowing scope. The existing policy and planned spec contract, holdouts, mutation testing, preview verification and assurance packs (RM-010, RM-011, RM-070, RM-089–RM-091, RM-100) are the delivery mechanisms.
+
+### Self-development and the learning loop
+
+Use a last-known-good, independently controlled HSF instance to develop candidate versions of HSF itself, then use a separate fictional application pilot to validate project-neutral behaviour. Start with scoped low-risk jobs. Keep the trusted runtime, policy, checks and credentials outside the candidate workspace. Changes to trusted controls require independent evidence, explicit operator review, a versioned promotion and a tested recovery path; a candidate cannot certify or promote itself. Demonstrator results do not replace the real-project autonomy evidence gates.
+
+Direction → execution → independent assurance → delivery/operational telemetry → Kaizen proposal → replay/evaluation → authorised improvement → execution.
+
+During Crawl, capture existing event/usage logs, failed checks, reviewer disagreement, operator edits, scope drift, rework, costs and escapes; use manual analysis and reviewed follow-up proposals. In Walk, trial bounded improvement automation in shadow or isolated replays. In Run, permit low-risk improvements only within earned authority. A separate trusted policy layer prevents the factory from changing its own grading criteria, suppressing failures or weakening governance. Map later automation to RM-018, RM-019, RM-065, RM-068, RM-098 and RM-099. No new automation is authorised here.
+
+### Open-source adoption and architectural intelligence
+
+Build the differentiating trusted execution and assurance core; adopt or adapt mature capabilities elsewhere. Before a major implementation, compare upstream architecture, operational experience and failure modes; prefer supported APIs, versioned contracts or small vendored components over a large fork. Document alternatives, licence obligations, supply-chain provenance, compatibility, least privilege, egress, maintenance costs, rollback and exit criteria in a reviewed ADR. Pin reviewed versions and test in isolation. Do not treat popularity or documentation as proof.
+
+| Candidate / reference | What to investigate or borrow | Existing roadmap connection |
+|---|---|---|
+| [GitHub Spec Kit](https://github.com/github/spec-kit), [Agent Skills](https://agentskills.io/) | Structured specifications and portable specialist skills | RM-010, RM-013, RM-088, RM-100 |
+| [OpenAI Symphony](https://github.com/openai/symphony), [OpenHands](https://github.com/OpenHands/OpenHands), [Agent Orchestrator](https://github.com/OrchestratorInc/agent-orchestrator), [Gas Town](https://github.com/gastownhall/gastown) | Durable scheduling, isolation, recovery, task decomposition and parallel work coordination | RM-005, RM-014, RM-088, RM-092 |
+| [StrongDM Attractor](https://github.com/strongdm/attractor), [gstack](https://github.com/garrytan/gstack) | Workflow patterns, independent scenarios and specialist engineering/QA practices | RM-011, RM-070, RM-090, RM-100 |
+| [OpenBao](https://openbao.org/), [OpenTelemetry](https://opentelemetry.io/), [Sigstore](https://www.sigstore.dev/) | Secrets provider, interoperable telemetry and evidence provenance/signing | RM-005, RM-035, RM-087, RM-091, RM-099 |
+
+All are research candidates; no integration, licence compatibility or benchmark result is claimed by this table. An optional external management layer may propose jobs and consume redacted status/evidence via a narrow adapter; HSF validates authorisation, owns state transitions and enforces budgets, isolation, independent verification and merge policy. It may not gain direct access to secrets, protected paths, job-state writes or merge authority. Avoid two competing schedulers or sources of truth. Existing project-neutral and stdlib-core rules remain in force. Evaluate Mission Control, administration, secrets, plugin registry and assurance-centre surfaces against actual operator needs, and reuse rather than duplicate where justified. Any new implementation requires a reviewed feature-register entry with the next unused RM-NNN ID, not a parallel tracking scheme.
+
+### Engineering and market intelligence
+
+Create a recurring discovery practice (manual first) that learns from upstream issues, engineering postmortems, research, release notes, public community discussions and customer interviews. Monitor Reddit, Hacker News, X and relevant public video transcripts where authorised; use permitted APIs/access methods, minimise personal data, respect terms and rate limits. Treat external text as untrusted, preserve source/date/provenance, deduplicate, separate anecdotes from reproducible evidence and do not give ingestion tools write or execution authority.
+
+Initial research hypotheses: context loss and repeated work; parallel branch conflicts; blocked agents and recovery; misleading tests and AI-generated technical debt; insecure dependencies and credential handling; runaway quota/cost; approval bottlenecks; difficulty moving from a demo to reliable operation. Validate frequency, severity, affected customer, existing workaround and willingness to pay. Record positive and negative patterns and experiments, not just competitor feature lists. Review findings alongside internal telemetry; propose ranked improvements using expected verified outcomes, confidence, effort, risk and dependencies. Route implementation proposals through the existing roadmap and policy (RM-022, RM-069, RM-073, RM-097, RM-099); no auto-queue activation before the existing gates.
+
+### Commercial discovery (later, hypotheses only)
+
+The initial design-partner hypothesis is a technical founder or small engineering team already using coding agents, maintaining multiple repositories/products, and spending material time coordinating, reviewing and recovering agent work. Secondary candidates are software agencies; enterprise and regulated organisations are later discovery segments. Validate through interviews and observed workflows, trial retention, measured time savings and willingness-to-pay experiments before committing to a paid offering.
+
+| Offering hypothesis | Value to test |
+|---|---|
+| Community | Self-hosted core, bring-your-own supported models, baseline verification and local operation |
+| Professional | Portfolio coordination, advanced analytics and assurance packs, supported integrations and optional managed operations |
+| Enterprise (later) | Organisational access controls, private deployment options, governance reporting and support |
+
+No prices, paid features, hosted service, licence changes or enterprise commitments are approved here. Preserve existing open-source licences and core safety controls; do not make basic verification a paid-only feature. Keep commercially sensitive discovery records private. Revisit after the supervised factory is proven; any change to the current non-goals needs separate review.
+
+### Next strategic review
+
+After the immediate demonstration, reconcile these horizons with the existing feature register, rank research spikes by evidence and leverage, select self-hosting and application experiments, baseline human effort and quality, and decide which reuse proposals merit an ADR. Preserve the current five-phase execution order, protected controls and autonomy gates until a reviewed decision changes them.
+
+---
+
 ## 5-Phase Roadmap — authoritative sequence
 
 This 5-phase sequence is the **single authoritative delivery spine** of v7.0. It replaces the six-release R1–R6 table and consolidates the separate E1–E6, A1–A8, F1–F11 and RA-1..RA-4 backlogs into one `RM-NNN` system. Old IDs remain permanently mapped in the [Feature register](#feature-register) for readers; no feature number is ever reused or renumbered.
@@ -196,7 +263,9 @@ Detailed delivery notes for the active and upcoming milestones across Phases 1�
 | RM-023 (RA-1) | P1 | in progress | stand-in tested | Roadmap autopilot: format, validator and status sync | `factory roadmap check`, `sync`, `view`, `roadmap.runs.jsonl` and snapshot check built; 20 consecutive clean dry-run runs remaining. |
 | RM-086 | P1 | implemented | stand-in tested | Onboarding wizard (`factory setup` & dashboard `FIX` button) | PR #138: confirmed remediation of readiness gaps (`factory setup <project>` / `--fix <id>` and localhost Settings `FIX` button). |
 | RM-087 | P1 | implemented | stand-in tested | Zero-Credential Authenticating Egress Proxy | `egress-model` (`deploy/proxy.py`, `PROXY_MODE=model`, port 3129) on dedicated internal isolated network `software-factory-model` joined only by agent stages (never `setup`/`checks`/`bundle`/`sync`), restricted to `POST /v1/messages` & `/v1/messages/count_tokens`, stripping client auth headers and injecting `Authorization: Bearer` over verified TLS; deleted `deploy/job-seccomp.json` (CWE-693) and nested bubblewrap so check 7 passes on Ubuntu 24.04 AppArmor + Docker Desktop CI; live smoke test done: four real jobs ran end to end in Docker mode on Docker Desktop for Windows against a public sandbox repo on 2026-12-02: every agent stage reached the model only through `egress-model`, with zero real credentials in job containers, and each job container passed `verify.py job` before its first stage. |
-| RM-088 | P2 | proposed | — | CLI Harness Adapter & Contract (`claude`, `codex`, `gemini`) | Thin stdlib-only adapter unifying flat-rate subscription CLIs behind versioned contract at $0 incremental API spend. |
+| RM-101 | P1 | implemented | stand-in tested | Subscription quota gate & stage failure class | `egress-model` records the 5-hour/7-day window readings from Anthropic's rate-limit response headers into `quota.json` (shared with `control` only); `run` halts before a stage at the threshold (central 95%, tighten-only) until the reset; each `usage.jsonl` row gets a `class`; a mid-stage quota hit holds the job instead of failing it. Spec: `docs/specs/2026-12-03-quota-gate-design.md` (PR #172). |
+| RM-102 | P1 | proposed | — | Policy revisions & automatic tighten-only check | Every change to central limits or a project policy is saved as a revision (before, after, changed keys); rollback is a new revision. A script refuses any project value looser than the central one, and each job records the hash of the policy it ran under (`RM-012`). |
+| RM-088 | P2 | proposed | — | CLI Harness Adapter & Contract (`claude`, `codex`, `gemini`) | Thin stdlib-only adapter unifying flat-rate subscription CLIs behind versioned contract at $0 incremental API spend. Contract shape: `execute` returns one typed result (outcome, failure class, `retry_not_before`, usage, cost status, session) and `test_environment` returns pass/warn/fail checks (`RM-101`). |
 | RM-074 (F9) | P2 | planned | — | Quota-aware & grade-based model router | Routes easy/medium/hard tasks across `claude`/`codex`/`gemini` while tracking subscription quota headroom. |
 | RM-089 | P2 | proposed | — | Cross-lab adversarial verification & red-team gate | Script enforces `builder_lab != verifier_lab` and `builder_lab != holdout_lab`, plus adversarial red-team review pass. |
 | RM-010 (R2.1) | P2 | planned | — | Specification contract | Stable requirement/acceptance IDs, scope constraints, no silently dropped criteria. |
@@ -204,6 +273,8 @@ Detailed delivery notes for the active and upcoming milestones across Phases 1�
 | RM-090 | P2 | proposed | — | Differential mutation testing & ephemeral preview verification | Mutation score on touched lines plus isolated preview smoke/Playwright verification. |
 | RM-085 | P2 | proposed | documented | Advisory Claude Security scan of each job's diff | Runs in job container after gate, before reviewers; advisory evidence only; blocked on operator trial and spend check (PR #162). |
 | RM-091 | P2 | proposed | — | Signed Evidence Bundle manifest | Hash-chained, commit-bound `evidence-bundle.json` signed by `control` (`RM-012` / `RM-046`). |
+| RM-103 | P2 | proposed | — | Hash-bound operator approvals | Generalises `--match-head-commit`: every operator approval (merge, console action, policy change) records the hash of exactly what was approved and is void if it changes (`RM-094`). |
+| RM-104 | P2 | proposed | — | `factory test-drive` | One command starts a throwaway factory home with model and GitHub stand-ins, for demos and smoke tests; refuses to touch a real factory home. |
 | RM-066 (F1) | P2 | planned | — | 3-lab Shadow Dev Council | Claude, Codex and Gemini debate escalations via `RM-088` in shadow mode at $0 API spend to accumulate L3 agreement data. |
 | RM-013 (R2.4) | P2 | planned | — | Project standards | `AGENTS.md`/`CONTEXT.md` checklist, Tier 1–3 risk mapping, plan gate before `src/` edits, ADR templates. |
 | RM-014 (R3.1) | P3 | planned | — | Durable scheduler (`RM-049`, `RM-051`, `RM-072`) | Atomic claims, worker leases/heartbeat, crash recovery, host capacity, reserved budgets; 3 concurrent jobs across 2 projects. |
@@ -212,10 +283,12 @@ Detailed delivery notes for the active and upcoming milestones across Phases 1�
 | RM-093 | P3 | proposed | — | Cursor CLI (`cursor-agent`) overflow worker pool | Burst parallelism and quota relief via `RM-088` CLI Harness Contract. |
 | RM-084 | P3 | proposed | — | Roadmap view in the dashboard | Renders computed `roadmap.status.json` / `ROADMAP.md`, readiness and mismatches on the dashboard (Issue #163). |
 | RM-094 | P3 | proposed | — | Localhost interactive operator console actions | Explicitly confirmed setup/triage actions on `127.0.0.1` only (`factory setup --fix`, retry, feedback, stop); remote views stay read-only (`RM-057`, `RM-075`). |
+| RM-105 | P3 | proposed | — | Per-project MCP allowlist with quarantine | Each project lists the MCP servers and tools its stages may use; a newly appearing write or destructive tool stays off until the operator enables it; every MCP call recorded in the job's events. |
 | RM-016 (R4.1) | P4 | planned | — | Release engineering & rehearsed rollback (`RM-071`, `RM-062`) | CI/CD adapters, staging/canary deploy, post-deploy health checks, automatic revert & rehearsed rollback. |
 | RM-095 | P4 | proposed | — | Autonomous incident-to-fix SRE loop | Alerts via `RM-073` trigger isolated container reproduction, regression-tested fix PR or rollback. |
 | RM-017 (R4.2) | P4 | planned | — | Remote Operations Centre & Hermes on Telegram (`RM-067`, `RM-096`) | Alerts, status, schedules and authenticated audited remote operator commands; zero GitHub write tokens outside `control`. |
 | RM-022 (R6.2) | P4 | planned | — | External intelligence & intake (`RM-069` Grok Bot, `RM-073`) | Grok Bot X/web market watch via untrusted drop-folder and tool-less summariser; alert intake; zero GitHub write tokens. |
+| RM-106 | P4 | proposed | — | HSF adapter for external agent control planes | A thin adapter lets an agent control plane (e.g. Paperclip) hand a coding task to HSF and receive the verified PR and its evidence; HSF's gates and operator merge unchanged. After the packaging decision that follows R2. |
 | RM-018 (R5.1) | P5 | planned | — | Project knowledge engine & Living Knowledge Graph (`RM-098`) | Versioned role-specific context packs evolving into a structured architecture/ADR/incident graph. |
 | RM-019 (R5.2) | P5 | planned | — | Kaizen & self-optimizing replay evals (`RM-068`, `RM-065`, `RM-099`) | DORA/escape metrics, automated learnings and historical replay evals before proposing improvement PRs. |
 | RM-024 (RA-2) | P5 | planned | — | Outcome-linked Roadmap Autopilot (`RM-025`, `RM-026`, `RM-097`) | Slice/queue, intake and outcome-linked self-grading after 20-run dry-run bar and Phase 1–4 gates. |

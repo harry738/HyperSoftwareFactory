@@ -137,7 +137,7 @@ def create_labels(repo, config):
 def readiness_rows(repo, conf):
     """What the factory needs before the first job, as {"id", "ok", "what", "fix", "change"} rows. A checklist,
     not a score. change is what `factory setup` would do about the row, or "". It only reads: gh is asked GET
-    requests, but for the one no-op write in setup.write_row, which PATCHes a label with its own values."""
+    requests, but for the one no-op write in setup.write_row, which sends an empty-body PATCH to a label."""
     config = json.loads((conf / "config.json").read_text(encoding="utf-8"))
 
     def works(cmd):

@@ -537,11 +537,21 @@ def post_evidence(job):
         print(f"{job['id']}: could not post the review evidence: {e}", file=sys.stderr)
 
 
+def is_followup_issue(issue, jobs=()):
+    """True when this issue was filed by file_follow_ups: recorded on a prior job, or carrying its title/body marker."""
+    url, num = issue.get("url") or "", str(issue.get("number", ""))
+    if any(j.get("followup_issue") and (j["followup_issue"] == url or j["followup_issue"].rsplit("/", 1)[-1] == num)
+           for j in jobs):
+        return True
+    return ((issue.get("title") or "").startswith("Follow-ups from #")
+            or (issue.get("body") or "").startswith("Non-blocking notes from the reviews of #"))
+
+
 def file_follow_ups(job):
     """E4.4: the reviewers' non-blocking notes become one issue, without the queue label. Notes from
     rounds after it was filed (feedback sent the job back) go on that issue as a comment. A job made from a
     follow-up issue files none: its notes stay in its reviews and the PR's evidence, not a chain of issues."""
-    if job["title"].startswith("Follow-ups from #"):
+    if job.get("is_followup") or job["title"].startswith("Follow-ups from #"):
         return
     try:
         notes, done = {}, job.get("followup_round", 0)
@@ -985,7 +995,8 @@ def make_worktree(job):
 
 
 def cmd_create(number):
-    existing = [j for j in all_jobs() if j["issue"] == int(number)]
+    jobs = all_jobs()
+    existing = [j for j in jobs if j["issue"] == int(number)]
     if existing:
         die(f"issue #{number} already has job {existing[0]['id']} ({existing[0]['stage']})")
     try:
@@ -1000,7 +1011,6 @@ def cmd_create(number):
     JOBS.mkdir(parents=True, exist_ok=True)
     numbers = [int(p.name.split("-")[0]) for p in JOBS.iterdir() if p.name[:3].isdigit()]
     job_id = f"{max(numbers, default=0) + 1:03d}-{slugify(issue['title'])}"
-    job_dir(job_id).mkdir()
     job = {
         "id": job_id, "issue": issue["number"], "title": issue["title"], "issue_url": issue["url"],
         "pr": None, "pr_url": None,
@@ -1010,11 +1020,13 @@ def cmd_create(number):
         "intake": None, "agents": None, "gate": None, "reviews": {},
         "cost_usd": 0.0, "started": now(), "ended": None,
         "budget_usd": CONFIG.get("job_budget_usd"),  # across every stage; factory/bin/run stops the job at it
+        "is_followup": is_followup_issue(issue, jobs),
     }
+    if DOCKER:  # intake reads the code in /work, so its clone is made now, before saving, so a failed clone can retry
+        make_worktree(job)  # ponytail: at create's base; a base that moves before the build is met by merge-main
+    job_dir(job_id).mkdir()
     write_issue_md(job)
     save(job)
-    if DOCKER:  # intake reads the code in /work, so its clone is made now, not at spec; it is read-only for intake
-        make_worktree(job)  # ponytail: at create's base; a base that moves before the build is met by merge-main
     print(job_id)
 
 

@@ -327,17 +327,17 @@ def token_row(repo):
 
 
 def write_row(repo, queue):
-    """Whether the token can write issues, by PATCHing the queue label with its own color and description:
-    a write that changes nothing. A token limited to public repositories reads everything and writes nothing."""
+    """Whether the token has write access on this repo, by sending an empty-body no-op PATCH to the queue
+    label (sending {} mutates nothing and replays no color or description). A token limited to public
+    repositories reads everything and writes nothing. GitHub accepts either Issues: write or Pull requests:
+    write for label updates, so this checks label-write access without claiming Issues: write alone."""
     path = f"repos/{{owner}}/{{repo}}/labels/{quote(queue, safe='')}"
-    label = gh_json(repo, "api", path)
-    row = {"id": "token-write", "ok": False, "what": "token can write issues"}
-    if not isinstance(label, dict):
-        return {**row, "fix": "cannot check until the factory's labels exist"}
-    ok, _, err = gh(repo, "api", path, "-X", "PATCH", "--input", "-",
-                    data=json.dumps({k: label[k] for k in ("color", "description") if label.get(k) is not None}))
+    row = {"id": "token-write", "ok": False, "what": "token can write labels (Issues or Pull requests)"}
+    ok, _, err = gh(repo, "api", path, "-X", "PATCH", "--input", "-", data="{}")
     if ok:
         return {**row, "ok": True, "fix": ""}
+    if "HTTP 404" in err:
+        return {**row, "fix": "cannot check until the factory's labels exist"}
     refused = any(s in err for s in ("HTTP 403", "Resource not accessible"))
     return {**row, "fix": 'give the token Issues and Pull requests: Read and write on this repo, and set Repository access '
             'to "Only select repositories" (Public repositories is read-only)' if refused
@@ -346,8 +346,8 @@ def write_row(repo, queue):
 
 def rows(repo, conf, config, labels_missing):
     """The wizard's own rows, as {"id", "ok", "what", "fix", "change"}. change is the exact change a fix
-    makes, or "" when there is none. Reads only, but for one no-op write: write_row PATCHes the queue label with
-    its own values. labels_missing: the missing label names, or None if unknown."""
+    makes, or "" when there is none. Reads only, but for one no-op write: write_row sends an empty-body PATCH
+    to the queue label. labels_missing: the missing label names, or None if unknown."""
     base, name = config["base_branch"], conf.name
     info = gh_json(repo, "api", "repos/{owner}/{repo}") or {}
     found = detect(repo)

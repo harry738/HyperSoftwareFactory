@@ -26,7 +26,8 @@ services:
         PLAYWRIGHT_VERSION: ${PLAYWRIGHT_VERSION:-}
     command: ["sleep", "infinity"]
     networks: [inside]
-    depends_on: [egress]
+    # egress-model first: its read-write mount of the quota volume fills a new volume from the image, owner and all.
+    depends_on: [egress, egress-model]
     pids_limit: 4096
     mem_limit: ${FACTORY_MEMORY:-8g}
     shm_size: 1g
@@ -36,6 +37,7 @@ services:
       - home:/home/factory
       - work:/home/factory/factory-home/work # clones, worktrees, job records; the launcher mounts parts of it into job containers
       - launcher:/run/launcher # the launcher's socket, shared with nobody else
+      - quota:/run/quota:ro # egress-model's subscription window readings, for the quota gate; never in a job container
     environment:
       - HTTPS_PROXY=http://egress:3128
       - HTTP_PROXY=http://egress:3128
@@ -101,6 +103,7 @@ services:
     networks: [model, outside] # the only member of model besides agent stage containers (never scripts or git)
     pids_limit: 256
     mem_limit: 256m
+    volumes: ["quota:/run/quota"] # writes quota.json; control reads it, nothing else mounts it
     environment:
       - PROXY_MODE=model
       - MODEL_PORT=3129
@@ -132,3 +135,4 @@ volumes:
   work:
     name: software-factory-work # the launcher names it in every job container's mounts
   launcher: {}
+  quota: {}

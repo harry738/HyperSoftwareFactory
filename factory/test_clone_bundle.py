@@ -419,6 +419,27 @@ def test_removing_a_clone_never_changes_what_a_link_in_it_points_at():
     assert record.stat().st_mode == mode and record.read_text() == "{}", oct(record.stat().st_mode)
 
 
+def test_failed_clone_at_create_leaves_no_record_and_allows_retry():
+    """A failed git fetch/clone in docker-mode cmd_create leaves no job record, so a retry creates both."""
+    t.label(66)
+    origin_url = subprocess.run(["git", "remote", "get-url", "origin"], cwd=REPO,
+                                capture_output=True, text=True, check=True).stdout.strip()
+    try:
+        subprocess.run(["git", "remote", "set-url", "origin", (t.TMP / "missing-origin.git").as_posix()],
+                       cwd=REPO, check=True)
+        failed = subprocess.run([sys.executable, str(BIN / "job"), "create", "66"],
+                                env=t.env(FACTORY_PROJECT="demo"), capture_output=True, text=True)
+        assert failed.returncode != 0, failed.stdout + failed.stderr
+        assert not any(json.loads(p.read_text())["issue"] == 66 for p in t.JOBS.glob("*/job.json")), "left a job record"
+    finally:
+        subprocess.run(["git", "remote", "set-url", "origin", origin_url], cwd=REPO, check=True)
+    retried = subprocess.run([sys.executable, str(BIN / "job"), "create", "66"],
+                             env=t.env(FACTORY_PROJECT="demo"), capture_output=True, text=True)
+    assert retried.returncode == 0, retried.stdout + retried.stderr
+    j = t.job_for_issue(66)
+    assert (Path(j["worktree"]) / ".git").is_dir(), j
+
+
 def test_the_engine_ran_no_git_command_in_a_job_clone():
     found = seen()
     assert found and any(os.path.samefile(s["places"][0], REPO) for s in found if Path(s["places"][0]).exists())
