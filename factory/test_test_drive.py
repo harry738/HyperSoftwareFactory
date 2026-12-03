@@ -7,13 +7,18 @@ Needs git and bash. No GitHub access and no model calls.
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 
-FACTORY = Path(__file__).resolve().parent / "bin" / "factory"
+BIN = Path(__file__).resolve().parent / "bin"
+sys.path.insert(0, str(BIN))
+import proc  # noqa: E402
+
+FACTORY = BIN / "factory"
 TMP = Path(tempfile.mkdtemp(prefix="factory-test-drive-test-"))
 
 
@@ -103,6 +108,68 @@ def test_runs_one_job_and_leaves_the_default_home_alone():
     assert "test-drive: done." in res.stdout, res.stdout
     assert snapshot(home) == before, "test-drive touched the real factory home"
     assert sorted(p.name for p in user.iterdir()) == ["factory-home"], "test-drive wrote into the user's home folder"
+
+
+def test_does_not_stop_unrelated_server_on_demo_port():
+    # Job 001's template review port is 5100 + 10 * 1 + 1 = 5111; test-drive starts no server and must leave it alone.
+    code = (
+        "import socket, sys, time\n"
+        "s = socket.socket()\n"
+        "try:\n"
+        "    s.bind(('127.0.0.1', 5111))\n"
+        "    s.listen(5)\n"
+        "except OSError:\n"
+        "    print('busy', flush=True)\n"
+        "    sys.exit(0)\n"
+        "print('ready', flush=True)\n"
+        "while True:\n"
+        "    time.sleep(60)\n"
+    )
+    listener = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        state = listener.stdout.readline().strip()
+        assert state in ("ready", "busy"), (state, listener.stderr.read())
+        before_pids = proc.listening(5111) if state == "busy" else {listener.pid}
+        res = drive()
+        assert res.returncode == 0 and "test-drive: done." in res.stdout, res.stdout + res.stderr
+        if state == "ready":
+            assert listener.poll() is None, "test-drive stopped an unrelated server listening on port 5111"
+            with socket.create_connection(("127.0.0.1", 5111), timeout=2):
+                pass
+        else:
+            assert before_pids <= proc.listening(5111), "test-drive stopped an unrelated listener on port 5111"
+    finally:
+        if listener.poll() is None:
+            listener.terminate()
+            listener.wait(timeout=10)
+
+
+def test_works_when_temp_dir_has_spaces():
+    scratch = TMP / "with space"
+    scratch.mkdir()
+    res = drive(TMPDIR=str(scratch), TEMP=str(scratch), TMP=str(scratch))
+    assert res.returncode == 0 and "test-drive: done." in res.stdout, res.stdout + res.stderr
+    made = Path(re.search(r"throwaway home in (.+?) \(kept", res.stdout).group(1))
+    assert made.parent == scratch and made.is_dir(), made
+    job = json.loads(next((made / "home" / "work" / "demo" / "jobs").glob("001-*/job.json")).read_text())
+    assert job["stage"] == "needs-human" and job["pr"] == 10, job
+
+
+def test_ignores_git_repository_overrides():
+    other = TMP / "external-repo"
+    other.mkdir()
+    git = ["git", "-c", "user.email=t@example.test", "-c", "user.name=t", "-c", "commit.gpgsign=false",
+           "-c", f"core.hooksPath={os.devnull}"]
+    subprocess.run([*git, "init", "-q", "-b", "main"], cwd=other, check=True, capture_output=True, text=True)
+    (other / "readme.txt").write_text("untouched\n")
+    subprocess.run([*git, "add", "-A"], cwd=other, check=True, capture_output=True, text=True)
+    subprocess.run([*git, "commit", "-q", "-m", "init"], cwd=other, check=True, capture_output=True, text=True)
+    before = snapshot(other)
+    res = drive(GIT_INDEX_FILE=str(other / ".git" / "index"), GIT_DIR=str(other / ".git"), GIT_WORK_TREE=str(other))
+    assert res.returncode == 0 and "test-drive: done." in res.stdout, res.stdout + res.stderr
+    assert snapshot(other) == before, "test-drive modified an external git repository via GIT_* overrides"
+    status = subprocess.run(["git", "-C", str(other), "status", "--porcelain"], check=True, capture_output=True, text=True)
+    assert status.stdout == "", status.stdout
 
 
 if __name__ == "__main__":

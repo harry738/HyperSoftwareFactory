@@ -875,7 +875,7 @@ def advance(job, stage):
         file_follow_ups(job)
 
     if old == "review" or stage in TERMINAL:  # binley: the review dev server ends with the review
-        proc.stop_port(port(job, 1))
+        stop_dev_server(job)
     if stage == "review":
         start_dev_server(job)
 
@@ -918,8 +918,9 @@ def remove_worktree(job):
     can stop the delete half-way, which left git's record gone and the folder
     there, and every later `job queue` failed on it."""
     path = Path(job["worktree"])
-    for offset in (0, 1):  # a dev server still running there holds files open
-        proc.stop_port(port(job, offset))
+    if not DOCKER and CONFIG.get("dev_server"):
+        proc.stop_port(port(job, 0))  # a dev server still running there holds files open
+        stop_dev_server(job)
     if not DOCKER:  # a clone is not the engine's worktree: it is only deleted
         run(["git", "worktree", "remove", "--force", str(path)], check=False)
     proc.remove_tree(path)  # the clone is agent-written: never through a link in it
@@ -944,10 +945,14 @@ def port(job, offset):
     return proc.port(CONFIG, job["id"], offset)
 
 
+def needs_dev_server(job):
+    """True when this local-mode job has a configured review dev server and page reviewers that use it."""
+    return (not DOCKER and bool(CONFIG.get("dev_server"))
+            and bool({"ux", "ui"} & set((job.get("agents") or {}).get("reviewers") or {})))
+
+
 def start_dev_server(job, wait_seconds=180):
-    if not ({"ux", "ui"} & set(reviewers(job)) and CONFIG.get("dev_server")):
-        return
-    if DOCKER:  # the launcher starts it in a job container that the page reviewers share
+    if not needs_dev_server(job):
         return
     p = port(job, 1)
     if not proc.listening(p):
@@ -965,6 +970,11 @@ def start_dev_server(job, wait_seconds=180):
         except OSError:
             time.sleep(1)
     print(f"job: warning: the dev server on port {p} isn't answering; see dev-server.log", file=sys.stderr)
+
+
+def stop_dev_server(job):
+    if needs_dev_server(job):
+        proc.stop_port(port(job, 1))
 
 
 # ---- Commands --------------------------------------------------------------
@@ -1345,7 +1355,7 @@ def cmd_stop(job, why):
     job["stopped_in"] = job["stage"]
     hand_to_human(job)
     if job["stage"] == "review":
-        proc.stop_port(port(job, 1))
+        stop_dev_server(job)
     job["stage"], job["ended"] = "needs-human", now()
     save(job)
     print(f"{job['id']}: needs-human, stopped in {job['stopped_in']}: {why.strip().splitlines()[0]}")
@@ -1438,7 +1448,7 @@ def cmd_merge_main(job, tries=3, pause=5):
         job["round_limit"] = limit  # not a person's feedback, so no fresh round budget
         job["held"] = True  # it was waiting for a person, so it still waits for one: never merged unattended
     else:  # in review: the reviews would be of a branch that cannot merge, so they are dropped
-        proc.stop_port(port(job, 1))
+        stop_dev_server(job)
         next_round(job)
         job["stage"] = "build"
     save(job)

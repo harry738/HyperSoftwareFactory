@@ -310,21 +310,30 @@ def test_drive():
     (tmp / "fake_claude.py").write_text(fakes["FAKE_CLAUDE"], encoding="utf-8")
     (tmp / "gh-state.json").write_text(json.dumps({"prs": [], "issues": [
         {"number": 1, "title": "Add feature.txt", "body": "Please add feature.txt", "labels": ["factory"], "state": "OPEN", "comments": []}]}))
+    py = Path(sys.executable).as_posix()
+    tokens = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY")
+    git_overrides = (
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE", "GIT_PREFIX",
+        "GIT_IMPLICIT_WORK_TREE", "GIT_NAMESPACE", "GIT_SUPER_PREFIX",
+        "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+        "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE",
+    )
+    drop = set(tokens) | set(git_overrides)
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith("FAKE_") and k not in drop},
+           "PYTHONUTF8": "1", "FACTORY_HOME": str(tmp / "home"),
+           "FACTORY_GH": shlex.join([py, (tmp / "fake_gh.py").as_posix()]),
+           "FACTORY_CLAUDE": shlex.join([py, (tmp / "fake_claude.py").as_posix()])}
     git = ["git", "-c", "user.email=t@example.test", "-c", "user.name=t", "-c", "commit.gpgsign=false", "-c", f"core.hooksPath={os.devnull}"]
     seed, origin = tmp / "seed", (tmp / "origin.git").as_posix()
     try:
         for cmd in (["init", "-q", "--bare", "-b", "main", origin], ["clone", "-q", origin, str(seed)]):
-            subprocess.run(git + cmd, check=True, capture_output=True, text=True)
+            subprocess.run(git + cmd, env=env, check=True, capture_output=True, text=True)
         (seed / "AGENTS.md").write_text("# Demo project\n")
         for cmd in (["add", "-A"], ["commit", "-q", "-m", "seed"], ["push", "-q", "origin", "HEAD:main"]):
-            subprocess.run(git + cmd, cwd=seed, check=True, capture_output=True, text=True)
+            subprocess.run(git + cmd, cwd=seed, env=env, check=True, capture_output=True, text=True)
     except (OSError, subprocess.CalledProcessError) as e:
         die(f"test-drive: seeding the demo repo failed ({(getattr(e, 'stderr', None) or str(e)).strip()}); the home is in {tmp}")
-    py = Path(sys.executable).as_posix()
-    tokens = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY")
-    env = {**{k: v for k, v in os.environ.items() if not k.startswith("FAKE_") and k not in tokens},
-           "PYTHONUTF8": "1", "FACTORY_HOME": str(tmp / "home"), "FACTORY_GH": f"{py} {(tmp / 'fake_gh.py').as_posix()}",
-           "FACTORY_CLAUDE": f"{py} {(tmp / 'fake_claude.py').as_posix()}"}
     me, conf = [sys.executable, str(BIN / "factory")], tmp / "home" / "projects" / "demo"
     conf.mkdir(parents=True)
     (conf / "checks.sh").write_text("#!/usr/bin/env bash\ntest -f feature.txt\n")  # onboarding keeps it
