@@ -305,10 +305,13 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
     instructions = d / f"agent-{agent}.md"
     instructions.write_text(definition["prompt"], encoding="utf-8")
     servers = stage_mcp(agent)
-    record, grants = mcp_record(), []
+    record, grants, denied = mcp_record(), [], []
     for name in servers:  # each server's tools: those its entry lists, or its baseline without the quarantined ones
         allow_mcp, held = proc.mcp_grant(name, CONFIG["mcp"][name], record.get(name))
         grants += allow_mcp
+        # Every tool seen that it may not call is denied too: a deny beats any allow rule, and the project's
+        # settings, which the branch under build can edit, could otherwise allow the whole server back.
+        denied += [r for r in (f"mcp__{name}__{t}" for t in (record.get(name) or {}).get("seen", [])) if r not in allow_mcp]
         mcp_event(j, {"stage": agent, "mcp": name, "allowed": allow_mcp, "quarantined": held})
     mcp = d / f"mcp-{agent}.json"  # in the job folder, which only the factory and this job's agents read
     if servers:
@@ -330,6 +333,7 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
                 *(["--setting-sources="] if allow else ["--setting-sources", "project"]), "--strict-mcp-config",
                 "--settings", json.dumps({"env": pinned}),
                 *(["--mcp-config", f"{jd}/{mcp.name}"] if servers else []),
+                *(["--disallowedTools", *denied] if denied else []),
                 "--max-turns", str(MAX_TURNS), "--max-budget-usd", str(STAGE_BUDGET),
                 "--permission-mode", "dontAsk", "--tools", *(tools or definition["tools"]),
                 "--allowedTools", *(allow or definition["tools"]), *grants,

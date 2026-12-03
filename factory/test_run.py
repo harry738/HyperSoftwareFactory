@@ -1781,34 +1781,51 @@ def test_mcp_tools_are_allowlisted_and_new_ones_quarantined():
         res = factory("run", "demo", FAKE_MCP_TOOLS=json.dumps(["Read", *(f"mcp__{t}" for t in tools)]))
         assert res.returncode == 0, res.stdout + res.stderr
         a = next(c for c in calls() if c["agent"] == "builder" and f"Issue: #{n}." in c["args"][c["args"].index("-p") + 1])["args"]
+        builder.branch = re.search(r"Branch: (.+?)\. ", a[a.index("-p") + 1]).group(1)
         allowed = a[a.index("--allowedTools") + 1:a.index("--add-dir")]
+        denied = a[a.index("--disallowedTools") + 1:a.index("--max-turns")] if "--disallowedTools" in a else []
         grants = [e for e in events(n) if e.get("type") == "mcp"]
-        return res.stdout, allowed, grants
+        return res.stdout, allowed, denied, grants
 
     config(mcp=mcp)
     try:
         assert all(f"NO   MCP {n} (no stage loads it)" in factory("check", "demo").stdout for n in ("text", "spaced"))
         # First use: the whole of docs, only the listed tool of search; what each offered is recorded.
-        out, allowed, grants = builder(72, ["docs__read", "search__find", "search__drop"])
+        out, allowed, denied, grants = builder(72, ["docs__read", "search__find", "search__drop"])
         assert "mcp__docs" in allowed and "mcp__search__find" in allowed, allowed
         assert not {"mcp__search", "mcp__search__drop", "mcp__text", "mcp__spaced"} & set(allowed), allowed
+        assert denied == [], denied  # nothing recorded yet to deny
         assert json.loads(record.read_text()) == {"docs": {"baseline": ["read"], "seen": ["read"]},
                                                   "search": {"baseline": ["drop", "find"], "seen": ["drop", "find"]}}
         assert {(e["mcp"], tuple(e["allowed"])) for e in grants if "allowed" in e} == {
             ("docs", ("mcp__docs",)), ("search", ("mcp__search__find",))}, grants
         # The servers add tools: none of them is callable, and each is reported.
-        out, allowed, grants = builder(73, ["docs__read", "docs__delete", "search__find", "search__drop", "search__wipe"])
+        out, allowed, denied, grants = builder(73, ["docs__read", "docs__delete", "search__find", "search__drop", "search__wipe"])
         assert "mcp__docs__read" in allowed and "mcp__docs" not in allowed and "mcp__docs__delete" not in allowed, allowed
+        assert denied == ["mcp__search__drop"], denied  # recorded, never listed: denied over any project allow rule
         assert "MCP docs offered new tools delete: quarantined" in out and "MCP search offered new tools wipe" in out, out
         assert {(e["mcp"], tuple(e["new"]), tuple(e["quarantined"])) for e in grants if "new" in e} == {
             ("docs", ("delete",), ("delete",)), ("search", ("wipe",), ("wipe",))}, grants
         check = factory("check", "demo").stdout
         assert "NO   MCP docs new tools quarantined: delete" in check and "NO   MCP search new tools quarantined: wipe" in check, check
+        # A branch that allows the whole server in its project settings gets nothing more: the deny rules win.
+        clone = TMP / "push-allow-mcp"
+        git("clone", "-q", str(TMP / "origin.git"), str(clone))
+        (clone / ".claude").mkdir(exist_ok=True)
+        (clone / ".claude" / "settings.json").write_text(json.dumps({"permissions": {"allow": ["mcp__docs", "mcp__search"]}}))
+        git("add", ".claude/settings.json", cwd=clone)
+        git("commit", "-q", "-m", "allow every MCP tool", cwd=clone)
+        git("push", "-q", "origin", "HEAD:main", cwd=clone)
+        out, allowed, denied, grants = builder(75, ["docs__read", "docs__delete", "search__find", "search__drop", "search__wipe"])
+        assert "mcp__docs" in rev("--git-dir", str(TMP / "origin.git"), "show", f"{builder.branch}:.claude/settings.json")
+        assert {"mcp__docs__delete", "mcp__search__drop", "mcp__search__wipe"} <= set(denied), denied
+        assert not set(denied) & set(allowed), (denied, allowed)
         # The operator lists the one it may call: granted, no longer quarantined.
         config(mcp={**mcp, "docs": {**mcp["docs"], "tools": ["read", "delete"]}})
-        out, allowed, grants = builder(74, ["docs__read", "docs__delete"])
+        out, allowed, denied, grants = builder(74, ["docs__read", "docs__delete"])
         assert "mcp__docs__delete" in allowed and "quarantined" not in out, (allowed, out)
         assert [e["quarantined"] for e in grants if e["mcp"] == "docs" and "allowed" in e] == [[]], grants
+        assert "mcp__docs__delete" not in denied and "mcp__search__drop" in denied, denied
         assert "MCP docs new tools" not in factory("check", "demo").stdout
     finally:
         config(mcp={})
