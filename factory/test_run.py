@@ -382,6 +382,7 @@ def test_onboard_registers_clones_and_reports():
     assert "yes  Claude Code signed in" in res.stdout and "yes  Claude Code version 9.9.9 (Claude Code)" in res.stdout, res.stdout
     assert {l["name"] for l in gh_state()["labels"]} == set(c["labels"].values()), gh_state()["labels"]
     assert "yes  the factory's labels exist" in res.stdout, res.stdout
+    assert "yes  token can write labels (Issues or Pull requests)" in res.stdout, res.stdout
     assert "NO   tests in the repo: the gate is only as good as the project's own tests" in res.stdout, res.stdout
     # The operator's part of onboarding: the project's checks, an optional setup script, no pages to review.
     (CONF / "checks.sh").write_text("#!/usr/bin/env bash\ntest -f feature.txt\n")
@@ -421,6 +422,32 @@ def test_run_takes_an_issue_to_a_pr_waiting_for_the_operator():
     assert reviewer[reviewer.index("--max-turns") + 1] == "300" and reviewer[reviewer.index("--max-budget-usd") + 1] == "5"
     assert (HOME / "setup-ran.txt").read_text().split() == ["ran"], "setup.sh should run once per worktree"
     assert not (HOME / "work" / "demo" / "repo" / "factory").exists(), "nothing of the factory belongs in the project's repo"
+
+
+def test_a_job_made_from_a_follow_up_issue_files_no_follow_ups():
+    # Both title-prefixed follow-up jobs and renamed follow-up issues (recorded via is_followup) file no follow-ups.
+    follow = gh_state()["issues"][-1]
+    assert "could have a newline" in (folder(1) / "round-1" / "review-code.md").read_text()  # notes it would file
+    before = gh_state()
+    code = ("import importlib.machinery as m, importlib.util as u, json, sys\n"
+            "loader = m.SourceFileLoader('job', sys.argv[1])\n"
+            "job = u.module_from_spec(u.spec_from_loader('job', loader))\n"
+            "loader.exec_module(job)\n"
+            "base, follow = json.loads(sys.argv[2]), json.loads(sys.argv[3])\n"
+            "renamed = {**follow, 'title': 'Renamed cleanup task', 'url': 'https://example.test/issues/%d' % follow['number']}\n"
+            "assert job.is_followup_issue(renamed, [base]) is True\n"
+            "assert job.is_followup_issue({**renamed, 'body': 'edited body'}, [base]) is True\n"
+            "assert job.is_followup_issue(renamed, []) is True\n"
+            "assert job.is_followup_issue({'number': 999, 'title': 'Normal feature', 'body': 'Add X', 'url': 'https://example.test/issues/999'}, [base]) is False\n"
+            "for cand in ({**base, 'title': 'Follow-ups from #1: Add feature 1'}, {**base, 'title': 'Renamed cleanup task', 'is_followup': True}):\n"
+            "    cand.pop('followup_issue', None); cand.pop('followup_round', None)\n"
+            "    job.file_follow_ups(cand); assert 'followup_issue' not in cand, cand\n")
+    res = subprocess.run([sys.executable, "-c", code, str(BIN / "job"), json.dumps(job(1)), json.dumps(follow)],
+                         env=env(FACTORY_PROJECT="demo", PYTHONPATH=str(BIN)),
+                         capture_output=True, text=True)
+    assert res.returncode == 0, res.stdout + res.stderr
+    after = gh_state()
+    assert after["issues"] == before["issues"], "a follow-up of a follow-up was filed or commented on"
 
 
 def test_reviewers_get_read_only_tools():

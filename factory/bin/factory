@@ -20,6 +20,10 @@
                                                                      append one line to roadmap.runs.jsonl
   factory roadmap <project> view [--table]                           print ROADMAP.md, or with --table the roadmap as one
                                                                      Markdown table for a published snapshot; reads only
+  factory config history                                             every policy revision: each change to config.json
+                                                                     or a project's, recorded by `factory run`
+  factory config rollback <rev>                                      write revision <rev>'s content back to its file,
+                                                                     recorded as a new revision; history is kept
   factory test-drive                                                 one job end to end in a new throwaway home, with
                                                                      the tests' stand-ins for gh and claude: no network,
                                                                      tokens, Docker or Claude sign-in; the home is kept.
@@ -143,7 +147,7 @@ def create_labels(repo, config):
 def readiness_rows(repo, conf):
     """What the factory needs before the first job, as {"id", "ok", "what", "fix", "change"} rows. A checklist,
     not a score. change is what `factory setup` would do about the row, or "". It only reads: gh is asked GET
-    requests and nothing is written."""
+    requests, but for the one no-op write in setup.write_row, which sends an empty-body PATCH to a label."""
     config = json.loads((conf / "config.json").read_text(encoding="utf-8"))
 
     def works(cmd):
@@ -322,9 +326,11 @@ def test_drive():
     drop = set(tokens) | set(git_overrides)
     env = {**{k: v for k, v in os.environ.items() if not k.startswith("FAKE_") and k not in drop},
            "PYTHONUTF8": "1", "FACTORY_HOME": str(tmp / "home"),
+           "QUOTA_FILE": str(tmp / "quota.json"),
+           "GIT_CONFIG_PARAMETERS": f"'commit.gpgsign=false' 'core.hooksPath={os.devnull}'",
            "FACTORY_GH": shlex.join([py, (tmp / "fake_gh.py").as_posix()]),
            "FACTORY_CLAUDE": shlex.join([py, (tmp / "fake_claude.py").as_posix()])}
-    git = ["git", "-c", "user.email=t@example.test", "-c", "user.name=t", "-c", "commit.gpgsign=false", "-c", f"core.hooksPath={os.devnull}"]
+    git = ["git", "-c", "user.email=t@example.test", "-c", "user.name=t"]
     seed, origin = tmp / "seed", (tmp / "origin.git").as_posix()
     try:
         for cmd in (["init", "-q", "--bare", "-b", "main", origin], ["clone", "-q", origin, str(seed)]):
@@ -363,6 +369,16 @@ def main(argv):
         check(argv[1], len(argv) == 3)
     elif argv[:1] == ["roadmap"] and argv[2:] in (["check"], ["sync"], ["view"], ["view", "--table"]):
         sys.exit(in_project(argv[1], "roadmap", *argv[2:]))
+    elif argv == ["config", "history"]:
+        for r in proc.policy_revisions(HOME):
+            print(f"{r['rev']:>4}  {r['time']}  {r['hash'][:12]}  {r['file']}  {', '.join(r['changed']) or '-'}"
+                  + (f"  (rollback to {r['rollback']})" if "rollback" in r else ""))
+    elif argv[:2] == ["config", "rollback"] and len(argv) == 3 and re.fullmatch(r"[0-9]+", argv[2]):
+        try:
+            file, digest = proc.rollback_policy(HOME, int(argv[2]))
+        except ValueError as e:
+            die(str(e))
+        print(f"{file} is revision {argv[2]} again ({digest[:12]}), recorded as a new revision")
     elif argv == ["test-drive"]:
         test_drive()
     elif argv[:1] == ["status"] and len(argv) <= 2:

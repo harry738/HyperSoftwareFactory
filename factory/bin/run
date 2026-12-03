@@ -73,8 +73,32 @@ BIN = Path(__file__).resolve().parent
 AGENTS = BIN.parents[1] / ".claude" / "agents"
 LAYOUT = proc.layout()
 REPO, JOBS = LAYOUT["repo"], LAYOUT["jobs"]
-CONFIG = json.loads(LAYOUT["config"].read_text())
+try:
+    CENTRAL = proc.central_config()
+except ValueError as e:
+    sys.exit(f"factory: {e}")
+CONFIG = json.loads(LAYOUT["config"].read_text(encoding="utf-8"))
 CLAUDE = shlex.split(os.environ.get("FACTORY_CLAUDE", "claude"))  # tests point this at a stand-in
+DOCKER = proc.runner(CENTRAL) == "docker"  # an unsupported runner refuses the whole run here, before any job moves
+# The policy this run works under, recorded first when either config.json changed; every usage row carries it.
+POLICY = os.environ["FACTORY_POLICY"] = proc.record_policy(os.environ["FACTORY_HOME"], os.environ["FACTORY_PROJECT"], CENTRAL, CONFIG)
+if LIMITS := proc.containers_problem(os.environ["FACTORY_HOME"], CONFIG, CENTRAL):  # and so does a project outside a central limit
+    sys.exit(f"factory: {LIMITS} ({LAYOUT['config']}); this run does not start")
+CONTAINERS = proc.containers(CENTRAL, CONFIG)[0]  # valid: checked just above
+if CONTAINERS["services"] and not DOCKER:  # a local run would reach whatever already listens on this machine
+    sys.exit(f"factory: containers.services: test services run only with runner \"docker\" ({LAYOUT['config']}); "
+             "this run does not start")
+QUOTA_PCT = {}  # window -> the share of it, in percent, at which no stage starts
+for window in ("5h", "7d"):
+    key = f"quota_{window}_pct"
+    most = CENTRAL.get(key, 95)
+    mine = CONFIG.get(key, most)
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and 0 < v <= 100 for v in (most, mine)):
+        sys.exit(f"factory: {key}: give it as a percentage from 1 to 100 ({LAYOUT['config']}); this run does not start")
+    if mine > most:  # a project can tighten the gate, never loosen it
+        sys.exit(f"factory: {key}: {mine} is above the central {most}; a project may only set a lower value "
+                 f"({LAYOUT['config']}); this run does not start")
+    QUOTA_PCT[window] = mine
 TIMEOUT = CONFIG.get("stage_timeout_minutes", 60) * 60
 # The stall clock resets only on the CLI's own events, and the CLI sends none while a shell command
 # runs, whatever the command prints. So this must stay longer than the slowest single command.
@@ -96,25 +120,9 @@ UNAVAILABLE = re.compile(r"hit your .{0,40}limit|issue with the selected model|n
 LADDER = CONFIG.get("model_ladder", [])  # best first: a stage falls to the next one down when its model is unavailable
 DOWN = set()  # models found unavailable during this run, so later stages skip them
 DAILY_BUDGET = CONFIG.get("daily_budget_usd")  # None: no daily cap
+CENTRAL_JOB_BUDGET = CENTRAL.get("job_budget_usd")  # None: no central job ceiling; when set, constrains resumed jobs too
 DONE = {"merged", "rejected", "needs-info", "needs-human"}
 TOKENS = {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN"}
-DOCKER = proc.runner() == "docker"  # an unsupported runner refuses the whole run here, before any job moves
-if LIMITS := proc.containers_problem(os.environ["FACTORY_HOME"], CONFIG):  # and so does a project outside a central limit
-    sys.exit(f"factory: {LIMITS} ({LAYOUT['config']}); this run does not start")
-CONTAINERS = proc.containers(proc.central_config(), CONFIG)[0]  # valid: checked just above
-if CONTAINERS["services"] and not DOCKER:  # a local run would reach whatever already listens on this machine
-    sys.exit(f"factory: containers.services: test services run only with runner \"docker\" ({LAYOUT['config']}); "
-             "this run does not start")
-QUOTA_PCT = {}  # window -> the share of it, in percent, at which no stage starts
-for window in ("5h", "7d"):
-    key = f"quota_{window}_pct"
-    most, mine = proc.central_config().get(key, 95), CONFIG.get(key, proc.central_config().get(key, 95))
-    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and 0 < v <= 100 for v in (most, mine)):
-        sys.exit(f"factory: {key}: give it as a percentage from 1 to 100 ({LAYOUT['config']}); this run does not start")
-    if mine > most:  # a project can tighten the gate, never loosen it
-        sys.exit(f"factory: {key}: {mine} is above the central {most}; a project may only set a lower value "
-                 f"({LAYOUT['config']}); this run does not start")
-    QUOTA_PCT[window] = mine
 QUOTA_FILE = Path(os.environ.get("QUOTA_FILE", "/run/quota/quota.json"))  # written by egress-model (deploy/proxy.py)
 QUOTA_STATUS = JOBS.parent / "quota-status.json"  # the last reading and whether the gate is blind, for the dashboard
 QUOTA_UNKNOWN = []  # "quota: unknown" is said once per run
@@ -255,12 +263,15 @@ def stage_mcp(agent):
 
 def over_budget(j, agent):
     """Why the job may not start another attempt of this stage, or None. Today's spend reaching the daily
-    budget ends the whole run instead (Halt), so every job waits for the next day."""
-    spent, budget = sum(r["cost_usd"] for r in usage(j)), j.get("budget_usd")
+    budget ends the whole run instead (Halt), so every job waits for the next day. A central job_budget_usd
+    ceiling caps existing jobs too, even when job.json kept a higher stored budget."""
+    spent = sum(r["cost_usd"] for r in usage(j))
+    limits = [v for v in (j.get("budget_usd"), CENTRAL_JOB_BUDGET) if v is not None]
+    budget = min(limits) if limits else None
     if DAILY_BUDGET is not None and spent_today() >= DAILY_BUDGET:
         raise Halt(f"The project has spent ${spent_today():.2f} of its ${DAILY_BUDGET:.2f} daily budget today, "
                    f"before {j['id']}'s {agent} stage. Every job waits for tomorrow's run.")
-    if budget and spent >= budget:
+    if budget is not None and spent >= budget:
         return f"The job has spent ${spent:.2f} of its ${budget:.2f} budget, before the {agent} stage."
     return None
 
@@ -332,7 +343,8 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
     if DOCKER:  # the paths the job container has; the main checkout, the config and the checks are not in it
         jd = "/job"
         header = (f"Job: {j['id']}. Job folder: /job/ (read-only: write the files you are asked to write there in "
-                  f"/out/ instead, at the same path). Worktree: /work. Branch: {j['branch']}. "
+                  f"/out/ instead: /job/<path> is written as /out/<path>, so /job/spec.md is /out/spec.md). "
+                  f"Worktree: /work. Branch: {j['branch']}. "
                   f"Base: origin/{CONFIG['base_branch']}. Issue: #{j['issue']}."
                   + (" Checks command: bash /checks/checks.sh." if agent == "builder" else ""))
     # The agent's instructions go in by file, and it gets exactly its own tools: nothing else is
@@ -384,14 +396,20 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
             how, result, tail = watch(j["id"], base + (["--resume", resume] if resume else []),
                                       worktree if worktree.exists() else REPO, env, agent)
             if DOCKER:
-                proc.collect(out, d, [OUTPUTS.get(agent) or f"round-{j['round']}/review-{agent.removeprefix('reviewer-')}.md"])
+                name = OUTPUTS.get(agent) or f"round-{j['round']}/review-{agent.removeprefix('reviewer-')}.md"
+                # a stage that read "at the same path" as /out/job/<name> is met there too, seen live. Read as
+                # job/<name> under /out, so a link the stage made at /out/job is refused like any other link.
+                if not proc.collect(out, d, [name]) and (data := proc.read_output(out, f"job/{name}")) is not None:
+                    (d / name).parent.mkdir(parents=True, exist_ok=True)
+                    (d / name).write_bytes(data)
             said = str(result.get("result") or " ".join(tail))[-300:].strip()
             # A stage that reported no cost (killed, stalled, crashed) is charged its whole stage budget,
             # marked as an estimate: it may have spent that much, and the job and daily budgets count it.
             cost = result.get("total_cost_usd")
             row = {"agent": agent, "model": m, "mcp": sorted(servers), "round": j["round"], "ok": how == "ok",
                    "how": how, "class": failure_class(how, result, tail), "cost_usd": STAGE_BUDGET if cost is None else cost,
-                   "session": result.get("session_id"), "seconds": int(time.monotonic() - start), "day": today()}
+                   "session": result.get("session_id"), "seconds": int(time.monotonic() - start), "day": today(),
+                   "policy": POLICY}
             if cost is None:
                 row["estimated"] = True
             with USAGE_LOCK, (d / "usage.jsonl").open("a") as f:

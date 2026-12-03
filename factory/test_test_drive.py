@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 BIN = Path(__file__).resolve().parent / "bin"
@@ -20,6 +21,14 @@ import proc  # noqa: E402
 
 FACTORY = BIN / "factory"
 TMP = Path(tempfile.mkdtemp(prefix="factory-test-drive-test-"))
+REPO_ENV = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE", "GIT_PREFIX",
+    "GIT_IMPLICIT_WORK_TREE", "GIT_NAMESPACE", "GIT_SUPER_PREFIX",
+    "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+    "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE",
+)
+CLEAN_ENV = {k: v for k, v in os.environ.items() if k not in REPO_ENV}
 
 
 def real_home(path):
@@ -75,11 +84,14 @@ def test_seeding_ignores_global_hooks_and_signing():
     for hook in ("pre-commit", "commit-msg", "pre-push"):
         (hooks / hook).write_text("#!/bin/sh\nexit 1\n", newline="\n")
     cfg.write_text(f"[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = no-such-gpg\n[core]\n\thooksPath = {hooks.as_posix()}\n")
-    res = drive(GIT_CONFIG_GLOBAL=str(cfg))  # the run itself may stop later; only the seeding is checked
-    assert "seeding the demo repo failed" not in res.stderr, res.stdout + res.stderr
+    res = drive(GIT_CONFIG_GLOBAL=str(cfg))
+    assert res.returncode == 0 and "test-drive: done." in res.stdout, res.stdout + res.stderr
     made = Path(re.search(r"throwaway home in (.+?) \(kept", res.stdout).group(1))
-    log = subprocess.run(["git", "-C", str(made / "origin.git"), "log", "--format=%s", "main"], capture_output=True, text=True)
+    log = subprocess.run(["git", "-C", str(made / "origin.git"), "log", "--format=%s", "main"],
+                         env=CLEAN_ENV, capture_output=True, text=True)
     assert log.stdout.strip() == "seed", log.stdout + log.stderr
+    job = json.loads(next((made / "home" / "work" / "demo" / "jobs").glob("001-*/job.json")).read_text())
+    assert job["stage"] == "needs-human" and job["pr"] == 10, job
 
 
 def test_a_seeding_failure_names_the_home_without_a_traceback():
@@ -160,16 +172,31 @@ def test_ignores_git_repository_overrides():
     other.mkdir()
     git = ["git", "-c", "user.email=t@example.test", "-c", "user.name=t", "-c", "commit.gpgsign=false",
            "-c", f"core.hooksPath={os.devnull}"]
-    subprocess.run([*git, "init", "-q", "-b", "main"], cwd=other, check=True, capture_output=True, text=True)
+    subprocess.run([*git, "init", "-q", "-b", "main"], cwd=other, env=CLEAN_ENV, check=True, capture_output=True, text=True)
     (other / "readme.txt").write_text("untouched\n")
-    subprocess.run([*git, "add", "-A"], cwd=other, check=True, capture_output=True, text=True)
-    subprocess.run([*git, "commit", "-q", "-m", "init"], cwd=other, check=True, capture_output=True, text=True)
+    subprocess.run([*git, "add", "-A"], cwd=other, env=CLEAN_ENV, check=True, capture_output=True, text=True)
+    subprocess.run([*git, "commit", "-q", "-m", "init"], cwd=other, env=CLEAN_ENV, check=True, capture_output=True, text=True)
     before = snapshot(other)
     res = drive(GIT_INDEX_FILE=str(other / ".git" / "index"), GIT_DIR=str(other / ".git"), GIT_WORK_TREE=str(other))
     assert res.returncode == 0 and "test-drive: done." in res.stdout, res.stdout + res.stderr
     assert snapshot(other) == before, "test-drive modified an external git repository via GIT_* overrides"
-    status = subprocess.run(["git", "-C", str(other), "status", "--porcelain"], check=True, capture_output=True, text=True)
+    status = subprocess.run(["git", "-C", str(other), "status", "--porcelain"], env=CLEAN_ENV, check=True, capture_output=True, text=True)
     assert status.stdout == "", status.stdout
+
+
+def test_ignores_inherited_quota_file():
+    reset = datetime.fromtimestamp(time.time() + 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    quota = TMP / "exhausted-quota.json"
+    quota.write_text(json.dumps({
+        "5h": {"utilization": 0.99, "status": "rejected", "reset_at": reset},
+        "7d": {"utilization": 0.99, "status": "rejected", "reset_at": reset},
+        "observed_at": "2026-01-01T00:00:00Z",
+    }))
+    res = drive(QUOTA_FILE=str(quota))
+    assert res.returncode == 0 and "test-drive: done." in res.stdout, res.stdout + res.stderr
+    made = Path(re.search(r"throwaway home in (.+?) \(kept", res.stdout).group(1))
+    job = json.loads(next((made / "home" / "work" / "demo" / "jobs").glob("001-*/job.json")).read_text())
+    assert job["stage"] == "needs-human" and job["pr"] == 10, job
 
 
 if __name__ == "__main__":
