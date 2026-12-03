@@ -12,6 +12,7 @@ factory status [<project>]                                         jobs by stage
 factory check <project> [--json]                                   the readiness checklist again
 factory roadmap <project> check                                    check the project's roadmap.json; reads only
 factory roadmap <project> sync                                     compute each item's status into roadmap.status.json
+factory test-drive                                                 one job end to end in a new throwaway home, with stand-ins
 ```
 
 Run it from the factory's checkout as `python factory/bin/factory ...`.
@@ -22,6 +23,7 @@ Run it from the factory's checkout as `python factory/bin/factory ...`.
 - `check <project>` prints the readiness checklist for an onboarded project, from its clone and config folder, as `onboard` does at the end. It clones nothing, creates no labels and writes nothing. With `--json` it prints the rows as `[{"ok": true, "what": "...", "fix": "..."}]`; the dashboard's Settings page shows them.
 - `roadmap <project> check` checks `projects/<project>/roadmap.json` in the factory home against the format in [roadmap.md](roadmap.md). It prints `ok: <path>` and exits 0 for a valid file, and otherwise one line per problem and exit 1. It reads only that file: no `gh`, no `git`, nothing written.
 - `roadmap <project> sync` refuses a file `check` refuses, with the same lines and exit 1. Otherwise it reads every issue and PR of the project with `gh` and every job record, computes each item's status, evidence and mismatches, and writes `projects/<project>/roadmap.status.json` in one step; see [roadmap.md](roadmap.md#the-status-file). It prints one line per mismatch and `synced: <path>: ...`, and exits 0. When a read is incomplete it writes nothing and exits 2. It never writes `roadmap.json`, a job record or anything on GitHub.
+- `test-drive` needs no network, tokens, Docker or Claude sign-in. It prints the new temporary folder it makes (kept afterwards), onboards a demo project from a local bare repo there with `factory/test_run.py`'s stand-ins for `gh` and `claude`, and runs one issue to a PR waiting for a person. It refuses while `FACTORY_HOME` names a factory home (one with `projects/`, `config.json` or `work/`), starts no service and writes no cron entry.
 - `status <project>` runs `job summary` for that project: a table of its jobs with issue, stage, PR, cost and time. `status` with no project does the same for every project in the factory home.
 
 ## The factory home
