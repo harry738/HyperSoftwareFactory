@@ -217,7 +217,9 @@ log.mkdir(exist_ok=True)
      "settings": json.loads(a[a.index("--settings") + 1]) if "--settings" in a else None}))
 folder = Path(re.search(r"Job folder: (.+?)/\. ", prompt).group(1))
 worktree = Path(re.search(r"Worktree: (.+?)\. Branch", prompt).group(1))
-print(json.dumps({"type": "system", "subtype": "init"}), flush=True)
+print(json.dumps({"type": "system", "subtype": "init", "tools": json.loads(os.environ.get("FAKE_MCP_TOOLS") or "[]")}), flush=True)
+if os.environ.get("FAKE_INIT_WAIT") == agent:  # time for run to stop it at init, as a real CLI waits on the model
+    time.sleep(3)
 if os.environ.get("FAKE_FAIL") == agent:
     print(json.dumps({"type": "result", "is_error": True, "result": "boom"}))
     sys.exit(1)
@@ -293,7 +295,7 @@ JOBS = HOME / "work" / "demo" / "jobs"
 def env(**extra):
     # UTF-8 mode on, so proc.setup() starts each engine script once rather than twice on Windows.
     return {**os.environ, "PYTHONUTF8": "1", "FACTORY_HOME": str(HOME), "GH_TOKEN": "secret", "FAKE_FAIL": "", "FAKE_UNAVAILABLE": "", "FAKE_STALL": "", "FAKE_FLAKY": "", "FAKE_INTAKE": "", "FAKE_TOUCH": "", "FAKE_SILENT": "", "FAKE_EDIT": "", "FAKE_SPEC": "", "FAKE_CHECKS": "", "FAKE_MERGEABLE": "", "FAKE_HEAD_MOVED": "", "FAKE_GATE_FAIL": "", "FAKE_GH_FAIL": "", "FAKE_PR_LIST_FAIL": "",
-            "FAKE_BASE_MOVES": "", "FAKE_CI_LABEL": "", "FAKE_CI_HEADS": "", "FAKE_MERGE_BASE": "",
+            "FAKE_BASE_MOVES": "", "FAKE_MCP_TOOLS": "", "FAKE_INIT_WAIT": "", "FAKE_CI_LABEL": "", "FAKE_CI_HEADS": "", "FAKE_MERGE_BASE": "",
             "FACTORY_GH": f"{PY} {(TMP / 'fake_gh.py').as_posix()}", "FACTORY_CLAUDE": f"{PY} {(TMP / 'fake_claude.py').as_posix()}", **extra}
 
 
@@ -1915,6 +1917,100 @@ def test_a_project_can_tighten_the_quota_gate_and_never_loosen_it():
     (CONF / "config.json").write_text(json.dumps(c))
     res = factory("run", "demo", QUOTA_FILE=quota_file(0.5, 3600))
     assert res.returncode == 0 and job_for_issue(93)["stage"] == "needs-human", res.stdout + res.stderr
+
+
+def test_mcp_tools_are_allowlisted_and_new_ones_quarantined():
+    docs = {"type": "http", "url": "https://docs.example.test/mcp"}
+    mcp = {"docs": {"why": "library docs", "stages": ["builder"], "server": docs},  # no list: baseline, then quarantine
+           "search": {"why": "code search", "stages": ["builder"], "server": docs, "tools": ["find"]},  # exactly these
+           "text": {"why": "a string is not a list", "stages": ["builder"], "server": docs, "tools": "find"},
+           "spaced": {"why": "not a tool name", "stages": ["builder"], "server": docs, "tools": ["find all"]}}
+    record = HOME / "work" / "demo" / "mcp-tools.json"
+
+    def builder(n, tools, starts=1, **extra):
+        label(n)
+        res = factory("run", "demo", FAKE_MCP_TOOLS=json.dumps(["Read", *(f"mcp__{t}" for t in tools)]),
+                      FAKE_INIT_WAIT="builder", **extra)
+        assert res.returncode == 0, res.stdout + res.stderr
+        runs = [c["args"] for c in calls() if c["agent"] == "builder" and f"Issue: #{n}." in c["args"][c["args"].index("-p") + 1]]
+        assert len(runs) == starts, (len(runs), res.stdout)  # a tool offered for the first time stops it once, at init
+        a = runs[-1]
+        builder.branch = re.search(r"Branch: (.+?)\. ", a[a.index("-p") + 1]).group(1)
+        allowed = a[a.index("--allowedTools") + 1:a.index("--add-dir")]
+        denied = a[a.index("--disallowedTools") + 1:a.index("--max-turns")] if "--disallowedTools" in a else []
+        grants = [e for e in events(n) if e.get("type") == "mcp"]
+        assert all(e.get("policy") for e in grants), grants
+        builds = [r for r in map(json.loads, (JOBS / job_for_issue(n)["id"] / "usage.jsonl").read_text().splitlines()) if r["agent"] == "builder"]
+        if not extra.get("FAKE_FLAKY"):
+            assert [r["ok"] for r in builds] == [True], builds  # the stop at init is no attempt: no usage row, no retry
+        return res.stdout, allowed, denied, grants
+
+    config(mcp=mcp)
+    try:
+        assert all(f"NO   MCP {n} (no stage loads it)" in factory("check", "demo").stdout for n in ("text", "spaced"))
+        record.write_text(json.dumps({"docs": {}, "search": {"seen": ["x"]}}))  # keys missing: read as empty
+        check = factory("check", "demo")
+        assert check.returncode in (0, 1) and "Traceback" not in check.stdout + check.stderr, check.stdout + check.stderr
+        assert "NO   MCP search new tools quarantined: x" in check.stdout, check.stdout
+        # An existing empty entry {"docs": {}} keeps an empty baseline when a stage runs (never auto-baselined).
+        out, allowed, denied, grants = builder(76, ["docs__read", "search__find"], starts=2)
+        assert "mcp__docs" not in allowed and "mcp__docs__read" not in allowed and "mcp__docs__read" in denied, (allowed, denied)
+        assert json.loads(record.read_text())["docs"] == {"baseline": [], "seen": ["read"]}, record.read_text()
+        # A transient failure on first use records the baseline, and the retry rebuilds grants from it instead of reusing mcp__docs.
+        record.write_text("{}")
+        out, allowed, denied, grants = builder(77, ["docs__read", "search__find"], starts=2, FAKE_FLAKY="builder")
+        assert "mcp__docs__read" in allowed and "mcp__docs" not in allowed, allowed
+        # The record is replaced whole, never written in place: a link to it keeps the old content.
+        record.write_text("{}")
+        os.link(record, TMP / "mcp-tools-link.json")
+        # First use: the whole of docs, only the listed tool of search. Search's other tool is new to a narrowed
+        # server, so the stage stops at init and starts again with it denied; only find is its baseline.
+        out, allowed, denied, grants = builder(72, ["docs__read", "search__find", "search__drop"], starts=2)
+        assert "mcp__docs" in allowed and "mcp__search__find" in allowed, allowed
+        assert not {"mcp__search", "mcp__search__drop", "mcp__text", "mcp__spaced"} & set(allowed), allowed
+        assert denied == ["mcp__search__drop"], denied
+        assert "builder: restarting with the new MCP tools denied" in out, out
+        assert json.loads(record.read_text()) == {"docs": {"baseline": ["read"], "seen": ["read"]},
+                                                  "search": {"baseline": ["find"], "seen": ["drop", "find"]}}
+        assert (TMP / "mcp-tools-link.json").read_text() == "{}"
+        # Dropping search's list later grants its baseline, which never held drop.
+        config(mcp={**mcp, "search": {k: v for k, v in mcp["search"].items() if k != "tools"}})
+        check = factory("check", "demo").stdout
+        assert "NO   MCP search new tools quarantined: drop" in check, check
+        config(mcp=mcp)
+        assert {(e["mcp"], tuple(e["allowed"])) for e in grants if "allowed" in e} == {
+            ("docs", ("mcp__docs",)), ("search", ("mcp__search__find",))}, grants
+        # The servers add tools: none of them is callable, and each is reported.
+        out, allowed, denied, grants = builder(73, ["docs__read", "docs__delete", "search__find", "search__drop", "search__wipe"], starts=2)
+        assert "mcp__docs__read" in allowed and "mcp__docs" not in allowed and "mcp__docs__delete" not in allowed, allowed
+        # Recorded, never listed: denied over any project allow rule, the new ones from the stage they first appear in.
+        assert denied == ["mcp__search__drop", "mcp__docs__delete", "mcp__search__wipe"], denied
+        assert "MCP docs offered new tools delete: quarantined" in out and "MCP search offered new tools wipe" in out, out
+        assert {(e["mcp"], tuple(e["new"]), tuple(e["quarantined"])) for e in grants if "new" in e} == {
+            ("docs", ("delete",), ("delete",)), ("search", ("wipe",), ("wipe",))}, grants
+        check = factory("check", "demo").stdout
+        assert "NO   MCP docs new tools quarantined: delete" in check and "NO   MCP search new tools quarantined: drop, wipe" in check, check
+        # A branch that allows the whole server in its project settings gets nothing more: the deny rules win.
+        clone = TMP / "push-allow-mcp"
+        git("clone", "-q", str(TMP / "origin.git"), str(clone))
+        (clone / ".claude").mkdir(exist_ok=True)
+        (clone / ".claude" / "settings.json").write_text(json.dumps({"permissions": {"allow": ["mcp__docs", "mcp__search"]}}))
+        git("add", ".claude/settings.json", cwd=clone)
+        git("commit", "-q", "-m", "allow every MCP tool", cwd=clone)
+        git("push", "-q", "origin", "HEAD:main", cwd=clone)
+        out, allowed, denied, grants = builder(75, ["docs__read", "docs__delete", "search__find", "search__drop", "search__wipe"])
+        assert "mcp__docs" in rev("--git-dir", str(TMP / "origin.git"), "show", f"{builder.branch}:.claude/settings.json")
+        assert {"mcp__docs__delete", "mcp__search__drop", "mcp__search__wipe"} <= set(denied), denied
+        assert not set(denied) & set(allowed), (denied, allowed)
+        # The operator lists the one it may call: granted, no longer quarantined.
+        config(mcp={**mcp, "docs": {**mcp["docs"], "tools": ["read", "delete"]}})
+        out, allowed, denied, grants = builder(74, ["docs__read", "docs__delete"])
+        assert "mcp__docs__delete" in allowed and "quarantined" not in out, (allowed, out)
+        assert [e["quarantined"] for e in grants if e["mcp"] == "docs" and "allowed" in e] == [[]], grants
+        assert "mcp__docs__delete" not in denied and "mcp__search__drop" in denied, denied
+        assert "MCP docs new tools" not in factory("check", "demo").stdout
+    finally:
+        config(mcp={})
 
 
 if __name__ == "__main__":

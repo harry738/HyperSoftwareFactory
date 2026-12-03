@@ -68,9 +68,28 @@ def mcp_problem(name, entry):
     unknown = [s for s in stages if not (AGENTS / f"{s}.md").exists()]
     if unknown:
         return f"unknown stage {', '.join(unknown)}"
+    tools = e.get("tools")  # optional: the server's tools the stages may call, and no others
+    if tools is not None and not (isinstance(tools, list) and tools
+                                  and all(isinstance(t, str) and re.fullmatch(r"[A-Za-z0-9_-]+", t) for t in tools)):
+        return "list its tools as a list of tool names (letters, digits, - and _), or leave tools out"
     if not isinstance(e.get("server"), dict):
         return "give it a server definition"
     return None
+
+
+def mcp_grant(name, entry, record):
+    """What a valid `mcp` entry lets its stages call, as (allow rules, tools quarantined). record is the factory's
+    record of the server's tools, {"baseline": [...], "seen": [...]}, or None before any stage loaded it.
+    With `tools`, exactly those. Without, the whole server the first time, whose tools then become its
+    baseline, and after that the baseline only: a tool the server adds later is quarantined until the
+    operator lists it in `tools`. The CLI shows a stage tool names but no annotations, so every new tool
+    counts as one that writes. run and the readiness checklist both ask this."""
+    allowed = entry.get("tools")
+    if allowed is None and record is None:
+        return [f"mcp__{name}"], []
+    record = record or {}  # a key missing from a hand-edited record counts as empty
+    allowed = record.get("baseline", []) if allowed is None else allowed  # quarantined: added after the baseline, and not listed
+    return [f"mcp__{name}__{t}" for t in allowed], sorted(set(record.get("seen", [])) - set(record.get("baseline", [])) - set(allowed))
 
 
 def pr_rules_problem(pr):
