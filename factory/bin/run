@@ -86,8 +86,9 @@ MAX_TURNS = CONFIG.get("stage_max_turns", 300)
 STAGE_BUDGET = CONFIG.get("stage_budget_usd", 5)
 RETRY_WAITS = CONFIG.get("retry_waits_seconds", [30, 120, 480])
 TRANSIENT = re.compile(r"rate.?limit|overloaded|\b(429|500|502|503|529)\b|ECONNRESET|ETIMEDOUT|temporarily unavailable", re.I)
-# The subscription's 5-hour or 7-day window is full: an HTTP 429 that names the usage limit, not a passing rate limit.
-QUOTA = re.compile(r"\b429\b.{0,300}?(usage limit|subscription|hit your .{0,40}limit|limit reached|rejected)", re.I | re.S)
+# The subscription's 5-hour or 7-day window is full: the CLI's own API error, a 429 that names the usage limit, not a
+# passing rate limit. Matched on the CLI's result only: the output tail carries text from the code under build.
+QUOTA = re.compile(r"API Error: 429\b.{0,300}?(usage limit|hit your .{0,40}limit)", re.I | re.S)
 # The model login is refused, or the CLI is not there to run.
 LOGIN = re.compile(r"\b(401|403)\b|authentication_error|permission_error|executable file not found|command not found", re.I)
 # The CLI cannot use this model now: its usage limit is spent, the login has no access, or the CLI is too old.
@@ -271,7 +272,7 @@ def failure_class(how, result, tail):
         return how
     if "max_" in str(result.get("subtype")):  # the CLI's own turn or cost cap
         return "limit"
-    if QUOTA.search(str(result.get("result") or "") + "\n" + "\n".join(tail)):
+    if QUOTA.search(said):
         return "quota"
     if TRANSIENT.search(said):
         return "transient"

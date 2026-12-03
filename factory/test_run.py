@@ -222,6 +222,8 @@ if os.environ.get("FAKE_FAIL") == agent:
     print(json.dumps({"type": "result", "is_error": True, "result": "boom"}))
     sys.exit(1)
 if os.environ.get("FAKE_RESULT", "").partition("=")[0] == agent:  # agent=the CLI's error text
+    if os.environ.get("FAKE_TAIL"):  # output from the code under build, before the CLI's result
+        print(json.dumps({"type": "user", "message": os.environ["FAKE_TAIL"]}), flush=True)
     print(json.dumps({"type": "result", "is_error": True, "result": os.environ["FAKE_RESULT"].partition("=")[2],
                       "session_id": "s-cut-" + agent}))
     sys.exit(1)
@@ -1787,6 +1789,17 @@ def test_a_full_subscription_window_holds_the_job_in_its_stage():
     assert res.returncode == 0 and job_for_issue(90)["stage"] == "needs-human", res.stdout + res.stderr
     again = [c for c in calls() if c["agent"] == "builder"][-1]["args"]
     assert again[again.index("--resume") + 1] == "s-cut-builder", again
+
+
+def test_429_text_from_the_code_under_build_does_not_halt_the_run():
+    label(94)
+    tail = "API Error: 429 expected, got 200; usage limit not enforced, request was not rejected"
+    res = factory("run", "demo", FAKE_RESULT="builder=Execution error", FAKE_TAIL=tail)
+    assert res.returncode == 1 and "builder failed" in res.stdout, res.stdout + res.stderr  # only that job fails
+    rows = [json.loads(line) for line in (JOBS / job_for_issue(94)["id"] / "usage.jsonl").read_text().splitlines()]
+    assert rows[-1]["class"] == "failed", rows
+    res = factory("run", "demo")
+    assert res.returncode == 0 and job_for_issue(94)["stage"] == "needs-human", res.stdout + res.stderr
 
 
 def test_a_refused_login_is_a_config_failure():
