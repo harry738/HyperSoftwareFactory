@@ -246,6 +246,8 @@ def watch(job_id, cmd, cwd, env, stage, stall=None, unruled=None):
                     spoke[0] = True
                 elif event.get("subtype") == "init":  # the tools the stage was offered
                     result["offered"] = event.get("tools") or []
+                    result["mcp_servers"] = {s["name"]: s.get("status") for s in (event.get("mcp_servers") or [])
+                                             if isinstance(s, dict) and isinstance(s.get("name"), str)}
                     if unruled and unruled(result["offered"]):
                         result["restart"] = True
                         proc.kill_tree(p.pid)
@@ -285,23 +287,26 @@ def mcp_record():
 def mcp_event(j, row):
     """An MCP grant decision, in the job event log beside its stage changes."""
     row = {"at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "job": j["id"], "issue": j["issue"],
-           "type": "mcp", "policy": POLICY, **row}
+           "type": "mcp", "policy_id": POLICY, **row}
     with (JOBS / "events.lock").open("w") as held:  # the lock factory/bin/job takes for the same file
         proc.lock(held)
         with (JOBS / "events.jsonl").open("a") as f:
             f.write(json.dumps(row) + "\n")
 
 
-def record_mcp_tools(j, agent, servers, offered):
-    """Keep the tools each server offered this stage, from the CLI's init event. A tool never seen before that the
-    stage may not call is quarantined: it goes in the run log and the job's events until the operator lists it.
-    One writer at a time across threads and runs, and the file is replaced whole, never left half written."""
+def record_mcp_tools(j, agent, servers, offered, statuses=None):
+    """Keep the tools each server offered this stage, from the CLI's init event. A connected server that offers
+    no tools still records an empty baseline so tools it adds later are quarantined; an unconnected or failed
+    server is skipped. A tool never seen before that the stage may not call is quarantined: it goes in the run
+    log and the job's events until the operator lists it. One writer at a time across threads and runs, and the
+    file is replaced whole, never left half written."""
+    statuses = statuses or {}
     with MCP_LOCK, (MCP_RECORD.parent / "mcp-tools.lock").open("w") as lock:
         proc.lock(lock)
         record = mcp_record()
         for name in servers:
             tools = {t.split("__", 2)[2] for t in offered if t.startswith(f"mcp__{name}__")}
-            if not tools:  # the server did not start, or offered nothing
+            if not tools and statuses.get(name) != "connected":  # the server did not connect, or reported no tools without connecting
                 continue
             listed = CONFIG["mcp"][name].get("tools")  # first sight: the baseline, only the listed ones if it has a list
             old = record.get(name)
@@ -493,15 +498,18 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
             how, result, tail, spoke = watch(j["id"], base + (["--resume", resume] if resume else []),
                                              worktree if worktree.exists() else REPO, env, agent, unruled=unruled)
             if how == "restart":  # stopped before any model turn: deny the new tools by name and start it again, once
-                record_mcp_tools(j, agent, servers, result["offered"])
+                record_mcp_tools(j, agent, servers, result["offered"], result.get("mcp_servers"))
                 denied += unruled(result["offered"])
                 k = base.index("--max-turns")
                 base[base.index("--disallowedTools") if "--disallowedTools" in base else k:k] = ["--disallowedTools", *denied]
                 say(j, f"{agent}: restarting with the new MCP tools denied")
                 how, result, tail, spoke = watch(j["id"], base + (["--resume", resume] if resume else []),
-                                                 worktree if worktree.exists() else REPO, env, agent)
+                                                 worktree if worktree.exists() else REPO, env, agent, unruled=unruled)
+                if how == "restart":  # the inventory changed again: record the new tools and stop instead of running unchecked
+                    record_mcp_tools(j, agent, servers, result["offered"], result.get("mcp_servers"))
+                    return stop(j, f"{agent}: MCP tool inventory changed again after the restart; stopping instead of running unchecked tools")
             if servers:
-                record_mcp_tools(j, agent, servers, result.get("offered", []))
+                record_mcp_tools(j, agent, servers, result.get("offered", []), result.get("mcp_servers"))
             if DOCKER:
                 name = OUTPUTS.get(agent) or f"round-{j['round']}/review-{agent.removeprefix('reviewer-')}.md"
                 # a stage that read "at the same path" as /out/job/<name> is met there too, seen live. Read as

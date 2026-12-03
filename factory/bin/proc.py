@@ -68,10 +68,11 @@ def mcp_problem(name, entry):
     unknown = [s for s in stages if not (AGENTS / f"{s}.md").exists()]
     if unknown:
         return f"unknown stage {', '.join(unknown)}"
-    tools = e.get("tools")  # optional: the server's tools the stages may call, and no others
-    if tools is not None and not (isinstance(tools, list) and tools
-                                  and all(isinstance(t, str) and re.fullmatch(r"[A-Za-z0-9_-]+", t) for t in tools)):
-        return "list its tools as a list of tool names (letters, digits, - and _), or leave tools out"
+    if "tools" in e:  # optional: the server's tools the stages may call, and no others; null is invalid
+        tools = e["tools"]
+        if not (isinstance(tools, list) and tools
+                and all(isinstance(t, str) and re.fullmatch(r"[A-Za-z0-9_-]+", t) for t in tools)):
+            return "list its tools as a list of tool names (letters, digits, - and _), or leave tools out"
     if not isinstance(e.get("server"), dict):
         return "give it a server definition"
     return None

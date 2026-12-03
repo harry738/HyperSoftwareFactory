@@ -217,7 +217,18 @@ log.mkdir(exist_ok=True)
      "settings": json.loads(a[a.index("--settings") + 1]) if "--settings" in a else None}))
 folder = Path(re.search(r"Job folder: (.+?)/\. ", prompt).group(1))
 worktree = Path(re.search(r"Worktree: (.+?)\. Branch", prompt).group(1))
-print(json.dumps({"type": "system", "subtype": "init", "tools": json.loads(os.environ.get("FAKE_MCP_TOOLS") or "[]")}), flush=True)
+raw_tools = json.loads(os.environ.get("FAKE_MCP_TOOLS") or "[]")
+if raw_tools and isinstance(raw_tools[0], list):  # list of tool lists, one per stage start
+    step = folder / ("mcp-start-" + agent)
+    idx = int(step.read_text()) if step.exists() else 0
+    step.write_text(str(idx + 1))
+    init_tools = raw_tools[min(idx, len(raw_tools) - 1)]
+else:
+    init_tools = raw_tools
+init = {"type": "system", "subtype": "init", "tools": init_tools}
+if os.environ.get("FAKE_MCP_SERVERS"):
+    init["mcp_servers"] = json.loads(os.environ["FAKE_MCP_SERVERS"])
+print(json.dumps(init), flush=True)
 if os.environ.get("FAKE_INIT_WAIT") == agent:  # time for run to stop it at init, as a real CLI waits on the model
     time.sleep(3)
 if os.environ.get("FAKE_FAIL") == agent:
@@ -300,7 +311,7 @@ JOBS = HOME / "work" / "demo" / "jobs"
 def env(**extra):
     # UTF-8 mode on, so proc.setup() starts each engine script once rather than twice on Windows.
     return {**os.environ, "PYTHONUTF8": "1", "FACTORY_HOME": str(HOME), "GH_TOKEN": "secret", "FAKE_FAIL": "", "FAKE_UNAVAILABLE": "", "FAKE_STALL": "", "FAKE_FLAKY": "", "FAKE_INTAKE": "", "FAKE_TOUCH": "", "FAKE_SILENT": "", "FAKE_EDIT": "", "FAKE_SPEC": "", "FAKE_CHECKS": "", "FAKE_MERGEABLE": "", "FAKE_HEAD_MOVED": "", "FAKE_GATE_FAIL": "", "FAKE_GH_FAIL": "", "FAKE_PR_LIST_FAIL": "",
-            "FAKE_BASE_MOVES": "", "FAKE_MCP_TOOLS": "", "FAKE_INIT_WAIT": "", "FAKE_CI_LABEL": "", "FAKE_CI_HEADS": "", "FAKE_MERGE_BASE": "",
+            "FAKE_BASE_MOVES": "", "FAKE_MCP_TOOLS": "", "FAKE_MCP_SERVERS": "", "FAKE_INIT_WAIT": "", "FAKE_CI_LABEL": "", "FAKE_CI_HEADS": "", "FAKE_MERGE_BASE": "",
             "FACTORY_GH": f"{PY} {(TMP / 'fake_gh.py').as_posix()}", "FACTORY_CLAUDE": f"{PY} {(TMP / 'fake_claude.py').as_posix()}", **extra}
 
 
@@ -2089,7 +2100,8 @@ def test_mcp_tools_are_allowlisted_and_new_ones_quarantined():
     mcp = {"docs": {"why": "library docs", "stages": ["builder"], "server": docs},  # no list: baseline, then quarantine
            "search": {"why": "code search", "stages": ["builder"], "server": docs, "tools": ["find"]},  # exactly these
            "text": {"why": "a string is not a list", "stages": ["builder"], "server": docs, "tools": "find"},
-           "spaced": {"why": "not a tool name", "stages": ["builder"], "server": docs, "tools": ["find all"]}}
+           "spaced": {"why": "not a tool name", "stages": ["builder"], "server": docs, "tools": ["find all"]},
+           "null_tools": {"why": "explicit null", "stages": ["builder"], "server": docs, "tools": None}}
     record = HOME / "work" / "demo" / "mcp-tools.json"
 
     def builder(n, tools, starts=1, **extra):
@@ -2104,7 +2116,7 @@ def test_mcp_tools_are_allowlisted_and_new_ones_quarantined():
         allowed = a[a.index("--allowedTools") + 1:a.index("--add-dir")]
         denied = a[a.index("--disallowedTools") + 1:a.index("--max-turns")] if "--disallowedTools" in a else []
         grants = [e for e in events(n) if e.get("type") == "mcp"]
-        assert all(e.get("policy") for e in grants), grants
+        assert all(e.get("policy_id") for e in grants), grants
         builds = [r for r in map(json.loads, (JOBS / job_for_issue(n)["id"] / "usage.jsonl").read_text().splitlines()) if r["agent"] == "builder"]
         if not extra.get("FAKE_FLAKY"):
             assert [r["ok"] for r in builds] == [True], builds  # the stop at init is no attempt: no usage row, no retry
@@ -2112,7 +2124,7 @@ def test_mcp_tools_are_allowlisted_and_new_ones_quarantined():
 
     config(mcp=mcp)
     try:
-        assert all(f"NO   MCP {n} (no stage loads it)" in factory("check", "demo").stdout for n in ("text", "spaced"))
+        assert all(f"NO   MCP {n} (no stage loads it)" in factory("check", "demo").stdout for n in ("text", "spaced", "null_tools"))
         record.write_text(json.dumps({"docs": {}, "search": {"seen": ["x"]}}))  # keys missing: read as empty
         check = factory("check", "demo")
         assert check.returncode in (0, 1) and "Traceback" not in check.stdout + check.stderr, check.stdout + check.stderr
@@ -2125,6 +2137,28 @@ def test_mcp_tools_are_allowlisted_and_new_ones_quarantined():
         record.write_text("{}")
         out, allowed, denied, grants = builder(77, ["docs__read", "search__find"], starts=2, FAKE_FLAKY="builder")
         assert "mcp__docs__read" in allowed and "mcp__docs" not in allowed, allowed
+        # Connected server with zero tools records an explicit empty baseline so later tools are quarantined;
+        # a failed server is skipped so it is not locked to empty before it ever connects.
+        mcp_zero = {**mcp,
+                    "empty": {"why": "starts with zero tools", "stages": ["builder"], "server": docs},
+                    "down": {"why": "fails on first run", "stages": ["builder"], "server": docs}}
+        config(mcp=mcp_zero)
+        record.write_text("{}")
+        statuses_1 = json.dumps([{"name": "docs", "status": "connected"}, {"name": "search", "status": "connected"},
+                                 {"name": "empty", "status": "connected"}, {"name": "down", "status": "failed"}])
+        builder(78, ["docs__read", "search__find"], FAKE_MCP_SERVERS=statuses_1)
+        rec = json.loads(record.read_text())
+        assert rec.get("empty") == {"baseline": [], "seen": []} and "down" not in rec, rec
+        statuses_2 = json.dumps([{"name": "docs", "status": "connected"}, {"name": "search", "status": "connected"},
+                                 {"name": "empty", "status": "connected"}, {"name": "down", "status": "connected"}])
+        out, allowed, denied, grants = builder(79, ["docs__read", "search__find", "empty__delete", "down__ok"],
+                                               starts=2, FAKE_MCP_SERVERS=statuses_2)
+        assert "mcp__empty" not in allowed and "mcp__empty__delete" not in allowed and "mcp__empty__delete" in denied, (allowed, denied)
+        assert "MCP empty offered new tools delete: quarantined" in out, out
+        assert "mcp__down" in allowed, allowed
+        rec = json.loads(record.read_text())
+        assert rec["empty"] == {"baseline": [], "seen": ["delete"]} and rec["down"] == {"baseline": ["ok"], "seen": ["ok"]}, rec
+        config(mcp=mcp)
         # The record is replaced whole, never written in place: a link to it keeps the old content.
         record.write_text("{}")
         os.link(record, TMP / "mcp-tools-link.json")
@@ -2132,7 +2166,7 @@ def test_mcp_tools_are_allowlisted_and_new_ones_quarantined():
         # server, so the stage stops at init and starts again with it denied; only find is its baseline.
         out, allowed, denied, grants = builder(72, ["docs__read", "search__find", "search__drop"], starts=2)
         assert "mcp__docs" in allowed and "mcp__search__find" in allowed, allowed
-        assert not {"mcp__search", "mcp__search__drop", "mcp__text", "mcp__spaced"} & set(allowed), allowed
+        assert not {"mcp__search", "mcp__search__drop", "mcp__text", "mcp__spaced", "mcp__null_tools"} & set(allowed), allowed
         assert denied == ["mcp__search__drop"], denied
         assert "builder: restarting with the new MCP tools denied" in out, out
         assert json.loads(record.read_text()) == {"docs": {"baseline": ["read"], "seen": ["read"]},
@@ -2155,6 +2189,20 @@ def test_mcp_tools_are_allowlisted_and_new_ones_quarantined():
             ("docs", ("delete",), ("delete",)), ("search", ("wipe",), ("wipe",))}, grants
         check = factory("check", "demo").stdout
         assert "NO   MCP docs new tools quarantined: delete" in check and "NO   MCP search new tools quarantined: drop, wipe" in check, check
+        # If a new unchecked tool appears again on the restarted start, the stage stops for a person instead of running unchecked.
+        label(81)
+        changing = [["Read", "mcp__docs__read", "mcp__search__find", "mcp__search__drop", "mcp__search__wipe", "mcp__search__extra1"],
+                    ["Read", "mcp__docs__read", "mcp__search__find", "mcp__search__drop", "mcp__search__wipe", "mcp__search__extra1", "mcp__search__extra2"]]
+        res = factory("run", "demo", FAKE_MCP_TOOLS=json.dumps(changing), FAKE_INIT_WAIT="builder")
+        assert res.returncode == 0, res.stdout + res.stderr
+        runs_81 = [c["args"] for c in calls() if c["agent"] == "builder" and "Issue: #81." in c["args"][c["args"].index("-p") + 1]]
+        assert len(runs_81) == 2, (len(runs_81), res.stdout)
+        j81 = job_for_issue(81)
+        assert j81["stage"] == "needs-human" and j81.get("stopped_in") == "build", j81
+        builds_81 = [r for r in map(json.loads, (JOBS / j81["id"] / "usage.jsonl").read_text().splitlines()) if r["agent"] == "builder"]
+        assert builds_81 == [], builds_81  # both starts stopped at init before any model turn
+        assert "extra2" in json.loads(record.read_text())["search"]["seen"], record.read_text()
+        assert "extra2" in factory("check", "demo").stdout
         # A branch that allows the whole server in its project settings gets nothing more: the deny rules win.
         clone = TMP / "push-allow-mcp"
         git("clone", "-q", str(TMP / "origin.git"), str(clone))
