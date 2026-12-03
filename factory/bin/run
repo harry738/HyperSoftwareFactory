@@ -96,6 +96,10 @@ OUTPUTS = {"intake": "intake.md", "spec-writer": "spec.md", "builder": "build.md
 # Reviewers run in parallel threads, and append mode on Windows is a seek and a write, not
 # one atomic append: two rows written at once can overwrite each other and break the file.
 USAGE_LOCK = threading.Lock()
+# The tools each MCP server has offered a stage, kept in the factory home: a server's first list is its baseline,
+# and a tool it adds later is quarantined (proc.mcp_grant). Parallel reviewers update it, so one at a time.
+MCP_RECORD = LAYOUT["repo"].parent / "mcp-tools.json"
+MCP_LOCK = threading.Lock()
 
 
 def script(name, *args, stdin=None):
@@ -196,6 +200,8 @@ def watch(job_id, cmd, cwd, env, stage, stall=None):
                 continue
             if isinstance(event, dict) and event.get("type") == "result":
                 result.update(event)
+            elif isinstance(event, dict) and event.get("subtype") == "init":  # the tools the stage was offered
+                result["offered"] = event.get("tools") or []
 
     reader = threading.Thread(target=read, daemon=True)
     reader.start()
@@ -223,6 +229,40 @@ def stage_mcp(agent):
     readiness checklist calls invalid (proc.mcp_problem) grants nothing."""
     return {name: e["server"] for name, e in CONFIG.get("mcp", {}).items()
             if proc.mcp_problem(name, e) is None and agent in e["stages"]}
+
+
+def mcp_record():
+    return json.loads(MCP_RECORD.read_text()) if MCP_RECORD.exists() else {}
+
+
+def mcp_event(j, row):
+    """An MCP grant decision, in the job event log beside its stage changes."""
+    row = {"at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "job": j["id"], "issue": j["issue"],
+           "type": "mcp", **row}
+    with (JOBS / "events.lock").open("w") as held:  # the lock factory/bin/job takes for the same file
+        proc.lock(held)
+        with (JOBS / "events.jsonl").open("a") as f:
+            f.write(json.dumps(row) + "\n")
+
+
+def record_mcp_tools(j, agent, servers, offered):
+    """Keep the tools each server offered this stage, from the CLI's init event. A tool never seen before that the
+    stage may not call is quarantined: it goes in the run log and the job's events until the operator lists it."""
+    with MCP_LOCK:
+        record = mcp_record()
+        for name in servers:
+            tools = {t.split("__", 2)[2] for t in offered if t.startswith(f"mcp__{name}__")}
+            if not tools:  # the server did not start, or offered nothing
+                continue
+            old = record.get(name) or {"baseline": sorted(tools), "seen": sorted(tools)}  # first sight: the baseline
+            new = sorted(tools - set(old["seen"]))
+            record[name] = {"baseline": old["baseline"], "seen": sorted(tools | set(old["seen"]))}
+            held = sorted(set(new) & set(proc.mcp_grant(name, CONFIG["mcp"][name], record[name])[1]))
+            if held:
+                say(j, f"{agent}: MCP {name} offered new tools {', '.join(held)}: quarantined until listed in its tools")
+            if new:
+                mcp_event(j, {"stage": agent, "mcp": name, "new": new, "quarantined": held})
+        MCP_RECORD.write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
 
 
 def over_budget(j, agent):
@@ -265,6 +305,11 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
     instructions = d / f"agent-{agent}.md"
     instructions.write_text(definition["prompt"], encoding="utf-8")
     servers = stage_mcp(agent)
+    record, grants = mcp_record(), []
+    for name in servers:  # each server's tools: those its entry lists, or its baseline without the quarantined ones
+        allow_mcp, held = proc.mcp_grant(name, CONFIG["mcp"][name], record.get(name))
+        grants += allow_mcp
+        mcp_event(j, {"stage": agent, "mcp": name, "allowed": allow_mcp, "quarantined": held})
     mcp = d / f"mcp-{agent}.json"  # in the job folder, which only the factory and this job's agents read
     if servers:
         mcp.write_text(json.dumps({"mcpServers": servers}, indent=1), encoding="utf-8")
@@ -287,7 +332,7 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
                 *(["--mcp-config", f"{jd}/{mcp.name}"] if servers else []),
                 "--max-turns", str(MAX_TURNS), "--max-budget-usd", str(STAGE_BUDGET),
                 "--permission-mode", "dontAsk", "--tools", *(tools or definition["tools"]),
-                "--allowedTools", *(allow or definition["tools"]), *(f"mcp__{name}" for name in servers),
+                "--allowedTools", *(allow or definition["tools"]), *grants,
                 "--add-dir", *(["/job", "/out"] if DOCKER else [d.as_posix(), REPO.as_posix()])]
         for wait in [0, *RETRY_WAITS]:
             time.sleep(wait)
@@ -299,6 +344,8 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
                 _, out = proc.stage_folders(d, agent, LAYOUT["checks"])
             how, result, tail = watch(j["id"], base + (["--resume", resume] if resume else []),
                                       worktree if worktree.exists() else REPO, env, agent)
+            if servers:
+                record_mcp_tools(j, agent, servers, result.get("offered", []))
             if DOCKER:
                 proc.collect(out, d, [OUTPUTS.get(agent) or f"round-{j['round']}/review-{agent.removeprefix('reviewer-')}.md"])
             said = str(result.get("result") or " ".join(tail))[-300:].strip()
