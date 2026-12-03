@@ -18,6 +18,8 @@
   remove_tree(path)       delete a folder a job container wrote, never changing anything a link in it points at
   collect(...)            docker mode: copy the files a stage may write from its output folder into the job folder
   lock(f)                 wait for an exclusive lock on an open file, as flock does
+  approval(...)           the hash of an action, its target and exactly what the operator was shown
+  approved(...)           whether an approval still matches what it was for; appended to the events log either way
   spawn_detached(...)     start a process that outlives the script (the review dev server)
   listening(port)         PIDs listening on a TCP port
   stop_port(port)         stop whatever listens on a port, with its child processes
@@ -29,6 +31,7 @@ As a script: `python factory/bin/proc.py stop-port <port>`, for agents stopping 
 Hanging up, by killing this process, kills the container.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -630,6 +633,24 @@ def lock(f):
     else:
         import fcntl
         fcntl.flock(f, fcntl.LOCK_EX)
+
+
+def approval(action, target, shown):
+    """The hash an operator approves: of the action, its target and exactly what they were shown (RM-103)."""
+    return hashlib.sha256(json.dumps([action, target, shown], sort_keys=True).encode()).hexdigest()[:16]
+
+
+def approved(jobs, action, target, shown, given):
+    """Whether `given` approves what `shown` is now. Re-hashed at the moment of acting, so an approval of
+    something that has since changed is refused. Each check is a row in the jobs folder's events.jsonl."""
+    ok = given == approval(action, target, shown)
+    jobs.mkdir(parents=True, exist_ok=True)
+    with (jobs / "events.lock").open("w") as held:  # as job's log_event: a run may be logging too
+        lock(held)
+        with (jobs / "events.jsonl").open("a") as f:
+            f.write(json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "approval": action,
+                                "target": target, "hash": given, "ok": ok}) + "\n")
+    return ok
 
 
 def spawn_detached(cmd, cwd, log_path):

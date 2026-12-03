@@ -9,9 +9,11 @@
   factory check <project> [--json]                                   the readiness checklist again, from the clone and
                                                                      config folder; clones and writes nothing. --json
                                                                      prints [{"id", "ok", "what", "fix", "change"}]
-  factory setup <project> [--fix <id>]                               the onboarding wizard: for each row the checklist
+  factory setup <project> [--fix <id> [--approve <hash>]]            the onboarding wizard: for each row the checklist
                                                                      can fix, explain it, show the change and ask y/N.
-                                                                     --fix makes one row's change without asking
+                                                                     --fix makes one row's change without asking;
+                                                                     --approve refuses it unless the row is still the
+                                                                     one approved (the dashboard's FIX sends it)
   factory job <project> <command> [<args>...]                        a factory/bin/job command for the project, with stdin
   factory roadmap <project> check                                    check projects/<project>/roadmap.json; reads only
   factory roadmap <project> sync                                     compute each item's status and rank from GitHub and
@@ -222,16 +224,18 @@ def ask(question):
         return ""
 
 
-def wizard(name, only=None):
+def wizard(name, only=None, approval=None):
     """Walk the failing rows that have a fix: explain each, show the exact change, ask before making it.
-    With only, apply that one fix without asking: the operator confirmed it on the dashboard. Exits 1
-    when that fix was not made."""
+    With only, apply that one fix without asking: the operator confirmed it on the dashboard. With approval,
+    only while the row is exactly the one they were shown. Exits 1 when that fix was not made."""
     repo, conf = onboarded(name)
     config = json.loads((conf / "config.json").read_text(encoding="utf-8"))
     if only:
         row = next((r for r in readiness_rows(repo, conf) if r["id"] == only), None)
         if row is None or not row["change"]:
             die(f"{only!r} is not a row factory setup can fix now" + (" (it is already done)" if row and row["ok"] else ""))
+        if approval is not None and not proc.approved(HOME / "work" / name / "jobs", "fix", f"{name}/{only}", row, approval):
+            die(f"{row['what']} changed since it was approved, so nothing was changed: look at it again")
         print(f"{row['what']}: {row['change']}", flush=True)
         if not setup.fix(only, repo, conf, config):
             sys.exit(1)
@@ -299,8 +303,9 @@ def main(argv):
         loop(argv[1], int(argv[3]))
     elif argv[:1] == ["job"] and len(argv) >= 3:
         sys.exit(in_project(argv[1], "job", *argv[2:]))  # stdin is inherited, so feedback and reasons pass through
-    elif argv[:1] == ["setup"] and (len(argv) == 2 or (len(argv) == 4 and argv[2] == "--fix")):
-        wizard(argv[1], argv[3] if len(argv) == 4 else None)
+    elif argv[:1] == ["setup"] and (len(argv) == 2 or (len(argv) in {4, 6} and argv[2] == "--fix"
+                                                        and argv[4:5] in ([], ["--approve"]))):
+        wizard(argv[1], *argv[3:4], *argv[5:6])
     elif argv[:1] == ["check"] and (len(argv) == 2 or argv[2:] == ["--json"]):
         check(argv[1], len(argv) == 3)
     elif argv[:1] == ["roadmap"] and argv[2:] in (["check"], ["sync"], ["view"], ["view", "--table"]):

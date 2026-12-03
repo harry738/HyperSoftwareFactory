@@ -14,7 +14,8 @@ Usage:
   job feedback <job>             needs-human → build, with your feedback (stdin) as feedback-<k>.md
   job reject <job>               needs-info or needs-human → rejected, with your reason (stdin) as rejection.md
   job stop <job>                 a limit was hit: any running stage → needs-human, with the reason (stdin)
-  job retry <job>                put a stopped job back in the stage it stopped in, with a fresh budget
+  job retry <job> [<approval>]   put a stopped job back in the stage it stopped in, with a fresh budget. Without
+                                 <approval> it only shows what it would retry, and the approval for exactly that
   job pr-feedback <job>          start the next round from a `/factory` PR comment, a changes-requested review or failed CI
   job merge-main <job>           a PR that conflicts with the base: start a round that merges it
   job line                       recount the checks that stopped the line and clear the ones that recovered
@@ -1351,10 +1352,21 @@ def cmd_stop(job, why):
     print(f"{job['id']}: needs-human, stopped in {job['stopped_in']}: {why.strip().splitlines()[0]}")
 
 
-def cmd_retry(job):
-    """Put a job that a limit stopped back in the stage it stopped in, with a fresh budget."""
+def cmd_retry(job, given=None):
+    """Put a job that a limit stopped back in the stage it stopped in, with a fresh budget. The operator first
+    sees what would be retried, then approves exactly that: if the job moved in between, the approval is refused."""
     if job["stage"] != "needs-human" or not job.get("stopped_in"):
         die(f"{job['id']} wasn't stopped by a limit; give feedback or merge its PR")
+    here = DOCKER or Path(job["worktree"]).is_dir()  # a job stopped in intake has no working copy yet
+    tip = git(job, "rev-parse", "--verify", "-q", head(job), check=False).stdout.strip() if here else ""
+    shown = {"stopped_in": job["stopped_in"], "round": job["round"], "pr": job["pr"], "head": tip or None,
+             "cost_usd": job.get("cost_usd")}
+    said = ", ".join(f"{k} {v}" for k, v in shown.items())
+    if given is None:
+        die(f"{job['id']}: {said}.\nTo put it back in {job['stopped_in']} with a fresh budget, approve exactly this:\n"
+            f"  job retry {job['id']} {proc.approval('retry', job['id'], shown)}")
+    if not proc.approved(JOBS, "retry", job["id"], shown, given):
+        die(f"{job['id']} is not what approval {given} was for (now: {said}); run `job retry {job['id']}` again")
     require_slot(job["id"])
     label("issue", job["issue"], remove=LABELS["needs_human"])
     job["stage"], job["ended"] = job.pop("stopped_in"), None
@@ -1514,8 +1526,8 @@ def main(argv):
             cmd_reject(resolve(args[0]), sys.stdin.read())
         elif cmd == "stop" and len(args) == 1:
             cmd_stop(sync(resolve(args[0])), sys.stdin.read())
-        elif cmd == "retry" and len(args) == 1:
-            cmd_retry(resolve(args[0]))
+        elif cmd == "retry" and len(args) in {1, 2}:
+            cmd_retry(resolve(args[0]), *args[1:])
         elif cmd == "merge-main" and len(args) == 1:
             cmd_merge_main(resolve(args[0]))
         elif cmd == "line" and not args:
