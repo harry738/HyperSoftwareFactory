@@ -718,17 +718,7 @@ def advance(job, stage):
         elif stage == "rejected":
             label("issue", job["issue"], remove=f"{LABELS['queue']},{LABELS['ready']}")  # binley: see above
         else:
-            run(["git", "fetch", "origin", BASE])
-            # binley: a re-run may find it made. In docker mode intake ran with an empty folder in its place.
-            if not Path(job["worktree"]).exists() or not any(Path(job["worktree"]).iterdir()):
-                Path(job["worktree"]).parent.mkdir(parents=True, exist_ok=True)
-                if DOCKER:  # the job's own clone; the job's branch in the engine's clone is the one kept for it
-                    run(["git", "branch", "-f", job["branch"], f"origin/{BASE}"])
-                    run(["git", "clone", "-q", "--no-hardlinks", "-o", "engine", "-b", job["branch"], "-c",
-                         f"remote.engine.fetch=+refs/remotes/origin/{BASE}:refs/remotes/origin/{BASE}",
-                         REPO.as_posix(), job["worktree"]])
-                else:
-                    run(["git", "worktree", "add", "-b", job["branch"], job["worktree"], f"origin/{BASE}"])
+            make_worktree(job)
             setup = LAYOUT["setup"]
             if setup.exists() and not (d / "setup.ok").exists():  # the project's one-off setup, once per worktree
                 if proc.runner() == "docker":
@@ -978,6 +968,22 @@ def slugify(title):
     return "-".join(words) or "issue"
 
 
+def make_worktree(job):
+    """The job's working copy at origin/<base>: in docker mode its own clone, otherwise a git worktree. binley: a
+    re-run may find it made; an empty folder (one a stage's mounts made) counts as not made."""
+    run(["git", "fetch", "origin", BASE])
+    if Path(job["worktree"]).exists() and any(Path(job["worktree"]).iterdir()):
+        return
+    Path(job["worktree"]).parent.mkdir(parents=True, exist_ok=True)
+    if DOCKER:  # the job's own clone; the job's branch in the engine's clone is the one kept for it
+        run(["git", "branch", "-f", job["branch"], f"origin/{BASE}"])
+        run(["git", "clone", "-q", "--no-hardlinks", "-o", "engine", "-b", job["branch"], "-c",
+             f"remote.engine.fetch=+refs/remotes/origin/{BASE}:refs/remotes/origin/{BASE}",
+             REPO.as_posix(), job["worktree"]])
+    else:
+        run(["git", "worktree", "add", "-b", job["branch"], job["worktree"], f"origin/{BASE}"])
+
+
 def cmd_create(number):
     existing = [j for j in all_jobs() if j["issue"] == int(number)]
     if existing:
@@ -1007,6 +1013,8 @@ def cmd_create(number):
     }
     write_issue_md(job)
     save(job)
+    if DOCKER:  # intake reads the code in /work, so its clone is made now, not at spec; it is read-only for intake
+        make_worktree(job)  # ponytail: at create's base; a base that moves before the build is met by merge-main
     print(job_id)
 
 
