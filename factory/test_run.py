@@ -1895,6 +1895,7 @@ def test_a_429_limit_with_room_in_both_windows_moves_down_the_ladder():
 
 def test_a_job_held_three_times_for_the_usage_limit_fails_its_stage():
     label(96)
+    config(stage_budget_usd=1)  # each cut reports no cost and is charged the stage budget: keep four inside the job's
     full = 'builder=API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"Claude AI usage limit reached"}}'
     for _ in range(3):  # no reading: each cut holds the job
         res = factory("run", "demo", FAKE_RESULT=full)
@@ -1903,6 +1904,9 @@ def test_a_job_held_three_times_for_the_usage_limit_fails_its_stage():
     assert res.returncode == 1 and "builder failed" in res.stdout and "held for the usage limit 3 times" in res.stdout, res.stdout
     rows = [json.loads(line) for line in (JOBS / job_for_issue(96)["id"] / "usage.jsonl").read_text().splitlines()]
     assert [r["class"] for r in rows] == ["ok", "ok", "quota", "quota", "quota", "failed"] and "why" in rows[-1], rows
+    c = config()
+    c.pop("stage_budget_usd")
+    (CONF / "config.json").write_text(json.dumps(c))
     res = factory("run", "demo")
     assert res.returncode == 0 and job_for_issue(96)["stage"] == "needs-human", res.stdout + res.stderr
 
