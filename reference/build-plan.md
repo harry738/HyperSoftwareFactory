@@ -43,6 +43,73 @@ The rest of this file is the delivery roadmap. This section is the product roadm
 
 ---
 
+## 100× strategic master plan — Crawl, Walk, Run
+
+*Strategic direction recorded 2026-12-02. This is a long-horizon proposal, not a new execution queue or a revision to the five-phase delivery sequence below. The immediate demonstration and Phase 1 exit criteria remain unchanged.*
+
+**Mission:** Build a continuously improving, AI-native engineering company capable of transforming human ambition into secure, reliable, usable software at unprecedented scale, with minimal routine human intervention and without compromising accountability.
+
+The factory is the production engine; the longer-term company combines product management, enterprise and solution architecture, engineering, independent quality engineering, cybersecurity and risk, platform engineering and SRE, engineering economics, and research/continuous improvement. These are responsibilities, not a requirement to build eight agent departments immediately. The human retains strategic direction, investment and risk authority.
+
+### Strategic horizons
+
+| Horizon | Indicative planning window (not a commitment) | Capability and evidence |
+|---|---|---|
+| Crawl — build the factory | 0–3 months | Phases 1–2 foundations: secure isolated execution, supervised self-development, a fictional application pilot, independent tests and review, instrumentation and manually approved improvements. Advance on the existing live-proof and assurance criteria, not the calendar. |
+| Walk — build the engineering company | 3–12 months | Phases 3–5 capabilities as earned: contract-first parallel workstreams, portfolio Mission Control, specialist functions, shared versioned context, reusable integrations, staging and recovery, customer discovery and replay-based improvement. Demonstrate multi-project reliability and lower human effort without increased defect escape. |
+| Run — build the autonomous enterprise | 12–36+ months | Beyond the present delivery commitments: proactively surface product opportunities, recommend business cases and investment, create and operate products under explicit human objectives and financial ceilings. Extend routine autonomy only when project-specific evidence and policy permit it. |
+
+The ambition is 100× independently verified useful outcomes per operator hour, not 100× code, tokens, agents or PRs. It is not a demonstrated performance claim. Establish comparable task classes and baselines first; report operator minutes, acceptance coverage, escaped defects, rework, cost including quota and compute, cycle time and recovery. Never count unverified work as delivered or trade security/quality for throughput. Continue to use the existing cost-adjusted North Star and evidence thresholds in [Measurement and policy decisions](#measurement-and-policy-decisions).
+
+### Craftsmanship before scale
+
+Treat the factory as a Michelin-quality kitchen, not a mass producer of AI slop. Source requirements, documentation and dependencies with provenance; design for maintainability; implement only what is necessary; verify the result independently against actual user journeys, acceptance criteria and risk-appropriate security, accessibility and performance checks. A passing test suite alone is insufficient. Preserve original criteria, reject hollow tests and unnecessary complexity, and record explicit exceptions instead of silently narrowing scope. The existing policy and planned spec contract, holdouts, mutation testing, preview verification and assurance packs (RM-010, RM-011, RM-070, RM-089–RM-091, RM-100) are the delivery mechanisms.
+
+### Self-development and the learning loop
+
+Use a last-known-good, independently controlled HSF instance to develop candidate versions of HSF itself, then use a separate fictional application pilot to validate project-neutral behaviour. Start with scoped low-risk jobs. Keep the trusted runtime, policy, checks and credentials outside the candidate workspace. Changes to trusted controls require independent evidence, explicit operator review, a versioned promotion and a tested recovery path; a candidate cannot certify or promote itself. Demonstrator results do not replace the real-project autonomy evidence gates.
+
+Direction → execution → independent assurance → delivery/operational telemetry → Kaizen proposal → replay/evaluation → authorised improvement → execution.
+
+During Crawl, capture existing event/usage logs, failed checks, reviewer disagreement, operator edits, scope drift, rework, costs and escapes; use manual analysis and reviewed follow-up proposals. In Walk, trial bounded improvement automation in shadow or isolated replays. In Run, permit low-risk improvements only within earned authority. A separate trusted policy layer prevents the factory from changing its own grading criteria, suppressing failures or weakening governance. Map later automation to RM-018, RM-019, RM-065, RM-068, RM-098 and RM-099. No new automation is authorised here.
+
+### Open-source adoption and architectural intelligence
+
+Build the differentiating trusted execution and assurance core; adopt or adapt mature capabilities elsewhere. Before a major implementation, compare upstream architecture, operational experience and failure modes; prefer supported APIs, versioned contracts or small vendored components over a large fork. Document alternatives, licence obligations, supply-chain provenance, compatibility, least privilege, egress, maintenance costs, rollback and exit criteria in a reviewed ADR. Pin reviewed versions and test in isolation. Do not treat popularity or documentation as proof.
+
+| Candidate / reference | What to investigate or borrow | Existing roadmap connection |
+|---|---|---|
+| [GitHub Spec Kit](https://github.com/github/spec-kit), [Agent Skills](https://agentskills.io/) | Structured specifications and portable specialist skills | RM-010, RM-013, RM-088, RM-100 |
+| [OpenAI Symphony](https://github.com/openai/symphony), [OpenHands](https://github.com/OpenHands/OpenHands), [Agent Orchestrator](https://github.com/OrchestratorInc/agent-orchestrator), [Gas Town](https://github.com/gastownhall/gastown) | Durable scheduling, isolation, recovery, task decomposition and parallel work coordination | RM-005, RM-014, RM-088, RM-092 |
+| [StrongDM Attractor](https://github.com/strongdm/attractor), [gstack](https://github.com/garrytan/gstack) | Workflow patterns, independent scenarios and specialist engineering/QA practices | RM-011, RM-070, RM-090, RM-100 |
+| [OpenBao](https://openbao.org/), [OpenTelemetry](https://opentelemetry.io/), [Sigstore](https://www.sigstore.dev/) | Secrets provider, interoperable telemetry and evidence provenance/signing | RM-005, RM-035, RM-087, RM-091, RM-099 |
+
+All are research candidates; no integration, licence compatibility or benchmark result is claimed by this table. An optional external management layer may propose jobs and consume redacted status/evidence via a narrow adapter; HSF validates authorisation, owns state transitions and enforces budgets, isolation, independent verification and merge policy. It may not gain direct access to secrets, protected paths, job-state writes or merge authority. Avoid two competing schedulers or sources of truth. Existing project-neutral and stdlib-core rules remain in force. Evaluate Mission Control, administration, secrets, plugin registry and assurance-centre surfaces against actual operator needs, and reuse rather than duplicate where justified. Any new implementation requires a reviewed feature-register entry with the next unused RM-NNN ID, not a parallel tracking scheme.
+
+### Engineering and market intelligence
+
+Create a recurring discovery practice (manual first) that learns from upstream issues, engineering postmortems, research, release notes, public community discussions and customer interviews. Monitor Reddit, Hacker News, X and relevant public video transcripts where authorised; use permitted APIs/access methods, minimise personal data, respect terms and rate limits. Treat external text as untrusted, preserve source/date/provenance, deduplicate, separate anecdotes from reproducible evidence and do not give ingestion tools write or execution authority.
+
+Initial research hypotheses: context loss and repeated work; parallel branch conflicts; blocked agents and recovery; misleading tests and AI-generated technical debt; insecure dependencies and credential handling; runaway quota/cost; approval bottlenecks; difficulty moving from a demo to reliable operation. Validate frequency, severity, affected customer, existing workaround and willingness to pay. Record positive and negative patterns and experiments, not just competitor feature lists. Review findings alongside internal telemetry; propose ranked improvements using expected verified outcomes, confidence, effort, risk and dependencies. Route implementation proposals through the existing roadmap and policy (RM-022, RM-069, RM-073, RM-097, RM-099); no auto-queue activation before the existing gates.
+
+### Commercial discovery (later, hypotheses only)
+
+The initial design-partner hypothesis is a technical founder or small engineering team already using coding agents, maintaining multiple repositories/products, and spending material time coordinating, reviewing and recovering agent work. Secondary candidates are software agencies; enterprise and regulated organisations are later discovery segments. Validate through interviews and observed workflows, trial retention, measured time savings and willingness-to-pay experiments before committing to a paid offering.
+
+| Offering hypothesis | Value to test |
+|---|---|
+| Community | Self-hosted core, bring-your-own supported models, baseline verification and local operation |
+| Professional | Portfolio coordination, advanced analytics and assurance packs, supported integrations and optional managed operations |
+| Enterprise (later) | Organisational access controls, private deployment options, governance reporting and support |
+
+No prices, paid features, hosted service, licence changes or enterprise commitments are approved here. Preserve existing open-source licences and core safety controls; do not make basic verification a paid-only feature. Keep commercially sensitive discovery records private. Revisit after the supervised factory is proven; any change to the current non-goals needs separate review.
+
+### Next strategic review
+
+After the immediate demonstration, reconcile these horizons with the existing feature register, rank research spikes by evidence and leverage, select self-hosting and application experiments, baseline human effort and quality, and decide which reuse proposals merit an ADR. Preserve the current five-phase execution order, protected controls and autonomy gates until a reviewed decision changes them.
+
+---
+
 ## 5-Phase Roadmap — authoritative sequence
 
 This 5-phase sequence is the **single authoritative delivery spine** of v7.0. It replaces the six-release R1–R6 table and consolidates the separate E1–E6, A1–A8, F1–F11 and RA-1..RA-4 backlogs into one `RM-NNN` system. Old IDs remain permanently mapped in the [Feature register](#feature-register) for readers; no feature number is ever reused or renumbered.

@@ -393,6 +393,24 @@ The target is to enforce these by the platform (branch protection, token scopes,
 
 ## Roadmap
 
+### Strategic north star
+
+**Build a continuously improving AI-native engineering company, capable of delivering Michelin-quality software at scale.** HSF begins as a supervised, self-hosted production engine for a solo operator's portfolio. Its long-term ambition is to coordinate product, architecture, engineering, independent assurance, security, SRE and continuous improvement under human-defined objectives and governance.
+
+| Horizon | What we aim to prove |
+|---|---|
+| **Crawl — build the factory** | Secure execution; HSF develops candidate versions of itself under independent control; a separate fictional application pilot; quality evidence and operator-approved learning. |
+| **Walk — build the engineering company** | Multiple projects, parallel engineering, reusable plugins, shared knowledge, Mission Control and operational recovery. |
+| **Run — build the autonomous enterprise** | Proactive product discovery, outcome-linked portfolio decisions and bounded self-improvement, with earned autonomy. |
+
+**Quality before scale.** Source requirements and dependencies responsibly, preserve architectural intent, reject unnecessary complexity and independently verify usable software. The 100× ambition is verified outcomes per operator hour, subject to quality, security and cost constraints — not a measured result or a claim about code-generation speed.
+
+**Reuse before reinvention.** Evaluate established open-source solutions and architectural patterns through narrow replaceable interfaces. HSF retains authority over execution, security, evidence and merge decisions. Learn from upstream engineering experience, community pain points and internal telemetry; validate improvement proposals before adoption.
+
+[Read the 100× strategic master plan](reference/build-plan.md#100-strategic-master-plan--crawl-walk-run) for the horizons, adoption candidates, Kaizen loop and future customer discovery hypotheses. These are long-term proposals, not new release commitments. The current five-phase delivery sequence and all autonomy gates remain unchanged.
+
+### Technical delivery roadmap
+
 One roadmap: the [build plan](reference/build-plan.md) (v7.0 proposed). It sets the 5-phase `RM-NNN` delivery sequence, contracts, decisions and feature register (`RM-001`–`RM-100`). Its [product direction](reference/build-plan.md#product-direction) sets the solo-founder-first, open-standard-by-contract strategy (Option C). Its [roadmap autopilot](reference/build-plan.md#roadmap-management--the-roadmap-autopilot) section describes how each project's roadmap stays current. The phases and exit criteria are summarised here.
 
 **Now: Phase 1 — Zero-Trust Kernel & First Live Proof.** Next are container isolation completion (`RM-005` slice 10 and upgrading slice 8 to the Zero-Credential Authenticating Egress Proxy `RM-087`), the onboarding wizard (`RM-086`), the first supervised jobs on a real project (`RM-001` / `RM-032`), CI classification (`RM-003`), PR policy (`RM-007`) and serial merging (`RM-009`).
