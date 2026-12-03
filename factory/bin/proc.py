@@ -80,9 +80,9 @@ def mcp_grant(name, entry, record):
     allowed = entry.get("tools")
     if allowed is None and record is None:
         return [f"mcp__{name}"], []
-    allowed = record["baseline"] if allowed is None else allowed
-    record = record or {"baseline": [], "seen": []}  # quarantined: added after the baseline, and not listed
-    return [f"mcp__{name}__{t}" for t in allowed], sorted(set(record["seen"]) - set(record["baseline"]) - set(allowed))
+    record = record or {}  # a key missing from a hand-edited record counts as empty
+    allowed = record.get("baseline", []) if allowed is None else allowed  # quarantined: added after the baseline, and not listed
+    return [f"mcp__{name}__{t}" for t in allowed], sorted(set(record.get("seen", [])) - set(record.get("baseline", [])) - set(allowed))
 
 
 def pr_rules_problem(pr):
