@@ -534,6 +534,29 @@ def test_no_dev_server_without_config():
             job.CONFIG["dev_server"] = saved
 
 
+def test_cleanup_stops_builder_port_without_dev_server():  # the builder's AGENTS.md server is not config dev_server
+    j = {"id": "987-builderport", "worktree": str(TMP / "wt" / "987-builderport"), "branch": "factory/987-builderport"}
+    port = job.port(j, 0)
+    assert not proc.listening(port), f"something already listens on {port}"
+    saved = job.CONFIG.pop("dev_server", None)
+    server = subprocess.Popen([sys.executable, "-m", "http.server", str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    job.run = lambda cmd, cwd=None, check=True: subprocess.CompletedProcess(cmd, 0, "", "")  # no real git
+    try:
+        for _ in range(50):
+            if proc.listening(port):
+                break
+            time.sleep(0.2)
+        assert proc.listening(port), "the stand-in builder server did not start"
+        job.remove_worktree(j)
+        time.sleep(2)
+        assert not proc.listening(port), "the builder's server still listens after remove_worktree"
+    finally:
+        job.run = REAL_RUN
+        server.kill()
+        if saved is not None:
+            job.CONFIG["dev_server"] = saved
+
+
 if __name__ == "__main__":
     if not proc.WINDOWS:
         sys.exit("These checks are for the Windows patches; run them on Windows.")
