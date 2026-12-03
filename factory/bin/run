@@ -84,6 +84,8 @@ DAILY_BUDGET = CONFIG.get("daily_budget_usd")  # None: no daily cap
 DONE = {"merged", "rejected", "needs-info", "needs-human"}
 TOKENS = {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN"}
 DOCKER = proc.runner() == "docker"  # an unsupported runner refuses the whole run here, before any job moves
+# The policy this run works under, recorded first when either config.json changed; every job command inherits it.
+POLICY = os.environ["FACTORY_POLICY"] = proc.record_policy(os.environ["FACTORY_HOME"], os.environ["FACTORY_PROJECT"])
 if LIMITS := proc.containers_problem(os.environ["FACTORY_HOME"], CONFIG):  # and so does a project outside a central limit
     sys.exit(f"factory: {LIMITS} ({LAYOUT['config']}); this run does not start")
 CONTAINERS = proc.containers(proc.central_config(), CONFIG)[0]  # valid: checked just above
@@ -307,7 +309,8 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
             cost = result.get("total_cost_usd")
             row = {"agent": agent, "model": m, "mcp": sorted(servers), "round": j["round"], "ok": how == "ok",
                    "how": how, "cost_usd": STAGE_BUDGET if cost is None else cost,
-                   "session": result.get("session_id"), "seconds": int(time.monotonic() - start), "day": today()}
+                   "session": result.get("session_id"), "seconds": int(time.monotonic() - start), "day": today(),
+                   "policy": POLICY}
             if cost is None:
                 row["estimated"] = True
             with USAGE_LOCK, (d / "usage.jsonl").open("a") as f:

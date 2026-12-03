@@ -174,3 +174,13 @@ The template has no such key. When it is present, a job that reaches needs-human
 An invalid block, or an unknown key in it, refuses every run and onboarding, naming the setting as `central containers.<key>`. The launcher reads both files at every request, so a lowered limit applies to the next job container, and passes `--cpus`, `--memory`, `--memory-swap` and `--pids-limit` to every one. Nothing in the factory raises a limit.
 
 The proxy's job allowlist still comes from the files in `deploy/allow`: `hosts` is checked, but a project's chosen hosts do not yet reach the proxy.
+
+## Central run limits
+
+The central `config.json` may also cap a project's numeric run limits, at its top level: `job_budget_usd`, `daily_budget_usd`, `stage_budget_usd`, `stage_max_turns`, `stage_timeout_minutes`, `stage_command_timeout_minutes`, `stage_stall_minutes`, `quota_5h_pct` and `quota_7d_pct`. Lower is tighter. A project must then set that key to a positive number at or below the central value; a higher, missing or non-numeric value refuses onboarding and every run, naming the setting (`proc.run_limits_problem`, the same check as the container limits). A key the centre leaves out is the project's own choice.
+
+## Policy revisions
+
+At the start of every run, `factory/bin/run` hashes the central `config.json` and the project's (sha256 of the JSON, whatever its key order or whitespace) and, when either differs from its last recorded revision, appends one row to `$FACTORY_HOME/policy-revisions.jsonl`: `rev`, `time`, `file` (relative to the factory home), `hash`, the `changed` top-level keys, and the content `before` and `after`. It records before the limits check, so a refused policy is on record too. Rows are appended, never rewritten. The run's policy id, `<central hash>.<project hash>` with 12 characters of each, is written as `policy` on every stage's `usage.jsonl` row and every `events.jsonl` row, so a job's evidence shows which policy it ran under.
+
+`factory config history` lists the revisions. `factory config rollback <rev>` is the operator's undo: it writes revision `<rev>`'s content back to its file and records that as a new revision with `rollback` set to `<rev>`; a hand edit no run has recorded yet is recorded first. The factory itself only records and refuses: only the operator edits either file.

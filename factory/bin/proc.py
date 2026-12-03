@@ -5,6 +5,9 @@
   bash()                  the bash to run checks.sh and setup.sh with
   runner()                how stages, checks and setup run: `runner` in <home>/config.json, "local" or "docker"
   containers(...)         a project's job container image, hosts, limits and test services, within the central block
+  run_limits_problem(...) a project's budget, time or turn limit that is looser than the central one, named
+  record_policy(...)      record a change to the central or project config.json as a policy revision; the policy id
+  rollback_policy(...)    write an old policy revision back to its file, recorded as a new revision
   run_hosts(...)          docker mode: the names a run reaches on its private network, its test services and dev server
   no_proxy(...)           the NO_PROXY value of a job container that reaches those names
   port(...)               a job's port: offset 0 for the builder, 1 for the reviewers' dev server
@@ -29,6 +32,7 @@ As a script: `python factory/bin/proc.py stop-port <port>`, for agents stopping 
 Hanging up, by killing this process, kills the container.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -39,6 +43,7 @@ import struct
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 WINDOWS = sys.platform == "win32"
@@ -190,6 +195,12 @@ SERVICE_NAME = re.compile(r"[a-z]([a-z0-9-]{0,61}[a-z0-9])?")
 RESERVED_NAMES = {DEV_SERVER, "localhost", "egress", "egress-jobs", MODEL_HOST, "launcher", "control"}
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 LOCAL_HOSTS = "localhost,127.0.0.1,::1"  # NO_PROXY of every job container, before the names on its private network
+# The numeric limits of a project's config.json that the central configuration may cap: lower is tighter. A project
+# must set each one the centre sets, at or below it (run_limits_problem).
+RUN_LIMITS = ("job_budget_usd", "daily_budget_usd", "stage_budget_usd", "stage_max_turns", "stage_timeout_minutes",
+              "stage_command_timeout_minutes", "stage_stall_minutes", "quota_5h_pct", "quota_7d_pct")
+# In the factory home: one row per change to the central or a project's config.json, appended and never rewritten.
+POLICY_REVISIONS = "policy-revisions.jsonl"
 
 
 def json_object(path):
@@ -348,12 +359,90 @@ def port(config, job_id, offset):
     return config["ports"]["base"] + config["ports"]["step"] * int(job_id[:3]) + offset
 
 
+def run_limits_problem(central, project):
+    """Why a project's config.json is looser than a RUN_LIMITS value the central configuration sets, naming the
+    setting, or None. A project must set each limit the centre sets, at or below it: the rule containers() applies to
+    the container limits. A limit the centre leaves out is the project's own choice."""
+    for key in RUN_LIMITS:
+        if key not in central:
+            continue
+        most, mine = central[key], project.get(key)
+        if not _limit(most, "cpus"):  # "cpus": any positive number
+            return f"central {key}: give it as a positive number"
+        if key not in project:
+            return f"{key}: not set; set it at or below the central limit of {most}"
+        if not _limit(mine, "cpus"):
+            return f"{key}: give it as a positive number, at or below the central limit of {most}"
+        if mine > most:
+            return f"{key}: {mine} is above the central limit of {most}"
+    return None
+
+
 def containers_problem(home, project):
-    """Why a project's config.json is outside the central container limits in <home>/config.json, or None."""
+    """Why a project's config.json is outside a central limit in <home>/config.json, a container limit or a run
+    limit (run_limits_problem), or None."""
     try:
-        return containers(central_config(home), project)[1]
+        central = central_config(home)
+        return containers(central, project)[1] or run_limits_problem(central, project)
     except ValueError as e:
         return str(e)
+
+
+def policy_hash(data):
+    """The sha256 of a config object, whatever its key order and whitespace."""
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def policy_revisions(home):
+    """Every row of <home>/policy-revisions.jsonl, oldest first."""
+    path = Path(home) / POLICY_REVISIONS
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _revise(home, file, after, **extra):
+    """Append a revision row for file (relative to home), whose content is now after, unless its last row has the
+    same hash and this is no rollback. A row has rev, time, file, hash, the changed top-level keys, and the content
+    before and after. Returns the hash."""
+    digest = policy_hash(after)
+    with (Path(home) / "policy-revisions.lock").open("w") as held:  # two runs can start at once
+        lock(held)
+        rows = policy_revisions(home)
+        last = next((r for r in reversed(rows) if r["file"] == file), None)
+        if last and last["hash"] == digest and not extra:
+            return digest
+        before = last["after"] if last else None
+        changed = sorted(k for k in {*(before or {}), *after} if (before or {}).get(k, ...) != after.get(k, ...))
+        row = {"rev": len(rows) + 1, "time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "file": file,
+               "hash": digest, "changed": changed, "before": before, "after": after, **extra}
+        with (Path(home) / POLICY_REVISIONS).open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row) + "\n")
+    return digest
+
+
+def record_policy(home, project):
+    """Record the central config.json and the project's as policy revisions when either changed since its last row.
+    Returns the policy id, "<central>.<project>" with the first 12 characters of each hash, which a job's rows carry.
+    Reads and appends only: the factory never edits either file. Raises ValueError for a file that is not a JSON
+    object."""
+    files = ("config.json", f"projects/{project}/config.json")
+    return ".".join(_revise(home, f, json_object(Path(home) / f))[:12] for f in files)
+
+
+def rollback_policy(home, rev):
+    """The operator's rollback: write revision rev's content back to its file and record that as a new revision with
+    `rollback` set to rev, so history is never rewritten. A change made by hand since the file's last row is recorded
+    first. Returns the file and its new hash. Raises ValueError when there is no such revision."""
+    row = next((r for r in policy_revisions(home) if r["rev"] == rev), None)
+    if row is None:
+        raise ValueError(f"no policy revision {rev} in {Path(home) / POLICY_REVISIONS}")
+    path = Path(home) / row["file"]
+    _revise(home, row["file"], json_object(path))
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(row["after"], indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+    return row["file"], _revise(home, row["file"], row["after"], rollback=rev)
 
 
 def run_command(role, job_id, cmd, cwd, env=None, stage=None, values=None, **popen_kwargs):
