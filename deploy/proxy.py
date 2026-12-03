@@ -16,14 +16,19 @@
   injects Authorization: Bearer $CLAUDE_CODE_OAUTH_TOKEN, and forwards over TLS
   to $MODEL_UPSTREAM_HOST (default api.anthropic.com) after refusing private,
   loopback and link-local addresses. Job containers never hold the real token.
+  From each response's anthropic-ratelimit- headers (only those: never the body, never a request header) it
+  writes the subscription's 5-hour and 7-day window readings to $QUOTA_FILE, which `run` reads before each stage.
 """
 
 import asyncio
 import ipaddress
+import json
+import math
 import os
 import re
 import socket
 import ssl
+from datetime import datetime, timezone
 from pathlib import Path
 
 ALLOW = Path(os.environ.get("ALLOW_DIR", "/allow"))
@@ -39,6 +44,9 @@ MODEL_ALLOW_PRIVATE = os.environ.get("MODEL_ALLOW_PRIVATE", "0") == "1"
 MODEL_TOKEN = None  # tests may override; production reads CLAUDE_CODE_OAUTH_TOKEN from the environment
 MODEL_PATHS = frozenset({"/v1/messages", "/v1/messages/count_tokens"})
 HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+QUOTA_FILE = Path(os.environ.get("QUOTA_FILE", "/run/quota/quota.json"))  # the quota volume, read-only in control
+QUOTA_HEADER = re.compile(rb"anthropic-ratelimit-unified-(5h|7d)-(utilization|status|reset)")
+QUOTA_NAMES = set()  # the rate-limit header names seen, logged once each so the operator can check them
 STRIP_HEADERS = frozenset({
     "host", "authorization", "x-api-key", "connection", "proxy-connection",
     "keep-alive", "upgrade", "te", "trailer", "expect", "proxy-authorization",
@@ -184,10 +192,54 @@ async def forward_chunked(reader, upstream):
         await upstream.drain()
 
 
+def record_quota(header_lines):
+    """Write quota.json from a response's anthropic-ratelimit- headers: each window's utilization, status and
+    reset_at, and observed_at. A response without them leaves the last reading in place."""
+    seen = {}
+    for line in header_lines:
+        name, _, value = line.partition(b":")
+        name, value = name.strip().lower(), value.strip().decode("latin1")
+        if not name.startswith(b"anthropic-ratelimit-"):
+            continue
+        if name not in QUOTA_NAMES:  # names only, never values
+            QUOTA_NAMES.add(name)
+            print(f"QUOTA_HEADER {name.decode('ascii', 'replace')[:100]}", flush=True)
+        if not (m := QUOTA_HEADER.fullmatch(name)):
+            continue
+        window, field = m.group(1).decode(), m.group(2).decode()
+        try:
+            if field == "utilization" and math.isfinite(number := float(value)):
+                seen.setdefault(window, {})["utilization"] = number
+            elif field == "reset":
+                at = datetime.fromtimestamp(int(value), timezone.utc)
+                seen.setdefault(window, {})["reset_at"] = at.strftime("%Y-%m-%dT%H:%M:%SZ")
+            elif field == "status" and re.fullmatch(r"[a-z_]{1,32}", value):
+                seen.setdefault(window, {})["status"] = value
+        except (ValueError, OverflowError, OSError):
+            continue
+    if not seen:
+        return
+    try:
+        reading = json.loads(QUOTA_FILE.read_text(encoding="utf-8"))
+        reading = reading if isinstance(reading, dict) else {}
+    except (OSError, ValueError):
+        reading = {}
+    for window, fields in seen.items():
+        reading[window] = {**(reading.get(window) if isinstance(reading.get(window), dict) else {}), **fields}
+    reading["observed_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    tmp = QUOTA_FILE.with_name(f".{QUOTA_FILE.name}.tmp")  # same folder, then a rename: readers never see half a file
+    try:
+        tmp.write_text(json.dumps(reading), encoding="utf-8")
+        os.replace(tmp, QUOTA_FILE)
+    except OSError as e:
+        print(f"FAIL_QUOTA {e}", flush=True)
+
+
 async def forward_response(up_reader, writer):
     """Forward response status, headers (forcing Connection: close), and stream body byte-for-byte."""
     head = await asyncio.wait_for(up_reader.readuntil(b"\r\n\r\n"), 300)
     lines = head[:-4].split(b"\r\n")
+    record_quota(lines[1:])
     out = [lines[0]]
     for line in lines[1:]:
         if line.split(b":", 1)[0].strip().lower() in (b"connection", b"keep-alive"):

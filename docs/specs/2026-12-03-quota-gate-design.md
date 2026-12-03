@@ -1,6 +1,6 @@
 # Subscription quota gate and failure class — design
 
-**Status:** approved by the operator, 2026-12-03. Nothing here is built.
+**Status:** approved by the operator, 2026-12-03. Built in the RM-101 PR; the manual header check (below) is not done yet.
 **Build plan:** R1.4 (limits and cancellation) and R1.7 (run reports). The idea of reading the subscription's usage windows comes from a review of an open-source agent control plane; the passive approach below is HSF's own.
 **Scope:** the factory stops starting stages when the Claude subscription's 5-hour or 7-day window is nearly used, and waits for the reset. Each stage's usage row records why the stage ended. Nothing else changes.
 

@@ -126,7 +126,16 @@ def test_each_proxy_serves_its_own_list():
         assert SERVICES[name]["command"] == ["python", "/opt/factory/deploy/proxy.py"], SERVICES[name]
         assert volumes(SERVICES[name]) == ["./allow:/allow:ro"], volumes(SERVICES[name])
     assert SERVICES["egress-model"]["command"] == ["python", "/opt/factory/deploy/proxy.py"], SERVICES["egress-model"]
-    assert not volumes(SERVICES["egress-model"]), "egress-model needs no volume mount"
+    assert volumes(SERVICES["egress-model"]) == ["quota:/run/quota"], "egress-model mounts only the quota volume"
+
+
+def test_the_quota_volume_is_written_by_egress_model_and_read_only_in_control():
+    # A job container that could write quota.json could fake a low reading and keep itself running.
+    assert "quota" in COMPOSE["volumes"], COMPOSE["volumes"]
+    mounts = {name: [v for v in volumes(SERVICES[name]) if v.split(":")[0] == "quota"] for name in SERVICES}
+    assert mounts == {"control": ["quota:/run/quota:ro"], "egress-model": ["quota:/run/quota"],
+                      "launcher": [], "egress": [], "egress-jobs": []}, mounts
+    assert "egress-model" in SERVICES["control"].get("depends_on", []), "the writer fills the new volume first"
 
 
 if __name__ == "__main__":
