@@ -171,6 +171,8 @@ The template has no such key. When it is present, a job that reaches needs-human
 | `cpus`, `memory_mb`, `pids` | The most one job container may use: CPUs, megabytes of memory (and of memory plus swap) and processes | `2`, `4096`, `512` |
 | `service_images` | The images a project's test services may run, each named in full | `[]` |
 
+Two more central keys set the subscription quota gate: `quota_5h_pct` and `quota_7d_pct`, each `95` by default. `factory/bin/run` starts no stage while the 5-hour or 7-day window is at or above that share and its reset is still ahead. A project's `config.json` may set either key lower, never higher: a higher value, or one that is not a number from 1 to 100, refuses every run, naming the key.
+
 An invalid block, or an unknown key in it, refuses every run and onboarding, naming the setting as `central containers.<key>`. The launcher reads both files at every request, so a lowered limit applies to the next job container, and passes `--cpus`, `--memory`, `--memory-swap` and `--pids-limit` to every one. Nothing in the factory raises a limit.
 
 The proxy's job allowlist still comes from the files in `deploy/allow`: `hosts` is checked, but a project's chosen hosts do not yet reach the proxy.
