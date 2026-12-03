@@ -117,6 +117,11 @@ def test_rollback_writes_an_old_revision_back_as_a_new_one_and_keeps_history():
     assert code != 0 and "no policy revision 99" in out and len(rows()) == 5, out
     code, out = factory("config", "rollback", "x")
     assert code != 0 and len(rows()) == 5, out
+    # A row naming any other file, here outside the home, is refused and nothing is written.
+    with LOG.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({**now[4], "rev": 6, "file": "../x"}) + "\n")
+    code, out = factory("config", "rollback", "6")
+    assert code != 0 and "'../x', not config.json" in out and len(rows()) == 6 and not (HOME.parent / "x").exists(), out
 
 
 def test_a_jobs_events_carry_the_policy_id_it_ran_under():
@@ -137,10 +142,10 @@ def test_a_jobs_events_carry_the_policy_id_it_ran_under():
     subprocess.run([sys.executable, "-X", "utf8", "-c", code, str(BIN / "job")], env=env, check=True)
     expected = f"{proc.policy_hash(central)[:12]}.{proc.policy_hash(conf_data)[:12]}"
     row = json.loads((jobs / "events.jsonl").read_text().splitlines()[-1])
-    assert row["policy"] == expected and row["to"] == "build", (row, expected)
+    assert row["policy_id"] == expected and row["to"] == "build", (row, expected)
     # run sets it for every usage row from its single startup snapshot.
     assert 'POLICY = os.environ["FACTORY_POLICY"] = proc.record_policy(' in (BIN / "run").read_text(encoding="utf-8")
-    assert '"policy": POLICY' in (BIN / "run").read_text(encoding="utf-8")
+    assert '"policy_id": POLICY' in (BIN / "run").read_text(encoding="utf-8")
 
 
 def test_central_job_budget_ceiling_constrains_existing_jobs():

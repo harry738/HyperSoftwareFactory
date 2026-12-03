@@ -409,7 +409,7 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
             row = {"agent": agent, "model": m, "mcp": sorted(servers), "round": j["round"], "ok": how == "ok",
                    "how": how, "class": failure_class(how, result, tail), "cost_usd": STAGE_BUDGET if cost is None else cost,
                    "session": result.get("session_id"), "seconds": int(time.monotonic() - start), "day": today(),
-                   "policy": POLICY}
+                   "policy_id": POLICY}
             if cost is None:
                 row["estimated"] = True
             with USAGE_LOCK, (d / "usage.jsonl").open("a") as f:
