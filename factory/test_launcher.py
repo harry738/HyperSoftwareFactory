@@ -231,7 +231,14 @@ def test_the_git_runs_get_the_clone_their_folders_and_no_cache_or_session():
         "/out": ("project-alpha/runs/007-add-a-page/sync/out", False),
         "/job": ("project-alpha/runs/007-add-a-page/sync/in", True),
     }
+    head = request(role="head", command=proc.git_command("head", "007-add-a-page"), env={})
+    assert mounts(launcher.docker_args(head)[0]) == {
+        "/work": ("project-alpha/worktrees/007-add-a-page", True),
+        "/out": ("project-alpha/runs/007-add-a-page/head/out", False),
+        "/job": ("project-alpha/runs/007-add-a-page/head/in", True),
+    }
     assert proc.git_command("bundle", "007-add-a-page")[-1] == "refs/heads/factory/007-add-a-page"
+    assert proc.git_command("head", "007-add-a-page")[-1] == "refs/heads/factory/007-add-a-page"
 
 
 def test_a_git_run_runs_only_its_own_fixed_command():
@@ -242,13 +249,20 @@ def test_a_git_run_runs_only_its_own_fixed_command():
                     proc.git_command("bundle", "008-other"), proc.git_command("sync", "007-add-a-page", "main")):
         assert refused(git_request("bundle", command)), command
     assert refused(git_request("bundle", fixed)) is None
+    fixed_head = proc.git_command("head", "007-add-a-page")
+    for command in (["sh", "-c", "cat /work/.git/config"], fixed_head[:-1] + ["refs/heads/main"],
+                    proc.git_command("head", "008-other"), fixed):
+        assert refused(git_request("head", command)), command
+    assert refused(git_request("head", fixed_head)) is None
     for base, merge in (("main", ""), ("main", "yes"), ("release/2.0", "")):
         assert refused(git_request("sync", proc.git_command("sync", "007-add-a-page", base, merge))) is None, base
     for base, merge in (("main", "no"), ("../x", ""), ("a..b", ""), ("-x", ""), ("", ""), ("main;rm", "")):
         assert refused(git_request("sync", proc.git_command("sync", "007-add-a-page", base, merge))), (base, merge)
     assert refused(git_request("sync", ["sh", "-c", "git push", "sync", "main", ""]))
     assert refused(request(role="bundle", command=fixed, env={"CLAUDE_CODE_OAUTH_TOKEN": "x"})), "no model login"
+    assert refused(request(role="head", command=fixed_head, env={"CLAUDE_CODE_OAUTH_TOKEN": "x"})), "no model login"
     assert proc.launch_request("bundle", "001-x", fixed)["env"] == {}
+    assert proc.launch_request("head", "001-x", fixed_head)["env"] == {}
 
 
 def test_package_caches_are_never_shared_between_projects():

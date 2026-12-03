@@ -653,6 +653,23 @@ def sync_clone(job, merge=False):
     return p.returncode, said
 
 
+def clone_head(job):
+    """docker mode: read the job clone's current head commit through the isolated launcher (role head), never running
+    git in the job's clone from control. Fails closed (raises Refused) if unreadable or HEAD does not match the job's
+    branch."""
+    _, out = proc.git_run("head", job["id"])
+    p = proc.run_command("git", job["id"], proc.git_command("head", job["id"]), REPO, stage="head",
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    said = p.communicate()[0].strip()
+    if p.returncode != 0:
+        raise Refused(f"could not read {job['id']}'s clone head (exit {p.returncode}): {said[-500:]}")
+    data = proc.read_output(out, "head", 128)
+    commit = data.decode("utf-8", "replace").strip() if data is not None else ""
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
+        raise Refused(f"could not read {job['id']}'s clone head: missing or invalid commit SHA")
+    return commit
+
+
 def merged_faithfully(reviewed, base, got):
     """docker mode: whether `got`, the commit the job's clone made by merging `base` into `reviewed`, is that merge
     and nothing else. The clone's hooks, config and merge drivers are the agent's, so its merge is checked here, in
@@ -1408,8 +1425,28 @@ def cmd_retry(job, given=None):
     sees what would be retried, then approves exactly that: if the job moved in between, the approval is refused."""
     if job["stage"] != "needs-human" or not job.get("stopped_in"):
         die(f"{job['id']} wasn't stopped by a limit; give feedback or merge its PR")
-    here = DOCKER or Path(job["worktree"]).is_dir()  # a job stopped in intake has no working copy yet
-    tip = git(job, "rev-parse", "--verify", "-q", head(job), check=False).stdout.strip() if here else ""
+    wt = Path(job["worktree"])
+    if DOCKER:
+        if wt.is_symlink():
+            die(f"{job['id']}'s clone path is a link; cannot read its head")
+        try:
+            if wt.exists() and not wt.is_dir():
+                die(f"{job['id']}'s clone path is not a folder; cannot read its head")
+            has_clone = wt.is_dir() and any(wt.iterdir())
+        except OSError as e:
+            die(f"cannot inspect {job['id']}'s clone: {e}")
+        if has_clone:
+            try:
+                tip = clone_head(job)
+            except Refused as e:
+                die(str(e))
+        elif job["stopped_in"] == "intake":
+            tip = ""  # a job stopped in intake before its clone existed has no working copy yet
+        else:
+            die(f"{job['id']}'s clone is missing; cannot read its head")
+    else:
+        here = wt.is_dir()  # a job stopped in intake has no working copy yet
+        tip = git(job, "rev-parse", "--verify", "-q", head(job), check=False).stdout.strip() if here else ""
     shown = {"stopped_in": job["stopped_in"], "round": job["round"], "pr": job["pr"], "head": tip or None,
              "cost_usd": job.get("cost_usd")}
     said = ", ".join(f"{k} {v}" for k, v in shown.items())
