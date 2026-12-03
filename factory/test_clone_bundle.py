@@ -464,9 +464,9 @@ def test_docker_retry_approval_binds_to_the_job_clones_current_head():
 
     preview = subprocess.run([sys.executable, str(BIN / "job"), "retry", j["id"]],
                              env=t.env(FACTORY_PROJECT="demo"), capture_output=True, text=True)
-    assert preview.returncode == 1 and "approve exactly this" in preview.stderr, preview.stdout + preview.stderr
-    assert head1 in preview.stderr and ref(j["branch"]) not in preview.stderr, preview.stderr
-    approval1 = preview.stderr.split()[-1]
+    assert preview.returncode == 0 and "approve exactly this" in preview.stdout, preview.stdout + preview.stderr
+    assert head1 in preview.stdout and ref(j["branch"]) not in preview.stdout, preview.stdout
+    approval1 = preview.stdout.split()[-1]
 
     # A subsequent commit in the stopped job clone invalidates approval1 even though the engine clone did not move.
     cgit("commit", "-q", "--allow-empty", "-m", "unimported builder commit 2")
@@ -483,15 +483,15 @@ def test_docker_retry_approval_binds_to_the_job_clones_current_head():
     cgit("checkout", "-q", "--detach", head1)
     detached = subprocess.run([sys.executable, str(BIN / "job"), "retry", j["id"]],
                               env=t.env(FACTORY_PROJECT="demo"), capture_output=True, text=True)
-    assert detached.returncode == 1 and "approve exactly this" not in detached.stderr, detached.stderr
+    assert detached.returncode == 1 and "approve exactly this" not in detached.stdout + detached.stderr, detached.stderr
     assert "could not read" in detached.stderr and t.job_for_issue(66)["stage"] == "needs-human", detached.stderr
 
     # Restore branch checkout, re-preview against head2, and retry succeeds.
     cgit("checkout", "-q", j["branch"])
     preview2 = subprocess.run([sys.executable, str(BIN / "job"), "retry", j["id"]],
                               env=t.env(FACTORY_PROJECT="demo"), capture_output=True, text=True)
-    assert preview2.returncode == 1 and head2 in preview2.stderr, preview2.stderr
-    ok = subprocess.run([sys.executable, str(BIN / "job"), "retry", j["id"], preview2.stderr.split()[-1]],
+    assert preview2.returncode == 0 and head2 in preview2.stdout, preview2.stdout
+    ok = subprocess.run([sys.executable, str(BIN / "job"), "retry", j["id"], preview2.stdout.split()[-1]],
                         env=t.env(FACTORY_PROJECT="demo"), capture_output=True, text=True)
     assert ok.returncode == 0 and "back in intake" in ok.stdout, ok.stdout + ok.stderr
     assert t.job_for_issue(66)["stage"] == "intake"

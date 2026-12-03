@@ -8,7 +8,9 @@
   factory status [<project>]                                         jobs by stage, cost and time
   factory check <project> [--json]                                   the readiness checklist again, from the clone and
                                                                      config folder; clones and writes nothing. --json
-                                                                     prints [{"id", "ok", "what", "fix", "change"}]
+                                                                     prints [{"id", "ok", "what", "fix", "change"}],
+                                                                     plus "payload" (a digest of what the fix writes)
+                                                                     on a row with a change
   factory setup <project> [--fix <id> [--approve <hash>]]            the onboarding wizard: for each row the checklist
                                                                      can fix, explain it, show the change and ask y/N.
                                                                      --fix makes one row's change without asking;

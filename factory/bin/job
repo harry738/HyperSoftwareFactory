@@ -1450,9 +1450,10 @@ def cmd_retry(job, given=None):
     shown = {"stopped_in": job["stopped_in"], "round": job["round"], "pr": job["pr"], "head": tip or None,
              "cost_usd": job.get("cost_usd")}
     said = ", ".join(f"{k} {v}" for k, v in shown.items())
-    if given is None:
-        die(f"{job['id']}: {said}.\nTo put it back in {job['stopped_in']} with a fresh budget, approve exactly this:\n"
-            f"  job retry {job['id']} {proc.approval('retry', job['id'], shown)}")
+    if given is None:  # a preview, not a failure
+        print(f"{job['id']}: {said}.\nTo put it back in {job['stopped_in']} with a fresh budget, approve exactly this:\n"
+              f"  job retry {job['id']} {proc.approval('retry', job['id'], shown)}")
+        return
     if not proc.approved(JOBS, "retry", job["id"], shown, given):
         die(f"{job['id']} is not what approval {given} was for (now: {said}); run `job retry {job['id']}` again")
     require_slot(job["id"])
