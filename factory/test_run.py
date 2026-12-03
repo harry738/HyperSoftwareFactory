@@ -1898,17 +1898,22 @@ def test_a_429_limit_with_room_in_both_windows_moves_down_the_ladder():
 
 def test_a_429_limit_with_only_a_reading_from_before_the_stage_holds_the_job():
     label(85)  # no new reading came with the 429: the one on disk says nothing about the window that cut the stage
+    config(stage_budget_usd=0.01)  # a stage with no cost is charged its stage budget: keep today's under the daily budget
     says = 'API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"You have hit your Fable limit"}}'
     res = factory("run", "demo", FAKE_UNAVAILABLE="fable", FAKE_UNAVAILABLE_SAYS=says, QUOTA_FILE=quota_file(0.5, 3600))
     assert res.returncode == 0 and "usage limit" in res.stdout and "not available" not in res.stdout, res.stdout + res.stderr
     rows = [json.loads(line) for line in (JOBS / job_for_issue(85)["id"] / "usage.jsonl").read_text().splitlines()]
     assert [r["class"] for r in rows] == ["quota"] and job_for_issue(85)["stage"] == "intake", rows
+    c = config()
+    c.pop("stage_budget_usd")
+    (CONF / "config.json").write_text(json.dumps(c))
     res = factory("run", "demo")
     assert res.returncode == 0 and job_for_issue(85)["stage"] == "needs-human", res.stdout + res.stderr
 
 
 def test_holds_count_per_stage_and_per_run_not_per_row():
     label(86)
+    config(stage_budget_usd=0.01)  # a stage with no cost is charged its stage budget: keep today's under the daily budget
     full = 'builder=API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"Claude AI usage limit reached"}}'
     res = factory("run", "demo", FAKE_RESULT=full)
     assert res.returncode == 0 and job_for_issue(86)["stage"] == "build", res.stdout + res.stderr
@@ -1920,13 +1925,16 @@ def test_holds_count_per_stage_and_per_run_not_per_row():
     res = factory("run", "demo", FAKE_RESULT=full)  # the builder's second hold: held again, not failed
     assert res.returncode == 0 and "usage limit" in res.stdout and "not held again" not in res.stdout, res.stdout + res.stderr
     assert json.loads(usage.read_text().splitlines()[-1])["class"] == "quota"
+    c = config()
+    c.pop("stage_budget_usd")
+    (CONF / "config.json").write_text(json.dumps(c))
     res = factory("run", "demo")
     assert res.returncode == 0 and job_for_issue(86)["stage"] == "needs-human", res.stdout + res.stderr
 
 
 def test_a_capped_429_limit_fails_the_stage_without_trying_lower_models():
     label(84)
-    config(stage_budget_usd=1)  # each cut reports no cost and is charged the stage budget: keep four inside the job's
+    config(stage_budget_usd=0.01)  # a stage with no cost is charged its stage budget: keep today's under the daily budget
     says = 'API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"You have hit your Fable limit"}}'
     for _ in range(3):  # no reading: each cut holds the job
         res = factory("run", "demo", FAKE_UNAVAILABLE="fable", FAKE_UNAVAILABLE_SAYS=says)
@@ -1942,10 +1950,14 @@ def test_a_capped_429_limit_fails_the_stage_without_trying_lower_models():
 
 def test_only_the_clis_own_reply_events_count_as_model_calls():
     label(87)  # no session and output that names "assistant": the stage made no model call the gate can see
+    config(stage_budget_usd=0.01)  # a stage with no cost is charged its stage budget: keep today's under the daily budget
     res = factory("run", "demo", FAKE_FAIL="intake", FAKE_RAW='expected "assistant" in the reply', QUOTA_FILE=quota_file(0.5, 3600))
     assert res.returncode == 1 and "intake failed" in res.stdout and "quota gate blind" not in res.stdout, res.stdout + res.stderr
     res = factory("run", "demo", FAKE_FAIL="intake", FAKE_RAW=json.dumps({"type": "assistant"}), QUOTA_FILE=quota_file(0.5, 3600))
     assert res.returncode == 1 and "quota gate blind: " in res.stdout, res.stdout + res.stderr
+    c = config()
+    c.pop("stage_budget_usd")
+    (CONF / "config.json").write_text(json.dumps(c))
     res = factory("run", "demo")
     assert res.returncode == 0 and job_for_issue(87)["stage"] == "needs-human", res.stdout + res.stderr
 
