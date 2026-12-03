@@ -20,6 +20,10 @@
                                                                      append one line to roadmap.runs.jsonl
   factory roadmap <project> view [--table]                           print ROADMAP.md, or with --table the roadmap as one
                                                                      Markdown table for a published snapshot; reads only
+  factory test-drive                                                 one job end to end in a new throwaway home, with
+                                                                     the tests' stand-ins for gh and claude: no network,
+                                                                     tokens, Docker or Claude sign-in; the home is kept.
+                                                                     Refuses when FACTORY_HOME is a factory home
 
 The factory home is $FACTORY_HOME (default ~/factory-home). It holds
 projects/<project>/ (config.json, checks.sh, an optional setup.sh) and
@@ -27,6 +31,7 @@ work/<project>/ (the clone, worktrees and jobs). It names real projects, so keep
 it out of any public repo.
 """
 
+import ast
 import json
 import os
 import re
@@ -34,6 +39,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -290,6 +296,46 @@ def loop(name, every):
     say("stop file found, stopping")
 
 
+def test_drive():
+    """One job end to end in a new temporary home: test_run.py's stand-ins for gh and claude (read from its source,
+    not run), a local bare repo as origin and one queued issue. Starts no service and writes no cron entry."""
+    real = os.environ.get("FACTORY_HOME")
+    if real and ((Path(real) / "projects").is_dir() or (Path(real) / "config.json").exists()):
+        die(f"FACTORY_HOME is {real}, a factory home: test-drive makes its own, so unset FACTORY_HOME first")
+    tmp = Path(tempfile.mkdtemp(prefix="factory-test-drive-"))
+    print(f"test-drive: throwaway home in {tmp} (kept afterwards; delete it when done)", flush=True)
+    fakes = {n.targets[0].id: ast.literal_eval(n.value) for n in ast.parse((TEMPLATES / "test_run.py").read_text(encoding="utf-8")).body
+             if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in ("FAKE_GH", "FAKE_CLAUDE")}
+    (tmp / "fake_gh.py").write_text(fakes["FAKE_GH"], encoding="utf-8")
+    (tmp / "fake_claude.py").write_text(fakes["FAKE_CLAUDE"], encoding="utf-8")
+    (tmp / "gh-state.json").write_text(json.dumps({"prs": [], "issues": [
+        {"number": 1, "title": "Add feature.txt", "body": "Please add feature.txt", "labels": ["factory"], "state": "OPEN", "comments": []}]}))
+    git = ["git", "-c", "user.email=t@example.test", "-c", "user.name=t"]
+    seed, origin = tmp / "seed", (tmp / "origin.git").as_posix()
+    for cmd in (["init", "-q", "--bare", "-b", "main", origin], ["clone", "-q", origin, str(seed)]):
+        subprocess.run(git + cmd, check=True, capture_output=True)
+    (seed / "AGENTS.md").write_text("# Demo project\n")
+    for cmd in (["add", "-A"], ["commit", "-q", "-m", "seed"], ["push", "-q", "origin", "HEAD:main"]):
+        subprocess.run(git + cmd, cwd=seed, check=True, capture_output=True)
+    py = Path(sys.executable).as_posix()
+    tokens = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY")
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith("FAKE_") and k not in tokens},
+           "PYTHONUTF8": "1", "FACTORY_HOME": str(tmp / "home"), "FACTORY_GH": f"{py} {(tmp / 'fake_gh.py').as_posix()}",
+           "FACTORY_CLAUDE": f"{py} {(tmp / 'fake_claude.py').as_posix()}"}
+    me, conf = [sys.executable, str(BIN / "factory")], tmp / "home" / "projects" / "demo"
+    conf.mkdir(parents=True)
+    (conf / "checks.sh").write_text("#!/usr/bin/env bash\ntest -f feature.txt\n")  # onboarding keeps it
+    if subprocess.call([*me, "onboard", origin, "--name", "demo"], env=env, stdin=subprocess.DEVNULL) != 0:
+        die(f"test-drive: onboarding failed; the home is in {tmp}")
+    config = json.loads((conf / "config.json").read_text())
+    config.pop("dev_server")  # the demo has no pages to review
+    (conf / "config.json").write_text(json.dumps({**config, "stage_timeout_minutes": 2, "retry_waits_seconds": [0]}, indent=2))
+    code = subprocess.call([*me, "run", "demo"], env=env, stdin=subprocess.DEVNULL)
+    print(f"\ntest-drive: {'done' if code == 0 else f'run exited {code}'}. The job is in {tmp / 'home' / 'work' / 'demo' / 'jobs'}, "
+          f"the stand-in GitHub's issues and PRs in {tmp / 'gh-state.json'}.")
+    sys.exit(code)
+
+
 def main(argv):
     if len(argv) >= 2 and argv[0] == "onboard" and (len(argv) == 2 or (len(argv) == 4 and argv[2] == "--name")):
         onboard(argv[1], argv[3] if len(argv) == 4 else None)
@@ -305,6 +351,8 @@ def main(argv):
         check(argv[1], len(argv) == 3)
     elif argv[:1] == ["roadmap"] and argv[2:] in (["check"], ["sync"], ["view"], ["view", "--table"]):
         sys.exit(in_project(argv[1], "roadmap", *argv[2:]))
+    elif argv == ["test-drive"]:
+        test_drive()
     elif argv[:1] == ["status"] and len(argv) <= 2:
         for name in argv[1:] or projects():
             print(f"== {name}", flush=True)
