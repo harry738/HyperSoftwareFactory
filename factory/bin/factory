@@ -300,7 +300,7 @@ def test_drive():
     """One job end to end in a new temporary home: test_run.py's stand-ins for gh and claude (read from its source,
     not run), a local bare repo as origin and one queued issue. Starts no service and writes no cron entry."""
     real = os.environ.get("FACTORY_HOME")
-    if real and ((Path(real) / "projects").is_dir() or (Path(real) / "config.json").exists()):
+    if real and any((Path(real) / m).exists() for m in ("projects", "config.json", "work")):
         die(f"FACTORY_HOME is {real}, a factory home: test-drive makes its own, so unset FACTORY_HOME first")
     tmp = Path(tempfile.mkdtemp(prefix="factory-test-drive-"))
     print(f"test-drive: throwaway home in {tmp} (kept afterwards; delete it when done)", flush=True)
@@ -310,13 +310,16 @@ def test_drive():
     (tmp / "fake_claude.py").write_text(fakes["FAKE_CLAUDE"], encoding="utf-8")
     (tmp / "gh-state.json").write_text(json.dumps({"prs": [], "issues": [
         {"number": 1, "title": "Add feature.txt", "body": "Please add feature.txt", "labels": ["factory"], "state": "OPEN", "comments": []}]}))
-    git = ["git", "-c", "user.email=t@example.test", "-c", "user.name=t"]
+    git = ["git", "-c", "user.email=t@example.test", "-c", "user.name=t", "-c", "commit.gpgsign=false", "-c", f"core.hooksPath={os.devnull}"]
     seed, origin = tmp / "seed", (tmp / "origin.git").as_posix()
-    for cmd in (["init", "-q", "--bare", "-b", "main", origin], ["clone", "-q", origin, str(seed)]):
-        subprocess.run(git + cmd, check=True, capture_output=True)
-    (seed / "AGENTS.md").write_text("# Demo project\n")
-    for cmd in (["add", "-A"], ["commit", "-q", "-m", "seed"], ["push", "-q", "origin", "HEAD:main"]):
-        subprocess.run(git + cmd, cwd=seed, check=True, capture_output=True)
+    try:
+        for cmd in (["init", "-q", "--bare", "-b", "main", origin], ["clone", "-q", origin, str(seed)]):
+            subprocess.run(git + cmd, check=True, capture_output=True, text=True)
+        (seed / "AGENTS.md").write_text("# Demo project\n")
+        for cmd in (["add", "-A"], ["commit", "-q", "-m", "seed"], ["push", "-q", "origin", "HEAD:main"]):
+            subprocess.run(git + cmd, cwd=seed, check=True, capture_output=True, text=True)
+    except (OSError, subprocess.CalledProcessError) as e:
+        die(f"test-drive: seeding the demo repo failed ({(getattr(e, 'stderr', None) or str(e)).strip()}); the home is in {tmp}")
     py = Path(sys.executable).as_posix()
     tokens = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY")
     env = {**{k: v for k, v in os.environ.items() if not k.startswith("FAKE_") and k not in tokens},
@@ -328,7 +331,7 @@ def test_drive():
     if subprocess.call([*me, "onboard", origin, "--name", "demo"], env=env, stdin=subprocess.DEVNULL) != 0:
         die(f"test-drive: onboarding failed; the home is in {tmp}")
     config = json.loads((conf / "config.json").read_text())
-    config.pop("dev_server")  # the demo has no pages to review
+    config.pop("dev_server", None)  # the demo has no pages to review
     (conf / "config.json").write_text(json.dumps({**config, "stage_timeout_minutes": 2, "retry_waits_seconds": [0]}, indent=2))
     code = subprocess.call([*me, "run", "demo"], env=env, stdin=subprocess.DEVNULL)
     print(f"\ntest-drive: {'done' if code == 0 else f'run exited {code}'}. The job is in {tmp / 'home' / 'work' / 'demo' / 'jobs'}, "

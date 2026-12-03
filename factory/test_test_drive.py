@@ -45,6 +45,47 @@ def test_refuses_a_real_factory_home():
     assert snapshot(home) == before
 
 
+def test_refuses_each_factory_home_marker_alone():
+    for marker in ("projects", "config.json", "work"):
+        home = TMP / f"marker-{marker}"
+        home.mkdir()
+        (home / marker).mkdir() if marker != "config.json" else (home / marker).write_text("{}\n")
+        before = snapshot(home)
+        res = drive(FACTORY_HOME=str(home))
+        assert res.returncode != 0 and "unset FACTORY_HOME" in res.stderr, (marker, res.stdout + res.stderr)
+        assert snapshot(home) == before, marker
+
+
+def test_an_empty_factory_home_is_allowed_and_left_empty():
+    home = TMP / "empty-home"
+    home.mkdir()
+    res = drive(FACTORY_HOME=str(home))
+    assert res.returncode == 0 and "test-drive: done." in res.stdout, res.stdout + res.stderr
+    assert list(home.iterdir()) == []
+
+
+def test_seeding_ignores_global_hooks_and_signing():
+    hooks, cfg = TMP / "hooks", TMP / "signing.gitconfig"
+    hooks.mkdir()
+    for hook in ("pre-commit", "commit-msg", "pre-push"):
+        (hooks / hook).write_text("#!/bin/sh\nexit 1\n", newline="\n")
+    cfg.write_text(f"[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = no-such-gpg\n[core]\n\thooksPath = {hooks.as_posix()}\n")
+    res = drive(GIT_CONFIG_GLOBAL=str(cfg))  # the run itself may stop later; only the seeding is checked
+    assert "seeding the demo repo failed" not in res.stderr, res.stdout + res.stderr
+    made = Path(re.search(r"throwaway home in (.+?) \(kept", res.stdout).group(1))
+    log = subprocess.run(["git", "-C", str(made / "origin.git"), "log", "--format=%s", "main"], capture_output=True, text=True)
+    assert log.stdout.strip() == "seed", log.stdout + log.stderr
+
+
+def test_a_seeding_failure_names_the_home_without_a_traceback():
+    cfg = TMP / "broken.gitconfig"
+    cfg.write_text("[this is not valid\n")
+    res = drive(GIT_CONFIG_GLOBAL=str(cfg))
+    made = re.search(r"throwaway home in (.+?) \(kept", res.stdout).group(1)
+    assert res.returncode != 0 and "seeding the demo repo failed" in res.stderr and f"the home is in {made}" in res.stderr, res.stderr
+    assert "Traceback" not in res.stderr, res.stderr
+
+
 def test_runs_one_job_and_leaves_the_default_home_alone():
     user, scratch = TMP / "user", TMP / "scratch"
     scratch.mkdir()

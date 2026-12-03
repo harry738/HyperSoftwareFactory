@@ -62,7 +62,7 @@ The factory is not another coding assistant. It is the control plane around codi
 |---|---|
 | Follow the commands below on Linux/WSL. | Give your coding agent [SKILL.md](SKILL.md) and ask it to guide you through a supervised first run. |
 
-**Requirements:** Python 3, Git, bash, lsof on Linux, authenticated GitHub CLI, installed and signed-in Claude Code, and a project with meaningful tests and required CI. Model execution may incur costs.
+**Requirements:** Python 3, Git 2.28 or newer, bash, lsof on Linux, authenticated GitHub CLI, installed and signed-in Claude Code, and a project with meaningful tests and required CI. Model execution may incur costs.
 
 ```bash
 git clone https://github.com/harry738/HyperSoftwareFactory.git
@@ -75,7 +75,7 @@ export FACTORY_HOME="$HOME/factory-home"
 python factory/bin/factory onboard your-org/project-alpha
 ```
 
-`factory test-drive` needs only Python 3, Git and bash: no network, tokens, Docker or signed-in Claude. It makes a throwaway factory home in a new temporary folder (printed first and kept afterwards; delete it when done), seeds a tiny demo project with a local bare repo as its origin, and runs one issue through intake, spec, build, gate, review and approval to a PR waiting for you, using the same stand-ins for `gh` and `claude` as `factory/test_run.py`. It starts no service and writes no cron entry. It refuses to run while `FACTORY_HOME` points at a factory home, so it never touches yours.
+`factory test-drive` needs only Python 3, Git 2.28 or newer and bash: no network, tokens, Docker or signed-in Claude. It makes a throwaway factory home in a new temporary folder (printed first and kept afterwards; delete it when done), seeds a tiny demo project with a local bare repo as its origin, and runs one issue through intake, spec, build, gate, review and approval to a PR waiting for you, using the same stand-ins for `gh` and `claude` as `factory/test_run.py`. It starts no service and writes no cron entry. It refuses to run while `FACTORY_HOME` points at a factory home, so it never touches yours.
 
 Onboarding creates a private clone and project configuration, creates on the repo each label named in `labels` in `config.json` (an existing label is left as it is), and prints a readiness checklist. It shows whether `gh` and the `claude` CLI are signed in (`claude auth status`; a signed-in desktop app does not sign in the CLI, so fix it with `claude auth login`) and which `claude --version` is installed. Its `tests in the repo` row is `yes` for a `test` script in `package.json`, a `tests` or `test` folder, `pytest.ini`, `go.mod` or `Cargo.toml`, or a `test_*.py` or `*_test.py` file that git tracks at any depth (untracked and ignored files do not count).
 
