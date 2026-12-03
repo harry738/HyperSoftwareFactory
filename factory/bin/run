@@ -40,6 +40,10 @@ isolation; a failing check stops the run.
 A project can also have a daily budget (`daily_budget_usd`, UTC days). Once
 today's spend across all its jobs reaches it, the run ends before the next stage
 and every job stays where it is, for the next run to pick up.
+
+Each row in a job's usage.jsonl has a `class`: why the stage ended (ok, quota, transient, timeout, stall,
+limit, config or failed). A stage that hits the subscription's usage limit (quota) is not the job's fault:
+the run ends the same way, the job stays in its stage, and the next run resumes the stage's session.
 """
 
 import json
@@ -76,6 +80,10 @@ MAX_TURNS = CONFIG.get("stage_max_turns", 300)
 STAGE_BUDGET = CONFIG.get("stage_budget_usd", 5)
 RETRY_WAITS = CONFIG.get("retry_waits_seconds", [30, 120, 480])
 TRANSIENT = re.compile(r"rate.?limit|overloaded|\b(429|500|502|503|529)\b|ECONNRESET|ETIMEDOUT|temporarily unavailable", re.I)
+# The subscription's 5-hour or 7-day window is full: an HTTP 429 that names the usage limit, not a passing rate limit.
+QUOTA = re.compile(r"\b429\b.{0,300}?(usage limit|subscription|hit your .{0,40}limit|limit reached|rejected)", re.I | re.S)
+# The model login is refused, or the CLI is not there to run.
+LOGIN = re.compile(r"\b(401|403)\b|authentication_error|permission_error|executable file not found|command not found", re.I)
 # The CLI cannot use this model now: its usage limit is spent, the login has no access, or the CLI is too old.
 UNAVAILABLE = re.compile(r"hit your .{0,40}limit|issue with the selected model|not have access to it|does not support this model", re.I)
 LADDER = CONFIG.get("model_ladder", [])  # best first: a stage falls to the next one down when its model is unavailable
@@ -156,8 +164,8 @@ def spent_today():
 
 
 class Halt(Exception):
-    """End the run and leave every job where it is: today's spend reached daily_budget_usd,
-    or CI is not running on GitHub, so nothing else may merge."""
+    """End the run and leave every job where it is: today's spend reached daily_budget_usd, a stage hit the
+    subscription's usage limit, or CI is not running on GitHub, so nothing else may merge."""
 
 
 # ---- Headless agents --------------------------------------------------------
@@ -237,6 +245,20 @@ def over_budget(j, agent):
     return None
 
 
+def failure_class(how, result, tail):
+    """Why a stage ended, for its usage row: a label that decides nothing except `quota`, which halts the run."""
+    said = str(result.get("result") or " ".join(tail))[-300:]
+    if how in ("ok", "timeout", "stall"):
+        return how
+    if "max_" in str(result.get("subtype")):  # the CLI's own turn or cost cap
+        return "limit"
+    if QUOTA.search(str(result.get("result") or "") + "\n" + "\n".join(tail)):
+        return "quota"
+    if TRANSIENT.search(said):
+        return "transient"
+    return "config" if LOGIN.search(said) else "failed"
+
+
 def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None):
     """One stage: a headless Claude Code run, inside its limits. True when it finished cleanly.
     `tools` narrows which tools exist, `allow` what they may do without asking; the rest is denied."""
@@ -276,6 +298,9 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
     pinned = {"BASH_MAX_TIMEOUT_MS": COMMAND_TIMEOUT_MS, "BASH_DEFAULT_TIMEOUT_MS": COMMAND_TIMEOUT_MS}
     if DOCKER:  # pin the model proxy route and proxy settings (including private service hosts in NO_PROXY)
         pinned.update(proc.login_route(proc.run_hosts(agent, CONTAINERS, CONFIG)))
+    before = [r for r in usage(j) if r["agent"] == agent and r["round"] == j["round"]]
+    if not resume and before and before[-1].get("class") == "quota":  # the window filled mid-stage: carry on where it stopped
+        resume = before[-1].get("session")
     tried = models_to_try(model or definition["model"])
     for m in tried:
         definition["model"] = m
@@ -306,13 +331,16 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
             # marked as an estimate: it may have spent that much, and the job and daily budgets count it.
             cost = result.get("total_cost_usd")
             row = {"agent": agent, "model": m, "mcp": sorted(servers), "round": j["round"], "ok": how == "ok",
-                   "how": how, "cost_usd": STAGE_BUDGET if cost is None else cost,
+                   "how": how, "class": failure_class(how, result, tail), "cost_usd": STAGE_BUDGET if cost is None else cost,
                    "session": result.get("session_id"), "seconds": int(time.monotonic() - start), "day": today()}
             if cost is None:
                 row["estimated"] = True
             with USAGE_LOCK, (d / "usage.jsonl").open("a") as f:
                 f.write(json.dumps(row) + "\n")
-            if how != "failed" or "max_" in str(result.get("subtype")) or not TRANSIENT.search(said):
+            if row["class"] == "quota":  # not the job's fault: it stays in its stage, its round unused, until the reset
+                raise Halt(f"{j['id']}'s {agent} stage hit the subscription's usage limit ({said}). The job stays in "
+                           "its stage and resumes from its session after the reset.")
+            if row["class"] != "transient":
                 break
             say(j, f"{agent} failed for a passing reason ({said}); trying again")
             resume = result.get("session_id") or resume

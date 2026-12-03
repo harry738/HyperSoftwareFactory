@@ -221,6 +221,10 @@ print(json.dumps({"type": "system", "subtype": "init"}), flush=True)
 if os.environ.get("FAKE_FAIL") == agent:
     print(json.dumps({"type": "result", "is_error": True, "result": "boom"}))
     sys.exit(1)
+if os.environ.get("FAKE_RESULT", "").partition("=")[0] == agent:  # agent=the CLI's error text
+    print(json.dumps({"type": "result", "is_error": True, "result": os.environ["FAKE_RESULT"].partition("=")[2],
+                      "session_id": "s-cut-" + agent}))
+    sys.exit(1)
 if os.environ.get("FAKE_UNAVAILABLE") and a[a.index("--model") + 1] == os.environ["FAKE_UNAVAILABLE"]:
     print(json.dumps({"type": "result", "is_error": True, "result": "You've hit your Fable limit, resets 7am"}))
     sys.exit(1)
@@ -446,6 +450,7 @@ def test_a_failed_stage_leaves_the_job_for_the_next_run():
     res = factory("run", "demo", FAKE_FAIL="builder")
     assert res.returncode == 1 and "builder failed" in res.stdout, res.stdout + res.stderr
     assert job(2)["stage"] == "build"
+    assert [json.loads(r)["class"] for r in (folder(2) / "usage.jsonl").read_text().splitlines()] == ["ok", "ok", "failed"]
     res = factory("run", "demo")  # a new run picks the job up where it stopped
     assert res.returncode == 0, res.stdout + res.stderr
     assert job(2)["stage"] == "needs-human" and job(2)["pr"] == 11
@@ -458,7 +463,7 @@ def test_a_passing_failure_is_tried_again():
     assert res.returncode == 0 and "trying again" in res.stdout, res.stdout + res.stderr
     assert job(3)["stage"] == "needs-human"
     spec = [json.loads(line) for line in (folder(3) / "usage.jsonl").read_text().splitlines() if '"spec-writer"' in line]
-    assert [r["how"] for r in spec] == ["failed", "ok"], spec
+    assert [(r["how"], r["class"]) for r in spec] == [("failed", "transient"), ("ok", "ok")], spec
     again = [c for c in calls() if c["agent"] == "spec-writer"][-1]["args"]
     assert again[again.index("--resume") + 1] == "s-flaky", "the retry should resume the failed session"
 
@@ -475,7 +480,7 @@ def test_a_stalled_stage_is_killed_and_handed_to_a_person():
         assert "produced no output" in issue["comments"][-1] and "factory:needs-human" in issue["labels"], issue
         rows = [json.loads(line) for line in (folder(4) / "usage.jsonl").read_text().splitlines()]
         stalled = rows[-1]  # it reported no cost, so it is charged its whole stage budget, as an estimate
-        assert stalled["how"] == "stall" and stalled["cost_usd"] == 5 and stalled["estimated"] is True, stalled
+        assert stalled["how"] == stalled["class"] == "stall" and stalled["cost_usd"] == 5 and stalled["estimated"] is True, stalled
         assert all("estimated" not in r and r["cost_usd"] == 0.01 for r in rows[:-1]), rows
         assert j["cost_usd"] == 5.02, j  # the job's spend and `factory status` count the estimate
         assert any(line.startswith(j["id"]) and "$5.02" in line for line in factory("status").stdout.splitlines())
@@ -1410,7 +1415,7 @@ def test_a_runaway_stage_is_stopped_by_its_time_limit():
     assert j["stage"] == "needs-human" and j["stopped_in"] == "intake", j
     assert "ran past its" in gh_state()["issues"][51]["comments"][-1], gh_state()["issues"][51]
     rows = [json.loads(line) for line in (JOBS / j["id"] / "usage.jsonl").read_text().splitlines()]
-    assert [r["how"] for r in rows if r["agent"] == "intake"] == ["timeout"], rows
+    assert [(r["how"], r["class"]) for r in rows if r["agent"] == "intake"] == [("timeout", "timeout")], rows
     assert json.loads((CONF / "config.json").read_text())["stage_timeout_minutes"] == 2
     assert "back in intake" in job_cmd("retry", j["id"])
     res = factory("run", "demo", FAKE_RUNAWAY="", FAKE_CAPPED="")
@@ -1428,7 +1433,7 @@ def test_a_stage_that_hits_the_cli_cap_is_not_tried_again():
     assert "hit its limit (error_max_turns)" in gh_state()["issues"][52]["comments"][-1], gh_state()["issues"][52]
     assert stages_run(53).count("builder") == 1, stages_run(53)  # a cap is not a passing failure, whatever its text says
     rows = [json.loads(line) for line in (JOBS / j["id"] / "usage.jsonl").read_text().splitlines()]
-    assert [r["how"] for r in rows if r["agent"] == "builder"] == ["failed"], rows
+    assert [(r["how"], r["class"]) for r in rows if r["agent"] == "builder"] == [("failed", "limit")], rows
 
 
 def run_with_a_ci_wait(n, **fakes):
@@ -1766,6 +1771,31 @@ def test_an_up_to_date_checkout_runs_as_before_with_one_checkout_line():
     assert res.returncode == 0, res.stdout + res.stderr
     assert [l for l in res.stdout.splitlines() if l.startswith("checkout: ")] == [f"checkout: main at {head}"], res.stdout
     assert rev("rev-parse", "HEAD") == head
+
+
+def test_a_full_subscription_window_holds_the_job_in_its_stage():
+    label(90)
+    full = 'builder=API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"Claude AI usage limit reached"}}'
+    res = factory("run", "demo", FAKE_RESULT=full)
+    assert res.returncode == 0 and "usage limit" in res.stdout, res.stdout + res.stderr  # a halt, not a failed run
+    j = job_for_issue(90)
+    assert j["stage"] == "build" and j["round"] == 1 and "stopped_in" not in j, j  # held: its round is not used up
+    rows = [json.loads(line) for line in (JOBS / j["id"] / "usage.jsonl").read_text().splitlines()]
+    assert [r["class"] for r in rows] == ["ok", "ok", "quota"], rows  # not retried after a wait
+    assert rows[-1]["estimated"] is True, rows[-1]  # charged as any stage that reported no cost
+    res = factory("run", "demo")  # after the reset: the stage resumes its session
+    assert res.returncode == 0 and job_for_issue(90)["stage"] == "needs-human", res.stdout + res.stderr
+    again = [c for c in calls() if c["agent"] == "builder"][-1]["args"]
+    assert again[again.index("--resume") + 1] == "s-cut-builder", again
+
+
+def test_a_refused_login_is_a_config_failure():
+    label(91)
+    res = factory("run", "demo", FAKE_RESULT="intake=Failed to authenticate. API Error: 401 authentication_error")
+    assert res.returncode == 1 and "intake failed" in res.stdout, res.stdout + res.stderr
+    rows = [json.loads(line) for line in (JOBS / job_for_issue(91)["id"] / "usage.jsonl").read_text().splitlines()]
+    assert [r["class"] for r in rows] == ["config"], rows
+    assert factory("run", "demo").returncode == 0 and job_for_issue(91)["stage"] == "needs-human", job_for_issue(91)
 
 
 if __name__ == "__main__":
