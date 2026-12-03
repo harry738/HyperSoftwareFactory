@@ -40,6 +40,16 @@ isolation; a failing check stops the run.
 A project can also have a daily budget (`daily_budget_usd`, UTC days). Once
 today's spend across all its jobs reaches it, the run ends before the next stage
 and every job stays where it is, for the next run to pick up.
+
+Each row in a job's usage.jsonl has a `class`: why the stage ended (ok, quota, transient, timeout, stall,
+limit, config or failed). A stage that hits the subscription's usage limit (quota) is not the job's fault:
+the run ends the same way, the job stays in its stage, and the next run resumes the stage's session.
+
+Before every stage the quota gate reads the subscription's window readings, which egress-model writes from the
+model's rate-limit headers ($QUOTA_FILE, default /run/quota/quota.json). A 5-hour or 7-day window at its threshold
+(`quota_5h_pct`, `quota_7d_pct` in $FACTORY_HOME/config.json, 95 by default; a project may set a lower value, never
+a higher one) whose reset is still ahead ends the run the same way, until the reset. No reading yet lets the stage
+run. A stage that made model calls while no new reading arrived prints "quota gate blind", a warning only.
 """
 
 import json
@@ -63,8 +73,32 @@ BIN = Path(__file__).resolve().parent
 AGENTS = BIN.parents[1] / ".claude" / "agents"
 LAYOUT = proc.layout()
 REPO, JOBS = LAYOUT["repo"], LAYOUT["jobs"]
-CONFIG = json.loads(LAYOUT["config"].read_text())
+try:
+    CENTRAL = proc.central_config()
+except ValueError as e:
+    sys.exit(f"factory: {e}")
+CONFIG = json.loads(LAYOUT["config"].read_text(encoding="utf-8"))
 CLAUDE = shlex.split(os.environ.get("FACTORY_CLAUDE", "claude"))  # tests point this at a stand-in
+DOCKER = proc.runner(CENTRAL) == "docker"  # an unsupported runner refuses the whole run here, before any job moves
+# The policy this run works under, recorded first when either config.json changed; every usage row carries it.
+POLICY = os.environ["FACTORY_POLICY"] = proc.record_policy(os.environ["FACTORY_HOME"], os.environ["FACTORY_PROJECT"], CENTRAL, CONFIG)
+if LIMITS := proc.containers_problem(os.environ["FACTORY_HOME"], CONFIG, CENTRAL):  # and so does a project outside a central limit
+    sys.exit(f"factory: {LIMITS} ({LAYOUT['config']}); this run does not start")
+CONTAINERS = proc.containers(CENTRAL, CONFIG)[0]  # valid: checked just above
+if CONTAINERS["services"] and not DOCKER:  # a local run would reach whatever already listens on this machine
+    sys.exit(f"factory: containers.services: test services run only with runner \"docker\" ({LAYOUT['config']}); "
+             "this run does not start")
+QUOTA_PCT = {}  # window -> the share of it, in percent, at which no stage starts
+for window in ("5h", "7d"):
+    key = f"quota_{window}_pct"
+    most = CENTRAL.get(key, 95)
+    mine = CONFIG.get(key, most)
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and 0 < v <= 100 for v in (most, mine)):
+        sys.exit(f"factory: {key}: give it as a percentage from 1 to 100 ({LAYOUT['config']}); this run does not start")
+    if mine > most:  # a project can tighten the gate, never loosen it
+        sys.exit(f"factory: {key}: {mine} is above the central {most}; a project may only set a lower value "
+                 f"({LAYOUT['config']}); this run does not start")
+    QUOTA_PCT[window] = mine
 TIMEOUT = CONFIG.get("stage_timeout_minutes", 60) * 60
 # The stall clock resets only on the CLI's own events, and the CLI sends none while a shell command
 # runs, whatever the command prints. So this must stay longer than the slowest single command.
@@ -76,20 +110,22 @@ MAX_TURNS = CONFIG.get("stage_max_turns", 300)
 STAGE_BUDGET = CONFIG.get("stage_budget_usd", 5)
 RETRY_WAITS = CONFIG.get("retry_waits_seconds", [30, 120, 480])
 TRANSIENT = re.compile(r"rate.?limit|overloaded|\b(429|500|502|503|529)\b|ECONNRESET|ETIMEDOUT|temporarily unavailable", re.I)
+# The subscription's 5-hour or 7-day window is full: the CLI's own API error, a 429 that names the usage limit, not a
+# passing rate limit. Matched on the CLI's result only: the output tail carries text from the code under build.
+QUOTA = re.compile(r"API Error: 429\b.{0,300}?(usage limit|hit your .{0,40}limit)", re.I | re.S)
+# The model login is refused, or the CLI is not there to run.
+LOGIN = re.compile(r"\b(401|403)\b|authentication_error|permission_error|executable file not found|command not found", re.I)
 # The CLI cannot use this model now: its usage limit is spent, the login has no access, or the CLI is too old.
 UNAVAILABLE = re.compile(r"hit your .{0,40}limit|issue with the selected model|not have access to it|does not support this model", re.I)
 LADDER = CONFIG.get("model_ladder", [])  # best first: a stage falls to the next one down when its model is unavailable
 DOWN = set()  # models found unavailable during this run, so later stages skip them
 DAILY_BUDGET = CONFIG.get("daily_budget_usd")  # None: no daily cap
+CENTRAL_JOB_BUDGET = CENTRAL.get("job_budget_usd")  # None: no central job ceiling; when set, constrains resumed jobs too
 DONE = {"merged", "rejected", "needs-info", "needs-human"}
 TOKENS = {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN"}
-DOCKER = proc.runner() == "docker"  # an unsupported runner refuses the whole run here, before any job moves
-if LIMITS := proc.containers_problem(os.environ["FACTORY_HOME"], CONFIG):  # and so does a project outside a central limit
-    sys.exit(f"factory: {LIMITS} ({LAYOUT['config']}); this run does not start")
-CONTAINERS = proc.containers(proc.central_config(), CONFIG)[0]  # valid: checked just above
-if CONTAINERS["services"] and not DOCKER:  # a local run would reach whatever already listens on this machine
-    sys.exit(f"factory: containers.services: test services run only with runner \"docker\" ({LAYOUT['config']}); "
-             "this run does not start")
+QUOTA_FILE = Path(os.environ.get("QUOTA_FILE", "/run/quota/quota.json"))  # written by egress-model (deploy/proxy.py)
+QUOTA_STATUS = JOBS.parent / "quota-status.json"  # the last reading and whether the gate is blind, for the dashboard
+QUOTA_UNKNOWN = []  # "quota: unknown" is said once per run
 VERIFY = (BIN.parents[1] / "deploy" / "verify.py").as_posix()  # the same path in the image's job containers
 # docker mode: the one file each stage may write, copied from its output folder into the job folder.
 OUTPUTS = {"intake": "intake.md", "spec-writer": "spec.md", "builder": "build.md", "approver": "decision.md"}
@@ -160,8 +196,8 @@ def spent_today():
 
 
 class Halt(Exception):
-    """End the run and leave every job where it is: today's spend reached daily_budget_usd,
-    or CI is not running on GitHub, so nothing else may merge."""
+    """End the run and leave every job where it is: today's spend reached daily_budget_usd, a stage hit the
+    subscription's usage limit, or CI is not running on GitHub, so nothing else may merge."""
 
 
 # ---- Headless agents --------------------------------------------------------
@@ -242,7 +278,7 @@ def mcp_record():
 def mcp_event(j, row):
     """An MCP grant decision, in the job event log beside its stage changes."""
     row = {"at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "job": j["id"], "issue": j["issue"],
-           "type": "mcp", **row}
+           "type": "mcp", "policy": POLICY, **row}
     with (JOBS / "events.lock").open("w") as held:  # the lock factory/bin/job takes for the same file
         proc.lock(held)
         with (JOBS / "events.jsonl").open("a") as f:
@@ -261,7 +297,9 @@ def record_mcp_tools(j, agent, servers, offered):
             if not tools:  # the server did not start, or offered nothing
                 continue
             listed = CONFIG["mcp"][name].get("tools")  # first sight: the baseline, only the listed ones if it has a list
-            old = record.get(name) or {"baseline": sorted(tools if listed is None else tools & set(listed)), "seen": []}
+            old = record.get(name)
+            if old is None:
+                old = {"baseline": sorted(tools if listed is None else tools & set(listed)), "seen": []}
             new = sorted(tools - set(old.get("seen", [])))
             record[name] = {"baseline": old.get("baseline", []), "seen": sorted(tools | set(old.get("seen", [])))}
             held = sorted(set(new) & set(proc.mcp_grant(name, CONFIG["mcp"][name], record[name])[1]))
@@ -276,14 +314,69 @@ def record_mcp_tools(j, agent, servers, offered):
 
 def over_budget(j, agent):
     """Why the job may not start another attempt of this stage, or None. Today's spend reaching the daily
-    budget ends the whole run instead (Halt), so every job waits for the next day."""
-    spent, budget = sum(r["cost_usd"] for r in usage(j)), j.get("budget_usd")
+    budget ends the whole run instead (Halt), so every job waits for the next day. A central job_budget_usd
+    ceiling caps existing jobs too, even when job.json kept a higher stored budget."""
+    spent = sum(r["cost_usd"] for r in usage(j))
+    limits = [v for v in (j.get("budget_usd"), CENTRAL_JOB_BUDGET) if v is not None]
+    budget = min(limits) if limits else None
     if DAILY_BUDGET is not None and spent_today() >= DAILY_BUDGET:
         raise Halt(f"The project has spent ${spent_today():.2f} of its ${DAILY_BUDGET:.2f} daily budget today, "
                    f"before {j['id']}'s {agent} stage. Every job waits for tomorrow's run.")
-    if budget and spent >= budget:
+    if budget is not None and spent >= budget:
         return f"The job has spent ${spent:.2f} of its ${budget:.2f} budget, before the {agent} stage."
     return None
+
+
+def failure_class(how, result, tail):
+    """Why a stage ended, for its usage row: a label that decides nothing except `quota`, which halts the run."""
+    said = str(result.get("result") or " ".join(tail))[-300:]
+    if how in ("ok", "timeout", "stall"):
+        return how
+    if "max_" in str(result.get("subtype")):  # the CLI's own turn or cost cap
+        return "limit"
+    if QUOTA.search(said):
+        return "quota"
+    if TRANSIENT.search(said):
+        return "transient"
+    return "config" if LOGIN.search(said) else "failed"
+
+
+def quota_reading():
+    """egress-model's last reading of the subscription's windows, or None: no file yet, or one that cannot be read."""
+    try:
+        reading = json.loads(QUOTA_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return reading if isinstance(reading, dict) else None
+
+
+def over_quota(j, agent):
+    """End the run (Halt) before a stage when a window is at its threshold and has not reset yet. With no reading
+    the stage runs: a fresh proxy has none until the first model call, so blocking on it would never start."""
+    reading = quota_reading()
+    if reading is None:
+        if not QUOTA_UNKNOWN:
+            QUOTA_UNKNOWN.append(True)
+            print("quota: unknown (no reading yet); stages run", flush=True)
+        return
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for window, pct in QUOTA_PCT.items():
+        w = reading.get(window)
+        used = w.get("utilization") if isinstance(w, dict) else None
+        if isinstance(used, (int, float)) and used * 100 >= pct and str(w.get("reset_at", "")) > now:
+            raise Halt(f"The subscription's {window} window is {used:.0%} used (the gate is at {pct}%), before "
+                       f"{j['id']}'s {agent} stage. It resets at {w['reset_at']}; every job waits for a run after that.")
+
+
+def quota_seen(j, agent, started, cost):
+    """After a stage: keep the reading for the dashboard, and warn when the stage made model calls but no new
+    reading arrived (a change to the rate-limit headers must not halt the factory, so this never stops it)."""
+    reading = quota_reading()
+    blind = bool(cost) and (DOCKER or reading is not None) and str((reading or {}).get("observed_at", "")) < started
+    if blind:
+        print(f"quota gate blind: {j['id']}'s {agent} stage made model calls and no quota reading arrived", flush=True)
+    with USAGE_LOCK:
+        QUOTA_STATUS.write_text(json.dumps({**(reading or {}), "blind": blind}), encoding="utf-8")
 
 
 def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None):
@@ -301,7 +394,8 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
     if DOCKER:  # the paths the job container has; the main checkout, the config and the checks are not in it
         jd = "/job"
         header = (f"Job: {j['id']}. Job folder: /job/ (read-only: write the files you are asked to write there in "
-                  f"/out/ instead, at the same path). Worktree: /work. Branch: {j['branch']}. "
+                  f"/out/ instead: /job/<path> is written as /out/<path>, so /job/spec.md is /out/spec.md). "
+                  f"Worktree: /work. Branch: {j['branch']}. "
                   f"Base: origin/{CONFIG['base_branch']}. Issue: #{j['issue']}."
                   + (" Checks command: bash /checks/checks.sh." if agent == "builder" else ""))
     # The agent's instructions go in by file, and it gets exactly its own tools: nothing else is
@@ -314,21 +408,28 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
     instructions = d / f"agent-{agent}.md"
     instructions.write_text(definition["prompt"], encoding="utf-8")
     servers = stage_mcp(agent)
-    record, grants, denied = mcp_record(), [], []
-    for name in servers:  # each server's tools: those its entry lists, or its baseline without the quarantined ones
-        allow_mcp, held = proc.mcp_grant(name, CONFIG["mcp"][name], record.get(name))
-        grants += allow_mcp
-        # Every tool seen that it may not call is denied too: a deny beats any allow rule, and the project's
-        # settings, which the branch under build can edit, could otherwise allow the whole server back.
-        denied += [r for r in (f"mcp__{name}__{t}" for t in (record.get(name) or {}).get("seen", [])) if r not in allow_mcp]
-        mcp_event(j, {"stage": agent, "mcp": name, "allowed": allow_mcp, "quarantined": held})
-
-    def unruled(offered):  # tools of a narrowed server this stage has no rule for: offered for the first time
-        narrowed = tuple(f"mcp__{name}__" for name in servers if f"mcp__{name}" not in grants)
-        return [t for t in offered if narrowed and t.startswith(narrowed) and t not in grants and t not in denied]
     mcp = d / f"mcp-{agent}.json"  # in the job folder, which only the factory and this job's agents read
     if servers:
         mcp.write_text(json.dumps({"mcpServers": servers}, indent=1), encoding="utf-8")
+    logged = {}
+
+    def mcp_rules():
+        if not servers:
+            return [], []
+        with MCP_LOCK:
+            record = mcp_record()
+        grants, denied = [], []
+        for name in servers:  # each server's tools: those its entry lists, or its baseline without the quarantined ones
+            allow_mcp, held = proc.mcp_grant(name, CONFIG["mcp"][name], record.get(name))
+            grants += allow_mcp
+            # Every tool seen that it may not call is denied too: a deny beats any allow rule, and the project's
+            # settings, which the branch under build can edit, could otherwise allow the whole server back.
+            denied += [r for r in (f"mcp__{name}__{t}" for t in (record.get(name) or {}).get("seen", [])) if r not in allow_mcp]
+            state = (tuple(allow_mcp), tuple(held))
+            if logged.get(name) != state:
+                logged[name] = state
+                mcp_event(j, {"stage": agent, "mcp": name, "allowed": allow_mcp, "quarantined": held})
+        return grants, denied
     exe = CLAUDE[0] if DOCKER else shutil.which(CLAUDE[0]) or CLAUDE[0]
     env = {k: v for k, v in os.environ.items() if k not in TOKENS}  # agents hold no GitHub token
     # The command limit goes in both ways: the environment overrides an inherited value, and --settings
@@ -337,26 +438,36 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
     pinned = {"BASH_MAX_TIMEOUT_MS": COMMAND_TIMEOUT_MS, "BASH_DEFAULT_TIMEOUT_MS": COMMAND_TIMEOUT_MS}
     if DOCKER:  # pin the model proxy route and proxy settings (including private service hosts in NO_PROXY)
         pinned.update(proc.login_route(proc.run_hosts(agent, CONTAINERS, CONFIG)))
+    before = [r for r in usage(j) if r["agent"] == agent and r["round"] == j["round"]]
+    if not resume and before and before[-1].get("class") == "quota":  # the window filled mid-stage: carry on where it stopped
+        resume = before[-1].get("session")
     tried = models_to_try(model or definition["model"])
     for m in tried:
         definition["model"] = m
-        base = [exe, *CLAUDE[1:], "-p", f"{header} {message}".strip(),
-                "--append-system-prompt-file", f"{jd}/{instructions.name}", "--model", m,
-                "--output-format", "stream-json", "--verbose",
-                *(["--setting-sources="] if allow else ["--setting-sources", "project"]), "--strict-mcp-config",
-                "--settings", json.dumps({"env": pinned}),
-                *(["--mcp-config", f"{jd}/{mcp.name}"] if servers else []),
-                *(["--disallowedTools", *denied] if denied else []),
-                "--max-turns", str(MAX_TURNS), "--max-budget-usd", str(STAGE_BUDGET),
-                "--permission-mode", "dontAsk", "--tools", *(tools or definition["tools"]),
-                "--allowedTools", *(allow or definition["tools"]), *grants,
-                "--add-dir", *(["/job", "/out"] if DOCKER else [d.as_posix(), REPO.as_posix()])]
         for wait in [0, *RETRY_WAITS]:
             time.sleep(wait)
             # Every attempt, not only the first: a retry or a model further down the ladder spends too.
+            over_quota(j, agent)
             if over := over_budget(j, agent):
                 return stop(j, over)
-            start = time.monotonic()
+            grants, denied = mcp_rules()
+
+            def unruled(offered):  # tools of a narrowed server this stage has no rule for: offered for the first time
+                narrowed = tuple(f"mcp__{name}__" for name in servers if f"mcp__{name}" not in grants)
+                return [t for t in offered if narrowed and t.startswith(narrowed) and t not in grants and t not in denied]
+
+            base = [exe, *CLAUDE[1:], "-p", f"{header} {message}".strip(),
+                    "--append-system-prompt-file", f"{jd}/{instructions.name}", "--model", m,
+                    "--output-format", "stream-json", "--verbose",
+                    *(["--setting-sources="] if allow else ["--setting-sources", "project"]), "--strict-mcp-config",
+                    "--settings", json.dumps({"env": pinned}),
+                    *(["--mcp-config", f"{jd}/{mcp.name}"] if servers else []),
+                    *(["--disallowedTools", *denied] if denied else []),
+                    "--max-turns", str(MAX_TURNS), "--max-budget-usd", str(STAGE_BUDGET),
+                    "--permission-mode", "dontAsk", "--tools", *(tools or definition["tools"]),
+                    "--allowedTools", *(allow or definition["tools"]), *grants,
+                    "--add-dir", *(["/job", "/out"] if DOCKER else [d.as_posix(), REPO.as_posix()])]
+            start, started = time.monotonic(), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             if DOCKER:
                 _, out = proc.stage_folders(d, agent, LAYOUT["checks"])
             how, result, tail = watch(j["id"], base + (["--resume", resume] if resume else []),
@@ -372,19 +483,29 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
             if servers:
                 record_mcp_tools(j, agent, servers, result.get("offered", []))
             if DOCKER:
-                proc.collect(out, d, [OUTPUTS.get(agent) or f"round-{j['round']}/review-{agent.removeprefix('reviewer-')}.md"])
+                name = OUTPUTS.get(agent) or f"round-{j['round']}/review-{agent.removeprefix('reviewer-')}.md"
+                # a stage that read "at the same path" as /out/job/<name> is met there too, seen live. Read as
+                # job/<name> under /out, so a link the stage made at /out/job is refused like any other link.
+                if not proc.collect(out, d, [name]) and (data := proc.read_output(out, f"job/{name}")) is not None:
+                    (d / name).parent.mkdir(parents=True, exist_ok=True)
+                    (d / name).write_bytes(data)
             said = str(result.get("result") or " ".join(tail))[-300:].strip()
             # A stage that reported no cost (killed, stalled, crashed) is charged its whole stage budget,
             # marked as an estimate: it may have spent that much, and the job and daily budgets count it.
             cost = result.get("total_cost_usd")
             row = {"agent": agent, "model": m, "mcp": sorted(servers), "round": j["round"], "ok": how == "ok",
-                   "how": how, "cost_usd": STAGE_BUDGET if cost is None else cost,
-                   "session": result.get("session_id"), "seconds": int(time.monotonic() - start), "day": today()}
+                   "how": how, "class": failure_class(how, result, tail), "cost_usd": STAGE_BUDGET if cost is None else cost,
+                   "session": result.get("session_id"), "seconds": int(time.monotonic() - start), "day": today(),
+                   "policy": POLICY}
             if cost is None:
                 row["estimated"] = True
             with USAGE_LOCK, (d / "usage.jsonl").open("a") as f:
                 f.write(json.dumps(row) + "\n")
-            if how != "failed" or "max_" in str(result.get("subtype")) or not TRANSIENT.search(said):
+            quota_seen(j, agent, started, cost)
+            if row["class"] == "quota":  # not the job's fault: it stays in its stage, its round unused, until the reset
+                raise Halt(f"{j['id']}'s {agent} stage hit the subscription's usage limit ({said}). The job stays in "
+                           "its stage and resumes from its session after the reset.")
+            if row["class"] != "transient":
                 break
             say(j, f"{agent} failed for a passing reason ({said}); trying again")
             resume = result.get("session_id") or resume

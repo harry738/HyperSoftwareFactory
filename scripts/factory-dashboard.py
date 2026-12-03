@@ -18,7 +18,10 @@ The project list is read at startup; restart after adding one.
 
 /<slug>/settings.json is a central project's settings, read-only: its config.json with
 secrets hidden, the readiness checklist from `factory check <project> --json`, and
-today's spend (UTC) against its daily budget. POST /<slug>/fix {"id": ...} is the one
+today's spend (UTC) against its daily budget, and the subscription quota gate's last reading
+(work/<project>/quota-status.json, which factory/bin/run writes after each stage). (Readiness's
+one write, an empty-body no-op PATCH on the queue label, proves the token has label write access:
+Issues or Pull requests.) POST /<slug>/fix {"id": ...} is the one
 write: the Settings page's Fix button runs `factory setup <project> --fix <id>` after the
 operator confirms the change it shows.
 
@@ -222,7 +225,11 @@ def settings(p):
     if not isinstance(config, dict):
         return {"error": "the project's config.json is not a JSON object"}
     day, spent = spent_today(p["jobs"])
-    return {"project": p["project"], "config": redact_config(config), "readiness": readiness(p["project"]),
+    try:
+        quota = json.loads((p["jobs"].parent / "quota-status.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, AttributeError):
+        quota = None
+    return {"quota": quota if isinstance(quota, dict) else None,"project": p["project"], "config": redact_config(config), "readiness": readiness(p["project"]),
             "spend": {"day": day, "today_usd": spent, "daily_budget_usd": config.get("daily_budget_usd")}}
 
 

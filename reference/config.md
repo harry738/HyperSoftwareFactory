@@ -171,6 +171,18 @@ The template has no such key. When it is present, a job that reaches needs-human
 | `cpus`, `memory_mb`, `pids` | The most one job container may use: CPUs, megabytes of memory (and of memory plus swap) and processes | `2`, `4096`, `512` |
 | `service_images` | The images a project's test services may run, each named in full | `[]` |
 
+Two more central keys set the subscription quota gate: `quota_5h_pct` and `quota_7d_pct`, each `95` by default. `factory/bin/run` starts no stage while the 5-hour or 7-day window is at or above that share and its reset is still ahead. A project's `config.json` may set either key lower, never higher: a higher value, or one that is not a number from 1 to 100, refuses every run, naming the key.
+
 An invalid block, or an unknown key in it, refuses every run and onboarding, naming the setting as `central containers.<key>`. The launcher reads both files at every request, so a lowered limit applies to the next job container, and passes `--cpus`, `--memory`, `--memory-swap` and `--pids-limit` to every one. Nothing in the factory raises a limit.
 
 The proxy's job allowlist still comes from the files in `deploy/allow`: `hosts` is checked, but a project's chosen hosts do not yet reach the proxy.
+
+## Central run limits
+
+The central `config.json` may also cap a project's numeric run limits, at its top level: `job_budget_usd`, `daily_budget_usd`, `stage_budget_usd`, `stage_max_turns`, `stage_timeout_minutes`, `stage_command_timeout_minutes`, `stage_stall_minutes`, `quota_5h_pct` and `quota_7d_pct`. Lower is tighter. A project must then set that key to a positive number at or below the central value; a higher, missing or non-numeric value refuses onboarding and every run, naming the setting (`proc.run_limits_problem`, the same check as the container limits). A central `job_budget_usd` ceiling also caps already-created jobs when `factory/bin/run` checks their budget, even if `job.json` still holds an earlier higher `budget_usd`. A key the centre leaves out is the project's own choice.
+
+## Policy revisions
+
+At the start of every run, `factory/bin/run` hashes the central `config.json` and the project's (sha256 of the JSON, whatever its key order or whitespace) and, when either differs from its last recorded revision, appends one row to `$FACTORY_HOME/policy-revisions.jsonl`: `rev`, `time`, `file` (relative to the factory home), `hash`, the `changed` top-level keys, and the content `before` and `after`. It records before the limits check, so a refused policy is on record too. Rows are appended, never rewritten. The policy id, `<central hash>.<project hash>` with 12 characters of each, is written as `policy` on every stage's `usage.jsonl` row (from the run's startup snapshot) and on every `events.jsonl` row (from the snapshot `factory/bin/job` loaded for that decision), so a job's evidence shows which policy governed it.
+
+`factory config history` lists the revisions. `factory config rollback <rev>` is the operator's undo: it writes revision `<rev>`'s content back to its file and records that as a new revision with `rollback` set to `<rev>`; a hand edit no run has recorded yet is recorded first. The factory itself only records and refuses: only the operator edits either file.
