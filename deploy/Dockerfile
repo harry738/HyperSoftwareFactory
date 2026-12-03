@@ -50,7 +50,7 @@ COPY --from=docker /usr/local/bin/docker /usr/local/bin/docker
 RUN groupadd -g 10001 factory \
  && useradd -u 10001 -g 10001 -m -s /bin/bash factory \
  && install -d -o factory -g factory /home/factory/factory-home /home/factory/factory-home/work /home/factory/.claude \
-      /run/launcher
+      /run/launcher /run/quota
 
 # The engine: root-owned, so the factory user cannot change it.
 # factory/ and .claude/agents/ must stay siblings.

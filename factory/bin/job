@@ -87,7 +87,11 @@ TERMINAL = {"merged", "rejected"}
 # whether the factory merged it or a person did mid-round.
 WAITING = {"needs-info", "needs-human"}
 CONCURRENCY = CONFIG["concurrency"]
-DOCKER = proc.runner() == "docker"
+try:
+    CENTRAL = proc.central_config()
+except ValueError as e:
+    sys.exit(f"factory: {e}")
+DOCKER = proc.runner(CENTRAL) == "docker"
 BUNDLE_LIMIT = 500_000_000  # ponytail: bytes; the bundle carries the branch's whole history and is read into memory
 
 
@@ -165,6 +169,17 @@ def save(job):
         log_event(job, before.get("stage"))
 
 
+_policy = None
+
+
+def current_policy():
+    """The policy id of the central and project config this process loaded, recorded once on first event."""
+    global _policy
+    if _policy is None:
+        _policy = proc.record_policy(os.environ["FACTORY_HOME"], os.environ["FACTORY_PROJECT"], CENTRAL, CONFIG)
+    return _policy
+
+
 def log_event(job, old):
     """One row per stage change, appended and never rewritten: what the weekly report reads."""
     start = datetime.fromisoformat(job["started"].replace("Z", "+00:00")) if job.get("started") else None
@@ -175,7 +190,7 @@ def log_event(job, old):
            "gate": job.get("gate"), "reviews": job.get("reviews"),
            "pr": job.get("pr"), "decision": first_line(job_dir(job["id"]) / "decision.md"),
            "stopped_in": job.get("stopped_in"),
-           "policy": os.environ.get("FACTORY_POLICY")}  # the run's policy id (proc.record_policy); None by hand
+           "policy": current_policy()}  # matches the central and project config snapshot this process decided with
     # Two `job` processes (a run, and a person's command) can log at once; append isn't atomic on Windows.
     with (JOBS / "events.lock").open("w") as held:
         proc.lock(held)

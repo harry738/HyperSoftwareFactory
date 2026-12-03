@@ -120,20 +120,98 @@ def test_rollback_writes_an_old_revision_back_as_a_new_one_and_keeps_history():
 
 
 def test_a_jobs_events_carry_the_policy_id_it_ran_under():
+    central = {"stage_budget_usd": 5}
+    write(HOME / "config.json", central)
+    conf_data = {**json.loads((BIN.parent / "config.json").read_text(encoding="utf-8")), "repo": "x"}
     conf = HOME / "projects" / "eps" / "config.json"
-    write(conf, {**json.loads((BIN.parent / "config.json").read_text(encoding="utf-8")), "repo": "x"})
+    write(conf, conf_data)
+    LOG.unlink(missing_ok=True)
     jobs = HOME / "work" / "eps" / "jobs"
     jobs.mkdir(parents=True, exist_ok=True)
     code = ("import os, runpy, sys; sys.path.insert(0, os.path.dirname(sys.argv[1])); "
             "g = runpy.run_path(sys.argv[1], run_name='job_under_test'); "
             "g['log_event']({'id': '001-x', 'stage': 'build', 'round': 1, 'started': None}, 'spec')")
+    # Even if FACTORY_POLICY in the environment is stale (e.g. config changed mid-run), job stamps the
+    # policy id of the central and project config snapshot it actually loaded and decided with.
     env = {**os.environ, "FACTORY_PROJECT": "eps", "FACTORY_POLICY": "aaaaaaaaaaaa.bbbbbbbbbbbb", "FACTORY_GH": FAIL}
     subprocess.run([sys.executable, "-X", "utf8", "-c", code, str(BIN / "job")], env=env, check=True)
+    expected = f"{proc.policy_hash(central)[:12]}.{proc.policy_hash(conf_data)[:12]}"
     row = json.loads((jobs / "events.jsonl").read_text().splitlines()[-1])
-    assert row["policy"] == "aaaaaaaaaaaa.bbbbbbbbbbbb" and row["to"] == "build", row
-    # run sets it for every job command, and writes it on each stage's usage row.
+    assert row["policy"] == expected and row["to"] == "build", (row, expected)
+    # run sets it for every usage row from its single startup snapshot.
     assert 'POLICY = os.environ["FACTORY_POLICY"] = proc.record_policy(' in (BIN / "run").read_text(encoding="utf-8")
     assert '"policy": POLICY' in (BIN / "run").read_text(encoding="utf-8")
+
+
+def test_central_job_budget_ceiling_constrains_existing_jobs():
+    write(HOME / "config.json", {"job_budget_usd": 3})
+    conf = {**json.loads((BIN.parent / "config.json").read_text(encoding="utf-8")), "repo": "x", "job_budget_usd": 3}
+    write(HOME / "projects" / "zeta" / "config.json", conf)
+    job_dir = HOME / "work" / "zeta" / "jobs" / "001-existing"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    (job_dir / "usage.jsonl").write_text(json.dumps({"agent": "intake", "cost_usd": 4.0}) + "\n", encoding="utf-8")
+    code = ("import json, os, runpy, sys; sys.path.insert(0, os.path.dirname(sys.argv[1])); "
+            "g = runpy.run_path(sys.argv[1], run_name='run_under_test'); "
+            "print(json.dumps({"
+            "  'higher': g['over_budget']({'id': '001-existing', 'budget_usd': 15}, 'builder'),"
+            "  'none': g['over_budget']({'id': '001-existing', 'budget_usd': None}, 'builder'),"
+            "  'lower': g['over_budget']({'id': '001-existing', 'budget_usd': 2}, 'builder'),"
+            "}))")
+    env = {**os.environ, "FACTORY_PROJECT": "zeta", "FACTORY_GH": FAIL, "FACTORY_CLAUDE": FAIL}
+    res = subprocess.run([sys.executable, "-X", "utf8", "-c", code, str(BIN / "run")], env=env, capture_output=True, text=True, check=True)
+    out = json.loads(res.stdout)
+    assert out["higher"] and "spent $4.00 of its $3.00 budget" in out["higher"], out
+    assert out["none"] and "spent $4.00 of its $3.00 budget" in out["none"], out
+    assert out["lower"] and "spent $4.00 of its $2.00 budget" in out["lower"], out
+    # With no central job_budget_usd cap, an existing job's stored $15 budget still permits $4 spent.
+    write(HOME / "config.json", {})
+    res2 = subprocess.run([sys.executable, "-X", "utf8", "-c", code, str(BIN / "run")], env=env, capture_output=True, text=True, check=True)
+    out2 = json.loads(res2.stdout)
+    assert out2["higher"] is None and out2["none"] is None, out2
+
+
+def test_null_timeout_is_refused_by_central_limit_check_after_recording_policy():
+    write(HOME / "config.json", {"stage_timeout_minutes": 30})
+    write(HOME / "projects" / "eta" / "config.json", {"base_branch": "main", "stage_timeout_minutes": None})
+    LOG.unlink(missing_ok=True)
+    env = {**os.environ, "FACTORY_PROJECT": "eta", "FACTORY_GH": FAIL, "FACTORY_CLAUDE": FAIL}
+    res = subprocess.run([sys.executable, "-X", "utf8", str(BIN / "run")], env=env, capture_output=True, text=True)
+    out = res.stdout + res.stderr
+    assert res.returncode != 0 and "stage_timeout_minutes: give it as a positive number" in out, out
+    assert "TypeError" not in out, out
+    assert len(rows()) == 2 and rows()[1]["after"]["stage_timeout_minutes"] is None, rows()
+
+
+def test_record_policy_uses_passed_snapshots_and_rollback_is_serialised():
+    import threading
+    write(HOME / "config.json", {"stage_budget_usd": 1})
+    proj = HOME / "projects" / "theta" / "config.json"
+    write(proj, {"stage_budget_usd": 1})
+    LOG.unlink(missing_ok=True)
+    # Passed snapshots are hashed and recorded directly without re-reading disk.
+    snap_c, snap_p = {"stage_budget_usd": 9}, {"stage_budget_usd": 4}
+    pid = proc.record_policy(HOME, "theta", snap_c, snap_p)
+    assert pid == f"{proc.policy_hash(snap_c)[:12]}.{proc.policy_hash(snap_p)[:12]}", pid
+    assert rows()[0]["after"] == snap_c and rows()[1]["after"] == snap_p, rows()
+    # Two concurrent rollbacks serialise cleanly: neither raises and the file matches the final row.
+    write(proj, {"stage_budget_usd": 2})
+    proc.record_policy(HOME, "theta")  # rev 3: project at 2
+    write(proj, {"stage_budget_usd": 3})
+    proc.record_policy(HOME, "theta")  # rev 4: project at 3
+    errors = []
+    def go(rev):
+        try:
+            proc.rollback_policy(HOME, rev)
+        except Exception as e:
+            errors.append(e)
+    threads = [threading.Thread(target=go, args=(2,)), threading.Thread(target=go, args=(3,))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, errors
+    final = [r for r in rows() if r["file"] == "projects/theta/config.json"]
+    assert json.loads(proj.read_text(encoding="utf-8")) == final[-1]["after"], final[-2:]
 
 
 if __name__ == "__main__":

@@ -224,14 +224,15 @@ def central_config(home=None):
     return json_object(Path(home or os.environ["FACTORY_HOME"]) / "config.json")
 
 
-def runner():
+def runner(conf=None):
     """The mode from `runner` in <FACTORY_HOME>/config.json, the factory-wide configuration: "local" when the
     file or the key is missing, or "docker". Any other value, or a file it cannot read as a JSON object, exits 1."""
     path = Path(os.environ["FACTORY_HOME"]) / "config.json"
-    try:
-        conf = central_config()
-    except ValueError as e:
-        sys.exit(f"factory: {e}")
+    if conf is None:
+        try:
+            conf = central_config()
+        except ValueError as e:
+            sys.exit(f"factory: {e}")
     mode = conf.get("runner", "local")
     if mode not in RUNNERS:
         sys.exit(f"factory: runner {json.dumps(mode)} in {path} is not supported; use \"local\" or \"docker\"")
@@ -378,11 +379,11 @@ def run_limits_problem(central, project):
     return None
 
 
-def containers_problem(home, project):
+def containers_problem(home, project, central=None):
     """Why a project's config.json is outside a central limit in <home>/config.json, a container limit or a run
     limit (run_limits_problem), or None."""
     try:
-        central = central_config(home)
+        central = central_config(home) if central is None else central
         return containers(central, project)[1] or run_limits_problem(central, project)
     except ValueError as e:
         return str(e)
@@ -401,48 +402,58 @@ def policy_revisions(home):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
+def _append_revision(home, file, after, **extra):
+    """Append a revision row for file (relative to home) while the caller holds policy-revisions.lock."""
+    digest = policy_hash(after)
+    rows = policy_revisions(home)
+    last = next((r for r in reversed(rows) if r["file"] == file), None)
+    if last and last["hash"] == digest and not extra:
+        return digest
+    before = last["after"] if last else None
+    changed = sorted(k for k in {*(before or {}), *after} if (before or {}).get(k, ...) != after.get(k, ...))
+    row = {"rev": len(rows) + 1, "time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "file": file,
+           "hash": digest, "changed": changed, "before": before, "after": after, **extra}
+    with (Path(home) / POLICY_REVISIONS).open("a", encoding="utf-8") as f:
+        f.write(json.dumps(row) + "\n")
+    return digest
+
+
 def _revise(home, file, after, **extra):
     """Append a revision row for file (relative to home), whose content is now after, unless its last row has the
     same hash and this is no rollback. A row has rev, time, file, hash, the changed top-level keys, and the content
     before and after. Returns the hash."""
-    digest = policy_hash(after)
     with (Path(home) / "policy-revisions.lock").open("w") as held:  # two runs can start at once
         lock(held)
-        rows = policy_revisions(home)
-        last = next((r for r in reversed(rows) if r["file"] == file), None)
-        if last and last["hash"] == digest and not extra:
-            return digest
-        before = last["after"] if last else None
-        changed = sorted(k for k in {*(before or {}), *after} if (before or {}).get(k, ...) != after.get(k, ...))
-        row = {"rev": len(rows) + 1, "time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "file": file,
-               "hash": digest, "changed": changed, "before": before, "after": after, **extra}
-        with (Path(home) / POLICY_REVISIONS).open("a", encoding="utf-8") as f:
-            f.write(json.dumps(row) + "\n")
-    return digest
+        return _append_revision(home, file, after, **extra)
 
 
-def record_policy(home, project):
+def record_policy(home, project, central=None, config=None):
     """Record the central config.json and the project's as policy revisions when either changed since its last row.
     Returns the policy id, "<central>.<project>" with the first 12 characters of each hash, which a job's rows carry.
     Reads and appends only: the factory never edits either file. Raises ValueError for a file that is not a JSON
     object."""
-    files = ("config.json", f"projects/{project}/config.json")
-    return ".".join(_revise(home, f, json_object(Path(home) / f))[:12] for f in files)
+    items = (("config.json", central), (f"projects/{project}/config.json", config))
+    return ".".join(_revise(home, f, json_object(Path(home) / f) if data is None else data)[:12] for f, data in items)
 
 
 def rollback_policy(home, rev):
     """The operator's rollback: write revision rev's content back to its file and record that as a new revision with
     `rollback` set to rev, so history is never rewritten. A change made by hand since the file's last row is recorded
     first. Returns the file and its new hash. Raises ValueError when there is no such revision."""
-    row = next((r for r in policy_revisions(home) if r["rev"] == rev), None)
-    if row is None:
+    if not (Path(home) / POLICY_REVISIONS).exists():
         raise ValueError(f"no policy revision {rev} in {Path(home) / POLICY_REVISIONS}")
-    path = Path(home) / row["file"]
-    _revise(home, row["file"], json_object(path))
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(row["after"], indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
-    return row["file"], _revise(home, row["file"], row["after"], rollback=rev)
+    with (Path(home) / "policy-revisions.lock").open("w") as held:  # serialise capture, file replace and append
+        lock(held)
+        row = next((r for r in policy_revisions(home) if r["rev"] == rev), None)
+        if row is None:
+            raise ValueError(f"no policy revision {rev} in {Path(home) / POLICY_REVISIONS}")
+        path = Path(home) / row["file"]
+        _append_revision(home, row["file"], json_object(path))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(row["after"], indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
+        return row["file"], _append_revision(home, row["file"], row["after"], rollback=rev)
 
 
 def run_command(role, job_id, cmd, cwd, env=None, stage=None, values=None, **popen_kwargs):
