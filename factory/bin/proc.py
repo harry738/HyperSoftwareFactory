@@ -199,6 +199,7 @@ LOCAL_HOSTS = "localhost,127.0.0.1,::1"  # NO_PROXY of every job container, befo
 # must set each one the centre sets, at or below it (run_limits_problem).
 RUN_LIMITS = ("job_budget_usd", "daily_budget_usd", "stage_budget_usd", "stage_max_turns", "stage_timeout_minutes",
               "stage_command_timeout_minutes", "stage_stall_minutes", "quota_5h_pct", "quota_7d_pct")
+# quota_5h_pct, quota_7d_pct (RM-101): the share of a subscription window at which the run holds, so lower is tighter.
 # In the factory home: one row per change to the central or a project's config.json, appended and never rewritten.
 POLICY_REVISIONS = "policy-revisions.jsonl"
 
@@ -433,10 +434,13 @@ def record_policy(home, project):
 def rollback_policy(home, rev):
     """The operator's rollback: write revision rev's content back to its file and record that as a new revision with
     `rollback` set to rev, so history is never rewritten. A change made by hand since the file's last row is recorded
-    first. Returns the file and its new hash. Raises ValueError when there is no such revision."""
+    first. Returns the file and its new hash. Raises ValueError when there is no such revision, or its file is
+    not config.json or a project's."""
     row = next((r for r in policy_revisions(home) if r["rev"] == rev), None)
     if row is None:
         raise ValueError(f"no policy revision {rev} in {Path(home) / POLICY_REVISIONS}")
+    if not re.fullmatch(r"config\.json|projects/(?!\.\.?/)[^/\\]+/config\.json", row["file"]):
+        raise ValueError(f"policy revision {rev} names {row['file']!r}, not config.json or a project's")
     path = Path(home) / row["file"]
     _revise(home, row["file"], json_object(path))
     tmp = path.with_suffix(".tmp")

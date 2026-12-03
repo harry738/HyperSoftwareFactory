@@ -175,7 +175,7 @@ def log_event(job, old):
            "gate": job.get("gate"), "reviews": job.get("reviews"),
            "pr": job.get("pr"), "decision": first_line(job_dir(job["id"]) / "decision.md"),
            "stopped_in": job.get("stopped_in"),
-           "policy": os.environ.get("FACTORY_POLICY")}  # the run's policy id (proc.record_policy); None by hand
+           "policy_id": os.environ.get("FACTORY_POLICY")}  # the run's policy id (proc.record_policy); None by hand
     # Two `job` processes (a run, and a person's command) can log at once; append isn't atomic on Windows.
     with (JOBS / "events.lock").open("w") as held:
         proc.lock(held)

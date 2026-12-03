@@ -117,6 +117,11 @@ def test_rollback_writes_an_old_revision_back_as_a_new_one_and_keeps_history():
     assert code != 0 and "no policy revision 99" in out and len(rows()) == 5, out
     code, out = factory("config", "rollback", "x")
     assert code != 0 and len(rows()) == 5, out
+    # A row naming any other file, here outside the home, is refused and nothing is written.
+    with LOG.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({**now[4], "rev": 6, "file": "../x"}) + "\n")
+    code, out = factory("config", "rollback", "6")
+    assert code != 0 and "'../x', not config.json" in out and len(rows()) == 6 and not (HOME.parent / "x").exists(), out
 
 
 def test_a_jobs_events_carry_the_policy_id_it_ran_under():
@@ -130,10 +135,9 @@ def test_a_jobs_events_carry_the_policy_id_it_ran_under():
     env = {**os.environ, "FACTORY_PROJECT": "eps", "FACTORY_POLICY": "aaaaaaaaaaaa.bbbbbbbbbbbb", "FACTORY_GH": FAIL}
     subprocess.run([sys.executable, "-X", "utf8", "-c", code, str(BIN / "job")], env=env, check=True)
     row = json.loads((jobs / "events.jsonl").read_text().splitlines()[-1])
-    assert row["policy"] == "aaaaaaaaaaaa.bbbbbbbbbbbb" and row["to"] == "build", row
-    # run sets it for every job command, and writes it on each stage's usage row.
+    assert row["policy_id"] == "aaaaaaaaaaaa.bbbbbbbbbbbb" and row["to"] == "build", row
+    # run sets it for every job command; test_run.py reads it back from a real usage.jsonl row.
     assert 'POLICY = os.environ["FACTORY_POLICY"] = proc.record_policy(' in (BIN / "run").read_text(encoding="utf-8")
-    assert '"policy": POLICY' in (BIN / "run").read_text(encoding="utf-8")
 
 
 if __name__ == "__main__":
