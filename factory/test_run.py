@@ -493,6 +493,7 @@ def test_a_passing_failure_is_tried_again():
     assert job(3)["stage"] == "needs-human"
     spec = [json.loads(line) for line in (folder(3) / "usage.jsonl").read_text().splitlines() if '"spec-writer"' in line]
     assert [(r["how"], r["class"]) for r in spec] == [("failed", "transient"), ("ok", "ok")], spec
+    assert all(re.fullmatch(r"[0-9a-f]{12}\.[0-9a-f]{12}", r["policy_id"]) for r in spec), spec  # the run's policy
     again = [c for c in calls() if c["agent"] == "spec-writer"][-1]["args"]
     assert again[again.index("--resume") + 1] == "s-flaky", "the retry should resume the failed session"
 
