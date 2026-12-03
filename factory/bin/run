@@ -448,7 +448,8 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
                     said += f" ({row['why']}; not held again)"
                 with path.open("a") as f:
                     f.write(json.dumps(row) + "\n")
-            quota_seen(j, agent, started, bool(result.get("session_id")) or any(said_assistant(t) for t in tail))
+            quota_seen(j, agent, started, (bool(result.get("session_id")) and row["class"] != "config")
+                       or any(said_assistant(t) for t in tail))
             if row["class"] == "quota":  # not the job's fault: it stays in its stage, its round unused, until the reset
                 raise Halt(f"{j['id']}'s {agent} stage hit the subscription's usage limit ({said}). The job stays in "
                            "its stage and resumes from its session after the reset.")

@@ -1833,8 +1833,9 @@ def test_429_text_from_the_code_under_build_does_not_halt_the_run():
 
 def test_a_refused_login_is_a_config_failure():
     label(91)
-    res = factory("run", "demo", FAKE_RESULT="intake=Failed to authenticate. API Error: 401 authentication_error")
-    assert res.returncode == 1 and "intake failed" in res.stdout, res.stdout + res.stderr
+    res = factory("run", "demo", FAKE_RESULT="intake=Failed to authenticate. API Error: 401 authentication_error",
+                  QUOTA_FILE=quota_file(0.5, 3600))  # a session id, but the model was never called: not blind
+    assert res.returncode == 1 and "intake failed" in res.stdout and "quota gate blind" not in res.stdout, res.stdout + res.stderr
     rows = [json.loads(line) for line in (JOBS / job_for_issue(91)["id"] / "usage.jsonl").read_text().splitlines()]
     assert [r["class"] for r in rows] == ["config"], rows
     res = factory("run", "demo", QUOTA_FILE=(TMP / "no-quota.json").as_posix())  # no reading: the stages run
