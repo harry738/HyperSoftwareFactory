@@ -219,12 +219,12 @@ def last_session(j, agent):
 def watch(job_id, cmd, cwd, env, stage, stall=None):
     """Run one stage and read its event stream. Kills it when it runs past the stage
     timeout or prints nothing for the stall limit (stall, or the stage's). Returns (how it ended,
-    its final result event, its last lines of output)."""
+    its final result event, its last lines of output, whether an assistant event was seen)."""
     stall = stall or STALL
     p = proc.run_command("agent", job_id, cmd, cwd, env, stage=stage, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                          encoding="utf-8", errors="replace", start_new_session=not proc.WINDOWS)
     start = time.monotonic()
-    last, result, tail = [start], {}, []
+    last, result, tail, spoke = [start], {}, [], [False]
 
     def read():
         for line in p.stdout:
@@ -234,8 +234,11 @@ def watch(job_id, cmd, cwd, env, stage, stall=None):
                 event = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(event, dict) and event.get("type") == "result":
-                result.update(event)
+            if isinstance(event, dict):
+                if event.get("type") == "result":
+                    result.update(event)
+                elif event.get("type") == "assistant":
+                    spoke[0] = True
 
     reader = threading.Thread(target=read, daemon=True)
     reader.start()
@@ -248,7 +251,7 @@ def watch(job_id, cmd, cwd, env, stage, stall=None):
         proc.kill_tree(p.pid)
         p.wait()
     reader.join(5)
-    return how or ("ok" if p.returncode == 0 and not result.get("is_error") else "failed"), result, tail
+    return how or ("ok" if p.returncode == 0 and not result.get("is_error") else "failed"), result, tail, spoke[0]
 
 
 def models_to_try(model):
@@ -322,22 +325,16 @@ def over_quota(j, agent):
 
 
 def quota_clear(started):
-    """True when a reading taken since the stage started has both windows below their thresholds and neither has
-    reset since: a 429 that names a usage limit is then this model's own limit or a passing one, not the
-    subscription's. An older reading says nothing about the window the 429 came from."""
+    """True when a reading taken since the stage started has both windows below their thresholds, neither is
+    rejected or followed by an unmeasured 429, and neither has reset since: a 429 that names a usage limit is
+    then this model's own limit or a passing one, not the subscription's. An older reading or one superseded by
+    a 429 without fresh utilization says nothing about the window the 429 came from."""
     reading, now = quota_reading() or {}, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return str(reading.get("observed_at", "")) >= started and all(
+    observed, limited = str(reading.get("observed_at", "")), str(reading.get("limited_at", ""))
+    return (observed >= started and (not limited or observed > limited) and all(
         isinstance(w := reading.get(window), dict) and isinstance(w.get("utilization"), (int, float))
-        and w["utilization"] * 100 < pct and str(w.get("reset_at", "")) > now for window, pct in QUOTA_PCT.items())
-
-
-def said_assistant(line):
-    """Whether one line of a stage's output is the CLI's own event of a model reply, not text that names one."""
-    try:
-        event = json.loads(line)
-    except ValueError:
-        return False
-    return isinstance(event, dict) and event.get("type") == "assistant"
+        and w["utilization"] * 100 < pct and w.get("status") != "rejected"
+        and str(w.get("reset_at", "")) > now for window, pct in QUOTA_PCT.items()))
 
 
 def quota_seen(j, agent, started, ran):
@@ -392,7 +389,7 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
     if DOCKER:  # pin the model proxy route and proxy settings (including private service hosts in NO_PROXY)
         pinned.update(proc.login_route(proc.run_hosts(agent, CONTAINERS, CONFIG)))
     before = [r for r in usage(j) if r["agent"] == agent and r["round"] == j["round"]]
-    if before and before[-1].get("class") == "quota":  # the window filled mid-stage: carry on where it stopped
+    if before and (before[-1].get("class") == "quota" or "why" in before[-1]):  # cut by the usage limit (or its cap)
         resume = before[-1].get("session") or resume
     tried = models_to_try(model or definition["model"])
     for m in tried:
@@ -416,8 +413,8 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
             start, started = time.monotonic(), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             if DOCKER:
                 _, out = proc.stage_folders(d, agent, LAYOUT["checks"])
-            how, result, tail = watch(j["id"], base + (["--resume", resume] if resume else []),
-                                      worktree if worktree.exists() else REPO, env, agent)
+            how, result, tail, spoke = watch(j["id"], base + (["--resume", resume] if resume else []),
+                                             worktree if worktree.exists() else REPO, env, agent)
             if DOCKER:
                 name = OUTPUTS.get(agent) or f"round-{j['round']}/review-{agent.removeprefix('reviewer-')}.md"
                 # a stage that read "at the same path" as /out/job/<name> is met there too, seen live. Read as
@@ -432,7 +429,7 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
             row = {"agent": agent, "model": m, "mcp": sorted(servers), "round": j["round"], "ok": how == "ok",
                    "how": how, "class": failure_class(how, result, tail), "cost_usd": STAGE_BUDGET if cost is None else cost,
                    "session": result.get("session_id"), "seconds": int(time.monotonic() - start), "day": today(),
-                   "policy": POLICY, "run": RUN}
+                   "policy_id": POLICY, "run": RUN}
             if cost is None:
                 row["estimated"] = True
             if row["class"] == "quota" and quota_clear(started):  # the windows have room: retry, or the ladder, as before
@@ -448,15 +445,14 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
                     said += f" ({row['why']}; not held again)"
                 with path.open("a") as f:
                     f.write(json.dumps(row) + "\n")
-            quota_seen(j, agent, started, (bool(result.get("session_id")) and row["class"] != "config")
-                       or any(said_assistant(t) for t in tail))
+            quota_seen(j, agent, started, (bool(result.get("session_id")) and row["class"] != "config") or spoke)
             if row["class"] == "quota":  # not the job's fault: it stays in its stage, its round unused, until the reset
                 raise Halt(f"{j['id']}'s {agent} stage hit the subscription's usage limit ({said}). The job stays in "
                            "its stage and resumes from its session after the reset.")
+            resume = result.get("session_id") or resume
             if row["class"] != "transient":
                 break
             say(j, f"{agent} failed for a passing reason ({said}); trying again")
-            resume = result.get("session_id") or resume
         # Only the CLI's own report of an unavailable model moves the stage down the ladder: not a match in
         # other output, such as a crash trace, and not a rate limit, which was retried above. Any other
         # failure stops it as before.
@@ -660,7 +656,7 @@ def isolated(j):
     env = {k: v for k, v in os.environ.items() if k not in TOKENS}
     # Check 7 runs Claude Code and prints nothing for up to its own two-minute limit, so a short stage stall limit
     # must not kill the check that guards every stage.
-    how, _, tail = watch(j["id"], ["python", VERIFY, "job", *hidden], REPO, env, "builder", stall=max(STALL, 300))
+    how, _, tail, _ = watch(j["id"], ["python", VERIFY, "job", *hidden], REPO, env, "builder", stall=max(STALL, 300))
     if how != "ok":
         print("\n".join(tail), flush=True)
         sys.exit(f"isolation: a check failed in {j['id']}'s job container ({how}), so this run stops before any stage")

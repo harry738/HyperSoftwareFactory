@@ -189,7 +189,7 @@ def test_settings_fix_button():
     site = Path(tempfile.mkdtemp(prefix="dash-browser-"))
     make_hub_site(site)
     row = {"id": "auto-delete", "ok": False, "what": "head branches deleted on merge", "fix": "turn it on",
-           "change": "PATCH repos/{owner}/{repo} delete_branch_on_merge=true"}
+           "change": "PATCH repos/{owner}/{repo} delete_branch_on_merge=true", "approval": "0123456789abcdef"}
     settings = site / "alpha" / "settings.json"
     settings.write_text(json.dumps({**json.loads(settings.read_text()), "readiness": [row]}), encoding="utf-8")
     posts = []
@@ -230,7 +230,7 @@ def test_settings_fix_button():
             page.once("dialog", lambda d: d.accept())
             page.click("#s-body .s-fix")
             page.wait_for_selector("#s-body .s-fixed")
-            assert posts == [("/alpha/fix", "application/json", {"id": "auto-delete"})], posts
+            assert posts == [("/alpha/fix", "application/json", {"id": "auto-delete", "approval": "0123456789abcdef"})], posts
             assert "Done: head branches deleted on merge: done" in page.inner_text("#s-body .s-fixed")
             assert page.locator("#s-body .s-fix").count() == 0, "the row is fixed: no FIX button"
             browser.close()
@@ -250,7 +250,7 @@ def test_settings_fix_does_not_reopen_or_leak_after_close():
     (site / "projects.json").write_text(json.dumps([projects[0], beta]), encoding="utf-8")
     (site / "beta" / "jobs").mkdir(parents=True)
     row = {"id": "auto-delete", "ok": False, "what": "head branches deleted on merge", "fix": "turn it on",
-           "change": "PATCH repos/{owner}/{repo} delete_branch_on_merge=true"}
+           "change": "PATCH repos/{owner}/{repo} delete_branch_on_merge=true", "approval": "0123456789abcdef"}
     alpha_settings = json.loads((site / "alpha" / "settings.json").read_text(encoding="utf-8"))
     (site / "alpha" / "settings.json").write_text(json.dumps({**alpha_settings, "readiness": [row]}), encoding="utf-8")
     (site / "beta" / "settings.json").write_text(json.dumps({**alpha_settings, "readiness": []}), encoding="utf-8")

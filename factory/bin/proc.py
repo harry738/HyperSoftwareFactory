@@ -14,13 +14,15 @@
   run_command(role, ...)  start an agent stage, checks.sh or setup.sh for a job; the one place they start
   stage_folders(...)      docker mode: a stage run's fresh inputs and empty output folder, from the job folder
   script_run(...)         docker mode: a checks.sh or setup.sh run's folders, and the command its container runs
-  git_run(...)            docker mode: a bundle or sync run's fresh input and output folders
-  git_command(...)        docker mode: the fixed command a bundle or sync run's container runs in the job's clone
+  git_run(...)            docker mode: a bundle, sync or head run's fresh input and output folders
+  git_command(...)        docker mode: the fixed command a bundle, sync or head run's container runs in the job's clone
   read_output(...)        docker mode: read one file from a run's output folder without following a link
   private_cache(...)      docker mode: a job's private package cache, which starts as a copy of the trusted one
   remove_tree(path)       delete a folder a job container wrote, never changing anything a link in it points at
   collect(...)            docker mode: copy the files a stage may write from its output folder into the job folder
   lock(f)                 wait for an exclusive lock on an open file, as flock does
+  approval(...)           the hash of an action, its target and exactly what the operator was shown
+  approved(...)           whether an approval still matches what it was for; appended to the events log either way
   spawn_detached(...)     start a process that outlives the script (the review dev server)
   listening(port)         PIDs listening on a TCP port
   stop_port(port)         stop whatever listens on a port, with its child processes
@@ -149,9 +151,9 @@ def layout():
 ROLES = ("agent", "checks", "setup", "git")
 # docker mode: the launcher roles a checks.sh, setup.sh or git run may take. setup-base is setup.sh on a clean copy of
 # a commit already on the base branch, the only run that writes the project's trusted package cache. setup-gate is the
-# gate's setup.sh on its clean checkout of the candidate commit. bundle and sync are the two fixed git commands
+# gate's setup.sh on its clean checkout of the candidate commit. bundle, sync and head are the fixed git commands
 # (git_command) that run in a job's clone, so the engine never runs git there.
-SCRIPT_STAGES = {"checks": ("checks",), "setup": ("setup", "setup-base", "setup-gate"), "git": ("bundle", "sync")}
+SCRIPT_STAGES = {"checks": ("checks",), "setup": ("setup", "setup-base", "setup-gate"), "git": ("bundle", "sync", "head")}
 RUNNERS = ("local", "docker")
 # The only environment names a job container gets, with the caller's values. Neither GitHub tokens nor the model
 # login ever enter a job container: egress-model injects the model login outside it.
@@ -199,6 +201,7 @@ LOCAL_HOSTS = "localhost,127.0.0.1,::1"  # NO_PROXY of every job container, befo
 # must set each one the centre sets, at or below it (run_limits_problem).
 RUN_LIMITS = ("job_budget_usd", "daily_budget_usd", "stage_budget_usd", "stage_max_turns", "stage_timeout_minutes",
               "stage_command_timeout_minutes", "stage_stall_minutes", "quota_5h_pct", "quota_7d_pct")
+# quota_5h_pct, quota_7d_pct (RM-101): the share of a subscription window at which the run holds, so lower is tighter.
 # In the factory home: one row per change to the central or a project's config.json, appended and never rewritten.
 POLICY_REVISIONS = "policy-revisions.jsonl"
 
@@ -442,7 +445,8 @@ def record_policy(home, project, central=None, config=None):
 def rollback_policy(home, rev):
     """The operator's rollback: write revision rev's content back to its file and record that as a new revision with
     `rollback` set to rev, so history is never rewritten. A change made by hand since the file's last row is recorded
-    first. Returns the file and its new hash. Raises ValueError when there is no such revision."""
+    first. Returns the file and its new hash. Raises ValueError when there is no such revision, or its file is
+    not config.json or a project's."""
     if not (Path(home) / POLICY_REVISIONS).exists():
         raise ValueError(f"no policy revision {rev} in {Path(home) / POLICY_REVISIONS}")
     with (Path(home) / "policy-revisions.lock").open("w") as held:  # serialise capture, file replace and append
@@ -450,6 +454,8 @@ def rollback_policy(home, rev):
         row = next((r for r in policy_revisions(home) if r["rev"] == rev), None)
         if row is None:
             raise ValueError(f"no policy revision {rev} in {Path(home) / POLICY_REVISIONS}")
+        if not re.fullmatch(r"config\.json|projects/(?!\.\.?/)[^/\\]+/config\.json", row["file"]):
+            raise ValueError(f"policy revision {rev} names {row['file']!r}, not config.json or a project's")
         path = Path(home) / row["file"]
         _append_revision(home, row["file"], json_object(path))
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -558,8 +564,9 @@ def script_run(role, job_id, script, values=None):
 
 
 def git_run(role, job_id):
-    """docker mode: make a bundle or sync run's input and output folders fresh, <work>/runs/<job>/<role>/in and /out,
-    and return them. The engine puts sync's bundle in the input folder; bundle writes job.bundle to the output one."""
+    """docker mode: make a bundle, sync or head run's input and output folders fresh, <work>/runs/<job>/<role>/in and
+    /out, and return them. The engine puts sync's bundle in the input folder; bundle writes job.bundle and head writes
+    head to the output one."""
     run = layout()["jobs"].parent / "runs" / job_id / role
     for folder in (run / "in", run / "out"):
         shutil.rmtree(folder, ignore_errors=True)
@@ -572,11 +579,12 @@ UNCOMMITTED = 3
 
 
 def git_command(role, job_id, base="", merge=""):
-    """docker mode: the one command a bundle or sync run's container may run, in the job's clone at /work. The
+    """docker mode: the one command a bundle, sync or head run's container may run, in the job's clone at /work. The
     launcher refuses any other. bundle writes the job's branch, factory/<job>, with its whole history, to
     /out/job.bundle, and exits UNCOMMITTED when the working copy has uncommitted changes. sync fetches origin/<base>
     from /job/sync.bundle, which the engine wrote from its own clone, and with `merge` "yes" merges it into the job's
-    branch. Values go to sh as arguments, never into the script."""
+    branch. head verifies HEAD matches factory/<job> and writes the commit SHA to /out/head. Values go to sh as
+    arguments, never into the script."""
     if role == "bundle":
         return ["sh", "-c", 'test -z "$(git --no-optional-locks status --porcelain)" || '
                 f'{{ echo "the working copy has uncommitted changes"; exit {UNCOMMITTED}; }}; '
@@ -585,6 +593,13 @@ def git_command(role, job_id, base="", merge=""):
         return ["sh", "-c", 'git fetch -q --no-tags /job/sync.bundle "+refs/remotes/origin/$1:refs/remotes/origin/$1" '
                 '&& if [ -n "$2" ]; then git merge -q --no-edit "origin/$1" || { git merge --abort; exit 1; }; fi',
                 "sync", base, merge]
+    if role == "head":
+        return ["sh", "-c",
+                'h=$(git --no-optional-locks rev-parse --verify -q HEAD) || exit 1; '
+                'b=$(git --no-optional-locks rev-parse --verify -q "$1") || exit 1; '
+                '[ "$h" = "$b" ] || { echo "HEAD ($h) does not match $1 ($b)"; exit 1; }; '
+                'printf "%s\\n" "$h" > "/out/head"',
+                "head", f"refs/heads/factory/{job_id}"]
     sys.exit(f"factory: no git command for {role!r}")
 
 
@@ -733,6 +748,24 @@ def lock(f):
     else:
         import fcntl
         fcntl.flock(f, fcntl.LOCK_EX)
+
+
+def approval(action, target, shown):
+    """The hash an operator approves: of the action, its target and exactly what they were shown (RM-103)."""
+    return hashlib.sha256(json.dumps([action, target, shown], sort_keys=True).encode()).hexdigest()[:16]
+
+
+def approved(jobs, action, target, shown, given):
+    """Whether `given` approves what `shown` is now. Re-hashed at the moment of acting, so an approval of
+    something that has since changed is refused. Each check is a row in the jobs folder's events.jsonl."""
+    ok = given == approval(action, target, shown)
+    jobs.mkdir(parents=True, exist_ok=True)
+    with (jobs / "events.lock").open("w") as held:  # as job's log_event: a run may be logging too
+        lock(held)
+        with (jobs / "events.jsonl").open("a") as f:
+            f.write(json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "approval": action,
+                                "target": target, "hash": given, "ok": ok}) + "\n")
+    return ok
 
 
 def spawn_detached(cmd, cwd, log_path):

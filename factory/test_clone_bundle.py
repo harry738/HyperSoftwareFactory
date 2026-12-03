@@ -440,6 +440,63 @@ def test_failed_clone_at_create_leaves_no_record_and_allows_retry():
     assert (Path(j["worktree"]) / ".git").is_dir(), j
 
 
+def test_docker_retry_approval_binds_to_the_job_clones_current_head():
+    """In docker mode, retry previews and verifies the job clone's current head (through launcher role head, never
+    git in control), even before bundle import or with uncommitted edits, and fails closed if unreadable."""
+    j = t.job_for_issue(66)  # created in the preceding test; engine clone's branch is still at origin/main
+    # Stop the job while the engine clone's branch is still at origin/main (simulating a timed-out stage before import).
+    stop = subprocess.run([sys.executable, str(BIN / "job"), "stop", j["id"]],
+                          input="builder timed out\n", env=t.env(FACTORY_PROJECT="demo"), capture_output=True, text=True)
+    assert stop.returncode == 0, stop.stdout + stop.stderr
+    clone = Path(j["worktree"])
+    c_env = {**t.env(), "FAKE_CONTAINER": "1"}  # runs as the job container, not control
+
+    def cgit(*args):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.test",
+                               "-c", "commit.gpgsign=false", *args],
+                              cwd=clone, env=c_env, capture_output=True, text=True, check=True).stdout.strip()
+
+    # Make an unimported commit in the job clone AND leave an uncommitted file (common when a builder times out).
+    (clone / "wip.txt").write_text("draft\n")
+    cgit("commit", "-q", "--allow-empty", "-m", "unimported builder commit 1")
+    head1 = cgit("rev-parse", "HEAD")
+    assert ref(j["branch"]) != head1, "engine clone still has the old pre-import commit"
+
+    preview = subprocess.run([sys.executable, str(BIN / "job"), "retry", j["id"]],
+                             env=t.env(FACTORY_PROJECT="demo"), capture_output=True, text=True)
+    assert preview.returncode == 0 and "approve exactly this" in preview.stdout, preview.stdout + preview.stderr
+    assert head1 in preview.stdout and ref(j["branch"]) not in preview.stdout, preview.stdout
+    approval1 = preview.stdout.split()[-1]
+
+    # A subsequent commit in the stopped job clone invalidates approval1 even though the engine clone did not move.
+    cgit("commit", "-q", "--allow-empty", "-m", "unimported builder commit 2")
+    head2 = cgit("rev-parse", "HEAD")
+    assert head2 != head1 and ref(j["branch"]) != head2
+    stale = subprocess.run([sys.executable, str(BIN / "job"), "retry", j["id"], approval1],
+                           env=t.env(FACTORY_PROJECT="demo"), capture_output=True, text=True)
+    assert stale.returncode == 1 and "is not what approval" in stale.stderr and head2 in stale.stderr, stale.stderr
+    assert t.job_for_issue(66)["stage"] == "needs-human"
+    logged = json.loads((t.JOBS / "events.jsonl").read_text().splitlines()[-1])
+    assert logged["approval"] == "retry" and logged["target"] == j["id"] and logged["ok"] is False, logged
+
+    # Fail closed if HEAD no longer matches the job's branch (e.g. detached HEAD).
+    cgit("checkout", "-q", "--detach", head1)
+    detached = subprocess.run([sys.executable, str(BIN / "job"), "retry", j["id"]],
+                              env=t.env(FACTORY_PROJECT="demo"), capture_output=True, text=True)
+    assert detached.returncode == 1 and "approve exactly this" not in detached.stdout + detached.stderr, detached.stderr
+    assert "could not read" in detached.stderr and t.job_for_issue(66)["stage"] == "needs-human", detached.stderr
+
+    # Restore branch checkout, re-preview against head2, and retry succeeds.
+    cgit("checkout", "-q", j["branch"])
+    preview2 = subprocess.run([sys.executable, str(BIN / "job"), "retry", j["id"]],
+                              env=t.env(FACTORY_PROJECT="demo"), capture_output=True, text=True)
+    assert preview2.returncode == 0 and head2 in preview2.stdout, preview2.stdout
+    ok = subprocess.run([sys.executable, str(BIN / "job"), "retry", j["id"], preview2.stdout.split()[-1]],
+                        env=t.env(FACTORY_PROJECT="demo"), capture_output=True, text=True)
+    assert ok.returncode == 0 and "back in intake" in ok.stdout, ok.stdout + ok.stderr
+    assert t.job_for_issue(66)["stage"] == "intake"
+
+
 def test_the_engine_ran_no_git_command_in_a_job_clone():
     found = seen()
     assert found and any(os.path.samefile(s["places"][0], REPO) for s in found if Path(s["places"][0]).exists())

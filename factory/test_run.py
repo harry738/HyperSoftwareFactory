@@ -230,7 +230,10 @@ if os.environ.get("FAKE_RESULT", "").partition("=")[0] == agent and ("--resume" 
                       "session_id": "s-cut-" + agent}))
     sys.exit(1)
 if os.environ.get("FAKE_UNAVAILABLE") and a[a.index("--model") + 1] == os.environ["FAKE_UNAVAILABLE"]:
-    print(json.dumps({"type": "result", "is_error": True, "result": os.environ.get("FAKE_UNAVAILABLE_SAYS") or "You've hit your Fable limit, resets 7am"}))
+    out = {"type": "result", "is_error": True, "result": os.environ.get("FAKE_UNAVAILABLE_SAYS") or "You've hit your Fable limit, resets 7am"}
+    if os.environ.get("FAKE_UNAVAILABLE_SESSION"):
+        out["session_id"] = os.environ["FAKE_UNAVAILABLE_SESSION"]
+    print(json.dumps(out))
     sys.exit(1)
 if os.environ.get("FAKE_STALL") == agent:
     time.sleep(120)
@@ -313,6 +316,14 @@ def job_cmd(*args):
     return res.stdout
 
 
+def retry(job_id):
+    """`job retry` as the operator runs it: shown first, then approved with the approval it printed."""
+    res = subprocess.run([sys.executable, str(BIN / "job"), "retry", job_id], env=env(FACTORY_PROJECT="demo"),
+                         capture_output=True, text=True)
+    assert res.returncode == 0 and "approve exactly this" in res.stdout, res.stdout + res.stderr
+    return job_cmd("retry", job_id, res.stdout.split()[-1])
+
+
 def gh_state(change=None):
     state = json.loads((TMP / "gh-state.json").read_text())
     if change:
@@ -338,7 +349,7 @@ def stages_run(n):
 
 
 def events(n):
-    return [e for e in map(json.loads, (JOBS / "events.jsonl").read_text().splitlines()) if e["issue"] == n]
+    return [e for e in map(json.loads, (JOBS / "events.jsonl").read_text().splitlines()) if e.get("issue") == n]
 
 
 def job(n):
@@ -468,7 +479,7 @@ def test_reviewers_get_read_only_tools():
 
 
 def test_every_stage_change_is_in_the_event_log():
-    rows = [json.loads(line) for line in (JOBS / "events.jsonl").read_text().splitlines()]
+    rows = [r for r in map(json.loads, (JOBS / "events.jsonl").read_text().splitlines()) if "to" in r]  # not approvals
     assert [r["to"] for r in rows] == ["intake", "spec", "build", "gate", "review", "approve", "needs-human"], rows
     assert rows[0]["from"] is None and rows[-1]["from"] == "approve"
     last = rows[-1]
@@ -495,6 +506,7 @@ def test_a_passing_failure_is_tried_again():
     assert job(3)["stage"] == "needs-human"
     spec = [json.loads(line) for line in (folder(3) / "usage.jsonl").read_text().splitlines() if '"spec-writer"' in line]
     assert [(r["how"], r["class"]) for r in spec] == [("failed", "transient"), ("ok", "ok")], spec
+    assert all(re.fullmatch(r"[0-9a-f]{12}\.[0-9a-f]{12}", r["policy_id"]) for r in spec), spec  # the run's policy
     again = [c for c in calls() if c["agent"] == "spec-writer"][-1]["args"]
     assert again[again.index("--resume") + 1] == "s-flaky", "the retry should resume the failed session"
 
@@ -515,7 +527,17 @@ def test_a_stalled_stage_is_killed_and_handed_to_a_person():
         assert all("estimated" not in r and r["cost_usd"] == 0.01 for r in rows[:-1]), rows
         assert j["cost_usd"] == 5.02, j  # the job's spend and `factory status` count the estimate
         assert any(line.startswith(j["id"]) and "$5.02" in line for line in factory("status").stdout.splitlines())
-        assert "back in build" in job_cmd("retry", "4")
+        shown = subprocess.run([sys.executable, str(BIN / "job"), "retry", "4"], env=env(FACTORY_PROJECT="demo"),
+                               capture_output=True, text=True)
+        assert shown.returncode == 0 and "stopped_in build" in shown.stdout and job(4)["stage"] == "needs-human", shown.stdout
+        git("commit", "-q", "--allow-empty", "-m", "moved", cwd=j["worktree"])  # the head moves after the operator looked
+        stale = subprocess.run([sys.executable, str(BIN / "job"), "retry", "4", shown.stdout.split()[-1]],
+                               env=env(FACTORY_PROJECT="demo"), capture_output=True, text=True)
+        assert stale.returncode == 1 and "is not what approval" in stale.stderr and job(4)["stage"] == "needs-human", stale.stderr
+        logged = json.loads((JOBS / "events.jsonl").read_text().splitlines()[-1])
+        assert logged["approval"] == "retry" and logged["target"] == j["id"] and logged["ok"] is False, logged
+        assert "back in build" in retry("4")
+        assert json.loads((JOBS / "events.jsonl").read_text().splitlines()[-2])["ok"] is True, "the approval is logged"
         res = factory("run", "demo")
         assert res.returncode == 0, res.stdout + res.stderr
         j = job(4)
@@ -631,7 +653,7 @@ def test_the_spec_writer_can_hand_a_job_to_a_person():
     j = job(11)
     assert j["stage"] == "needs-human" and j["stopped_in"] == "spec" and stages_run(11) == ["intake", "spec-writer"], j
     assert "split it into three" in gh_state()["issues"][10]["comments"][-1], "the reason goes on the issue"
-    job_cmd("retry", j["id"])  # the operator split the issue: try the spec again
+    retry(j["id"])  # the operator split the issue: try the spec again
     assert factory("run", "demo").returncode == 0 and job(11)["stage"] == "needs-human" and "builder" in stages_run(11), job(11)
 
 
@@ -655,7 +677,7 @@ def test_a_reviewer_that_changes_the_branch_stops_the_job():
     gated = (folder(13) / "round-1" / "checks.md").read_text().splitlines()[1]
     review = (folder(13) / "round-1" / "review-code.md").read_text().splitlines()
     assert gated.startswith("COMMIT: ") and review[:2] == ["VERDICT: PASS", gated], review  # the commit it read
-    job_cmd("retry", "13")  # by hand, past the engine's check: `job` won't apply the verdict to the later commit
+    retry("13")  # by hand, past the engine's check: `job` won't apply the verdict to the later commit
     res = subprocess.run([sys.executable, str(BIN / "job"), "advance", "13", "approve"],
                          env=env(FACTORY_PROJECT="demo"), capture_output=True, text=True)
     assert res.returncode != 0 and "written for another commit" in res.stdout + res.stderr, res.stdout + res.stderr
@@ -685,7 +707,7 @@ def test_an_unattended_merge_stops_the_run_when_ci_never_starts():
     assert not list(JOBS.glob("015-*")), "the run must stop, not start the next job"
     # The account is fixed: retry re-runs the jobs GitHub never started, and merges.
     gh_state(lambda s: s["issues"][14].update(labels=[]))
-    job_cmd("retry", j["id"])
+    retry(j["id"])
     config(unattended_merge=True)
     try:
         res = factory("run", "demo")
@@ -1066,6 +1088,8 @@ def test_factory_job_runs_a_job_command_for_the_project():
     assert res.returncode == 0, res.stdout + res.stderr
     assert job_for_issue(44)["stopped_in"] == "build" and job_for_issue(45)["stopped_in"] == "build"
     res = factory("job", "demo", "retry", "44")  # no FACTORY_PROJECT: factory sets the project's layout
+    assert res.returncode == 0 and "approve exactly this" in res.stdout and job_for_issue(44)["stage"] == "needs-human", res.stdout + res.stderr
+    res = factory("job", "demo", "retry", "44", res.stdout.split()[-1])
     assert res.returncode == 0 and "back in build" in res.stdout, res.stdout + res.stderr
     assert job_for_issue(44)["stage"] == "build" and "stopped_in" not in job_for_issue(44)
     res = factory("job", "demo", "retry", "44")  # job's refusal and exit code come through
@@ -1365,7 +1389,7 @@ def test_check_prints_the_readiness_checklist_and_changes_nothing():
         res = factory("check", "demo", "--json")
         assert res.returncode == 0, res.stdout + res.stderr
         rows = json.loads(res.stdout)
-        assert rows and all(set(r) == {"id", "ok", "what", "fix", "change"} and isinstance(r["ok"], bool)
+        assert rows and all(set(r) == {"id", "ok", "what", "fix", "change", *(["payload"] if r["change"] else [])} and isinstance(r["ok"], bool)
                             and all(isinstance(r[k], str) for k in ("id", "what", "fix", "change")) for r in rows), rows
         assert len({r["id"] for r in rows}) == len(rows), "every row has its own id"
         assert {"id": "agents", "ok": True, "what": "AGENTS.md or CLAUDE.md", "fix": "the agents read the project's rules from it",
@@ -1448,7 +1472,7 @@ def test_a_runaway_stage_is_stopped_by_its_time_limit():
     rows = [json.loads(line) for line in (JOBS / j["id"] / "usage.jsonl").read_text().splitlines()]
     assert [(r["how"], r["class"]) for r in rows if r["agent"] == "intake"] == [("timeout", "timeout")], rows
     assert json.loads((CONF / "config.json").read_text())["stage_timeout_minutes"] == 2
-    assert "back in intake" in job_cmd("retry", j["id"])
+    assert "back in intake" in retry(j["id"])
     res = factory("run", "demo", FAKE_RUNAWAY="", FAKE_CAPPED="")
     assert res.returncode == 0, res.stdout + res.stderr
     j = job_for_issue(52)
@@ -1583,7 +1607,25 @@ def test_setup_fixes_repo_settings_and_only_tightens_protection():
         assert gh_state()["repo"]["delete_branch_on_merge"] is False and "protection_put" not in gh_state()
         assert not (CONF / "protection.json").exists(), "a body for a PUT that was not made was left behind"
 
-        for fix in ("auto-delete", "merge-method", "protection"):
+        # The dashboard's FIX sends the approval of the row it showed: a row that changed since is not fixed.
+        res = setup_cmd("demo", "--fix", "auto-delete", "--approve", "0123456789abcdef")
+        assert res.returncode != 0 and "changed since it was approved" in res.stderr, res.stdout + res.stderr
+        assert gh_state()["repo"]["delete_branch_on_merge"] is False, "a refused approval changed the setting"
+        sys.path.insert(0, str(BIN))
+        import proc
+        res = setup_cmd("demo", "--fix", "auto-delete", "--approve", proc.approval("fix", "demo/auto-delete", rows_by_id()["auto-delete"]))
+        assert res.returncode == 0 and "done" in res.stdout, res.stdout + res.stderr
+        logged = [r for r in map(json.loads, (JOBS / "events.jsonl").read_text().splitlines()) if r.get("approval") == "fix"]
+        assert [(r["target"], r["ok"]) for r in logged[-2:]] == [("demo/auto-delete", False), ("demo/auto-delete", True)], logged
+        # It covers what the fix sends too: a stricter setting added since changes the PUT body, not the row's words.
+        shown = rows_by_id()["protection"]
+        gh_state(lambda s: s["protection"].update(required_linear_history={"enabled": True}))
+        words = lambda r: {k: v for k, v in r.items() if k != "payload"}
+        assert words(rows_by_id()["protection"]) == words(shown), shown
+        res = setup_cmd("demo", "--fix", "protection", "--approve", proc.approval("fix", "demo/protection", shown))
+        assert res.returncode != 0 and "changed since it was approved" in res.stderr, res.stdout + res.stderr
+        assert "protection_put" not in gh_state(), "a PUT body nobody approved was sent"
+        for fix in ("merge-method", "protection"):
             res = setup_cmd("demo", "--fix", fix)
             assert res.returncode == 0 and "done" in res.stdout, (fix, res.stdout + res.stderr)
         s = gh_state()
@@ -1843,12 +1885,12 @@ def test_a_refused_login_is_a_config_failure():
     assert res.stdout.count("quota: unknown") == 1 and "quota gate blind" not in res.stdout, res.stdout  # once per run
 
 
-def quota_file(used, reset_in_seconds, observed="2026-01-01T00:00:00Z"):
+def quota_file(used, reset_in_seconds, observed="2026-01-01T00:00:00Z", status="allowed_warning", **extra):
     at = lambda s: datetime.fromtimestamp(time.time() + s, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     path = TMP / "quota.json"
     path.write_text(json.dumps({"5h": {"utilization": 0.1, "status": "allowed", "reset_at": at(3600)},
-                                "7d": {"utilization": used, "status": "allowed_warning", "reset_at": at(reset_in_seconds)},
-                                "observed_at": observed}))
+                                "7d": {"utilization": used, "status": status, "reset_at": at(reset_in_seconds)},
+                                "observed_at": observed, **extra}))
     return path.as_posix()
 
 
@@ -1890,11 +1932,44 @@ def test_a_429_limit_with_room_in_both_windows_moves_down_the_ladder():
     label(95)  # a model's own limit, in the CLI's 429 shape, while the subscription's windows have room
     says = 'API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"You have hit your Fable limit"}}'
     fresh = datetime.fromtimestamp(time.time() + 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")  # since the stage began
-    res = factory("run", "demo", FAKE_UNAVAILABLE="fable", FAKE_UNAVAILABLE_SAYS=says, QUOTA_FILE=quota_file(0.5, 3600, fresh))
+    res = factory("run", "demo", FAKE_UNAVAILABLE="fable", FAKE_UNAVAILABLE_SAYS=says, FAKE_UNAVAILABLE_SESSION="s-cut-fable",
+                  QUOTA_FILE=quota_file(0.5, 3600, fresh))
     assert res.returncode == 0 and "fable is not available" in res.stdout, res.stdout + res.stderr
     assert job_for_issue(95)["stage"] == "needs-human", job_for_issue(95)  # not held
     rows = [json.loads(line) for line in (JOBS / job_for_issue(95)["id"] / "usage.jsonl").read_text().splitlines()]
     assert [(r["model"], r["class"]) for r in rows[:2]] == [("fable", "failed"), ("opus", "ok")], rows
+    fallback = [c["args"] for c in calls() if c["agent"] == "intake" and "Issue: #95." in c["args"][c["args"].index("-p") + 1]][-1]
+    assert fallback[fallback.index("--resume") + 1] == "s-cut-fable", fallback
+
+
+def test_a_429_after_an_earlier_reading_holds_the_job_and_keeps_blind_warning():
+    label(88)  # an unmeasured 429 (limited_at) or a rejected window cannot be cleared by an earlier reading
+    config(stage_budget_usd=0.01)  # a stage with no cost is charged its stage budget: keep today's under the daily budget
+    says = 'API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"You have hit your Fable limit"}}'
+    fresh = datetime.fromtimestamp(time.time() + 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        # An earlier in-stage below-threshold reading followed by an unmeasured 429 holds the job instead of falling back.
+        res = factory("run", "demo", FAKE_UNAVAILABLE="fable", FAKE_UNAVAILABLE_SAYS=says,
+                      QUOTA_FILE=quota_file(0.5, 3600, fresh, limited_at=fresh))
+        assert res.returncode == 0 and "usage limit" in res.stdout and "not available" not in res.stdout, res.stdout + res.stderr
+        assert job_for_issue(88)["stage"] == "intake", job_for_issue(88)
+        # A rejected window also refuses to clear even if utilization is below threshold.
+        res = factory("run", "demo", FAKE_UNAVAILABLE="fable", FAKE_UNAVAILABLE_SAYS=says,
+                      QUOTA_FILE=quota_file(0.5, 3600, fresh, status="rejected"))
+        assert res.returncode == 0 and "usage limit" in res.stdout and "not available" not in res.stdout, res.stdout + res.stderr
+        # A 429 over a stale reading (observed_at before the stage, limited_at after) still warns that the gate is blind.
+        res = factory("run", "demo", FAKE_RESULT="intake=" + says,
+                      QUOTA_FILE=quota_file(0.5, 3600, "2026-01-01T00:00:00Z", limited_at=fresh))
+        assert res.returncode == 0 and "usage limit" in res.stdout and "quota gate blind: " in res.stdout, res.stdout + res.stderr
+        assert json.loads((JOBS.parent / "quota-status.json").read_text())["blind"] is True
+        rows = [json.loads(line) for line in (JOBS / job_for_issue(88)["id"] / "usage.jsonl").read_text().splitlines()]
+        assert [r["class"] for r in rows] == ["quota", "quota", "quota"], rows
+    finally:
+        c = config()
+        c.pop("stage_budget_usd", None)
+        (CONF / "config.json").write_text(json.dumps(c))
+    res = factory("run", "demo")
+    assert res.returncode == 0 and job_for_issue(88)["stage"] == "needs-human", res.stdout + res.stderr
 
 
 def test_a_429_limit_with_only_a_reading_from_before_the_stage_holds_the_job():
@@ -1956,6 +2031,10 @@ def test_only_the_clis_own_reply_events_count_as_model_calls():
     assert res.returncode == 1 and "intake failed" in res.stdout and "quota gate blind" not in res.stdout, res.stdout + res.stderr
     res = factory("run", "demo", FAKE_FAIL="intake", FAKE_RAW=json.dumps({"type": "assistant"}), QUOTA_FILE=quota_file(0.5, 3600))
     assert res.returncode == 1 and "quota gate blind: " in res.stdout, res.stdout + res.stderr
+    # Even when >10 diagnostic lines follow the assistant event and evict it from tail, the blind warning still fires.
+    buried = json.dumps({"type": "assistant"}) + "\n" + "\n".join(f"diag line {i}" for i in range(12))
+    res = factory("run", "demo", FAKE_FAIL="intake", FAKE_RAW=buried, QUOTA_FILE=quota_file(0.5, 3600))
+    assert res.returncode == 1 and "quota gate blind: " in res.stdout, res.stdout + res.stderr
     c = config()
     c.pop("stage_budget_usd")
     (CONF / "config.json").write_text(json.dumps(c))
@@ -1979,6 +2058,8 @@ def test_a_job_held_three_times_for_the_usage_limit_fails_its_stage():
     (CONF / "config.json").write_text(json.dumps(c))
     res = factory("run", "demo")
     assert res.returncode == 0 and job_for_issue(96)["stage"] == "needs-human", res.stdout + res.stderr
+    resumed = [c["args"] for c in calls() if c["agent"] == "builder" and "Issue: #96." in c["args"][c["args"].index("-p") + 1]][-1]
+    assert resumed[resumed.index("--resume") + 1] == "s-cut-builder", resumed
 
 
 def test_a_stage_that_ran_the_model_without_a_cost_still_makes_the_gate_blind():

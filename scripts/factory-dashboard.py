@@ -21,7 +21,7 @@ secrets hidden, the readiness checklist from `factory check <project> --json`, a
 today's spend (UTC) against its daily budget, and the subscription quota gate's last reading
 (work/<project>/quota-status.json, which factory/bin/run writes after each stage). (Readiness's
 one write, an empty-body no-op PATCH on the queue label, proves the token has label write access:
-Issues or Pull requests.) POST /<slug>/fix {"id": ...} is the one
+Issues or Pull requests.) POST /<slug>/fix {"id", "approval"} is the one
 write: the Settings page's Fix button runs `factory setup <project> --fix <id>` after the
 operator confirms the change it shows.
 
@@ -159,12 +159,13 @@ def readiness(project):
         return payload
 
 
-def run_fix(project, row):
-    """Run `factory setup <project> --fix <row>`: {"ok", "output"}. The cached checklist is dropped, so the
-    page's next read shows the row as it is now."""
+def run_fix(project, row, approval):
+    """Run `factory setup <project> --fix <row> --approve <approval>`: {"ok", "output"}. The cached checklist is
+    dropped, so the page's next read shows the row as it is now."""
     with check_locks.setdefault(project, threading.Lock()):  # not while a check of the same project runs
         try:
-            with subprocess.Popen([*FACTORY, "setup", project, "--fix", row], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            with subprocess.Popen([*FACTORY, "setup", project, "--fix", row, "--approve", approval],
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
                                   env={**os.environ, "FACTORY_HOME": str(HOME)}, start_new_session=True) as child:
                 try:
@@ -229,7 +230,11 @@ def settings(p):
         quota = json.loads((p["jobs"].parent / "quota-status.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         quota = None
-    return {"project": p["project"], "config": redact_config(config), "readiness": readiness(p["project"]),
+    rows = readiness(p["project"])
+    if isinstance(rows, list):  # FIX sends back the approval of the row it showed; factory setup re-checks it
+        rows = [{**r, "approval": proc.approval("fix", f"{p['project']}/{r.get('id')}", r)} if r.get("change") else r
+                for r in rows]
+    return {"project": p["project"], "config": redact_config(config), "readiness": rows,
             "spend": {"day": day, "today_usd": spent, "daily_budget_usd": config.get("daily_budget_usd")},
             "quota": quota if isinstance(quota, dict) else None}
 
@@ -266,8 +271,9 @@ class Handler(SimpleHTTPRequestHandler):
         super().do_GET()
 
     def do_POST(self):
-        """POST /<slug>/fix {"id": "<row id>"}: the Settings page's Fix button, after the operator confirmed it.
-        Runs `factory setup <project> --fix <id>`. Only the page itself can send it: the Host must be this
+        """POST /<slug>/fix {"id": "<row id>", "approval": ...}: the Settings page's Fix button, after the operator
+        confirmed it. Runs `factory setup <project> --fix <id> --approve <approval>`, which refuses when the row
+        is no longer the one the operator was shown. Only the page itself can send it: the Host must be this
         machine, the Origin this server, and the body JSON, which a form on another site cannot send."""
         host = self.headers.get("Host", "")
         if urlsplit("//" + host).hostname not in ("localhost", "127.0.0.1") or self.headers.get("Origin") != f"http://{host}":
@@ -291,12 +297,14 @@ class Handler(SimpleHTTPRequestHandler):
             if len(body) != length:
                 return self.send_error(400)
             parsed = json.loads(body)
-            row = parsed.get("id") if isinstance(parsed, dict) else None
+            row, approval = (parsed.get("id"), parsed.get("approval")) if isinstance(parsed, dict) else (None, None)
         except ValueError:
-            row = None
+            row = approval = None
         if not isinstance(row, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", row):
             return self.send_error(400)
-        self.send_json(run_fix(project, row))
+        if not isinstance(approval, str) or not re.fullmatch(r"[0-9a-f]{16}", approval):
+            return self.send_error(400)  # a fix runs only against the row the operator was shown
+        self.send_json(run_fix(project, row, approval))
 
     def mcp_file(self, path):
         """Whether a jobs path names a job's mcp-<agent>.json, however it is spelled: the name is taken from

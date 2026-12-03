@@ -896,7 +896,7 @@ function readinessHtml(rows) {
   if (!Array.isArray(rows)) return `<p class="note">factory check failed: ${esc(rows?.error ?? 'no answer')}</p>`
   return `<div class="ready">${rows.map((r) => `<div class="${r.ok ? '' : 'no'}"><span class="yn">${r.ok ? 'yes' : 'NO'}</span>
     <span>${esc(r.what)}${!r.ok && r.fix ? `<span class="fix">${esc(r.fix)}</span>` : ''}</span>${!r.ok && r.change
-      ? `<button type="button" class="btn s-fix" data-fix="${esc(r.id)}" data-change="${esc(r.change)}"
+      ? `<button type="button" class="btn s-fix" data-fix="${esc(r.id)}" data-change="${esc(r.change)}" data-approval="${esc(r.approval ?? '')}"
           aria-label="Fix: ${esc(r.what)}">FIX</button>` : ''}</div>`).join('')}</div>`
 }
 
@@ -993,7 +993,7 @@ $('s-body').addEventListener('click', async (e) => {
   let said
   try {
     const res = await fetch(`${slug}/fix`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id: b.dataset.fix }) })
+      body: JSON.stringify({ id: b.dataset.fix, approval: b.dataset.approval }) })
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     const r = await res.json()
     said = `${r.ok ? 'Done' : 'Not done'}: ${r.output}`

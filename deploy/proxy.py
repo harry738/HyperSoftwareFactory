@@ -192,9 +192,11 @@ async def forward_chunked(reader, upstream):
         await upstream.drain()
 
 
-def record_quota(header_lines):
+def record_quota(header_lines, status=None):
     """Write quota.json from a response's anthropic-ratelimit- headers: each window's utilization, status and
-    reset_at, and observed_at. A response without them leaves the last reading in place."""
+    reset_at, and observed_at. A non-429 response without them leaves the last reading in place; a 429 without
+    fresh utilization for both windows (or with a rejected status) records limited_at without advancing
+    observed_at, so an earlier below-threshold reading cannot clear the 429 or a blind warning."""
     seen = {}
     for line in header_lines:
         name, _, value = line.partition(b":")
@@ -217,16 +219,26 @@ def record_quota(header_lines):
                 seen.setdefault(window, {})["status"] = value
         except (ValueError, OverflowError, OSError):
             continue
-    if not seen:
+    complete = all("utilization" in seen.get(w, {}) and seen[w].get("status") != "rejected" for w in ("5h", "7d"))
+    unmeasured_429 = status == 429 and not complete
+    if not seen and not unmeasured_429:
         return
     try:
         reading = json.loads(QUOTA_FILE.read_text(encoding="utf-8"))
         reading = reading if isinstance(reading, dict) else {}
     except (OSError, ValueError):
         reading = {}
+    if not seen and not reading:  # no prior reading exists to invalidate; keep quota unknown
+        return
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     for window, fields in seen.items():
         reading[window] = {**(reading.get(window) if isinstance(reading.get(window), dict) else {}), **fields}
-    reading["observed_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if seen:
+        reading["observed_at"] = now
+    if unmeasured_429 or (not complete and "limited_at" in reading):
+        reading["limited_at"] = now
+    elif complete:
+        reading.pop("limited_at", None)
     tmp = QUOTA_FILE.with_name(f".{QUOTA_FILE.name}.tmp")  # same folder, then a rename: readers never see half a file
     try:
         tmp.write_text(json.dumps(reading), encoding="utf-8")
@@ -239,7 +251,9 @@ async def forward_response(up_reader, writer):
     """Forward response status, headers (forcing Connection: close), and stream body byte-for-byte."""
     head = await asyncio.wait_for(up_reader.readuntil(b"\r\n\r\n"), 300)
     lines = head[:-4].split(b"\r\n")
-    record_quota(lines[1:])
+    parts = lines[0].split(b" ", 2)
+    status = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+    record_quota(lines[1:], status)
     out = [lines[0]]
     for line in lines[1:]:
         if line.split(b":", 1)[0].strip().lower() in (b"connection", b"keep-alive"):
