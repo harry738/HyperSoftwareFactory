@@ -44,6 +44,12 @@ and every job stays where it is, for the next run to pick up.
 Each row in a job's usage.jsonl has a `class`: why the stage ended (ok, quota, transient, timeout, stall,
 limit, config or failed). A stage that hits the subscription's usage limit (quota) is not the job's fault:
 the run ends the same way, the job stays in its stage, and the next run resumes the stage's session.
+
+Before every stage the quota gate reads the subscription's window readings, which egress-model writes from the
+model's rate-limit headers ($QUOTA_FILE, default /run/quota/quota.json). A 5-hour or 7-day window at its threshold
+(`quota_5h_pct`, `quota_7d_pct` in $FACTORY_HOME/config.json, 95 by default; a project may set a lower value, never
+a higher one) whose reset is still ahead ends the run the same way, until the reset. No reading yet lets the stage
+run. A stage that made model calls while no new reading arrived prints "quota gate blind", a warning only.
 """
 
 import json
@@ -98,6 +104,19 @@ CONTAINERS = proc.containers(proc.central_config(), CONFIG)[0]  # valid: checked
 if CONTAINERS["services"] and not DOCKER:  # a local run would reach whatever already listens on this machine
     sys.exit(f"factory: containers.services: test services run only with runner \"docker\" ({LAYOUT['config']}); "
              "this run does not start")
+QUOTA_PCT = {}  # window -> the share of it, in percent, at which no stage starts
+for window in ("5h", "7d"):
+    key = f"quota_{window}_pct"
+    most, mine = proc.central_config().get(key, 95), CONFIG.get(key, proc.central_config().get(key, 95))
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and 0 < v <= 100 for v in (most, mine)):
+        sys.exit(f"factory: {key}: give it as a percentage from 1 to 100 ({LAYOUT['config']}); this run does not start")
+    if mine > most:  # a project can tighten the gate, never loosen it
+        sys.exit(f"factory: {key}: {mine} is above the central {most}; a project may only set a lower value "
+                 f"({LAYOUT['config']}); this run does not start")
+    QUOTA_PCT[window] = mine
+QUOTA_FILE = Path(os.environ.get("QUOTA_FILE", "/run/quota/quota.json"))  # written by egress-model (deploy/proxy.py)
+QUOTA_STATUS = JOBS.parent / "quota-status.json"  # the last reading and whether the gate is blind, for the dashboard
+QUOTA_UNKNOWN = []  # "quota: unknown" is said once per run
 VERIFY = (BIN.parents[1] / "deploy" / "verify.py").as_posix()  # the same path in the image's job containers
 # docker mode: the one file each stage may write, copied from its output folder into the job folder.
 OUTPUTS = {"intake": "intake.md", "spec-writer": "spec.md", "builder": "build.md", "approver": "decision.md"}
@@ -259,6 +278,44 @@ def failure_class(how, result, tail):
     return "config" if LOGIN.search(said) else "failed"
 
 
+def quota_reading():
+    """egress-model's last reading of the subscription's windows, or None: no file yet, or one that cannot be read."""
+    try:
+        reading = json.loads(QUOTA_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return reading if isinstance(reading, dict) else None
+
+
+def over_quota(j, agent):
+    """End the run (Halt) before a stage when a window is at its threshold and has not reset yet. With no reading
+    the stage runs: a fresh proxy has none until the first model call, so blocking on it would never start."""
+    reading = quota_reading()
+    if reading is None:
+        if not QUOTA_UNKNOWN:
+            QUOTA_UNKNOWN.append(True)
+            print("quota: unknown (no reading yet); stages run", flush=True)
+        return
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for window, pct in QUOTA_PCT.items():
+        w = reading.get(window)
+        used = w.get("utilization") if isinstance(w, dict) else None
+        if isinstance(used, (int, float)) and used * 100 >= pct and str(w.get("reset_at", "")) > now:
+            raise Halt(f"The subscription's {window} window is {used:.0%} used (the gate is at {pct}%), before "
+                       f"{j['id']}'s {agent} stage. It resets at {w['reset_at']}; every job waits for a run after that.")
+
+
+def quota_seen(j, agent, started, cost):
+    """After a stage: keep the reading for the dashboard, and warn when the stage made model calls but no new
+    reading arrived (a change to the rate-limit headers must not halt the factory, so this never stops it)."""
+    reading = quota_reading()
+    blind = bool(cost) and (DOCKER or reading is not None) and str((reading or {}).get("observed_at", "")) < started
+    if blind:
+        print(f"quota gate blind: {j['id']}'s {agent} stage made model calls and no quota reading arrived", flush=True)
+    with USAGE_LOCK:
+        QUOTA_STATUS.write_text(json.dumps({**(reading or {}), "blind": blind}), encoding="utf-8")
+
+
 def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None):
     """One stage: a headless Claude Code run, inside its limits. True when it finished cleanly.
     `tools` narrows which tools exist, `allow` what they may do without asking; the rest is denied."""
@@ -317,9 +374,10 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
         for wait in [0, *RETRY_WAITS]:
             time.sleep(wait)
             # Every attempt, not only the first: a retry or a model further down the ladder spends too.
+            over_quota(j, agent)
             if over := over_budget(j, agent):
                 return stop(j, over)
-            start = time.monotonic()
+            start, started = time.monotonic(), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             if DOCKER:
                 _, out = proc.stage_folders(d, agent, LAYOUT["checks"])
             how, result, tail = watch(j["id"], base + (["--resume", resume] if resume else []),
@@ -337,6 +395,7 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
                 row["estimated"] = True
             with USAGE_LOCK, (d / "usage.jsonl").open("a") as f:
                 f.write(json.dumps(row) + "\n")
+            quota_seen(j, agent, started, cost)
             if row["class"] == "quota":  # not the job's fault: it stays in its stage, its round unused, until the reset
                 raise Halt(f"{j['id']}'s {agent} stage hit the subscription's usage limit ({said}). The job stays in "
                            "its stage and resumes from its session after the reset.")

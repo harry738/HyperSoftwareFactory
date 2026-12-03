@@ -1795,7 +1795,47 @@ def test_a_refused_login_is_a_config_failure():
     assert res.returncode == 1 and "intake failed" in res.stdout, res.stdout + res.stderr
     rows = [json.loads(line) for line in (JOBS / job_for_issue(91)["id"] / "usage.jsonl").read_text().splitlines()]
     assert [r["class"] for r in rows] == ["config"], rows
-    assert factory("run", "demo").returncode == 0 and job_for_issue(91)["stage"] == "needs-human", job_for_issue(91)
+    res = factory("run", "demo", QUOTA_FILE=(TMP / "no-quota.json").as_posix())  # no reading: the stages run
+    assert res.returncode == 0 and job_for_issue(91)["stage"] == "needs-human", res.stdout + res.stderr
+    assert res.stdout.count("quota: unknown") == 1 and "quota gate blind" not in res.stdout, res.stdout  # once per run
+
+
+def quota_file(used, reset_in_seconds, observed="2026-01-01T00:00:00Z"):
+    at = lambda s: datetime.fromtimestamp(time.time() + s, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    path = TMP / "quota.json"
+    path.write_text(json.dumps({"5h": {"utilization": 0.1, "status": "allowed", "reset_at": at(3600)},
+                                "7d": {"utilization": used, "status": "allowed_warning", "reset_at": at(reset_in_seconds)},
+                                "observed_at": observed}))
+    return path.as_posix()
+
+
+def test_a_window_at_its_threshold_halts_the_run_until_the_reset():
+    label(92)
+    res = factory("run", "demo", QUOTA_FILE=quota_file(0.96, 3600))
+    assert res.returncode == 0 and "7d window is 96% used (the gate is at 95%)" in res.stdout, res.stdout + res.stderr
+    assert job_for_issue(92)["stage"] == "intake" and stages_run(92) == [], job_for_issue(92)  # halted before the stage
+    res = factory("run", "demo", QUOTA_FILE=quota_file(0.96, -60))  # the reset has passed: the old reading no longer applies
+    assert res.returncode == 0 and job_for_issue(92)["stage"] == "needs-human", res.stdout + res.stderr
+    # The reading is from before the stages, which made model calls: the gate is blind, which warns and stops nothing.
+    assert "quota gate blind" in res.stdout, res.stdout
+    status = json.loads((JOBS.parent / "quota-status.json").read_text())
+    assert status["blind"] is True and status["7d"]["utilization"] == 0.96, status
+
+
+def test_a_project_can_tighten_the_quota_gate_and_never_loosen_it():
+    label(93)
+    config(quota_7d_pct=99)
+    res = factory("run", "demo", QUOTA_FILE=quota_file(0.5, 3600))
+    assert res.returncode != 0 and "quota_7d_pct: 99 is above the central 95" in res.stderr, res.stdout + res.stderr
+    assert not any(j["issue"] == 93 for j in map(lambda f: json.loads(f.read_text()), JOBS.glob("*/job.json")))
+    config(quota_7d_pct=40)  # tighter than the centre: a 50% reading now holds the run
+    res = factory("run", "demo", QUOTA_FILE=quota_file(0.5, 3600))
+    assert res.returncode == 0 and "the gate is at 40%" in res.stdout, res.stdout + res.stderr
+    c = config()
+    c.pop("quota_7d_pct")
+    (CONF / "config.json").write_text(json.dumps(c))
+    res = factory("run", "demo", QUOTA_FILE=quota_file(0.5, 3600))
+    assert res.returncode == 0 and job_for_issue(93)["stage"] == "needs-human", res.stdout + res.stderr
 
 
 if __name__ == "__main__":
