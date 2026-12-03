@@ -862,7 +862,7 @@ $('search').addEventListener('input', (e) => { query = e.target.value; render() 
 // ---- Settings ------------------------------------------------------------
 
 // scripts/factory-dashboard.py serves <slug>/settings.json: config.json with its secrets hidden, the rows of
-// `factory check <project> --json` and today's spend. The panel only reads, except a row's FIX button: it shows
+// `factory check <project> --json` and today's spend. The panel only reads (readiness's one write is an empty-body no-op PATCH on the queue label), except a row's FIX button: it shows
 // the exact change, and on the operator's OK POSTs <slug>/fix, which runs `factory setup <project> --fix <id>`.
 let settingsOpen = false
 let settingsOpener = null

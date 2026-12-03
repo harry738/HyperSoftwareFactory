@@ -36,6 +36,19 @@ from pathlib import Path
 WORK, SEEN, MARKER = Path(__WORK__), Path(__SEEN__), Path(__MARKER__)
 BAD_BUNDLES = __BAD__
 REAL = subprocess.Popen
+OUT_JOB = """import subprocess, sys
+from pathlib import Path
+code = subprocess.call(sys.argv[4:])
+src, out, both = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+if src.exists():
+    text = src.read_text()
+    src.unlink()
+    (out / "job").mkdir(exist_ok=True)
+    (out / "job" / src.name).write_text(text)
+    if both:
+        (out / src.name).write_text(text + "\\nfrom /out\\n")
+sys.exit(code)
+"""
 
 
 def inside_a_clone(place):
@@ -106,6 +119,15 @@ if not os.environ.get("FAKE_CONTAINER"):  # an engine process: what the launcher
                     trap.mkdir()  # a folder nothing can be deleted from, holding a link to an engine record
                     os.symlink(os.environ["FAKE_TRAP"], trap / "link")
                     trap.chmod(0o555)
+                saw = SEEN.parent / "intake-saw.json"  # what the job's first intake finds in /work
+                if stage == "intake" and not saw.exists():
+                    saw.write_text(json.dumps(sorted(os.listdir(work)) if work.exists() else []))
+                name = {"intake": "intake.md", "spec-writer": "spec.md"}.get(stage)
+                if name and stage in (os.environ.get("FAKE_OUT_JOB"), os.environ.get("FAKE_OUT_BOTH")):
+                    # the stage writes its file at /out/job/<name>, and for FAKE_OUT_BOTH another at /out/<name> too
+                    out = WORK / "runs" / job_id / stage / "out"
+                    cmd = [sys.executable, "-c", OUT_JOB, str(WORK / "jobs" / job_id / name), str(out),
+                           "1" if os.environ.get("FAKE_OUT_BOTH") == stage else "", *cmd]
             return REAL(cmd, cwd=str(work) if work.exists() else cwd, env=e, **kw)
         if role == "git":  # the fixed command, in the job's clone, with /out and /job where the launcher mounts them
             run = WORK / "runs" / job_id / stage
@@ -180,10 +202,15 @@ def test_the_watch_sees_a_git_command_in_a_job_clone():
 
 
 def test_a_job_gets_its_own_clone_and_its_commits_are_pushed_from_the_engine_clone():
-    res = t.factory("run", "demo", FAKE_HOSTILE="1")
+    # intake writes intake.md at /out/job/, the spec writer spec.md at both /out/job/ and /out/
+    res = t.factory("run", "demo", FAKE_HOSTILE="1", FAKE_OUT_JOB="intake", FAKE_OUT_BOTH="spec-writer")
     assert res.returncode == 0, res.stdout + res.stderr
     j = t.job(1)
     assert j["stage"] == "needs-human" and j["pr"] == 10, j
+    saw = json.loads((t.TMP / "intake-saw.json").read_text())
+    assert ".git" in saw and "AGENTS.md" in saw, f"intake runs in the job's clone, made at create: {saw}"
+    assert (t.folder(1) / "intake.md").read_text().startswith("DECISION: ACCEPT"), "collected from /out/job/"
+    assert (t.folder(1) / "spec.md").read_text().endswith("from /out\n"), "/out/<name> wins over /out/job/<name>"
     clone = Path(j["worktree"])
     assert (clone / ".git").is_dir(), "a clone of its own, not a worktree whose git data is in the main clone"
     assert not (REPO / ".git" / "worktrees").exists() or not list((REPO / ".git" / "worktrees").iterdir())
@@ -390,6 +417,27 @@ def test_removing_a_clone_never_changes_what_a_link_in_it_points_at():
     j, pr = t.run_with_a_ci_wait(65, FAKE_TRAP=str(record))
     assert j["stage"] == "merged", j
     assert record.stat().st_mode == mode and record.read_text() == "{}", oct(record.stat().st_mode)
+
+
+def test_failed_clone_at_create_leaves_no_record_and_allows_retry():
+    """A failed git fetch/clone in docker-mode cmd_create leaves no job record, so a retry creates both."""
+    t.label(66)
+    origin_url = subprocess.run(["git", "remote", "get-url", "origin"], cwd=REPO,
+                                capture_output=True, text=True, check=True).stdout.strip()
+    try:
+        subprocess.run(["git", "remote", "set-url", "origin", (t.TMP / "missing-origin.git").as_posix()],
+                       cwd=REPO, check=True)
+        failed = subprocess.run([sys.executable, str(BIN / "job"), "create", "66"],
+                                env=t.env(FACTORY_PROJECT="demo"), capture_output=True, text=True)
+        assert failed.returncode != 0, failed.stdout + failed.stderr
+        assert not any(json.loads(p.read_text())["issue"] == 66 for p in t.JOBS.glob("*/job.json")), "left a job record"
+    finally:
+        subprocess.run(["git", "remote", "set-url", "origin", origin_url], cwd=REPO, check=True)
+    retried = subprocess.run([sys.executable, str(BIN / "job"), "create", "66"],
+                             env=t.env(FACTORY_PROJECT="demo"), capture_output=True, text=True)
+    assert retried.returncode == 0, retried.stdout + retried.stderr
+    j = t.job_for_issue(66)
+    assert (Path(j["worktree"]) / ".git").is_dir(), j
 
 
 def test_the_engine_ran_no_git_command_in_a_job_clone():

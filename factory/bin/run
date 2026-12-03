@@ -343,7 +343,8 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
     if DOCKER:  # the paths the job container has; the main checkout, the config and the checks are not in it
         jd = "/job"
         header = (f"Job: {j['id']}. Job folder: /job/ (read-only: write the files you are asked to write there in "
-                  f"/out/ instead, at the same path). Worktree: /work. Branch: {j['branch']}. "
+                  f"/out/ instead: /job/<path> is written as /out/<path>, so /job/spec.md is /out/spec.md). "
+                  f"Worktree: /work. Branch: {j['branch']}. "
                   f"Base: origin/{CONFIG['base_branch']}. Issue: #{j['issue']}."
                   + (" Checks command: bash /checks/checks.sh." if agent == "builder" else ""))
     # The agent's instructions go in by file, and it gets exactly its own tools: nothing else is
@@ -395,7 +396,12 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
             how, result, tail = watch(j["id"], base + (["--resume", resume] if resume else []),
                                       worktree if worktree.exists() else REPO, env, agent)
             if DOCKER:
-                proc.collect(out, d, [OUTPUTS.get(agent) or f"round-{j['round']}/review-{agent.removeprefix('reviewer-')}.md"])
+                name = OUTPUTS.get(agent) or f"round-{j['round']}/review-{agent.removeprefix('reviewer-')}.md"
+                # a stage that read "at the same path" as /out/job/<name> is met there too, seen live. Read as
+                # job/<name> under /out, so a link the stage made at /out/job is refused like any other link.
+                if not proc.collect(out, d, [name]) and (data := proc.read_output(out, f"job/{name}")) is not None:
+                    (d / name).parent.mkdir(parents=True, exist_ok=True)
+                    (d / name).write_bytes(data)
             said = str(result.get("result") or " ".join(tail))[-300:].strip()
             # A stage that reported no cost (killed, stalled, crashed) is charged its whole stage budget,
             # marked as an estimate: it may have spent that much, and the job and daily budgets count it.

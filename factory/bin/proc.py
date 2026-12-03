@@ -515,7 +515,7 @@ def stage_folders(job_folder, role, checks=None):
     """docker mode: make a stage run's folders fresh and return (inputs, output). The inputs are a copy of the job
     folder without the engine records; the output folder is empty. They are <work>/<project>/runs/<job>/<role>/in
     and /out, where the launcher mounts them from. Also makes the job's Claude session folder and its working
-    copy's folder, which intake runs before the worktree exists in. For the builder it also copies `checks`, the
+    copy's folder, for a job whose clone `job create` could not make. For the builder it also copies `checks`, the
     project's checks.sh, alone into the run's checks/ folder, and makes the job's private cache."""
     job_folder = Path(job_folder)
     work, job_id = job_folder.parents[1], job_folder.name

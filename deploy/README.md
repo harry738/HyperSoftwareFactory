@@ -62,7 +62,7 @@ Before a job's first stage in a run, `run` starts `verify.py job` in a job conta
 
 A project's test services and the reviewers' dev server run in containers too. For the builder, the setup runs, `checks.sh` and the page reviewers, the launcher makes a network private to that run, starts each service the project's `containers.services` declares on it, from the central `service_images` list, with no volume, and for a page reviewer the project's `dev_server` as `dev-server`, then the job container on the job network and that one (plus `software-factory-model` for agent stages). A job's two page reviewers share one such network, with one set of services and one dev server, since two dev servers in one working copy would fight over what they write there. They go when the run ends, passes, fails or is killed (for the page reviewers, when the last one ends); at start the launcher removes any a previous launcher on the same work volume left. Nothing in `control` and no other job's container is on that network.
 
-Not done yet, so docker mode is not ready for real jobs: intake sees an empty `/work`, since the job's clone is made after it. Job containers share one network, so two at once could reach each other; one job runs at a time. The design is `docs/specs/2026-11-29-container-isolation-design.md`.
+The job's clone is made when the job is created, so intake reads the code in `/work` (read-only). Not done yet: job containers share one network, so two at once could reach each other; one job runs at a time. The design is `docs/specs/2026-11-29-container-isolation-design.md`.
 
 ## Checked on Docker Desktop for Windows
 
