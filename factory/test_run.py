@@ -311,6 +311,14 @@ def job_cmd(*args):
     return res.stdout
 
 
+def retry(job_id):
+    """`job retry` as the operator runs it: shown first, then approved with the approval it printed."""
+    res = subprocess.run([sys.executable, str(BIN / "job"), "retry", job_id], env=env(FACTORY_PROJECT="demo"),
+                         capture_output=True, text=True)
+    assert res.returncode == 0 and "approve exactly this" in res.stdout, res.stdout + res.stderr
+    return job_cmd("retry", job_id, res.stdout.split()[-1])
+
+
 def gh_state(change=None):
     state = json.loads((TMP / "gh-state.json").read_text())
     if change:
@@ -336,7 +344,7 @@ def stages_run(n):
 
 
 def events(n):
-    return [e for e in map(json.loads, (JOBS / "events.jsonl").read_text().splitlines()) if e["issue"] == n]
+    return [e for e in map(json.loads, (JOBS / "events.jsonl").read_text().splitlines()) if e.get("issue") == n]
 
 
 def job(n):
@@ -466,7 +474,7 @@ def test_reviewers_get_read_only_tools():
 
 
 def test_every_stage_change_is_in_the_event_log():
-    rows = [json.loads(line) for line in (JOBS / "events.jsonl").read_text().splitlines()]
+    rows = [r for r in map(json.loads, (JOBS / "events.jsonl").read_text().splitlines()) if "to" in r]  # not approvals
     assert [r["to"] for r in rows] == ["intake", "spec", "build", "gate", "review", "approve", "needs-human"], rows
     assert rows[0]["from"] is None and rows[-1]["from"] == "approve"
     last = rows[-1]
@@ -514,7 +522,17 @@ def test_a_stalled_stage_is_killed_and_handed_to_a_person():
         assert all("estimated" not in r and r["cost_usd"] == 0.01 for r in rows[:-1]), rows
         assert j["cost_usd"] == 5.02, j  # the job's spend and `factory status` count the estimate
         assert any(line.startswith(j["id"]) and "$5.02" in line for line in factory("status").stdout.splitlines())
-        assert "back in build" in job_cmd("retry", "4")
+        shown = subprocess.run([sys.executable, str(BIN / "job"), "retry", "4"], env=env(FACTORY_PROJECT="demo"),
+                               capture_output=True, text=True)
+        assert shown.returncode == 0 and "stopped_in build" in shown.stdout and job(4)["stage"] == "needs-human", shown.stdout
+        git("commit", "-q", "--allow-empty", "-m", "moved", cwd=j["worktree"])  # the head moves after the operator looked
+        stale = subprocess.run([sys.executable, str(BIN / "job"), "retry", "4", shown.stdout.split()[-1]],
+                               env=env(FACTORY_PROJECT="demo"), capture_output=True, text=True)
+        assert stale.returncode == 1 and "is not what approval" in stale.stderr and job(4)["stage"] == "needs-human", stale.stderr
+        logged = json.loads((JOBS / "events.jsonl").read_text().splitlines()[-1])
+        assert logged["approval"] == "retry" and logged["target"] == j["id"] and logged["ok"] is False, logged
+        assert "back in build" in retry("4")
+        assert json.loads((JOBS / "events.jsonl").read_text().splitlines()[-2])["ok"] is True, "the approval is logged"
         res = factory("run", "demo")
         assert res.returncode == 0, res.stdout + res.stderr
         j = job(4)
@@ -630,7 +648,7 @@ def test_the_spec_writer_can_hand_a_job_to_a_person():
     j = job(11)
     assert j["stage"] == "needs-human" and j["stopped_in"] == "spec" and stages_run(11) == ["intake", "spec-writer"], j
     assert "split it into three" in gh_state()["issues"][10]["comments"][-1], "the reason goes on the issue"
-    job_cmd("retry", j["id"])  # the operator split the issue: try the spec again
+    retry(j["id"])  # the operator split the issue: try the spec again
     assert factory("run", "demo").returncode == 0 and job(11)["stage"] == "needs-human" and "builder" in stages_run(11), job(11)
 
 
@@ -654,7 +672,7 @@ def test_a_reviewer_that_changes_the_branch_stops_the_job():
     gated = (folder(13) / "round-1" / "checks.md").read_text().splitlines()[1]
     review = (folder(13) / "round-1" / "review-code.md").read_text().splitlines()
     assert gated.startswith("COMMIT: ") and review[:2] == ["VERDICT: PASS", gated], review  # the commit it read
-    job_cmd("retry", "13")  # by hand, past the engine's check: `job` won't apply the verdict to the later commit
+    retry("13")  # by hand, past the engine's check: `job` won't apply the verdict to the later commit
     res = subprocess.run([sys.executable, str(BIN / "job"), "advance", "13", "approve"],
                          env=env(FACTORY_PROJECT="demo"), capture_output=True, text=True)
     assert res.returncode != 0 and "written for another commit" in res.stdout + res.stderr, res.stdout + res.stderr
@@ -684,7 +702,7 @@ def test_an_unattended_merge_stops_the_run_when_ci_never_starts():
     assert not list(JOBS.glob("015-*")), "the run must stop, not start the next job"
     # The account is fixed: retry re-runs the jobs GitHub never started, and merges.
     gh_state(lambda s: s["issues"][14].update(labels=[]))
-    job_cmd("retry", j["id"])
+    retry(j["id"])
     config(unattended_merge=True)
     try:
         res = factory("run", "demo")
@@ -1065,6 +1083,8 @@ def test_factory_job_runs_a_job_command_for_the_project():
     assert res.returncode == 0, res.stdout + res.stderr
     assert job_for_issue(44)["stopped_in"] == "build" and job_for_issue(45)["stopped_in"] == "build"
     res = factory("job", "demo", "retry", "44")  # no FACTORY_PROJECT: factory sets the project's layout
+    assert res.returncode == 0 and "approve exactly this" in res.stdout and job_for_issue(44)["stage"] == "needs-human", res.stdout + res.stderr
+    res = factory("job", "demo", "retry", "44", res.stdout.split()[-1])
     assert res.returncode == 0 and "back in build" in res.stdout, res.stdout + res.stderr
     assert job_for_issue(44)["stage"] == "build" and "stopped_in" not in job_for_issue(44)
     res = factory("job", "demo", "retry", "44")  # job's refusal and exit code come through
@@ -1364,7 +1384,7 @@ def test_check_prints_the_readiness_checklist_and_changes_nothing():
         res = factory("check", "demo", "--json")
         assert res.returncode == 0, res.stdout + res.stderr
         rows = json.loads(res.stdout)
-        assert rows and all(set(r) == {"id", "ok", "what", "fix", "change"} and isinstance(r["ok"], bool)
+        assert rows and all(set(r) == {"id", "ok", "what", "fix", "change", *(["payload"] if r["change"] else [])} and isinstance(r["ok"], bool)
                             and all(isinstance(r[k], str) for k in ("id", "what", "fix", "change")) for r in rows), rows
         assert len({r["id"] for r in rows}) == len(rows), "every row has its own id"
         assert {"id": "agents", "ok": True, "what": "AGENTS.md or CLAUDE.md", "fix": "the agents read the project's rules from it",
@@ -1447,7 +1467,7 @@ def test_a_runaway_stage_is_stopped_by_its_time_limit():
     rows = [json.loads(line) for line in (JOBS / j["id"] / "usage.jsonl").read_text().splitlines()]
     assert [(r["how"], r["class"]) for r in rows if r["agent"] == "intake"] == [("timeout", "timeout")], rows
     assert json.loads((CONF / "config.json").read_text())["stage_timeout_minutes"] == 2
-    assert "back in intake" in job_cmd("retry", j["id"])
+    assert "back in intake" in retry(j["id"])
     res = factory("run", "demo", FAKE_RUNAWAY="", FAKE_CAPPED="")
     assert res.returncode == 0, res.stdout + res.stderr
     j = job_for_issue(52)
@@ -1582,7 +1602,25 @@ def test_setup_fixes_repo_settings_and_only_tightens_protection():
         assert gh_state()["repo"]["delete_branch_on_merge"] is False and "protection_put" not in gh_state()
         assert not (CONF / "protection.json").exists(), "a body for a PUT that was not made was left behind"
 
-        for fix in ("auto-delete", "merge-method", "protection"):
+        # The dashboard's FIX sends the approval of the row it showed: a row that changed since is not fixed.
+        res = setup_cmd("demo", "--fix", "auto-delete", "--approve", "0123456789abcdef")
+        assert res.returncode != 0 and "changed since it was approved" in res.stderr, res.stdout + res.stderr
+        assert gh_state()["repo"]["delete_branch_on_merge"] is False, "a refused approval changed the setting"
+        sys.path.insert(0, str(BIN))
+        import proc
+        res = setup_cmd("demo", "--fix", "auto-delete", "--approve", proc.approval("fix", "demo/auto-delete", rows_by_id()["auto-delete"]))
+        assert res.returncode == 0 and "done" in res.stdout, res.stdout + res.stderr
+        logged = [r for r in map(json.loads, (JOBS / "events.jsonl").read_text().splitlines()) if r.get("approval") == "fix"]
+        assert [(r["target"], r["ok"]) for r in logged[-2:]] == [("demo/auto-delete", False), ("demo/auto-delete", True)], logged
+        # It covers what the fix sends too: a stricter setting added since changes the PUT body, not the row's words.
+        shown = rows_by_id()["protection"]
+        gh_state(lambda s: s["protection"].update(required_linear_history={"enabled": True}))
+        words = lambda r: {k: v for k, v in r.items() if k != "payload"}
+        assert words(rows_by_id()["protection"]) == words(shown), shown
+        res = setup_cmd("demo", "--fix", "protection", "--approve", proc.approval("fix", "demo/protection", shown))
+        assert res.returncode != 0 and "changed since it was approved" in res.stderr, res.stdout + res.stderr
+        assert "protection_put" not in gh_state(), "a PUT body nobody approved was sent"
+        for fix in ("merge-method", "protection"):
             res = setup_cmd("demo", "--fix", fix)
             assert res.returncode == 0 and "done" in res.stdout, (fix, res.stdout + res.stderr)
         s = gh_state()

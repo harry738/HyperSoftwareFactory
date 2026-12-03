@@ -105,7 +105,8 @@ with tempfile.TemporaryDirectory() as tmp:
         "if sys.argv[2] == 'beta': import subprocess; subprocess.run([sys.executable, '-c',"
         " 'import sys, time; time.sleep(3); open(sys.argv[1], \"w\")', str(Path(__file__).with_name('orphan.txt'))])\n"
         "print(json.dumps([{'ok': True, 'what': 'GitHub CLI signed in', 'fix': 'set GH_TOKEN'},"
-        " {'ok': False, 'what': 'CONTEXT.md', 'fix': 'add <b>one</b>'}]))\n")
+        " {'ok': False, 'what': 'CONTEXT.md', 'fix': 'add <b>one</b>'},"
+        " {'id': 'labels', 'ok': False, 'what': 'labels', 'fix': 'create them', 'change': 'gh label create'}]))\n")
     fd.FACTORY, fd.CHECK_TIMEOUT = [sys.executable, str(stub)], 2
     for name in ("beta", "delta"):
         (fd.HOME / "projects" / name / "config.json").write_text('{"note": "private"}')
@@ -125,8 +126,10 @@ with tempfile.TemporaryDirectory() as tmp:
     assert c["gate_env"] == {"DOCKER_AUTH_CONFIG": "[hidden]", "CI": "1"} and c["deploy"]["private_key"] == "[hidden]", c
     assert s["spend"] == {"day": today, "today_usd": 1.75, "daily_budget_usd": 50}, s["spend"]
     assert s["quota"] == {"7d": {"utilization": 0.5}, "blind": False}, s["quota"]  # the quota gate's last reading
+    fixable = {"id": "labels", "ok": False, "what": "labels", "fix": "create them", "change": "gh label create"}
     assert s["readiness"] == [{"ok": True, "what": "GitHub CLI signed in", "fix": "set GH_TOKEN"},
-                              {"ok": False, "what": "CONTEXT.md", "fix": "add <b>one</b>"}], s["readiness"]
+                              {"ok": False, "what": "CONTEXT.md", "fix": "add <b>one</b>"},
+                              {**fixable, "approval": fd.proc.approval("fix", "gamma/labels", fixable)}], s["readiness"]
     assert get("/gamma/settings.json")[1] == body, "the cached answer"
     calls = (tmp / "check-calls.txt").read_text().splitlines()
     assert calls == [f"check gamma --json {fd.HOME}"], "the checklist runs once a minute per project, with FACTORY_HOME set"
@@ -149,7 +152,7 @@ with tempfile.TemporaryDirectory() as tmp:
         raise AssertionError("a foreign Host header was served settings")
     except urllib.error.HTTPError as e:
         assert e.code == 403
-    def post(path, body=b'{"id": "auto-delete"}', **headers):
+    def post(path, body=b'{"id": "auto-delete", "approval": "0123456789abcdef"}', **headers):
         headers = {"Origin": base, "Content-Type": "application/json", **headers}
         try:
             with urllib.request.urlopen(urllib.request.Request(base + path, data=body, method="POST", headers=headers)) as r:
@@ -164,7 +167,9 @@ with tempfile.TemporaryDirectory() as tmp:
     assert post("/gamma/fix", Host="evil.example", Origin="http://evil.example")[0] == 403, "a rebound name sent a fix"
     assert post("/gamma/fix", **{"Content-Type": "text/plain"})[0] == 415, "a form or no-cors fetch sent a fix"
     assert post("/gamma/fix", **{"Content-Type": "application/x-www-form-urlencoded"})[0] == 415
-    for bad in (b'{"id": "--all"}', b'{"id": ["x"]}', b"not json", b"[]", b'{"id": "a b"}', b""):
+    for bad in (b'{"id": "--all"}', b'{"id": ["x"]}', b"not json", b"[]", b'{"id": "a b"}', b"",
+                b'{"id": "auto-delete"}', b'{"id": "auto-delete", "approval": "--all"}',  # nothing approved
+                b'{"id": "auto-delete", "approval": "0123456789ABCDEF"}', b'{"id": "auto-delete", "approval": 1}'):
         assert post("/gamma/fix", bad)[0] == 400, bad
     assert post("/gamma/fix", b'{"id": "' + b"a" * 5000 + b'"}')[0] == 413, "oversized POST body accepted"
     assert post("/gamma/fix", b'{"id": "auto-delete"}', **{"Content-Length": "-1"})[0] == 400, "negative Content-Length accepted"
@@ -176,9 +181,11 @@ with tempfile.TemporaryDirectory() as tmp:
     except urllib.error.HTTPError as e:
         assert e.code == 403
     assert post("/gamma/fix") == (200, {"ok": True, "output": "fixed auto-delete"})
-    assert post("/gamma/fix", b'{"id": "labels"}') == (200, {"ok": False, "output": "fixed labels"}), "a failed fix says so"
+    labels = b'{"id": "labels", "approval": "fedcba9876543210"}'
+    assert post("/gamma/fix", labels) == (200, {"ok": False, "output": "fixed labels"}), "a failed fix says so"
     calls = (tmp / "check-calls.txt").read_text().splitlines()
-    assert calls[3:] == [f"setup gamma --fix auto-delete {fd.HOME}", f"setup gamma --fix labels {fd.HOME}"], calls
+    assert calls[3:] == [f"setup gamma --fix auto-delete --approve 0123456789abcdef {fd.HOME}",
+                         f"setup gamma --fix labels --approve fedcba9876543210 {fd.HOME}"], calls
     get("/gamma/settings.json")
     assert (tmp / "check-calls.txt").read_text().splitlines()[-1] == f"check gamma --json {fd.HOME}", "a fix drops the cached checklist"
 

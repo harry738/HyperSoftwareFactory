@@ -7,6 +7,7 @@ login cannot read is not changed: the row says to run the wizard under an admin 
 built on a setting nobody read could loosen it. No token is asked for or printed.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -348,16 +349,19 @@ def write_row(repo, queue):
 
 def rows(repo, conf, config, labels_missing):
     """The wizard's own rows, as {"id", "ok", "what", "fix", "change"}. change is the exact change a fix
-    makes, or "" when there is none. Reads only, but for one no-op write: write_row sends an empty-body PATCH
-    to the queue label. labels_missing: the missing label names, or None if unknown."""
+    makes, or "" when there is none; a row with a change also has "payload", a digest of what the fix will
+    send or write, so an approval of the row covers that too (RM-103). Reads only, but for one no-op write:
+    write_row sends an empty-body PATCH to the queue label. labels_missing: the missing label names, or None if unknown."""
     base, name = config["base_branch"], conf.name
     info = gh_json(repo, "api", "repos/{owner}/{repo}") or {}
     found = detect(repo)
     admin = ADMIN.format(name=name)
     out = []
 
-    def row(id, ok, what, fix, change=""):
+    def row(id, ok, what, fix, change="", payload=""):
         out.append({"id": id, "ok": bool(ok), "what": what, "fix": fix, "change": "" if ok else change})
+        if out[-1]["change"]:
+            out[-1]["payload"] = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
 
     known = "delete_branch_on_merge" in info
     row("auto-delete", info.get("delete_branch_on_merge") is True, "head branches deleted on merge",
@@ -381,18 +385,21 @@ def rows(repo, conf, config, labels_missing):
         + (f" and the checks {', '.join(adds)}" if adds else
            " (this login cannot read check runs, so no check is added)" if runs is None else
            " (no CI check has run on a merged PR yet: run setup again after one has)")
-        + ", forbid force-pushes and deletion, keep every stricter setting")
+        + ", forbid force-pushes and deletion, keep every stricter setting",
+        protection_body(current, runs or []) if gaps else "")  # only built for a row with a change
     row("labels", labels_missing == [], "the factory's labels exist",
         (f"missing {', '.join(labels_missing)}" if labels_missing else "gh cannot list them")
-        + "; give the token Issues: read and write", "create the missing labels" if labels_missing else "")
+        + "; give the token Issues: read and write", "create the missing labels" if labels_missing else "",
+        sorted(set(config.get("labels", {}).values())))
     out.append({**write_row(repo, (config.get("labels") or {}).get("queue")), "change": ""})
     template = (Path(__file__).resolve().parent.parent / "checks.sh").read_text(encoding="utf-8")
     checks = command_in(conf / "checks.sh") or (found and found["checks"])
     row("checks-sh", (conf / "checks.sh").read_text(encoding="utf-8", errors="replace") != template, "checks.sh written",
         f"put the project's fast checks in {conf / 'checks.sh'}; the gate fails until you do",
-        f"write `{found['checks']}` into {conf / 'checks.sh'}" if found else "")
+        f"write `{found['checks']}` into {conf / 'checks.sh'}" if found else "", checks_sh(template, found["checks"]) if found else "")
     row("setup-sh", (conf / "setup.sh").exists(), "setup.sh (optional)", "add one to install packages once per worktree",
-        f"write `{found['setup']}` into {conf / 'setup.sh'}" if found and found["setup"] else "")
+        f"write `{found['setup']}` into {conf / 'setup.sh'}" if found and found["setup"] else "",
+        setup_sh(found["setup"]) if found and found["setup"] else "")
     pr, seen = open_pr(repo), {}
 
     def pending(path):  # on the open onboarding PR's branch; asked once per path
@@ -407,13 +414,15 @@ def rows(repo, conf, config, labels_missing):
     has = lambda path: (repo / path).exists() or bool(on_github(repo, path, base))
     row("ci", has_ci, "CI workflow", "add one that runs the same checks, as a required check" + waiting(".github/workflows/checks.yml"),
         f"add .github/workflows/checks.yml running `{checks}` to the onboarding PR"
-        if found and not pending(".github/workflows/checks.yml") else "")
+        if found and not pending(".github/workflows/checks.yml") else "",
+        workflow(base, found["kind"], command_in(conf / "setup.sh") or found["setup"], checks) if found else "")
     row("agents", any(has(f) for f in ("AGENTS.md", "CLAUDE.md")), "AGENTS.md or CLAUDE.md",
         "the agents read the project's rules from it" + waiting("AGENTS.md"),
-        "add a starter AGENTS.md to the onboarding PR" if not pending("AGENTS.md") else "")
+        "add a starter AGENTS.md to the onboarding PR" if not pending("AGENTS.md") else "",
+        agents_md(name, command_in(conf / "checks.sh") or (found or {}).get("checks")))
     row("context", has("CONTEXT.md"), "CONTEXT.md",
         "what the product is and its hard rules; the Dev council reads it" + waiting("CONTEXT.md"),
-        "add a starter CONTEXT.md to the onboarding PR" if not pending("CONTEXT.md") else "")
+        "add a starter CONTEXT.md to the onboarding PR" if not pending("CONTEXT.md") else "", context_md(name))
     out.append({**token_row(repo), "change": ""})
     return out
 
