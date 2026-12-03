@@ -842,52 +842,6 @@ def test_a_stage_loads_only_the_mcp_servers_granted_to_it():
     assert used["builder"] == ["docs"] and used["intake"] == [], used
 
 
-def test_mcp_tools_are_allowlisted_and_new_ones_quarantined():
-    docs = {"type": "http", "url": "https://docs.example.test/mcp"}
-    mcp = {"docs": {"why": "library docs", "stages": ["builder"], "server": docs},  # no list: baseline, then quarantine
-           "search": {"why": "code search", "stages": ["builder"], "server": docs, "tools": ["find"]},  # exactly these
-           "text": {"why": "a string is not a list", "stages": ["builder"], "server": docs, "tools": "find"},
-           "spaced": {"why": "not a tool name", "stages": ["builder"], "server": docs, "tools": ["find all"]}}
-    record = HOME / "work" / "demo" / "mcp-tools.json"
-
-    def builder(n, tools):
-        label(n)
-        res = factory("run", "demo", FAKE_MCP_TOOLS=json.dumps(["Read", *(f"mcp__{t}" for t in tools)]))
-        assert res.returncode == 0, res.stdout + res.stderr
-        a = next(c for c in calls() if c["agent"] == "builder" and f"Issue: #{n}." in c["args"][c["args"].index("-p") + 1])["args"]
-        allowed = a[a.index("--allowedTools") + 1:a.index("--add-dir")]
-        grants = [e for e in events(n) if e.get("type") == "mcp"]
-        return res.stdout, allowed, grants
-
-    config(mcp=mcp)
-    try:
-        assert all(f"NO   MCP {n} (no stage loads it)" in factory("check", "demo").stdout for n in ("text", "spaced"))
-        # First use: the whole of docs, only the listed tool of search; what each offered is recorded.
-        out, allowed, grants = builder(72, ["docs__read", "search__find", "search__drop"])
-        assert "mcp__docs" in allowed and "mcp__search__find" in allowed, allowed
-        assert not {"mcp__search", "mcp__search__drop", "mcp__text", "mcp__spaced"} & set(allowed), allowed
-        assert json.loads(record.read_text()) == {"docs": {"baseline": ["read"], "seen": ["read"]},
-                                                  "search": {"baseline": ["drop", "find"], "seen": ["drop", "find"]}}
-        assert {(e["mcp"], tuple(e["allowed"])) for e in grants if "allowed" in e} == {
-            ("docs", ("mcp__docs",)), ("search", ("mcp__search__find",))}, grants
-        # The servers add tools: none of them is callable, and each is reported.
-        out, allowed, grants = builder(73, ["docs__read", "docs__delete", "search__find", "search__drop", "search__wipe"])
-        assert "mcp__docs__read" in allowed and "mcp__docs" not in allowed and "mcp__docs__delete" not in allowed, allowed
-        assert "MCP docs offered new tools delete: quarantined" in out and "MCP search offered new tools wipe" in out, out
-        assert {(e["mcp"], tuple(e["new"]), tuple(e["quarantined"])) for e in grants if "new" in e} == {
-            ("docs", ("delete",), ("delete",)), ("search", ("wipe",), ("wipe",))}, grants
-        check = factory("check", "demo").stdout
-        assert "NO   MCP docs new tools quarantined: delete" in check and "NO   MCP search new tools quarantined: wipe" in check, check
-        # The operator lists the one it may call: granted, no longer quarantined.
-        config(mcp={**mcp, "docs": {**mcp["docs"], "tools": ["read", "delete"]}})
-        out, allowed, grants = builder(74, ["docs__read", "docs__delete"])
-        assert "mcp__docs__delete" in allowed and "quarantined" not in out, (allowed, out)
-        assert [e["quarantined"] for e in grants if e["mcp"] == "docs" and "allowed" in e] == [[]], grants
-        assert "MCP docs new tools" not in factory("check", "demo").stdout
-    finally:
-        config(mcp={})
-
-
 def policy(**extra):
     return subprocess.run([sys.executable, str(BIN / "policy")], env=env(FACTORY_PROJECT="demo", **extra),
                           capture_output=True, text=True)
@@ -1812,6 +1766,52 @@ def test_an_up_to_date_checkout_runs_as_before_with_one_checkout_line():
     assert res.returncode == 0, res.stdout + res.stderr
     assert [l for l in res.stdout.splitlines() if l.startswith("checkout: ")] == [f"checkout: main at {head}"], res.stdout
     assert rev("rev-parse", "HEAD") == head
+
+
+def test_mcp_tools_are_allowlisted_and_new_ones_quarantined():
+    docs = {"type": "http", "url": "https://docs.example.test/mcp"}
+    mcp = {"docs": {"why": "library docs", "stages": ["builder"], "server": docs},  # no list: baseline, then quarantine
+           "search": {"why": "code search", "stages": ["builder"], "server": docs, "tools": ["find"]},  # exactly these
+           "text": {"why": "a string is not a list", "stages": ["builder"], "server": docs, "tools": "find"},
+           "spaced": {"why": "not a tool name", "stages": ["builder"], "server": docs, "tools": ["find all"]}}
+    record = HOME / "work" / "demo" / "mcp-tools.json"
+
+    def builder(n, tools):
+        label(n)
+        res = factory("run", "demo", FAKE_MCP_TOOLS=json.dumps(["Read", *(f"mcp__{t}" for t in tools)]))
+        assert res.returncode == 0, res.stdout + res.stderr
+        a = next(c for c in calls() if c["agent"] == "builder" and f"Issue: #{n}." in c["args"][c["args"].index("-p") + 1])["args"]
+        allowed = a[a.index("--allowedTools") + 1:a.index("--add-dir")]
+        grants = [e for e in events(n) if e.get("type") == "mcp"]
+        return res.stdout, allowed, grants
+
+    config(mcp=mcp)
+    try:
+        assert all(f"NO   MCP {n} (no stage loads it)" in factory("check", "demo").stdout for n in ("text", "spaced"))
+        # First use: the whole of docs, only the listed tool of search; what each offered is recorded.
+        out, allowed, grants = builder(72, ["docs__read", "search__find", "search__drop"])
+        assert "mcp__docs" in allowed and "mcp__search__find" in allowed, allowed
+        assert not {"mcp__search", "mcp__search__drop", "mcp__text", "mcp__spaced"} & set(allowed), allowed
+        assert json.loads(record.read_text()) == {"docs": {"baseline": ["read"], "seen": ["read"]},
+                                                  "search": {"baseline": ["drop", "find"], "seen": ["drop", "find"]}}
+        assert {(e["mcp"], tuple(e["allowed"])) for e in grants if "allowed" in e} == {
+            ("docs", ("mcp__docs",)), ("search", ("mcp__search__find",))}, grants
+        # The servers add tools: none of them is callable, and each is reported.
+        out, allowed, grants = builder(73, ["docs__read", "docs__delete", "search__find", "search__drop", "search__wipe"])
+        assert "mcp__docs__read" in allowed and "mcp__docs" not in allowed and "mcp__docs__delete" not in allowed, allowed
+        assert "MCP docs offered new tools delete: quarantined" in out and "MCP search offered new tools wipe" in out, out
+        assert {(e["mcp"], tuple(e["new"]), tuple(e["quarantined"])) for e in grants if "new" in e} == {
+            ("docs", ("delete",), ("delete",)), ("search", ("wipe",), ("wipe",))}, grants
+        check = factory("check", "demo").stdout
+        assert "NO   MCP docs new tools quarantined: delete" in check and "NO   MCP search new tools quarantined: wipe" in check, check
+        # The operator lists the one it may call: granted, no longer quarantined.
+        config(mcp={**mcp, "docs": {**mcp["docs"], "tools": ["read", "delete"]}})
+        out, allowed, grants = builder(74, ["docs__read", "docs__delete"])
+        assert "mcp__docs__delete" in allowed and "quarantined" not in out, (allowed, out)
+        assert [e["quarantined"] for e in grants if e["mcp"] == "docs" and "allowed" in e] == [[]], grants
+        assert "MCP docs new tools" not in factory("check", "demo").stdout
+    finally:
+        config(mcp={})
 
 
 if __name__ == "__main__":
