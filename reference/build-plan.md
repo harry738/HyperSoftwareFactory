@@ -274,7 +274,7 @@ Detailed delivery notes for the active and upcoming milestones across Phases 1�
 | RM-085 | P2 | proposed | documented | Advisory Claude Security scan of each job's diff | Runs in job container after gate, before reviewers; advisory evidence only; blocked on operator trial and spend check (PR #162). |
 | RM-091 | P2 | proposed | — | Signed Evidence Bundle manifest | Hash-chained, commit-bound `evidence-bundle.json` signed by `control` (`RM-012` / `RM-046`). |
 | RM-103 | P2 | proposed | — | Hash-bound operator approvals | Generalises `--match-head-commit`: every operator approval (merge, console action, policy change) records the hash of exactly what was approved and is void if it changes (`RM-094`). |
-| RM-104 | P2 | proposed | — | `factory test-drive` | One command starts a throwaway factory home with model and GitHub stand-ins, for demos and smoke tests; refuses to touch a real factory home. |
+| RM-104 | P2 | implemented | stand-in tested | `factory test-drive` | One command starts a throwaway factory home with model and GitHub stand-ins, for demos and smoke tests; refuses to touch a real factory home. |
 | RM-066 (F1) | P2 | planned | — | 3-lab Shadow Dev Council | Claude, Codex and Gemini debate escalations via `RM-088` in shadow mode at $0 API spend to accumulate L3 agreement data. |
 | RM-013 (R2.4) | P2 | planned | — | Project standards | `AGENTS.md`/`CONTEXT.md` checklist, Tier 1–3 risk mapping, plan gate before `src/` edits, ADR templates. |
 | RM-014 (R3.1) | P3 | planned | — | Durable scheduler (`RM-049`, `RM-051`, `RM-072`) | Atomic claims, worker leases/heartbeat, crash recovery, host capacity, reserved budgets; 3 concurrent jobs across 2 projects. |
