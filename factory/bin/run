@@ -44,9 +44,9 @@ and every job stays where it is, for the next run to pick up.
 Each row in a job's usage.jsonl has a `class`: why the stage ended (ok, quota, transient, timeout, stall,
 limit, config or failed). A stage that hits the subscription's usage limit (quota) is not the job's fault:
 the run ends the same way, the job stays in its stage, and the next run resumes the stage's session.
-Unless the last reading shows both windows below their thresholds: the 429 is then the model's own limit or a
-passing one, and the stage is retried or falls down the ladder as before. A job held 3 times without a stage
-finishing is not held again: that stage fails, and its usage row says why.
+Unless a reading taken since the stage started shows both windows below their thresholds: the 429 is then the
+model's own limit or a passing one, and the stage is retried or falls down the ladder as before. A stage held in 3
+runs without finishing is not held again: it fails, without trying a lower model, and its usage row says why.
 
 Before every stage the quota gate reads the subscription's window readings, which egress-model writes from the
 model's rate-limit headers ($QUOTA_FILE, default /run/quota/quota.json). A 5-hour or 7-day window at its threshold
@@ -135,6 +135,7 @@ OUTPUTS = {"intake": "intake.md", "spec-writer": "spec.md", "builder": "build.md
 # Reviewers run in parallel threads, and append mode on Windows is a seek and a write, not
 # one atomic append: two rows written at once can overwrite each other and break the file.
 USAGE_LOCK = threading.Lock()
+RUN = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")  # this run's start, on each usage row: counts holds
 
 
 def script(name, *args, stdin=None):
@@ -320,12 +321,23 @@ def over_quota(j, agent):
                        f"{j['id']}'s {agent} stage. It resets at {w['reset_at']}; every job waits for a run after that.")
 
 
-def quota_clear():
-    """True when the last reading has both windows below their thresholds and neither has reset since: a 429 that
-    names a usage limit is then this model's own limit or a passing one, not the subscription's."""
+def quota_clear(started):
+    """True when a reading taken since the stage started has both windows below their thresholds and neither has
+    reset since: a 429 that names a usage limit is then this model's own limit or a passing one, not the
+    subscription's. An older reading says nothing about the window the 429 came from."""
     reading, now = quota_reading() or {}, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return all(isinstance(w := reading.get(window), dict) and isinstance(w.get("utilization"), (int, float))
-               and w["utilization"] * 100 < pct and str(w.get("reset_at", "")) > now for window, pct in QUOTA_PCT.items())
+    return str(reading.get("observed_at", "")) >= started and all(
+        isinstance(w := reading.get(window), dict) and isinstance(w.get("utilization"), (int, float))
+        and w["utilization"] * 100 < pct and str(w.get("reset_at", "")) > now for window, pct in QUOTA_PCT.items())
+
+
+def said_assistant(line):
+    """Whether one line of a stage's output is the CLI's own event of a model reply, not text that names one."""
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return False
+    return isinstance(event, dict) and event.get("type") == "assistant"
 
 
 def quota_seen(j, agent, started, ran):
@@ -420,20 +432,23 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
             row = {"agent": agent, "model": m, "mcp": sorted(servers), "round": j["round"], "ok": how == "ok",
                    "how": how, "class": failure_class(how, result, tail), "cost_usd": STAGE_BUDGET if cost is None else cost,
                    "session": result.get("session_id"), "seconds": int(time.monotonic() - start), "day": today(),
-                   "policy": POLICY}
+                   "policy": POLICY, "run": RUN}
             if cost is None:
                 row["estimated"] = True
-            if row["class"] == "quota" and quota_clear():  # the windows have room: retry, or the ladder, as before
+            if row["class"] == "quota" and quota_clear(started):  # the windows have room: retry, or the ladder, as before
                 row["class"] = "failed" if UNAVAILABLE.search(str(result.get("result") or "")) else "transient"
-            held = 0  # times the job was held for the usage limit since a stage last finished
-            for r in usage(j):
-                held = 0 if r["ok"] else held + (r.get("class") == "quota")
-            if row["class"] == "quota" and held >= 3:
-                row.update({"class": "failed", "why": f"held for the usage limit {held} times without the stage finishing"})
-                said += f" ({row['why']}; not held again)"
-            with USAGE_LOCK, (d / "usage.jsonl").open("a") as f:
-                f.write(json.dumps(row) + "\n")
-            quota_seen(j, agent, started, bool(result.get("session_id")) or any('"assistant"' in t for t in tail))
+            with USAGE_LOCK:  # one read and write: parallel reviewers each count their own holds, not each other's
+                path = d / "usage.jsonl"
+                held = set()  # the runs that held this stage for the usage limit since it last finished
+                for i, r in enumerate(json.loads(line) for line in (path.read_text().splitlines() if path.exists() else [])):
+                    if r["agent"] == agent:
+                        held = set() if r["ok"] else held | ({r.get("run", i)} if r.get("class") == "quota" else set())
+                if row["class"] == "quota" and len(held) >= 3:
+                    row.update({"class": "failed", "why": f"held for the usage limit {len(held)} times without the stage finishing"})
+                    said += f" ({row['why']}; not held again)"
+                with path.open("a") as f:
+                    f.write(json.dumps(row) + "\n")
+            quota_seen(j, agent, started, bool(result.get("session_id")) or any(said_assistant(t) for t in tail))
             if row["class"] == "quota":  # not the job's fault: it stays in its stage, its round unused, until the reset
                 raise Halt(f"{j['id']}'s {agent} stage hit the subscription's usage limit ({said}). The job stays in "
                            "its stage and resumes from its session after the reset.")
@@ -445,7 +460,9 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
         # other output, such as a crash trace, and not a rate limit, which was retried above. Any other
         # failure stops it as before.
         reported = str(result.get("result") or "")
-        if (how != "failed" or not UNAVAILABLE.search(reported) or (TRANSIENT.search(reported) and row["class"] != "failed")
+        # A stage the hold cap failed ("why") is not the model's own limit either: it fails here.
+        if (how != "failed" or not UNAVAILABLE.search(reported) or "why" in row
+                or (TRANSIENT.search(reported) and row["class"] != "failed")
                 or m == tried[-1]):
             break
         DOWN.add(m)
