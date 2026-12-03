@@ -110,6 +110,7 @@ with tempfile.TemporaryDirectory() as tmp:
     fd.FACTORY, fd.CHECK_TIMEOUT = [sys.executable, str(stub)], 2
     for name in ("beta", "delta"):
         (fd.HOME / "projects" / name / "config.json").write_text('{"note": "private"}')
+    (central.parent.parent / "quota-status.json").write_text(json.dumps({"7d": {"utilization": 0.5}, "blind": False}))
     status, body = get("/gamma/settings.json")
     assert status == 200, status
     for secret in secrets:
@@ -124,6 +125,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert c["mcp"]["docs"]["server"]["url"] == "https://docs.example" and c["job_budget_usd"] == 15 and c["repo"] == "o/gamma"
     assert c["gate_env"] == {"DOCKER_AUTH_CONFIG": "[hidden]", "CI": "1"} and c["deploy"]["private_key"] == "[hidden]", c
     assert s["spend"] == {"day": today, "today_usd": 1.75, "daily_budget_usd": 50}, s["spend"]
+    assert s["quota"] == {"7d": {"utilization": 0.5}, "blind": False}, s["quota"]  # the quota gate's last reading
     fixable = {"id": "labels", "ok": False, "what": "labels", "fix": "create them", "change": "gh label create"}
     assert s["readiness"] == [{"ok": True, "what": "GitHub CLI signed in", "fix": "set GH_TOKEN"},
                               {"ok": False, "what": "CONTEXT.md", "fix": "add <b>one</b>"},

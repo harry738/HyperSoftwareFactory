@@ -88,7 +88,11 @@ TERMINAL = {"merged", "rejected"}
 # whether the factory merged it or a person did mid-round.
 WAITING = {"needs-info", "needs-human"}
 CONCURRENCY = CONFIG["concurrency"]
-DOCKER = proc.runner() == "docker"
+try:
+    CENTRAL = proc.central_config()
+except ValueError as e:
+    sys.exit(f"factory: {e}")
+DOCKER = proc.runner(CENTRAL) == "docker"
 BUNDLE_LIMIT = 500_000_000  # ponytail: bytes; the bundle carries the branch's whole history and is read into memory
 
 
@@ -166,6 +170,17 @@ def save(job):
         log_event(job, before.get("stage"))
 
 
+_policy = None
+
+
+def current_policy():
+    """The policy id of the central and project config this process loaded, recorded once on first event."""
+    global _policy
+    if _policy is None:
+        _policy = proc.record_policy(os.environ["FACTORY_HOME"], os.environ["FACTORY_PROJECT"], CENTRAL, CONFIG)
+    return _policy
+
+
 def log_event(job, old):
     """One row per stage change, appended and never rewritten: what the weekly report reads."""
     start = datetime.fromisoformat(job["started"].replace("Z", "+00:00")) if job.get("started") else None
@@ -175,7 +190,8 @@ def log_event(job, old):
            "risk": job.get("risk") or (job.get("intake") or {}).get("risk"), "always_stop": job.get("always_stop"),
            "gate": job.get("gate"), "reviews": job.get("reviews"),
            "pr": job.get("pr"), "decision": first_line(job_dir(job["id"]) / "decision.md"),
-           "stopped_in": job.get("stopped_in")}
+           "stopped_in": job.get("stopped_in"),
+           "policy": current_policy()}  # matches the central and project config snapshot this process decided with
     # Two `job` processes (a run, and a person's command) can log at once; append isn't atomic on Windows.
     with (JOBS / "events.lock").open("w") as held:
         proc.lock(held)
@@ -538,9 +554,22 @@ def post_evidence(job):
         print(f"{job['id']}: could not post the review evidence: {e}", file=sys.stderr)
 
 
+def is_followup_issue(issue, jobs=()):
+    """True when this issue was filed by file_follow_ups: recorded on a prior job, or carrying its title/body marker."""
+    url, num = issue.get("url") or "", str(issue.get("number", ""))
+    if any(j.get("followup_issue") and (j["followup_issue"] == url or j["followup_issue"].rsplit("/", 1)[-1] == num)
+           for j in jobs):
+        return True
+    return ((issue.get("title") or "").startswith("Follow-ups from #")
+            or (issue.get("body") or "").startswith("Non-blocking notes from the reviews of #"))
+
+
 def file_follow_ups(job):
     """E4.4: the reviewers' non-blocking notes become one issue, without the queue label. Notes from
-    rounds after it was filed (feedback sent the job back) go on that issue as a comment."""
+    rounds after it was filed (feedback sent the job back) go on that issue as a comment. A job made from a
+    follow-up issue files none: its notes stay in its reviews and the PR's evidence, not a chain of issues."""
+    if job.get("is_followup") or (job.get("title") or "").startswith("Follow-ups from #"):
+        return
     try:
         notes, done = {}, job.get("followup_round", 0)
         for r in reviewers(job):
@@ -716,17 +745,7 @@ def advance(job, stage):
         elif stage == "rejected":
             label("issue", job["issue"], remove=f"{LABELS['queue']},{LABELS['ready']}")  # binley: see above
         else:
-            run(["git", "fetch", "origin", BASE])
-            # binley: a re-run may find it made. In docker mode intake ran with an empty folder in its place.
-            if not Path(job["worktree"]).exists() or not any(Path(job["worktree"]).iterdir()):
-                Path(job["worktree"]).parent.mkdir(parents=True, exist_ok=True)
-                if DOCKER:  # the job's own clone; the job's branch in the engine's clone is the one kept for it
-                    run(["git", "branch", "-f", job["branch"], f"origin/{BASE}"])
-                    run(["git", "clone", "-q", "--no-hardlinks", "-o", "engine", "-b", job["branch"], "-c",
-                         f"remote.engine.fetch=+refs/remotes/origin/{BASE}:refs/remotes/origin/{BASE}",
-                         REPO.as_posix(), job["worktree"]])
-                else:
-                    run(["git", "worktree", "add", "-b", job["branch"], job["worktree"], f"origin/{BASE}"])
+            make_worktree(job)
             setup = LAYOUT["setup"]
             if setup.exists() and not (d / "setup.ok").exists():  # the project's one-off setup, once per worktree
                 if proc.runner() == "docker":
@@ -976,8 +995,37 @@ def slugify(title):
     return "-".join(words) or "issue"
 
 
+def make_worktree(job):
+    """The job's working copy at origin/<base>: in docker mode its own clone, otherwise a git worktree. binley: a
+    re-run may find it made; an empty folder (one a stage's mounts made) counts as not made."""
+    run(["git", "fetch", "origin", BASE])
+    wt = Path(job["worktree"])
+    if wt.exists() and any(wt.iterdir()):
+        return
+    wt.parent.mkdir(parents=True, exist_ok=True)
+    if DOCKER:  # the job's own clone; staged via .tmp so a hard-killed clone never looks complete to a retry
+        run(["git", "branch", "-f", job["branch"], f"origin/{BASE}"])
+        tmp = wt.with_name(wt.name + ".tmp")
+        if tmp.exists():
+            proc.remove_tree(tmp)
+        try:
+            run(["git", "clone", "-q", "--no-hardlinks", "-o", "engine", "-b", job["branch"], "-c",
+                 f"remote.engine.fetch=+refs/remotes/origin/{BASE}:refs/remotes/origin/{BASE}",
+                 REPO.as_posix(), tmp.as_posix()])
+            if wt.exists():
+                wt.rmdir()
+            tmp.rename(wt)
+        except BaseException:
+            if tmp.exists():
+                proc.remove_tree(tmp)
+            raise
+    else:
+        run(["git", "worktree", "add", "-b", job["branch"], job["worktree"], f"origin/{BASE}"])
+
+
 def cmd_create(number):
-    existing = [j for j in all_jobs() if j["issue"] == int(number)]
+    jobs = all_jobs()
+    existing = [j for j in jobs if j["issue"] == int(number)]
     if existing:
         die(f"issue #{number} already has job {existing[0]['id']} ({existing[0]['stage']})")
     try:
@@ -992,7 +1040,6 @@ def cmd_create(number):
     JOBS.mkdir(parents=True, exist_ok=True)
     numbers = [int(p.name.split("-")[0]) for p in JOBS.iterdir() if p.name[:3].isdigit()]
     job_id = f"{max(numbers, default=0) + 1:03d}-{slugify(issue['title'])}"
-    job_dir(job_id).mkdir()
     job = {
         "id": job_id, "issue": issue["number"], "title": issue["title"], "issue_url": issue["url"],
         "pr": None, "pr_url": None,
@@ -1002,7 +1049,11 @@ def cmd_create(number):
         "intake": None, "agents": None, "gate": None, "reviews": {},
         "cost_usd": 0.0, "started": now(), "ended": None,
         "budget_usd": CONFIG.get("job_budget_usd"),  # across every stage; factory/bin/run stops the job at it
+        "is_followup": is_followup_issue(issue, jobs),
     }
+    if DOCKER:  # intake reads the code in /work, so its clone is made now, before saving, so a failed clone can retry
+        make_worktree(job)  # ponytail: at create's base; a base that moves before the build is met by merge-main
+    job_dir(job_id).mkdir()
     write_issue_md(job)
     save(job)
     print(job_id)

@@ -143,13 +143,19 @@ async def run_model_proxy_tests():
                 await writer.drain()
             else:
                 out = json.dumps({"ok": True, "echo": body.decode("utf-8")}).encode()
-                writer.write(f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(out)}\r\n\r\n".encode() + out)
+                limits = ("anthropic-ratelimit-unified-status: allowed\r\n"
+                          "anthropic-ratelimit-unified-5h-utilization: 0.42\r\nanthropic-ratelimit-unified-5h-status: allowed\r\n"
+                          "anthropic-ratelimit-unified-5h-reset: 1767225600\r\nAnthropic-Ratelimit-Unified-7d-Utilization: 0.9\r\n"
+                          "anthropic-ratelimit-unified-7d-status: allowed_warning\r\nanthropic-ratelimit-unified-7d-reset: 1767830400\r\n"
+                          "x-other-utilization: 0.99\r\n") if "quota" in req_line else ""
+                writer.write(f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{limits}Content-Length: {len(out)}\r\n\r\n".encode() + out)
                 await writer.drain()
         finally:
             writer.close()
 
     saved = (proxy.MODEL_HOST, proxy.MODEL_UPSTREAM_PORT, proxy.MODEL_UPSTREAM_TLS,
-             proxy.MODEL_ALLOW_PRIVATE, proxy.MODEL_TOKEN)
+             proxy.MODEL_ALLOW_PRIVATE, proxy.MODEL_TOKEN, proxy.QUOTA_FILE)
+    proxy.QUOTA_FILE = Path(tempfile.mkdtemp()) / "quota.json"
     try:
         async with await asyncio.start_server(upstream_handler, "127.0.0.1", 0) as up:
             up_port = up.sockets[0].getsockname()[1]
@@ -183,6 +189,25 @@ async def run_model_proxy_tests():
                 assert req["headers"]["host"] == "127.0.0.1", req
                 assert req["headers"]["anthropic-beta"] == "oauth-2025-04-20", req
                 assert req["headers"]["connection"] == "close", req
+                assert not proxy.QUOTA_FILE.exists(), "a response without rate-limit headers writes no reading"
+
+                # 1b. The rate-limit response headers become quota.json; nothing from the request goes in it
+                resp = await raw_http(port, (
+                    "POST /v1/messages?quota=1 HTTP/1.1\r\nHost: egress-model:3129\r\n"
+                    "Authorization: Bearer factory-proxy-placeholder\r\nx-api-key: sk-ant-api03-request-only\r\n"
+                    "anthropic-ratelimit-unified-5h-utilization: 0.01\r\n"
+                    f"Content-Length: {len(body)}\r\n\r\n").encode() + body)
+                assert resp.startswith(b"HTTP/1.1 200 OK\r\n") and b"anthropic-ratelimit-unified-5h-utilization: 0.42" in resp, resp
+                text = proxy.QUOTA_FILE.read_text(encoding="utf-8")
+                reading = json.loads(text)
+                assert reading["5h"] == {"utilization": 0.42, "status": "allowed", "reset_at": "2026-01-01T00:00:00Z"}, reading
+                assert reading["7d"] == {"utilization": 0.9, "status": "allowed_warning", "reset_at": "2026-01-08T00:00:00Z"}, reading
+                assert set(reading) == {"5h", "7d", "observed_at"}, reading
+                for secret in (real_tok, "placeholder", "request-only", "0.01", "0.99", "claude"):
+                    assert secret not in text, (secret, text)
+                assert not list(proxy.QUOTA_FILE.parent.glob(".*tmp")), "the temporary file is renamed into place"
+                await raw_http(port, (f"POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: {len(body)}\r\n\r\n").encode() + body)
+                assert proxy.QUOTA_FILE.read_text(encoding="utf-8") == text, "a response without them keeps the last reading"
 
                 # 2. Chunked request body + SSE streaming response (and /v1/messages/count_tokens allowed)
                 chunked = (
@@ -253,7 +278,7 @@ async def run_model_proxy_tests():
                 assert r.startswith(b"HTTP/1.1 502 Bad Gateway\r\n") and len(seen) == before, r
     finally:
         (proxy.MODEL_HOST, proxy.MODEL_UPSTREAM_PORT, proxy.MODEL_UPSTREAM_TLS,
-         proxy.MODEL_ALLOW_PRIVATE, proxy.MODEL_TOKEN) = saved
+         proxy.MODEL_ALLOW_PRIVATE, proxy.MODEL_TOKEN, proxy.QUOTA_FILE) = saved
 
 
 def test_the_model_proxy_authenticates_streams_and_enforces_paths():

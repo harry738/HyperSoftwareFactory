@@ -87,6 +87,9 @@ Non-blocking observations. Optional.
 - `## Summary` comes right after the header: 3 to 5 short bullets a human can
   skim on the dashboard. The detail goes in the sections below it.
 - Under Findings, write "None." when there are none.
+- Notes are only changes worth making to the code later; they become a
+  follow-up issue. What you did or didn't read, or the scope of the review,
+  never goes in Notes. Write "None." when there is nothing.
 - `## Evidence` is required with PASS and CHANGES: list each changed file you
   read, with at least one `path:line`. The factory refuses a review without it
   and sends it back to you. A review that only read the diff stat isn't a review.
