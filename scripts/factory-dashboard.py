@@ -46,7 +46,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "factory" / "bin
 import proc  # noqa: E402  kill_tree, for a factory check that runs too long
 
 FACTORY_ROOT = Path(__file__).resolve().parent.parent
-CONFIG_PATH = FACTORY_ROOT / "config" / "projects.yaml"
+CONFIG_PATH = Path(os.environ.get("FACTORY_REGISTRY") or FACTORY_ROOT / "config" / "projects.yaml")  # test-drive names none
 HOME = Path(os.environ.get("FACTORY_HOME") or Path.home() / "factory-home")  # as factory/bin/factory
 GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))
 PR_TTL = 60  # seconds; the page polls every 2s and GitHub rate-limits
