@@ -156,7 +156,8 @@ finished:
   like that, with no `cd` or `python` in front: that is the form the
   permission rules allow. It syncs the branch with the base, runs the gate again, pushes, and merges the PR, ending in `merged`. If any
   of that fails it moves the job to `needs-human` and says why. When
-  `unattended_merge` is off in `config.json` it refuses: run
+  `unattended_merge` is off in `config.json`, or a `merge` block keeps the
+  project supervised, it refuses: run
   `factory/bin/job advance <id> needs-human`, which marks the PR ready and
   leaves the merge to a person.
 - `ESCALATE`: `factory/bin/job advance <id> needs-human`. It marks the PR ready,
