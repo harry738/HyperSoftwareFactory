@@ -1,4 +1,4 @@
-See [Build Rules for Operator Agents](AGENTS.md#build-rules-for-operator-agents).
+See [Build Rules for Operator Agents](../blob/main/AGENTS.md#build-rules-for-operator-agents).
 
 ## Spec
 
@@ -16,5 +16,5 @@ See [Build Rules for Operator Agents](AGENTS.md#build-rules-for-operator-agents)
 
 ## Size
 
-- [ ] About 5 files or about 150 changed lines, or one pull request in a stack.
+- [ ] About 5 files or about 150 changed lines. Each pull request in a stack stays inside that cap.
 - [ ] Each commit is one concern: a feature, a fixture, docs, or a review fix.
