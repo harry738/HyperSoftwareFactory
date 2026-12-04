@@ -11,7 +11,8 @@ The gate runs the project's checks.sh inside the job's worktree (in docker mode,
 a clean checkout of its commit), so a branch can't change the checks it is
 judged by. It also fails when the
 branch adds, modifies, deletes or renames a file matching config.json
-`protected_paths` (fnmatch patterns, where `*` also matches `/`). A new file
+`protected_paths` or `risk_tiers` "1" (fnmatch patterns, where `*` also matches
+`/`); an invalid `risk_tiers` block stops the gate with exit 2. A new file
 counts: a new CI workflow or agent definition changes what runs as much as an
 edited one.
 
@@ -92,15 +93,25 @@ def git(worktree, *args):
     return res.stdout
 
 
+def protected_patterns():
+    """protected_paths and the risk tier 1 paths (RM-013): a tier 1 file fails the gate as a protected one does.
+    An invalid risk_tiers block stops the gate, so a typo cannot drop a tier 1 path."""
+    problem = proc.risk_tiers_problem(CONFIG.get("risk_tiers"))
+    if problem:
+        die(f"config.json {problem}")
+    return [*CONFIG["protected_paths"], *(CONFIG.get("risk_tiers") or {}).get("1", [])]
+
+
 def protected_changes(worktree, ref="HEAD"):
-    """Files under protected_paths that the branch (`ref` in the repository at
+    """Files under protected_paths or risk tier 1 that the branch (`ref` in the repository at
     `worktree`) added, modified, deleted, or renamed or copied in or out of."""
+    patterns = protected_patterns()
     diff = git(worktree, "diff", "--name-status", f"origin/{CONFIG['base_branch']}...{ref}")
     hits = []
     for line in diff.splitlines():
         status, *paths = line.split("\t")
         for path in paths:  # renames and copies list the old path and the new one
-            if any(fnmatch.fnmatch(path, pattern) for pattern in CONFIG["protected_paths"]):
+            if any(fnmatch.fnmatch(path, pattern) for pattern in patterns):
                 hits.append(f"{status[0]} {path}")
     return hits
 
@@ -111,7 +122,7 @@ bash = proc.bash  # binley: Git Bash on Windows, not WSL
 def finish(p, name):
     """Wait for a checks.sh or setup.sh run and return (exit code, its output). When the stop file appears, or the
     run passes TIMEOUT, kill its whole process tree first: Stopped is raised for the stop file, and a timeout returns
-    TIMED_OUT."""
+    TIMED_OUT. If waiting fails in any other way, the tree is killed before the error is raised."""
     deadline = time.monotonic() + TIMEOUT
     while True:
         try:
@@ -119,6 +130,10 @@ def finish(p, name):
             return p.returncode, (out or "") + (err or "")
         except subprocess.TimeoutExpired:
             pass
+        except BaseException:  # as proc.communicate: Ctrl+C or a read error stops the run and its children first
+            proc.kill_tree(p.pid)
+            p.kill()
+            raise
         stopped, late = STOP.exists(), time.monotonic() > deadline
         if stopped or late:
             proc.kill_tree(p.pid)
