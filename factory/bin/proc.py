@@ -12,6 +12,7 @@
   no_proxy(...)           the NO_PROXY value of a job container that reaches those names
   port(...)               a job's port: offset 0 for the builder, 1 for the reviewers' dev server
   run_command(role, ...)  start an agent stage, checks.sh or setup.sh for a job; the one place they start
+  communicate(p)          wait for a run_command process; on any error while waiting, stop it and its children
   stage_folders(...)      docker mode: a stage run's fresh inputs and empty output folder, from the job folder
   script_run(...)         docker mode: a checks.sh or setup.sh run's folders, and the command its container runs
   git_run(...)            docker mode: a bundle, sync or head run's fresh input and output folders
@@ -506,6 +507,18 @@ def run_command(role, job_id, cmd, cwd, env=None, stage=None, values=None, **pop
         return subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "launch", stage, job_id, json.dumps(cmd)],
                                 cwd=cwd, env=env, **popen_kwargs)
     return subprocess.Popen(cmd, cwd=cwd, env=env, **popen_kwargs)
+
+
+def communicate(p, **kwargs):
+    """p.communicate(**kwargs) for a process run_command started. If waiting fails in any way (Ctrl+C, a timeout,
+    an error reading its output), stop the process and everything it started before raising, so nothing is left
+    running without the script that waits for it."""
+    try:
+        return p.communicate(**kwargs)
+    except BaseException:
+        kill_tree(p.pid)
+        p.kill()  # ponytail: on POSIX kill_tree needs p in its own session; without one, only p itself is stopped
+        raise
 
 
 def launch_request(stage, job_id, cmd):

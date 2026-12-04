@@ -105,7 +105,7 @@ python factory/bin/factory config rollback 2             # restore revision 2 to
 python factory/bin/factory run project-alpha
 # Or work it every 600 seconds until a stop file appears:
 python factory/bin/factory loop project-alpha --every 600
-touch "$FACTORY_HOME/work/project-alpha/stop"   # stop the loop after its current run
+touch "$FACTORY_HOME/work/project-alpha/stop"   # from another terminal: stop the loop after its current run
 # Answer a job that stopped for a person (retry, feedback, reject, stop; stdin passes through). Pick one:
 python factory/bin/factory job project-alpha retry 42                # a limit stopped it: shows it and prints an approval
 python factory/bin/factory job project-alpha retry 42 <approval>     # put it back where it stopped, if it has not changed

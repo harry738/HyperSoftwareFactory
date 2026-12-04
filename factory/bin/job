@@ -613,7 +613,7 @@ def import_commits(job):
     _, out = proc.git_run("bundle", job["id"])
     p = proc.run_command("git", job["id"], proc.git_command("bundle", job["id"]), REPO, stage="bundle",
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-    said = p.communicate()[0].strip()
+    said = proc.communicate(p)[0].strip()
     require(p.returncode != proc.UNCOMMITTED, "the worktree has uncommitted changes")
     if p.returncode != 0:
         raise BundleRefused(f"the bundle step failed with exit {p.returncode}: {said[-2000:]}")
@@ -649,7 +649,7 @@ def sync_clone(job, merge=False):
     run(["git", "bundle", "create", "-q", str(inputs / "sync.bundle"), f"refs/remotes/origin/{BASE}"])
     p = proc.run_command("git", job["id"], proc.git_command("sync", job["id"], BASE, "yes" if merge else ""), REPO,
                          stage="sync", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-    said = p.communicate()[0].strip()
+    said = proc.communicate(p)[0].strip()
     return p.returncode, said
 
 
@@ -660,7 +660,7 @@ def clone_head(job):
     _, out = proc.git_run("head", job["id"])
     p = proc.run_command("git", job["id"], proc.git_command("head", job["id"]), REPO, stage="head",
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-    said = p.communicate()[0].strip()
+    said = proc.communicate(p)[0].strip()
     if p.returncode != 0:
         raise Refused(f"could not read {job['id']}'s clone head (exit {p.returncode}): {said[-500:]}")
     data = proc.read_output(out, "head", 128)
@@ -769,7 +769,7 @@ def advance(job, stage):
                     trusted_setup(job, setup)
                 p = proc.run_command("setup", job["id"], [proc.bash(), setup.as_posix()], job["worktree"],
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                out, err = p.communicate()
+                out, err = proc.communicate(p)
                 (d / "setup.log").write_text(out + err)
                 require(p.returncode == 0, f"setup.sh failed with exit {p.returncode}; see setup.log in the job folder")
                 (d / "setup.ok").write_text("")
@@ -941,7 +941,7 @@ def trusted_setup(job, setup):
         t.extractall(checkout, filter="data")
     p = proc.run_command("setup", job["id"], [proc.bash(), setup.as_posix()], checkout, stage="setup-base",
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    out, err = p.communicate()
+    out, err = proc.communicate(p)
     (d / "setup-base.log").write_text(out + err)
     require(p.returncode == 0, f"setup.sh failed with exit {p.returncode} on origin/{BASE} ({commit[:7]}), filling "
                                "the trusted cache; see setup-base.log in the job folder")

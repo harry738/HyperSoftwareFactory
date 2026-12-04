@@ -72,6 +72,37 @@ def test_run_gate_and_job_start_work_only_through_run_command():
     assert 'proc.run_command("setup"' in job
 
 
+def test_gate_and_job_wait_only_through_proc_communicate():
+    for name in ("gate", "job"):
+        source = (BIN / name).read_text(encoding="utf-8")
+        assert "p.communicate(" not in source, name
+        assert source.count("proc.communicate(p") == source.count("proc.run_command("), name
+
+
+def test_communicate_stops_the_child_and_its_children_when_waiting_fails():
+    sys.path.insert(0, str(BIN))
+    import proc
+    beat = Path(tempfile.mkdtemp()) / "beat"
+    grandchild = f"import time\nfor _ in range(600):\n    open({str(beat)!r}, 'a').write('.')\n    time.sleep(0.1)\n"
+    child = f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {grandchild!r}]); time.sleep(60)"
+    p = subprocess.Popen([sys.executable, "-c", child], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         start_new_session=not proc.WINDOWS)  # kill_tree's POSIX condition
+    deadline = time.monotonic() + 20
+    while not beat.exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert beat.exists(), "the grandchild did not start"
+    try:
+        proc.communicate(p, timeout=1)
+        raise AssertionError("communicate returned instead of raising")
+    except subprocess.TimeoutExpired:
+        pass
+    assert p.wait(timeout=10) is not None
+    time.sleep(1)
+    size = beat.stat().st_size
+    time.sleep(1)
+    assert beat.stat().st_size == size, "the grandchild is still running"
+
+
 def test_an_unknown_role_starts_nothing():
     made = t.TMP / "made-by-unknown-role.txt"
     code = ("import sys, proc; proc.run_command('build', 'job-1', "
