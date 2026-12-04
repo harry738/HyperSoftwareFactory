@@ -52,11 +52,13 @@ def test_a_project_looser_than_a_central_run_limit_is_refused_naming_the_setting
              ({**ok, "stage_budget_usd": None}, "stage_budget_usd: give it as a positive number"),
              ({**ok, "stage_budget_usd": True}, "stage_budget_usd: give it as a positive number"),
              ({**ok, "stage_budget_usd": 0}, "stage_budget_usd: give it as a positive number"),
-             ({**ok, "stage_budget_usd": "1"}, "stage_budget_usd: give it as a positive number")]
+             ({**ok, "stage_budget_usd": "1"}, "stage_budget_usd: give it as a positive number"),
+             ({**ok, "quota_5h_pct": 0.5}, "quota_5h_pct: give it as a percentage from 1 to 100")]
     for project, problem in cases:
         found = proc.run_limits_problem(central, project)
         assert found and found.startswith(problem), (project, found)
     assert proc.run_limits_problem({"daily_budget_usd": -1}, {}) == "central daily_budget_usd: give it as a positive number"
+    assert proc.run_limits_problem({"quota_7d_pct": 101}, {}) == "central quota_7d_pct: give it as a percentage from 1 to 100"
     # The one check onboarding and every run make covers both the container and the run limits.
     write(HOME / "config.json", {"containers": {"cpus": 1}, "stage_timeout_minutes": 30})
     assert "containers.cpus" in proc.containers_problem(HOME, {"containers": {"cpus": 2}, "stage_timeout_minutes": 30})

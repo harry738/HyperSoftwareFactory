@@ -228,15 +228,15 @@ def settings(p):
     day, spent = spent_today(p["jobs"])
     try:
         quota = json.loads((p["jobs"].parent / "quota-status.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError):
         quota = None
     rows = readiness(p["project"])
     if isinstance(rows, list):  # FIX sends back the approval of the row it showed; factory setup re-checks it
         rows = [{**r, "approval": proc.approval("fix", f"{p['project']}/{r.get('id')}", r)} if r.get("change") else r
                 for r in rows]
-    return {"quota": quota if isinstance(quota, dict) else None, "project": p["project"],
-            "config": redact_config(config), "readiness": rows,
-            "spend": {"day": day, "today_usd": spent, "daily_budget_usd": config.get("daily_budget_usd")}}
+    return {"project": p["project"], "config": redact_config(config), "readiness": rows,
+            "spend": {"day": day, "today_usd": spent, "daily_budget_usd": config.get("daily_budget_usd")},
+            "quota": quota if isinstance(quota, dict) else None}
 
 
 class Handler(SimpleHTTPRequestHandler):

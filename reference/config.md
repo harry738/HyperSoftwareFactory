@@ -179,7 +179,7 @@ The proxy's job allowlist still comes from the files in `deploy/allow`: `hosts` 
 
 ## Central run limits
 
-The central `config.json` may also cap a project's numeric run limits, at its top level: `job_budget_usd`, `daily_budget_usd`, `stage_budget_usd`, `stage_max_turns`, `stage_timeout_minutes`, `stage_command_timeout_minutes`, `stage_stall_minutes`, `quota_5h_pct` and `quota_7d_pct`. Lower is tighter. A project must then set that key to a positive number at or below the central value; a higher, missing or non-numeric value refuses onboarding and every run, naming the setting (`proc.run_limits_problem`, the same check as the container limits). A central `job_budget_usd` ceiling also caps already-created jobs when `factory/bin/run` checks their budget, even if `job.json` still holds an earlier higher `budget_usd`. A key the centre leaves out is the project's own choice.
+The central `config.json` may also cap a project's numeric run limits, at its top level: `job_budget_usd`, `daily_budget_usd`, `stage_budget_usd`, `stage_max_turns`, `stage_timeout_minutes`, `stage_command_timeout_minutes`, `stage_stall_minutes`, `quota_5h_pct` and `quota_7d_pct`. Lower is tighter. A project must then set that key to a positive number (for the two quota keys, a number from 1 to 100) at or below the central value; a higher, missing or non-numeric value refuses onboarding and every run, naming the setting (`proc.run_limits_problem`, the same check as the container limits). A central `job_budget_usd` ceiling also caps already-created jobs when `factory/bin/run` checks their budget, even if `job.json` still holds an earlier higher `budget_usd`. A key the centre leaves out is the project's own choice.
 
 ## Policy revisions
 

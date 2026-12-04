@@ -391,12 +391,15 @@ def run_limits_problem(central, project):
         if key not in central:
             continue
         most, mine = central[key], project.get(key)
-        if not _limit(most, "cpus"):  # "cpus": any positive number
-            return f"central {key}: give it as a positive number"
+        pct = key.startswith("quota_")  # a percentage, as factory/bin/run reads it
+        kind = "a percentage from 1 to 100" if pct else "a positive number"
+        valid = lambda v: _limit(v, "cpus") and (not pct or 1 <= v <= 100)  # "cpus": any positive number
+        if not valid(most):
+            return f"central {key}: give it as {kind}"
         if key not in project:
             return f"{key}: not set; set it at or below the central limit of {most}"
-        if not _limit(mine, "cpus"):
-            return f"{key}: give it as a positive number, at or below the central limit of {most}"
+        if not valid(mine):
+            return f"{key}: give it as {kind}, at or below the central limit of {most}"
         if mine > most:
             return f"{key}: {mine} is above the central limit of {most}"
     return None
