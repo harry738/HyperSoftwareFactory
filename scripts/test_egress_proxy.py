@@ -1,6 +1,8 @@
 """The egress proxy: CONNECT allowlists and the authenticating model reverse proxy. No network needed."""
 
 import asyncio
+import contextlib
+import io
 import json
 import sys
 import tempfile
@@ -148,7 +150,8 @@ async def run_model_proxy_tests():
                           "anthropic-ratelimit-unified-5h-reset: 1767225600\r\nAnthropic-Ratelimit-Unified-7d-Utilization: 0.9\r\n"
                           "anthropic-ratelimit-unified-7d-status: allowed_warning\r\nanthropic-ratelimit-unified-7d-reset: 1767830400\r\n"
                           "x-other-utilization: 0.99\r\n") if "quota" in req_line else ""
-                writer.write(f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{limits}Content-Length: {len(out)}\r\n\r\n".encode() + out)
+                code = "429 Too Many Requests" if "limit429" in req_line else "200 OK"
+                writer.write(f"HTTP/1.1 {code}\r\nContent-Type: application/json\r\n{limits}Content-Length: {len(out)}\r\n\r\n".encode() + out)
                 await writer.drain()
         finally:
             writer.close()
@@ -208,6 +211,16 @@ async def run_model_proxy_tests():
                 assert not list(proxy.QUOTA_FILE.parent.glob(".*tmp")), "the temporary file is renamed into place"
                 await raw_http(port, (f"POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: {len(body)}\r\n\r\n").encode() + body)
                 assert proxy.QUOTA_FILE.read_text(encoding="utf-8") == text, "a response without them keeps the last reading"
+
+                # 1c. A headerless 429 records limited_at without advancing observed_at; a fresh 200 clears it
+                resp = await raw_http(port, (f"POST /v1/messages?limit429=1 HTTP/1.1\r\nHost: x\r\nContent-Length: {len(body)}\r\n\r\n").encode() + body)
+                assert resp.startswith(b"HTTP/1.1 429 Too Many Requests\r\n"), resp
+                after_429 = json.loads(proxy.QUOTA_FILE.read_text(encoding="utf-8"))
+                assert after_429["observed_at"] == reading["observed_at"], (after_429, reading)
+                assert after_429.get("limited_at", "") >= reading["observed_at"], after_429
+                await raw_http(port, (f"POST /v1/messages?quota=1 HTTP/1.1\r\nHost: x\r\nContent-Length: {len(body)}\r\n\r\n").encode() + body)
+                cleared = json.loads(proxy.QUOTA_FILE.read_text(encoding="utf-8"))
+                assert "limited_at" not in cleared, cleared
 
                 # 2. Chunked request body + SSE streaming response (and /v1/messages/count_tokens allowed)
                 chunked = (
@@ -279,6 +292,46 @@ async def run_model_proxy_tests():
     finally:
         (proxy.MODEL_HOST, proxy.MODEL_UPSTREAM_PORT, proxy.MODEL_UPSTREAM_TLS,
          proxy.MODEL_ALLOW_PRIVATE, proxy.MODEL_TOKEN, proxy.QUOTA_FILE) = saved
+
+
+def test_a_rate_limit_header_name_is_logged_as_header_token_characters_only():
+    saved = proxy.QUOTA_FILE
+    proxy.QUOTA_FILE = Path(tempfile.mkdtemp()) / "quota.json"
+    try:
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            proxy.record_quota([b"anthropic-ratelimit-odd\x1b]0;x\x07 (name): 1"])
+    finally:
+        proxy.QUOTA_FILE = saved
+    assert out.getvalue() == "QUOTA_HEADER anthropic-ratelimit-odd0xname\n", out.getvalue()
+
+
+def test_a_429_without_fresh_utilization_marks_limited_at_without_advancing_observed_at():
+    saved = proxy.QUOTA_FILE
+    proxy.QUOTA_FILE = Path(tempfile.mkdtemp()) / "quota.json"
+    try:
+        proxy.record_quota([], status=429)
+        assert not proxy.QUOTA_FILE.exists(), "a headerless 429 with no prior reading keeps quota unknown"
+        proxy.QUOTA_FILE.write_text(json.dumps({
+            "5h": {"utilization": 0.4, "status": "allowed", "reset_at": "2026-01-01T05:00:00Z"},
+            "7d": {"utilization": 0.2, "status": "allowed", "reset_at": "2026-01-08T00:00:00Z"},
+            "observed_at": "2026-01-01T00:00:00Z",
+        }), encoding="utf-8")
+        proxy.record_quota([], status=429)
+        r = json.loads(proxy.QUOTA_FILE.read_text(encoding="utf-8"))
+        assert r["observed_at"] == "2026-01-01T00:00:00Z" and r["limited_at"] > r["observed_at"], r
+        proxy.record_quota([b"anthropic-ratelimit-unified-5h-status: rejected"], status=429)
+        r = json.loads(proxy.QUOTA_FILE.read_text(encoding="utf-8"))
+        assert r["5h"]["status"] == "rejected" and r["limited_at"] == r["observed_at"], r
+        proxy.record_quota([
+            b"anthropic-ratelimit-unified-5h-utilization: 0.4",
+            b"anthropic-ratelimit-unified-5h-status: allowed",
+            b"anthropic-ratelimit-unified-7d-utilization: 0.2",
+            b"anthropic-ratelimit-unified-7d-status: allowed",
+        ], status=429)
+        r = json.loads(proxy.QUOTA_FILE.read_text(encoding="utf-8"))
+        assert "limited_at" not in r and r["5h"]["status"] == "allowed", r
+    finally:
+        proxy.QUOTA_FILE = saved
 
 
 def test_the_model_proxy_authenticates_streams_and_enforces_paths():

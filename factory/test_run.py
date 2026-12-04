@@ -219,20 +219,36 @@ log.mkdir(exist_ok=True)
      "settings": json.loads(a[a.index("--settings") + 1]) if "--settings" in a else None}))
 folder = Path(re.search(r"Job folder: (.+?)/\. ", prompt).group(1))
 worktree = Path(re.search(r"Worktree: (.+?)\. Branch", prompt).group(1))
-print(json.dumps({"type": "system", "subtype": "init", "tools": json.loads(os.environ.get("FAKE_MCP_TOOLS") or "[]")}), flush=True)
+raw_tools = json.loads(os.environ.get("FAKE_MCP_TOOLS") or "[]")
+if raw_tools and isinstance(raw_tools[0], list):  # list of tool lists, one per stage start
+    step = folder / ("mcp-start-" + agent)
+    idx = int(step.read_text()) if step.exists() else 0
+    step.write_text(str(idx + 1))
+    init_tools = raw_tools[min(idx, len(raw_tools) - 1)]
+else:
+    init_tools = raw_tools
+init = {"type": "system", "subtype": "init", "tools": init_tools}
+if os.environ.get("FAKE_MCP_SERVERS"):
+    init["mcp_servers"] = json.loads(os.environ["FAKE_MCP_SERVERS"])
+print(json.dumps(init), flush=True)
 if os.environ.get("FAKE_INIT_WAIT") == agent:  # time for run to stop it at init, as a real CLI waits on the model
     time.sleep(3)
 if os.environ.get("FAKE_FAIL") == agent:
+    if os.environ.get("FAKE_RAW"):  # a line of output as it came, before the CLI's result
+        print(os.environ["FAKE_RAW"], flush=True)
     print(json.dumps({"type": "result", "is_error": True, "result": "boom"}))
     sys.exit(1)
-if os.environ.get("FAKE_RESULT", "").partition("=")[0] == agent:  # agent=the CLI's error text
+if os.environ.get("FAKE_RESULT", "").partition("=")[0] == agent and ("--resume" in a or not os.environ.get("FAKE_CUT_ON_RESUME")):
     if os.environ.get("FAKE_TAIL"):  # output from the code under build, before the CLI's result
         print(json.dumps({"type": "user", "message": os.environ["FAKE_TAIL"]}), flush=True)
     print(json.dumps({"type": "result", "is_error": True, "result": os.environ["FAKE_RESULT"].partition("=")[2],
                       "session_id": "s-cut-" + agent}))
     sys.exit(1)
 if os.environ.get("FAKE_UNAVAILABLE") and a[a.index("--model") + 1] == os.environ["FAKE_UNAVAILABLE"]:
-    print(json.dumps({"type": "result", "is_error": True, "result": "You've hit your Fable limit, resets 7am"}))
+    out = {"type": "result", "is_error": True, "result": os.environ.get("FAKE_UNAVAILABLE_SAYS") or "You've hit your Fable limit, resets 7am"}
+    if os.environ.get("FAKE_UNAVAILABLE_SESSION"):
+        out["session_id"] = os.environ["FAKE_UNAVAILABLE_SESSION"]
+    print(json.dumps(out))
     sys.exit(1)
 if os.environ.get("FAKE_STALL") == agent:
     time.sleep(120)
@@ -297,7 +313,7 @@ JOBS = HOME / "work" / "demo" / "jobs"
 def env(**extra):
     # UTF-8 mode on, so proc.setup() starts each engine script once rather than twice on Windows.
     return {**os.environ, "PYTHONUTF8": "1", "FACTORY_HOME": str(HOME), "GH_TOKEN": "secret", "FAKE_FAIL": "", "FAKE_UNAVAILABLE": "", "FAKE_STALL": "", "FAKE_FLAKY": "", "FAKE_INTAKE": "", "FAKE_TOUCH": "", "FAKE_SILENT": "", "FAKE_EDIT": "", "FAKE_SPEC": "", "FAKE_CHECKS": "", "FAKE_MERGEABLE": "", "FAKE_HEAD_MOVED": "", "FAKE_GATE_FAIL": "", "FAKE_GH_FAIL": "", "FAKE_PR_LIST_FAIL": "",
-            "FAKE_BASE_MOVES": "", "FAKE_MCP_TOOLS": "", "FAKE_INIT_WAIT": "", "FAKE_CI_LABEL": "", "FAKE_CI_HEADS": "", "FAKE_MERGE_BASE": "",
+            "FAKE_BASE_MOVES": "", "FAKE_MCP_TOOLS": "", "FAKE_MCP_SERVERS": "", "FAKE_INIT_WAIT": "", "FAKE_CI_LABEL": "", "FAKE_CI_HEADS": "", "FAKE_MERGE_BASE": "",
             "FACTORY_GH": f"{PY} {(TMP / 'fake_gh.py').as_posix()}", "FACTORY_CLAUDE": f"{PY} {(TMP / 'fake_claude.py').as_posix()}", **extra}
 
 
@@ -635,7 +651,9 @@ def test_the_gate_runs_the_checks_with_the_build_cache_off():
 
 
 def test_the_daily_budget_pauses_the_run_and_the_job_waits():
-    spent = sum(json.loads(r)["cost_usd"] for f in JOBS.glob("*/usage.jsonl") for r in f.read_text().splitlines())
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")  # the engine counts only today's (UTC) rows
+    spent = sum(r["cost_usd"] for f in JOBS.glob("*/usage.jsonl") for r in map(json.loads, f.read_text().splitlines())
+                if r.get("day") == day)
     config(daily_budget_usd=round(spent + 0.02, 2))  # room for two more stages today
     label(10)
     res = factory("run", "demo")
@@ -1895,8 +1913,9 @@ def test_429_text_from_the_code_under_build_does_not_halt_the_run():
 
 def test_a_refused_login_is_a_config_failure():
     label(91)
-    res = factory("run", "demo", FAKE_RESULT="intake=Failed to authenticate. API Error: 401 authentication_error")
-    assert res.returncode == 1 and "intake failed" in res.stdout, res.stdout + res.stderr
+    res = factory("run", "demo", FAKE_RESULT="intake=Failed to authenticate. API Error: 401 authentication_error",
+                  QUOTA_FILE=quota_file(0.5, 3600))  # a session id, but the model was never called: not blind
+    assert res.returncode == 1 and "intake failed" in res.stdout and "quota gate blind" not in res.stdout, res.stdout + res.stderr
     rows = [json.loads(line) for line in (JOBS / job_for_issue(91)["id"] / "usage.jsonl").read_text().splitlines()]
     assert [r["class"] for r in rows] == ["config"], rows
     res = factory("run", "demo", QUOTA_FILE=(TMP / "no-quota.json").as_posix())  # no reading: the stages run
@@ -1904,12 +1923,12 @@ def test_a_refused_login_is_a_config_failure():
     assert res.stdout.count("quota: unknown") == 1 and "quota gate blind" not in res.stdout, res.stdout  # once per run
 
 
-def quota_file(used, reset_in_seconds, observed="2026-01-01T00:00:00Z"):
+def quota_file(used, reset_in_seconds, observed="2026-01-01T00:00:00Z", status="allowed_warning", **extra):
     at = lambda s: datetime.fromtimestamp(time.time() + s, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     path = TMP / "quota.json"
     path.write_text(json.dumps({"5h": {"utilization": 0.1, "status": "allowed", "reset_at": at(3600)},
-                                "7d": {"utilization": used, "status": "allowed_warning", "reset_at": at(reset_in_seconds)},
-                                "observed_at": observed}))
+                                "7d": {"utilization": used, "status": status, "reset_at": at(reset_in_seconds)},
+                                "observed_at": observed, **extra}))
     return path.as_posix()
 
 
@@ -1935,11 +1954,170 @@ def test_a_project_can_tighten_the_quota_gate_and_never_loosen_it():
     config(quota_7d_pct=40)  # tighter than the centre: a 50% reading now holds the run
     res = factory("run", "demo", QUOTA_FILE=quota_file(0.5, 3600))
     assert res.returncode == 0 and "the gate is at 40%" in res.stdout, res.stdout + res.stderr
+    for bad in (0.5, 101):  # a percentage from 1 to 100, as config.md says
+        config(quota_5h_pct=bad)
+        res = factory("run", "demo", QUOTA_FILE=quota_file(0.5, 3600))
+        assert res.returncode != 0 and "quota_5h_pct: give it as a percentage from 1 to 100" in res.stderr, res.stdout + res.stderr
     c = config()
     c.pop("quota_7d_pct")
+    c.pop("quota_5h_pct")
     (CONF / "config.json").write_text(json.dumps(c))
     res = factory("run", "demo", QUOTA_FILE=quota_file(0.5, 3600))
     assert res.returncode == 0 and job_for_issue(93)["stage"] == "needs-human", res.stdout + res.stderr
+
+
+def test_a_429_limit_with_room_in_both_windows_moves_down_the_ladder():
+    label(95)  # a model's own limit, in the CLI's 429 shape, while the subscription's windows have room
+    says = 'API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"You have hit your Fable limit"}}'
+    fresh = datetime.fromtimestamp(time.time() + 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")  # since the stage began
+    res = factory("run", "demo", FAKE_UNAVAILABLE="fable", FAKE_UNAVAILABLE_SAYS=says, FAKE_UNAVAILABLE_SESSION="s-cut-fable",
+                  QUOTA_FILE=quota_file(0.5, 3600, fresh))
+    assert res.returncode == 0 and "fable is not available" in res.stdout, res.stdout + res.stderr
+    assert job_for_issue(95)["stage"] == "needs-human", job_for_issue(95)  # not held
+    rows = [json.loads(line) for line in (JOBS / job_for_issue(95)["id"] / "usage.jsonl").read_text().splitlines()]
+    assert [(r["model"], r["class"]) for r in rows[:2]] == [("fable", "failed"), ("opus", "ok")], rows
+    fallback = [c["args"] for c in calls() if c["agent"] == "intake" and "Issue: #95." in c["args"][c["args"].index("-p") + 1]][-1]
+    assert fallback[fallback.index("--resume") + 1] == "s-cut-fable", fallback
+
+
+def test_a_429_after_an_earlier_reading_holds_the_job_and_keeps_blind_warning():
+    label(88)  # an unmeasured 429 (limited_at) or a rejected window cannot be cleared by an earlier reading
+    config(stage_budget_usd=0.01)  # a stage with no cost is charged its stage budget: keep today's under the daily budget
+    says = 'API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"You have hit your Fable limit"}}'
+    fresh = datetime.fromtimestamp(time.time() + 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        # An earlier in-stage below-threshold reading followed by an unmeasured 429 holds the job instead of falling back.
+        res = factory("run", "demo", FAKE_UNAVAILABLE="fable", FAKE_UNAVAILABLE_SAYS=says,
+                      QUOTA_FILE=quota_file(0.5, 3600, fresh, limited_at=fresh))
+        assert res.returncode == 0 and "usage limit" in res.stdout and "not available" not in res.stdout, res.stdout + res.stderr
+        assert job_for_issue(88)["stage"] == "intake", job_for_issue(88)
+        # A rejected window also refuses to clear even if utilization is below threshold.
+        res = factory("run", "demo", FAKE_UNAVAILABLE="fable", FAKE_UNAVAILABLE_SAYS=says,
+                      QUOTA_FILE=quota_file(0.5, 3600, fresh, status="rejected"))
+        assert res.returncode == 0 and "usage limit" in res.stdout and "not available" not in res.stdout, res.stdout + res.stderr
+        # A 429 over a stale reading (observed_at before the stage, limited_at after) still warns that the gate is blind.
+        res = factory("run", "demo", FAKE_RESULT="intake=" + says,
+                      QUOTA_FILE=quota_file(0.5, 3600, "2026-01-01T00:00:00Z", limited_at=fresh))
+        assert res.returncode == 0 and "usage limit" in res.stdout and "quota gate blind: " in res.stdout, res.stdout + res.stderr
+        assert json.loads((JOBS.parent / "quota-status.json").read_text())["blind"] is True
+        rows = [json.loads(line) for line in (JOBS / job_for_issue(88)["id"] / "usage.jsonl").read_text().splitlines()]
+        assert [r["class"] for r in rows] == ["quota", "quota", "quota"], rows
+    finally:
+        c = config()
+        c.pop("stage_budget_usd", None)
+        (CONF / "config.json").write_text(json.dumps(c))
+    res = factory("run", "demo")
+    assert res.returncode == 0 and job_for_issue(88)["stage"] == "needs-human", res.stdout + res.stderr
+
+
+def test_a_429_limit_with_only_a_reading_from_before_the_stage_holds_the_job():
+    label(85)  # no new reading came with the 429: the one on disk says nothing about the window that cut the stage
+    config(stage_budget_usd=0.01)  # a stage with no cost is charged its stage budget: keep today's under the daily budget
+    says = 'API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"You have hit your Fable limit"}}'
+    res = factory("run", "demo", FAKE_UNAVAILABLE="fable", FAKE_UNAVAILABLE_SAYS=says, QUOTA_FILE=quota_file(0.5, 3600))
+    assert res.returncode == 0 and "usage limit" in res.stdout and "not available" not in res.stdout, res.stdout + res.stderr
+    rows = [json.loads(line) for line in (JOBS / job_for_issue(85)["id"] / "usage.jsonl").read_text().splitlines()]
+    assert [r["class"] for r in rows] == ["quota"] and job_for_issue(85)["stage"] == "intake", rows
+    c = config()
+    c.pop("stage_budget_usd")
+    (CONF / "config.json").write_text(json.dumps(c))
+    res = factory("run", "demo")
+    assert res.returncode == 0 and job_for_issue(85)["stage"] == "needs-human", res.stdout + res.stderr
+
+
+def test_holds_count_per_stage_and_per_run_not_per_row():
+    label(86)
+    config(stage_budget_usd=0.01)  # a stage with no cost is charged its stage budget: keep today's under the daily budget
+    full = 'builder=API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"Claude AI usage limit reached"}}'
+    res = factory("run", "demo", FAKE_RESULT=full)
+    assert res.returncode == 0 and job_for_issue(86)["stage"] == "build", res.stdout + res.stderr
+    usage = JOBS / job_for_issue(86)["id"] / "usage.jsonl"
+    with usage.open("a") as f:  # three parallel reviewers cut by one full window, in one run
+        for agent in ("reviewer-a", "reviewer-b", "reviewer-c"):
+            f.write(json.dumps({"agent": agent, "round": 1, "ok": False, "class": "quota", "cost_usd": 0,
+                                "run": "2026-01-01T00:00:00.000000Z"}) + "\n")
+    res = factory("run", "demo", FAKE_RESULT=full)  # the builder's second hold: held again, not failed
+    assert res.returncode == 0 and "usage limit" in res.stdout and "not held again" not in res.stdout, res.stdout + res.stderr
+    assert json.loads(usage.read_text().splitlines()[-1])["class"] == "quota"
+    c = config()
+    c.pop("stage_budget_usd")
+    (CONF / "config.json").write_text(json.dumps(c))
+    res = factory("run", "demo")
+    assert res.returncode == 0 and job_for_issue(86)["stage"] == "needs-human", res.stdout + res.stderr
+
+
+def test_a_capped_429_limit_fails_the_stage_without_trying_lower_models():
+    label(84)
+    config(stage_budget_usd=0.01)  # a stage with no cost is charged its stage budget: keep today's under the daily budget
+    says = 'API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"You have hit your Fable limit"}}'
+    for _ in range(3):  # no reading: each cut holds the job
+        res = factory("run", "demo", FAKE_UNAVAILABLE="fable", FAKE_UNAVAILABLE_SAYS=says)
+        assert res.returncode == 0 and "usage limit" in res.stdout and job_for_issue(84)["stage"] == "intake", res.stdout + res.stderr
+    res = factory("run", "demo", FAKE_UNAVAILABLE="fable", FAKE_UNAVAILABLE_SAYS=says)
+    assert res.returncode == 1 and "intake failed" in res.stdout and "not available" not in res.stdout, res.stdout + res.stderr
+    c = config()
+    c.pop("stage_budget_usd")
+    (CONF / "config.json").write_text(json.dumps(c))
+    res = factory("run", "demo")
+    assert res.returncode == 0 and job_for_issue(84)["stage"] == "needs-human", res.stdout + res.stderr
+
+
+def test_only_the_clis_own_reply_events_count_as_model_calls():
+    label(87)  # no session and output that names "assistant": the stage made no model call the gate can see
+    config(stage_budget_usd=0.01)  # a stage with no cost is charged its stage budget: keep today's under the daily budget
+    res = factory("run", "demo", FAKE_FAIL="intake", FAKE_RAW='expected "assistant" in the reply', QUOTA_FILE=quota_file(0.5, 3600))
+    assert res.returncode == 1 and "intake failed" in res.stdout and "quota gate blind" not in res.stdout, res.stdout + res.stderr
+    res = factory("run", "demo", FAKE_FAIL="intake", FAKE_RAW=json.dumps({"type": "assistant"}), QUOTA_FILE=quota_file(0.5, 3600))
+    assert res.returncode == 1 and "quota gate blind: " in res.stdout, res.stdout + res.stderr
+    # Even when >10 diagnostic lines follow the assistant event and evict it from tail, the blind warning still fires.
+    buried = json.dumps({"type": "assistant"}) + "\n" + "\n".join(f"diag line {i}" for i in range(12))
+    res = factory("run", "demo", FAKE_FAIL="intake", FAKE_RAW=buried, QUOTA_FILE=quota_file(0.5, 3600))
+    assert res.returncode == 1 and "quota gate blind: " in res.stdout, res.stdout + res.stderr
+    c = config()
+    c.pop("stage_budget_usd")
+    (CONF / "config.json").write_text(json.dumps(c))
+    res = factory("run", "demo")
+    assert res.returncode == 0 and job_for_issue(87)["stage"] == "needs-human", res.stdout + res.stderr
+
+
+def test_a_job_held_three_times_for_the_usage_limit_fails_its_stage():
+    label(96)
+    config(stage_budget_usd=1)  # each cut reports no cost and is charged the stage budget: keep four inside the job's
+    full = 'builder=API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"Claude AI usage limit reached"}}'
+    for _ in range(3):  # no reading: each cut holds the job
+        res = factory("run", "demo", FAKE_RESULT=full)
+        assert res.returncode == 0 and "usage limit" in res.stdout and job_for_issue(96)["stage"] == "build", res.stdout + res.stderr
+    res = factory("run", "demo", FAKE_RESULT=full)  # the fourth cut is not held: the stage fails, saying why
+    assert res.returncode == 1 and "builder failed" in res.stdout and "held for the usage limit 3 times" in res.stdout, res.stdout
+    rows = [json.loads(line) for line in (JOBS / job_for_issue(96)["id"] / "usage.jsonl").read_text().splitlines()]
+    assert [r["class"] for r in rows] == ["ok", "ok", "quota", "quota", "quota", "failed"] and "why" in rows[-1], rows
+    c = config()
+    c.pop("stage_budget_usd")
+    (CONF / "config.json").write_text(json.dumps(c))
+    res = factory("run", "demo")
+    assert res.returncode == 0 and job_for_issue(96)["stage"] == "needs-human", res.stdout + res.stderr
+    resumed = [c["args"] for c in calls() if c["agent"] == "builder" and "Issue: #96." in c["args"][c["args"].index("-p") + 1]][-1]
+    assert resumed[resumed.index("--resume") + 1] == "s-cut-builder", resumed
+
+
+def test_a_stage_that_ran_the_model_without_a_cost_still_makes_the_gate_blind():
+    label(97)
+    res = factory("run", "demo", FAKE_RESULT="intake=Execution error", QUOTA_FILE=quota_file(0.5, 3600))
+    assert res.returncode == 1 and "quota gate blind: " in res.stdout, res.stdout + res.stderr  # a session, no cost
+    assert json.loads((JOBS.parent / "quota-status.json").read_text())["blind"] is True
+    res = factory("run", "demo")
+    assert res.returncode == 0 and job_for_issue(97)["stage"] == "needs-human", res.stdout + res.stderr
+
+
+def test_a_stage_given_a_session_resumes_the_one_the_usage_limit_cut():
+    label(98)  # round 2 resumes round 1's builder session; the limit cuts it, and the next run resumes the cut one
+    full = 'builder=API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"Claude AI usage limit reached"}}'
+    res = factory("run", "demo", FAKE_GATE_FAIL="1", FAKE_RESULT=full, FAKE_CUT_ON_RESUME="1")
+    assert res.returncode == 0 and job_for_issue(98)["stage"] == "build" and job_for_issue(98)["round"] == 2, res.stdout
+    res = factory("run", "demo")
+    assert res.returncode == 0 and job_for_issue(98)["stage"] == "needs-human", res.stdout + res.stderr
+    again = [c["args"] for c in calls() if c["agent"] == "builder" and "Issue: #98." in c["args"][c["args"].index("-p") + 1]][-1]
+    assert again[again.index("--resume") + 1] == "s-cut-builder", again
 
 
 def test_mcp_tools_are_allowlisted_and_new_ones_quarantined():
@@ -1947,7 +2125,8 @@ def test_mcp_tools_are_allowlisted_and_new_ones_quarantined():
     mcp = {"docs": {"why": "library docs", "stages": ["builder"], "server": docs},  # no list: baseline, then quarantine
            "search": {"why": "code search", "stages": ["builder"], "server": docs, "tools": ["find"]},  # exactly these
            "text": {"why": "a string is not a list", "stages": ["builder"], "server": docs, "tools": "find"},
-           "spaced": {"why": "not a tool name", "stages": ["builder"], "server": docs, "tools": ["find all"]}}
+           "spaced": {"why": "not a tool name", "stages": ["builder"], "server": docs, "tools": ["find all"]},
+           "null_tools": {"why": "explicit null", "stages": ["builder"], "server": docs, "tools": None}}
     record = HOME / "work" / "demo" / "mcp-tools.json"
 
     def builder(n, tools, starts=1, **extra):
@@ -1962,7 +2141,7 @@ def test_mcp_tools_are_allowlisted_and_new_ones_quarantined():
         allowed = a[a.index("--allowedTools") + 1:a.index("--add-dir")]
         denied = a[a.index("--disallowedTools") + 1:a.index("--max-turns")] if "--disallowedTools" in a else []
         grants = [e for e in events(n) if e.get("type") == "mcp"]
-        assert all(e.get("policy") for e in grants), grants
+        assert all(e.get("policy_id") for e in grants), grants
         builds = [r for r in map(json.loads, (JOBS / job_for_issue(n)["id"] / "usage.jsonl").read_text().splitlines()) if r["agent"] == "builder"]
         if not extra.get("FAKE_FLAKY"):
             assert [r["ok"] for r in builds] == [True], builds  # the stop at init is no attempt: no usage row, no retry
@@ -1970,7 +2149,7 @@ def test_mcp_tools_are_allowlisted_and_new_ones_quarantined():
 
     config(mcp=mcp)
     try:
-        assert all(f"NO   MCP {n} (no stage loads it)" in factory("check", "demo").stdout for n in ("text", "spaced"))
+        assert all(f"NO   MCP {n} (no stage loads it)" in factory("check", "demo").stdout for n in ("text", "spaced", "null_tools"))
         record.write_text(json.dumps({"docs": {}, "search": {"seen": ["x"]}}))  # keys missing: read as empty
         check = factory("check", "demo")
         assert check.returncode in (0, 1) and "Traceback" not in check.stdout + check.stderr, check.stdout + check.stderr
@@ -1983,6 +2162,28 @@ def test_mcp_tools_are_allowlisted_and_new_ones_quarantined():
         record.write_text("{}")
         out, allowed, denied, grants = builder(77, ["docs__read", "search__find"], starts=2, FAKE_FLAKY="builder")
         assert "mcp__docs__read" in allowed and "mcp__docs" not in allowed, allowed
+        # Connected server with zero tools records an explicit empty baseline so later tools are quarantined;
+        # a failed server is skipped so it is not locked to empty before it ever connects.
+        mcp_zero = {**mcp,
+                    "empty": {"why": "starts with zero tools", "stages": ["builder"], "server": docs},
+                    "down": {"why": "fails on first run", "stages": ["builder"], "server": docs}}
+        config(mcp=mcp_zero)
+        record.write_text("{}")
+        statuses_1 = json.dumps([{"name": "docs", "status": "connected"}, {"name": "search", "status": "connected"},
+                                 {"name": "empty", "status": "connected"}, {"name": "down", "status": "failed"}])
+        builder(78, ["docs__read", "search__find"], FAKE_MCP_SERVERS=statuses_1)
+        rec = json.loads(record.read_text())
+        assert rec.get("empty") == {"baseline": [], "seen": []} and "down" not in rec, rec
+        statuses_2 = json.dumps([{"name": "docs", "status": "connected"}, {"name": "search", "status": "connected"},
+                                 {"name": "empty", "status": "connected"}, {"name": "down", "status": "connected"}])
+        out, allowed, denied, grants = builder(79, ["docs__read", "search__find", "empty__delete", "down__ok"],
+                                               starts=2, FAKE_MCP_SERVERS=statuses_2)
+        assert "mcp__empty" not in allowed and "mcp__empty__delete" not in allowed and "mcp__empty__delete" in denied, (allowed, denied)
+        assert "MCP empty offered new tools delete: quarantined" in out, out
+        assert "mcp__down" in allowed, allowed
+        rec = json.loads(record.read_text())
+        assert rec["empty"] == {"baseline": [], "seen": ["delete"]} and rec["down"] == {"baseline": ["ok"], "seen": ["ok"]}, rec
+        config(mcp=mcp)
         # The record is replaced whole, never written in place: a link to it keeps the old content.
         record.write_text("{}")
         os.link(record, TMP / "mcp-tools-link.json")
@@ -1990,7 +2191,7 @@ def test_mcp_tools_are_allowlisted_and_new_ones_quarantined():
         # server, so the stage stops at init and starts again with it denied; only find is its baseline.
         out, allowed, denied, grants = builder(72, ["docs__read", "search__find", "search__drop"], starts=2)
         assert "mcp__docs" in allowed and "mcp__search__find" in allowed, allowed
-        assert not {"mcp__search", "mcp__search__drop", "mcp__text", "mcp__spaced"} & set(allowed), allowed
+        assert not {"mcp__search", "mcp__search__drop", "mcp__text", "mcp__spaced", "mcp__null_tools"} & set(allowed), allowed
         assert denied == ["mcp__search__drop"], denied
         assert "builder: restarting with the new MCP tools denied" in out, out
         assert json.loads(record.read_text()) == {"docs": {"baseline": ["read"], "seen": ["read"]},
@@ -2013,6 +2214,20 @@ def test_mcp_tools_are_allowlisted_and_new_ones_quarantined():
             ("docs", ("delete",), ("delete",)), ("search", ("wipe",), ("wipe",))}, grants
         check = factory("check", "demo").stdout
         assert "NO   MCP docs new tools quarantined: delete" in check and "NO   MCP search new tools quarantined: drop, wipe" in check, check
+        # If a new unchecked tool appears again on the restarted start, the stage stops for a person instead of running unchecked.
+        label(81)
+        changing = [["Read", "mcp__docs__read", "mcp__search__find", "mcp__search__drop", "mcp__search__wipe", "mcp__search__extra1"],
+                    ["Read", "mcp__docs__read", "mcp__search__find", "mcp__search__drop", "mcp__search__wipe", "mcp__search__extra1", "mcp__search__extra2"]]
+        res = factory("run", "demo", FAKE_MCP_TOOLS=json.dumps(changing), FAKE_INIT_WAIT="builder")
+        assert res.returncode == 0, res.stdout + res.stderr
+        runs_81 = [c["args"] for c in calls() if c["agent"] == "builder" and "Issue: #81." in c["args"][c["args"].index("-p") + 1]]
+        assert len(runs_81) == 2, (len(runs_81), res.stdout)
+        j81 = job_for_issue(81)
+        assert j81["stage"] == "needs-human" and j81.get("stopped_in") == "build", j81
+        builds_81 = [r for r in map(json.loads, (JOBS / j81["id"] / "usage.jsonl").read_text().splitlines()) if r["agent"] == "builder"]
+        assert builds_81 == [], builds_81  # both starts stopped at init before any model turn
+        assert "extra2" in json.loads(record.read_text())["search"]["seen"], record.read_text()
+        assert "extra2" in factory("check", "demo").stdout
         # A branch that allows the whole server in its project settings gets nothing more: the deny rules win.
         clone = TMP / "push-allow-mcp"
         git("clone", "-q", str(TMP / "origin.git"), str(clone))
