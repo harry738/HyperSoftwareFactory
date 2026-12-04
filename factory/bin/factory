@@ -2,7 +2,8 @@
 """The factory's command line.
 
   factory onboard <owner/repo | git URL | path> [--name <project>]   register a project and clone it
-  factory run <project> [<issue>]                                    work the project's queue, or one issue
+  factory run <project> [<issue>]                                    work the project's queue, or one issue; refused
+                                                                     while another run for the project is in progress
   factory loop <project> --every <seconds>                           run the queue every <seconds> until
                                                                      work/<project>/stop exists
   factory status [<project>]                                         jobs by stage, cost and time
@@ -28,10 +29,12 @@
                                                                      or a project's, recorded by `factory run`
   factory config rollback <rev>                                      write revision <rev>'s content back to its file,
                                                                      recorded as a new revision; history is kept
-  factory test-drive                                                 one job end to end in a new throwaway home, with
+  factory test-drive [--pace <seconds>]                              one job end to end in a new throwaway home, with
                                                                      the tests' stand-ins for gh and claude: no network,
                                                                      tokens, Docker or Claude sign-in; the home is kept.
-                                                                     Refuses when FACTORY_HOME is a factory home
+                                                                     Refuses when FACTORY_HOME is a factory home. Prints
+                                                                     the dashboard command for that home; --pace (0-60)
+                                                                     waits that long in each stage, so the board shows it
   factory test-drive --demo [--pace <seconds>] [--port <port>]       six demo issues in a new throwaway home, each stage
                                                                      <seconds> long (default 3), the dashboard on <port>
                                                                      (default 8030) and `factory loop` until Ctrl+C or
@@ -77,11 +80,27 @@ def projects():
     return sorted(p.name for p in (HOME / "projects").glob("*") if (p / "config.json").exists())
 
 
-def in_project(name, script, *args):
+def in_project(name, script, *args, pass_fds=()):
     if name not in projects():
         die(f"no project {name!r} in {HOME / 'projects'}; onboard it first")
     env = {**os.environ, "FACTORY_HOME": str(HOME), "FACTORY_PROJECT": name}
-    return subprocess.call([sys.executable, str(BIN / script), *args], env=env)
+    return subprocess.call([sys.executable, str(BIN / script), *args], env=env, pass_fds=pass_fds)
+
+
+def run(name, *args):
+    """`run` for a project, refused while another `factory run` or loop run for it is in progress: two overlapping
+    runs happened once. The lock is work/<name>/run.lock, held by this process and, off Windows, by the run child too,
+    so it is gone only when both have ended."""
+    if name not in projects():
+        die(f"no project {name!r} in {HOME / 'projects'}; onboard it first")
+    folder = HOME / "work" / name
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / "run.lock").open("w") as held:
+        if not proc.try_lock(held):
+            print(f"factory: a run for {name} is already in progress; not starting another", file=sys.stderr, flush=True)
+            return 1
+        # ponytail: msvcrt locks are not inherited, so on Windows killing only this process leaves the run unlocked
+        return in_project(name, "run", *args, pass_fds=() if proc.WINDOWS else (held.fileno(),))
 
 
 def onboard(source, name):
@@ -322,7 +341,7 @@ def loop(name, every):
     n = 1
     while not stop.exists():
         say(f"run {n} started {utc()}")
-        code = in_project(name, "run")
+        code = run(name)
         say(f"run {n} ended {utc()}, exit {code}")
         until = time.monotonic() + every
         while (left := until - time.monotonic()) > 0:
@@ -387,9 +406,10 @@ def demo_options(args):
     return opts if opts["--pace"] <= 60 and 0 < opts["--port"] < 65536 else None
 
 
-def test_drive(demo=None):
+def test_drive(pace=0, demo=None):
     """One job end to end in a new temporary home: test_run.py's stand-ins for gh and claude (read from its source,
     not run), a local bare repo as origin and one queued issue. Starts no service and writes no cron entry.
+    pace: seconds each stand-in stage waits, so a dashboard on this home shows the job move.
     With demo ({"--pace", "--port"}): DEMO_ISSUES instead, each stage --pace seconds long, the dashboard on --port
     reading only this home, and `factory loop` until work/demo/stop exists or Ctrl+C."""
     real = os.environ.get("FACTORY_HOME")
@@ -426,7 +446,8 @@ def test_drive(demo=None):
            "QUOTA_FILE": str(tmp / "quota.json"),
            "GIT_CONFIG_PARAMETERS": f"'commit.gpgsign=false' 'core.hooksPath={os.devnull}'",
            "FACTORY_GH": shlex.join([py, (tmp / "fake_gh.py").as_posix()]),
-           "FACTORY_CLAUDE": shlex.join([py, claude.as_posix()])}
+           "FACTORY_CLAUDE": shlex.join([py, claude.as_posix()]),
+           **({"FAKE_PACE": str(pace)} if pace else {})}
     git = ["git", "-c", "user.email=t@example.test", "-c", "user.name=t"]
     seed, origin = tmp / "seed", (tmp / "origin.git").as_posix()
     try:
@@ -439,6 +460,7 @@ def test_drive(demo=None):
         die(f"test-drive: seeding the demo repo failed ({(getattr(e, 'stderr', None) or str(e)).strip()}); the home is in {tmp}")
     me, conf = [sys.executable, str(BIN / "factory")], tmp / "home" / "projects" / "demo"
     conf.mkdir(parents=True)
+    (tmp / "home" / "test-drive").write_text("stand-ins for gh and claude; see `factory test-drive`\n")  # the dashboard says so
     (conf / "checks.sh").write_text("#!/usr/bin/env bash\ntest -f feature.txt\n")  # onboarding keeps it
     if subprocess.call([*me, "onboard", origin, "--name", "demo"], env=env, stdin=subprocess.DEVNULL) != 0:
         die(f"test-drive: onboarding failed; the home is in {tmp}")
@@ -450,9 +472,14 @@ def test_drive(demo=None):
                                                   **({"unattended_merge": True} if demo else {})}, indent=2))
     if demo:
         sys.exit(demo_loop(tmp, env, demo))
+    # Without this env the dashboard reads ~/factory-home, the real one, and asks the real gh and claude.
+    dashboard = " ".join([f"FACTORY_HOME={shlex.quote((tmp / 'home').as_posix())}",f"FACTORY_GH={shlex.quote(env['FACTORY_GH'])}",
+                          f"FACTORY_CLAUDE={shlex.quote(env['FACTORY_CLAUDE'])}", shlex.quote(py),
+                          shlex.quote((BIN.parent.parent / "scripts" / "factory-dashboard.py").as_posix())])
+    print(f"test-drive: to watch it, start the dashboard on this home (bash), then open http://localhost:8020/\n  {dashboard}", flush=True)
     code = subprocess.call([*me, "run", "demo"], env=env, stdin=subprocess.DEVNULL)
     print(f"\ntest-drive: {'done' if code == 0 else f'run exited {code}'}. The job is in {tmp / 'home' / 'work' / 'demo' / 'jobs'}, "
-          f"the stand-in GitHub's issues and PRs in {tmp / 'gh-state.json'}.")
+          f"the stand-in GitHub's issues and PRs in {tmp / 'gh-state.json'}. The dashboard on this home (bash):\n  {dashboard}")
     sys.exit(code)
 
 
@@ -490,7 +517,7 @@ def main(argv):
     if len(argv) >= 2 and argv[0] == "onboard" and (len(argv) == 2 or (len(argv) == 4 and argv[2] == "--name")):
         onboard(argv[1], argv[3] if len(argv) == 4 else None)
     elif argv[:1] == ["run"] and len(argv) in {2, 3} and (len(argv) == 2 or argv[2].isdigit()):
-        sys.exit(in_project(argv[1], "run", *argv[2:]))
+        sys.exit(run(argv[1], *argv[2:]))
     elif argv[:1] == ["loop"] and len(argv) == 4 and argv[2] == "--every" and re.fullmatch(r"[0-9]+", argv[3]) and int(argv[3]) > 0:
         loop(argv[1], int(argv[3]))
     elif argv[:1] == ["job"] and len(argv) >= 3:
@@ -512,10 +539,11 @@ def main(argv):
         except ValueError as e:
             die(str(e))
         print(f"{file} is revision {argv[2]} again ({digest[:12]}), recorded as a new revision")
-    elif argv == ["test-drive"]:
-        test_drive()
+    elif argv[:1] == ["test-drive"] and (len(argv) == 1 or (len(argv) == 3 and argv[1] == "--pace"
+                                                          and re.fullmatch(r"[0-9]+", argv[2]) and int(argv[2]) <= 60)):
+        test_drive(int(argv[2]) if len(argv) == 3 else 0)
     elif argv[:2] == ["test-drive", "--demo"] and (opts := demo_options(argv[2:])):
-        test_drive(opts)
+        test_drive(demo=opts)
     elif argv[:1] == ["status"] and len(argv) <= 2:
         for name in argv[1:] or projects():
             print(f"== {name}", flush=True)

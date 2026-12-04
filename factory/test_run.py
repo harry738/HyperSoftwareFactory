@@ -98,9 +98,10 @@ elif a[:2] == ["pr", "list"]:
         sys.exit("HTTP 502: Bad Gateway")
     out([{"number": p["number"], "url": p["url"], "headRefName": p["head"], "isDraft": p.get("isDraft", False),
           "isCrossRepository": p.get("isCrossRepository", False), "labels": [{"name": l} for l in p.get("labels", [])],
-          "author": {"login": p.get("author", "operator")}, "headRefOid": p.get("headRefOid", "sha0")}
+          "author": {"login": p.get("author", "operator")}, "headRefOid": p.get("headRefOid", "sha0"),
+          "title": p.get("title", ""), "state": p["state"], "updatedAt": now}  # the last three for the dashboard's list
          for p in (s["prs"][::-1] if opt("--state") == "merged" else s["prs"])  # merged: newest first, as GitHub lists them
-         if opt("--head") in {None, p["head"]} and p["state"] == (opt("--state") or "open").upper()])
+         if opt("--head") in {None, p["head"]} and (opt("--state") == "all" or p["state"] == (opt("--state") or "open").upper())])
 elif a[:2] == ["pr", "edit"]:
     p = pr()
     p["labels"] = sorted(set(p.get("labels", [])) | {opt("--add-label")})
@@ -239,6 +240,7 @@ init = {"type": "system", "subtype": "init", "tools": init_tools}
 if os.environ.get("FAKE_MCP_SERVERS"):
     init["mcp_servers"] = json.loads(os.environ["FAKE_MCP_SERVERS"])
 print(json.dumps(init), flush=True)
+time.sleep(float(os.environ.get("FAKE_PACE") or 0))  # factory test-drive --pace: time for a dashboard to show the stage
 if os.environ.get("FAKE_INIT_WAIT") == agent:  # time for run to stop it at init, as a real CLI waits on the model
     time.sleep(3)
 if os.environ.get("FAKE_FAIL") == agent:
@@ -283,7 +285,7 @@ elif agent == "spec-writer" and os.environ.get("FAKE_SPEC"):
     (folder / "spec.md").write_text(os.environ["FAKE_SPEC"] + "\n\n## Why\nThree features in one issue: split it into three.\n")
 elif agent == "spec-writer":  # FAKE_SPEC_FIXED: what it writes when sent back
     criteria = ("--resume" in a and os.environ.get("FAKE_SPEC_FIXED")) or os.environ.get("FAKE_SPEC_AC") or "1. AC-1: feature.txt exists"
-    (folder / "spec.md").write_text("# Add a file\n\n## Acceptance criteria\n" + criteria + "\n\n## Out of scope\nNothing.\n")
+    (folder / "spec.md").write_text("# %s\n\n## Acceptance criteria\n" % job["title"] + criteria + "\n\n## Out of scope\nNothing.\n")
 elif agent == "builder":
     skip = os.environ.get("FAKE_GATE_FAIL", "") and job["round"] == 1  # round 1 commits without the file checks.sh tests
     (worktree / ("draft.txt" if skip else "feature.txt")).write_text("issue %d round %d\n" % (job["issue"], job["round"]))
