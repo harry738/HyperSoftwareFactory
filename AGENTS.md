@@ -25,6 +25,7 @@ bash scripts/test.sh
 - Tests are plain Python scripts: `test_*` functions with bare `assert`, run from `__main__`. There is no test framework.
 - `factory/test_run.py` runs the central layout end to end, with stand-ins for `gh` and `claude`.
 - `factory/test_factory.py` covers the Windows patches and runs only on Windows; `scripts/test.sh` skips it elsewhere.
+- A pull request runs that suite on Ubuntu only, and skips it when the diff is docs-only. A push to `main` runs Ubuntu and Windows.
 
 The only page is the dashboard: `cd factory && python -m http.server`, then open `/dashboard.html`. Its user is the operator.
 

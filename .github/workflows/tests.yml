@@ -6,20 +6,149 @@ on:
 permissions:
   contents: read
 jobs:
+  # Classifies a pull request diff. This workflow has no path filter: a
+  # workflow that does not run never reports the required checks, so they stay pending.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      docs_only: ${{ steps.detect.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@v5
+        if: github.event_name == 'pull_request'
+        with:
+          # The merge commit and the base commit both need to be present.
+          # Two-dot diff does not need the pull request head from a fork.
+          fetch-depth: 0
+      - name: Detect a docs-only pull request
+        id: detect
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          # Fail closed: only an explicit "docs" decision skips the suite.
+          # Anything else (empty diff, git error, a code path) runs it.
+          # The changes job still exits 0 so a classifier miss cannot paint
+          # the workflow red while the suite runs.
+          result=code
+          classify() {
+            local base tmp status path old docs_only count
+            base="${BASE_SHA}"
+            [[ "$base" =~ ^[0-9a-f]{40}$ ]] || return 1
+            git cat-file -e "${base}^{commit}" || return 1
+            git cat-file -e "${GITHUB_SHA}^{commit}" || return 1
+            tmp=$(mktemp)
+            # git diff without --exit-code exits 0 whether or not paths differ.
+            git diff --name-status -z "$base" "$GITHUB_SHA" > "$tmp" || return 1
+            docs_only=true
+            count=0
+            while IFS= read -r -d '' status; do
+              count=$((count + 1))
+              case "$status" in
+                R*|C*)
+                  IFS= read -r -d '' old || return 1
+                  IFS= read -r -d '' path || return 1
+                  is_docs "$old" || docs_only=false
+                  is_docs "$path" || docs_only=false
+                  echo "$status $old -> $path" >&2
+                  ;;
+                A|D|M|T|U|X|B)
+                  IFS= read -r -d '' path || return 1
+                  is_docs "$path" || docs_only=false
+                  echo "$status $path" >&2
+                  ;;
+                *)
+                  echo "unknown diff status: $status" >&2
+                  return 1
+                  ;;
+              esac
+            done < "$tmp"
+            rm -f "$tmp"
+            if [ "$count" -eq 0 ] || [ "$docs_only" != true ]; then
+              echo "not docs-only ($count paths)" >&2
+              result=code
+              return 0
+            fi
+            echo "docs-only ($count paths)" >&2
+            result=docs
+          }
+          # Docs-only means every changed path is non-code.
+          # Exceptions are files the suite reads:
+          #   reference/config.md          factory/test_config_doc.py
+          #   config/README.template.md    scripts/factory-onboard.py
+          #   .claude/agents/*.md          the engine loads these
+          # Brand/ is images, video and a zip. LICENSE text is not executed.
+          is_docs() {
+            case "$1" in
+              reference/config.md|config/README.template.md|.claude/agents/*)
+                return 1 ;;
+              docs/*|reference/*|Brand/*|*.md|LICENSE|*/LICENSE)
+                return 0 ;;
+              *)
+                return 1 ;;
+            esac
+          }
+          if classify; then
+            :
+          else
+            echo "detection failed; the suite will run" >&2
+            result=code
+          fi
+          if [ "$result" = docs ]; then
+            echo "docs_only=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Push runs the full suite
+        if: github.event_name != 'pull_request'
+        run: echo "Push to main. Both runners run the suite. docs_only stays unset."
+
   test:
+    needs: changes
+    # Evaluated before strategy.matrix, so this cannot read matrix.os.
+    # !cancelled() replaces the default success() check: a failed or skipped
+    # changes job still runs this matrix, and a cancelled workflow does not.
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
         # factory/test_factory.py runs only on Windows; the engine's target is Linux.
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    # ponytail: the Windows job takes 21 to 30 minutes and was being cancelled; speed up the suite to bring this back down
+    # ponytail: pull requests skip Windows (median about 49 min; Ubuntu about 39) and docs-only pull requests skip both. Limit: factory/test_factory.py runs only on Windows, so a Windows-only break is caught on push to main, not on the pull request. The 90 minute timeout stays for that main run.
     timeout-minutes: 90
     steps:
+      - name: Decide whether to run the suite
+        id: gate
+        shell: bash
+        env:
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          EVENT_NAME: ${{ github.event_name }}
+          MATRIX_OS: ${{ matrix.os }}
+        run: |
+          set -euo pipefail
+          if [ "$DOCS_ONLY" = "true" ]; then
+            echo "Docs-only pull request: not running scripts/test.sh."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT_NAME" = "pull_request" ] && [ "$MATRIX_OS" = "windows-latest" ]; then
+            echo "Pull request: not running the Windows suite. It runs on push to main."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Running scripts/test.sh on ${MATRIX_OS}."
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v5
+        if: steps.gate.outputs.skip != 'true'
       - uses: actions/setup-python@v6
+        if: steps.gate.outputs.skip != 'true'
         with:
           python-version: "3.x"
-      - run: pip install -r requirements.txt
-      - run: bash scripts/test.sh
+      - name: Install dependencies
+        if: steps.gate.outputs.skip != 'true'
+        run: pip install -r requirements.txt
+      - name: Test
+        if: steps.gate.outputs.skip != 'true'
+        run: bash scripts/test.sh
         shell: bash
