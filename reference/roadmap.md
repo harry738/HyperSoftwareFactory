@@ -100,7 +100,7 @@ It reads only `roadmap.json`: it runs no `gh` and no `git` and writes nothing.
 | Exit | Output |
 |---|---|
 | 0 | `ok: <path>` |
-| 1 | The file is missing or is not readable JSON: one line with its path |
+| 1 | The file is missing or is not readable JSON: one line with its path. A key twice in one object, `NaN` or `Infinity`, or lists and objects nested more than 100 levels deep counts as not readable |
 | 1 | The file breaks the format: one line per problem, every problem in one run, the top level first and then the items in file order |
 
 A top-level problem is `<field>: <what is wrong>`. An item problem is `<item id>: <field>: <what is wrong>`; an item without a usable `id` is named `items[<index>]`, counting from 0. For example:
@@ -184,7 +184,7 @@ An item's computed `evidence` is `stand-in tested` when a linked PR is merged an
 
 | Kind | When | Line |
 |---|---|---|
-| 4 | An issue cites an ID that is not in the roadmap | `mismatch 4: issue #<n> cites <id>, which is not in the roadmap` |
+| 4 | An issue cites an ID that is not in the roadmap | `mismatch 4: issue #<n> cites <id>, which is not in the roadmap`, with Markdown and HTML punctuation in the ID escaped and control characters dropped, since anyone can write an issue title |
 | 5 | An item closed as done has an open linked issue or PR | `mismatch 5: <id> is closed as done with open work: #<n>, ...` |
 | 6 | An item closed as superseded has no reason | `mismatch 6: <id> is closed as superseded with no reason` |
 | 7 | The [published snapshot](#publishing-a-snapshot) differs from the table `view --table` prints now, or cannot be compared | `mismatch 7: <file> <reason>` |
@@ -206,13 +206,13 @@ It validates `roadmap.json` as `check` does, then reads, in the project's clone:
 - the previous `roadmap.status.json`, if there is one
 - with `snapshot` set, that file at `origin/<base>`: `git --no-optional-locks show origin/<base>:<snapshot>`, where `<base>` is `base_branch` in `config.json` (`main` when it is not set). See [Publishing a snapshot](#publishing-a-snapshot)
 
-The read is incomplete, and the sync halts with nothing written, when a `gh` call cannot start or fails, prints something other than a JSON list, or returns 1000 rows or more (the list may be cut short), or when a `job.json` or the previous status file is not readable. Only after every read succeeds does it write the status file, through `roadmap.status.json.tmp` in the same folder and one rename. It makes no other `gh` call and no other `git` call, and never writes `roadmap.json`, a job record, anything in the project's clone or anything on GitHub. With no `snapshot` it reads nothing from the repo.
+The read is incomplete, and the sync halts with nothing written, when a `gh` call cannot start or fails, prints something other than a JSON list or text that is not UTF-8, or returns 1000 rows or more (the list may be cut short), or when a `job.json` or the previous status file is not readable. Only after every read succeeds does it write the status file, through `roadmap.status.json.tmp` in the same folder and one rename. It makes no other `gh` call and no other `git` call, and never writes `roadmap.json`, a job record, anything in the project's clone or anything on GitHub. With no `snapshot` it reads nothing from the repo.
 
 | Exit | Output |
 |---|---|
 | 0 | One line per mismatch, then `synced: <path>: <n> items, <u> unmapped, <m> mismatches` |
 | 1 | `roadmap.json` is missing, unparsable or invalid: the lines `check` prints; nothing read from GitHub; nothing written but a line in [the run log](#the-run-log) when the file exists |
-| 2 | A read was incomplete: one line on stderr starting `roadmap: ` that names it; nothing written but a line in the run log |
+| 2 | A read was incomplete: one line on stderr starting `roadmap: ` that names it, with control characters from `gh`'s error replaced by spaces; nothing written but a line in the run log |
 | 3 | Any other error: `roadmap: unexpected error: ...` and a traceback on stderr |
 
 After the status file, it writes `ROADMAP.md` the same way, through `ROADMAP.md.tmp`. A halted read writes neither.

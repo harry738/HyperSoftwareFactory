@@ -240,13 +240,29 @@ def test_top_level_not_an_object():
 
 
 def test_missing_and_unparsable_file():
-    for text, word in ((None, "missing"), ("{not json", "unparsable"), ("﻿﻿", "unparsable"),
+    for text, word in ((None, "missing"), ("{not json", "unparsable"), ("\ufeff\ufeff", "unparsable"),
+                       ("[" * 100000 + "]" * 100000, "unparsable"), ("[" * 101 + "]" * 101, "unparsable"),
+                       ("{\"a\": " * 101 + "1" + "}" * 101, "unparsable"), ('{"version": 1, "version": 1}', "unparsable"),
                        ('{"version": NaN}', "unparsable"), ('{"version": 1, "x": Infinity}', "unparsable")):
         root = home(text=text)
         res = run(root)
         assert res.returncode == 1, (text, res.stdout, res.stderr)
         assert str(root / "projects" / "project-alpha" / "roadmap.json") in res.stdout, (text, res.stdout)
         assert len(res.stdout.splitlines()) == 1 and res.stdout.startswith(f"{word}: "), (text, res.stdout)
+
+
+def test_deep_dependency_chain():
+    # Deeper than Python's recursion limit: each item depends on the next.
+    doc = copy.deepcopy(BASE)
+    first = doc["items"][0]
+    doc["items"] = [{**first, "id": f"R1.{n}", "depends_on": [f"R1.{n + 1}"]} for n in range(1, 3001)]
+    doc["items"][-1]["depends_on"] = []
+    res = check(doc)
+    assert res.returncode == 0, (res.stdout, res.stderr[-500:])
+    doc["items"][-1]["depends_on"] = ["R1.1"]  # now one cycle through all of them, found where the search closes it
+    res = check(doc)
+    assert res.returncode == 1 and res.stdout == "R1.1: depends_on: is part of a dependency cycle\n", \
+        (res.stdout[:500], res.stderr[-500:])
 
 
 def test_unknown_project():

@@ -14,6 +14,7 @@
   no_proxy(...)           the NO_PROXY value of a job container that reaches those names
   port(...)               a job's port: offset 0 for the builder, 1 for the reviewers' dev server
   run_command(role, ...)  start an agent stage, checks.sh or setup.sh for a job; the one place they start
+  communicate(p)          wait for a run_command process; on any error while waiting, stop it and its children
   stage_folders(...)      docker mode: a stage run's fresh inputs and empty output folder, from the job folder
   script_run(...)         docker mode: a checks.sh or setup.sh run's folders, and the command its container runs
   git_run(...)            docker mode: a bundle, sync or head run's fresh input and output folders
@@ -95,6 +96,9 @@ def mcp_grant(name, entry, record):
     return [f"mcp__{name}__{t}" for t in allowed], sorted(set(record.get("seen", [])) - set(record.get("baseline", [])) - set(allowed))
 
 
+POLICY_STOP = "pr.rules rule "  # a stopped-checks.json key the PR policy's stop-line owns, then the rule's number
+
+
 def pr_rules_problem(pr):
     """Why the `pr` block of config.json is invalid, or None when it is valid (a missing block is). factory/bin/policy
     and the readiness checklist both ask this, so a policy the operator is shown as valid is the one that runs."""
@@ -117,9 +121,9 @@ def pr_rules_problem(pr):
         for key in rule:
             if key not in {"if", "then", "why", "label"} or (key == "label" and then != "label"):
                 return f"pr rule {k}: {key}: unknown key"
-        if then in ("rerun", "update", "round", "merge", "stop-line"):
+        if then in ("update", "merge"):
             return f"pr rule {k}: then: {then} is not built yet"
-        if then not in ("notify", "label"):
+        if then not in ("notify", "label", "rerun", "round", "stop-line"):
             return f"pr rule {k}: then: unknown action {then}"
         if not (isinstance(rule.get("why"), str) and rule["why"].strip()):
             return f"pr rule {k}: why: give it a reason"
@@ -133,6 +137,22 @@ def pr_rules_problem(pr):
                 return f"pr rule {k}: if: unknown key {key}"
             if not isinstance(value, bool):
                 return f"pr rule {k}: if: {key} must be true or false"
+    return None
+
+
+def risk_tiers_problem(tiers):
+    """Why the `risk_tiers` block of config.json is invalid, or None when it is valid (a missing block is). It maps
+    "1", "2" and "3" to path patterns (RM-013). The gate and the readiness checklist both ask this; the gate fails
+    closed on an invalid block, so a typo cannot drop a tier 1 path."""
+    if tiers is None:
+        return None
+    if not isinstance(tiers, dict):
+        return "risk_tiers: give it as an object"
+    for tier, paths in tiers.items():
+        if tier not in ("1", "2", "3"):
+            return f"risk_tiers: {tier}: use the tiers 1, 2 and 3"
+        if not (isinstance(paths, list) and all(isinstance(p, str) and p for p in paths)):
+            return f"risk_tiers: {tier}: give it as a list of path patterns"
     return None
 
 
@@ -600,6 +620,18 @@ def run_command(role, job_id, cmd, cwd, env=None, stage=None, values=None, **pop
         return subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "launch", stage, job_id, json.dumps(cmd)],
                                 cwd=cwd, env=env, **popen_kwargs)
     return subprocess.Popen(cmd, cwd=cwd, env=env, **popen_kwargs)
+
+
+def communicate(p, **kwargs):
+    """p.communicate(**kwargs) for a process run_command started. If waiting fails in any way (Ctrl+C, a timeout,
+    an error reading its output), stop the process and everything it started before raising, so nothing is left
+    running without the script that waits for it."""
+    try:
+        return p.communicate(**kwargs)
+    except BaseException:
+        kill_tree(p.pid)
+        p.kill()  # ponytail: on POSIX kill_tree needs p in its own session; without one, only p itself is stopped
+        raise
 
 
 def launch_request(stage, job_id, cmd):
