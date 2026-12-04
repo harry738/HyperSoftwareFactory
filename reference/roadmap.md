@@ -246,7 +246,7 @@ python factory/bin/factory roadmap project-alpha view
 python factory/bin/factory roadmap project-alpha view --table
 ```
 
-`view` prints `ROADMAP.md` as the last sync wrote it. `view --table` validates `roadmap.json` as `check` does and prints one Markdown table of every item, ready items first, then by rank, with the columns Rank, ID, Title, Stage, Status, Evidence and Ready (`yes` or `no`), for a published snapshot. Both only read files: no `gh`, no `git`, no network, nothing written. The output is UTF-8 with LF line endings on every system.
+`view` prints `ROADMAP.md` as the last sync wrote it. `view --table` validates `roadmap.json` as `check` does and prints one Markdown table of every item, ready items first, then by rank, with the columns Rank, ID, Title, Stage, Status, Evidence and Ready (`yes` or `no`), for a published snapshot. Both only read files: no `gh`, no `git`, no network, nothing written. The dashboard's Roadmap view (`scripts/factory-dashboard.py`, `/<project>/roadmap.json`) shows the same status, rank and readiness, and also only reads. The output is UTF-8 with LF line endings on every system.
 
 | Exit | Output |
 |---|---|

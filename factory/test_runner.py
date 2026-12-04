@@ -73,10 +73,16 @@ def test_run_gate_and_job_start_work_only_through_run_command():
 
 
 def test_gate_and_job_wait_only_through_proc_communicate():
-    for name in ("gate", "job"):
-        source = (BIN / name).read_text(encoding="utf-8")
-        assert "p.communicate(" not in source, name
-        assert source.count("proc.communicate(p") == source.count("proc.run_command("), name
+    job = (BIN / "job").read_text(encoding="utf-8")
+    assert "p.communicate(" not in job
+    assert job.count("proc.communicate(p") == job.count("proc.run_command(")
+    # The gate waits through its finish(), which polls so the stop file and the timeout can cancel the run, and
+    # kills the run's tree, as proc.communicate does, if waiting fails any other way.
+    gate = (BIN / "gate").read_text(encoding="utf-8")
+    body = gate.split("def finish(p, name):", 1)[1].split("\ndef ", 1)[0]
+    assert gate.count("p.communicate(") == body.count("p.communicate(") == 2
+    assert "except BaseException:" in body and "proc.kill_tree(p.pid)" in body
+    assert gate.count("= finish(p, ") == gate.count("proc.run_command(")
 
 
 def test_communicate_stops_the_child_and_its_children_when_waiting_fails():

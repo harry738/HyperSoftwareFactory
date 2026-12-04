@@ -8,7 +8,7 @@ Runs only when FACTORY_BROWSER_TESTS=1, because it needs Playwright and a browse
 Without the variable it prints a skip line and exits 0, so CI is unaffected.
 It serves factory/dashboard-pixel.html from a temporary folder with three made-up
 jobs, then checks focus on open, the Tab trap, and focus on close, for the job drawer and
-the Settings drawer.
+the Settings drawer, and what a job opens on: its evidence view.
 """
 
 import json
@@ -314,6 +314,131 @@ def test_settings_fix_does_not_reopen_or_leak_after_close():
         shutil.rmtree(site, ignore_errors=True)
 
 
+def test_job_evidence_view():
+    """A job opens on its evidence: stages, rounds, each stage run with its policy, estimated costs, quota holds,
+    MCP quarantine and hash-bound approvals, read from job.json, usage.jsonl and events.jsonl. Nothing of another job."""
+    from playwright.sync_api import sync_playwright
+
+    site = Path(tempfile.mkdtemp(prefix="dash-browser-"))
+    make_site(site)
+    job = site / "jobs" / "001-add-export"
+    data = json.loads((job / "job.json").read_text(encoding="utf-8"))
+    (job / "job.json").write_text(json.dumps({**data, "worktree": "/private/worktree/path"}), encoding="utf-8")
+    (job / "round-1" / "checks.md").write_text("GATE: PASS\n", encoding="utf-8")
+    (job / "round-1" / "review-code.md").write_text("VERDICT: PASS\n", encoding="utf-8")
+    run = {"mcp": [], "ok": True, "how": "ok", "class": "ok", "day": "2026-11-27", "policy_id": "pol-aaa.111"}
+    (job / "usage.jsonl").write_text("\n".join(json.dumps(r) for r in [
+        {**run, "agent": "intake", "model": "haiku", "round": 0, "cost_usd": 0.12},
+        {**run, "agent": "builder", "model": "opus", "round": 1, "cost_usd": 3, "ok": False, "how": "stall",
+         "class": "stall", "estimated": True},
+        {**run, "agent": "builder", "model": "opus", "round": 1, "cost_usd": 0, "ok": False, "how": "failed",
+         "class": "quota", "policy_id": "pol-bbb.222"},
+    ]) + '\n{"agent": "half-writ', encoding="utf-8")  # a row half-written by a running stage
+    (site / "jobs" / "events.jsonl").write_text("\n".join(json.dumps(r) for r in [
+        {"at": "2026-11-27T09:00:00Z", "job": "001-add-export", "from": None, "to": "intake", "round": 0,
+         "cost_usd": 0, "policy_id": "pol-aaa.111"},
+        {"at": "2026-11-27T09:05:00Z", "job": "001-add-export", "from": "approve", "to": "needs-human", "round": 1,
+         "cost_usd": 1.42, "gate": "PASS", "decision": "APPROVE", "policy_id": "pol-aaa.111"},
+        {"at": "2026-11-27T09:02:00Z", "job": "001-add-export", "type": "mcp", "stage": "builder", "mcp": "docs",
+         "new": ["wipe_all"], "quarantined": ["wipe_all"], "policy_id": "pol-aaa.111"},
+        {"at": "2026-11-27T09:06:00Z", "approval": "retry", "target": "001-add-export", "hash": "0123456789abcdef", "ok": True},
+        {"at": "2026-11-27T09:07:00Z", "approval": "retry", "target": "001-add-export", "hash": "fedcba9876543210", "ok": False},
+        {"at": "2026-11-27T10:00:00Z", "job": "002-fix-login", "from": None, "to": "intake", "round": 0,
+         "policy_id": "pol-other-job"},
+    ]) + "\n", encoding="utf-8")
+    server = serve(site)
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page()
+            page.goto(f"http://127.0.0.1:{server.server_address[1]}/dashboard.html")
+            page.wait_for_selector("[data-job='001-add-export']")
+            page.click("[data-job='001-add-export']")
+            page.wait_for_selector("#d-doc .ev")  # the evidence is what a job opens on
+            text = page.inner_text("#d-doc")
+            for want in ("pol-aaa.111", "pol-bbb.222", "QUOTA HOLD", "ESTIMATED", "QUARANTINED", "wipe_all",
+                         "0123456789abcdef", "REFUSED", "needs-human", "APPROVE", "opus", "stall"):
+                assert want in text, f"{want!r} missing from the evidence view:\n{text}"
+            assert "pol-other-job" not in text, "another job's events were shown"
+            assert "/private/worktree/path" not in text, "a local path from job.json was shown"
+            assert "half-writ" not in text
+            assert page.locator("#d-doc a[href='https://example.invalid/pull/21']").count() == 1, "no PR link"
+            assert page.locator("#d-doc .rounds .chip.PASS").count() == 2, "the round's gate and review verdicts"
+            assert page.locator("#d-files .file.on").inner_text().strip() == "evidence"
+            page.click("[data-file='spec.md']")
+            page.wait_for_selector("#d-doc .summary")
+            assert page.locator("#d-doc .ev").count() == 0, "a file replaces the evidence"
+            page.click("[data-file='EVIDENCE']")
+            page.wait_for_selector("#d-doc .ev")
+            browser.close()
+    finally:
+        server.shutdown()
+        shutil.rmtree(site, ignore_errors=True)
+
+
+def test_roadmap_view():
+    """The Roadmap view shows totals, stages with the current one marked, ready next and the filtered items."""
+    from playwright.sync_api import sync_playwright
+
+    site = Path(tempfile.mkdtemp(prefix="dash-browser-"))
+    make_hub_site(site)
+    projects = json.loads((site / "projects.json").read_text(encoding="utf-8"))
+    (site / "projects.json").write_text(json.dumps([projects[0], {**projects[0], "slug": "beta", "name": "Beta"}]),
+                                        encoding="utf-8")
+    (site / "beta" / "jobs").mkdir(parents=True)
+    (site / "beta" / "roadmap.json").write_text(json.dumps({"empty": "No status yet. Run factory roadmap beta sync."}),
+                                                encoding="utf-8")
+    item = lambda id, stage, status, rank, ready=False: {"id": id, "title": f"Item {id}", "stage": stage,
+                                                          "status": status, "rank": rank, "ready": ready}
+    (site / "alpha" / "roadmap.json").write_text(json.dumps({"stages": ["S1", "S2", "S3"], "current_stage": "S2", "items": [
+        item("A1", "S1", "released", 5), item("A2", "S1", "implemented", 4), item("A3", "S2", "in progress", 3),
+        item("A4", "S2", "planned", 2, True), item("A5", "S3", "planned", 1, True),
+        {"id": "A6", "title": "Item A6", "status": "superseded", "rank": 6, "ready": False},
+        item("A7", "S2", "blocked", 7)]}), encoding="utf-8")
+    server = serve(site)
+    url = f"http://127.0.0.1:{server.server_address[1]}/dashboard.html"
+    ids = lambda page, sel: page.eval_on_selector_all(sel, "els => els.map(e => e.dataset.item)")
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            for scheme in ("dark", "light"):  # the page has one theme; it must read the same either way
+                page = browser.new_page(color_scheme=scheme, viewport={"width": 1280, "height": 900})
+                page.goto(url)
+                page.wait_for_selector("#roadmap #r-items")
+                counts = page.eval_on_selector_all("#roadmap [data-road]", "els => Object.fromEntries(els.map(e => "
+                                                   "[e.dataset.road, Number(e.querySelector('.n').textContent)]))")
+                assert counts == {"all": 7, "done": 1, "built": 1, "progress": 1, "blocked": 1, "planned": 2,
+                                  "superseded": 1}, counts
+                assert page.locator("#roadmap > .rbar span").count() == 6, "one bar segment per status present"
+                stages = page.eval_on_selector_all("#r-stages [data-stage]", "els => els.map(e => "
+                                                   "[e.dataset.stage, !!e.querySelector('.flag'), e.querySelector('.count').textContent])")
+                assert stages == [["S1", False, "2"], ["S2", True, "3"], ["S3", False, "1"]], stages
+                assert ids(page, "#r-next [data-item]") == ["A5", "A4"], "ready next, by rank"
+                assert page.eval_on_selector_all("#r-items .r-group > h3", "els => els.map(e => e.textContent)") == \
+                    ["S1", "S2", "S3", "No stage"], "items by stage, no stage last"
+                assert ids(page, "#r-items [data-item]") == ["A2", "A1", "A4", "A3", "A7", "A5", "A6"]
+                page.click("#roadmap [data-road='planned']")
+                assert ids(page, "#r-items [data-item]") == ["A4", "A5"], "filtered by status"
+                assert page.get_attribute("#roadmap [data-road='planned']", "aria-pressed") == "true"
+                page.click("#roadmap [data-road='planned']")
+                assert len(ids(page, "#r-items [data-item]")) == 7, "clicking the filter that is on clears it"
+                page.set_viewport_size({"width": 375, "height": 812})
+                page.wait_for_timeout(100)
+                wide = page.evaluate("() => [...document.querySelectorAll('#roadmap *')].filter(e => "
+                                     "e.getBoundingClientRect().right > document.documentElement.clientWidth).length")
+                assert wide == 0, f"{wide} roadmap elements overflow a phone-width screen"
+                page.close()
+            page = browser.new_page()
+            page.goto(url + "#beta")
+            page.wait_for_selector("#roadmap .s-note")
+            assert "factory roadmap beta sync" in page.inner_text("#roadmap .s-note")
+            assert page.locator("#r-items").count() == 0, "alpha's roadmap stayed on beta's page"
+            browser.close()
+    finally:
+        server.shutdown()
+        shutil.rmtree(site, ignore_errors=True)
+
+
 def main() -> int:
     if os.environ.get("FACTORY_BROWSER_TESTS") != "1":
         print("skipped: set FACTORY_BROWSER_TESTS=1 to run the browser check")
@@ -326,6 +451,10 @@ def main() -> int:
     print("ok  browser: FIX asks first, then posts the change")
     test_settings_fix_does_not_reopen_or_leak_after_close()
     print("ok  browser: FIX never reopens closed Settings or leaks across projects")
+    test_job_evidence_view()
+    print("ok  browser: a job opens on its evidence trail")
+    test_roadmap_view()
+    print("ok  browser: the Roadmap view, in both colour schemes and at phone width")
     return 0
 
 

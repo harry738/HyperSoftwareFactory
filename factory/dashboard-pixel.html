@@ -190,6 +190,43 @@
     font-family: var(--mono); font-size: 11px; color: var(--text2); line-height: 1.6; overflow-wrap: anywhere;
   }
 
+  /* Roadmap: what the last `factory roadmap <project> sync` wrote; colour always beside its label */
+  .road { display: flex; flex-direction: column; gap: 16px; }
+  .road[hidden] { display: none; }
+  .road h2 { margin: 0; font-size: 10px; letter-spacing: .08em; padding-bottom: 10px; border-bottom: 2px solid var(--line); }
+  .road h3 { margin: 0 0 10px; font-family: var(--px); font-size: 9px; font-weight: 400; letter-spacing: .1em; color: var(--muted); }
+  .road-filters { display: flex; gap: 8px; flex-wrap: wrap; }
+  .rf {
+    min-height: 44px; padding: 0 12px; cursor: pointer; background: var(--raised); color: var(--text);
+    border: 1px solid var(--line); border-left: 4px solid var(--connector); font-family: var(--px); font-size: 9px; letter-spacing: .06em;
+  }
+  .rf .n { font-family: var(--mono); font-size: 14px; margin-right: 6px; }
+  .rf:hover { background: var(--panel); }
+  .rf[aria-pressed="true"] { background: var(--panel); border-color: var(--peri); }
+  .rbar { display: flex; height: 12px; border: 1px solid var(--line); background: var(--bg); }
+  .rbar span { flex-basis: 0; }
+  .r-done { --c: var(--mint); } .r-built { --c: var(--peri); } .r-progress { --c: var(--text2); }
+  .r-blocked { --c: var(--amber); } .r-planned { --c: var(--connector); } .r-superseded { --c: var(--line); }
+  .rbar span, .rtag { background: var(--c); }
+  .rf.r-done, .rf.r-built, .rf.r-progress, .rf.r-blocked, .rf.r-planned, .rf.r-superseded { border-left-color: var(--c); }
+  .road-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; align-items: start; }
+  .road-box { background: var(--raised); border: 1px solid var(--line); padding: 14px 16px; min-width: 0; }
+  .r-stage { display: grid; gap: 6px; padding: 8px 0; border-top: 1px solid var(--line); }
+  .r-stage:first-of-type { border-top: 0; padding-top: 0; }
+  .r-stage-head { display: flex; align-items: center; gap: 8px; font-family: var(--mono); font-size: 13px; }
+  .r-stage-head .flag { margin-left: 0; }
+  .r-stage-head .count { margin-left: auto; color: var(--text2); }
+  .r-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+  .r-item { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; padding: 6px 10px; border: 1px solid var(--line); background: var(--panel); }
+  .r-item.r-superseded { opacity: .6; }
+  .r-item.r-superseded .r-title { text-decoration: line-through; text-decoration-color: var(--muted); }
+  .r-id, .r-rank { font-family: var(--mono); font-size: 12px; color: var(--text2); }
+  .r-title { flex: 1 1 180px; min-width: 0; overflow-wrap: anywhere; }
+  .rtag { font-family: var(--px); font-size: 8px; letter-spacing: .06em; padding: 3px 5px; color: var(--bg); white-space: nowrap; }
+  .r-planned .rtag, .r-superseded .rtag { background: transparent; border: 1px solid var(--c); color: var(--text2); }
+  .r-raw { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+  .r-group + .r-group { margin-top: 14px; }
+
   @keyframes blink { to { visibility: hidden; } }
   @keyframes breathe { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
   @media (prefers-reduced-motion: reduce) { .dot.live, .chip.wait { animation: none; } .card, .scrim, .drawer { transition: none; } }
@@ -296,6 +333,18 @@
   .md .summary h2 { margin: 0 0 8px; font-family: var(--px); font-size: 9px; font-weight: 400; letter-spacing: .1em; color: var(--muted); }
   .md .summary ul { margin: 0 0 .6em; }
 
+  /* Evidence: a job's trail from job.json, usage.jsonl and events.jsonl */
+  .ev { display: flex; flex-direction: column; gap: 24px; }
+  .ev h4 { margin: 0 0 8px; font-family: var(--px); font-size: 9px; font-weight: 400; letter-spacing: .1em; color: var(--muted); }
+  .ev table { margin: 0; font-family: var(--mono); font-size: 12px; }
+  .ev td .flag { margin-left: 6px; }
+  .ev .rounds { max-width: 360px; }
+  .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }
+  .fact { display: flex; flex-direction: column; gap: 6px; background: var(--raised); border: 1px solid var(--line); border-top: 2px solid var(--mint); padding: 10px 12px; }
+  .fact.warn { border-top-color: var(--amber); }
+  .fact .l { font-family: var(--px); font-size: 8px; letter-spacing: .1em; color: var(--muted); }
+  .fact .n { font-family: var(--mono); font-size: 13px; color: var(--text); overflow-wrap: anywhere; }
+
   @media (max-width: 760px) {
     header, main, footer { padding-left: 16px; padding-right: 16px; }
     .status { margin-left: 0; }
@@ -345,6 +394,7 @@
     <div class="cmds"><span>/factory run</span><span>/factory run &lt;n&gt;</span><span>/factory &lt;anything&gt;</span></div>
   </div>
   <div class="board-wrap"><div class="board" id="board"></div></div>
+  <section class="road" id="roadmap" aria-label="Roadmap" hidden></section>
 </main>
 <footer>
   <span id="totals"></span>
@@ -609,6 +659,7 @@ async function poll() {
     jobsSlug = current.slug
     renderTabs(all)
     await render()
+    await loadRoadmap()
     if (openJobId) await refreshDrawer()
     status.className = 'status'
     status.innerHTML = `<span class="dot"></span>LIVE · ${esc(jobsDir())} · ${new Date().toLocaleTimeString()}`
@@ -661,6 +712,7 @@ function pickProject() {
   current = projects.find((p) => p.slug === decodeURIComponent(location.hash.slice(1)))
     || projects.find((p) => p.installed) || projects[0]
   if (jobsSlug !== current.slug) { jobs = []; jobsSlug = null; render() } // another project's jobs never stay on the board
+  if (roadSlug !== current.slug) { road = null; roadSlug = null; roadFilter = 'all'; renderRoadmap() } // nor its roadmap
   document.title = current.name ? `${current.name} · HyperSoftwareFactory` : 'HyperSoftwareFactory'
 }
 
@@ -731,6 +783,74 @@ function tone(first) {
 
 const firstLines = new Map()
 
+// ---- Evidence ------------------------------------------------------------
+
+// The drawer's first entry is not a file: the job's trail, from job.json, its usage.jsonl (a row per stage run,
+// factory/bin/run) and the jobs folder's events.jsonl (stage changes, MCP grants, approvals). It reads only, and
+// shows only the fields named here, each through esc(): never a job.json path or anything else in a row.
+// ponytail: it reads the whole events.jsonl on every poll while open; read from an offset when that grows large.
+const EVIDENCE = 'EVIDENCE'
+
+async function jsonRows(url) {
+  let text
+  try { text = await fetchText(url) } catch (err) {
+    if (/HTTP 404/.test(err.message)) return [] // nothing has run yet
+    throw err
+  }
+  return text.split('\n').flatMap((l) => {
+    try { const r = JSON.parse(l); return r && typeof r === 'object' && !Array.isArray(r) ? [r] : [] } catch { return [] } // a row half-written by a running stage
+  })
+}
+
+const when = (at) => esc(String(at ?? '').replace('T', ' ').replace('Z', ''))
+const money = (n) => `$${Number(n || 0).toFixed(2)}`
+const list = (a) => Array.isArray(a) && a.length ? a.map(esc).join(', ') : '<span class="note">none</span>'
+const table = (head, rows) => `<table><tr>${head.map((h) => `<th>${h}</th>`).join('')}</tr>${rows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join('')}</tr>`).join('')}</table>`
+const block = (title, rows, head, none) => `<section><h4>${title}</h4>${rows.length ? table(head, rows) : `<p class="note">${none}</p>`}</section>`
+const fact = (label, value, warn) => `<div class="fact ${warn ? 'warn' : ''}"><span class="l">${label}</span><span class="n">${value}</span></div>`
+
+async function evidenceHtml(job, dir) {
+  const [usage, events] = await Promise.all([jsonRows(`${dir}${job.id}/usage.jsonl`), jsonRows(`${dir}events.jsonl`)])
+  const mine = events.filter((e) => e.job === job.id || (e.approval && e.target === job.id))
+    .sort((a, b) => String(a.at).localeCompare(String(b.at)))
+  const moves = mine.filter((e) => 'to' in e && !e.type)
+  const mcp = mine.filter((e) => e.type === 'mcp')
+  const approvals = mine.filter((e) => e.approval)
+  const policies = [...new Set([...usage, ...moves, ...mcp].map((r) => r.policy_id).filter(Boolean))]
+  const estimated = usage.filter((r) => r.estimated)
+  const holds = usage.filter((r) => r.class === 'quota')
+  const quarantined = mcp.flatMap((e) => Array.isArray(e.quarantined) ? e.quarantined : [])
+  const refused = approvals.filter((a) => !a.ok)
+  const rounds = []
+  for (let n = 1; n <= job.round; n++) rounds.push(roundRow(job, n, await roundVerdicts(job, n, dir)))
+  return `<div class="ev">
+    <p class="note">Read-only: job.json, usage.jsonl and the jobs folder's events.jsonl.</p>
+    <div class="facts">
+      ${fact('PR', job.pr ? link(job.pr_url, `PR #${esc(job.pr)}`) : 'none yet')}
+      ${fact('POLICY', policies.length ? policies.map((p) => esc(p)).join('<br>') : 'none recorded', policies.length > 1)}
+      ${fact('COST', `${money(usage.reduce((s, r) => s + Number(r.cost_usd || 0), 0))} API-equivalent`)}
+      ${fact('ESTIMATED', estimated.length ? `${estimated.length} run${estimated.length > 1 ? 's' : ''}, ${money(estimated.reduce((s, r) => s + Number(r.cost_usd || 0), 0))}` : 'none', estimated.length)}
+      ${fact('QUOTA HOLDS', holds.length || 'none', holds.length)}
+      ${fact('MCP QUARANTINE', quarantined.length ? list(quarantined) : 'none', quarantined.length)}
+      ${fact('APPROVALS', approvals.length ? `${approvals.length - refused.length} matched, ${refused.length} refused` : 'none', refused.length)}
+    </div>
+    ${block('STAGES', moves.map((e) => [when(e.at), `${esc(e.from ?? 'new')} → ${esc(e.to)}`, esc(e.round ?? ''), money(e.cost_usd),
+      [e.gate ? `gate ${esc(e.gate)}` : '', e.decision ? esc(e.decision) : '', e.stopped_in ? `stopped in ${esc(e.stopped_in)}` : ''].filter(Boolean).join(' · '),
+      esc(e.policy_id ?? '')]), ['when (UTC)', 'stage', 'round', 'spent', 'verdicts', 'policy'], 'No stage change recorded yet.')}
+    <section><h4>ROUNDS</h4>${rounds.length ? `<div class="rounds">${rounds.join('')}</div>` : '<p class="note">No build round yet.</p>'}</section>
+    ${block('STAGE RUNS', usage.map((r) => [esc(r.round ?? ''), `${esc(r.agent ?? '')}${Array.isArray(r.mcp) && r.mcp.length ? ` · mcp ${list(r.mcp)}` : ''}`,
+      esc(r.model ?? ''), `${esc(r.class ?? r.how ?? '')}${r.class === 'quota' ? '<span class="flag human">QUOTA HOLD</span>' : ''}${r.why ? `<br>${esc(r.why)}` : ''}`,
+      `${money(r.cost_usd)}${r.estimated ? '<span class="flag human" title="the stage reported no cost: charged its whole stage budget">ESTIMATED</span>' : ''}`,
+      esc(r.policy_id ?? '')]), ['round', 'stage', 'model', 'class', 'cost', 'policy'], 'No stage has run yet.')}
+    ${block('MCP GRANTS', mcp.map((e) => [when(e.at), esc(e.stage ?? ''), esc(e.mcp ?? ''), e.allowed ? `allowed ${list(e.allowed)}` : `new ${list(e.new)}`,
+      e.quarantined?.length ? `<span class="flag human">QUARANTINED</span> ${list(e.quarantined)}` : 'none']),
+      ['when (UTC)', 'stage', 'server', 'tools', 'quarantined'], 'No MCP grant or new tool recorded for this job.')}
+    ${block('APPROVALS', approvals.map((a) => [when(a.at), esc(a.approval), esc(a.hash ?? ''),
+      a.ok ? '<span class="flag mint">MATCHED</span>' : '<span class="flag human">REFUSED</span>']),
+      ['when (UTC)', 'action', 'approved hash', 'result'], 'No operator approval recorded for this job.')}
+  </div>`
+}
+
 let lastLinksHtml = ''
 let drawerGen = 0 // bumped by every drawer selection, so an older load can't overwrite a newer one
 async function refreshDrawer(gen = drawerGen) {
@@ -748,18 +868,21 @@ async function refreshDrawer(gen = drawerGen) {
   }
 
   const base = `${jobsDir()}${job.id}/`
-  const files = sortFiles(await listFiles(base))
+  const files = [EVIDENCE, ...sortFiles(await listFiles(base))]
   if (gen !== drawerGen) return
-  if (!openPath || !files.includes(openPath)) openPath = files[0] || null
+  if (!openPath || !files.includes(openPath)) openPath = EVIDENCE
 
   let text = null
-  if (openPath) {
+  if (openPath === EVIDENCE) {
+    text = await evidenceHtml(job, jobsDir())
+    if (gen !== drawerGen) return
+  } else {
     const path = openPath
     text = await fetchText(base + path)
     if (gen !== drawerGen) return
     firstLines.set(base + path, text.split('\n')[0].trim())
   }
-  await Promise.all(files.filter((f) => !firstLines.has(base + f)).map(async (f) => {
+  await Promise.all(files.filter((f) => f !== EVIDENCE && !firstLines.has(base + f)).map(async (f) => {
     const fetched = await fetchText(base + f)
     if (gen === drawerGen) firstLines.set(base + f, fetched.split('\n')[0].trim())
   }))
@@ -774,17 +897,17 @@ async function refreshDrawer(gen = drawerGen) {
     const round = f.match(/^round-(\d+)\//)
     const name = round
       ? `<span class="rn">R${round[1]} </span>${esc(f.split('/')[1].replace(/^review-|\.md$/g, ''))}`
-      : esc(f)
+      : f === EVIDENCE ? 'evidence' : esc(f)
     const t = tone(firstLines.get(base + f) || '')
     return `${head}<button class="file ${f === openPath ? 'on' : ''}" data-file="${esc(f)}">
       <span class="v ${t || ''}"></span>${name}</button>`
-  }).join('') || '<div class="empty">No files yet.</div>'
+  }).join('')
   if (focusedFile) ([...$('d-files').querySelectorAll('[data-file]')].find((b) => b.dataset.file === focusedFile) || $('d-files').closest('.drawer').querySelector('.close'))?.focus()
 
   const focusedDocLink = document.activeElement?.closest?.('#d-doc a')?.getAttribute('href')
   if (text !== openText) {
     openText = text
-    $('d-doc').innerHTML = text === null ? '<p class="note">Intake hasn’t written anything yet.</p>' : markdown(text)
+    $('d-doc').innerHTML = openPath === EVIDENCE ? text : markdown(text)
     if (focusedDocLink !== undefined) ([...$('d-doc').querySelectorAll('a')].find((x) => x.getAttribute('href') === focusedDocLink) || $('d-doc').closest('.drawer').querySelector('.close'))?.focus()
   }
 }
@@ -828,6 +951,8 @@ document.addEventListener('click', (e) => {
   if (e.target.closest('a')) return
   const f = e.target.closest('[data-filter]')
   if (f) { filter = filter === f.dataset.filter ? 'all' : f.dataset.filter; return render() }
+  const rf = e.target.closest('[data-road]')
+  if (rf) { roadFilter = roadFilter === rf.dataset.road ? 'all' : rf.dataset.road; return renderRoadmap() }
   const o = e.target.closest('[data-open]')
   if (o) return openDrawer(o.dataset.open, o)
   const cardEl = e.target.closest('[data-job]')
@@ -1015,6 +1140,96 @@ function closeSettings() {
 }
 
 $('settings').addEventListener('click', (e) => openSettings(e.currentTarget))
+
+// ---- Roadmap -------------------------------------------------------------
+
+// scripts/factory-dashboard.py serves <slug>/roadmap.json: the project's roadmap.json items, each with the status,
+// rank and readiness the last `factory roadmap <project> sync` wrote. The page computes no status; it shows those.
+const ROAD = [
+  { key: 'done', label: 'DONE', statuses: ['released', 'verified'], cls: 'r-done' },
+  { key: 'built', label: 'BUILT', statuses: ['implemented'], cls: 'r-built', note: 'not yet proven on a real project' },
+  { key: 'progress', label: 'IN PROGRESS', statuses: ['in progress'], cls: 'r-progress' },
+  { key: 'blocked', label: 'BLOCKED', statuses: ['blocked'], cls: 'r-blocked' },
+  { key: 'planned', label: 'PLANNED', statuses: ['planned'], cls: 'r-planned' },
+  { key: 'superseded', label: 'SUPERSEDED', statuses: ['superseded'], cls: 'r-superseded' },
+  { key: 'unsynced', label: 'NOT SYNCED', statuses: [], cls: 'r-planned' }, // an item added since the last sync
+]
+const roadGroup = (status) => ROAD.find((g) => g.statuses.includes(status)) || ROAD[ROAD.length - 1]
+let road = null
+let roadSlug = null // the project whose roadmap is in `road`
+let roadFilter = 'all'
+let lastRoad = ''
+
+async function loadRoadmap() {
+  const p = current
+  if (!p.slug) return
+  let data
+  try { data = JSON.parse(await fetchText(`${p.slug}/roadmap.json`)) } catch (err) { data = { error: err.message } }
+  if (current.slug !== p.slug) return // another project was picked while it loaded
+  road = data
+  roadSlug = p.slug
+  renderRoadmap()
+}
+
+function roadBar(items, what) {
+  const counts = ROAD.map((g) => [g, items.filter((i) => roadGroup(i.status) === g).length]).filter(([, n]) => n)
+  const said = counts.map(([g, n]) => `${n} ${g.label.toLowerCase()}`).join(', ') || 'no items'
+  return `<div class="rbar" role="img" aria-label="${esc(what)}: ${said}">${counts.map(([g, n]) =>
+    `<span class="${g.cls}" style="flex-grow:${n}" title="${n} ${g.label.toLowerCase()}"></span>`).join('')}</div>`
+}
+
+function roadItem(i, withRank) {
+  const g = roadGroup(i.status)
+  const raw = i.status && i.status !== g.label.toLowerCase() ? `<span class="r-raw">${esc(i.status)}</span>` : ''
+  return `<li class="r-item ${g.cls}" data-item="${esc(i.id)}">${withRank ? `<span class="r-rank">#${esc(i.rank ?? '?')}</span>` : ''}
+    <span class="r-id">${esc(i.id)}</span><span class="r-title">${esc(i.title)}</span>
+    <span class="rtag" ${g.note ? `title="${g.note}"` : ''}>${g.label}</span>${raw}</li>`
+}
+
+function roadmapHtml(d) {
+  const items = Array.isArray(d.items) ? d.items : []
+  const stages = Array.isArray(d.stages) ? d.stages : []
+  const byRank = (a, b) => (a.rank ?? Infinity) - (b.rank ?? Infinity)
+  const count = (g) => items.filter((i) => roadGroup(i.status) === g).length
+  const filters = [{ key: 'all', label: 'ALL', cls: '' }, ...ROAD.filter((g) => g.key !== 'unsynced' || count(g))]
+    .map((g) => `<button type="button" class="rf ${g.cls}" data-road="${g.key}" aria-pressed="${roadFilter === g.key}"
+      ${g.note ? `title="${g.note}"` : ''}><span class="n">${g.key === 'all' ? items.length : count(g)}</span>${g.label}</button>`).join('')
+  const stageRows = stages.map((s) => {
+    const its = items.filter((i) => i.stage === s)
+    return `<div class="r-stage" data-stage="${esc(s)}"><div class="r-stage-head"><span>${esc(s)}</span>
+      ${s === d.current_stage ? '<span class="flag info">CURRENT</span>' : ''}<span class="count">${its.length}</span></div>
+      ${roadBar(its, `Stage ${s}`)}</div>`
+  }).join('')
+  const ready = items.filter((i) => i.ready === true).sort(byRank)
+  const shown = items.filter((i) => roadFilter === 'all' || roadGroup(i.status).key === roadFilter).sort(byRank)
+  const groups = [...stages.map((s) => [s, shown.filter((i) => i.stage === s)]),
+    ['No stage', shown.filter((i) => !stages.includes(i.stage))]].filter(([, its]) => its.length)
+  return `<div class="road-filters" role="group" aria-label="Filter roadmap items by status">${filters}</div>
+    ${roadBar(items, 'All items')}
+    <div class="road-grid">
+      ${stages.length ? `<div class="road-box" id="r-stages"><h3>STAGES</h3>${stageRows}</div>` : ''}
+      <div class="road-box" id="r-next"><h3>READY NEXT</h3>${ready.length
+        ? `<ol class="r-list">${ready.map((i) => roadItem(i, true)).join('')}</ol>` : '<div class="empty">Nothing is ready.</div>'}</div>
+    </div>
+    <div class="road-box" id="r-items"><h3>ITEMS BY STAGE</h3>${groups.map(([s, its]) =>
+      `<div class="r-group"><h3>${esc(s)}</h3><ul class="r-list">${its.map((i) => roadItem(i)).join('')}</ul></div>`).join('')
+      || '<div class="empty">No items with this status.</div>'}</div>`
+}
+
+function renderRoadmap() {
+  const sec = $('roadmap')
+  sec.hidden = !current.slug // roadmap.json comes from scripts/factory-dashboard.py
+  if (!current.slug) return
+  const d = roadSlug === current.slug ? road : null
+  const body = !d ? '<p class="note">Reading the roadmap…</p>'
+    : d.error || d.empty ? `<p class="s-note">${esc(d.error || d.empty)}</p>` : roadmapHtml(d)
+  const html = `<h2 class="px">ROADMAP</h2>${body}`
+  if (html === lastRoad) return
+  lastRoad = html
+  const focused = document.activeElement?.closest?.('#roadmap [data-road]')?.dataset.road
+  sec.innerHTML = html
+  if (focused) sec.querySelector(`[data-road="${focused}"]`)?.focus()
+}
 
 // ---- Markdown (just enough for the factory's files) ---------------------
 
