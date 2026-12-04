@@ -755,19 +755,26 @@ def _kill_children_with_this_process():
     # The handle is never closed: it closes when this process ends, and the job's processes go with it.
 
 
-def lock(f):
-    """Block until this process holds an exclusive lock on the open file f."""
+def lock(f, wait=True):
+    """Take an exclusive lock on the open file f, blocking until it is free. With wait=False, return at once
+    whether it was taken. The OS lets go when the holder dies, so a dead process never keeps the lock."""
     if WINDOWS:
         import msvcrt
         while True:  # msvcrt's own blocking lock gives up after about 10 seconds
             try:
                 msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-                return
+                return True
             except OSError:
+                if not wait:
+                    return False
                 time.sleep(0.2)
     else:
         import fcntl
-        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            return True
+        except BlockingIOError:
+            return False
 
 
 def approval(action, target, shown):

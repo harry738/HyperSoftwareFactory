@@ -1551,6 +1551,67 @@ def test_a_human_merge_label_added_during_the_ci_wait_stops_the_merge():
     assert events(62)[-1]["to"] == "needs-human" and events(62)[-1]["always_stop"], events(62)[-1]
 
 
+def run_to_a_merge(n):
+    """Start a run that takes issue n to an unattended merge, with no CI settle pauses. Returns the run, the file
+    its output goes to (a pipe nobody reads could fill and stall it) and the config to put back."""
+    before = config()
+    config(unattended_merge=True, ci_settle_seconds=0)
+    label(n)
+    log = TMP / f"run-{n}.log"
+    with log.open("w") as f:
+        run = subprocess.Popen([sys.executable, str(BIN / "factory"), "run", "demo"], env=env(), stdout=f,
+                               stderr=subprocess.STDOUT, text=True)
+    return run, log, before
+
+
+def test_a_second_merge_waits_for_the_merge_lock():
+    sys.path.insert(0, str(BIN))
+    import proc
+    JOBS.mkdir(parents=True, exist_ok=True)
+    held = (JOBS / "merge.lock").open("w")  # another merge in this project holds the lock
+    proc.lock(held)
+    (JOBS / "merge.holder.json").write_text(json.dumps({"job": "000-other", "pid": os.getpid()}))
+    merged = lambda: [p["number"] for p in gh_state()["prs"] if p["state"] == "MERGED"]
+    already = merged()
+    run, log, before = run_to_a_merge(82)
+
+    def approved_and_waiting():  # `job merge` takes the lock before it moves the job out of approve
+        return any(json.loads(f.read_text())["stage"] == "approve" and (f.parent / "decision.md").exists()
+                   and (f.parent / "decision.md").read_text().startswith("APPROVE") for f in JOBS.glob("*/job.json"))
+    try:
+        deadline = time.monotonic() + 900
+        while not approved_and_waiting():
+            assert run.poll() is None and time.monotonic() < deadline, log.read_text()
+            time.sleep(1)
+        time.sleep(5)
+        assert run.poll() is None and approved_and_waiting() and merged() == already, (merged(), already)
+    finally:
+        held.close()  # the other merge ends
+        run.wait(timeout=900)
+        out = log.read_text()
+        (CONF / "config.json").write_text(json.dumps(before))
+    assert run.returncode == 0, out
+    assert "waiting for the merge lock, held by job 000-other" in out, out
+    j = job_for_issue(82)
+    assert j["stage"] == "merged", j
+    assert not (JOBS / "merge.holder.json").exists()  # the merge that ends takes its note away
+
+
+def test_a_merge_lock_left_by_a_dead_process_does_not_block():
+    gone = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True, text=True)
+    JOBS.mkdir(parents=True, exist_ok=True)
+    (JOBS / "merge.holder.json").write_text(json.dumps({"job": "000-gone", "pid": int(gone.stdout)}))
+    run, log, before = run_to_a_merge(83)
+    try:
+        run.wait(timeout=900)
+        out = log.read_text()
+    finally:
+        (CONF / "config.json").write_text(json.dumps(before))
+    assert run.returncode == 0 and "waiting for the merge lock" not in out, out
+    assert job_for_issue(83)["stage"] == "merged", job_for_issue(83)
+    assert not (JOBS / "merge.holder.json").exists()
+
+
 def setup_cmd(*args, answers=None, **extra):
     return subprocess.run([sys.executable, str(BIN / "factory"), "setup", *args], env=env(**extra), input=answers or "",
                           capture_output=True, text=True)
