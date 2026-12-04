@@ -68,6 +68,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
+import acceptance
 import proc
 
 proc.setup()
@@ -284,10 +285,10 @@ def mcp_record():
     return json.loads(MCP_RECORD.read_text()) if MCP_RECORD.exists() else {}
 
 
-def mcp_event(j, row):
-    """An MCP grant decision, in the job event log beside its stage changes."""
+def event(j, row):
+    """A typed row in the job event log beside its stage changes: an MCP grant decision, or a review's per-AC verdicts."""
     row = {"at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "job": j["id"], "issue": j["issue"],
-           "type": "mcp", "policy_id": POLICY, **row}
+           "policy_id": POLICY, **row}
     with (JOBS / "events.lock").open("w") as held:  # the lock factory/bin/job takes for the same file
         proc.lock(held)
         with (JOBS / "events.jsonl").open("a") as f:
@@ -318,7 +319,7 @@ def record_mcp_tools(j, agent, servers, offered, statuses=None):
             if held:
                 say(j, f"{agent}: MCP {name} offered new tools {', '.join(held)}: quarantined until listed in its tools")
             if new:
-                mcp_event(j, {"stage": agent, "mcp": name, "new": new, "quarantined": held})
+                event(j, {"type": "mcp", "stage": agent, "mcp": name, "new": new, "quarantined": held})
         part = MCP_RECORD.with_suffix(".part")
         part.write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
         os.replace(part, MCP_RECORD)
@@ -453,7 +454,7 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
             state = (tuple(allow_mcp), tuple(held))
             if logged.get(name) != state:
                 logged[name] = state
-                mcp_event(j, {"stage": agent, "mcp": name, "allowed": allow_mcp, "quarantined": held})
+                event(j, {"type": "mcp", "stage": agent, "mcp": name, "allowed": allow_mcp, "quarantined": held})
         return grants, denied
     exe = CLAUDE[0] if DOCKER else shutil.which(CLAUDE[0]) or CLAUDE[0]
     env = {k: v for k, v in os.environ.items() if k not in TOKENS}  # agents hold no GitHub token
@@ -653,6 +654,11 @@ def review(j):
         if path.exists():  # the engine records which commit the verdict is for, as the gate does in checks.md
             verdict, _, rest = path.read_text().partition("\n")
             path.write_text(f"{verdict}\nCOMMIT: {commit}\n" + re.sub(r"\ACOMMIT:.*\n", "", rest))
+            found = acceptance.verdicts(rest)
+            if found or r == "code":  # RM-010: the code reviewer answers each AC ID in the spec
+                ids = acceptance.spec_entries((JOBS / j["id"] / "spec.md").read_text())[0]
+                event(j, {"type": "acceptance", "round": n, "reviewer": r, "commit": commit, "verdicts": found,
+                          "missing": [i for i in ids if i not in found]})
         return ok
 
     missing = [r for r in reviewers if not (rd / f"review-{r}.md").exists()]
@@ -704,13 +710,22 @@ def step(j):
             return res.returncode == 0 and advance(j, "spec")
         return advance(j, {"DECISION: NEEDS-INFO": "needs-info", "DECISION: REJECT": "rejected"}.get(decision, "spec"))
     if stage == "spec":
-        if not run_agent(j, "spec-writer", ""):
-            return False
-        if (first_line(d / "spec.md") or "").startswith("STATUS:"):  # NEEDS-SPLIT or BLOCKED: a person decides
-            return stop(j, f"The spec writer stopped: {first_line(d / 'spec.md')}\n\n"
-                           + (d / "spec.md").read_text().split("\n", 1)[1].strip()
-                           + "\n\nChange the issue (or split it), then `job retry` writes the spec again.")
-        return advance(j, "build")
+        why = ""
+        for _ in (1, 2):
+            sent_back = f"The factory refused spec.md: {why} Rewrite spec.md." if why else ""
+            if not run_agent(j, "spec-writer", sent_back, resume=last_session(j, "spec-writer") if why else None):
+                return False
+            if (first_line(d / "spec.md") or "").startswith("STATUS:"):  # NEEDS-SPLIT or BLOCKED: a person decides
+                return stop(j, f"The spec writer stopped: {first_line(d / 'spec.md')}\n\n"
+                               + (d / "spec.md").read_text().split("\n", 1)[1].strip()
+                               + "\n\nChange the issue (or split it), then `job retry` writes the spec again.")
+            # RM-010: a script, not a model, holds the spec to every acceptance criterion in the issue
+            why = acceptance.problems((d / "issue.md").read_text(), (d / "spec.md").read_text())
+            if not why:
+                return advance(j, "build")
+            say(j, f"the spec contract refused spec.md: {why}")
+        return stop(j, f"The spec drops acceptance criteria from the issue, or gives them no IDs: {why}\n\n"
+                       "Fix the spec writer's input or the issue's acceptance list, then `job retry` writes the spec again.")
     if stage == "build":
         return build(j)
     if stage == "gate":

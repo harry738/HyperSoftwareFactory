@@ -48,10 +48,14 @@ how they work today. Cite paths.
 Numbered list of what must be true when the work is done.
 
 ## Acceptance criteria
-Numbered list. Each criterion is one observable behaviour plus how to verify it:
-a command to run, a page and what it should show, or a file that should contain
-something. The builder tests against this list and the approver checks it, so
-every item must be checkable by someone who only has the repo.
+1. AC-1: <the issue's acceptance criterion 1, word for word>. Check: <how to verify it>
+2. AC-2: ...
+
+Each criterion has an ID, `AC-<n>`, and is one observable behaviour plus how
+to verify it: a command to run, a page and what it should show, or a file that
+should contain something. The builder tests against this list, the reviewers
+give a verdict per ID and the approver checks it, so every item must be
+checkable by someone who only has the repo.
 
 ## Out of scope
 What a reasonable builder might be tempted to do but must not, including
@@ -66,6 +70,14 @@ The approver escalates to a human when one of these is a product decision.
 
 - `## Summary` comes right after the issue line: 3 to 5 short bullets a human
   can skim on the dashboard. The detail goes in the sections below it.
+- The issue's acceptance criteria are the list items under its `Acceptance`
+  heading. Criterion N of that list is `AC-N`: copy its words exactly after
+  the ID, in the same order, then add how to check it. Number your own
+  criteria after the issue's. Never drop, merge, reword or renumber one: the
+  factory checks this by script and sends back a spec that does. If intake's
+  Scope leaves one out, keep its line and write `Out of scope: <why>` after
+  it, so the narrowing is explicit. With no `Acceptance` heading in the
+  issue, write your own criteria from AC-1.
 - Don't stop to ask. Intake already asked the author everything only they
   could answer. Make the remaining calls yourself and list them under
   Assumptions.

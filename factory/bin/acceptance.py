@@ -1,0 +1,87 @@
+"""The spec contract (RM-010): each acceptance criterion in the issue gets a stable ID from its place in the
+issue (AC-1, AC-2, ...), and a spec that drops one does not pass. Plain text matching: no model decides it.
+
+The issue's criteria are the top-level list items under its `Acceptance` heading (`## Acceptance`,
+`**Acceptance criteria**`, or `Acceptance:` on a line of its own), up to the next heading. The spec carries
+criterion N as `AC-N: <the issue's words>` under `## Acceptance criteria`, then how to verify it."""
+
+import re
+
+ISSUE_HEADING = re.compile(r"#{1,6}\s*acceptance\b.*|(\*\*|__)acceptance\b.*\1:?|acceptance( criteria)?:", re.I)
+OTHER_HEADING = re.compile(r"#{1,6}\s|(\*\*|__)[^*_].*\1:?$")
+ITEM = re.compile(r"(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.*)")
+SPEC_ENTRY = re.compile(r"\s*(?:[-*+]|\d+[.)])?\s*[*_`]*(AC-\d+)\b[*_`]*[:.)]?\s*(.*)")
+VERDICT = re.compile(r"\b(AC-\d+)\b\W*(PASS|FAIL)\b")
+
+
+def norm(text):
+    return " ".join(text.lower().split()).rstrip(".;:,")
+
+
+def issue_body(issue_md):
+    """The issue's own text from issue.md: the quoted `## Body`, not the comments."""
+    body = issue_md.split("\n## Body\n", 1)[-1].split("\n## Comments\n", 1)[0]
+    return [re.sub(r"^> ?", "", line) for line in body.splitlines()]
+
+
+def issue_criteria(issue_md):
+    """The issue's acceptance criteria, in order: criterion N is AC-N."""
+    criteria, inside = [], False
+    for line in issue_body(issue_md):
+        bare = line.strip()
+        if ISSUE_HEADING.fullmatch(bare):
+            inside = True
+            continue
+        if not inside:
+            continue
+        if OTHER_HEADING.match(bare):
+            break
+        item = ITEM.fullmatch(line)
+        if item:
+            criteria.append(item.group(1))
+        elif bare and line[0].isspace() and criteria:  # a criterion that goes on over more lines
+            criteria[-1] += " " + bare
+    return [norm(c) for c in criteria if norm(c)]
+
+
+def section(text, heading):
+    """The lines under `## <heading>...` up to the next `## `."""
+    m = re.search(rf"^##\s+{heading}.*\n((?:(?!##\s).*\n?)*)", text, re.I | re.M)
+    return m.group(1).splitlines() if m else []
+
+
+def spec_entries(spec_md):
+    """{AC-N: its text} from the spec's `## Acceptance criteria`, and any ID given twice."""
+    entries, twice, last = {}, [], None
+    for line in section(spec_md, "Acceptance"):
+        m = SPEC_ENTRY.fullmatch(line)
+        if m:
+            last = m.group(1)
+            if last in entries:
+                twice.append(last)
+            entries[last] = m.group(2)
+        elif last:
+            entries[last] += " " + line.strip()
+    return {k: norm(v) for k, v in entries.items()}, twice
+
+
+def problems(issue_md, spec_md):
+    """Why the spec breaks the contract, or "" when it keeps it."""
+    entries, twice = spec_entries(spec_md)
+    if not entries:
+        return "spec.md has no acceptance criteria with IDs: write each as `AC-<n>: ...` under `## Acceptance criteria`."
+    why = [f"{i} is given twice." for i in dict.fromkeys(twice)]
+    for n, criterion in enumerate(issue_criteria(issue_md), 1):
+        if criterion not in entries.get(f"AC-{n}", ""):
+            why.append(f"AC-{n} must carry the issue's acceptance criterion {n} word for word: \"{criterion}\".")
+    return " ".join(why)
+
+
+def verdicts(review_md):
+    """{AC-N: PASS or FAIL} from a review's `## Acceptance` section."""
+    found = {}
+    for line in section(review_md, "Acceptance"):
+        m = VERDICT.search(line)
+        if m:
+            found.setdefault(m.group(1), m.group(2))
+    return found
