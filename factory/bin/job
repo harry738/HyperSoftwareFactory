@@ -1244,6 +1244,8 @@ def merge_alone(job):
             if ci_failure and ci_failure != CI_NOT_STARTED:
                 return fail(ci_failure)
             if not ci_failure:
+                if pr_state(job) == "MERGED":  # a person merged it by hand during the wait, which moved the base
+                    break
                 # Checked again after the CI wait, the window in which the base and the labels change.
                 # ponytail: nothing re-checks during merge_when_allowed's retries (about 5 minutes), so a base
                 # move or a new label in that window is not caught.

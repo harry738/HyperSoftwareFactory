@@ -124,6 +124,9 @@ elif a[:2] == ["pr", "checks"]:
             pr().setdefault("ci_heads", []).append(origin("rev-parse", "refs/heads/" + pr()["head"]).stdout.strip())
         if os.environ.get("FAKE_BASE_MOVES") == "every" or (os.environ.get("FAKE_BASE_MOVES") == "first" and waits == 1):
             move_base()
+        if os.environ.get("FAKE_CI_HAND_MERGE"):  # a person merges the PR by hand, which moves the base
+            pr()["state"] = "MERGED"
+            move_base()
         if os.environ.get("FAKE_CI_LABEL"):
             i = next(i for i in s["issues"] if i["number"] == int(os.environ["FAKE_CI_LABEL"]))
             i["labels"] = sorted(set(i["labels"]) | {"human-merge"})
@@ -313,7 +316,7 @@ JOBS = HOME / "work" / "demo" / "jobs"
 def env(**extra):
     # UTF-8 mode on, so proc.setup() starts each engine script once rather than twice on Windows.
     return {**os.environ, "PYTHONUTF8": "1", "FACTORY_HOME": str(HOME), "GH_TOKEN": "secret", "FAKE_FAIL": "", "FAKE_UNAVAILABLE": "", "FAKE_STALL": "", "FAKE_FLAKY": "", "FAKE_INTAKE": "", "FAKE_TOUCH": "", "FAKE_SILENT": "", "FAKE_EDIT": "", "FAKE_SPEC": "", "FAKE_CHECKS": "", "FAKE_MERGEABLE": "", "FAKE_HEAD_MOVED": "", "FAKE_GATE_FAIL": "", "FAKE_GH_FAIL": "", "FAKE_PR_LIST_FAIL": "",
-            "FAKE_BASE_MOVES": "", "FAKE_MCP_TOOLS": "", "FAKE_MCP_SERVERS": "", "FAKE_INIT_WAIT": "", "FAKE_CI_LABEL": "", "FAKE_CI_HEADS": "", "FAKE_MERGE_BASE": "",
+            "FAKE_BASE_MOVES": "", "FAKE_MCP_TOOLS": "", "FAKE_MCP_SERVERS": "", "FAKE_INIT_WAIT": "", "FAKE_CI_LABEL": "", "FAKE_CI_HAND_MERGE": "", "FAKE_CI_HEADS": "", "FAKE_MERGE_BASE": "",
             "FACTORY_GH": f"{PY} {(TMP / 'fake_gh.py').as_posix()}", "FACTORY_CLAUDE": f"{PY} {(TMP / 'fake_claude.py').as_posix()}", **extra}
 
 
@@ -1626,6 +1629,13 @@ def test_a_human_merge_label_added_during_the_ci_wait_stops_the_merge():
     assert j["always_stop"] == ["the issue is labelled `human-merge`"], j
     assert "human-merge" in pr["comments"][-1]["body"], pr["comments"][-1]
     assert events(62)[-1]["to"] == "needs-human" and events(62)[-1]["always_stop"], events(62)[-1]
+
+
+def test_a_pr_merged_by_hand_during_the_ci_wait_ends_the_job_merged():
+    j, pr = run_with_a_ci_wait(68, FAKE_CI_HAND_MERGE="1", FAKE_CI_HEADS="1")
+    assert j["stage"] == "merged", j
+    assert len(pr["ci_heads"]) == 1, pr["ci_heads"]  # no second cycle against the merged PR
+    assert "merge_args" not in pr, pr  # the factory did not merge it
 
 
 def run_to_a_merge(n):
