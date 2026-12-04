@@ -95,6 +95,9 @@ def mcp_grant(name, entry, record):
     return [f"mcp__{name}__{t}" for t in allowed], sorted(set(record.get("seen", [])) - set(record.get("baseline", [])) - set(allowed))
 
 
+POLICY_STOP = "pr.rules rule "  # a stopped-checks.json key the PR policy's stop-line owns, then the rule's number
+
+
 def pr_rules_problem(pr):
     """Why the `pr` block of config.json is invalid, or None when it is valid (a missing block is). factory/bin/policy
     and the readiness checklist both ask this, so a policy the operator is shown as valid is the one that runs."""
@@ -117,9 +120,9 @@ def pr_rules_problem(pr):
         for key in rule:
             if key not in {"if", "then", "why", "label"} or (key == "label" and then != "label"):
                 return f"pr rule {k}: {key}: unknown key"
-        if then in ("rerun", "update", "round", "merge", "stop-line"):
+        if then in ("update", "merge"):
             return f"pr rule {k}: then: {then} is not built yet"
-        if then not in ("notify", "label"):
+        if then not in ("notify", "label", "rerun", "round", "stop-line"):
             return f"pr rule {k}: then: unknown action {then}"
         if not (isinstance(rule.get("why"), str) and rule["why"].strip()):
             return f"pr rule {k}: why: give it a reason"

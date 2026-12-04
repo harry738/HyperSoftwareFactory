@@ -57,6 +57,7 @@ elif a[0] == "api" and "/actions/jobs/" in a[1]:
     ran = not a[1].endswith("/901")  # job 901 is the one GitHub never started
     out({"conclusion": "failure", "steps": [{"name": "test"}] if ran else [], "runner_name": "runner-1" if ran else ""})
 elif a[:2] == ["run", "rerun"]:
+    s.setdefault("reruns", []).append(a[2])
     if not os.environ.get("FAKE_CHECKS"):  # the account is fixed: the re-run passes
         for p in s["prs"]:
             p["checks"] = []
@@ -1016,6 +1017,81 @@ def test_an_invalid_pr_policy_refuses_the_run():
         config(pr={"rules": []})
         gh_state(lambda s: s["issues"][19].update(labels=[]))
     assert config()["pr"] == {"rules": []} and gh_state()["issues"][19]["labels"] == []
+
+
+def test_the_pr_policy_reruns_rounds_and_stops_only_trusted_job_prs():
+    waiting = [j for j in (json.loads(f.read_text()) for f in sorted(JOBS.glob("*/job.json")))
+               if j["stage"] == "needs-human" and j["pr"] and not j.get("stopped_in") and j["round"] < j["round_limit"]]
+    assert waiting, "a waiting job with rounds left"
+    j = waiting[0]
+    n, kept, reran = j["pr"], gh_state()["prs"], gh_state().get("reruns", [])  # earlier tests re-ran CI too
+    outsider = other_pr()
+    fail = [{"name": "tests", "bucket": "fail", "link": "https://github.com/o/demo/actions/runs/555/job/556"}]
+
+    def only_these(s):  # every other open PR is a draft, so a rule on ready PRs sees only the job's PR and an outsider
+        for p in s["prs"]:
+            p["isDraft"] = p["number"] not in {n, outsider}
+            if not p["isDraft"]:
+                p.update(author="stranger", headRefOid="sha7", checks=fail)
+    gh_state(only_these)
+    rows = lambda: [r for r in map(json.loads, (JOBS / "events.jsonl").read_text().splitlines()) if r.get("type") == "pr-policy"]
+    pr = lambda: next(p for p in gh_state()["prs"] if p["number"] == n)
+    try:
+        # rerun: nobody is trusted by default, and an outsider's PR is never a job's
+        config(pr={"rules": [{"if": {"draft": False}, "then": "rerun", "why": "flaky CI"}]})
+        res = policy()
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert f"policy: PR #{n} rule 1 (rerun) refused: author stranger is not the operator or in trusted_logins" in res.stdout, res.stdout
+        assert f"policy: PR #{outsider} rule 1 (rerun) refused: not a same-repo PR on a job's branch" in res.stdout, res.stdout
+        assert gh_state().get("reruns", []) == reran, gh_state().get("reruns")
+        assert [(r["pr"], r["action"], r["outcome"]) for r in rows()[-2:]] == [(n, "rerun", "refused"), (outsider, "rerun", "refused")], rows()
+        config(trusted_logins=["stranger"])
+        res = policy()
+        assert f"policy: PR #{n} rule 1 (rerun): re-ran failed CI run 555" in res.stdout, res.stdout
+        assert f"policy: PR #{outsider} rule 1 (rerun) refused: not a same-repo PR on a job's branch" in res.stdout, res.stdout
+        assert gh_state()["reruns"] == [*reran, "555"], gh_state()["reruns"]
+        assert rows()[-2]["outcome"] == "done" and rows()[-2]["pr"] == n and re.fullmatch(r"[0-9a-f]{12}\.[0-9a-f]{12}", rows()[-2]["policy_id"]), rows()
+        gh_state(lambda s: next(p for p in s["prs"] if p["number"] == n).update(checks=fail))  # it failed again
+        res = policy()
+        assert f"policy: PR #{n} rule 1 (rerun): CI was re-run once on this commit" in res.stdout, res.stdout
+        assert gh_state()["reruns"] == [*reran, "555"], "once per pushed commit"
+
+        # stop-line: recorded beside RM-008's stops, kept by `job line`, and it holds the job's CI round
+        config(pr={"rules": [{"if": {"draft": False}, "then": "stop-line", "why": "hold CI rounds on ready PRs"}]})
+        res = policy()
+        assert f"policy: PR #{n} rule 1 (stop-line): line stopped" in res.stdout, res.stdout
+        stopped = json.loads((JOBS / "stopped-checks.json").read_text())
+        assert stopped["pr.rules rule 1"] == sorted([n, outsider]), stopped
+        job_cmd("line")
+        assert json.loads((JOBS / "stopped-checks.json").read_text())["pr.rules rule 1"] == sorted([n, outsider])
+        gh_state(lambda s: next(p for p in s["prs"] if p["number"] == n).update(headRefOid="sha8", checks=fail))
+        out = job_cmd("pr-feedback", j["id"])
+        assert "line stopped by the PR policy" in out and job(j["issue"])["round"] == j["round"], out
+        assert rows()[-1]["action"] == "stop-line" and rows()[-1]["outcome"] == "done", rows()
+        config(pr={"rules": []})
+        assert policy().returncode == 0 and not (JOBS / "stopped-checks.json").exists(), "a rule that is gone stops nothing"
+
+        # round: the operator's PR goes back to the builder once, inside the round budget
+        config(trusted_logins=[], pr={"rules": [{"if": {"draft": False}, "then": "round", "why": "one more pass on the docs"}]})
+        res = policy()
+        assert f"policy: PR #{n} rule 1 (round) refused: author stranger" in res.stdout and job(j["issue"])["stage"] == "needs-human", res.stdout
+        gh_state(lambda s: next(p for p in s["prs"] if p["number"] == n).update(author="operator"))
+        res = policy()
+        assert f"policy: PR #{n} rule 1 (round): {j['id']}: feedback-" in res.stdout, res.stdout + res.stderr
+        after = job(j["issue"])
+        assert after["stage"] == "build" and after["round"] == j["round"] + 1 and after["round_limit"] == j["round_limit"], after
+        feedback = sorted(folder(j["issue"]).glob("feedback-*.md"))[-1].read_text()
+        assert "one more pass on the docs" in feedback and "the PR policy" in feedback, feedback
+        assert rows()[-2]["action"] == "round" and rows()[-2]["outcome"] == "done", rows()
+        res = policy()
+        assert f"policy: PR #{n} rule 1 (round): {j['id']}: nothing" in res.stdout and job(j["issue"])["round"] == j["round"] + 1, res.stdout
+        assert pr()["author"] == "operator"
+    finally:
+        config(trusted_logins=[], pr={"rules": []})
+        gh_state(lambda s: s.update(prs=kept))
+    res = factory("run", "demo")  # the round the policy started runs to the end
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert job(j["issue"])["stage"] == "needs-human" and job(j["issue"])["round"] == j["round"] + 1, job(j["issue"])
 
 
 def test_a_retry_does_not_start_once_the_job_budget_is_spent():
