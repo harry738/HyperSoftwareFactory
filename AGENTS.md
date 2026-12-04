@@ -50,3 +50,16 @@ The only page is the dashboard: `cd factory && python -m http.server`, then open
 ## Public repo
 
 This repo is public. Nothing in it names a real project, a private repo or a local path: not code, tests, docs, examples or commit messages. Those live in the private factory home (`$FACTORY_HOME`), with each project's `checks.sh`, `setup.sh` and path rules. Secrets are in neither. Examples use placeholders such as `your-org/project-alpha`.
+
+## Code Review Rules
+
+Codex follows this section ([Review GitHub pull requests with Codex](https://learn.chatgpt.com/docs/third-party/github)). CodeRabbit reads this file too. The same list is in [`.coderabbit.yaml`](.coderabbit.yaml). Both review the full diff.
+
+- Fail-closed gates.
+- Races, concurrency, and locking.
+- CI status, cancellation, rerun, and pagination edge cases.
+- Evidence bound to the head SHA.
+- Security.
+- Docs drifting from behaviour.
+- Tests proving fail-then-pass.
+- Pure style and README wording are low priority. Mark them as such. They stay in scope.
