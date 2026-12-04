@@ -1,8 +1,8 @@
 # Project config.json
 
-Each project has a `config.json` in `$FACTORY_HOME/projects/<name>/`. `factory onboard` writes it from the template, `factory/config.json`: it adds `repo` and sets `base_branch` to the clone's default branch. This page lists every key of the template, plus `repo` and `council`, which the template does not have.
+Each project has a `config.json` in `$FACTORY_HOME/projects/<name>/`. `factory onboard` writes it from the template, `factory/config.json`: it adds `repo` and sets `base_branch` to the clone's default branch. This page lists every key of the template, plus `repo` and `council`, which the template does not have, and the [run profile](#run-profiles) blocks `schedule`, `tests` and `merge`, which it leaves out too.
 
-"Default" is the value in the template. Where `factory/bin/run` has its own fallback for a missing key, the entry says so. `factory/test_config_doc.py` fails when a template key, `repo` or `council` is not mentioned in backticks here.
+"Default" is the value in the template. Where `factory/bin/run` has its own fallback for a missing key, the entry says so. `factory/test_config_doc.py` fails when a template key, `repo`, `council` or a run profile setting is not mentioned in backticks here.
 
 ## Path patterns
 
@@ -28,11 +28,11 @@ How the factory merges a PR: passed to `gh pr merge` as `--<method>`, so `merge`
 
 ### `unattended_merge`
 
-Whether an approved job may merge without a person. It allows that only when it is the JSON boolean `true`; a missing key or any other value (including `"true"` or `1`) means a person merges. Default: `false`. Read by `factory/bin/job` and `factory/bin/run`.
+Whether an approved job may merge without a person. It allows that only when it is the JSON boolean `true`; a missing key or any other value (including `"true"` or `1`) means a person merges. A [`merge` block](#run-profiles) can only turn it off. Default: `false`. Read by `factory/bin/job` and `factory/bin/run`.
 
 ### `flaky_policy`
 
-What the gate does with a flake: a `checks.sh` run that fails, then passes when the gate runs it once more on the same commit. `"pass"` passes the gate; `"fail"` or any other value fails it. Either way `checks.md` says `FLAKY: yes` and the flake is a row in the project's `flakes.jsonl`. A missing key means `"fail"`. Default: `"fail"`. Read by `factory/bin/gate`.
+What the gate does with a flake: a `checks.sh` run that fails, then passes when the gate runs it once more on the same commit. `"pass"` passes the gate; `"fail"` or any other value fails it. Either way `checks.md` says `FLAKY: yes` and the flake is a row in the project's `flakes.jsonl`. A missing key means `"fail"`. Default: `"fail"`. Read by `factory/bin/gate`. When `flakes.jsonl` reaches 3 flakes, `factory/bin/job` files one issue, without the queue label, naming `checks.sh` and its flake history; `flaky-checks-issue` in the jobs folder records it, so it is never filed twice.
 
 ### `job_budget_usd`
 
@@ -56,7 +56,7 @@ The wall-clock limit for one stage, in minutes. Default: `60` (also `run`'s fall
 
 ### `stage_command_timeout_minutes`
 
-The longest one shell command in a stage may run, in minutes, so a long test suite can run as one command. `factory/bin/run` passes it to the CLI as `BASH_MAX_TIMEOUT_MS` and `BASH_DEFAULT_TIMEOUT_MS`, both in the stage's environment, over any inherited value, and through `--settings`, so a project's own settings cannot override it; capped at `stage_timeout_minutes` and `stage_stall_minutes`. Default: `30` (also `run`'s fallback). Read by `factory/bin/run`.
+The longest one shell command in a stage may run, in minutes, so a long test suite can run as one command. `factory/bin/run` passes it to the CLI as `BASH_MAX_TIMEOUT_MS` and `BASH_DEFAULT_TIMEOUT_MS`, both in the stage's environment, over any inherited value, and through `--settings`, so a project's own settings cannot override it (checked once with the real CLI: a value in `--settings` beat the same key in a project's `.claude/settings.json` `env` block, both in the command's environment and in the time limit it ran under); capped at `stage_timeout_minutes` and `stage_stall_minutes`. Default: `30` (also `run`'s fallback). Read by `factory/bin/run`.
 
 ### `stage_stall_minutes`
 
@@ -93,6 +93,8 @@ Each service is an object with `name`, `image` and optionally `env`:
 ### `pr`
 
 The PR policy. Its only key is `rules`: an ordered list, checked for every open PR at the start of each run, where the first rule whose `if` holds wins. A rule has `if` (optional; `draft` and `factory`, each `true` or `false`, where a factory PR is a same-repo PR on a job's branch), `then` (`notify`, or `label` with a `label` to add) and `why`. A PR no rule matches is notified. An invalid block refuses the run and names the rule and the field. A missing block, or one with no `rules`, is an empty list. Default: `{"rules": []}`. Read by `factory/bin/policy` and `factory/bin/factory` (the readiness checklist shows the rule count or the problem).
+
+The block may also hold three [run profile](#run-profiles) keys, validated and reserved: the engine does not read them yet. `pr.draft` may only be `true` (every factory PR is opened as a draft); `pr.one_job_one_pr` may only be `true` (a job opens one PR); `pr.max_open` is a whole number from 1 to 100, the most open factory PRs a project will have once it is wired. Any other value refuses the run, naming `pr.<key>`.
 
 ### `trusted_logins`
 
@@ -145,6 +147,27 @@ The source the project was onboarded from: a GitHub `owner/name` or a git URL or
 ### `council`
 
 The template has no such key. When it is present, a job that reaches needs-human through `advance` in `factory/bin/job` passes through the `council` stage first. A job that is stopped instead, by `job stop` or by the engine stopping it directly, goes straight to needs-human. `factory/bin/run` currently passes that stage straight through to needs-human.
+
+## Run profiles
+
+A project's `config.json` may hold `schedule`, `tests` and `merge` blocks beside `pr` (`RM-015`). The template has none of them. Each block is optional; when present it must be an object of the keys below, and an unknown key, a wrong type or a value out of range refuses onboarding and every run, naming the setting as `<block>.<key>`, and shows as NO in the readiness checklist (`factory check`, the `run-profile` row). `proc.profile_problem` is the one check all three use. A profile can only tighten what the factory already does: each reserved key allows only the engine's current behaviour, and `merge` can only take unattended merge away, never give it.
+
+```json
+"schedule": {"windows": [{"start_day": "fri", "start": "22:00", "end_day": "mon", "end": "05:00"}]},
+"tests":    {"profile": "full", "flaky": "rerun-once-record-both"},
+"merge":    {"mode": "supervised", "ceiling": "LOW", "daily_cap": 0}
+```
+
+| Setting | Allowed | Read by |
+|---|---|---|
+| `schedule.windows` | A list of windows, each an object with exactly `start_day` and `end_day` (`mon` to `sun`) and `start` and `end` (`HH:MM`, 00:00 to 23:59), not starting when it ends: the host clock times between which runs may start | Reserved: nothing reads it yet; `factory loop` still runs on its interval (`RM-014`) |
+| `tests.profile` | `"full"`, the only `checks.sh` profile there is | Reserved |
+| `tests.flaky` | `"rerun-once-record-both"`, what the gate already does with a failed check (see `flaky_policy`, which still decides whether a flake passes) | Reserved |
+| `merge.mode` | `"supervised"` or `"unattended"`; `"full_auto"` is refused as not built yet (`RM-058`, `RM-059`) | `factory/bin/job` and `factory/bin/run`, through `proc.unattended_merge` |
+| `merge.ceiling` | `"LOW"`, `"MEDIUM"` or `"HIGH"`: the highest risk tier a job could merge unattended at | Reserved |
+| `merge.daily_cap` | A whole number from 0 to 100: the most unattended merges per day | Reserved |
+
+`merge.mode` is the only wired setting. An approved job merges without a person only when `unattended_merge` is the JSON boolean `true`, the run profile is valid and, if the project has a `merge` block, its `mode` is `"unattended"`. A `merge` block without `mode` counts as `"supervised"`, so adding the block keeps a person merging until `mode` says otherwise; `"unattended"` on its own allows nothing that `unattended_merge` does not. Always-stop rules, `sensitive_paths` and the `human-merge` label still send a job to a person whatever the profile says.
 
 ## Central container limits
 
