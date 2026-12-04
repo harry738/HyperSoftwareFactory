@@ -174,7 +174,7 @@ Status values: `planned`, `proposed`, `in progress`, `blocked`, `implemented`, `
 | RM-030 | E1.4 | P1 | Engine performs every push and GitHub call; agents run without GitHub token | Implemented | stand-in tested |
 | RM-031 | E1.5 | P1 | Project `setup.sh` once per working copy with trusted/private package caches | Implemented | stand-in tested |
 | RM-032 | E1.6 | P1 | First live job on the first real project (issue to PR awaiting operator) | Planned | — |
-| RM-033 | E2.1 | P1 | Per-stage wall-clock timeout, command timeout, turn cap, USD budget and stall kill | Implemented | stand-in tested |
+| RM-033 | E2.1 | P1 | Per-stage wall-clock timeout, command timeout, turn cap, USD budget and stall kill | Implemented | stand-in tested; command limit over project settings checked with the real CLI |
 | RM-034 | E2.2 | P1 | Retry with backoff, `model_ladder` fallback, strict per-stage MCP grants | Implemented | stand-in tested |
 | RM-035 | E2.3 | P1 | Event log: append-only typed rows (`events.jsonl`, `usage.jsonl`) | Implemented | stand-in tested |
 | RM-036 | E2.4 | P1 | Feedback loop from `/factory` PR reviews and failed CI inside round cap | Implemented | stand-in tested |
