@@ -350,6 +350,7 @@ def test_docker_mode_sends_checks_and_setup_to_the_launcher_with_their_values():
     conf = home / "projects" / "project-alpha"
     conf.mkdir(parents=True)
     (conf / "checks.sh").write_text("true\n")
+    (conf / "config.json").write_text("{}")
     (home / "config.json").write_text('{"runner": "docker"}')
     os.environ.update(FACTORY_HOME=str(home), FACTORY_PROJECT="project-alpha",
                       FACTORY_LAUNCHER=str(TMP / "no-such.sock"))
