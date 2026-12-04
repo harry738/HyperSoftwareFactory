@@ -18,6 +18,8 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from urllib.parse import quote
 
+import proc  # factory/bin/proc.py: the risk_tiers check the gate also asks
+
 GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))
 BRANCH = "factory/onboarding"  # the onboarding PR's branch
 METHODS = {"merge": "allow_merge_commit", "squash": "allow_squash_merge", "rebase": "allow_rebase_merge"}
@@ -423,8 +425,23 @@ def rows(repo, conf, config, labels_missing):
     row("context", has("CONTEXT.md"), "CONTEXT.md",
         "what the product is and its hard rules; the Dev council reads it" + waiting("CONTEXT.md"),
         "add a starter CONTEXT.md to the onboarding PR" if not pending("CONTEXT.md") else "", context_md(name))
+    out.append({**tiers_row(config), "change": ""})
     out.append({**token_row(repo), "change": ""})
     return out
+
+
+def tiers_row(config):
+    """Whether config.json maps paths to risk tiers 1-3 (RM-013). No fix: which paths are critical is the
+    project's call. Tier 1 paths fail the gate as protected paths do; tiers 2 and 3 change nothing yet."""
+    tiers = config.get("risk_tiers")
+    problem = proc.risk_tiers_problem(tiers)
+    if problem:  # before counting: an invalid block need not be a dict of lists
+        return {"id": "risk-tiers", "ok": False, "what": "risk tiers", "fix": problem}
+    counts = ", ".join(f"{t}: {len((tiers or {}).get(t, []))}" for t in ("1", "2", "3"))
+    mapped = any((tiers or {}).values())
+    return {"id": "risk-tiers", "ok": mapped, "what": f"risk tiers (patterns per tier {counts})",
+            "fix": "" if mapped else 'map paths to tiers in config.json risk_tiers, as {"1": [...], '
+            '"2": [...], "3": [...]}; a branch that changes a tier 1 path fails the gate, as a protected path does'}
 
 
 # ---- fixes ------------------------------------------------------------------------------------------------

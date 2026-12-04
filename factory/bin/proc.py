@@ -140,6 +140,22 @@ def pr_rules_problem(pr):
     return None
 
 
+def risk_tiers_problem(tiers):
+    """Why the `risk_tiers` block of config.json is invalid, or None when it is valid (a missing block is). It maps
+    "1", "2" and "3" to path patterns (RM-013). The gate and the readiness checklist both ask this; the gate fails
+    closed on an invalid block, so a typo cannot drop a tier 1 path."""
+    if tiers is None:
+        return None
+    if not isinstance(tiers, dict):
+        return "risk_tiers: give it as an object"
+    for tier, paths in tiers.items():
+        if tier not in ("1", "2", "3"):
+            return f"risk_tiers: {tier}: use the tiers 1, 2 and 3"
+        if not (isinstance(paths, list) and all(isinstance(p, str) and p for p in paths)):
+            return f"risk_tiers: {tier}: give it as a list of path patterns"
+    return None
+
+
 # RM-015 run profiles: the blocks a project's config.json may hold beside `pr`, each key with a check that gives why its
 # value is invalid, or None. Only merge.mode is wired (unattended_merge); the rest are validated and reserved, and each
 # allows only what the engine already does, so a profile can tighten a control and never loosen one.

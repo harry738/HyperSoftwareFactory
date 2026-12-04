@@ -232,7 +232,7 @@ def readiness(repo, conf):
     rows = readiness_rows(repo, conf)
     for r in rows:
         print(f"  {'yes' if r['ok'] else 'NO '}  {r['what']}" + ("" if r["ok"] else f": {r['fix']}"))
-    print(f"\nAlso set protected_paths, sensitive_paths and dev_server in {conf / 'config.json'}.")
+    print(f"\nAlso set protected_paths, risk_tiers, sensitive_paths and dev_server in {conf / 'config.json'}.")
     if any(r["change"] for r in rows):
         print(f"`factory setup {conf.name}` offers to fix the rows it can, asking before each.")
 
