@@ -2,7 +2,7 @@ See [Build Rules for Operator Agents](../blob/main/AGENTS.md#build-rules-for-ope
 
 ## Spec
 
-- [ ] Issue or roadmap row (an RM number, or RM-TBD) that existed before this session's first commit:
+- [ ] Issue or roadmap row (an RM number, or an existing RM-TBD row) that existed before this session's first commit:
 
 ## Evidence
 
