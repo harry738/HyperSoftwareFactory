@@ -32,6 +32,10 @@
                                                                      the tests' stand-ins for gh and claude: no network,
                                                                      tokens, Docker or Claude sign-in; the home is kept.
                                                                      Refuses when FACTORY_HOME is a factory home
+  factory test-drive --demo [--pace <seconds>] [--port <port>]       six demo issues in a new throwaway home, each stage
+                                                                     <seconds> long (default 3), the dashboard on <port>
+                                                                     (default 8030) and `factory loop` until Ctrl+C or
+                                                                     work/demo/stop exists in that home
 
 The factory home is $FACTORY_HOME (default ~/factory-home). It holds
 projects/<project>/ (config.json, checks.sh, an optional setup.sh) and
@@ -45,6 +49,7 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -310,9 +315,65 @@ def loop(name, every):
     say("stop file found, stopping")
 
 
-def test_drive():
+# The demo's six issues and what the stand-ins do for each: test_run.py's FAKE_* switches, set per issue by
+# DEMO_CLAUDE, plus a reviewer that asks for CHANGES in round 1 and a usage-limit hit on the first builder call.
+DEMO_ISSUES = [
+    ("Add feature.txt", {}),
+    ("Add feature.txt, the gate fails once", {"env": {"FAKE_GATE_FAIL": "1"}}),
+    ("Add feature.txt, the reviewer asks for changes", {"changes": True}),
+    ("Add feature.txt and edit CLAUDE.md", {"env": {"FAKE_TOUCH": "CLAUDE.md"}}),  # a protected path: the gate fails each round
+    ("Add feature.txt, the subscription hits its limit", {"quota": "builder"}),
+    ("Add feature.txt, a person merges it", {"labels": ["human-merge"]}),
+]
+
+DEMO_CLAUDE = r'''
+import json, os, re, subprocess, sys, time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+here, a = Path(__file__).parent, sys.argv[1:]
+stand_in = [sys.executable, str(here / "fake_claude.py"), *a]
+if "-p" not in a:  # the readiness checklist's questions, not a stage
+    sys.exit(subprocess.call(stand_in))
+plan = json.loads((here / "demo.json").read_text())
+agent = Path(a[a.index("--append-system-prompt-file") + 1]).stem.removeprefix("agent-")
+folder = Path(re.search(r"Job folder: (.+?)/\. ", a[a.index("-p") + 1]).group(1))
+job = json.loads((folder / "job.json").read_text())
+knobs = plan["issues"].get(str(job["issue"]), {})
+time.sleep(plan["pace"])
+at = lambda seconds=0: (datetime.now(timezone.utc) + timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+def reading(used, reset):  # as egress-model writes it from the rate-limit headers
+    window = {"utilization": used, "status": "rejected" if used >= 1 else "allowed", "reset_at": reset}
+    Path(os.environ["QUOTA_FILE"]).write_text(json.dumps({"5h": window, "7d": window, "observed_at": at()}))
+if knobs.get("quota") == agent and not (folder / "demo-quota-hit").exists():
+    (folder / "demo-quota-hit").write_text("")
+    reading(1.0, at(plan["quota_hold"]))
+    print(json.dumps({"type": "result", "is_error": True, "session_id": "s-" + agent, "total_cost_usd": 0,
+                      "result": "API Error: 429 You've hit your usage limit (the demo's stand-in resets in %ds)" % plan["quota_hold"]}))
+    sys.exit(1)
+reading(0.42, at(5 * 3600))
+code = subprocess.call(stand_in, env={**os.environ, **knobs.get("env", {})})
+review = folder / ("round-%d" % job["round"]) / ("review-%s.md" % agent.removeprefix("reviewer-"))
+if knobs.get("changes") and agent.startswith("reviewer-") and job["round"] == 1 and review.exists():
+    review.write_text("VERDICT: CHANGES\n\n## Summary\n- feature.txt does not say which issue asked for it\n\n"
+                      "## Evidence\n- feature.txt:1: read it\n\n## Findings\n1. feature.txt:1: name the issue.\n")
+sys.exit(code)
+'''
+
+
+def demo_options(args):
+    """--pace <seconds> (0 to 60, default 3) and --port <port> (default 8030) after --demo, or None when malformed."""
+    opts = {"--pace": 3, "--port": 8030}
+    if len(args) % 2 or any(k not in opts or not re.fullmatch(r"[0-9]+", v) for k, v in zip(args[::2], args[1::2])):
+        return None
+    opts.update((k, int(v)) for k, v in zip(args[::2], args[1::2]))
+    return opts if opts["--pace"] <= 60 and 0 < opts["--port"] < 65536 else None
+
+
+def test_drive(demo=None):
     """One job end to end in a new temporary home: test_run.py's stand-ins for gh and claude (read from its source,
-    not run), a local bare repo as origin and one queued issue. Starts no service and writes no cron entry."""
+    not run), a local bare repo as origin and one queued issue. Starts no service and writes no cron entry.
+    With demo ({"--pace", "--port"}): DEMO_ISSUES instead, each stage --pace seconds long, the dashboard on --port
+    reading only this home, and `factory loop` until work/demo/stop exists or Ctrl+C."""
     real = os.environ.get("FACTORY_HOME")
     if real and any((Path(real) / m).exists() for m in ("projects", "config.json", "work")):
         die(f"FACTORY_HOME is {real}, a factory home: test-drive makes its own, so unset FACTORY_HOME first")
@@ -322,9 +383,17 @@ def test_drive():
              if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in ("FAKE_GH", "FAKE_CLAUDE")}
     (tmp / "fake_gh.py").write_text(fakes["FAKE_GH"], encoding="utf-8")
     (tmp / "fake_claude.py").write_text(fakes["FAKE_CLAUDE"], encoding="utf-8")
+    issues = DEMO_ISSUES if demo else DEMO_ISSUES[:1]
     (tmp / "gh-state.json").write_text(json.dumps({"prs": [], "issues": [
-        {"number": 1, "title": "Add feature.txt", "body": "Please add feature.txt", "labels": ["factory"], "state": "OPEN", "comments": []}]}))
+        {"number": n, "title": title, "body": "Please add feature.txt", "labels": ["factory", *k.get("labels", [])],
+         "state": "OPEN", "comments": []} for n, (title, k) in enumerate(issues, 1)]}))
     py = Path(sys.executable).as_posix()
+    claude = tmp / "fake_claude.py"
+    if demo:
+        claude = tmp / "demo_claude.py"
+        claude.write_text(DEMO_CLAUDE, encoding="utf-8")
+        (tmp / "demo.json").write_text(json.dumps({"pace": demo["--pace"], "quota_hold": max(10, 10 * demo["--pace"]),
+                                                   "issues": {str(n): k for n, (_, k) in enumerate(issues, 1)}}))
     tokens = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY")
     git_overrides = (
         "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
@@ -339,7 +408,7 @@ def test_drive():
            "QUOTA_FILE": str(tmp / "quota.json"),
            "GIT_CONFIG_PARAMETERS": f"'commit.gpgsign=false' 'core.hooksPath={os.devnull}'",
            "FACTORY_GH": shlex.join([py, (tmp / "fake_gh.py").as_posix()]),
-           "FACTORY_CLAUDE": shlex.join([py, (tmp / "fake_claude.py").as_posix()])}
+           "FACTORY_CLAUDE": shlex.join([py, claude.as_posix()])}
     git = ["git", "-c", "user.email=t@example.test", "-c", "user.name=t"]
     seed, origin = tmp / "seed", (tmp / "origin.git").as_posix()
     try:
@@ -357,11 +426,46 @@ def test_drive():
         die(f"test-drive: onboarding failed; the home is in {tmp}")
     config = json.loads((conf / "config.json").read_text())
     config.pop("dev_server", None)  # the demo has no pages to review
-    (conf / "config.json").write_text(json.dumps({**config, "stage_timeout_minutes": 2, "retry_waits_seconds": [0]}, indent=2))
+    # The demo merges an approved job without a person, as a project that turns unattended_merge on would, so the
+    # human-merge issue shows the difference. Only the stand-in GitHub in this home is merged into.
+    (conf / "config.json").write_text(json.dumps({**config, "stage_timeout_minutes": 2, "retry_waits_seconds": [0],
+                                                  **({"unattended_merge": True} if demo else {})}, indent=2))
+    if demo:
+        sys.exit(demo_loop(tmp, env, demo))
     code = subprocess.call([*me, "run", "demo"], env=env, stdin=subprocess.DEVNULL)
     print(f"\ntest-drive: {'done' if code == 0 else f'run exited {code}'}. The job is in {tmp / 'home' / 'work' / 'demo' / 'jobs'}, "
           f"the stand-in GitHub's issues and PRs in {tmp / 'gh-state.json'}.")
     sys.exit(code)
+
+
+def demo_loop(tmp, env, demo):
+    """The dashboard on this home and `factory loop` until the stop file or Ctrl+C; then the dashboard stops too."""
+    port, stop = demo["--port"], tmp / "home" / "work" / "demo" / "stop"
+    # FACTORY_REGISTRY names no file, so the dashboard shows no project from the checkout's config/projects.yaml
+    board = subprocess.Popen([sys.executable, str(BIN.parent.parent / "scripts" / "factory-dashboard.py"), str(port)],
+                             env={**env, "FACTORY_REGISTRY": str(tmp / "no-registry.yaml")}, stdin=subprocess.DEVNULL)
+    try:
+        for _ in range(40):
+            if board.poll() is not None:
+                break
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                break
+            except OSError:
+                time.sleep(0.25)
+        print(f"test-drive: the dashboard did not start (is port {port} free, and PyYAML installed?); the demo runs without it"
+              if board.poll() is not None else f"test-drive: dashboard at http://localhost:{port}/", flush=True)
+        print(f"test-drive: a stage takes {demo['--pace']}s. Stop with Ctrl+C, or create {stop}", flush=True)
+        code = subprocess.call([sys.executable, str(BIN / "factory"), "loop", "demo", "--every", str(max(1, demo["--pace"]))],
+                               env=env, stdin=subprocess.DEVNULL)
+    except KeyboardInterrupt:
+        code = 0
+    finally:
+        if board.poll() is None:
+            board.terminate()
+            board.wait(timeout=30)
+    print(f"\ntest-drive: demo stopped. The jobs are in {tmp / 'home' / 'work' / 'demo' / 'jobs'}.")
+    return code
 
 
 def main(argv):
@@ -392,6 +496,8 @@ def main(argv):
         print(f"{file} is revision {argv[2]} again ({digest[:12]}), recorded as a new revision")
     elif argv == ["test-drive"]:
         test_drive()
+    elif argv[:2] == ["test-drive", "--demo"] and (opts := demo_options(argv[2:])):
+        test_drive(opts)
     elif argv[:1] == ["status"] and len(argv) <= 2:
         for name in argv[1:] or projects():
             print(f"== {name}", flush=True)
