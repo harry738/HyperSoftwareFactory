@@ -163,3 +163,23 @@ jobs:
         if: steps.gate.outputs.skip != 'true'
         run: bash scripts/test.sh ${{ matrix.suite }}
         shell: bash
+
+  # Branch protection requires "test (ubuntu-latest)" and "test (windows-latest)".
+  # These keep those names and pass only when every test leg passed. Fail closed:
+  # a failed, cancelled or skipped leg fails them.
+  result:
+    needs: test
+    if: ${{ always() }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ubuntu-latest
+    name: test (${{ matrix.os }})
+    timeout-minutes: 5
+    steps:
+      - name: Every test leg passed
+        env:
+          RESULT: ${{ needs.test.result }}
+        run: |
+          echo "test legs: $RESULT"
+          [ "$RESULT" = success ]
