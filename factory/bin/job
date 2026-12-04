@@ -534,14 +534,19 @@ def fenced(text):
 
 def policy_entries(ids):
     """For each policy id ("<central>.<project>"), the revision numbers whose hashes it names."""
-    rows, out = proc.policy_revisions(os.environ["FACTORY_HOME"]), []
+    revs, out = proc.policy_revisions(os.environ["FACTORY_HOME"]), []
     files = ("config.json", f"projects/{os.environ['FACTORY_PROJECT']}/config.json")
     for pid in ids:
         parts = pid.split(".")
         out.append({"kind": "policy", "policy_id": pid,
-                    "revisions": [r["rev"] for r in rows if len(parts) == 2
+                    "revisions": [r["rev"] for r in revs if len(parts) == 2
                                   and any(r["file"] == f and r["hash"].startswith(h) for f, h in zip(files, parts))]})
     return out
+
+
+def rows(path):
+    """The JSON rows of a .jsonl file, or [] when there is none."""
+    return [json.loads(l) for l in path.read_text().splitlines() if l.strip()] if path.exists() else []
 
 
 def write_evidence(job):
@@ -552,10 +557,9 @@ def write_evidence(job):
     try:
         sha = git(job, "rev-parse", head(job)).stdout.strip()
         checks = header(rd / "checks.md") if (rd / "checks.md").exists() else {}
-        usage = [json.loads(l) for l in (d / "usage.jsonl").read_text().splitlines() if l.strip()]             if (d / "usage.jsonl").exists() else []
-        logged = [json.loads(l) for l in (JOBS / "events.jsonl").read_text().splitlines() if l.strip()]             if (JOBS / "events.jsonl").exists() else []
-        ids = dict.fromkeys([*(r.get("policy_id") for r in usage), *(e.get("policy_id") for e in logged
-                                                                      if e.get("job") == job["id"]), current_policy()])
+        usage = rows(d / "usage.jsonl")
+        logged = [e.get("policy_id") for e in rows(JOBS / "events.jsonl") if e.get("job") == job["id"]]
+        ids = dict.fromkeys([*(r.get("policy_id") for r in usage), *logged, current_policy()])
         entries = [
             {"kind": "commit", "job": job["id"], "issue": job["issue"], "branch": job["branch"], "pr": job["pr"],
              "round": job["round"], "commit": sha},
