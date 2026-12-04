@@ -1417,6 +1417,10 @@ def test_the_command_limit_also_outranks_the_project_settings():
     drift = [(c["agent"], c["settings"], c["bash_timeouts"]) for c in calls() if not c["settings"]
              or [c["settings"]["env"]["BASH_MAX_TIMEOUT_MS"], c["settings"]["env"]["BASH_DEFAULT_TIMEOUT_MS"]] != c["bash_timeouts"]]
     assert not drift, drift  # every stage, and both routes carry the same limit
+    # On a Windows .cmd shim the JSON passes through cmd.exe: no metacharacters and paired quotes, so the
+    # arguments after it keep their quoting.
+    raw = {c["args"][c["args"].index("--settings") + 1] for c in calls()}
+    assert all(not set(s) & set("&|<>^%!") and s.count('"') % 2 == 0 for s in raw), raw
 
 
 def test_check_prints_the_readiness_checklist_and_changes_nothing():
