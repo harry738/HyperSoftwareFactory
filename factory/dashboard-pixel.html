@@ -296,6 +296,18 @@
   .md .summary h2 { margin: 0 0 8px; font-family: var(--px); font-size: 9px; font-weight: 400; letter-spacing: .1em; color: var(--muted); }
   .md .summary ul { margin: 0 0 .6em; }
 
+  /* Evidence: a job's trail from job.json, usage.jsonl and events.jsonl */
+  .ev { display: flex; flex-direction: column; gap: 24px; }
+  .ev h4 { margin: 0 0 8px; font-family: var(--px); font-size: 9px; font-weight: 400; letter-spacing: .1em; color: var(--muted); }
+  .ev table { margin: 0; font-family: var(--mono); font-size: 12px; }
+  .ev td .flag { margin-left: 6px; }
+  .ev .rounds { max-width: 360px; }
+  .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }
+  .fact { display: flex; flex-direction: column; gap: 6px; background: var(--raised); border: 1px solid var(--line); border-top: 2px solid var(--mint); padding: 10px 12px; }
+  .fact.warn { border-top-color: var(--amber); }
+  .fact .l { font-family: var(--px); font-size: 8px; letter-spacing: .1em; color: var(--muted); }
+  .fact .n { font-family: var(--mono); font-size: 13px; color: var(--text); overflow-wrap: anywhere; }
+
   @media (max-width: 760px) {
     header, main, footer { padding-left: 16px; padding-right: 16px; }
     .status { margin-left: 0; }
@@ -731,6 +743,74 @@ function tone(first) {
 
 const firstLines = new Map()
 
+// ---- Evidence ------------------------------------------------------------
+
+// The drawer's first entry is not a file: the job's trail, from job.json, its usage.jsonl (a row per stage run,
+// factory/bin/run) and the jobs folder's events.jsonl (stage changes, MCP grants, approvals). It reads only, and
+// shows only the fields named here, each through esc(): never a job.json path or anything else in a row.
+// ponytail: it reads the whole events.jsonl on every poll while open; read from an offset when that grows large.
+const EVIDENCE = 'EVIDENCE'
+
+async function jsonRows(url) {
+  let text
+  try { text = await fetchText(url) } catch (err) {
+    if (/HTTP 404/.test(err.message)) return [] // nothing has run yet
+    throw err
+  }
+  return text.split('\n').flatMap((l) => {
+    try { const r = JSON.parse(l); return r && typeof r === 'object' && !Array.isArray(r) ? [r] : [] } catch { return [] } // a row half-written by a running stage
+  })
+}
+
+const when = (at) => esc(String(at ?? '').replace('T', ' ').replace('Z', ''))
+const money = (n) => `$${Number(n || 0).toFixed(2)}`
+const list = (a) => Array.isArray(a) && a.length ? a.map(esc).join(', ') : '<span class="note">none</span>'
+const table = (head, rows) => `<table><tr>${head.map((h) => `<th>${h}</th>`).join('')}</tr>${rows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join('')}</tr>`).join('')}</table>`
+const block = (title, rows, head, none) => `<section><h4>${title}</h4>${rows.length ? table(head, rows) : `<p class="note">${none}</p>`}</section>`
+const fact = (label, value, warn) => `<div class="fact ${warn ? 'warn' : ''}"><span class="l">${label}</span><span class="n">${value}</span></div>`
+
+async function evidenceHtml(job, dir) {
+  const [usage, events] = await Promise.all([jsonRows(`${dir}${job.id}/usage.jsonl`), jsonRows(`${dir}events.jsonl`)])
+  const mine = events.filter((e) => e.job === job.id || (e.approval && e.target === job.id))
+    .sort((a, b) => String(a.at).localeCompare(String(b.at)))
+  const moves = mine.filter((e) => 'to' in e && !e.type)
+  const mcp = mine.filter((e) => e.type === 'mcp')
+  const approvals = mine.filter((e) => e.approval)
+  const policies = [...new Set([...usage, ...moves, ...mcp].map((r) => r.policy_id).filter(Boolean))]
+  const estimated = usage.filter((r) => r.estimated)
+  const holds = usage.filter((r) => r.class === 'quota')
+  const quarantined = mcp.flatMap((e) => Array.isArray(e.quarantined) ? e.quarantined : [])
+  const refused = approvals.filter((a) => !a.ok)
+  const rounds = []
+  for (let n = 1; n <= job.round; n++) rounds.push(roundRow(job, n, await roundVerdicts(job, n, dir)))
+  return `<div class="ev">
+    <p class="note">Read-only: job.json, usage.jsonl and the jobs folder's events.jsonl.</p>
+    <div class="facts">
+      ${fact('PR', job.pr ? link(job.pr_url, `PR #${esc(job.pr)}`) : 'none yet')}
+      ${fact('POLICY', policies.length ? policies.map((p) => esc(p)).join('<br>') : 'none recorded', policies.length > 1)}
+      ${fact('COST', `${money(usage.reduce((s, r) => s + Number(r.cost_usd || 0), 0))} API-equivalent`)}
+      ${fact('ESTIMATED', estimated.length ? `${estimated.length} run${estimated.length > 1 ? 's' : ''}, ${money(estimated.reduce((s, r) => s + Number(r.cost_usd || 0), 0))}` : 'none', estimated.length)}
+      ${fact('QUOTA HOLDS', holds.length || 'none', holds.length)}
+      ${fact('MCP QUARANTINE', quarantined.length ? list(quarantined) : 'none', quarantined.length)}
+      ${fact('APPROVALS', approvals.length ? `${approvals.length - refused.length} matched, ${refused.length} refused` : 'none', refused.length)}
+    </div>
+    ${block('STAGES', moves.map((e) => [when(e.at), `${esc(e.from ?? 'new')} → ${esc(e.to)}`, esc(e.round ?? ''), money(e.cost_usd),
+      [e.gate ? `gate ${esc(e.gate)}` : '', e.decision ? esc(e.decision) : '', e.stopped_in ? `stopped in ${esc(e.stopped_in)}` : ''].filter(Boolean).join(' · '),
+      esc(e.policy_id ?? '')]), ['when (UTC)', 'stage', 'round', 'spent', 'verdicts', 'policy'], 'No stage change recorded yet.')}
+    <section><h4>ROUNDS</h4>${rounds.length ? `<div class="rounds">${rounds.join('')}</div>` : '<p class="note">No build round yet.</p>'}</section>
+    ${block('STAGE RUNS', usage.map((r) => [esc(r.round ?? ''), `${esc(r.agent ?? '')}${Array.isArray(r.mcp) && r.mcp.length ? ` · mcp ${list(r.mcp)}` : ''}`,
+      esc(r.model ?? ''), `${esc(r.class ?? r.how ?? '')}${r.class === 'quota' ? '<span class="flag human">QUOTA HOLD</span>' : ''}${r.why ? `<br>${esc(r.why)}` : ''}`,
+      `${money(r.cost_usd)}${r.estimated ? '<span class="flag human" title="the stage reported no cost: charged its whole stage budget">ESTIMATED</span>' : ''}`,
+      esc(r.policy_id ?? '')]), ['round', 'stage', 'model', 'class', 'cost', 'policy'], 'No stage has run yet.')}
+    ${block('MCP GRANTS', mcp.map((e) => [when(e.at), esc(e.stage ?? ''), esc(e.mcp ?? ''), e.allowed ? `allowed ${list(e.allowed)}` : `new ${list(e.new)}`,
+      e.quarantined?.length ? `<span class="flag human">QUARANTINED</span> ${list(e.quarantined)}` : 'none']),
+      ['when (UTC)', 'stage', 'server', 'tools', 'quarantined'], 'No MCP grant or new tool recorded for this job.')}
+    ${block('APPROVALS', approvals.map((a) => [when(a.at), esc(a.approval), esc(a.hash ?? ''),
+      a.ok ? '<span class="flag mint">MATCHED</span>' : '<span class="flag human">REFUSED</span>']),
+      ['when (UTC)', 'action', 'approved hash', 'result'], 'No operator approval recorded for this job.')}
+  </div>`
+}
+
 let lastLinksHtml = ''
 let drawerGen = 0 // bumped by every drawer selection, so an older load can't overwrite a newer one
 async function refreshDrawer(gen = drawerGen) {
@@ -748,18 +828,21 @@ async function refreshDrawer(gen = drawerGen) {
   }
 
   const base = `${jobsDir()}${job.id}/`
-  const files = sortFiles(await listFiles(base))
+  const files = [EVIDENCE, ...sortFiles(await listFiles(base))]
   if (gen !== drawerGen) return
-  if (!openPath || !files.includes(openPath)) openPath = files[0] || null
+  if (!openPath || !files.includes(openPath)) openPath = EVIDENCE
 
   let text = null
-  if (openPath) {
+  if (openPath === EVIDENCE) {
+    text = await evidenceHtml(job, jobsDir())
+    if (gen !== drawerGen) return
+  } else {
     const path = openPath
     text = await fetchText(base + path)
     if (gen !== drawerGen) return
     firstLines.set(base + path, text.split('\n')[0].trim())
   }
-  await Promise.all(files.filter((f) => !firstLines.has(base + f)).map(async (f) => {
+  await Promise.all(files.filter((f) => f !== EVIDENCE && !firstLines.has(base + f)).map(async (f) => {
     const fetched = await fetchText(base + f)
     if (gen === drawerGen) firstLines.set(base + f, fetched.split('\n')[0].trim())
   }))
@@ -774,17 +857,17 @@ async function refreshDrawer(gen = drawerGen) {
     const round = f.match(/^round-(\d+)\//)
     const name = round
       ? `<span class="rn">R${round[1]} </span>${esc(f.split('/')[1].replace(/^review-|\.md$/g, ''))}`
-      : esc(f)
+      : f === EVIDENCE ? 'evidence' : esc(f)
     const t = tone(firstLines.get(base + f) || '')
     return `${head}<button class="file ${f === openPath ? 'on' : ''}" data-file="${esc(f)}">
       <span class="v ${t || ''}"></span>${name}</button>`
-  }).join('') || '<div class="empty">No files yet.</div>'
+  }).join('')
   if (focusedFile) ([...$('d-files').querySelectorAll('[data-file]')].find((b) => b.dataset.file === focusedFile) || $('d-files').closest('.drawer').querySelector('.close'))?.focus()
 
   const focusedDocLink = document.activeElement?.closest?.('#d-doc a')?.getAttribute('href')
   if (text !== openText) {
     openText = text
-    $('d-doc').innerHTML = text === null ? '<p class="note">Intake hasn’t written anything yet.</p>' : markdown(text)
+    $('d-doc').innerHTML = openPath === EVIDENCE ? text : markdown(text)
     if (focusedDocLink !== undefined) ([...$('d-doc').querySelectorAll('a')].find((x) => x.getAttribute('href') === focusedDocLink) || $('d-doc').closest('.drawer').querySelector('.close'))?.focus()
   }
 }
