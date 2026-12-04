@@ -132,6 +132,22 @@ def pr_rules_problem(pr):
     return None
 
 
+def risk_tiers_problem(tiers):
+    """Why the `risk_tiers` block of config.json is invalid, or None when it is valid (a missing block is). It maps
+    "1", "2" and "3" to path patterns (RM-013). The gate and the readiness checklist both ask this; the gate fails
+    closed on an invalid block, so a typo cannot drop a tier 1 path."""
+    if tiers is None:
+        return None
+    if not isinstance(tiers, dict):
+        return "risk_tiers: give it as an object"
+    for tier, paths in tiers.items():
+        if tier not in ("1", "2", "3"):
+            return f"risk_tiers: {tier}: use the tiers 1, 2 and 3"
+        if not (isinstance(paths, list) and all(isinstance(p, str) and p for p in paths)):
+            return f"risk_tiers: {tier}: give it as a list of path patterns"
+    return None
+
+
 def setup():
     # Before the UTF-8 re-exec, so the re-exec'd copy is also killed if this one is stopped.
     if WINDOWS:

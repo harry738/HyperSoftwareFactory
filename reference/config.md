@@ -6,7 +6,7 @@ Each project has a `config.json` in `$FACTORY_HOME/projects/<name>/`. `factory o
 
 ## Path patterns
 
-`protected_paths`, `sensitive_paths` and `risk_paths` hold `fnmatch` patterns, matched against the repo-relative path of each changed file. In `fnmatch`, `*` also matches `/`: `docs/*` matches `docs/a/b.md` as well as `docs/a.md`.
+`protected_paths`, `sensitive_paths`, `risk_paths` and `risk_tiers` hold `fnmatch` patterns, matched against the repo-relative path of each changed file. In `fnmatch`, `*` also matches `/`: `docs/*` matches `docs/a/b.md` as well as `docs/a.md`.
 
 ## Keys
 
@@ -112,7 +112,7 @@ Extra reviewers for a surface that intake names. An object from surface (such as
 
 ### `protected_paths`
 
-Paths a branch must not touch. `factory/bin/gate` fails a branch that adds, modifies, deletes or renames a matching file. A list of [path patterns](#path-patterns). Default: `factory/checks.sh`, `factory/config.json`, `factory/bin/*`, `CLAUDE.md`, `AGENTS.md`, `.github/workflows/*` and `.claude/*`. Read by `factory/bin/gate`.
+Paths a branch must not touch. `factory/bin/gate` fails a branch that adds, modifies, deletes or renames a matching file. A list of [path patterns](#path-patterns). Default: `factory/checks.sh`, `factory/config.json`, `factory/bin/*`, `CLAUDE.md`, `AGENTS.md`, `.github/workflows/*` and `.claude/*`. Read by `factory/bin/gate`, which also fails a branch that touches a [`risk_tiers`](#risk_tiers) tier 1 path.
 
 ### `sensitive_paths`
 
@@ -125,6 +125,10 @@ Reviewers added when a job changes a sensitive path. An object from reviewer rol
 ### `risk_paths`
 
 The changed paths that set a job's lowest risk tier. An object with the keys `low` and `high`, each a list of [path patterns](#path-patterns). Any `high` or sensitive file makes the job high; it is low only when every changed file matches `low`; otherwise it is medium. Read by `factory/bin/job`.
+
+### `risk_tiers`
+
+The project's paths by risk tier (`RM-013`): an object with the keys `"1"` (critical), `"2"` and `"3"`, each a list of [path patterns](#path-patterns). A branch that adds, modifies, deletes or renames a tier 1 file fails the gate exactly as a protected path does, so the job goes back to the builder and, in its last round, to a person (needs-human); `checks.md` lists the file under Protected paths. A project can only add tier 1 paths here: that tightens the gate and loosens nothing. Tiers 2 and 3 change nothing yet. An unknown key, or a tier that is not a list of non-empty strings, stops the gate with exit 2, so a typo cannot drop a tier 1 path; a missing key means no tier 1 paths. The readiness checklist (`factory check`) has a `risk-tiers` row: `yes` when the block is valid and maps at least one path, `NO` with the problem or with how to map paths otherwise. It has no automatic fix, because which paths are critical is the project's call. Default: `{"1": [], "2": [], "3": []}`. Read by `factory/bin/gate` and `factory/bin/factory` (through `setup.tiers_row`).
 
 ### `ports`
 
