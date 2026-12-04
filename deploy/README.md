@@ -43,7 +43,7 @@ The operator does these steps; nothing in the factory does them on its own. Run 
    dc exec control factory status <project>
    ```
 
-7. To keep working the queue, start the loop inside `control`, and stop it with its stop file. The stop file is read between runs, so a run in progress finishes first. The loop does not delete the file; remove it before starting the loop again.
+7. To keep working the queue, start the loop inside `control`, and stop it with its stop file. The stop file is read between runs, so a run in progress finishes first. The loop does not delete the file; remove it before starting the loop again. A loop started with `dc exec -d` ends when `control` restarts (`dc up`, `dc restart` or a reboot), so start it again after one.
 
    ```sh
    dc exec -d -e GH_TOKEN control sh -c 'factory loop <project> --every 600 >> factory-home/work/<project>/loop.log 2>&1'
@@ -51,7 +51,7 @@ The operator does these steps; nothing in the factory does them on its own. Run 
    dc exec control rm factory-home/work/<project>/stop
    ```
 
-`factory run` and each run of the loop hold `work/<project>/run.lock`. A second run for the same project, from another `factory run` or a second loop, is refused while one is in progress and exits 1 with `a run for <project> is already in progress`. The lock goes when the run's `factory` process ends, however it ends, so a crashed run leaves nothing to clean up. Only `control` should run a project: a loop on the host and one in `control` use different factory homes, so they do not see each other's lock.
+`factory run` and each run of the loop hold `work/<project>/run.lock`. A second run for the same project, from another `factory run` or a second loop, is refused while one is in progress and exits 1 with `a run for <project> is already in progress`. The lock is held by the run's `factory` process and by the run it starts, so it goes when both have ended, however they end, and a crashed run leaves nothing to clean up. On Windows only the `factory` process holds it: if you end that process alone, end its `run` process too. Only `control` should run a project: a loop on the host and one in `control` use different factory homes, so they do not see each other's lock.
 
 `setup.sh` and `config.json` in the same folder are written the same way. Save them with LF line endings.
 
@@ -109,7 +109,7 @@ On Docker Desktop for Windows, `factory/test_launcher_docker.py` and `factory/te
 - **The socket mount.** `/var/run/docker.sock:/var/run/docker.sock` works from a Windows host. In the container the socket is `root:root` with mode 660, so the launcher runs as user 10001 with group 0 added (`group_add` in `compose.yaml`). On a Linux host the socket's group is usually `docker`: set `DOCKER_GID` to its number.
 - **The volume mounts for one job.** `--mount type=volume,...,volume-subpath=<project>/...` mounted the worktree, the output folder, the inputs (read-only) and the session folder of one job from one named volume. A read-only subpath refused writes, and a subpath that does not exist refuses to start the container, so `run` makes each folder first.
 - **Zero-credential model proxy.** With `egress-model` holding `CLAUDE_CODE_OAUTH_TOKEN` on `software-factory-model` and job containers keeping Docker's default seccomp, AppArmor and `/proc` masks, a real Claude Code stage completed and resumed across containers while holding zero real credentials; `egress-model` stripped the placeholder and injected the real Bearer token upstream; and a `checks` script container could not reach `egress-model`.
-- **The loop in `control`'s settings.** `factory/test_run_lock.py` ran `factory loop` as user 10001 with a read-only root, no capabilities, `no-new-privileges`, an init and no network: it ran the queue and stopped on its stop file, and a second `factory run` was refused while the run lock was held (flock on Linux).
+- **The loop in `control`'s settings.** `factory/test_run_lock.py` ran `factory loop` in a stock `python:3.14-slim-bookworm` image, not the built factory image or the compose `control` service, with `control`'s settings: user 10001 with a read-only root, no capabilities, `no-new-privileges`, an init and no network: it ran the queue and stopped on its stop file, and a second `factory run` was refused while the run lock was held (flock on Linux).
 - **The job network.** From a job container on an internal network with `gateway_mode_ipv4: isolated`, only project hosts went through `egress-jobs` (GitHub, Anthropic CONNECT, other hosts, `control`'s proxy, a bystander container and a listener on the Docker host were refused). With `egress-jobs` stopped, nothing left the container.
 
 ## Hosts

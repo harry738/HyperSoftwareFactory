@@ -73,16 +73,17 @@ def projects():
     return sorted(p.name for p in (HOME / "projects").glob("*") if (p / "config.json").exists())
 
 
-def in_project(name, script, *args):
+def in_project(name, script, *args, pass_fds=()):
     if name not in projects():
         die(f"no project {name!r} in {HOME / 'projects'}; onboard it first")
     env = {**os.environ, "FACTORY_HOME": str(HOME), "FACTORY_PROJECT": name}
-    return subprocess.call([sys.executable, str(BIN / script), *args], env=env)
+    return subprocess.call([sys.executable, str(BIN / script), *args], env=env, pass_fds=pass_fds)
 
 
 def run(name, *args):
     """`run` for a project, refused while another `factory run` or loop run for it is in progress: two overlapping
-    runs happened once. The lock is work/<name>/run.lock, held by this process and gone when it ends."""
+    runs happened once. The lock is work/<name>/run.lock, held by this process and, off Windows, by the run child too,
+    so it is gone only when both have ended."""
     if name not in projects():
         die(f"no project {name!r} in {HOME / 'projects'}; onboard it first")
     folder = HOME / "work" / name
@@ -91,8 +92,8 @@ def run(name, *args):
         if not proc.try_lock(held):
             print(f"factory: a run for {name} is already in progress; not starting another", file=sys.stderr, flush=True)
             return 1
-        # ponytail: the lock is this process's, not the run child's; kill only this process and the run goes on unlocked
-        return in_project(name, "run", *args)
+        # ponytail: msvcrt locks are not inherited, so on Windows killing only this process leaves the run unlocked
+        return in_project(name, "run", *args, pass_fds=() if proc.WINDOWS else (held.fileno(),))
 
 
 def onboard(source, name):

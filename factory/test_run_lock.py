@@ -11,6 +11,8 @@ elsewhere it prints a skip line.
 import json
 import os
 import shlex
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -74,6 +76,37 @@ def test_a_lock_dies_with_its_holder():
         holder.wait()
     res = factory("run", "demo")
     assert REFUSED not in res.stderr, res.stdout + res.stderr
+
+
+def test_killing_only_factory_leaves_the_lock_with_the_run():
+    """Off Windows the run child holds the lock too: a second run is refused while the first run's child is alive,
+    even after its `factory` process was killed alone."""
+    if proc.WINDOWS:
+        print("skip  killing only factory: msvcrt locks are not inherited on Windows", flush=True)
+        return
+    copy, started = TMP / "bin", TMP / "started"
+    shutil.copytree(BIN, copy, ignore=shutil.ignore_patterns("__pycache__"))
+    (copy / "run").write_text(f"import pathlib, time\npathlib.Path({str(started)!r}).touch()\ntime.sleep(600)\n")
+    first = subprocess.Popen([sys.executable, str(copy / "factory"), "run", "demo"], env=ENV,
+                             stdin=subprocess.DEVNULL, start_new_session=True)
+    try:
+        deadline = time.monotonic() + 60
+        while not started.exists():
+            assert first.poll() is None and time.monotonic() < deadline, "the stand-in run did not start"
+            time.sleep(0.1)
+        first.kill()
+        first.wait()
+        res = factory("run", "demo")
+        assert res.returncode == 1 and REFUSED in res.stderr, res.stdout + res.stderr
+    finally:
+        try:
+            os.killpg(first.pid, signal.SIGKILL)  # the orphaned run child
+        except ProcessLookupError:
+            pass
+    deadline = time.monotonic() + 30
+    while REFUSED in (res := factory("run", "demo")).stderr:
+        assert time.monotonic() < deadline, "the lock outlived the run child"
+        time.sleep(0.2)
 
 
 def test_the_loop_takes_the_lock_for_each_run_and_stops_on_its_stop_file():
