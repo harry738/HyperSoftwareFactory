@@ -192,6 +192,43 @@
     font-family: var(--mono); font-size: 11px; color: var(--text2); line-height: 1.6; overflow-wrap: anywhere;
   }
 
+  /* Roadmap: what the last `factory roadmap <project> sync` wrote; colour always beside its label */
+  .road { display: flex; flex-direction: column; gap: 16px; }
+  .road[hidden] { display: none; }
+  .road h2 { margin: 0; font-size: 10px; letter-spacing: .08em; padding-bottom: 10px; border-bottom: 2px solid var(--line); }
+  .road h3 { margin: 0 0 10px; font-family: var(--px); font-size: 9px; font-weight: 400; letter-spacing: .1em; color: var(--muted); }
+  .road-filters { display: flex; gap: 8px; flex-wrap: wrap; }
+  .rf {
+    min-height: 44px; padding: 0 12px; cursor: pointer; background: var(--raised); color: var(--text);
+    border: 1px solid var(--line); border-left: 4px solid var(--connector); font-family: var(--px); font-size: 9px; letter-spacing: .06em;
+  }
+  .rf .n { font-family: var(--mono); font-size: 14px; margin-right: 6px; }
+  .rf:hover { background: var(--panel); }
+  .rf[aria-pressed="true"] { background: var(--panel); border-color: var(--peri); }
+  .rbar { display: flex; height: 12px; border: 1px solid var(--line); background: var(--bg); }
+  .rbar span { flex-basis: 0; }
+  .r-done { --c: var(--mint); } .r-built { --c: var(--peri); } .r-progress { --c: var(--text2); }
+  .r-blocked { --c: var(--amber); } .r-planned { --c: var(--connector); } .r-superseded { --c: var(--line); }
+  .rbar span, .rtag { background: var(--c); }
+  .rf.r-done, .rf.r-built, .rf.r-progress, .rf.r-blocked, .rf.r-planned, .rf.r-superseded { border-left-color: var(--c); }
+  .road-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; align-items: start; }
+  .road-box { background: var(--raised); border: 1px solid var(--line); padding: 14px 16px; min-width: 0; }
+  .r-stage { display: grid; gap: 6px; padding: 8px 0; border-top: 1px solid var(--line); }
+  .r-stage:first-of-type { border-top: 0; padding-top: 0; }
+  .r-stage-head { display: flex; align-items: center; gap: 8px; font-family: var(--mono); font-size: 13px; }
+  .r-stage-head .flag { margin-left: 0; }
+  .r-stage-head .count { margin-left: auto; color: var(--text2); }
+  .r-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+  .r-item { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; padding: 6px 10px; border: 1px solid var(--line); background: var(--panel); }
+  .r-item.r-superseded { opacity: .6; }
+  .r-item.r-superseded .r-title { text-decoration: line-through; text-decoration-color: var(--muted); }
+  .r-id, .r-rank { font-family: var(--mono); font-size: 12px; color: var(--text2); }
+  .r-title { flex: 1 1 180px; min-width: 0; overflow-wrap: anywhere; }
+  .rtag { font-family: var(--px); font-size: 8px; letter-spacing: .06em; padding: 3px 5px; color: var(--bg); white-space: nowrap; }
+  .r-planned .rtag, .r-superseded .rtag { background: transparent; border: 1px solid var(--c); color: var(--text2); }
+  .r-raw { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+  .r-group + .r-group { margin-top: 14px; }
+
   @keyframes blink { to { visibility: hidden; } }
   @keyframes breathe { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
   @media (prefers-reduced-motion: reduce) { .dot.live, .chip.wait { animation: none; } .card, .scrim, .drawer { transition: none; } }
@@ -347,6 +384,7 @@
     <div class="cmds"><span>/factory run</span><span>/factory run &lt;n&gt;</span><span title="a comment on a waiting job's PR: another round with your note">/factory &lt;feedback&gt;</span></div>
   </div>
   <div class="board-wrap"><div class="board" id="board"></div></div>
+  <section class="road" id="roadmap" aria-label="Roadmap" hidden></section>
 </main>
 <footer>
   <span id="totals"></span>
@@ -621,6 +659,7 @@ async function poll() {
     jobsSlug = current.slug
     renderTabs(all)
     await render()
+    await loadRoadmap()
     if (openJobId) await refreshDrawer()
     status.className = 'status'
     status.innerHTML = `<span class="dot"></span>LIVE · ${esc(jobsDir())} · ${new Date().toLocaleTimeString()}`
@@ -673,6 +712,7 @@ function pickProject() {
   current = projects.find((p) => p.slug === decodeURIComponent(location.hash.slice(1)))
     || projects.find((p) => p.installed) || projects[0]
   if (jobsSlug !== current.slug) { jobs = []; jobsSlug = null; render() } // another project's jobs never stay on the board
+  if (roadSlug !== current.slug) { road = null; roadSlug = null; roadFilter = 'all'; renderRoadmap() } // nor its roadmap
   document.title = current.name ? `${current.name} · HyperSoftwareFactory` : 'HyperSoftwareFactory'
 }
 
@@ -840,6 +880,8 @@ document.addEventListener('click', (e) => {
   if (e.target.closest('a')) return
   const f = e.target.closest('[data-filter]')
   if (f) { filter = filter === f.dataset.filter ? 'all' : f.dataset.filter; return render() }
+  const rf = e.target.closest('[data-road]')
+  if (rf) { roadFilter = roadFilter === rf.dataset.road ? 'all' : rf.dataset.road; return renderRoadmap() }
   const o = e.target.closest('[data-open]')
   if (o) return openDrawer(o.dataset.open, o)
   const cardEl = e.target.closest('[data-job]')
@@ -1028,6 +1070,96 @@ function closeSettings() {
 }
 
 $('settings').addEventListener('click', (e) => openSettings(e.currentTarget))
+
+// ---- Roadmap -------------------------------------------------------------
+
+// scripts/factory-dashboard.py serves <slug>/roadmap.json: the project's roadmap.json items, each with the status,
+// rank and readiness the last `factory roadmap <project> sync` wrote. The page computes no status; it shows those.
+const ROAD = [
+  { key: 'done', label: 'DONE', statuses: ['released', 'verified'], cls: 'r-done' },
+  { key: 'built', label: 'BUILT', statuses: ['implemented'], cls: 'r-built', note: 'not yet proven on a real project' },
+  { key: 'progress', label: 'IN PROGRESS', statuses: ['in progress'], cls: 'r-progress' },
+  { key: 'blocked', label: 'BLOCKED', statuses: ['blocked'], cls: 'r-blocked' },
+  { key: 'planned', label: 'PLANNED', statuses: ['planned'], cls: 'r-planned' },
+  { key: 'superseded', label: 'SUPERSEDED', statuses: ['superseded'], cls: 'r-superseded' },
+  { key: 'unsynced', label: 'NOT SYNCED', statuses: [], cls: 'r-planned' }, // an item added since the last sync
+]
+const roadGroup = (status) => ROAD.find((g) => g.statuses.includes(status)) || ROAD[ROAD.length - 1]
+let road = null
+let roadSlug = null // the project whose roadmap is in `road`
+let roadFilter = 'all'
+let lastRoad = ''
+
+async function loadRoadmap() {
+  const p = current
+  if (!p.slug) return
+  let data
+  try { data = JSON.parse(await fetchText(`${p.slug}/roadmap.json`)) } catch (err) { data = { error: err.message } }
+  if (current.slug !== p.slug) return // another project was picked while it loaded
+  road = data
+  roadSlug = p.slug
+  renderRoadmap()
+}
+
+function roadBar(items, what) {
+  const counts = ROAD.map((g) => [g, items.filter((i) => roadGroup(i.status) === g).length]).filter(([, n]) => n)
+  const said = counts.map(([g, n]) => `${n} ${g.label.toLowerCase()}`).join(', ') || 'no items'
+  return `<div class="rbar" role="img" aria-label="${esc(what)}: ${said}">${counts.map(([g, n]) =>
+    `<span class="${g.cls}" style="flex-grow:${n}" title="${n} ${g.label.toLowerCase()}"></span>`).join('')}</div>`
+}
+
+function roadItem(i, withRank) {
+  const g = roadGroup(i.status)
+  const raw = i.status && i.status !== g.label.toLowerCase() ? `<span class="r-raw">${esc(i.status)}</span>` : ''
+  return `<li class="r-item ${g.cls}" data-item="${esc(i.id)}">${withRank ? `<span class="r-rank">#${esc(i.rank ?? '?')}</span>` : ''}
+    <span class="r-id">${esc(i.id)}</span><span class="r-title">${esc(i.title)}</span>
+    <span class="rtag" ${g.note ? `title="${g.note}"` : ''}>${g.label}</span>${raw}</li>`
+}
+
+function roadmapHtml(d) {
+  const items = Array.isArray(d.items) ? d.items : []
+  const stages = Array.isArray(d.stages) ? d.stages : []
+  const byRank = (a, b) => (a.rank ?? Infinity) - (b.rank ?? Infinity)
+  const count = (g) => items.filter((i) => roadGroup(i.status) === g).length
+  const filters = [{ key: 'all', label: 'ALL', cls: '' }, ...ROAD.filter((g) => g.key !== 'unsynced' || count(g))]
+    .map((g) => `<button type="button" class="rf ${g.cls}" data-road="${g.key}" aria-pressed="${roadFilter === g.key}"
+      ${g.note ? `title="${g.note}"` : ''}><span class="n">${g.key === 'all' ? items.length : count(g)}</span>${g.label}</button>`).join('')
+  const stageRows = stages.map((s) => {
+    const its = items.filter((i) => i.stage === s)
+    return `<div class="r-stage" data-stage="${esc(s)}"><div class="r-stage-head"><span>${esc(s)}</span>
+      ${s === d.current_stage ? '<span class="flag info">CURRENT</span>' : ''}<span class="count">${its.length}</span></div>
+      ${roadBar(its, `Stage ${s}`)}</div>`
+  }).join('')
+  const ready = items.filter((i) => i.ready === true).sort(byRank)
+  const shown = items.filter((i) => roadFilter === 'all' || roadGroup(i.status).key === roadFilter).sort(byRank)
+  const groups = [...stages.map((s) => [s, shown.filter((i) => i.stage === s)]),
+    ['No stage', shown.filter((i) => !stages.includes(i.stage))]].filter(([, its]) => its.length)
+  return `<div class="road-filters" role="group" aria-label="Filter roadmap items by status">${filters}</div>
+    ${roadBar(items, 'All items')}
+    <div class="road-grid">
+      ${stages.length ? `<div class="road-box" id="r-stages"><h3>STAGES</h3>${stageRows}</div>` : ''}
+      <div class="road-box" id="r-next"><h3>READY NEXT</h3>${ready.length
+        ? `<ol class="r-list">${ready.map((i) => roadItem(i, true)).join('')}</ol>` : '<div class="empty">Nothing is ready.</div>'}</div>
+    </div>
+    <div class="road-box" id="r-items"><h3>ITEMS BY STAGE</h3>${groups.map(([s, its]) =>
+      `<div class="r-group"><h3>${esc(s)}</h3><ul class="r-list">${its.map((i) => roadItem(i)).join('')}</ul></div>`).join('')
+      || '<div class="empty">No items with this status.</div>'}</div>`
+}
+
+function renderRoadmap() {
+  const sec = $('roadmap')
+  sec.hidden = !current.slug // roadmap.json comes from scripts/factory-dashboard.py
+  if (!current.slug) return
+  const d = roadSlug === current.slug ? road : null
+  const body = !d ? '<p class="note">Reading the roadmap…</p>'
+    : d.error || d.empty ? `<p class="s-note">${esc(d.error || d.empty)}</p>` : roadmapHtml(d)
+  const html = `<h2 class="px">ROADMAP</h2>${body}`
+  if (html === lastRoad) return
+  lastRoad = html
+  const focused = document.activeElement?.closest?.('#roadmap [data-road]')?.dataset.road
+  sec.innerHTML = html
+  if (focused) sec.querySelector(`[data-road="${focused}"]`)?.focus()
+}
 
 // ---- Markdown (just enough for the factory's files) ---------------------
 

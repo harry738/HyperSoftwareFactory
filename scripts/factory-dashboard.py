@@ -29,6 +29,9 @@ Issues or Pull requests.) POST /<slug>/fix {"id", "approval"} is the one
 write: the Settings page's Fix button runs `factory setup <project> --fix <id>` after the
 operator confirms the change it shows.
 
+/<slug>/roadmap.json is a central project's roadmap.json items, each with the status, rank and readiness
+the last `factory roadmap <project> sync` wrote to roadmap.status.json, for the Roadmap view. Read-only.
+
 config/projects.yaml is gitignored: this repo is public, and the registry names
 real projects and paths on your machine. config/projects.example.yaml shows its shape.
 
@@ -271,6 +274,30 @@ def settings(p):
             "quota": quota if isinstance(quota, dict) else None}
 
 
+def roadmap(p):
+    """What the Roadmap view shows for one project: roadmap.json's items, each with the status, rank and readiness
+    the last `factory roadmap <project> sync` wrote to roadmap.status.json. Reads only and computes no status."""
+    if not p.get("project"):
+        return {"empty": "The roadmap is shown for projects in the factory home only; this one comes from config/projects.yaml."}
+    folder, name = HOME / "projects" / p["project"], p["project"]
+    try:
+        road = json.loads((folder / "roadmap.json").read_text(encoding="utf-8"))
+        status = json.loads((folder / "roadmap.status.json").read_text(encoding="utf-8"))
+    except FileNotFoundError as e:
+        if Path(e.filename).name == "roadmap.json":
+            return {"empty": f"No roadmap yet. To start one, write projects/{name}/roadmap.json in the factory home "
+                             "(format: reference/roadmap.md)."}
+        return {"empty": f"No status yet. Run factory roadmap {name} sync."}
+    except (OSError, ValueError) as e:
+        return {"error": f"cannot read the roadmap: {e}"}
+    if not isinstance(road, dict) or not isinstance(status, dict):
+        return {"error": "roadmap.json or roadmap.status.json is not a JSON object"}
+    computed = {s.get("id"): s for s in status.get("items") or [] if isinstance(s, dict)}
+    items = [{**i, **{k: computed.get(i.get("id"), {}).get(k) for k in ("status", "rank", "ready")}}
+             for i in road.get("items") or [] if isinstance(i, dict)]
+    return {"stages": road.get("stages") or [], "current_stage": road.get("current_stage"), "items": items}
+
+
 class Handler(SimpleHTTPRequestHandler):
     projects = {}
 
@@ -302,6 +329,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(pull_requests(self.projects[slug]["repo"]))
         if leaf == "settings.json" and slug in self.projects:
             return self.send_json(settings(self.projects[slug]))
+        if leaf == "roadmap.json" and slug in self.projects:
+            return self.send_json(roadmap(self.projects[slug]))
         if self.mcp_file(path):
             return self.send_error(404)  # the stage's MCP servers, with their headers and env: secrets
         if path == "/":

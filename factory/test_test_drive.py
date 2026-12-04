@@ -7,6 +7,7 @@ Needs git and bash. No GitHub access and no model calls.
 import json
 import os
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -121,7 +122,7 @@ def test_runs_one_job_and_leaves_the_default_home_alone():
     assert pr["body"] == "Closes #1" and pr["isDraft"] is False, pr
     assert "test-drive: done." in res.stdout, res.stdout
     # The dashboard command for this home, with the stand-ins, so it never falls back to ~/factory-home or the real gh.
-    command = f"FACTORY_HOME={(made / 'home').as_posix()}"
+    command = f"FACTORY_HOME={shlex.quote((made / 'home').as_posix())}"  # quoted, as for a RUNNER~1 short path
     assert res.stdout.count(command) == 2 and "FACTORY_GH=" in res.stdout and "scripts/factory-dashboard.py" in res.stdout, res.stdout
     assert res.stdout.index(command) < res.stdout.index("intake"), "printed before the job runs, so the board can watch it"
     assert (made / "home" / "test-drive").is_file(), "the marker the dashboard reads to say it runs on stand-ins"
