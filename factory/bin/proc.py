@@ -24,6 +24,7 @@
   remove_tree(path)       delete a folder a job container wrote, never changing anything a link in it points at
   collect(...)            docker mode: copy the files a stage may write from its output folder into the job folder
   lock(f)                 wait for an exclusive lock on an open file, as flock does
+  try_lock(f)             take that lock only if nobody holds it; whether it was taken
   approval(...)           the hash of an action, its target and exactly what the operator was shown
   approved(...)           whether an approval still matches what it was for; appended to the events log either way
   spawn_detached(...)     start a process that outlives the script (the review dev server)
@@ -901,6 +902,24 @@ def lock(f, wait=True):
             return True
         except BlockingIOError:
             return False
+
+
+def try_lock(f):
+    """Take an exclusive lock on the open file f if no process holds it, without waiting. True when taken.
+    The lock goes when the file is closed or the process ends, however it ends."""
+    if WINDOWS:
+        import msvcrt
+        try:
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+        return True
+    import fcntl
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
 
 
 def approval(action, target, shown):

@@ -55,6 +55,30 @@ with tempfile.TemporaryDirectory() as tmp:
         {"slug": "delta", "name": "delta", "installed": True, "project": "delta", "repo": None},
         {"slug": "gamma", "name": "gamma", "installed": True, "project": "gamma", "repo": "o/gamma"},
     ]
+    # /projects.json reads the list again, so a project onboarded after start (a test-drive's) shows on reload,
+    # and a test-drive home (its marker file) is flagged so the page can say it runs on stand-ins.
+    (fd.HOME / "projects" / "epsilon").mkdir()
+    (fd.HOME / "projects" / "epsilon" / "config.json").write_text('{"repo": "o/epsilon"}')
+    (fd.HOME / "test-drive").write_text("")
+    listed = {p["slug"]: p for p in json.loads(get("/projects.json")[1])}
+    # On a test-drive home the registry is left out: its real projects would come first, names and all.
+    assert sorted(listed) == ["alpha", "beta", "delta", "epsilon", "gamma"], listed
+    assert all(p["test_drive"] is True and p["project"] == s for s, p in listed.items()), listed
+    (fd.HOME / "projects" / "epsilon" / "config.json").write_text('{"repo": "C:/Users/someone/Temp/x/origin.git"}')
+    assert json.loads(get("/projects.json")[1])[-2]["repo"] == "…/origin.git", "no machine paths in projects.json"
+    (fd.HOME / "test-drive").unlink()
+    assert "test_drive" not in get("/projects.json")[1]
+    good = fd.CONFIG_PATH.read_text()
+    fd.CONFIG_PATH.write_text("projects:\n  alpha: [unclosed\n")  # half-edited: the list read last time stays
+    assert "alpha-central" in get("/projects.json")[1]
+    fd.CONFIG_PATH.write_text(good)
+    (fd.HOME / "projects" / "epsilon" / "config.json").unlink()
+    (fd.HOME / "projects" / "epsilon").rmdir()
+    assert "epsilon" not in get("/projects.json")[1]
+    # A local-path repo (a test-drive's origin) shows by its folder name only: no machine paths on screen.
+    for local in ("C:/Users/someone/AppData/Local/Temp/x/origin.git", "/tmp/x/origin.git", r"C:\Temp\origin.git"):
+        assert fd.redact_config({"repo": local})["repo"] == "…/origin.git", local
+    assert fd.redact_config({"repo": "o/gamma"})["repo"] == "o/gamma"
     assert json.loads(get("/gamma/prs.json")[1]) == {"prs": [{"number": 7, "checks": "fail"}]}
     assert get("/alpha/prs.json")[0] == 404, "no repo, no PRs"
     try:
@@ -146,6 +170,13 @@ with tempfile.TemporaryDirectory() as tmp:
         t.join()
     assert len(slow) == 2 and all("took longer than 2s" in r["readiness"]["error"] for r in slow), "a slow check does not hang the page"
     assert sum(" beta " in c for c in (tmp / "check-calls.txt").read_text().splitlines()) == 1, "one check at a time per project"
+    # A fresh answer does not wait for a running check (keep_ready's, on a test drive); max_age sets fresh.
+    fd.check_cache["warm"] = (fd.time.time() - 40, ["rows"])
+    with fd.check_locks.setdefault("warm", threading.Lock()):
+        assert fd.readiness("warm") == ["rows"]
+    real_check, fd.run_check = fd.run_check, lambda project: ["new rows"]
+    assert fd.readiness("warm", max_age=30) == ["new rows"] and fd.readiness("warm") == ["new rows"]
+    fd.run_check = real_check
     fd.time.sleep(2)
     assert not (tmp / "orphan.txt").exists(), "the gh a timed-out check was waiting on kept running"
     assert "error" in json.loads(get("/alpha/settings.json")[1]), "a registry-only project has no central config"

@@ -8,21 +8,50 @@ Five services from one image, and a job container for each stage run:
 - `egress-jobs` is the same CONNECT proxy for job containers, with the job list (project package registries only — no GitHub and no direct Anthropic CONNECT tunnels). It is the only other member of `software-factory-jobs`, which job containers join; that network has no route out and no address on the Docker host.
 - `egress-model` runs `proxy.py` in authenticating reverse-proxy mode (`PROXY_MODE=model`, port 3129) on `software-factory-model`, a separate internal network joined only by **agent stages** (never `setup`, `setup-base`, `setup-gate`, `checks`, `bundle` or `sync`). It holds `CLAUDE_CODE_OAUTH_TOKEN` outside job containers, accepts only `POST /v1/messages` and `/v1/messages/count_tokens`, strips client `Authorization`/`x-api-key` headers, injects `Authorization: Bearer <token>`, and forwards over verified TLS to `api.anthropic.com`. If a proxy is down, nothing leaves the containers behind it.
 
-From the repo root:
+## From a clean machine to a first job
 
-```sh
-docker compose -f deploy/compose.yaml up -d --build
-docker compose -f deploy/compose.yaml exec control python /opt/factory/deploy/verify.py   # no token needed; exit 0
-docker compose -f deploy/compose.yaml logs egress egress-jobs egress-model                # ALLOW / DENY lines
-```
+The operator does these steps; nothing in the factory does them on its own. Run them from the repo root, with `dc` short for the compose command: `alias dc='docker compose -f deploy/compose.yaml'`.
 
-Then, once per project:
+1. Install Docker Desktop (or a recent Linux Docker Engine) and clone this repo.
+2. Write the tokens into `deploy/.env`, which git ignores, and nowhere else: `GH_TOKEN=` the project's GitHub token and `CLAUDE_CODE_OAUTH_TOKEN=` a model login made for the factory (from `claude setup-token`), which you can revoke and replace.
+3. Start the services and check them:
 
-```sh
-docker compose -f deploy/compose.yaml exec -e GH_TOKEN control factory onboard <owner/repo>
-docker compose -f deploy/compose.yaml exec -T control sh -c 'cat > factory-home/projects/<project>/checks.sh' < checks.sh
-docker compose -f deploy/compose.yaml exec -e GH_TOKEN control factory run <project>
-```
+   ```sh
+   dc up -d --build
+   dc exec control python /opt/factory/deploy/verify.py   # no token needed; exit 0
+   dc logs egress egress-jobs egress-model                # ALLOW / DENY lines
+   ```
+
+4. Turn on job containers: write `{"runner": "docker"}` (and any `containers` limits, see [reference/config.md](../reference/config.md#central-container-limits)) to the central config:
+
+   ```sh
+   dc exec -T control sh -c 'cat > factory-home/config.json' < config.json
+   ```
+
+5. Onboard the project and give it its checks:
+
+   ```sh
+   dc exec -e GH_TOKEN control factory onboard <owner/repo>
+   dc exec -T control sh -c 'cat > factory-home/projects/<project>/checks.sh' < checks.sh
+   dc exec -e GH_TOKEN control factory check <project>
+   ```
+
+6. Run one issue, then read its PR, checks and job records before you merge it yourself:
+
+   ```sh
+   dc exec -e GH_TOKEN control factory run <project> <issue>
+   dc exec control factory status <project>
+   ```
+
+7. To keep working the queue, start the loop inside `control`, and stop it with its stop file. The stop file is read between runs, so a run in progress finishes first. The loop does not delete the file; remove it before starting the loop again. A loop started with `dc exec -d` ends when `control` restarts (`dc up`, `dc restart` or a reboot), so start it again after one.
+
+   ```sh
+   dc exec -d -e GH_TOKEN control sh -c 'factory loop <project> --every 600 >> factory-home/work/<project>/loop.log 2>&1'
+   dc exec control touch factory-home/work/<project>/stop
+   dc exec control rm factory-home/work/<project>/stop
+   ```
+
+`factory run` and each run of the loop hold `work/<project>/run.lock`. A second run for the same project, from another `factory run` or a second loop, is refused while one is in progress and exits 1 with `a run for <project> is already in progress`. The lock is held by the run's `factory` process and by the run it starts, so it goes when both have ended, however they end, and a crashed run leaves nothing to clean up. On Windows only the `factory` process holds it: if you end that process alone, end its `run` process too. Only `control` should run a project: a loop on the host and one in `control` use different factory homes, so they do not see each other's lock.
 
 `setup.sh` and `config.json` in the same folder are written the same way. Save them with LF line endings.
 
@@ -64,6 +93,15 @@ A project's test services and the reviewers' dev server run in containers too. F
 
 The job's clone is made when the job is created, so intake reads the code in `/work` (read-only). Not done yet: job containers share one network, so two at once could reach each other; one job runs at a time. The design is `docs/specs/2026-11-29-container-isolation-design.md`.
 
+## Moving the factory's own project off the Windows loop
+
+Slice 10 of the design. Until the operator has done these steps, the Windows loop and its `# binley:` patches stay, and nothing here stops or replaces them.
+
+1. Stop the Windows loop with its own stop file and let its current run finish. Never run it and a loop in `control` for the same project at once: they use different homes, so the run lock cannot see across them.
+2. Onboard the factory's own repo in `control` with `runner: docker` (steps 1 to 6 above) and run real issues on it from there.
+3. Record in the slice 10 PR, or a comment on its issue, which jobs completed from containers and that `verify.py job` passed before each one's first stage.
+4. Only then, in a separate PR: delete the `# binley:` patches, `factory/test_factory.py` and the Windows skip in `scripts/test.sh`, with CI still passing.
+
 ## Checked on Docker Desktop for Windows
 
 On Docker Desktop for Windows, `factory/test_launcher_docker.py` and `factory/test_services_docker.py` ran the launcher, proxies, test services and an engine container as above:
@@ -71,6 +109,7 @@ On Docker Desktop for Windows, `factory/test_launcher_docker.py` and `factory/te
 - **The socket mount.** `/var/run/docker.sock:/var/run/docker.sock` works from a Windows host. In the container the socket is `root:root` with mode 660, so the launcher runs as user 10001 with group 0 added (`group_add` in `compose.yaml`). On a Linux host the socket's group is usually `docker`: set `DOCKER_GID` to its number.
 - **The volume mounts for one job.** `--mount type=volume,...,volume-subpath=<project>/...` mounted the worktree, the output folder, the inputs (read-only) and the session folder of one job from one named volume. A read-only subpath refused writes, and a subpath that does not exist refuses to start the container, so `run` makes each folder first.
 - **Zero-credential model proxy.** With `egress-model` holding `CLAUDE_CODE_OAUTH_TOKEN` on `software-factory-model` and job containers keeping Docker's default seccomp, AppArmor and `/proc` masks, a real Claude Code stage completed and resumed across containers while holding zero real credentials; `egress-model` stripped the placeholder and injected the real Bearer token upstream; and a `checks` script container could not reach `egress-model`.
+- **The loop in `control`'s settings.** `factory/test_run_lock.py` ran `factory loop` in a stock `python:3.14-slim-bookworm` image, not the built factory image or the compose `control` service, with `control`'s settings: user 10001 with a read-only root, no capabilities, `no-new-privileges`, an init and no network: it ran the queue and stopped on its stop file, and a second `factory run` was refused while the run lock was held (flock on Linux).
 - **The job network.** From a job container on an internal network with `gateway_mode_ipv4: isolated`, only project hosts went through `egress-jobs` (GitHub, Anthropic CONNECT, other hosts, `control`'s proxy, a bystander container and a listener on the Docker host were refused). With `egress-jobs` stopped, nothing left the container.
 
 ## Hosts

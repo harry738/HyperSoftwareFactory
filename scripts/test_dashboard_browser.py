@@ -154,7 +154,9 @@ def test_settings_keyboard_focus():
             page.keyboard.press("Enter")
             page.wait_for_selector("#s-body .ready")  # settings.json loaded
             page.wait_for_timeout(400)  # the drawer slides in over .25s, then takes focus
-            assert "quota: no reading yet" in page.inner_text("#s-body"), "a quota status with no windows says so"
+            assert "no reading yet: only the model proxy (docker runner) measures it" in page.inner_text("#s-body"), \
+                "a quota status with no windows says so, and why"
+            assert "quota: no reading" not in page.inner_text("#s-body"), "the label is not repeated in the value"
 
             opened = state(page)
             assert opened["open"], opened
@@ -314,6 +316,56 @@ def test_settings_fix_does_not_reopen_or_leak_after_close():
         shutil.rmtree(site, ignore_errors=True)
 
 
+def test_demo_on_a_projector():
+    """A test-drive board at 1280x720: all seven columns fit, the stand-in banner shows, a failed gate reads as one,
+    the labels are readable, and a job still in build asks for no checks.md it cannot have yet."""
+    from playwright.sync_api import sync_playwright
+
+    site = Path(tempfile.mkdtemp(prefix="dash-browser-"))
+    make_hub_site(site)
+    projects = json.loads((site / "projects.json").read_text(encoding="utf-8"))
+    (site / "projects.json").write_text(json.dumps([{**projects[0], "project": "demo", "test_drive": True}]), encoding="utf-8")
+    jobs = site / "alpha" / "jobs"
+    common = {"cost_usd": 0.19, "started": "2026-11-27T09:00:00Z", "agents": {"reviewers": {"code": "sonnet"}}}
+    for job_id, job in {
+        "001-add-a-greeting-page": {"title": "Add a greeting page", "stage": "needs-human", "round": 2, "issue": 1,
+                                    "issue_url": "https://example.test/issues/1", "pr": 10, "pr_url": "https://example.test/pull/10"},
+        "002-add-a-footer": {"title": "Add a footer", "stage": "build", "round": 1, "issue": 2},
+    }.items():
+        (jobs / job_id).mkdir(parents=True)
+        (jobs / job_id / "job.json").write_text(json.dumps({"id": job_id, **common, **job}), encoding="utf-8")
+    for n, gate in ((1, "GATE: FAIL"), (2, "GATE: PASS")):
+        (jobs / "001-add-a-greeting-page" / f"round-{n}").mkdir()
+        (jobs / "001-add-a-greeting-page" / f"round-{n}" / "checks.md").write_text(gate + "\n", encoding="utf-8")
+    (jobs / "001-add-a-greeting-page" / "round-2" / "review-code.md").write_text("VERDICT: PASS\n", encoding="utf-8")
+    server = serve(site)
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page(viewport={"width": 1280, "height": 720})
+            asked = []
+            page.on("request", lambda r: asked.append(r.url))
+            page.goto(f"http://127.0.0.1:{server.server_address[1]}/dashboard.html")
+            page.wait_for_selector("[data-job='001-add-a-greeting-page'] .chip.FAIL")
+            page.wait_for_timeout(2500)  # a second poll
+            wrap = page.evaluate("(() => { const w = document.querySelector('.board-wrap'); return [w.scrollWidth, w.clientWidth] })()")
+            assert wrap[0] <= wrap[1], f"the board does not fit at 1280x720: {wrap}"
+            assert "Stand-ins for GitHub and Claude" in page.inner_text("#banner"), page.inner_text("#banner")
+            assert "PROBLEM" not in page.evaluate("getComputedStyle(document.querySelector('#banner .banner'), '::before').content")
+            fail = page.evaluate("getComputedStyle(document.querySelector('.chip.FAIL')).color")
+            assert fail == "rgb(245, 177, 76)", f"a failed gate is not amber: {fail}"
+            for sel in (".kpi .l", ".col-head h2", ".flag", ".tag"):
+                size = float(page.evaluate(f"getComputedStyle(document.querySelector('{sel}')).fontSize").removesuffix("px"))
+                assert size >= 10, f"{sel} is {size}px: too small for a projector"
+            assert "comment /factory <feedback> on the PR" in page.inner_text("[data-job='001-add-a-greeting-page'] .hint")
+            assert "subscription" in (page.get_attribute(".kpi[data-filter='all']", "title") or "")
+            assert not [u for u in asked if "002-add-a-footer/round-1/" in u], "asked for a round a job in build has not written"
+            browser.close()
+    finally:
+        server.shutdown()
+        shutil.rmtree(site, ignore_errors=True)
+
+
 def test_job_retry_and_stop_buttons():
     """RETRY on a stopped job and STOP on a running one: each previews, sends nothing when dismissed, and on OK
     sends back exactly the approval the preview gave (RM-094)."""
@@ -377,7 +429,6 @@ def test_job_retry_and_stop_buttons():
     finally:
         server.shutdown()
         shutil.rmtree(site, ignore_errors=True)
-
 
 
 def test_job_evidence_view():
@@ -517,6 +568,8 @@ def main() -> int:
     print("ok  browser: FIX asks first, then posts the change")
     test_settings_fix_does_not_reopen_or_leak_after_close()
     print("ok  browser: FIX never reopens closed Settings or leaks across projects")
+    test_demo_on_a_projector()
+    print("ok  browser: a test-drive board fits a 1280x720 projector and says it runs on stand-ins")
     test_job_retry_and_stop_buttons()
     print("ok  browser: RETRY and STOP preview first, then send the approval they showed")
     test_job_evidence_view()
