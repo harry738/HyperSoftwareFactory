@@ -1609,13 +1609,13 @@ def test_ci_that_fails_a_test_is_not_rerun():
 
 def test_a_transient_failure_is_rerun_once_its_workflow_run_has_finished():
     still_running = {"name": "e2e", "bucket": "pending", "link": "https://example.test/o/r/actions/runs/903/job/905"}
-    j, pr = run_with_a_ci_wait(74, FAKE_CHECKS=json.dumps([*json.loads(failing(903, "lint")), still_running]),
+    j, pr = run_with_a_ci_wait(82, FAKE_CHECKS=json.dumps([*json.loads(failing(903, "lint")), still_running]),
                                FAKE_RERUN_PASSES="1")
     assert j["stage"] == "merged" and reruns(j["pr"]) == 1, (j, pr["comments"], gh_state().get("reruns"))
 
 
 def test_a_rerun_github_refuses_is_said_and_tried_again_and_costs_no_round():
-    j, pr = run_with_a_ci_wait(75, FAKE_CHECKS=failing(903), FAKE_GH_FAIL="run rerun")
+    j, pr = run_with_a_ci_wait(83, FAKE_CHECKS=failing(903), FAKE_GH_FAIL="run rerun")
     assert j["stage"] == "needs-human" and reruns(j["pr"]) == 0 and "ci_rerun_sha" not in j, j
     assert "refused the re-run" in pr["comments"][-1]["body"], pr["comments"][-1]
     assert "after one re-run" not in pr["comments"][-1]["body"], pr["comments"][-1]
@@ -1625,15 +1625,15 @@ def test_a_rerun_github_refuses_is_said_and_tried_again_and_costs_no_round():
     path = JOBS / j["id"] / "job.json"
     path.write_text(json.dumps({**json.loads(path.read_text()), "round": j["round_limit"]}))
     cancelled = [{"name": "e2e", "bucket": "cancel", "link": "https://example.test/o/r/actions/runs/906/job/906"}]
-    for n, (sha, checks) in enumerate([("sha75", json.loads(failing(902))), ("sha75b", cancelled)], start=2):
+    for n, (sha, checks) in enumerate([("sha83", json.loads(failing(902))), ("sha83b", cancelled)], start=2):
         gh_state(lambda s: next(p for p in s["prs"] if p["number"] == j["pr"]).update(headRefOid=sha, checks=checks))
         said = job_cmd("pr-feedback", j["id"])
         assert "re-ran it once" in said and reruns(j["pr"]) == n, (said, gh_state().get("reruns"))
-    assert job_for_issue(75)["round"] == j["round_limit"] and job_for_issue(75)["stage"] == "needs-human"
+    assert job_for_issue(83)["round"] == j["round_limit"] and job_for_issue(83)["stage"] == "needs-human"
 
 
 def test_a_transient_failure_on_an_unreadable_head_commit_is_not_rerun():
-    j, pr = run_with_a_ci_wait(76, FAKE_CHECKS=failing(903), FAKE_NO_HEAD_SHA="1")
+    j, pr = run_with_a_ci_wait(89, FAKE_CHECKS=failing(903), FAKE_NO_HEAD_SHA="1")
     assert j["stage"] == "needs-human" and reruns(j["pr"]) == 0, (j, gh_state().get("reruns"))
     assert "head commit could not be read" in pr["comments"][-1]["body"], pr["comments"][-1]
 
