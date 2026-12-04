@@ -28,6 +28,8 @@
                                                                      or a project's, recorded by `factory run`
   factory config rollback <rev>                                      write revision <rev>'s content back to its file,
                                                                      recorded as a new revision; history is kept
+  factory evidence verify <job | project/job>                        check a job's evidence-bundle.json: its hash chain
+                                                                     and its signature with the factory's evidence key
   factory test-drive                                                 one job end to end in a new throwaway home, with
                                                                      the tests' stand-ins for gh and claude: no network,
                                                                      tokens, Docker or Claude sign-in; the home is kept.
@@ -53,6 +55,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
+import evidence  # factory/bin/evidence.py: the signed evidence bundle, written by job
 import proc  # factory/bin/proc.py: the MCP grant check shared with run
 import setup  # factory/bin/setup.py: the onboarding wizard's rows and fixes
 
@@ -310,6 +313,25 @@ def loop(name, every):
     say("stop file found, stopping")
 
 
+def verify_evidence(name):
+    """Check a job's evidence-bundle.json; name is a job id, or project/job when two projects have that id."""
+    project, _, job = name.rpartition("/")
+    found = sorted((HOME / "work").glob(f"{project or '*'}/jobs/{job}/{evidence.BUNDLE}")) if job else []
+    if not found:
+        die(f"no evidence bundle for job {name!r} in {HOME / 'work'}")
+    if len(found) > 1:
+        die(f"job {job!r} is in more than one project; name one: "
+            + ", ".join(f"{p.parents[2].name}/{job}" for p in found))
+    try:
+        bundle = json.loads(found[0].read_text(encoding="utf-8"))
+    except ValueError as e:
+        die(f"{found[0]} is not valid JSON ({e})")
+    if problem := evidence.verify(HOME, bundle):
+        die(f"{found[0]}: {problem}")
+    print(f"{found[0]}: OK, {len(bundle['entries'])} entries for commit {bundle['entries'][0].get('commit')}, "
+          f"digest {bundle['digest']}")
+
+
 def test_drive():
     """One job end to end in a new temporary home: test_run.py's stand-ins for gh and claude (read from its source,
     not run), a local bare repo as origin and one queued issue. Starts no service and writes no cron entry."""
@@ -390,6 +412,8 @@ def main(argv):
         except ValueError as e:
             die(str(e))
         print(f"{file} is revision {argv[2]} again ({digest[:12]}), recorded as a new revision")
+    elif argv[:2] == ["evidence", "verify"] and len(argv) == 3:
+        verify_evidence(argv[2])
     elif argv == ["test-drive"]:
         test_drive()
     elif argv[:1] == ["status"] and len(argv) <= 2:
