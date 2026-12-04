@@ -17,6 +17,7 @@ Usage:
   job retry <job> [<approval>]   put a stopped job back in the stage it stopped in, with a fresh budget. Without
                                  <approval> it only shows what it would retry, and the approval for exactly that
   job pr-feedback <job>          start the next round from a `/factory` PR comment, a changes-requested review or failed CI
+  job policy-round <job>         the PR policy's `round`: one more round for a waiting job, the reason on stdin
   job merge-main <job>           a PR that conflicts with the base: start a round that merges it
   job line                       recount the checks that stopped the line and clear the ones that recovered
   job agents <job> <json>        record the routed agent set (called by factory/bin/route)
@@ -1323,14 +1324,16 @@ def stop_the_line(failed):
 
 
 def cmd_line():
-    """Recount every check that stopped the line, and clear the ones that now fail on fewer open PRs."""
+    """Recount every check that stopped the line, and clear the ones that now fail on fewer open PRs.
+    A stop the PR policy recorded is factory/bin/policy's to clear."""
     stopped = stopped_checks()
-    if not stopped:
+    checks = sorted(name for name in stopped if not name.startswith(proc.POLICY_STOP))
+    if not checks:
         return print("line: nothing")
-    counts = failing_prs(sorted(stopped))
+    counts = failing_prs(checks)
     if counts is None:  # the warning is the output, so `run` shows it
         return
-    cleared = [name for name in stopped if len(counts[name]) < STOP_LINE_AT]
+    cleared = [name for name in checks if len(counts[name]) < STOP_LINE_AT]
     save_stopped({name: numbers for name, numbers in stopped.items() if name not in cleared})
     for name in cleared:
         print(f"line cleared: {name}")
@@ -1502,6 +1505,8 @@ def cmd_pr_feedback(job):
         if never_started(checks):  # not the change's fault, so no build round
             return print(f"{job['id']}: " + CI_NOT_STARTED.format(pr=job["pr"], id=job["id"]).split(" Fix")[0])
         if failed:
+            if any(job["pr"] in prs for name, prs in stopped_checks().items() if name.startswith(proc.POLICY_STOP)):
+                return print(f"{job['id']}: line stopped by the PR policy")
             failed, said = stop_the_line(failed)
             if said:
                 print("\n".join(said))
@@ -1514,6 +1519,20 @@ def cmd_pr_feedback(job):
                                 + "\n".join(f"- {c['name']}: {c['link']}" for c in failed),
                                 who="CI on the pull request", keep_budget=True)
     print(f"{job['id']}: nothing")
+
+
+def cmd_policy_round(job, why):
+    """The PR policy's `round` (R1.7): one more builder round for a waiting job's PR, inside the round budget
+    and once per pushed commit. factory/bin/policy checks the PR's author first. Prints `nothing` otherwise."""
+    # A job a limit or a safety check stopped (`stopped_in`) is left for a person to look at.
+    if job["stage"] != "needs-human" or not job["pr"] or job.get("stopped_in") or job["round"] >= job["round_limit"]:
+        return print(f"{job['id']}: nothing")
+    head = gh_json("pr", "view", str(job["pr"]), "--json", "headRefOid")["headRefOid"]
+    if job.get("policy_round_sha") == head:
+        return print(f"{job['id']}: nothing")
+    job["policy_round_sha"] = head
+    cmd_feedback(job, f"The PR policy sends the pull request back for one more round: {why.strip()}",
+                 who="the PR policy", keep_budget=True)
 
 
 def cmd_merge_main(job, tries=3, pause=5):
@@ -1631,6 +1650,8 @@ def main(argv):
             cmd_merge_main(resolve(args[0]))
         elif cmd == "line" and not args:
             cmd_line()
+        elif cmd == "policy-round" and len(args) == 1:
+            cmd_policy_round(resolve(args[0]), sys.stdin.read())
         elif cmd == "pr-feedback" and len(args) == 1:
             cmd_pr_feedback(resolve(args[0]))
         elif cmd == "agents" and len(args) == 2:

@@ -92,11 +92,19 @@ Each service is an object with `name`, `image` and optionally `env`:
 
 ### `pr`
 
-The PR policy. Its only key is `rules`: an ordered list, checked for every open PR at the start of each run, where the first rule whose `if` holds wins. A rule has `if` (optional; `draft` and `factory`, each `true` or `false`, where a factory PR is a same-repo PR on a job's branch), `then` (`notify`, or `label` with a `label` to add) and `why`. A PR no rule matches is notified. An invalid block refuses the run and names the rule and the field. A missing block, or one with no `rules`, is an empty list. Default: `{"rules": []}`. Read by `factory/bin/policy` and `factory/bin/factory` (the readiness checklist shows the rule count or the problem).
+The PR policy. Its only key is `rules`: an ordered list, checked for every open PR at the start of each run, where the first rule whose `if` holds wins. A rule has `if` (optional; `draft` and `factory`, each `true` or `false`, where a factory PR is a same-repo PR on a job's branch), `then` and `why`. `then` is one of:
+
+- `notify`: print the rule.
+- `label`: add the rule's `label` when the PR lacks it.
+- `rerun`: re-run the PR's failed GitHub Actions runs (`gh run rerun --failed`), once per pushed commit, kept in `<home>/work/<project>/jobs/policy-reruns.json`.
+- `round`: send a waiting job's PR back to the builder for one more round, once per pushed commit and inside the job's round budget. A job a limit stopped (`stopped_in`) is left for a person.
+- `stop-line`: record the PR under `pr.rules rule <n>` in `stopped-checks.json`, beside the checks that stopped the line (`RM-008`). While it is there, failed CI starts no round for the PR's job; a `/factory` comment still does. The stop goes when no rule matches the PR.
+
+`rerun` and `round` change CI or code, so they act only on a factory PR whose author is the operator or on `trusted_logins`; nobody else is trusted. Every rerun, round, new stop and refusal is a `"type": "pr-policy"` row in `events.jsonl`. `update` and `merge` are not built: a rule naming them is invalid. A PR no rule matches is notified. An invalid block refuses the run and names the rule and the field. A missing block, or one with no `rules`, is an empty list. Default: `{"rules": []}`. Read by `factory/bin/policy` and `factory/bin/factory` (the readiness checklist shows the rule count or the problem).
 
 ### `trusted_logins`
 
-GitHub logins, besides the operator's, whose `/factory` comments and changes-requested reviews on a waiting job's PR start its next round. Default: `[]`. Read by `factory/bin/job`.
+GitHub logins, besides the operator's, whose `/factory` comments and changes-requested reviews on a waiting job's PR start its next round, and whose PRs the `pr` rules `rerun` and `round` act on. Default: `[]`. Read by `factory/bin/job`.
 
 ### `labels`
 
