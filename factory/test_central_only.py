@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -44,6 +45,25 @@ def test_scripts_stop_without_the_variables():
             res = subprocess.run([sys.executable, str(BIN / args[0]), *args[1:]], cwd=ROOT, env=child_env(**set_vars),
                                  capture_output=True, text=True, timeout=60)
             assert_stopped(res, (args, set_vars))
+    assert status() == before, "a script changed the engine checkout"
+
+
+def test_scripts_stop_for_a_project_name_that_is_not_a_folder_or_has_no_config():
+    home = Path(tempfile.mkdtemp(prefix="factory-home-"))
+    (home / "projects" / "real").mkdir(parents=True)
+    (home / "projects" / "real" / "config.json").write_text("{}")
+    (home / "outside").mkdir()
+    (home / "outside" / "config.json").write_text("{}")  # what "../outside" would reach from projects/
+    before = status()
+    for args in SCRIPTS:
+        for project, says in (("../outside", "not a plain folder name"), ("a/b", "not a plain folder name"),
+                              ("demo.", "not a plain folder name"), ("missing", "onboard it first")):
+            res = subprocess.run([sys.executable, str(BIN / args[0]), *args[1:]], cwd=ROOT, capture_output=True,
+                                 text=True, timeout=60, env=child_env(FACTORY_HOME=str(home), FACTORY_PROJECT=project))
+            assert res.returncode == 1 and says in res.stderr and project in res.stderr, (args, project, res.stderr)
+            assert "Traceback" not in res.stderr, (args, project, res.stderr)
+    assert sorted(p.relative_to(home).as_posix() for p in home.rglob("*")) == [
+        "outside", "outside/config.json", "projects", "projects/real", "projects/real/config.json"]
     assert status() == before, "a script changed the engine checkout"
 
 
