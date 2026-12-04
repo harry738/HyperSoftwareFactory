@@ -379,6 +379,116 @@ def test_hook_skips_checks_after_a_clean_pass():  # hardening: the Stop hook doe
     assert not gate.passed_on_head(repo), "a pass on another commit doesn't count"
 
 
+def test_a_stopped_gate_leaves_no_child_or_lock():  # RM-004: the stop file or the timeout cancels checks.sh
+    import msvcrt
+    import threading
+    gate = load_script("gate")
+    repo = TMP / "stoprepo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q",
+                    "--allow-empty", "-m", "x"], check=True)
+    pid_file = TMP / "gate-child.pid"
+    checks = TMP / "slow-checks.sh"  # a check that starts a child of its own and waits on it
+    checks.write_text(f'"{Path(sys.executable).as_posix()}" -c "import os, time; '
+                      f"open(r'{pid_file}', 'w').write(str(os.getpid())); time.sleep(300)\"\n")
+    gate.CHECKS, gate.STOP = checks, TMP / "stop"
+
+    def child():
+        for _ in range(100):
+            if pid_file.exists() and pid_file.read_text():
+                return int(pid_file.read_text())
+            time.sleep(0.1)
+        raise AssertionError("the check's child never started")
+
+    def dead(pid):
+        for _ in range(50):
+            if not alive(pid):
+                return True
+            time.sleep(0.1)
+        return False
+
+    def lock_free():
+        with open(gate.git_dir(repo) / "factory-checks.lock", "w") as f:
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)  # raises while anyone holds it
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        return True
+
+    got = []
+    t = threading.Thread(target=lambda: got.append(_raises(gate.Stopped, gate.run_checks, repo)))
+    t.start()
+    pid = child()
+    gate.STOP.write_text("")
+    t.join(20)
+    gate.STOP.unlink()
+    assert not t.is_alive() and got and "stop file" in got[0], got
+    assert dead(pid), "the check's child outlived the stopped gate"
+    assert lock_free(), "the stopped gate still holds the checks lock"
+
+    pid_file.unlink()
+    gate.TIMEOUT = 3
+    code, log, seconds, _ = gate.run_checks(repo)  # past the time limit: a failed check, not a hang
+    assert code == 124 and "ran past" in log and seconds < 20, (code, log, seconds)
+    assert dead(child()), "the check's child outlived the timed-out gate"
+    assert lock_free(), "the timed-out gate still holds the checks lock"
+
+
+def _raises(error, fn, *args):
+    try:
+        fn(*args)
+    except error as e:
+        return str(e)
+    return None
+
+
+def test_parallel_reservations_never_overshoot_the_budget():  # RM-004: a lock and one write per reservation
+    jobs = HOME / "work" / "test" / "jobs"
+    for name in ("001-budget", "002-day", "003-day"):
+        (jobs / name).mkdir(parents=True, exist_ok=True)
+    row = {"agent": "intake", "cost_usd": 1, "day": "2000-01-01"}  # $1 spent, on another day
+    (jobs / "001-budget" / "usage.jsonl").write_text(json.dumps(row) + "\n")
+    start = time.time() + 4  # every child loads run first, then all reserve at once
+
+    def reserve(job_id, budget, daily=None):
+        return python(
+            f"import importlib.machinery as m, importlib.util as u, json\n"
+            f"loader = m.SourceFileLoader('run', {str(BIN / 'run')!r})\n"
+            f"run = u.module_from_spec(u.spec_from_loader('run', loader)); loader.exec_module(run)\n"
+            f"run.STAGE_BUDGET, run.DAILY_BUDGET, run.CENTRAL_JOB_BUDGET = 5, {daily!r}, None\n"
+            f"time.sleep(max(0, {start!r} - time.time()))\n"
+            f"try:\n"
+            f"    print(json.dumps(run.reserve({{'id': {job_id!r}, 'budget_usd': {budget!r}}}, 'reviewer-x')))\n"
+            f"except run.Halt as e:\n"
+            f"    print(json.dumps(['halt', str(e)]))\n")
+
+    def results(children):
+        out = [json.loads(c.stdout.read()) for c in children]
+        for c in children:
+            c.wait()
+        return out
+
+    # The job has spent $1 of $9: two reviewers at once may hold $8 between them, never $10.
+    got = results([reserve("001-budget", 9), reserve("001-budget", 9)])
+    assert sorted(usd for _, usd in got) == [3, 5], got
+    held = json.loads((jobs / "reservations.json").read_text())
+    assert sorted(r["usd"] for r in held.values()) == [3, 5], held
+    assert {r["job"] for r in held.values()} == {"001-budget"}, held
+    third = results([reserve("001-budget", 9)])[0]
+    assert third[0] is None and "holds $8.00 for stages running now" in third[1], third
+    # The daily budget counts every job's reservations: two jobs at once may hold $4 of $4 between them.
+    (jobs / "reservations.json").unlink()
+    got = results([reserve("002-day", 15, 4), reserve("003-day", 15, 4)])
+    halted = [g for g in got if g[0] == "halt"]
+    assert len(halted) == 1 and "daily budget" in halted[0][1], got
+    assert [g[1] for g in got if g[0] != "halt"] == [4], got
+    # Released when the stage never ran: the room is back, and the file holds nothing.
+    loader = importlib.machinery.SourceFileLoader("run", str(BIN / "run"))
+    run = importlib.util.module_from_spec(importlib.util.spec_from_loader("run", loader))
+    loader.exec_module(run)
+    for rid in json.loads((jobs / "reservations.json").read_text()):
+        run.release(rid)
+    assert json.loads((jobs / "reservations.json").read_text()) == {}
+
+
 def test_merge_waits_for_ci():  # main requires CI, so job merge must wait for it
     j = {"id": "009-ci", "pr": 9}
     calls = []

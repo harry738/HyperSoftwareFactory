@@ -42,6 +42,11 @@ checks.md gets a second line `FLAKY: yes`, the second run's output goes to
 checks-retry.log, and a row goes to flakes.jsonl in the jobs folder. Whether a
 flake passes is config.json `flaky_policy`: "pass" passes it, and anything
 else, the default "fail" included, fails it.
+
+Each checks.sh and setup.sh run is cancelled when the project's stop file (work/<project>/stop) appears or when it
+runs past `stage_timeout_minutes`: its whole process tree is killed and the checks lock released. A stop ends the
+gate with exit 2 and no verdict, so the job stays in the gate for the next run. A run past the time limit is a
+failed check (exit 124 in checks.md), not run a second time.
 """
 
 import fnmatch
@@ -66,6 +71,13 @@ TAIL = 80
 # A cached PASS is not evidence (build plan E3.4): the gate's run bypasses the build caches.
 NO_CACHE = {"FACTORY_GATE": "1", "TURBO_FORCE": "true", "NX_SKIP_NX_CACHE": "true", **CONFIG.get("gate_env", {})}
 DOCKER = proc.runner() == "docker"
+STOP = WORK / "stop"  # the project's stop file, as `factory loop` reads it
+TIMEOUT = CONFIG.get("stage_timeout_minutes", 60) * 60
+TIMED_OUT = 124
+
+
+class Stopped(Exception):
+    """The stop file appeared while a check ran: it was cancelled."""
 
 
 def die(msg):
@@ -94,6 +106,27 @@ def protected_changes(worktree, ref="HEAD"):
 
 
 bash = proc.bash  # binley: Git Bash on Windows, not WSL
+
+
+def finish(p, name):
+    """Wait for a checks.sh or setup.sh run and return (exit code, its output). When the stop file appears, or the
+    run passes TIMEOUT, kill its whole process tree first: Stopped is raised for the stop file, and a timeout returns
+    TIMED_OUT."""
+    deadline = time.monotonic() + TIMEOUT
+    while True:
+        try:
+            out, err = p.communicate(timeout=1)
+            return p.returncode, (out or "") + (err or "")
+        except subprocess.TimeoutExpired:
+            pass
+        stopped, late = STOP.exists(), time.monotonic() > deadline
+        if stopped or late:
+            proc.kill_tree(p.pid)
+            out, err = p.communicate()
+            if stopped:
+                raise Stopped(f"the stop file {STOP} appeared, so {name} was cancelled")
+            late = f"\ngate: {name} ran past {TIMEOUT // 60} minutes and was stopped\n"
+            return TIMED_OUT, (out or "") + (err or "") + late
 
 
 def git_dir(worktree):
@@ -126,10 +159,10 @@ def run_setup(job_id, checkout):
     """docker mode: the project's setup.sh on the gate's clean checkout, in a new job container. Returns (exit code,
     log, seconds)."""
     p = proc.run_command("setup", job_id, [bash(), SETUP.as_posix()], checkout, stage="setup-gate",
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=not proc.WINDOWS)
     start = time.monotonic()
-    out, err = p.communicate()
-    return p.returncode, (out or "") + (err or ""), int(time.monotonic() - start)
+    code, log = finish(p, "setup.sh")
+    return code, log, int(time.monotonic() - start)
 
 
 def run_checks(worktree, capture=True, env=None, values=None, job_id=None):
@@ -137,12 +170,13 @@ def run_checks(worktree, capture=True, env=None, values=None, job_id=None):
     gate sets, for docker mode's container; env already carries them for a local run."""
     if DOCKER:  # the gate's clean checkout, which the launcher mounts for job_id: no lock or pass marker needed
         p = proc.run_command("checks", job_id or Path(worktree).name, [bash(), CHECKS.as_posix()], worktree, env,
-                             values=values, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                             values=values, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             start_new_session=not proc.WINDOWS)
         start = time.monotonic()
-        out, err = p.communicate()
-        return p.returncode, (out or "") + (err or ""), int(time.monotonic() - start), 0
+        code, log = finish(p, "checks.sh")
+        return code, log, int(time.monotonic() - start), 0
     # binley: one checks.sh at a time per worktree, so the builder's run and its
-    # Stop hook's run never install node_modules at once. The lock waits.
+    # Stop hook's run never install node_modules at once. The lock waits. A cancelled run leaves it by the with.
     marker = git_dir(worktree) / "factory-checks-passed"
     asked = time.monotonic()
     with open(git_dir(worktree) / "factory-checks.lock", "w") as f:
@@ -151,15 +185,15 @@ def run_checks(worktree, capture=True, env=None, values=None, job_id=None):
         head = clean_head(worktree)
         pipe = subprocess.PIPE if capture else None
         p = proc.run_command("checks", Path(worktree).name, [bash(), CHECKS.as_posix()], worktree, env,
-                             values=values, stdout=pipe, stderr=pipe, text=True)
-        out, err = p.communicate()
+                             values=values, stdout=pipe, stderr=pipe, text=True, start_new_session=not proc.WINDOWS)
+        code, log = finish(p, "checks.sh")
         # binley: remember a clean pass, so the Stop hook needn't run the same checks again
-        if p.returncode == 0 and head and clean_head(worktree) == head:
+        if code == 0 and head and clean_head(worktree) == head:
             marker.write_text(head)
         else:
             marker.unlink(missing_ok=True)
     end = time.monotonic()
-    return p.returncode, (out or "") + (err or ""), int(end - start), int(start - asked)
+    return code, log, int(end - start), int(start - asked)
 
 
 def passed_on_head(worktree):
@@ -189,7 +223,8 @@ def gate(job_id, merge):
             code, log, seconds, waited = setup[0], setup[1], setup[2], 0
         else:
             code, log, seconds, waited = run_checks(checkout, env=env, values=NO_CACHE, job_id=job_id)  # the gate's own run
-            if code != 0 and not protected:  # once more, same environment and checkout: a flake is not the change's fault
+            # once more, same environment and checkout: a flake is not the change's fault. Not after a timeout.
+            if code not in (0, TIMED_OUT) and not protected:
                 retry = run_checks(checkout, env=env, values=NO_CACHE, job_id=job_id)
     finally:
         if DOCKER:  # pass or fail, the clean checkout and its setup's cache go
@@ -287,4 +322,9 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    try:
+        main(sys.argv[1:])
+    except Stopped as e:  # nothing was judged: the builder's hook lets it go, and the gate writes no verdict
+        if sys.argv[1:] == ["--hook"]:
+            sys.exit(0)
+        die(f"{e}; no verdict")

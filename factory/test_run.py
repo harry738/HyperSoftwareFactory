@@ -992,7 +992,7 @@ def test_a_retry_does_not_start_once_the_job_budget_is_spent():
     config(job_budget_usd=1)
     try:
         label(24)
-        res = factory("run", "demo", FAKE_FLAKY="intake")  # a passing failure that reports no cost: charged $5
+        res = factory("run", "demo", FAKE_FLAKY="intake")  # a passing failure that reports no cost
     finally:
         config(job_budget_usd=15)
     assert res.returncode == 0, res.stdout + res.stderr
@@ -1000,6 +1000,11 @@ def test_a_retry_does_not_start_once_the_job_budget_is_spent():
     assert j["stage"] == "needs-human" and j["stopped_in"] == "intake", j
     rows = [json.loads(line) for line in (JOBS / j["id"] / "usage.jsonl").read_text().splitlines()]
     assert [r["how"] for r in rows if r["agent"] == "intake"] == ["failed"], rows  # no second try past the budget
+    # It reserved only the $1 left of the job's budget, ran capped at that, and was settled at it as an estimate.
+    assert [(r["cost_usd"], r.get("estimated")) for r in rows] == [(1, True)], rows
+    intake = [c["args"] for c in calls() if c["agent"] == "intake" and "Issue: #24." in c["args"][c["args"].index("-p") + 1]]
+    assert [a[a.index("--max-budget-usd") + 1] for a in intake] == ["1"], intake
+    assert json.loads((JOBS / "reservations.json").read_text()) == {}, "a settled reservation is not held any more"
 
 
 def gated_commit(j):
