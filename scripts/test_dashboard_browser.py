@@ -8,7 +8,7 @@ Runs only when FACTORY_BROWSER_TESTS=1, because it needs Playwright and a browse
 Without the variable it prints a skip line and exits 0, so CI is unaffected.
 It serves factory/dashboard-pixel.html from a temporary folder with three made-up
 jobs, then checks focus on open, the Tab trap, and focus on close, for the job drawer and
-the Settings drawer.
+the Settings drawer, and what a job opens on: its evidence view.
 """
 
 import json
@@ -366,6 +366,68 @@ def test_demo_on_a_projector():
         shutil.rmtree(site, ignore_errors=True)
 
 
+def test_job_evidence_view():
+    """A job opens on its evidence: stages, rounds, each stage run with its policy, estimated costs, quota holds,
+    MCP quarantine and hash-bound approvals, read from job.json, usage.jsonl and events.jsonl. Nothing of another job."""
+    from playwright.sync_api import sync_playwright
+
+    site = Path(tempfile.mkdtemp(prefix="dash-browser-"))
+    make_site(site)
+    job = site / "jobs" / "001-add-export"
+    data = json.loads((job / "job.json").read_text(encoding="utf-8"))
+    (job / "job.json").write_text(json.dumps({**data, "worktree": "/private/worktree/path"}), encoding="utf-8")
+    (job / "round-1" / "checks.md").write_text("GATE: PASS\n", encoding="utf-8")
+    (job / "round-1" / "review-code.md").write_text("VERDICT: PASS\n", encoding="utf-8")
+    run = {"mcp": [], "ok": True, "how": "ok", "class": "ok", "day": "2026-11-27", "policy_id": "pol-aaa.111"}
+    (job / "usage.jsonl").write_text("\n".join(json.dumps(r) for r in [
+        {**run, "agent": "intake", "model": "haiku", "round": 0, "cost_usd": 0.12},
+        {**run, "agent": "builder", "model": "opus", "round": 1, "cost_usd": 3, "ok": False, "how": "stall",
+         "class": "stall", "estimated": True},
+        {**run, "agent": "builder", "model": "opus", "round": 1, "cost_usd": 0, "ok": False, "how": "failed",
+         "class": "quota", "policy_id": "pol-bbb.222"},
+    ]) + '\n{"agent": "half-writ', encoding="utf-8")  # a row half-written by a running stage
+    (site / "jobs" / "events.jsonl").write_text("\n".join(json.dumps(r) for r in [
+        {"at": "2026-11-27T09:00:00Z", "job": "001-add-export", "from": None, "to": "intake", "round": 0,
+         "cost_usd": 0, "policy_id": "pol-aaa.111"},
+        {"at": "2026-11-27T09:05:00Z", "job": "001-add-export", "from": "approve", "to": "needs-human", "round": 1,
+         "cost_usd": 1.42, "gate": "PASS", "decision": "APPROVE", "policy_id": "pol-aaa.111"},
+        {"at": "2026-11-27T09:02:00Z", "job": "001-add-export", "type": "mcp", "stage": "builder", "mcp": "docs",
+         "new": ["wipe_all"], "quarantined": ["wipe_all"], "policy_id": "pol-aaa.111"},
+        {"at": "2026-11-27T09:06:00Z", "approval": "retry", "target": "001-add-export", "hash": "0123456789abcdef", "ok": True},
+        {"at": "2026-11-27T09:07:00Z", "approval": "retry", "target": "001-add-export", "hash": "fedcba9876543210", "ok": False},
+        {"at": "2026-11-27T10:00:00Z", "job": "002-fix-login", "from": None, "to": "intake", "round": 0,
+         "policy_id": "pol-other-job"},
+    ]) + "\n", encoding="utf-8")
+    server = serve(site)
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page()
+            page.goto(f"http://127.0.0.1:{server.server_address[1]}/dashboard.html")
+            page.wait_for_selector("[data-job='001-add-export']")
+            page.click("[data-job='001-add-export']")
+            page.wait_for_selector("#d-doc .ev")  # the evidence is what a job opens on
+            text = page.inner_text("#d-doc")
+            for want in ("pol-aaa.111", "pol-bbb.222", "QUOTA HOLD", "ESTIMATED", "QUARANTINED", "wipe_all",
+                         "0123456789abcdef", "REFUSED", "needs-human", "APPROVE", "opus", "stall"):
+                assert want in text, f"{want!r} missing from the evidence view:\n{text}"
+            assert "pol-other-job" not in text, "another job's events were shown"
+            assert "/private/worktree/path" not in text, "a local path from job.json was shown"
+            assert "half-writ" not in text
+            assert page.locator("#d-doc a[href='https://example.invalid/pull/21']").count() == 1, "no PR link"
+            assert page.locator("#d-doc .rounds .chip.PASS").count() == 2, "the round's gate and review verdicts"
+            assert page.locator("#d-files .file.on").inner_text().strip() == "evidence"
+            page.click("[data-file='spec.md']")
+            page.wait_for_selector("#d-doc .summary")
+            assert page.locator("#d-doc .ev").count() == 0, "a file replaces the evidence"
+            page.click("[data-file='EVIDENCE']")
+            page.wait_for_selector("#d-doc .ev")
+            browser.close()
+    finally:
+        server.shutdown()
+        shutil.rmtree(site, ignore_errors=True)
+
+
 def test_roadmap_view():
     """The Roadmap view shows totals, stages with the current one marked, ready next and the filtered items."""
     from playwright.sync_api import sync_playwright
@@ -443,6 +505,8 @@ def main() -> int:
     print("ok  browser: FIX never reopens closed Settings or leaks across projects")
     test_demo_on_a_projector()
     print("ok  browser: a test-drive board fits a 1280x720 projector and says it runs on stand-ins")
+    test_job_evidence_view()
+    print("ok  browser: a job opens on its evidence trail")
     test_roadmap_view()
     print("ok  browser: the Roadmap view, in both colour schemes and at phone width")
     return 0

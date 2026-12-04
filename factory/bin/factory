@@ -92,17 +92,23 @@ def onboard(source, name):
         name = re.sub(r"[^a-z0-9]+", "-", Path(source.rstrip("/")).name.removesuffix(".git").lower()).strip("-")
     if not name:
         die("--name cannot be empty" if given else f"cannot derive a project name from {source}; pass --name <project>")
-    if not re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9_-])?", name):  # before any folder or clone
-        die(f'project name "{name}" is not a plain folder name: use ASCII letters, digits, ".", "_" and "-", '
-            'start with a letter or digit, and do not end with "."')
+    if not re.fullmatch(proc.PROJECT_NAME, name):  # before any folder or clone
+        die(f'project name "{name}" is not a plain folder name: {proc.PROJECT_NAME_RULE}')
     conf, repo = HOME / "projects" / name, HOME / "work" / name / "repo"
-    if (conf / "config.json").exists():  # ponytail: exact text, so a URL and its owner/repo count as different
-        held = json.loads((conf / "config.json").read_text())
-        if "repo" in held and held["repo"] != source:
-            die(f'project "{name}" is already onboarded from {held["repo"]}, not {source}: pick another --name')
-    if not repo.exists():
+    try:  # ponytail: exact text, so a URL and its owner/repo count as different
+        held = proc.json_object(conf / "config.json")
+    except ValueError as e:
+        die(str(e))
+    if "repo" in held and held["repo"] != source:
+        die(f'project "{name}" is already onboarded from {held["repo"]}, not {source}: pick another --name')
+    by_git = "://" in source or source.startswith("git@") or Path(source).exists()
+    if repo.exists():
+        origin = subprocess.run(["git", "-C", str(repo), "remote", "get-url", "origin"],
+                                capture_output=True, text=True).stdout.strip()
+        if origin and not same_source(origin, source):
+            die(f"the clone at {repo} is of {origin}, not {source}: pick another --name, or remove the clone")
+    else:
         repo.parent.mkdir(parents=True, exist_ok=True)
-        by_git = "://" in source or source.startswith("git@") or Path(source).exists()
         clone = ["git", "clone", "-q", source, str(repo)] if by_git else [*GH, "repo", "clone", source, str(repo)]
         if subprocess.call(clone) != 0:
             die(f"could not clone {source}")
@@ -122,6 +128,15 @@ def onboard(source, name):
     readiness(repo, conf)
     if sys.stdin.isatty() and sys.stdout.isatty() and ask("\nRun the setup wizard now? [y/N] ").lower() in ("y", "yes"):
         wizard(name)
+
+
+def same_source(origin, source):
+    """Whether a clone's origin URL is the source onboard was given: the same text, the same local folder, or for
+    owner/repo (cloned by gh) a URL ending in it."""
+    if origin == source or (Path(source).exists() and Path(origin).exists()
+                            and Path(origin).resolve() == Path(source).resolve()):
+        return True
+    return origin.lower().removesuffix(".git").endswith(("/" + source.lower(), ":" + source.lower()))
 
 
 def repo_labels(repo, names):
@@ -295,7 +310,7 @@ def wizard(name, only=None, approval=None):
 
 def loop(name, every):
     """Run the queue, wait `every` seconds after it ends, and repeat until work/<name>/stop exists.
-    The stop file is only read between runs: a run in progress is never interrupted."""
+    The loop reads the stop file only between runs; within a run, only the gate's checks are cancelled by it."""
     if name not in projects():
         die(f"no project {name!r} in {HOME / 'projects'}; onboard it first")
     stop = HOME / "work" / name / "stop"
