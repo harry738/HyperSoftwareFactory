@@ -64,3 +64,11 @@ Codex follows this section ([Review GitHub pull requests with Codex](https://lea
 - Docs drifting from behaviour.
 - Tests proving fail-then-pass.
 - Pure style and README wording are low priority. Mark them as such. They stay in scope.
+
+## Build Rules for Operator Agents
+
+These rules bind a coding agent that changes this repo in its own session (Claude Code, Cursor, Codex). A factory job agent keeps following [.claude/agents/builder.md](.claude/agents/builder.md).
+
+1. **Spec gate** (principle 2, spec before build). Start the build, and open its pull request, from an approved issue or a roadmap row (an RM number, or RM-TBD) that already existed before this session's first commit. Link that issue or row in the pull request body. RM-TBD means a row that already existed and has no number yet. Writing it in the pull request does not create the row.
+2. **Pre-push self-check** (principle 3, fail-then-pass evidence). Before every push and every pull request update, run `bash scripts/test.sh`, the command CI runs. Paste that command and its result on the pull request. When the run covered one operating system, name it and why the other was not run.
+3. **Size cap.** Keep one job to about 5 files or about 150 changed lines. Split a larger change into stacked pull requests, and keep each pull request in the stack inside that cap. Make each commit one concern: a feature, a fixture, docs, or a review fix.
