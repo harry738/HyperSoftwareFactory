@@ -1,20 +1,31 @@
 #!/usr/bin/env python
-"""Apply the project's PR policy to every open PR (plan R1.7, first slice).
+"""Apply the project's PR policy to every open PR (plan R1.7).
 
 Usage: policy
 
 Reads `pr.rules` from config.json: an ordered list where the first rule whose
 `if` holds wins. Prints one line per open PR, naming the rule or saying none
 matched (which means notify). A `label` rule adds its label when the PR lacks
-it. Exits 2 when the policy is invalid, so `factory run` refuses to start, and
-0 otherwise, including when a gh call fails.
+it. `rerun` re-runs a PR's failed GitHub Actions runs once per pushed commit,
+and `round` sends a waiting job's PR back to the builder once per pushed
+commit, inside the job's round budget. Both change CI or code, so they act only
+on a same-repo PR on a real job's branch whose author is the operator or in
+`trusted_logins`; nobody else is trusted. `stop-line` records the PRs it matches
+in stopped-checks.json, beside the checks that stopped the line, which holds a
+job's CI round until no rule matches its PR. Each rerun, round and stop-line,
+and each refusal, is a row in events.jsonl. Exits 2 when the policy is invalid,
+so `factory run` refuses to start, and 0 otherwise, including when a gh call
+fails.
 """
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
+import time
+from pathlib import Path
 
 import proc  # Windows process helpers, factory/bin/proc.py
 
@@ -23,6 +34,9 @@ proc.setup()
 LAYOUT = proc.layout()  # <home>/projects/<project>/ and <home>/work/<project>/
 REPO, JOBS = LAYOUT["repo"], LAYOUT["jobs"]
 GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))  # tests point this at a stand-in
+CI_LINK = re.compile(r"/actions/runs/(\d+)/job/(\d+)")  # as factory/bin/job: only GitHub Actions checks have one
+RERUNS = JOBS / "policy-reruns.json"  # open PR number -> the head commit `rerun` last re-ran CI on
+STOPPED = JOBS / "stopped-checks.json"  # factory/bin/job's stop-the-line record; the policy owns its POLICY_STOP keys
 
 
 def gh(*args):
@@ -30,33 +44,91 @@ def gh(*args):
 
 
 def job_branches():
-    branches = set()
+    """Each job's branch, mapped to the job's id."""
+    branches = {}
     for f in JOBS.glob("*/job.json"):
         try:
             branch = json.loads(f.read_text()).get("branch")
         except (OSError, ValueError):
             continue  # fails closed: an unreadable job never makes a PR a factory PR
         if branch:
-            branches.add(branch)
+            branches[branch] = f.parent.name
     return branches
+
+
+def read(path):
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def write(path, data):
+    if not data:
+        return path.unlink(missing_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    tmp.replace(path)
+
+
+def log(n, k, action, outcome, why):
+    """A row in the jobs' events.jsonl, beside their stage changes."""
+    row = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "type": "pr-policy", "pr": n, "rule": k,
+           "action": action, "outcome": outcome, "why": why,
+           "policy_id": proc.record_policy(os.environ["FACTORY_HOME"], os.environ["FACTORY_PROJECT"])}
+    JOBS.mkdir(parents=True, exist_ok=True)
+    with (JOBS / "events.lock").open("w") as held:  # the lock factory/bin/job takes for the same file
+        proc.lock(held)
+        with (JOBS / "events.jsonl").open("a") as f:
+            f.write(json.dumps(row) + "\n")
+
+
+def trusted_logins(config):
+    """The operator (the login gh runs as) and the project's `trusted_logins`. Nobody when gh can't say who it is."""
+    res = gh("api", "user", "--jq", ".login")
+    logins = config.get("trusted_logins", [])
+    logins = [l for l in logins if isinstance(l, str)] if isinstance(logins, list) else []
+    return {res.stdout.strip() if res.returncode == 0 else "", *logins} - {""}
+
+
+def rerun(n, k, p, reruns):
+    """Re-run the PR's failed GitHub Actions runs, once per pushed commit. What was done, or None for nothing."""
+    if reruns.get(str(n)) == p["headRefOid"]:
+        return print(f"policy: PR #{n} rule {k} (rerun): CI was re-run once on this commit")
+    res = gh("pr", "checks", str(n), "--json", "name,bucket,link")  # gh exits non-zero when a check fails
+    try:
+        checks = json.loads(res.stdout)
+    except ValueError:
+        checks = None
+    if not isinstance(checks, list):
+        return print(f"policy: PR #{n} rule {k} (rerun): could not read its checks: {res.stderr.strip()}")
+    runs = sorted({m[1] for c in checks if c.get("bucket") == "fail" and (m := CI_LINK.search(c.get("link") or ""))})
+    if not runs:
+        return print(f"policy: PR #{n} rule {k} (rerun): no failed GitHub Actions run to re-run")
+    reruns[str(n)] = p["headRefOid"]  # recorded first: a re-run that fails half way is not tried again
+    said = []
+    for run_id in runs:
+        res = gh("run", "rerun", run_id, "--failed")
+        said.append(f"re-ran failed CI run {run_id}" if res.returncode == 0
+                    else f"could not re-run CI run {run_id}: {res.stderr.strip()}")
+    return "; ".join(said)
 
 
 def main(argv):
     if argv:
         sys.exit(__doc__.strip())
-    pr = json.loads(LAYOUT["config"].read_text()).get("pr")
+    config = json.loads(LAYOUT["config"].read_text())
+    pr = config.get("pr")
     problem = proc.pr_rules_problem(pr)
     if problem:
         print(problem)
         sys.exit(2)
     rules = (pr or {}).get("rules", [])
     res = gh("pr", "list", "--state", "open", "--limit", "500",
-             "--json", "number,headRefName,isDraft,isCrossRepository,labels,author")
+             "--json", "number,headRefName,headRefOid,isDraft,isCrossRepository,labels,author")
     if res.returncode != 0:
         print(f"policy: could not list open PRs: {res.stderr.strip()}")
-        return
-    branches = job_branches()
-    for p in json.loads(res.stdout):
+        return  # the stops recorded so far stay
+    prs, branches, trusted = json.loads(res.stdout), job_branches(), None
+    reruns, stopped, stops = read(RERUNS), read(STOPPED), {}
+    for p in prs:
         n = p["number"]
         # A fork can name its branch factory/<job-id>: only a same-repo branch of a real job counts.
         facts = {"draft": p["isDraft"], "factory": not p["isCrossRepository"] and p["headRefName"] in branches}
@@ -66,11 +138,40 @@ def main(argv):
             print(f"policy: PR #{n} no rule matched (notify)")
             continue
         k, rule = match
-        print(f"policy: PR #{n} rule {k} ({rule['then']}): {rule['why']}")
-        if rule["then"] == "label" and rule["label"] not in {label["name"] for label in p["labels"]}:
+        then = rule["then"]
+        print(f"policy: PR #{n} rule {k} ({then}): {rule['why']}")
+        if then == "label" and rule["label"] not in {label["name"] for label in p["labels"]}:
             edit = gh("pr", "edit", str(n), "--add-label", rule["label"])
             if edit.returncode != 0:
                 print(f"policy: PR #{n} could not add label {rule['label']}: {edit.stderr.strip()}")
+        elif then == "stop-line":
+            key = f"{proc.POLICY_STOP}{k}"
+            stops.setdefault(key, []).append(n)
+            print(f"policy: PR #{n} rule {k} (stop-line): line stopped")
+            if n not in stopped.get(key, []):
+                log(n, k, then, "done", rule["why"])
+        elif then in ("rerun", "round"):  # they change CI or code: only a trusted author's job PR
+            trusted = trusted_logins(config) if trusted is None else trusted
+            author = (p.get("author") or {}).get("login") or ""
+            refused = ("not a same-repo PR on a job's branch" if not facts["factory"] else
+                       None if author in trusted else f"author {author or '(unknown)'} is not the operator or in trusted_logins")
+            if refused:
+                print(f"policy: PR #{n} rule {k} ({then}) refused: {refused}")
+                log(n, k, then, "refused", refused)
+            elif then == "rerun":
+                done = rerun(n, k, p, reruns)
+                if done:
+                    print(f"policy: PR #{n} rule {k} (rerun): {done}")
+                    log(n, k, then, "done", done)
+            else:
+                res = subprocess.run([sys.executable, str(Path(__file__).with_name("job")), "policy-round",
+                                      branches[p["headRefName"]]], input=rule["why"], capture_output=True, text=True)
+                out = (res.stdout + res.stderr).strip()
+                print(f"policy: PR #{n} rule {k} (round): {out}")
+                if res.returncode != 0 or not out.endswith("nothing"):
+                    log(n, k, then, "done" if res.returncode == 0 else "failed", out)
+    write(RERUNS, {key: sha for key, sha in reruns.items() if int(key) in {p["number"] for p in prs}})
+    write(STOPPED, {**{key: v for key, v in stopped.items() if not key.startswith(proc.POLICY_STOP)}, **stops})
 
 
 if __name__ == "__main__":
