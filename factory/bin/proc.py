@@ -6,6 +6,8 @@
   runner()                how stages, checks and setup run: `runner` in <home>/config.json, "local" or "docker"
   containers(...)         a project's job container image, hosts, limits and test services, within the central block
   run_limits_problem(...) a project's budget, time or turn limit that is looser than the central one, named
+  profile_problem(...)    a project's schedule, tests or merge block that is invalid, named (RM-015)
+  unattended_merge(...)   whether an approved job may merge without a person: unattended_merge, tightened by merge.mode
   record_policy(...)      record a change to the central or project config.json as a policy revision; the policy id
   rollback_policy(...)    write an old policy revision back to its file, recorded as a new revision
   run_hosts(...)          docker mode: the names a run reaches on its private network, its test services and dev server
@@ -101,8 +103,10 @@ def pr_rules_problem(pr):
     if not isinstance(pr, dict):
         return "pr: give it as an object"
     for key in pr:
-        if key != "rules":
+        if key != "rules" and key not in PR_RESERVED:
             return f"pr: unknown key {key}"
+        if key in PR_RESERVED and (why := PR_RESERVED[key](pr[key])):
+            return f"pr.{key}: {why}"
     rules = pr.get("rules", [])
     if not isinstance(rules, list):
         return "pr: rules: give them as a list"
@@ -130,6 +134,82 @@ def pr_rules_problem(pr):
             if not isinstance(value, bool):
                 return f"pr rule {k}: if: {key} must be true or false"
     return None
+
+
+# RM-015 run profiles: the blocks a project's config.json may hold beside `pr`, each key with a check that gives why its
+# value is invalid, or None. Only merge.mode is wired (unattended_merge); the rest are validated and reserved, and each
+# allows only what the engine already does, so a profile can tighten a control and never loosen one.
+WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+CLOCK = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]")
+
+
+def _one_of(*allowed):
+    # Compared one by one, not hashed: a list or object value is named as invalid, not a crash.
+    return lambda v: None if any(v == a and type(v) is type(a) for a in allowed) else "use " + " or ".join(map(json.dumps, allowed))
+
+
+def _whole(low, high):
+    return lambda v: (None if isinstance(v, int) and not isinstance(v, bool) and low <= v <= high
+                      else f"give it as a whole number from {low} to {high}")
+
+
+def _windows(windows):
+    if not isinstance(windows, list):
+        return "give them as a list of windows"
+    for k, w in enumerate(windows):
+        if not (isinstance(w, dict) and set(w) == {"start_day", "start", "end_day", "end"}):
+            return f"[{k}]: give it as an object with exactly start_day, start, end_day and end"
+        for key in ("start_day", "end_day"):
+            if not (isinstance(w[key], str) and w[key] in WEEKDAYS):
+                return f"[{k}].{key}: use one of {', '.join(WEEKDAYS)}"
+        for key in ("start", "end"):
+            if not (isinstance(w[key], str) and CLOCK.fullmatch(w[key])):
+                return f"[{k}].{key}: give it as HH:MM, from 00:00 to 23:59"
+        if (w["start_day"], w["start"]) == (w["end_day"], w["end"]):
+            return f"[{k}]: it starts when it ends"
+    return None
+
+
+def _merge_mode(mode):
+    if mode == "full_auto":
+        return "full_auto is not built yet (RM-058, RM-059); use supervised or unattended"
+    return _one_of("supervised", "unattended")(mode)
+
+
+PROFILE = {
+    "schedule": {"windows": _windows},
+    "tests": {"profile": _one_of("full"), "flaky": _one_of("rerun-once-record-both")},
+    "merge": {"mode": _merge_mode, "ceiling": _one_of("LOW", "MEDIUM", "HIGH"), "daily_cap": _whole(0, 100)},
+}
+PR_RESERVED = {"draft": _one_of(True), "one_job_one_pr": _one_of(True), "max_open": _whole(1, 100)}  # beside pr.rules
+
+
+def profile_problem(project):
+    """Why the schedule, tests or merge block of a project's config.json is invalid, naming the setting, or None (a
+    missing block is valid). Onboarding, every run and the readiness checklist ask this; `pr` is pr_rules_problem's."""
+    for block, keys in PROFILE.items():
+        if block not in project:
+            continue
+        value = project[block]
+        if not isinstance(value, dict):
+            return f"{block}: give it as an object"
+        if unknown := sorted(set(value) - set(keys)):
+            return f"{block}.{unknown[0]}: unknown setting; {block} may set {', '.join(keys)}"
+        for key, check in keys.items():
+            if key in value and (why := check(value[key])):
+                return f"{block}.{key}" + ("" if why.startswith("[") else ": ") + why
+    return None
+
+
+def unattended_merge(config):
+    """Whether an approved job may merge without a person: only when unattended_merge is the JSON boolean true and a
+    merge block, if the project has one, sets mode "unattended" (a block without mode is supervised), and the run
+    profile is valid. The block only tightens: nothing in it lets a job merge that unattended_merge alone would not.
+    job and run both ask this."""
+    merge = config.get("merge")
+    if "merge" in config and not (isinstance(merge, dict) and merge.get("mode") == "unattended"):
+        return False
+    return config.get("unattended_merge") is True and profile_problem(config) is None
 
 
 def setup():
@@ -407,10 +487,10 @@ def run_limits_problem(central, project):
 
 def containers_problem(home, project, central=None):
     """Why a project's config.json is outside a central limit in <home>/config.json, a container limit or a run
-    limit (run_limits_problem), or None."""
+    limit (run_limits_problem), or has an invalid run profile (profile_problem), or None."""
     try:
         central = central_config(home) if central is None else central
-        return containers(central, project)[1] or run_limits_problem(central, project)
+        return containers(central, project)[1] or run_limits_problem(central, project) or profile_problem(project)
     except ValueError as e:
         return str(e)
 
@@ -755,19 +835,26 @@ def _kill_children_with_this_process():
     # The handle is never closed: it closes when this process ends, and the job's processes go with it.
 
 
-def lock(f):
-    """Block until this process holds an exclusive lock on the open file f."""
+def lock(f, wait=True):
+    """Take an exclusive lock on the open file f, blocking until it is free. With wait=False, return at once
+    whether it was taken. The OS lets go when the holder dies, so a dead process never keeps the lock."""
     if WINDOWS:
         import msvcrt
         while True:  # msvcrt's own blocking lock gives up after about 10 seconds
             try:
                 msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-                return
+                return True
             except OSError:
+                if not wait:
+                    return False
                 time.sleep(0.2)
     else:
         import fcntl
-        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            return True
+        except BlockingIOError:
+            return False
 
 
 def approval(action, target, shown):
