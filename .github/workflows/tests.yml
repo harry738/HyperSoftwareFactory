@@ -5,12 +5,123 @@ on:
   pull_request:
 permissions:
   contents: read
-# A new push to a PR cancels that PR's run still in progress. Runs on main are never cancelled.
+# A newer push to the same pull request cancels the older run.
+# On push, pull_request.number is unset, so || uses the commit sha
+# (the head_ref || run_id fallback in the concurrency docs). Each main
+# commit is its own group. cancel-in-progress is false on push, and the
+# default queue would still replace an older pending run in a shared
+# group, which is why main does not use github.ref.
 concurrency:
-  group: tests-${{ github.event_name == 'pull_request' && github.head_ref || github.sha }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  # Classifies a pull request diff. This workflow has no path filter: a
+  # workflow that does not run never reports the required checks, so they stay pending.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      docs_only: ${{ steps.detect.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@v5
+        if: github.event_name == 'pull_request'
+        with:
+          # The merge commit and the base commit both need to be present.
+          # Two-dot diff does not need the pull request head from a fork.
+          fetch-depth: 0
+      - name: Detect a docs-only pull request
+        id: detect
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          # Fail closed: only an explicit "docs" decision skips the suite.
+          # Anything else (empty diff, git error, a code path) runs it.
+          # The changes job still exits 0 so a classifier miss cannot paint
+          # the workflow red while the suite runs.
+          result=code
+          classify() {
+            local base tmp status path old docs_only count
+            base="${BASE_SHA}"
+            [[ "$base" =~ ^[0-9a-f]{40}$ ]] || return 1
+            git cat-file -e "${base}^{commit}" || return 1
+            git cat-file -e "${GITHUB_SHA}^{commit}" || return 1
+            tmp=$(mktemp)
+            # git diff without --exit-code exits 0 whether or not paths differ.
+            git diff --name-status -z "$base" "$GITHUB_SHA" > "$tmp" || return 1
+            docs_only=true
+            count=0
+            while IFS= read -r -d '' status; do
+              count=$((count + 1))
+              case "$status" in
+                R*|C*)
+                  IFS= read -r -d '' old || return 1
+                  IFS= read -r -d '' path || return 1
+                  is_docs "$old" || docs_only=false
+                  is_docs "$path" || docs_only=false
+                  echo "$status $old -> $path" >&2
+                  ;;
+                A|D|M|T|U|X|B)
+                  IFS= read -r -d '' path || return 1
+                  is_docs "$path" || docs_only=false
+                  echo "$status $path" >&2
+                  ;;
+                *)
+                  echo "unknown diff status: $status" >&2
+                  return 1
+                  ;;
+              esac
+            done < "$tmp"
+            rm -f "$tmp"
+            if [ "$count" -eq 0 ] || [ "$docs_only" != true ]; then
+              echo "not docs-only ($count paths)" >&2
+              result=code
+              return 0
+            fi
+            echo "docs-only ($count paths)" >&2
+            result=docs
+          }
+          # Docs-only means every changed path is non-code.
+          # Exceptions are files the suite reads:
+          #   reference/config.md          factory/test_config_doc.py
+          #   config/README.template.md    scripts/factory-onboard.py
+          #   .claude/agents/*.md          the engine loads these
+          # Brand/ is images, video and a zip. LICENSE text is not executed.
+          is_docs() {
+            case "$1" in
+              reference/config.md|config/README.template.md|.claude/agents/*)
+                return 1 ;;
+              docs/*|reference/*|Brand/*|*.md|LICENSE|*/LICENSE)
+                return 0 ;;
+              *)
+                return 1 ;;
+            esac
+          }
+          if classify; then
+            :
+          else
+            echo "detection failed; the suite will run" >&2
+            result=code
+          fi
+          if [ "$result" = docs ]; then
+            echo "docs_only=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Push runs the full suite
+        if: github.event_name != 'pull_request'
+        run: echo "Push to main. Both runners run the suite. docs_only stays unset."
+
   test:
+    needs: changes
+    # The matrix always runs, so all four test (<os>, <suite>) checks
+    # are created on every pull request. A docs-only diff skips the suite in
+    # the gate step, and the job succeeds.
+    # !cancelled() replaces the default success() check: a failed changes
+    # job still runs this matrix, and a cancelled workflow does not.
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -20,32 +131,35 @@ jobs:
         suite: [engine, others]
     runs-on: ${{ matrix.os }}
     name: test (${{ matrix.os }}, ${{ matrix.suite }})
+    # ponytail: a docs-only pull request skips the suite on both runners and the jobs still succeed. Limit: a path classified as docs is not executed, so reference/config.md, config/README.template.md and .claude/agents/ stay on the code side. A code pull request and every push to main run the full suite. Windows median is about 49 min and Ubuntu about 39, so the timeout stays 90.
     timeout-minutes: 90
     steps:
+      - name: Decide whether to run the suite
+        id: gate
+        shell: bash
+        env:
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          MATRIX_OS: ${{ matrix.os }}
+        run: |
+          set -euo pipefail
+          if [ "$DOCS_ONLY" = "true" ]; then
+            echo "Docs-only pull request: not running scripts/test.sh."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Running scripts/test.sh on ${MATRIX_OS}."
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
+        if: steps.gate.outputs.skip != 'true'
       - uses: actions/setup-python@v6
+        if: steps.gate.outputs.skip != 'true'
         with:
           python-version: "3.x"
           cache: pip
-      # On a PR, a change to docs or only the dashboard runs only the tests that cover it (scripts/ci-scope.sh).
-      - name: scope
-        id: scope
-        shell: bash
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          if [[ -n $BASE ]]; then scope=$(git diff --name-only "$BASE"...HEAD | bash scripts/ci-scope.sh); else scope=full; fi
-          case $scope/${{ matrix.suite }} in
-            full/*) suite=${{ matrix.suite }} ;;
-            */engine) suite=none ;;
-            *) suite=$scope ;;
-          esac
-          echo "scope $scope: suite $suite"
-          echo "suite=$suite" >> "$GITHUB_OUTPUT"
-      - if: steps.scope.outputs.suite != 'none'
+      - name: Install dependencies
+        if: steps.gate.outputs.skip != 'true'
         run: pip install -r requirements.txt
-      - if: steps.scope.outputs.suite != 'none'
-        run: bash scripts/test.sh ${{ steps.scope.outputs.suite }}
+      - name: Test
+        if: steps.gate.outputs.skip != 'true'
+        run: bash scripts/test.sh ${{ matrix.suite }}
         shell: bash

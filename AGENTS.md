@@ -20,11 +20,12 @@ pip install -r requirements.txt
 bash scripts/test.sh
 ```
 
-`scripts/test.sh` runs every `test_*.py` under `scripts/` and `factory/` and stops at the first failure. `scripts/test.sh engine` runs only `factory/test_run.py`, and `scripts/test.sh others` runs the rest; CI runs those two side by side on each OS. On a PR, CI narrows the run with `scripts/ci-scope.sh`: a change to Markdown only (outside `.claude/` and `reference/config.md`) runs `scripts/test.sh docs`, and a change to only the dashboard and its tests runs `scripts/test.sh dashboard`. A new push to a PR cancels that PR's earlier run. It needs Python 3, git and bash, and `lsof` on Linux. It needs no GitHub access and makes no model calls.
+`scripts/test.sh` runs every `test_*.py` under `scripts/` and `factory/` and stops at the first failure. `scripts/test.sh engine` runs only `factory/test_run.py`, and `scripts/test.sh others` runs the rest; CI runs those two side by side on each OS. It needs Python 3, git and bash, and `lsof` on Linux. It needs no GitHub access and makes no model calls.
 
 - Tests are plain Python scripts: `test_*` functions with bare `assert`, run from `__main__`. There is no test framework.
 - `factory/test_run.py` runs the central layout end to end, with stand-ins for `gh` and `claude`.
 - `factory/test_factory.py` covers the Windows patches and runs only on Windows; `scripts/test.sh` skips it elsewhere.
+- A pull request runs that suite on Ubuntu and Windows, and skips it on both when the diff is docs-only. A push to `main` always runs both.
 
 The only page is the dashboard: `cd factory && python -m http.server`, then open `/dashboard.html`. Its user is the operator.
 
@@ -50,3 +51,24 @@ The only page is the dashboard: `cd factory && python -m http.server`, then open
 ## Public repo
 
 This repo is public. Nothing in it names a real project, a private repo or a local path: not code, tests, docs, examples or commit messages. Those live in the private factory home (`$FACTORY_HOME`), with each project's `checks.sh`, `setup.sh` and path rules. Secrets are in neither. Examples use placeholders such as `your-org/project-alpha`.
+
+## Code Review Rules
+
+Codex follows this section ([Review GitHub pull requests with Codex](https://learn.chatgpt.com/docs/third-party/github)). CodeRabbit reads this file too. The same list is in [`.coderabbit.yaml`](.coderabbit.yaml). Both review the full diff.
+
+- Fail-closed gates.
+- Races, concurrency, and locking.
+- CI status, cancellation, rerun, and pagination edge cases.
+- Evidence bound to the head SHA.
+- Security.
+- Docs drifting from behaviour.
+- Tests proving fail-then-pass.
+- Pure style and README wording are low priority. Mark them as such. They stay in scope.
+
+## Build Rules for Operator Agents
+
+These rules bind a coding agent that changes this repo in its own session (Claude Code, Cursor, Codex). A factory job agent keeps following [.claude/agents/builder.md](.claude/agents/builder.md).
+
+1. **Spec gate** (principle 2, spec before build). Start the build, and open its pull request, from an approved issue or a roadmap row (an RM number, or RM-TBD) that already existed before this session's first commit. Link that issue or row in the pull request body. RM-TBD means a row that already existed and has no number yet. Writing it in the pull request does not create the row.
+2. **Pre-push self-check** (principle 3, fail-then-pass evidence). Before every push and every pull request update, run `bash scripts/test.sh`, the command CI runs. Paste that command and its result on the pull request. When the run covered one operating system, name it and why the other was not run.
+3. **Size cap.** Keep one job to about 5 files or about 150 changed lines. Split a larger change into stacked pull requests, and keep each pull request in the stack inside that cap. Make each commit one concern: a feature, a fixture, docs, or a review fix.

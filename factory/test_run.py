@@ -2657,31 +2657,31 @@ def test_the_spec_contract_reads_ids_from_the_issue_order():
 
 
 def test_a_spec_that_drops_a_criterion_is_sent_back_once_and_reviewers_answer_per_id():
-    gh_state(lambda s: s["issues"][65].update(body=ACCEPTANCE_ISSUE))
-    label(66)
+    gh_state(lambda s: s["issues"][45].update(body=ACCEPTANCE_ISSUE))
+    label(46)
     res = factory("run", "demo", FAKE_SPEC_AC="1. AC-1: feature.txt exists. Check: test -f feature.txt",
                   FAKE_SPEC_FIXED="1. AC-1: feature.txt exists\n2. AC-2: It holds the issue number, and the round.\n3. AC-3: extra")
     assert res.returncode == 0, res.stdout + res.stderr
     assert "the spec contract refused spec.md: AC-2 must carry" in res.stdout, res.stdout
-    assert stages_run(66)[:4] == ["intake", "spec-writer", "spec-writer", "builder"], stages_run(66)
+    assert stages_run(46)[:4] == ["intake", "spec-writer", "spec-writer", "builder"], stages_run(46)
     again = [c["args"] for c in calls() if c["agent"] == "spec-writer"][-1]
     assert again[again.index("--resume") + 1] == "s-spec-writer" and "AC-2" in again[again.index("-p") + 1], again
-    j = job_for_issue(66)
+    j = job_for_issue(46)
     assert j["stage"] == "needs-human" and "stopped_in" not in j, j
-    rows = [e for e in events(66) if e.get("type") == "acceptance"]
+    rows = [e for e in events(46) if e.get("type") == "acceptance"]
     assert [(r["reviewer"], r["round"], r["verdicts"], r["missing"]) for r in rows] == \
         [("code", 1, {"AC-1": "PASS"}, ["AC-2", "AC-3"])], rows
 
 
 def test_a_spec_that_still_drops_a_criterion_goes_to_a_person():
-    gh_state(lambda s: s["issues"][66].update(body=ACCEPTANCE_ISSUE))
-    label(67)
+    gh_state(lambda s: s["issues"][46].update(body=ACCEPTANCE_ISSUE))
+    label(47)
     res = factory("run", "demo", FAKE_SPEC_AC="1. AC-1: feature.txt exists")
     assert res.returncode == 0, res.stdout + res.stderr
-    j = job_for_issue(67)
+    j = job_for_issue(47)
     assert j["stage"] == "needs-human" and j["stopped_in"] == "spec", j
-    assert stages_run(67) == ["intake", "spec-writer", "spec-writer"], stages_run(67)
-    said = gh_state()["issues"][66]["comments"][-1]
+    assert stages_run(47) == ["intake", "spec-writer", "spec-writer"], stages_run(47)
+    said = gh_state()["issues"][46]["comments"][-1]
     assert "drops acceptance criteria" in said and "and the round" in said, said
 
 if __name__ == "__main__":
