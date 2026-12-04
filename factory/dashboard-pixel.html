@@ -963,8 +963,9 @@ function spendHtml(c, spend) {
 function quotaRows(q) {
   if (!q) return [['quota', '<span class="note">no reading yet</span>']]
   if (q.blind) return [['quota', 'quota gate blind: a stage made model calls and no reading arrived']]
-  return ['5h', '7d'].filter((w) => q[w] && typeof q[w].utilization === 'number').map((w) =>
+  const rows = ['5h', '7d'].filter((w) => q[w] && typeof q[w].utilization === 'number').map((w) =>
     [`quota ${w}`, `${(q[w].utilization * 100).toFixed(0)}% used, resets ${esc(q[w].reset_at ?? 'unknown')}`])
+  return rows.length ? rows : [['quota', 'quota: no reading yet']]
 }
 
 function mcpHtml(mcp) {
