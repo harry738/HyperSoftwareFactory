@@ -5,6 +5,15 @@ on:
   pull_request:
 permissions:
   contents: read
+# A newer push to the same pull request cancels the older run.
+# On push, pull_request.number is unset, so || uses the commit sha
+# (the head_ref || run_id fallback in the concurrency docs). Each main
+# commit is its own group. cancel-in-progress is false on push, and the
+# default queue would still replace an older pending run in a shared
+# group, which is why main does not use github.ref.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   # Classifies a pull request diff. This workflow has no path filter: a
   # workflow that does not run never reports the required checks, so they stay pending.
@@ -107,9 +116,11 @@ jobs:
 
   test:
     needs: changes
-    # Evaluated before strategy.matrix, so this cannot read matrix.os.
-    # !cancelled() replaces the default success() check: a failed or skipped
-    # changes job still runs this matrix, and a cancelled workflow does not.
+    # The matrix always runs, so test (ubuntu-latest) and test (windows-latest)
+    # are created on every pull request. A docs-only diff skips the suite in
+    # the gate step, and the job succeeds.
+    # !cancelled() replaces the default success() check: a failed changes
+    # job still runs this matrix, and a cancelled workflow does not.
     if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
@@ -117,7 +128,7 @@ jobs:
         # factory/test_factory.py runs only on Windows; the engine's target is Linux.
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    # ponytail: pull requests skip Windows (median about 49 min; Ubuntu about 39) and docs-only pull requests skip both. Limit: factory/test_factory.py runs only on Windows, so a Windows-only break is caught on push to main, not on the pull request. The 90 minute timeout stays for that main run.
+    # ponytail: a docs-only pull request skips the suite on both runners and the jobs still succeed. Limit: a path classified as docs is not executed, so reference/config.md, config/README.template.md and .claude/agents/ stay on the code side. A code pull request and every push to main run the full suite. Windows median is about 49 min and Ubuntu about 39, so the timeout stays 90.
     timeout-minutes: 90
     steps:
       - name: Decide whether to run the suite
@@ -125,15 +136,11 @@ jobs:
         shell: bash
         env:
           DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
-          EVENT_NAME: ${{ github.event_name }}
           MATRIX_OS: ${{ matrix.os }}
         run: |
           set -euo pipefail
           if [ "$DOCS_ONLY" = "true" ]; then
             echo "Docs-only pull request: not running scripts/test.sh."
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          elif [ "$EVENT_NAME" = "pull_request" ] && [ "$MATRIX_OS" = "windows-latest" ]; then
-            echo "Pull request: not running the Windows suite. It runs on push to main."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "Running scripts/test.sh on ${MATRIX_OS}."
