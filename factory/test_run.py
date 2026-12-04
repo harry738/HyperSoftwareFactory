@@ -368,6 +368,19 @@ def label(n, *more):
     gh_state(lambda s: s["issues"][n - 1].update(labels=["factory", *more]))
 
 
+def free_issue(n):
+    """Issue n is still open and has no job. This file shares one queue, and `job queue`
+    lists an issue that already has a merged job as skip, so a later test that reuses it
+    exits 0 without starting it. RM-010 needs the run to start: a dropped criterion is
+    sent back to the spec writer once, then the job goes to a person."""
+    issue = gh_state()["issues"][n - 1]
+    assert issue["number"] == n and issue["state"] == "OPEN", issue
+    if JOBS.exists():
+        for path in JOBS.glob("*/job.json"):
+            job = json.loads(path.read_text())
+            assert job.get("issue") != n, (n, job["id"], job.get("stage"))
+
+
 def stages_run(n):
     """The agents that ran for issue n, in order."""
     return [c["agent"] for c in calls() if f"Issue: #{n}." in c["args"][c["args"].index("-p") + 1]]
@@ -2657,31 +2670,38 @@ def test_the_spec_contract_reads_ids_from_the_issue_order():
 
 
 def test_a_spec_that_drops_a_criterion_is_sent_back_once_and_reviewers_answer_per_id():
-    gh_state(lambda s: s["issues"][65].update(body=ACCEPTANCE_ISSUE))
-    label(66)
+    # Issues 66 and 67 are already merged by the red-base tests above. RM-010 still
+    # requires this run to start the issue: the spec writer is sent back once, and the
+    # code reviewer answers each AC id.
+    n = 25
+    free_issue(n)
+    gh_state(lambda s: s["issues"][n - 1].update(body=ACCEPTANCE_ISSUE))
+    label(n)
     res = factory("run", "demo", FAKE_SPEC_AC="1. AC-1: feature.txt exists. Check: test -f feature.txt",
                   FAKE_SPEC_FIXED="1. AC-1: feature.txt exists\n2. AC-2: It holds the issue number, and the round.\n3. AC-3: extra")
     assert res.returncode == 0, res.stdout + res.stderr
     assert "the spec contract refused spec.md: AC-2 must carry" in res.stdout, res.stdout
-    assert stages_run(66)[:4] == ["intake", "spec-writer", "spec-writer", "builder"], stages_run(66)
+    assert stages_run(n)[:4] == ["intake", "spec-writer", "spec-writer", "builder"], stages_run(n)
     again = [c["args"] for c in calls() if c["agent"] == "spec-writer"][-1]
     assert again[again.index("--resume") + 1] == "s-spec-writer" and "AC-2" in again[again.index("-p") + 1], again
-    j = job_for_issue(66)
+    j = job_for_issue(n)
     assert j["stage"] == "needs-human" and "stopped_in" not in j, j
-    rows = [e for e in events(66) if e.get("type") == "acceptance"]
+    rows = [e for e in events(n) if e.get("type") == "acceptance"]
     assert [(r["reviewer"], r["round"], r["verdicts"], r["missing"]) for r in rows] == \
         [("code", 1, {"AC-1": "PASS"}, ["AC-2", "AC-3"])], rows
 
 
 def test_a_spec_that_still_drops_a_criterion_goes_to_a_person():
-    gh_state(lambda s: s["issues"][66].update(body=ACCEPTANCE_ISSUE))
-    label(67)
+    n = 26
+    free_issue(n)
+    gh_state(lambda s: s["issues"][n - 1].update(body=ACCEPTANCE_ISSUE))
+    label(n)
     res = factory("run", "demo", FAKE_SPEC_AC="1. AC-1: feature.txt exists")
     assert res.returncode == 0, res.stdout + res.stderr
-    j = job_for_issue(67)
+    j = job_for_issue(n)
     assert j["stage"] == "needs-human" and j["stopped_in"] == "spec", j
-    assert stages_run(67) == ["intake", "spec-writer", "spec-writer"], stages_run(67)
-    said = gh_state()["issues"][66]["comments"][-1]
+    assert stages_run(n) == ["intake", "spec-writer", "spec-writer"], stages_run(n)
+    said = gh_state()["issues"][n - 1]["comments"][-1]
     assert "drops acceptance criteria" in said and "and the round" in said, said
 
 if __name__ == "__main__":
