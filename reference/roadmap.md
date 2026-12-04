@@ -100,7 +100,7 @@ It reads only `roadmap.json`: it runs no `gh` and no `git` and writes nothing.
 | Exit | Output |
 |---|---|
 | 0 | `ok: <path>` |
-| 1 | The file is missing or is not readable JSON: one line with its path. A key twice in one object, `NaN` or `Infinity`, or nesting deeper than Python can parse counts as not readable |
+| 1 | The file is missing or is not readable JSON: one line with its path. A key twice in one object, `NaN` or `Infinity`, or lists and objects nested more than 100 levels deep counts as not readable |
 | 1 | The file breaks the format: one line per problem, every problem in one run, the top level first and then the items in file order |
 
 A top-level problem is `<field>: <what is wrong>`. An item problem is `<item id>: <field>: <what is wrong>`; an item without a usable `id` is named `items[<index>]`, counting from 0. For example:
