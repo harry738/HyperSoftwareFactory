@@ -32,7 +32,7 @@ Whether an approved job may merge without a person. It allows that only when it 
 
 ### `flaky_policy`
 
-What the gate does with a flake: a `checks.sh` run that fails, then passes when the gate runs it once more on the same commit. `"pass"` passes the gate; `"fail"` or any other value fails it. Either way `checks.md` says `FLAKY: yes` and the flake is a row in the project's `flakes.jsonl`. A missing key means `"fail"`. Default: `"fail"`. Read by `factory/bin/gate`.
+What the gate does with a flake: a `checks.sh` run that fails, then passes when the gate runs it once more on the same commit. `"pass"` passes the gate; `"fail"` or any other value fails it. Either way `checks.md` says `FLAKY: yes` and the flake is a row in the project's `flakes.jsonl`. A missing key means `"fail"`. Default: `"fail"`. Read by `factory/bin/gate`. When `flakes.jsonl` reaches 3 flakes, `factory/bin/job` files one issue, without the queue label, naming `checks.sh` and its flake history; `flaky-checks-issue` in the jobs folder records it, so it is never filed twice.
 
 ### `job_budget_usd`
 

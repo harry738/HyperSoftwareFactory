@@ -1085,6 +1085,33 @@ def test_a_flake_passes_the_gate_when_the_project_allows_it():
     assert j["stage"] == "needs-human" and j["round"] == 1, j
 
 
+def test_a_third_flake_files_one_follow_up_issue_and_never_another():
+    log = JOBS / "flakes.jsonl"
+    rows = log.read_text().splitlines() if log.exists() else []
+    title = "Flaky checks: checks.sh flaked 3 times"
+    assert not any(i["title"].startswith("Flaky checks:") for i in gh_state()["issues"]), "filed before the third flake"
+    padding = [json.dumps({"day": "2026-01-01", "job": f"00{k}-earlier", "round": 1, "commit": "a" * 40, "merge": False})
+               for k in range(2 - len(rows))]
+    log.write_text("".join(r + "\n" for r in padding + rows))  # two flakes before this run, whatever ran earlier
+    j, _, flakes = run_with_checks_that_fail_once(30, flaky_policy="pass")
+    assert len(flakes) == 1, flakes
+    filed = [i for i in gh_state()["issues"] if i["title"].startswith("Flaky checks:")]
+    assert [i["title"] for i in filed] == [title] and filed[0]["labels"] == [], filed  # one, not queued
+    body = filed[0]["body"]
+    assert j["id"] in body and flakes[0]["commit"][:7] in body and "| gate |" in body and "@" not in body, body
+    assert (JOBS / "flaky-checks-issue").read_text().strip().endswith(f"/{filed[0]['number']}")
+    log.write_text(log.read_text() + log.read_text().splitlines()[-1] + "\n")  # a fourth flake
+    code = ("import importlib.machinery as m, importlib.util as u, sys\n"
+            "loader = m.SourceFileLoader('job', sys.argv[1])\n"
+            "job = u.module_from_spec(u.spec_from_loader('job', loader))\n"
+            "loader.exec_module(job)\n"
+            "job.file_flake_issue(); job.file_flake_issue()\n")
+    res = subprocess.run([sys.executable, "-c", code, str(BIN / "job")], env=env(FACTORY_PROJECT="demo", PYTHONPATH=str(BIN)),
+                         capture_output=True, text=True)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert sum(i["title"].startswith("Flaky checks:") for i in gh_state()["issues"]) == 1, "the flake issue was filed twice"
+
+
 def test_readiness_says_when_the_claude_cli_is_signed_out():
     out = factory("onboard", (TMP / "origin.git").as_posix(), "--name", "demo", FAKE_LOGGED_OUT="1").stdout
     assert "NO   Claude Code signed in: run claude auth login" in out, out
