@@ -653,7 +653,9 @@ def test_the_gate_runs_the_checks_with_the_build_cache_off():
 
 
 def test_the_daily_budget_pauses_the_run_and_the_job_waits():
-    spent = sum(json.loads(r)["cost_usd"] for f in JOBS.glob("*/usage.jsonl") for r in f.read_text().splitlines())
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")  # the engine counts only today's (UTC) rows
+    spent = sum(r["cost_usd"] for f in JOBS.glob("*/usage.jsonl") for r in map(json.loads, f.read_text().splitlines())
+                if r.get("day") == day)
     config(daily_budget_usd=round(spent + 0.02, 2))  # room for two more stages today
     label(10)
     res = factory("run", "demo")
