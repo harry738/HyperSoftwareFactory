@@ -53,11 +53,15 @@ if a[:2] == ["api", "user"]:
     out("operator")
 elif a[0] == "api" and "/actions/jobs/" in a[1]:
     ran = not a[1].endswith("/901")  # job 901 is the one GitHub never started
-    out({"conclusion": "failure", "steps": [{"name": "test"}] if ran else [], "runner_name": "runner-1" if ran else ""})
+    step = {"902": "cancelled", "903": "cancelled"}.get(a[1].rsplit("/", 1)[1], "failure")  # 902 timed out, 903 lost its runner
+    out({"conclusion": "timed_out" if a[1].endswith("/902") else "failure",
+         "steps": [{"name": "test", "conclusion": step}] if ran else [], "runner_name": "runner-1" if ran else ""})
 elif a[:2] == ["run", "rerun"]:
-    if not os.environ.get("FAKE_CHECKS"):  # the account is fixed: the re-run passes
+    s.setdefault("reruns", []).extend(p["number"] for p in s["prs"]  # the PRs whose checks this run holds
+                                      if any("/runs/%s/" % a[2] in (c.get("link") or "") for c in p.get("checks") or []))
+    if not os.environ.get("FAKE_CHECKS") or os.environ.get("FAKE_RERUN_PASSES"):  # the account is fixed: the re-run passes
         for p in s["prs"]:
-            p["checks"] = []
+            p["checks"], p["rerun"] = [], True
 elif a[:2] == ["pr", "merge"]:
     pr()["merge_args"] = a[3:]
     if os.environ.get("FAKE_MERGE_BASE"):  # does what GitHub would merge contain the newest main?
@@ -113,7 +117,7 @@ elif a[:2] == ["pr", "view"]:
          "mergeable": os.environ.get("FAKE_MERGEABLE") or p.get("mergeable", "MERGEABLE"),
          "headRefOid": p.get("headRefOid", "sha0")})
 elif a[:2] == ["pr", "checks"]:
-    if os.environ.get("FAKE_CHECKS"):  # they stay on the PR until a re-run, as on GitHub
+    if os.environ.get("FAKE_CHECKS") and not (os.environ.get("FAKE_RERUN_PASSES") and pr().get("rerun")):  # they stay on the PR until a re-run, as on GitHub
         pr()["checks"] = json.loads(os.environ["FAKE_CHECKS"])
         path.write_text(json.dumps(s, indent=1))
     if "--watch" in a:  # the CI wait: the base and the labels can change while it lasts
@@ -717,6 +721,7 @@ def test_an_unattended_merge_stops_the_run_when_ci_never_starts():
     j = job(14)
     assert j["stage"] == "needs-human" and j["stopped_in"] == "merging", j  # `job retry` merges it once CI runs
     assert "billing or quota" in gh_state()["prs"][-1]["comments"][-1]["body"]
+    assert events(14)[-1]["ci_class"] == "billing", events(14)[-1]
     assert not list(JOBS.glob("015-*")), "the run must stop, not start the next job"
     # The account is fixed: retry re-runs the jobs GitHub never started, and merges.
     gh_state(lambda s: s["issues"][14].update(labels=[]))
@@ -1547,6 +1552,49 @@ def test_a_human_merge_label_added_during_the_ci_wait_stops_the_merge():
     assert j["always_stop"] == ["the issue is labelled `human-merge`"], j
     assert "human-merge" in pr["comments"][-1]["body"], pr["comments"][-1]
     assert events(62)[-1]["to"] == "needs-human" and events(62)[-1]["always_stop"], events(62)[-1]
+
+
+def failing(job_id, name="e2e"):
+    """One failed GitHub Actions check: job 901 never started, 902 timed out, 903 lost its runner, others failed a step."""
+    return json.dumps([{"name": name, "bucket": "fail", "link": f"https://example.test/o/r/actions/runs/{job_id}/job/{job_id}"}])
+
+
+def reruns(pr):
+    return gh_state().get("reruns", []).count(pr)
+
+
+def left_merging(n):
+    """The event row of issue n's job leaving merging: the stage change the CI failure caused."""
+    return next(e for e in reversed(events(n)) if e["from"] == "merging")
+
+
+def test_ci_that_lost_its_runner_is_rerun_once_and_merges():
+    j, pr = run_with_a_ci_wait(57, FAKE_CHECKS=failing(903), FAKE_RERUN_PASSES="1")
+    assert j["stage"] == "merged" and reruns(j["pr"]) == 1, (j, gh_state().get("reruns"))
+    assert events(57)[-1]["to"] == "merged" and events(57)[-1]["ci_class"] == "transient", events(57)[-1]
+
+
+def test_ci_that_times_out_twice_goes_to_a_person_after_one_rerun():
+    j, pr = run_with_a_ci_wait(58, FAKE_CHECKS=failing(902))
+    assert j["stage"] == "needs-human" and "stopped_in" not in j and reruns(j["pr"]) == 1, (j, gh_state().get("reruns"))
+    assert pr["state"] != "MERGED" and "after one re-run" in pr["comments"][-1]["body"], pr["comments"][-1]
+    assert left_merging(58)["ci_class"] == "transient", events(58)
+    rounds = lambda: (job_for_issue(58)["round"], len(list((JOBS / j["id"]).glob("feedback-*.md"))))
+    before = rounds()
+    job_cmd("pr-feedback", j["id"])  # the same commit: no second re-run, no round from here either
+    assert reruns(j["pr"]) == 1, gh_state().get("reruns")
+    # A new commit whose CI times out is re-run once, with no build round.
+    gh_state(lambda s: next(p for p in s["prs"] if p["number"] == j["pr"]).update(headRefOid="sha58"))
+    said = job_cmd("pr-feedback", j["id"])
+    assert "re-ran it once" in said and reruns(j["pr"]) == 2, (said, gh_state().get("reruns"))
+    assert rounds() == before and job_for_issue(58)["stage"] == "needs-human", job_for_issue(58)
+
+
+def test_ci_that_fails_a_test_is_not_rerun():
+    j, pr = run_with_a_ci_wait(59, FAKE_CHECKS=failing(904))
+    assert j["stage"] == "needs-human" and reruns(j["pr"]) == 0, (j, gh_state().get("reruns"))
+    assert "CI didn't pass" in pr["comments"][-1]["body"], pr["comments"][-1]
+    assert left_merging(59)["ci_class"] == "code", events(59)
 
 
 def setup_cmd(*args, answers=None, **extra):

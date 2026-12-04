@@ -161,13 +161,14 @@ def load(job_id):
 
 
 def save(job):
+    ci_class = job.pop("ci_class", None)  # why CI failed, logged on the stage change it caused and not kept
     path = job_dir(job["id"]) / "job.json"
     before = json.loads(path.read_text()) if path.exists() else {}
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(job, indent=2) + "\n")
     tmp.replace(path)
     if (before.get("stage"), before.get("round")) != (job["stage"], job["round"]):
-        log_event(job, before.get("stage"))
+        log_event(job, before.get("stage"), ci_class)
 
 
 _policy = None
@@ -181,7 +182,7 @@ def current_policy():
     return _policy
 
 
-def log_event(job, old):
+def log_event(job, old, ci_class=None):
     """One row per stage change, appended and never rewritten: what the weekly report reads."""
     start = datetime.fromisoformat(job["started"].replace("Z", "+00:00")) if job.get("started") else None
     row = {"at": now(), "job": job["id"], "issue": job.get("issue"), "from": old, "to": job["stage"],
@@ -190,7 +191,7 @@ def log_event(job, old):
            "risk": job.get("risk") or (job.get("intake") or {}).get("risk"), "always_stop": job.get("always_stop"),
            "gate": job.get("gate"), "reviews": job.get("reviews"),
            "pr": job.get("pr"), "decision": first_line(job_dir(job["id"]) / "decision.md"),
-           "stopped_in": job.get("stopped_in"),
+           "stopped_in": job.get("stopped_in"), "ci_class": ci_class,
            "policy_id": current_policy()}  # matches the central and project config snapshot this process decided with
     # Two `job` processes (a run, and a person's command) can log at once; append isn't atomic on Windows.
     with (JOBS / "events.lock").open("w") as held:
@@ -1233,20 +1234,70 @@ def wait_for_ci(job, settle=None):
     time.sleep(settle)  # let GitHub register the checks for the commit just pushed
     stale = pr_checks(job)
     if never_started(stale):  # GitHub never retries these itself, and an unchanged commit starts nothing new
-        for run_id in sorted({CI_LINK.search(c["link"])[1] for c in stale if c["bucket"] == "fail"}):
-            run([*GH, "run", "rerun", run_id, "--failed"], check=False)
+        rerun([c for c in stale if c["bucket"] == "fail"])
         time.sleep(settle)
-    res = run([*GH, "pr", "checks", str(job["pr"]), "--watch", "--fail-fast", "--interval", "20"], check=False)
-    out = (res.stdout + res.stderr).strip()
-    if "no checks reported" in out:
-        return None
-    checks = pr_checks(job)
-    if res.returncode == 0:
-        cancelled = [c["name"] for c in checks if c["bucket"] == "cancel"]  # `gh` exits 0 for these
-        return f"CI was cancelled on PR #{job['pr']}: {', '.join(cancelled)}" if cancelled else None
-    if never_started(checks):
+    while True:
+        res = run([*GH, "pr", "checks", str(job["pr"]), "--watch", "--fail-fast", "--interval", "20"], check=False)
+        out = (res.stdout + res.stderr).strip()
+        if "no checks reported" in out:
+            return None
+        checks = pr_checks(job)
+        if res.returncode == 0 and not any(c["bucket"] == "cancel" for c in checks):  # `gh` exits 0 for cancels too
+            return None
+        job["ci_class"] = ci_class(checks) or "code"
+        if job["ci_class"] != "transient" or not rerun_once(job, checks):
+            break
+        time.sleep(settle)
+    if job["ci_class"] == "billing":
         return CI_NOT_STARTED
+    if job["ci_class"] == "transient":
+        return (f"CI failed again on PR #{job['pr']} after one re-run, for a reason outside the change (a lost runner, "
+                f"a time-out or a cancel): {', '.join(c['name'] for c in failed_checks(checks))}")
     return f"CI didn't pass on PR #{job['pr']}:\n\n```\n{out[-3000:]}\n```"
+
+
+def ci_class(checks):
+    """Why CI failed: `billing` when GitHub never ran the failed jobs (the account's billing or quota), `transient`
+    when every failed or cancelled GitHub Actions job lost its runner, timed out or was cancelled, else `code`.
+    None when nothing failed."""
+    failed = failed_checks(checks)
+    if not failed:
+        return None
+    if never_started(checks):
+        return "billing"
+    return "transient" if all(not_the_change(c) for c in failed) else "code"
+
+
+def failed_checks(checks):
+    return [c for c in checks if c["bucket"] in {"fail", "cancel"}]
+
+
+def not_the_change(check):
+    """A GitHub Actions job that was cancelled or timed out, or that ended in failure with no step failing
+    (its runner was lost or shut down). Only these can be re-run."""
+    if not CI_LINK.search(check.get("link") or ""):
+        return False
+    if check["bucket"] == "cancel":
+        return True
+    ran = actions_job(check["link"])
+    return bool(ran) and (ran.get("conclusion") in {"timed_out", "cancelled"} or (
+        ran.get("conclusion") == "failure" and bool(ran.get("runner_name"))
+        and not any(s.get("conclusion") == "failure" for s in ran.get("steps") or [])))
+
+
+def rerun_once(job, checks, sha=None):
+    """Re-run the failed GitHub Actions jobs, once per commit of the PR. False when this commit had its re-run."""
+    sha = sha or gh_json("pr", "view", str(job["pr"]), "--json", "headRefOid").get("headRefOid")
+    if job.get("ci_rerun_sha") == sha:
+        return False
+    job["ci_rerun_sha"] = sha
+    rerun(failed_checks(checks))
+    return True
+
+
+def rerun(checks):
+    for run_id in sorted({found[1] for c in checks if (found := CI_LINK.search(c.get("link") or ""))}):
+        run([*GH, "run", "rerun", run_id, "--failed"], check=False)
 
 
 # `run` ends the run when it sees "CI never started": nothing else should try to merge.
@@ -1355,17 +1406,23 @@ def never_started(checks):
 
 def job_never_ran(link):
     """A job that never started has no steps and no runner, though it still has a start, an end
-    and a few seconds' duration. Read through the Actions API: a fine-grained token cannot
-    read check-run annotations."""
+    and a few seconds' duration."""
+    ran = actions_job(link)
+    return bool(ran) and ran.get("conclusion") == "failure" and not ran.get("steps") and not ran.get("runner_name")
+
+
+def actions_job(link):
+    """The GitHub Actions job behind a check's link, or None. Read through the Actions API: a fine-grained
+    token cannot read check-run annotations."""
     found = CI_LINK.search(link)
     if not found:
-        return False
+        return None
     res = run([*GH, "api", f"repos/{{owner}}/{{repo}}/actions/jobs/{found[2]}"], check=False)
     ran = json_or_none(res.stdout)
     if res.returncode != 0 or not isinstance(ran, dict):
         print(f"could not read CI job {found[2]} (does the token have Actions: read?)", file=sys.stderr)
-        return False
-    return ran.get("conclusion") == "failure" and not ran.get("steps") and not ran.get("runner_name")
+        return None
+    return ran
 
 
 class HeadMoved(Refused):
@@ -1479,7 +1536,9 @@ def cmd_pr_feedback(job):
     """A waiting job's PR may carry its next round. A person asks for one with a comment or
     review that starts with `/factory`, or a changes-requested review; a failed CI check asks
     for one too, inside the round budget and once per pushed commit, unless the check fails on
-    STOP_LINE_AT or more open PRs: that stops the line, and no round starts for it. Prints `nothing` otherwise."""
+    STOP_LINE_AT or more open PRs: that stops the line, and no round starts for it. A check that GitHub never
+    started, or that lost its runner, timed out or was cancelled, starts no round: the second kind is re-run once
+    per commit. Prints `nothing` otherwise."""
     if job["stage"] != "needs-human" or not job["pr"] or job.get("stopped_in") in {"intake", "spec"}:
         return print(f"{job['id']}: nothing")
     trusted, since = {operator(), *CONFIG.get("trusted_logins", [])}, job["ended"]
@@ -1499,8 +1558,15 @@ def cmd_pr_feedback(job):
     if job["round"] < job["round_limit"] and job.get("ci_feedback_sha") != pr["headRefOid"]:
         checks = pr_checks(job)
         failed = [c for c in checks if c["bucket"] == "fail"]
-        if never_started(checks):  # not the change's fault, so no build round
+        kind = ci_class(checks) if failed else None
+        if kind == "billing":  # not the change's fault, so no build round
             return print(f"{job['id']}: " + CI_NOT_STARTED.format(pr=job["pr"], id=job["id"]).split(" Fix")[0])
+        if kind == "transient":  # not the change's fault either: re-run once per commit, then a person looks
+            if not rerun_once(job, checks, pr["headRefOid"]):
+                return print(f"{job['id']}: CI failed again on PR #{job['pr']} after one re-run, "
+                             "for a reason outside the change; waiting for a person")
+            save(job)
+            return print(f"{job['id']}: CI failed on PR #{job['pr']} for a reason outside the change; re-ran it once")
         if failed:
             failed, said = stop_the_line(failed)
             if said:
@@ -1509,7 +1575,7 @@ def cmd_pr_feedback(job):
                 if not said:
                     print(f"{job['id']}: nothing")
                 return
-            job["ci_feedback_sha"] = pr["headRefOid"]
+            job["ci_feedback_sha"], job["ci_class"] = pr["headRefOid"], kind
             return cmd_feedback(job, "CI failed on the pull request. Fix the cause, not the check.\n\n"
                                 + "\n".join(f"- {c['name']}: {c['link']}" for c in failed),
                                 who="CI on the pull request", keep_budget=True)
