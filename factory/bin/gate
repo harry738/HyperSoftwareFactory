@@ -111,7 +111,7 @@ bash = proc.bash  # binley: Git Bash on Windows, not WSL
 def finish(p, name):
     """Wait for a checks.sh or setup.sh run and return (exit code, its output). When the stop file appears, or the
     run passes TIMEOUT, kill its whole process tree first: Stopped is raised for the stop file, and a timeout returns
-    TIMED_OUT."""
+    TIMED_OUT. If waiting fails in any other way, the tree is killed before the error is raised."""
     deadline = time.monotonic() + TIMEOUT
     while True:
         try:
@@ -119,6 +119,10 @@ def finish(p, name):
             return p.returncode, (out or "") + (err or "")
         except subprocess.TimeoutExpired:
             pass
+        except BaseException:  # as proc.communicate: Ctrl+C or a read error stops the run and its children first
+            proc.kill_tree(p.pid)
+            p.kill()
+            raise
         stopped, late = STOP.exists(), time.monotonic() > deadline
         if stopped or late:
             proc.kill_tree(p.pid)

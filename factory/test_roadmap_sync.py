@@ -19,8 +19,9 @@ FACTORY = ROOT / "factory" / "bin" / "factory"
 PY = Path(sys.executable).as_posix()
 
 # Serves `issue list` and `pr list` from gh-state.json beside it and logs every call to gh-calls.jsonl.
-# FAKE_GH_FAIL, FAKE_GH_JUNK and FAKE_GH_FULL name a call ("issue list", "pr list") that fails, prints
-# text that is not JSON, or returns exactly as many rows as its --limit.
+# FAKE_GH_FAIL, FAKE_GH_JUNK, FAKE_GH_BYTES, FAKE_GH_ESC and FAKE_GH_FULL name a call ("issue list", "pr list") that
+# fails, prints text that is not JSON, prints bytes that are not UTF-8, fails with terminal control characters in its
+# error, or returns exactly as many rows as its --limit.
 FAKE_GH = r'''
 import json, os, sys
 from pathlib import Path
@@ -34,6 +35,11 @@ if call not in ("issue list", "pr list"):
     sys.exit(f"fake gh: no such call {a}")
 if os.environ.get("FAKE_GH_FAIL") == call:
     sys.exit("fake gh: failed\n  To get started with GitHub CLI, run:  gh auth login")
+if os.environ.get("FAKE_GH_ESC") == call:
+    sys.exit("fake gh: \x1b[31mfailed\x1b[0m\x07")
+if os.environ.get("FAKE_GH_BYTES") == call:
+    sys.stdout.buffer.write(b"[\xff\xfe\x81]")
+    sys.exit(0)
 if os.environ.get("FAKE_GH_JUNK") == call:
     print("this is not JSON")
     sys.exit(0)
@@ -111,7 +117,8 @@ class Home:
     def run(self, *args, **env):
         full = {**os.environ, "FACTORY_HOME": str(self.root), "PYTHONDONTWRITEBYTECODE": "1",
                 "FACTORY_GH": f"{PY} {(self.stand / 'fake_gh.py').as_posix()}",
-                "FAKE_GH_FAIL": "", "FAKE_GH_JUNK": "", "FAKE_GH_FULL": "", **env}
+                "FAKE_GH_FAIL": "", "FAKE_GH_JUNK": "", "FAKE_GH_FULL": "", "FAKE_GH_BYTES": "", "FAKE_GH_ESC": "",
+                **env}
         full.pop("FACTORY_PROJECT", None)
         return subprocess.run([sys.executable, str(FACTORY), "roadmap", "project-alpha", *(args or ("sync",))],
                               env=full, capture_output=True, text=True, timeout=60)
@@ -212,6 +219,13 @@ def test_unknown_citation_is_mismatch_4():
     assert out["mismatch_counts"]["4"] == 1 and out["mismatch_counts"]["total"] == 1, out
     assert out["unmapped"] == [], out
     assert "mismatch 4: issue #15 cites R9.9, which is not in the roadmap" in res.stdout.splitlines(), res.stdout
+
+
+def test_mismatch_4_escapes_the_cited_token():
+    res, out = Home(roadmap(item("R1.1")), issues=[issue(16, "Something (R9_<b>*x*</b>)")]).sync()
+    assert out["mismatches"] == [{"kind": 4, "issue": 16, "id": "R9_<b>*x*</b>"}], out
+    line = r"mismatch 4: issue #16 cites R9\_\<b\>\*x\*\</b\>, which is not in the roadmap"
+    assert line in res.stdout.splitlines(), res.stdout
 
 
 # 6
@@ -334,10 +348,26 @@ def test_halted_reads_write_nothing():
     before, view_before = h.status.read_bytes(), (h.conf / "ROADMAP.md").read_bytes()
     h.set_gh([issue(12, "Thing (R1.1)", "CLOSED")])  # a completed sync would change both files
     for env in ({"FAKE_GH_FULL": "issue list"}, {"FAKE_GH_FULL": "pr list"}, {"FAKE_GH_FAIL": "issue list"},
-                {"FAKE_GH_FAIL": "pr list"}, {"FAKE_GH_JUNK": "issue list"}, {"FAKE_GH_JUNK": "pr list"}):
+                {"FAKE_GH_FAIL": "pr list"}, {"FAKE_GH_JUNK": "issue list"}, {"FAKE_GH_JUNK": "pr list"},
+                {"FAKE_GH_BYTES": "issue list"}, {"FAKE_GH_BYTES": "pr list"}, {"FAKE_GH_ESC": "issue list"}):
         assert_halted(h, before, view_before, **env)
     h.add_job(None, text="{not json")
     assert_halted(h, before, view_before)
+
+
+def test_halt_drops_control_characters():
+    h = Home(roadmap(item("R1.1")))
+    res = h.run(FAKE_GH_ESC="issue list")
+    assert res.returncode == 2 and "failed" in res.stderr, res.stderr
+    assert all(c.isprintable() for c in res.stderr.rstrip("\n")), repr(res.stderr)
+    assert all(c.isprintable() for c in h.runs()[0]["reason"]), h.runs()
+
+
+def test_undecodable_gh_output_halts():
+    h = Home(roadmap(item("R1.1")))
+    res = h.run(FAKE_GH_BYTES="issue list")
+    assert res.returncode == 2 and "Traceback" not in res.stderr, res.stderr
+    assert res.stderr.startswith("roadmap: gh issue list printed output that is not UTF-8"), res.stderr
 
 
 def test_halted_read_with_no_previous_file():
