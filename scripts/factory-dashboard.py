@@ -17,6 +17,8 @@ Each tab lists the repo's pull requests, read with the GitHub CLI (`gh`, signed 
 The project list is read again each time the page loads. A factory home made by `factory test-drive`
 (it holds a test-drive file) is flagged, and the page says it runs on stand-ins; start the dashboard
 on it with the command test-drive prints, so FACTORY_GH and FACTORY_CLAUDE name the stand-ins too.
+On such a home config/projects.yaml is not read, so only the test drive's project shows, and its
+Settings checklist is checked again in the background, so Settings opens at once.
 
 /<slug>/settings.json is a central project's settings, read-only: its config.json with
 secrets hidden, the readiness checklist from `factory check <project> --json`, and
@@ -66,10 +68,16 @@ def config_repo(conf):
         return None
 
 
+def test_drive():
+    """Is HOME a home made by `factory test-drive` (it holds a test-drive file)?"""
+    return (HOME / "test-drive").is_file()
+
+
 def load_projects():
-    """slug -> {"name", "repo", "jobs": Path to the project's jobs, or None}."""
+    """slug -> {"name", "repo", "jobs": Path to the project's jobs, or None}. On a test-drive home the registry
+    is left out: its real projects would come first on the page, and their names would be on screen."""
     config = {}
-    if CONFIG_PATH.exists():
+    if CONFIG_PATH.exists() and not test_drive():
         config = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8")) or {}
     out = {}
     for slug, p in (config.get("projects") or {}).items():
@@ -131,11 +139,17 @@ def redact(value):
     return value
 
 
+def short_repo(repo):
+    """A local-path repo (a test-drive's origin) by its folder name only: no user names on screen."""
+    if isinstance(repo, str) and re.match(r"[A-Za-z]:[\\/]|[/\\~]", repo):
+        return "\u2026/" + re.split(r"[\\/]", repo.rstrip("\\/"))[-1]
+    return repo
+
+
 def redact_config(config):
     out = redact(config)
-    repo = out.get("repo")
-    if isinstance(repo, str) and re.match(r"[A-Za-z]:[\\/]|[/\\~]", repo):  # a local path, as a test-drive's: no user names on screen
-        out["repo"] = "\u2026/" + re.split(r"[\\/]", repo.rstrip("\\/"))[-1]
+    if "repo" in out:
+        out["repo"] = short_repo(out["repo"])
     # An MCP server's headers and env carry its credentials whatever their names, so all their values go.
     # ponytail: a secret written into a server's url or args is still shown; put it in headers or env.
     mcp = out.get("mcp") if isinstance(out.get("mcp"), dict) else {}
@@ -148,11 +162,15 @@ def redact_config(config):
     return out
 
 
-def readiness(project):
-    """The rows of `factory check <project> --json`, or {"error": ...}; cached for CHECK_TTL seconds."""
+def readiness(project, max_age=CHECK_TTL):
+    """The rows of `factory check <project> --json`, or {"error": ...}; cached for max_age seconds.
+    A fresh cached answer does not wait for a check that is running."""
+    at, payload = check_cache.get(project, (0, None))
+    if time.time() - at < max_age:
+        return payload
     with check_locks.setdefault(project, threading.Lock()):
         at, payload = check_cache.get(project, (0, None))
-        if time.time() - at < CHECK_TTL:
+        if time.time() - at < max_age:
             return payload
         try:
             payload = run_check(project)
@@ -162,6 +180,15 @@ def readiness(project):
             payload = {"error": str(e)}
         check_cache[project] = (time.time(), payload)
         return payload
+
+
+def keep_ready():
+    """Check each central project again before its cached checklist is CHECK_TTL old, so Settings opens at once."""
+    while True:
+        for p in list(Handler.projects.values()):
+            if p.get("project"):
+                readiness(p["project"], max_age=CHECK_TTL / 2)
+        time.sleep(CHECK_TTL / 4)
 
 
 def run_fix(project, row, approval):
@@ -261,10 +288,13 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_error(403)
         path = urlsplit(self.path).path
         if path == "/projects.json":
-            Handler.projects = load_projects()  # a project onboarded since start, as a test-drive's is, shows on reload
-            demo = (HOME / "test-drive").is_file()
+            try:
+                Handler.projects = load_projects()  # a project onboarded since start, as a test-drive's is, shows on reload
+            except Exception as e:  # a projects.yaml mid-edit: keep the list we had
+                print(f"  projects not read again: {e}", flush=True)
+            demo = test_drive()
             return self.send_json([{"slug": s, "name": p["name"], "installed": p["jobs"] is not None,
-                                    "project": p.get("project"), "repo": p["repo"],
+                                    "project": p.get("project"), "repo": short_repo(p["repo"]),
                                     **({"test_drive": True} if demo and p.get("project") else {})}
                                    for s, p in self.projects.items()])
         slug, _, leaf = path.lstrip("/").partition("/")
@@ -342,9 +372,8 @@ def main():
         print(f"  no projects: onboard one into {HOME}, or create {CONFIG_PATH} (see projects.example.yaml)")
     for slug, p in Handler.projects.items():
         print(f"  {slug:<12} {p['jobs'] or 'no local checkout: set `path` in config/projects.yaml'}")
-    for p in Handler.projects.values():  # Settings runs `factory check`, which takes seconds: have it ready
-        if p.get("project"):
-            threading.Thread(target=readiness, args=(p["project"],), daemon=True).start()
+    if test_drive():  # Settings runs `factory check`, which takes seconds: keep it ready for a demo (stand-ins, no real gh)
+        threading.Thread(target=keep_ready, daemon=True).start()
     print(f"http://localhost:{port}/")
     ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
 
