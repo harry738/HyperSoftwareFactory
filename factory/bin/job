@@ -55,6 +55,7 @@ import tarfile
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import quote as url_quote
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -1150,6 +1151,9 @@ def cmd_merge(job):
         print(f"{job['id']}: merged PR #{job['pr']}")
         return
 
+    if held_by_red_base(job):
+        return
+
     def fail(why):
         escalate(job, why)
         save(advance(sync(job), "needs-human"))
@@ -1201,6 +1205,8 @@ def cmd_merge(job):
                     job["always_stop"] = stops
                     return fail("An always-stop rule applies, so nothing was merged:\n\n"
                                 + "\n".join(f"- {s}" for s in stops))
+                if held_by_red_base(job):  # the base's own CI turned red during the CI wait
+                    return
                 git(job, "fetch", "origin", BASE)
                 if git(job, "merge-base", "--is-ancestor", f"origin/{BASE}", head(job), check=False).returncode != 0:
                     if cycle < MERGE_CYCLES:
@@ -1254,6 +1260,8 @@ CI_NOT_STARTED = ("CI never started on PR #{pr}: GitHub did not run its jobs. Th
                   "problem on the account (\"The job was not started because recent account payments have failed\"), "
                   "not a problem with the change. Fix the account, then `job retry {id}` re-runs CI and merges it "
                   "(re-run the workflow on GitHub first if the token cannot).")
+# `run` sees this and goes on with its other jobs: nothing merges onto a red base.
+NO_MERGE = "nothing merges until it is green"
 CI_LINK = re.compile(r"/actions/runs/(\d+)/job/(\d+)")  # only GitHub Actions checks have one
 
 
@@ -1322,20 +1330,71 @@ def stop_the_line(failed):
     return [c for c in failed if len(counts[c["name"]]) < STOP_LINE_AT], said
 
 
+RED_BASE = JOBS / "red-base.json"  # the checks failing on the base's newest commit, while its own CI is red
+RED = {"failure", "timed_out", "error"}  # check run conclusions, and commit status states
+
+
+def red_recorded():
+    return json.loads(RED_BASE.read_text()) if RED_BASE.exists() else []
+
+
+def base_red():
+    """Read the checks and commit statuses on the base's newest commit and record the failing ones. Any failing
+    check counts, required or not. Returns their names, empty when the base is green and None when GitHub can't
+    say (what was recorded then stands), and the `line stopped` or `line cleared` line to print, if any. A recorded
+    red base stays red until every check and status on the newest commit has finished, so a commit whose CI is still
+    running, or has not started, is not green."""
+    was = red_recorded()
+    # ponytail: reads the first 100 check runs, so a failure past them is missed
+    ref = url_quote(BASE, safe="")
+    runs = run([*GH, "api", f"repos/{{owner}}/{{repo}}/commits/{ref}/check-runs?per_page=100"], check=False)
+    statuses = run([*GH, "api", f"repos/{{owner}}/{{repo}}/commits/{ref}/status"], check=False)
+    found, combined = json_or_none(runs.stdout), json_or_none(statuses.stdout)
+    if runs.returncode or statuses.returncode or not isinstance(found, dict) or not isinstance(combined, dict):
+        print(f"could not read the checks on {BASE}; the line stays as it was", file=sys.stderr)
+        return None, None
+    checks = [(r["name"], r.get("status"), r.get("conclusion")) for r in found.get("check_runs", [])]
+    checks += [(c["context"], "pending" if c.get("state") == "pending" else "completed", c.get("state"))
+               for c in combined.get("statuses", [])]
+    red = sorted({name for name, _, outcome in checks if outcome in RED})
+    if not red and was and (not checks or any(status != "completed" for _, status, _ in checks)):
+        return was, None  # not finished, so not green yet
+    if not red:
+        RED_BASE.unlink(missing_ok=True)
+        return red, f"line cleared: {BASE} is green" if was else None
+    if red != was:
+        tmp = RED_BASE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(red) + "\n")
+        tmp.replace(RED_BASE)
+    return red, None if was else (f"line stopped: {BASE} is red ({', '.join(red)}); "
+                                  "no CI round or merge starts until it is green")
+
+
+def held_by_red_base(job):
+    """True when the base's own CI is red: the job stays in merging, and a later run tries again."""
+    red, said = base_red()
+    if said:
+        print(said)
+    red = red_recorded() if red is None else red
+    if red:
+        print(f"{job['id']}: {BASE} is red ({', '.join(red)}), so {NO_MERGE}")
+    return bool(red)
+
+
 def cmd_line():
-    """Recount every check that stopped the line, and clear the ones that now fail on fewer open PRs."""
+    """Read the base's own checks, recount every check that stopped the line, and clear what no longer stops it."""
+    red, said = base_red()
+    lines, unknown = [said] if said else [], red is None
     stopped = stopped_checks()
-    if not stopped:
-        return print("line: nothing")
-    counts = failing_prs(sorted(stopped))
+    counts = failing_prs(sorted(stopped)) if stopped else {}
     if counts is None:  # the warning is the output, so `run` shows it
-        return
-    cleared = [name for name in stopped if len(counts[name]) < STOP_LINE_AT]
-    save_stopped({name: numbers for name, numbers in stopped.items() if name not in cleared})
-    for name in cleared:
-        print(f"line cleared: {name}")
-    if not cleared:
-        print("line: nothing")
+        unknown = True
+    else:
+        cleared = [name for name in stopped if len(counts[name]) < STOP_LINE_AT]
+        save_stopped({name: numbers for name, numbers in stopped.items() if name not in cleared})
+        lines += [f"line cleared: {name}" for name in cleared]
+    if lines or not unknown:
+        print("\n".join(lines) or "line: nothing")
 
 
 def json_or_none(text):
@@ -1479,7 +1538,8 @@ def cmd_pr_feedback(job):
     """A waiting job's PR may carry its next round. A person asks for one with a comment or
     review that starts with `/factory`, or a changes-requested review; a failed CI check asks
     for one too, inside the round budget and once per pushed commit, unless the check fails on
-    STOP_LINE_AT or more open PRs: that stops the line, and no round starts for it. Prints `nothing` otherwise."""
+    STOP_LINE_AT or more open PRs, or the base's own CI is red: that stops the line, and no round
+    starts. Prints `nothing` otherwise."""
     if job["stage"] != "needs-human" or not job["pr"] or job.get("stopped_in") in {"intake", "spec"}:
         return print(f"{job['id']}: nothing")
     trusted, since = {operator(), *CONFIG.get("trusted_logins", [])}, job["ended"]
@@ -1501,6 +1561,8 @@ def cmd_pr_feedback(job):
         failed = [c for c in checks if c["bucket"] == "fail"]
         if never_started(checks):  # not the change's fault, so no build round
             return print(f"{job['id']}: " + CI_NOT_STARTED.format(pr=job["pr"], id=job["id"]).split(" Fix")[0])
+        if failed and RED_BASE.exists():  # the base's own CI is red: no round until it is green again
+            return print(f"{job['id']}: nothing")
         if failed:
             failed, said = stop_the_line(failed)
             if said:

@@ -204,6 +204,10 @@ class Halt(Exception):
     subscription's usage limit, or CI is not running on GitHub, so nothing else may merge."""
 
 
+class Wait(Exception):
+    """Leave this job where it is and go on with the others: the base's own CI is red, so it may not merge yet."""
+
+
 # ---- Headless agents --------------------------------------------------------
 
 
@@ -737,6 +741,8 @@ def step(j):
         print(out, flush=True)
         if "CI never started" in out:  # the account, not the change: nothing else merges until it's fixed
             raise Halt("CI is not running on GitHub, so this run stops here. No other job merges until it does.")
+        if "nothing merges until it is green" in out:  # the base's own CI is red: the job waits in merging
+            raise Wait(f"{j['id']} waits in merging; a later run merges it once {CONFIG['base_branch']} is green.")
         return ok
     return say(j, f"nothing to do in stage {stage}")
 
@@ -851,9 +857,9 @@ def main(argv):
     res = script("frontier")
     print((res.stdout + res.stderr).strip(), flush=True)
     waiting(only)
-    failed, touched = set(), []
+    failed, held, touched = set(), set(), []
     while True:
-        todo = [r for r in queue(only) if r[0] in {"new", "resume"} and int(r[1]) not in failed]
+        todo = [r for r in queue(only) if r[0] in {"new", "resume"} and int(r[1]) not in failed | held]
         if not todo:
             break
         action, issue, job_id, stage = todo[0][:4]
@@ -873,6 +879,9 @@ def main(argv):
                 failed.add(int(issue))
             if load(job_id)["stage"] == "merged":  # the base moved: other open PRs may conflict now
                 waiting(only)
+        except Wait as e:
+            print(e, flush=True)
+            held.add(int(issue))
         except Halt as e:
             print(e, flush=True)
             break

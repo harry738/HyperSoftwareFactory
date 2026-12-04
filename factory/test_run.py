@@ -122,6 +122,8 @@ elif a[:2] == ["pr", "checks"]:
             pr().setdefault("ci_heads", []).append(origin("rev-parse", "refs/heads/" + pr()["head"]).stdout.strip())
         if os.environ.get("FAKE_BASE_MOVES") == "every" or (os.environ.get("FAKE_BASE_MOVES") == "first" and waits == 1):
             move_base()
+        if os.environ.get("FAKE_BASE_RED"):  # the base's own CI fails meanwhile
+            s.setdefault("check_runs", {})["main"] = [{"name": os.environ["FAKE_BASE_RED"], "status": "completed", "conclusion": "failure"}]
         if os.environ.get("FAKE_CI_LABEL"):
             i = next(i for i in s["issues"] if i["number"] == int(os.environ["FAKE_CI_LABEL"]))
             i["labels"] = sorted(set(i["labels"]) | {"human-merge"})
@@ -178,6 +180,8 @@ elif a[0] == "api" and "/actions/runs" in a[1]:  # workflow_runs: {sha: [{id, ev
     out({"workflow_runs": runs})
 elif a[0] == "api" and "/check-runs" in a[1]:  # check_runs: {commit or branch: [runs]}
     out({"check_runs": s.get("check_runs", {}).get(a[1].split("/commits/")[1].split("/")[0], [])})
+elif a[0] == "api" and a[1].endswith("/status"):  # statuses: {commit or branch: [commit statuses]}
+    out({"statuses": s.get("statuses", {}).get(a[1].split("/commits/")[1].split("/")[0], [])})
 elif a[0] == "api" and "/contents/" in a[1]:  # GitHub's copy of the clone's origin
     from urllib.parse import unquote, urlsplit
     u = urlsplit(a[1])
@@ -822,6 +826,54 @@ def test_a_line_count_that_cannot_read_the_prs_starts_the_round_as_today():
     assert res.returncode == 0 and j["round"] == before + 2 <= j["round_limit"], res.stdout + res.stderr
     assert f"PR #{unreadable}" in res.stdout and not STOPPED.exists(), res.stdout + res.stderr
     checks_on([pr, other, unreadable], [])
+
+
+RED_BASE = JOBS / "red-base.json"
+
+
+def base_checks(runs=(), statuses=()):
+    """The check runs and commit statuses on the base branch's newest commit."""
+    gh_state(lambda s: (s.setdefault("check_runs", {}).update(main=list(runs)), s.setdefault("statuses", {}).update(main=list(statuses))))
+
+
+def red_base(*names):
+    """These checks fail on the base branch's newest commit; with none, it is green."""
+    base_checks([{"name": n, "status": "completed", "conclusion": "failure"} for n in names]
+                or [{"name": "tests", "status": "completed", "conclusion": "success"}])
+
+
+def test_a_red_base_stops_ci_rounds_until_it_is_green():
+    pr, before = job(3)["pr"], (job(3)["round"], feedbacks(3))
+    assert job(3)["stage"] == "needs-human" and before[0] < job(3)["round_limit"], job(3)
+    red_base("tests", "lint")
+    checks_on([pr], TESTS_FAIL, sha="red-1")
+    green = {"name": "tests", "status": "completed", "conclusion": "success"}
+    outs = []
+    try:
+        for fakes, red, runs, statuses in (
+                ({}, ["lint", "tests"], None, ()),
+                ({"FAKE_GH_FAIL": "api repos/{owner}/{repo}/commits/"}, ["lint", "tests"], None, ()),  # unread: it stays
+                ({}, ["lint", "tests"], [green, {"name": "lint", "status": "in_progress", "conclusion": None}], ()),  # running
+                ({}, ["lint", "tests"], [], ()),  # a new commit whose CI has not started is not green either
+                ({}, ["ci/legacy"], [green], [{"context": "ci/legacy", "state": "failure"}])):  # a commit status
+            if runs is not None:
+                base_checks(runs, statuses)
+            res = factory("run", "demo", **fakes)
+            assert res.returncode == 0 and (job(3)["round"], feedbacks(3)) == before, res.stdout + res.stderr
+            assert json.loads(RED_BASE.read_text()) == red and job(3).get("ci_feedback_sha") != "red-1", res.stdout
+            assert "line cleared" not in res.stdout, res.stdout
+            outs.append(res.stdout)
+        assert outs[0].count("line stopped: main is red (lint, tests)") == 1, outs[0]
+        assert "line stopped" not in outs[1] and "could not read the checks on main" in outs[1], outs[1]
+        assert not any("line stopped" in out for out in outs[2:]), outs[2:]
+        red_base()
+        res = factory("run", "demo")
+        assert res.returncode == 0 and "line cleared: main is green" in res.stdout, res.stdout + res.stderr
+        assert not RED_BASE.exists() and (job(3)["round"], feedbacks(3)) == (before[0] + 1, before[1] + 1), job(3)
+    finally:
+        red_base()
+        RED_BASE.unlink(missing_ok=True)
+    checks_on([pr], [])
 
 
 def test_a_waiting_pr_that_conflicts_gets_one_merge_main_round():
@@ -1547,6 +1599,43 @@ def test_a_human_merge_label_added_during_the_ci_wait_stops_the_merge():
     assert j["always_stop"] == ["the issue is labelled `human-merge`"], j
     assert "human-merge" in pr["comments"][-1]["body"], pr["comments"][-1]
     assert events(62)[-1]["to"] == "needs-human" and events(62)[-1]["always_stop"], events(62)[-1]
+
+
+def test_a_red_base_holds_the_merge_until_it_is_green_and_the_run_goes_on():
+    before = config()
+    config(unattended_merge=True, ci_settle_seconds=0, concurrency=2)
+    label(65)
+    label(66)  # queued after the merging job: it still runs
+    red_base("tests")
+    try:
+        res = factory("run", "demo")
+        assert res.returncode == 0 and "main is red (tests), so nothing merges" in res.stdout, res.stdout + res.stderr
+        assert "waits in merging" in res.stdout and "this run stops here" not in res.stdout, res.stdout
+        for n in (65, 66):
+            j = job_for_issue(n)
+            pr = next(p for p in gh_state()["prs"] if p["number"] == j["pr"])
+            assert j["stage"] == "merging" and pr["state"] == "OPEN" and "merge_args" not in pr, (j, pr)
+        red_base()
+        res = factory("run", "demo")
+        assert res.returncode == 0 and "line cleared: main is green" in res.stdout, res.stdout + res.stderr
+        assert [job_for_issue(n)["stage"] for n in (65, 66)] == ["merged", "merged"], res.stdout
+    finally:
+        red_base()
+        RED_BASE.unlink(missing_ok=True)
+        (CONF / "config.json").write_text(json.dumps(before))
+
+
+def test_a_base_that_turns_red_during_the_ci_wait_holds_the_merge():
+    try:
+        j, pr = run_with_a_ci_wait(67, FAKE_BASE_RED="tests")
+        assert j["stage"] == "merging" and pr["state"] == "OPEN" and "merge_args" not in pr, (j, pr)
+        assert json.loads(RED_BASE.read_text()) == ["tests"]
+        red_base()
+        j, pr = run_with_a_ci_wait(67)
+        assert j["stage"] == "merged" and "merge_args" in pr, (j, pr)
+    finally:
+        red_base()
+        RED_BASE.unlink(missing_ok=True)
 
 
 def setup_cmd(*args, answers=None, **extra):
