@@ -7,6 +7,7 @@ Needs git and bash. No GitHub access and no model calls.
 import json
 import os
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -120,8 +121,31 @@ def test_runs_one_job_and_leaves_the_default_home_alone():
     pr = json.loads((made / "gh-state.json").read_text())["prs"][0]
     assert pr["body"] == "Closes #1" and pr["isDraft"] is False, pr
     assert "test-drive: done." in res.stdout, res.stdout
+    # The dashboard command for this home, with the stand-ins, so it never falls back to ~/factory-home or the real gh.
+    command = f"FACTORY_HOME={shlex.quote((made / 'home').as_posix())}"  # quoted, as for a RUNNER~1 short path
+    assert res.stdout.count(command) == 2 and "FACTORY_GH=" in res.stdout and "scripts/factory-dashboard.py" in res.stdout, res.stdout
+    assert res.stdout.index(command) < res.stdout.index("intake"), "printed before the job runs, so the board can watch it"
+    assert (made / "home" / "test-drive").is_file(), "the marker the dashboard reads to say it runs on stand-ins"
+    listed = subprocess.run([sys.executable, str(made / "fake_gh.py"), "pr", "list", "--repo", "o/demo", "--state", "all",
+                             "--json", "number,title,state"], capture_output=True, text=True)
+    assert [(p["number"], p["state"]) for p in json.loads(listed.stdout)] == [(10, "OPEN")], listed.stdout + listed.stderr
+    assert json.loads(listed.stdout)[0]["title"], "the dashboard's PR list shows titles"
     assert snapshot(home) == before, "test-drive touched the real factory home"
     assert sorted(p.name for p in user.iterdir()) == ["factory-home"], "test-drive wrote into the user's home folder"
+
+
+def test_pace_slows_each_stage_so_the_board_can_follow():
+    start = time.monotonic()
+    res = subprocess.run([sys.executable, str(FACTORY), "test-drive", "--pace", "1"], capture_output=True, text=True, timeout=600,
+                         env={k: v for k, v in os.environ.items() if k != "FACTORY_HOME"})
+    took = time.monotonic() - start
+    assert res.returncode == 0 and "test-drive: done." in res.stdout, res.stdout + res.stderr
+    made = Path(re.search(r"throwaway home in (.+?) \(kept", res.stdout).group(1))
+    stages = len(list((made / "claude-calls").iterdir()))
+    assert stages >= 4 and took >= stages, f"{stages} stand-in stages in {took:.0f}s: not paced"
+    for bad in (["--pace"], ["--pace", "x"], ["--pace", "-1"], ["--pace", "61"], ["--fast"]):
+        res = subprocess.run([sys.executable, str(FACTORY), "test-drive", *bad], capture_output=True, text=True, timeout=60)
+        assert res.returncode != 0 and "throwaway home" not in res.stdout, (bad, res.stdout + res.stderr)
 
 
 def test_does_not_stop_unrelated_server_on_demo_port():
