@@ -314,6 +314,69 @@ def test_settings_fix_does_not_reopen_or_leak_after_close():
         shutil.rmtree(site, ignore_errors=True)
 
 
+def test_roadmap_view():
+    """The Roadmap view shows totals, stages with the current one marked, ready next and the filtered items."""
+    from playwright.sync_api import sync_playwright
+
+    site = Path(tempfile.mkdtemp(prefix="dash-browser-"))
+    make_hub_site(site)
+    projects = json.loads((site / "projects.json").read_text(encoding="utf-8"))
+    (site / "projects.json").write_text(json.dumps([projects[0], {**projects[0], "slug": "beta", "name": "Beta"}]),
+                                        encoding="utf-8")
+    (site / "beta" / "jobs").mkdir(parents=True)
+    (site / "beta" / "roadmap.json").write_text(json.dumps({"empty": "No status yet. Run factory roadmap beta sync."}),
+                                                encoding="utf-8")
+    item = lambda id, stage, status, rank, ready=False: {"id": id, "title": f"Item {id}", "stage": stage,
+                                                          "status": status, "rank": rank, "ready": ready}
+    (site / "alpha" / "roadmap.json").write_text(json.dumps({"stages": ["S1", "S2", "S3"], "current_stage": "S2", "items": [
+        item("A1", "S1", "released", 5), item("A2", "S1", "implemented", 4), item("A3", "S2", "in progress", 3),
+        item("A4", "S2", "planned", 2, True), item("A5", "S3", "planned", 1, True),
+        {"id": "A6", "title": "Item A6", "status": "superseded", "rank": 6, "ready": False},
+        item("A7", "S2", "blocked", 7)]}), encoding="utf-8")
+    server = serve(site)
+    url = f"http://127.0.0.1:{server.server_address[1]}/dashboard.html"
+    ids = lambda page, sel: page.eval_on_selector_all(sel, "els => els.map(e => e.dataset.item)")
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            for scheme in ("dark", "light"):  # the page has one theme; it must read the same either way
+                page = browser.new_page(color_scheme=scheme, viewport={"width": 1280, "height": 900})
+                page.goto(url)
+                page.wait_for_selector("#roadmap #r-items")
+                counts = page.eval_on_selector_all("#roadmap [data-road]", "els => Object.fromEntries(els.map(e => "
+                                                   "[e.dataset.road, Number(e.querySelector('.n').textContent)]))")
+                assert counts == {"all": 7, "done": 1, "built": 1, "progress": 1, "blocked": 1, "planned": 2,
+                                  "superseded": 1}, counts
+                assert page.locator("#roadmap > .rbar span").count() == 6, "one bar segment per status present"
+                stages = page.eval_on_selector_all("#r-stages [data-stage]", "els => els.map(e => "
+                                                   "[e.dataset.stage, !!e.querySelector('.flag'), e.querySelector('.count').textContent])")
+                assert stages == [["S1", False, "2"], ["S2", True, "3"], ["S3", False, "1"]], stages
+                assert ids(page, "#r-next [data-item]") == ["A5", "A4"], "ready next, by rank"
+                assert page.eval_on_selector_all("#r-items .r-group > h3", "els => els.map(e => e.textContent)") == \
+                    ["S1", "S2", "S3", "No stage"], "items by stage, no stage last"
+                assert ids(page, "#r-items [data-item]") == ["A2", "A1", "A4", "A3", "A7", "A5", "A6"]
+                page.click("#roadmap [data-road='planned']")
+                assert ids(page, "#r-items [data-item]") == ["A4", "A5"], "filtered by status"
+                assert page.get_attribute("#roadmap [data-road='planned']", "aria-pressed") == "true"
+                page.click("#roadmap [data-road='planned']")
+                assert len(ids(page, "#r-items [data-item]")) == 7, "clicking the filter that is on clears it"
+                page.set_viewport_size({"width": 375, "height": 812})
+                page.wait_for_timeout(100)
+                wide = page.evaluate("() => [...document.querySelectorAll('#roadmap *')].filter(e => "
+                                     "e.getBoundingClientRect().right > document.documentElement.clientWidth).length")
+                assert wide == 0, f"{wide} roadmap elements overflow a phone-width screen"
+                page.close()
+            page = browser.new_page()
+            page.goto(url + "#beta")
+            page.wait_for_selector("#roadmap .s-note")
+            assert "factory roadmap beta sync" in page.inner_text("#roadmap .s-note")
+            assert page.locator("#r-items").count() == 0, "alpha's roadmap stayed on beta's page"
+            browser.close()
+    finally:
+        server.shutdown()
+        shutil.rmtree(site, ignore_errors=True)
+
+
 def main() -> int:
     if os.environ.get("FACTORY_BROWSER_TESTS") != "1":
         print("skipped: set FACTORY_BROWSER_TESTS=1 to run the browser check")
@@ -326,6 +389,8 @@ def main() -> int:
     print("ok  browser: FIX asks first, then posts the change")
     test_settings_fix_does_not_reopen_or_leak_after_close()
     print("ok  browser: FIX never reopens closed Settings or leaks across projects")
+    test_roadmap_view()
+    print("ok  browser: the Roadmap view, in both colour schemes and at phone width")
     return 0
 
 
