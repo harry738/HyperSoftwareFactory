@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# V2 schema (no version key). Reference: https://docs.coderabbit.ai/reference/configuration
+# path_filters is omitted. A pattern without "!" is an allowlist and drops every other file:
+# https://docs.coderabbit.ai/pr-reviews/which-files
+# reviews.auto_review.auto_incremental_review is omitted so it stays at its default, true.
+reviews:
+  path_instructions:
+    - path: "**"
+      instructions: |
+        Review the full diff. Give weight to what this repo cares about:
+        - Fail-closed gates.
+        - Races, concurrency, and locking.
+        - CI status, cancellation, rerun, and pagination edge cases.
+        - Evidence bound to the head SHA.
+        - Security.
+        - Docs drifting from behaviour.
+        - Tests proving fail-then-pass.
+        Pure style and README wording are low priority. Mark them as such. They stay in scope.
