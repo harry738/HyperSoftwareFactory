@@ -156,7 +156,7 @@ Status values: `planned`, `proposed`, `in progress`, `blocked`, `implemented`, `
 | RM-012 | R2.3 | P2 | Commit-bound PR evidence (`RM-046`/`RM-047`, feeds `RM-091`) | Planned | — |
 | RM-013 | R2.4 | P2 | Project standards (`AGENTS.md`/`CONTEXT.md` checklist, Tier 1–3 risk mapping, plan gate, ADR templates) | Planned | — |
 | RM-014 | R3.1 | P3 | Durable scheduler (atomic claims, leases/heartbeat, recovery, host capacity, reserved budgets) | Planned | — |
-| RM-015 | R3.2 | P3 | Project run profiles (`schedule`, `tests`, `pr`, `merge` config blocks) | Planned | documented |
+| RM-015 | R3.2 | P3 | Project run profiles (`schedule`, `tests`, `pr`, `merge` config blocks; first slice: validation and `merge.mode`) | In progress | stand-in tested (blocks validated on onboard, run and `factory check`; only `merge.mode` wired, tighten-only; rest reserved) |
 | RM-016 | R4.1 | P4 | Release engineering: CI/CD adapters, staging/canary health checks, rehearsed rollback (`RM-071`) | Planned | — |
 | RM-017 | R4.2 | P4 | Remote Operations Centre and Hermes on Telegram (`RM-057`/`RM-067`) | Planned | — |
 | RM-018 | R5.1 | P5 | Project knowledge engine (versioned role-specific context packs; foundation for `RM-098`) | Planned | — |
@@ -279,7 +279,7 @@ Detailed delivery notes for the active and upcoming milestones across Phases 1�
 | RM-013 (R2.4) | P2 | planned | — | Project standards | `AGENTS.md`/`CONTEXT.md` checklist, Tier 1–3 risk mapping, plan gate before `src/` edits, ADR templates. |
 | RM-014 (R3.1) | P3 | planned | — | Durable scheduler (`RM-049`, `RM-051`, `RM-072`) | Atomic claims, worker leases/heartbeat, crash recovery, host capacity, reserved budgets; 3 concurrent jobs across 2 projects. |
 | RM-092 | P3 | proposed | — | Contract-first parallel DAG workstreams | Splits specs into interface-first parallel child jobs with explicit dependency edges and disjoint file ownership. |
-| RM-015 (R3.2) | P3 | planned | documented | Project run profiles | Validated `schedule`, `tests`, `pr` and `merge` blocks in per-project `config.json`. |
+| RM-015 (R3.2) | P3 | in progress | stand-in tested (validation slice) | Project run profiles | Validated `schedule`, `tests`, `pr` and `merge` blocks in per-project `config.json`. First slice: stdlib schema checked on onboard, every run and `factory check`, naming the bad setting; `merge.mode` wired (can only turn unattended merge off); schedule windows, test profile, `max_open`, merge ceiling and daily cap validated and reserved. |
 | RM-093 | P3 | proposed | — | Cursor CLI (`cursor-agent`) overflow worker pool | Burst parallelism and quota relief via `RM-088` CLI Harness Contract. |
 | RM-084 | P3 | implemented | stand-in tested | Roadmap view in the dashboard | Read-only `/<project>/roadmap.json` merges `roadmap.json` items with the last sync's status, rank and readiness; the dashboard shows totals per status, stages with the current one marked, ready next and items by stage, filterable by status (Issue #163). Tested in `scripts/test_factory_dashboard.py` and `scripts/test_dashboard_browser.py`. |
 | RM-094 | P3 | proposed | — | Localhost interactive operator console actions | Explicitly confirmed setup/triage actions on `127.0.0.1` only (`factory setup --fix`, retry, feedback, stop); remote views stay read-only (`RM-057`, `RM-075`). |
