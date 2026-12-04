@@ -6,7 +6,8 @@ canonical JSON (sorted keys, no spaces, UTF-8), prev included. The digest is the
 covers the whole chain, and the signature is HMAC-SHA256 of the digest with the factory's evidence key.
 
 The key is $FACTORY_HOME/evidence.key, made on first use, readable by its owner only. It is outside
-$FACTORY_HOME/work, the only part of the home that job containers mount, so no agent can sign a bundle.
+$FACTORY_HOME/work, the only part of the home that job containers mount, so with runner=docker no agent can sign a
+bundle. With the local runner, agent stages are host processes and could read it.
 HMAC is a first step: whoever can verify can also sign. Asymmetric signing is the upgrade path.
 """
 
