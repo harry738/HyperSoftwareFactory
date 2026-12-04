@@ -13,6 +13,7 @@ factory check <project> [--json]                                   the readiness
 factory roadmap <project> check                                    check the project's roadmap.json; reads only
 factory roadmap <project> sync                                     compute each item's status into roadmap.status.json
 factory test-drive                                                 one job end to end in a new throwaway home, with stand-ins
+factory test-drive --demo [--pace <seconds>] [--port <port>]       six demo jobs on stand-ins, with the dashboard, until stopped
 ```
 
 Run it from the factory's checkout as `python factory/bin/factory ...`.
@@ -23,8 +24,30 @@ Run it from the factory's checkout as `python factory/bin/factory ...`.
 - `check <project>` prints the readiness checklist for an onboarded project, from its clone and config folder, as `onboard` does at the end. It clones nothing, creates no labels and writes nothing. With `--json` it prints the rows as `[{"ok": true, "what": "...", "fix": "..."}]`; the dashboard's Settings page shows them.
 - `roadmap <project> check` checks `projects/<project>/roadmap.json` in the factory home against the format in [roadmap.md](roadmap.md). It prints `ok: <path>` and exits 0 for a valid file, and otherwise one line per problem and exit 1. It reads only that file: no `gh`, no `git`, nothing written.
 - `roadmap <project> sync` refuses a file `check` refuses, with the same lines and exit 1. Otherwise it reads every issue and PR of the project with `gh` and every job record, computes each item's status, evidence and mismatches, and writes `projects/<project>/roadmap.status.json` in one step; see [roadmap.md](roadmap.md#the-status-file). It prints one line per mismatch and `synced: <path>: ...`, and exits 0. When a read is incomplete it writes nothing and exits 2. It never writes `roadmap.json`, a job record or anything on GitHub.
-- `test-drive` needs no network, tokens, Docker or Claude sign-in. It prints the new temporary folder it makes (kept afterwards), onboards a demo project from a local bare repo there with `factory/test_run.py`'s stand-ins for `gh` and `claude`, and runs one issue to a PR waiting for a person. It refuses while `FACTORY_HOME` names a factory home (one with `projects/`, `config.json` or `work/`), starts no service and writes no cron entry.
+- `test-drive` needs no network, tokens, Docker or Claude sign-in. It prints the new temporary folder it makes (kept afterwards), onboards a demo project from a local bare repo there with `factory/test_run.py`'s stand-ins for `gh` and `claude`, and runs one issue to a PR waiting for a person. It refuses while `FACTORY_HOME` names a factory home (one with `projects/`, `config.json` or `work/`), starts no service and writes no cron entry. `test-drive --demo` is the same with six issues and the dashboard; see [The test-drive demo](#the-test-drive-demo).
 - `status <project>` runs `job summary` for that project: a table of its jobs with issue, stage, PR, cost and time. `status` with no project does the same for every project in the factory home.
+
+## The test-drive demo
+
+`factory test-drive --demo` shows the dashboard while the factory drives jobs, with no model, no GitHub and no network. It makes a throwaway home as `test-drive` does, with the same refusal of a real factory home, and seeds six labelled issues whose stand-ins behave differently:
+
+| Issue | What the board shows |
+|---|---|
+| #1 | One round, the approver says APPROVE, the PR merges |
+| #2 | The gate fails in round 1; the builder fixes it in round 2 |
+| #3 | The code reviewer asks for CHANGES in round 1; round 2 passes |
+| #4 | The builder edits `CLAUDE.md`, a protected path: the gate fails every round and the job goes to needs-human |
+| #5 | The builder hits the subscription's usage limit: the run halts, every job waits, and the job resumes from its stage after the stand-in's reset (10 stages' worth of pace, at least 10 seconds) |
+| #6 | Labelled `human-merge`: every review passes, no approver is asked, and the PR waits for you to merge |
+
+The demo's project turns `unattended_merge` on, so an approved job merges into the stand-in GitHub and #6 shows the difference. Each stage takes `--pace` seconds (0 to 60, default 3). It starts the dashboard on `--port` (default 8030, so a dashboard on 8020 is left alone), reading only the throwaway home and no `config/projects.yaml`, and runs `factory loop demo --every <pace>` (at least 1) until you stop it.
+
+Runbook:
+
+1. `pip install -r requirements.txt` once (the dashboard needs PyYAML; without it the demo runs and says the dashboard did not start).
+2. Unset `FACTORY_HOME`, then run `python factory/bin/factory test-drive --demo` (add `--pace 5` for a slower walk-through).
+3. Open the URL it prints, `http://localhost:8030/`. The jobs appear one at a time: all six take about ten minutes at the default pace, and the loop keeps running after them.
+4. Stop with Ctrl+C, or create the `stop` file it names. The dashboard stops with it. The home is kept: delete the folder it printed first.
 
 ## The factory home
 
