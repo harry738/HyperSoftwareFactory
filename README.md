@@ -477,7 +477,7 @@ python -m pip install -r requirements.txt
 bash scripts/test.sh
 ```
 
-CI uses the same test entry point. The central runner is tested with stand-ins for GitHub and Claude; Windows-only tests are skipped elsewhere. See [AGENTS.md](AGENTS.md) for repository conventions.
+CI uses the same test entry point. It runs the ordered prefix of `factory/test_run.py` and the later tests in that file as parallel shards, plus every other test file, and the required checks pass only when all of those jobs passed. A local run sets nothing and runs every file in order. The central runner is tested with stand-ins for GitHub and Claude; Windows-only tests are skipped elsewhere. See [AGENTS.md](AGENTS.md) for repository conventions.
 
 ## Contributing
 

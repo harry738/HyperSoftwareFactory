@@ -5,15 +5,28 @@ on:
   pull_request:
 permissions:
   contents: read
+  # The shard jobs upload the test names they ran. The required check reads them back.
+  actions: write
+
+# Four shards. The matrix below lists 1..4 and the aggregator requires exactly this many
+# name files. A skipped or cancelled shard uploads nothing, so the count check fails.
+env:
+  FACTORY_TEST_SHARDS: "4"
+
+# ponytail: the ordered prefix is still the long job. Limit: the required check is the
+# short aggregator, and it is green only when every job it needs succeeded and the
+# names those jobs ran are the whole factory/test_run.py list, once each.
+#
+# Open PR 221 also edits this file (docs-only skips, and it skips Windows on pull
+# requests). This workflow does not skip any test: both operating systems run the
+# full suite. A later skip has to cover every job the aggregator needs for that OS.
+# Skipping one shard and leaving the aggregator to run makes the required check fail,
+# because a skipped or missing shard is not success. This file does not set a
+# concurrency group, so a concurrency block added at the top stays compatible.
 jobs:
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        # factory/test_factory.py runs only on Windows; the engine's target is Linux.
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    # ponytail: the Windows job takes 21 to 30 minutes and was being cancelled; speed up the suite to bring this back down
+  ordered-ubuntu:
+    name: test-run ordered (ubuntu-latest)
+    runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
@@ -21,5 +34,216 @@ jobs:
         with:
           python-version: "3.x"
       - run: pip install -r requirements.txt
-      - run: bash scripts/test.sh
+      - name: Ordered prefix of factory/test_run.py
         shell: bash
+        env:
+          FACTORY_TEST_PART: ordered
+          FACTORY_TEST_LIST_OUT: test-run-names.txt
+        run: bash scripts/test.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-run-ordered-ubuntu-latest
+          path: test-run-names.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  ordered-windows:
+    name: test-run ordered (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.x"
+      - run: pip install -r requirements.txt
+      - name: Ordered prefix of factory/test_run.py
+        shell: bash
+        env:
+          FACTORY_TEST_PART: ordered
+          FACTORY_TEST_LIST_OUT: test-run-names.txt
+        run: bash scripts/test.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-run-ordered-windows-latest
+          path: test-run-names.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  shard-ubuntu:
+    name: test-run shard (ubuntu-latest, ${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.x"
+      - run: pip install -r requirements.txt
+      - name: Parallel shard of factory/test_run.py
+        shell: bash
+        env:
+          FACTORY_TEST_PART: parallel
+          FACTORY_TEST_SHARD: ${{ matrix.shard }}
+          FACTORY_TEST_SHARDS: ${{ env.FACTORY_TEST_SHARDS }}
+          FACTORY_TEST_LIST_OUT: test-run-names.txt
+        run: bash scripts/test.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-run-shard-ubuntu-latest-${{ matrix.shard }}
+          path: test-run-names.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  shard-windows:
+    name: test-run shard (windows-latest, ${{ matrix.shard }}/4)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.x"
+      - run: pip install -r requirements.txt
+      - name: Parallel shard of factory/test_run.py
+        shell: bash
+        env:
+          FACTORY_TEST_PART: parallel
+          FACTORY_TEST_SHARD: ${{ matrix.shard }}
+          FACTORY_TEST_SHARDS: ${{ env.FACTORY_TEST_SHARDS }}
+          FACTORY_TEST_LIST_OUT: test-run-names.txt
+        run: bash scripts/test.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-run-shard-windows-latest-${{ matrix.shard }}
+          path: test-run-names.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  other-ubuntu:
+    name: other tests (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.x"
+      - run: pip install -r requirements.txt
+      - name: Every test file except factory/test_run.py
+        shell: bash
+        env:
+          FACTORY_SKIP_TEST_RUN: "1"
+        run: bash scripts/test.sh
+
+  other-windows:
+    name: other tests (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.x"
+      - run: pip install -r requirements.txt
+      - name: Every test file except factory/test_run.py
+        shell: bash
+        env:
+          FACTORY_SKIP_TEST_RUN: "1"
+        run: bash scripts/test.sh
+
+  # The check name is the job name. Branch protection requires these two strings.
+  # There is no matrix here, so GitHub does not append a second "(ubuntu-latest)".
+  test-ubuntu:
+    name: test (ubuntu-latest)
+    needs: [ordered-ubuntu, shard-ubuntu, other-ubuntu]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Require every Ubuntu job to have succeeded
+        shell: bash
+        env:
+          ORDERED: ${{ needs.ordered-ubuntu.result }}
+          SHARDS: ${{ needs.shard-ubuntu.result }}
+          OTHER: ${{ needs.other-ubuntu.result }}
+        run: |
+          set -euo pipefail
+          echo "ordered=$ORDERED shards=$SHARDS other=$OTHER"
+          test "$ORDERED" = success
+          test "$SHARDS" = success
+          test "$OTHER" = success
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.x"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: test-run-ordered-ubuntu-latest
+          path: got/ordered
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: test-run-shard-ubuntu-latest-*
+          path: got/shards
+      - name: The names run are every factory/test_run.py test, once
+        shell: bash
+        run: |
+          set -euo pipefail
+          ordered=$(find got/ordered -name test-run-names.txt | wc -l | tr -d '[:space:]')
+          shards=$(find got/shards -name test-run-names.txt | wc -l | tr -d '[:space:]')
+          echo "ordered files=$ordered shard files=$shards"
+          test "$ordered" = 1
+          test "$shards" = "$FACTORY_TEST_SHARDS"
+          py=$(command -v python || command -v python3)
+          "$py" factory/test_run.py --check-coverage $(find got -name test-run-names.txt | sort)
+
+  test-windows:
+    name: test (windows-latest)
+    needs: [ordered-windows, shard-windows, other-windows]
+    if: always()
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Require every Windows job to have succeeded
+        shell: bash
+        env:
+          ORDERED: ${{ needs.ordered-windows.result }}
+          SHARDS: ${{ needs.shard-windows.result }}
+          OTHER: ${{ needs.other-windows.result }}
+        run: |
+          set -euo pipefail
+          echo "ordered=$ORDERED shards=$SHARDS other=$OTHER"
+          test "$ORDERED" = success
+          test "$SHARDS" = success
+          test "$OTHER" = success
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.x"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: test-run-ordered-windows-latest
+          path: got/ordered
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: test-run-shard-windows-latest-*
+          path: got/shards
+      - name: The names run are every factory/test_run.py test, once
+        shell: bash
+        run: |
+          set -euo pipefail
+          ordered=$(find got/ordered -name test-run-names.txt | wc -l | tr -d '[:space:]')
+          shards=$(find got/shards -name test-run-names.txt | wc -l | tr -d '[:space:]')
+          echo "ordered files=$ordered shard files=$shards"
+          test "$ordered" = 1
+          test "$shards" = "$FACTORY_TEST_SHARDS"
+          py=$(command -v python || command -v python3)
+          "$py" factory/test_run.py --check-coverage $(find got -name test-run-names.txt | sort)
