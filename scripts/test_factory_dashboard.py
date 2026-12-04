@@ -189,6 +189,42 @@ with tempfile.TemporaryDirectory() as tmp:
     get("/gamma/settings.json")
     assert (tmp / "check-calls.txt").read_text().splitlines()[-1] == f"check gamma --json {fd.HOME}", "a fix drops the cached checklist"
 
+    # /<slug>/roadmap.json: roadmap.json's items with what the last sync wrote; reads only.
+    roadmap = {"version": 1, "stages": ["S1", "S2"], "current_stage": "S1",
+               "scoring": {"value": 1, "confidence": 1, "effort": 1},
+               "items": [{"id": "A1", "title": "First", "stage": "S1", "value": 3},
+                         {"id": "A2", "title": "Second", "stage": "S2", "value": 2},
+                         {"id": "A3", "title": "Loose", "value": 1}]}
+    (fd.HOME / "projects" / "gamma" / "roadmap.json").write_text(json.dumps(roadmap))
+    (fd.HOME / "projects" / "gamma" / "roadmap.status.json").write_text(json.dumps({"version": 1, "items": [
+        {"id": "A1", "status": "verified", "evidence": "none", "rank": 2, "ready": False},
+        {"id": "A2", "status": "planned", "evidence": "none", "rank": 1, "ready": True}]}))
+    (fd.HOME / "projects" / "delta" / "roadmap.json").write_text(json.dumps(roadmap))
+
+    def tree(root):
+        return {str(f): (f.read_bytes(), f.stat().st_mtime_ns) for f in sorted(root.rglob("*")) if f.is_file()}
+
+    before = tree(fd.HOME)
+    status, body = get("/gamma/roadmap.json")
+    assert status == 200, status
+    assert json.loads(body) == {"stages": ["S1", "S2"], "current_stage": "S1", "items": [
+        {"id": "A1", "title": "First", "stage": "S1", "value": 3, "status": "verified", "rank": 2, "ready": False},
+        {"id": "A2", "title": "Second", "stage": "S2", "value": 2, "status": "planned", "rank": 1, "ready": True},
+        {"id": "A3", "title": "Loose", "value": 1, "status": None, "rank": None, "ready": None}]}, body
+    assert "sync" in json.loads(get("/delta/roadmap.json")[1])["empty"], "no status file: says to run the sync"
+    assert "reference/roadmap.md" in json.loads(get("/beta/roadmap.json")[1])["empty"], "no roadmap: says how to start one"
+    assert "empty" in json.loads(get("/alpha/roadmap.json")[1]), "a registry-only project has no roadmap"
+    assert get("/nope/roadmap.json")[0] == 404
+    (fd.HOME / "projects" / "beta" / "roadmap.json").write_text("{not json")
+    assert "error" in json.loads(get("/beta/roadmap.json")[1]), "an unreadable roadmap says so"
+    (fd.HOME / "projects" / "beta" / "roadmap.json").unlink()
+    try:
+        urllib.request.urlopen(urllib.request.Request(base + "/gamma/roadmap.json", headers={"Host": "evil.example"}))
+        raise AssertionError("a foreign Host header was served the roadmap")
+    except urllib.error.HTTPError as e:
+        assert e.code == 403
+    assert tree(fd.HOME) == before, "serving the roadmap wrote under the factory home"
+
     fd.HOME = tmp / "none"
     assert fd.load_projects()["beta"]["jobs"] is None, "no checkout, no board"
     for escape in ("/alpha/jobs/../config.json", "/alpha/jobs/%2e%2e/config.json",
