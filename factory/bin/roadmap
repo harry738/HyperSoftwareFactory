@@ -217,21 +217,25 @@ def check_item(item, name, stages, has_stages, ids):
 
 
 def cycles(graph):
-    """One item per cycle in the depends_on graph, found by depth-first search."""
+    """One item per cycle in the depends_on graph, found by depth-first search with a stack of its own, so a long
+    chain needs no recursion."""
     found, state = [], {}  # state: 1 on the current path, 2 finished
-
-    def visit(node):
-        state[node] = 1
-        for d in graph.get(node, ()):
-            if state.get(d) == 1:
+    for start in graph:
+        if start in state:
+            continue
+        state[start] = 1
+        path = [(start, iter(graph[start]))]
+        while path:
+            node, deps = path[-1]
+            d = next(deps, None)
+            if d is None:
+                state[node] = 2
+                path.pop()
+            elif state.get(d) == 1:
                 found.append(d)
             elif d in graph and d not in state:
-                visit(d)
-        state[node] = 2
-
-    for node in graph:  # ponytail: recursive, so a chain deeper than Python's recursion limit fails
-        if node not in state:
-            visit(node)
+                state[d] = 1
+                path.append((d, iter(graph[d])))
     return found
 
 
@@ -266,6 +270,30 @@ def not_json(name):  # json.loads takes NaN and Infinity, which are not JSON
     raise ValueError(f"{name} is not JSON")
 
 
+def no_duplicates(pairs):  # json.loads keeps the last of two equal keys; the file must not have two
+    seen = set()
+    for k, _ in pairs:
+        if k in seen:
+            raise ValueError(f"the key {json.dumps(k)} appears twice in one object")
+        seen.add(k)
+    return dict(pairs)
+
+
+MAX_DEPTH = 100  # a roadmap nests a few levels; Python's own limit differs by platform and version, this does not
+
+
+def too_deep(doc):
+    """True when doc nests lists and objects more than MAX_DEPTH levels deep. Walked without recursion."""
+    stack = [(doc, 1)]
+    while stack:
+        value, depth = stack.pop()
+        if isinstance(value, (dict, list)):
+            if depth > MAX_DEPTH:
+                return True
+            stack.extend((v, depth + 1) for v in (value.values() if isinstance(value, dict) else value))
+    return False
+
+
 def log_run(outcome, reason=None, out=None):
     """One line in roadmap.runs.jsonl, appended, during a sync only. The counts are null unless the sync is ok."""
     if ORIGIN is None:
@@ -281,13 +309,20 @@ def log_run(outcome, reason=None, out=None):
 
 def load():
     """roadmap.json, valid; or the lines check prints, and exit 1."""
+    deep = False
     try:
-        doc = json.loads(ROADMAP.read_text(encoding="utf-8"), parse_constant=not_json)
+        doc = json.loads(ROADMAP.read_text(encoding="utf-8"), parse_constant=not_json, object_pairs_hook=no_duplicates)
     except FileNotFoundError:
         print(f"missing: {ROADMAP} does not exist")
         sys.exit(1)  # no roadmap: nothing to sync, so no line in the run log
+    except RecursionError:  # deeper than this Python can parse: deeper than MAX_DEPTH too
+        deep = True
     except (OSError, ValueError) as e:
         print(f"unparsable: {ROADMAP} is not readable JSON ({e})")
+        log_run("invalid", f"{ROADMAP.name} is not readable JSON")
+        sys.exit(1)
+    if deep or too_deep(doc):
+        print(f"unparsable: {ROADMAP} is not readable JSON (nested more than {MAX_DEPTH} levels deep)")
         log_run("invalid", f"{ROADMAP.name} is not readable JSON")
         sys.exit(1)
     problems = check(doc)
@@ -301,6 +336,7 @@ def load():
 
 def halt(what):
     what = " ".join(line.strip() for line in what.splitlines() if line.strip())  # gh's errors span lines; this is one
+    what = "".join(c if c.isprintable() else " " for c in what)  # nor may gh's text move the cursor or recolour it
     print(f"roadmap: {what}; nothing written", file=sys.stderr)
     log_run("halted", what)
     sys.exit(2)
@@ -309,13 +345,17 @@ def halt(what):
 def gh_list(kind, fields):
     args = [kind, "list", "--state", "all", "--limit", str(LIMIT), "--json", fields]
     try:
-        res = subprocess.run([*GH, *args], cwd=LAYOUT["repo"], capture_output=True, text=True)
+        res = subprocess.run([*GH, *args], cwd=LAYOUT["repo"], capture_output=True)  # bytes: decoded below
     except OSError as e:
         halt(f"gh {kind} list could not start ({e})")
     if res.returncode != 0:
-        halt(f"gh {kind} list failed with exit {res.returncode}: {res.stderr.strip()}")
+        halt(f"gh {kind} list failed with exit {res.returncode}: {res.stderr.decode('utf-8', 'replace').strip()}")
     try:
-        rows = json.loads(res.stdout, parse_constant=not_json)
+        text = res.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        halt(f"gh {kind} list printed output that is not UTF-8")
+    try:
+        rows = json.loads(text, parse_constant=not_json)
     except ValueError:
         rows = None
     if not (isinstance(rows, list) and all(isinstance(r, dict) and is_int(r.get("number")) for r in rows)):
@@ -464,7 +504,7 @@ def render_view(doc, out):
 
 def mismatch_line(m):
     if m["kind"] == 4:
-        return f"mismatch 4: issue #{m['issue']} cites {m['id']}, which is not in the roadmap"
+        return f"mismatch 4: issue #{m['issue']} cites {untrusted(m['id'])}, which is not in the roadmap"
     if m["kind"] == 5:
         work = ", ".join(f"#{n}" for n in sorted(m["issues"] + m["prs"]))
         return f"mismatch 5: {m['id']} is closed as done with open work: {work}"
