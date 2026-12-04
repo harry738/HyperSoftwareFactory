@@ -136,7 +136,6 @@ def pr_rules_problem(pr):
     return None
 
 
-
 # RM-015 run profiles: the blocks a project's config.json may hold beside `pr`, each key with a check that gives why its
 # value is invalid, or None. Only merge.mode is wired (unattended_merge); the rest are validated and reserved, and each
 # allows only what the engine already does, so a profile can tighten a control and never loosen one.
@@ -145,7 +144,8 @@ CLOCK = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]")
 
 
 def _one_of(*allowed):
-    return lambda v: None if (v, type(v)) in {(a, type(a)) for a in allowed} else "use " + " or ".join(map(json.dumps, allowed))
+    # Compared one by one, not hashed: a list or object value is named as invalid, not a crash.
+    return lambda v: None if any(v == a and type(v) is type(a) for a in allowed) else "use " + " or ".join(map(json.dumps, allowed))
 
 
 def _whole(low, high):
@@ -203,12 +203,14 @@ def profile_problem(project):
 
 def unattended_merge(config):
     """Whether an approved job may merge without a person: only when unattended_merge is the JSON boolean true and a
-    merge block, if the project has one, sets mode "unattended" (a block without mode is supervised). The block only
-    tightens: nothing in it lets a job merge that unattended_merge alone would not. job and run both ask this."""
+    merge block, if the project has one, sets mode "unattended" (a block without mode is supervised), and the run
+    profile is valid. The block only tightens: nothing in it lets a job merge that unattended_merge alone would not.
+    job and run both ask this."""
     merge = config.get("merge")
     if "merge" in config and not (isinstance(merge, dict) and merge.get("mode") == "unattended"):
         return False
-    return config.get("unattended_merge") is True
+    return config.get("unattended_merge") is True and profile_problem(config) is None
+
 
 def setup():
     # Before the UTF-8 re-exec, so the re-exec'd copy is also killed if this one is stopped.

@@ -247,13 +247,17 @@ def test_a_run_profile_is_validated_naming_the_bad_setting():
              ({"merge": {"daily_cap": -1}}, "merge.daily_cap: give it as a whole number from 0 to 100"),
              ({"merge": {"daily_cap": True}}, "merge.daily_cap: give it as a whole number"),
              ({"merge": {"daily_cap": 1.5}}, "merge.daily_cap: give it as a whole number"),
-             ({"merge": {"unattended": True}}, "merge.unattended: unknown setting")]
+             ({"merge": {"unattended": True}}, "merge.unattended: unknown setting"),
+             ({"tests": {"profile": ["full"]}}, 'tests.profile: use "full"'),  # a list or object is named, not a crash
+             ({"merge": {"mode": {}}}, "merge.mode: use"),
+             ({"merge": {"ceiling": []}}, "merge.ceiling: use")]
     for project, problem in cases:
         found = proc.profile_problem(project)
         assert found and found.startswith(problem), (project, found)
     for pr, problem in [({"draft": False}, "pr.draft: use true"), ({"one_job_one_pr": 1}, "pr.one_job_one_pr: use true"),
                         ({"max_open": 0}, "pr.max_open: give it as a whole number from 1 to 100"),
-                        ({"max_open": "3"}, "pr.max_open: give it"), ({"max_opn": 3}, "pr: unknown key max_opn")]:
+                        ({"max_open": "3"}, "pr.max_open: give it"), ({"max_opn": 3}, "pr: unknown key max_opn"),
+                        ({"draft": [True]}, "pr.draft: use true"), ({"one_job_one_pr": {}}, "pr.one_job_one_pr: use true")]:
         found = proc.pr_rules_problem(pr)
         assert found and found.startswith(problem), (pr, found)
     # Onboarding and every run make the one check that covers the container and run limits, and the profile.
@@ -268,7 +272,8 @@ def test_a_merge_profile_only_tightens_unattended_merge():
                    {"unattended_merge": True, "merge": {}},  # a merge block's mode defaults to supervised
                    {"unattended_merge": True, "merge": {"mode": "supervised"}},
                    {"unattended_merge": True, "merge": {"mode": "full_auto"}},
-                   {"unattended_merge": True, "merge": None}, {"unattended_merge": True, "merge": "unattended"}]:
+                   {"unattended_merge": True, "merge": None}, {"unattended_merge": True, "merge": "unattended"},
+                   {"unattended_merge": True, "merge": {"mode": "unattended", "ceiling": "BOGUS"}}]:  # invalid: a person merges
         assert proc.unattended_merge(config) is False, config
     assert proc.unattended_merge({"unattended_merge": True, "merge": {"mode": "unattended"}}) is True
 

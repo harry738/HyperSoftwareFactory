@@ -891,6 +891,7 @@ def test_a_supervised_merge_profile_keeps_a_person_merging():
         c.pop("merge")
         (CONF / "config.json").write_text(json.dumps(c))
 
+
 def test_an_unavailable_model_falls_to_the_next_one_down_the_ladder():
     label(18)
     res = factory("run", "demo", FAKE_UNAVAILABLE="fable")

@@ -167,7 +167,7 @@ A project's `config.json` may hold `schedule`, `tests` and `merge` blocks beside
 | `merge.ceiling` | `"LOW"`, `"MEDIUM"` or `"HIGH"`: the highest risk tier a job could merge unattended at | Reserved |
 | `merge.daily_cap` | A whole number from 0 to 100: the most unattended merges per day | Reserved |
 
-`merge.mode` is the only wired setting. An approved job merges without a person only when `unattended_merge` is the JSON boolean `true` and, if the project has a `merge` block, its `mode` is `"unattended"`. A `merge` block without `mode` counts as `"supervised"`, so adding the block keeps a person merging until `mode` says otherwise; `"unattended"` on its own allows nothing that `unattended_merge` does not. Always-stop rules, `sensitive_paths` and the `human-merge` label still send a job to a person whatever the profile says.
+`merge.mode` is the only wired setting. An approved job merges without a person only when `unattended_merge` is the JSON boolean `true`, the run profile is valid and, if the project has a `merge` block, its `mode` is `"unattended"`. A `merge` block without `mode` counts as `"supervised"`, so adding the block keeps a person merging until `mode` says otherwise; `"unattended"` on its own allows nothing that `unattended_merge` does not. Always-stop rules, `sensitive_paths` and the `human-merge` label still send a job to a person whatever the profile says.
 
 ## Central container limits
 
