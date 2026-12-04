@@ -11,7 +11,9 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -197,6 +199,82 @@ def test_ignores_inherited_quota_file():
     made = Path(re.search(r"throwaway home in (.+?) \(kept", res.stdout).group(1))
     job = json.loads(next((made / "home" / "work" / "demo" / "jobs").glob("001-*/job.json")).read_text())
     assert job["stage"] == "needs-human" and job["pr"] == 10, job
+
+
+def test_demo_refuses_a_real_factory_home():
+    home = real_home(TMP / "demo-refused")
+    before = snapshot(home)
+    env = {**os.environ, "FACTORY_HOME": str(home)}
+    res = subprocess.run([sys.executable, str(FACTORY), "test-drive", "--demo", "--pace", "0"], env=env,
+                         capture_output=True, text=True, timeout=60)
+    assert res.returncode != 0 and "unset FACTORY_HOME" in res.stderr, res.stdout + res.stderr
+    assert "throwaway home" not in res.stdout and snapshot(home) == before
+
+
+def test_demo_refuses_a_bad_pace_or_port():
+    for args in (["--pace", "x"], ["--pace", "61"], ["--port", "0"], ["--speed", "1"], ["--pace"]):
+        res = subprocess.run([sys.executable, str(FACTORY), "test-drive", "--demo", *args], capture_output=True, text=True, timeout=60)
+        assert res.returncode != 0 and "throwaway home" not in res.stdout, (args, res.stdout + res.stderr)
+
+
+def test_demo_drives_six_scenarios_and_serves_the_dashboard():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    env = {k: v for k, v in os.environ.items() if k != "FACTORY_HOME"}
+    demo = subprocess.Popen([sys.executable, str(FACTORY), "test-drive", "--demo", "--pace", "0", "--port", str(port)],
+                            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                            start_new_session=True)
+    lines = []
+    threading.Thread(target=lambda: lines.extend(demo.stdout), daemon=True).start()
+    try:
+        deadline = time.monotonic() + 1200
+        made = jobs = None
+        while time.monotonic() < deadline:
+            time.sleep(2)
+            assert demo.poll() is None, "".join(lines)
+            if made is None:
+                found = re.search(r"throwaway home in (.+?) \(kept", "".join(lines))
+                made = found and Path(found.group(1))
+                continue
+            jobs = {}
+            for f in (made / "home" / "work" / "demo" / "jobs").glob("*/job.json"):
+                try:
+                    j = json.loads(f.read_text())
+                    jobs[j["issue"]] = j
+                except (OSError, ValueError):
+                    pass
+            if len(jobs) == 6 and all(j["stage"] in ("merged", "needs-human") for j in jobs.values()):
+                break
+        else:
+            raise AssertionError(f"the demo did not finish: {jobs}\n" + "".join(lines))
+        out = "".join(lines)
+        assert f"http://localhost:{port}/" in out, out
+        projects = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/projects.json", timeout=10).read())
+        assert [p["slug"] for p in projects] == ["demo"], projects  # the throwaway home only: no registry, no real home
+        rounds = lambda n: (made / "home" / "work" / "demo" / "jobs" / jobs[n]["id"])
+        assert jobs[1]["stage"] == "merged" and jobs[1]["round"] == 1, jobs[1]  # clean APPROVE, merged
+        assert jobs[2]["stage"] == "merged" and jobs[2]["round"] == 2, jobs[2]
+        assert (rounds(2) / "round-1" / "checks.md").read_text().startswith("GATE: FAIL")  # the builder fixed it in round 2
+        assert jobs[3]["stage"] == "merged" and jobs[3]["round"] == 2, jobs[3]
+        assert (rounds(3) / "round-1" / "review-code.md").read_text().startswith("VERDICT: CHANGES")
+        assert jobs[4]["stage"] == "needs-human", jobs[4]
+        assert "CLAUDE.md" in (rounds(4) / f"round-{jobs[4]['round']}" / "checks.md").read_text()  # a protected path
+        assert jobs[5]["stage"] == "merged", jobs[5]
+        usage = [json.loads(line) for line in (rounds(5) / "usage.jsonl").read_text().splitlines()]
+        assert [r["class"] for r in usage if r["agent"] == "builder"] == ["quota", "ok"], usage  # held, then resumed
+        assert "usage limit" in out, out
+        assert jobs[6]["stage"] == "needs-human" and "human-merge" in jobs[6]["always_stop"][0], jobs[6]
+        (made / "home" / "work" / "demo" / "stop").write_text("")
+        assert demo.wait(timeout=300) == 0, "".join(lines)
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/projects.json", timeout=5)
+            raise AssertionError("the demo's dashboard is still running after the demo stopped")
+        except OSError:
+            pass
+    finally:
+        if demo.poll() is None:
+            proc.kill_tree(demo.pid)
 
 
 if __name__ == "__main__":

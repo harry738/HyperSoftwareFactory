@@ -730,7 +730,7 @@ def step(j):
             return advance(j, "needs-human")
         if not run_agent(j, "approver", f"PR: #{j['pr']}. Final round: {j['round']}."):
             return False
-        if first_line(d / "decision.md") == "APPROVE" and CONFIG.get("unattended_merge") is True and not j.get("held"):
+        if first_line(d / "decision.md") == "APPROVE" and proc.unattended_merge(CONFIG) and not j.get("held"):
             stage = "merging"
         else:  # ESCALATE, or approved with unattended merge off: a person merges
             return advance(j, "needs-human")
@@ -824,12 +824,15 @@ def update_checkout():
     if head.returncode != 0 or head.stdout.strip() != base:
         found = f"branch {head.stdout.strip()}" if head.returncode == 0 else "a detached HEAD"
         halt(f"{REPO} is on another branch: found {found}, expected {base}")
-    if git("status", "--porcelain", "--untracked-files=no").stdout.strip():
+    res = git("status", "--porcelain", "--untracked-files=no")
+    if res.returncode != 0:
+        halt(f"git status failed: {res.stderr.strip()}")
+    if res.stdout.strip():
         halt(f"{REPO} has uncommitted changes")
-    res = git("fetch", "origin", base)
+    res = git("fetch", "origin", "--", base)  # "--": a base starting with "-" is never read as an option
     if res.returncode != 0:
         halt(f"fetch failed: {(res.stderr or res.stdout).strip()}")
-    res = git("merge", "--ff-only", f"origin/{base}")
+    res = git("merge", "--ff-only", "--", f"origin/{base}")
     if res.returncode != 0:
         halt(f"cannot fast-forward {base} to origin/{base}: {(res.stderr or res.stdout).strip()}")
     print(f"checkout: {base} at {git('rev-parse', 'HEAD').stdout.strip()}", flush=True)

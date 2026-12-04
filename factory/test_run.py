@@ -924,6 +924,28 @@ def test_an_unattended_merge_fails_closed_unless_set_to_true():
     assert job_for_issue(17)["stage"] == "needs-human", job_for_issue(17)
 
 
+def test_a_supervised_merge_profile_keeps_a_person_merging():
+    config(unattended_merge=True, merge={"mode": "supervised"})  # the profile tightens: a person merges
+    label(99)
+    try:
+        res = factory("run", "demo")
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert job_for_issue(99)["stage"] == "needs-human", job_for_issue(99)
+        rows = json.loads(factory("check", "demo", "--json").stdout)
+        assert {"id": "run-profile", "ok": True, "what": "Run profile: merge", "fix": "", "change": ""} in rows, rows
+        config(merge={"mode": "full_auto"})  # not built: check says so, and the run refuses
+        out = factory("check", "demo").stdout
+        assert "NO   Run profile: merge.mode: full_auto is not built yet" in out, out
+        before = len(calls())
+        res = factory("run", "demo")
+        assert res.returncode != 0 and "merge.mode: full_auto is not built yet" in res.stdout + res.stderr, res.stdout + res.stderr
+        assert len(calls()) == before, "the run must not start"
+    finally:
+        c = config(unattended_merge=False)
+        c.pop("merge")
+        (CONF / "config.json").write_text(json.dumps(c))
+
+
 def test_an_unavailable_model_falls_to_the_next_one_down_the_ladder():
     label(18)
     res = factory("run", "demo", FAKE_UNAVAILABLE="fable")
@@ -1032,7 +1054,8 @@ def test_an_invalid_pr_policy_refuses_the_run():
                             ({"rules": [{"if": {"draft": "yes"}, "then": "notify", "why": "x"}]}, "pr rule 1: if:"),
                             ({"rules": [{"then": "notify", "why": " "}]}, "pr rule 1: why:"),
                             ({"rules": [{"then": "label", "why": "x"}]}, "pr rule 1: label:"),
-                            ({"max_open": 3}, "pr: unknown key max_open")]:
+                            ({"max_opn": 3}, "pr: unknown key max_opn"),
+                            ({"max_open": 0}, "pr.max_open: give it as a whole number from 1 to 100")]:
             config(pr=pr)
             res = policy()
             assert res.returncode == 2 and message in res.stdout + res.stderr, (pr, res.stdout + res.stderr)
@@ -1137,6 +1160,33 @@ def test_a_flake_passes_the_gate_when_the_project_allows_it():
     assert "flaky_policy passes it" in md and (rd / "checks-retry.log").exists(), md
     assert len(flakes) == 1 and flakes[0]["round"] == 1, flakes
     assert j["stage"] == "needs-human" and j["round"] == 1, j
+
+
+def test_a_third_flake_files_one_follow_up_issue_and_never_another():
+    log = JOBS / "flakes.jsonl"
+    rows = log.read_text().splitlines() if log.exists() else []
+    title = "Flaky checks: checks.sh flaked 3 times"
+    assert not any(i["title"].startswith("Flaky checks:") for i in gh_state()["issues"]), "filed before the third flake"
+    padding = [json.dumps({"day": "2026-01-01", "job": f"00{k}-earlier", "round": 1, "commit": "a" * 40, "merge": False})
+               for k in range(2 - len(rows))]
+    log.write_text("".join(r + "\n" for r in padding + rows))  # two flakes before this run, whatever ran earlier
+    j, _, flakes = run_with_checks_that_fail_once(30, flaky_policy="pass")
+    assert len(flakes) == 1, flakes
+    filed = [i for i in gh_state()["issues"] if i["title"].startswith("Flaky checks:")]
+    assert [i["title"] for i in filed] == [title] and filed[0]["labels"] == [], filed  # one, not queued
+    body = filed[0]["body"]
+    assert j["id"] in body and flakes[0]["commit"][:7] in body and "| gate |" in body and "@" not in body, body
+    assert (JOBS / "flaky-checks-issue").read_text().strip().endswith(f"/{filed[0]['number']}")
+    log.write_text(log.read_text() + log.read_text().splitlines()[-1] + "\n")  # a fourth flake
+    code = ("import importlib.machinery as m, importlib.util as u, sys\n"
+            "loader = m.SourceFileLoader('job', sys.argv[1])\n"
+            "job = u.module_from_spec(u.spec_from_loader('job', loader))\n"
+            "loader.exec_module(job)\n"
+            "job.file_flake_issue(); job.file_flake_issue()\n")
+    res = subprocess.run([sys.executable, "-c", code, str(BIN / "job")], env=env(FACTORY_PROJECT="demo", PYTHONPATH=str(BIN)),
+                         capture_output=True, text=True)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert sum(i["title"].startswith("Flaky checks:") for i in gh_state()["issues"]) == 1, "the flake issue was filed twice"
 
 
 def test_readiness_says_when_the_claude_cli_is_signed_out():
@@ -1446,6 +1496,10 @@ def test_the_command_limit_also_outranks_the_project_settings():
     drift = [(c["agent"], c["settings"], c["bash_timeouts"]) for c in calls() if not c["settings"]
              or [c["settings"]["env"]["BASH_MAX_TIMEOUT_MS"], c["settings"]["env"]["BASH_DEFAULT_TIMEOUT_MS"]] != c["bash_timeouts"]]
     assert not drift, drift  # every stage, and both routes carry the same limit
+    # On a Windows .cmd shim the JSON passes through cmd.exe: no metacharacters and paired quotes, so the
+    # arguments after it keep their quoting.
+    raw = {c["args"][c["args"].index("--settings") + 1] for c in calls()}
+    assert all(not set(s) & set("&|<>^%!") and s.count('"') % 2 == 0 for s in raw), raw
 
 
 def test_check_prints_the_readiness_checklist_and_changes_nothing():
@@ -1638,6 +1692,67 @@ def test_a_base_that_turns_red_during_the_ci_wait_holds_the_merge():
     finally:
         red_base()
         RED_BASE.unlink(missing_ok=True)
+
+
+def run_to_a_merge(n):
+    """Start a run that takes issue n to an unattended merge, with no CI settle pauses. Returns the run, the file
+    its output goes to (a pipe nobody reads could fill and stall it) and the config to put back."""
+    before = config()
+    config(unattended_merge=True, ci_settle_seconds=0)
+    label(n)
+    log = TMP / f"run-{n}.log"
+    with log.open("w") as f:
+        run = subprocess.Popen([sys.executable, str(BIN / "factory"), "run", "demo"], env=env(), stdout=f,
+                               stderr=subprocess.STDOUT, text=True)
+    return run, log, before
+
+
+def test_a_second_merge_waits_for_the_merge_lock():
+    sys.path.insert(0, str(BIN))
+    import proc
+    JOBS.mkdir(parents=True, exist_ok=True)
+    held = (JOBS / "merge.lock").open("w")  # another merge in this project holds the lock
+    proc.lock(held)
+    (JOBS / "merge.holder.json").write_text(json.dumps({"job": "000-other", "pid": os.getpid()}))
+    merged = lambda: [p["number"] for p in gh_state()["prs"] if p["state"] == "MERGED"]
+    already = merged()
+    run, log, before = run_to_a_merge(82)
+
+    def approved_and_waiting():  # `job merge` takes the lock before it moves the job out of approve
+        return any(json.loads(f.read_text())["stage"] == "approve" and (f.parent / "decision.md").exists()
+                   and (f.parent / "decision.md").read_text().startswith("APPROVE") for f in JOBS.glob("*/job.json"))
+    try:
+        deadline = time.monotonic() + 900
+        while not approved_and_waiting():
+            assert run.poll() is None and time.monotonic() < deadline, log.read_text()
+            time.sleep(1)
+        time.sleep(5)
+        assert run.poll() is None and approved_and_waiting() and merged() == already, (merged(), already)
+    finally:
+        held.close()  # the other merge ends
+        run.wait(timeout=900)
+        out = log.read_text()
+        (CONF / "config.json").write_text(json.dumps(before))
+    assert run.returncode == 0, out
+    assert "waiting for the merge lock, held by job 000-other" in out, out
+    j = job_for_issue(82)
+    assert j["stage"] == "merged", j
+    assert not (JOBS / "merge.holder.json").exists()  # the merge that ends takes its note away
+
+
+def test_a_merge_lock_left_by_a_dead_process_does_not_block():
+    gone = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True, text=True)
+    JOBS.mkdir(parents=True, exist_ok=True)
+    (JOBS / "merge.holder.json").write_text(json.dumps({"job": "000-gone", "pid": int(gone.stdout)}))
+    run, log, before = run_to_a_merge(83)
+    try:
+        run.wait(timeout=900)
+        out = log.read_text()
+    finally:
+        (CONF / "config.json").write_text(json.dumps(before))
+    assert run.returncode == 0 and "waiting for the merge lock" not in out, out
+    assert job_for_issue(83)["stage"] == "merged", job_for_issue(83)
+    assert not (JOBS / "merge.holder.json").exists()
 
 
 def setup_cmd(*args, answers=None, **extra):
@@ -1880,18 +1995,62 @@ def move_base(name):
 def test_a_dirty_checkout_stops_the_run_and_is_left_as_it_was():
     label(70)  # a queued issue: without the stop, intake would run
     agents_md = REPO / "AGENTS.md"
-    original = agents_md.read_text()
+    original = agents_md.read_bytes()  # bytes, so the restore keeps the line endings whatever git's settings
     head, made = rev("rev-parse", "HEAD"), len(calls())
     try:
-        agents_md.write_text(original + "an edit in progress\n")
+        agents_md.write_bytes(original + b"an edit in progress\n")
         res = factory("run", "demo")
         assert res.returncode != 0, res.stdout + res.stderr
         assert "checkout:" in res.stdout and "uncommitted changes" in res.stdout, res.stdout + res.stderr
         assert len(calls()) == made, calls()[made:]
         assert rev("rev-parse", "HEAD") == head and rev("symbolic-ref", "--short", "HEAD") == "main"
-        assert agents_md.read_text() == original + "an edit in progress\n"
+        assert agents_md.read_bytes() == original + b"an edit in progress\n"
     finally:
-        agents_md.write_text(original)
+        agents_md.write_bytes(original)
+        gh_state(lambda s: s["issues"][69].update(labels=[]))
+
+
+def test_a_checkout_git_cannot_read_stops_the_run():
+    label(70)
+    index = REPO / ".git" / "index"
+    original, made = index.read_bytes(), len(calls())
+    try:
+        index.write_bytes(b"not an index")  # git status fails: it must not read as clean
+        res = factory("run", "demo")
+        assert res.returncode != 0, res.stdout + res.stderr
+        assert "checkout: git status failed" in res.stdout, res.stdout + res.stderr
+        assert len(calls()) == made, calls()[made:]
+    finally:
+        index.write_bytes(original)
+        gh_state(lambda s: s["issues"][69].update(labels=[]))
+
+
+def test_a_detached_checkout_stops_the_run_and_is_left_as_it_was():
+    label(70)
+    head, made = rev("rev-parse", "HEAD"), len(calls())
+    git("checkout", "-q", "--detach", cwd=REPO)
+    try:
+        res = factory("run", "demo")
+        assert res.returncode != 0, res.stdout + res.stderr
+        assert "found a detached HEAD, expected main" in res.stdout, res.stdout + res.stderr
+        assert len(calls()) == made, calls()[made:]
+        assert rev("rev-parse", "HEAD") == head
+    finally:
+        git("checkout", "-q", "main", cwd=REPO)
+        gh_state(lambda s: s["issues"][69].update(labels=[]))
+
+
+def test_a_checkout_that_cannot_fetch_stops_the_run():
+    label(70)
+    url, made = rev("remote", "get-url", "origin"), len(calls())
+    git("remote", "set-url", "origin", str(TMP / "no-such-origin.git"), cwd=REPO)
+    try:
+        res = factory("run", "demo")
+        assert res.returncode != 0, res.stdout + res.stderr
+        assert "checkout: fetch failed" in res.stdout, res.stdout + res.stderr
+        assert len(calls()) == made, calls()[made:]
+    finally:
+        git("remote", "set-url", "origin", url, cwd=REPO)
         gh_state(lambda s: s["issues"][69].update(labels=[]))
 
 
