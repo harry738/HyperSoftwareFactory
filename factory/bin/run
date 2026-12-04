@@ -41,6 +41,15 @@ A project can also have a daily budget (`daily_budget_usd`, UTC days). Once
 today's spend across all its jobs reaches it, the run ends before the next stage
 and every job stays where it is, for the next run to pick up.
 
+Before each attempt of a stage, its cost is reserved against the job and daily budgets, under a lock and in one
+write of the jobs folder's reservations.json, so stages running at once (parallel reviewers, or another run) count
+each other: it reserves stage_budget_usd, or what is left of either budget when that is less, and the attempt's
+cost cap is what it reserved. The reservations never add up past either budget, but the cap is the CLI's
+--max-budget-usd, which can overshoot by its last turn, so the real spend can. When the attempt ends its usage row
+settles the reservation, at its real cost or, when it reported none, at the reservation; an attempt that never ran
+releases it. Every open reservation counts against today's room, whatever day it was made, since its usage row is
+charged to the day it settles.
+
 Each row in a job's usage.jsonl has a `class`: why the stage ended (ok, quota, transient, timeout, stall,
 limit, config or failed). A stage that hits the subscription's usage limit (quota) is not the job's fault:
 the run ends the same way, the job stays in its stage, and the next run resumes the stage's session.
@@ -64,7 +73,9 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -134,7 +145,11 @@ VERIFY = (BIN.parents[1] / "deploy" / "verify.py").as_posix()  # the same path i
 OUTPUTS = {"intake": "intake.md", "spec-writer": "spec.md", "builder": "build.md", "approver": "decision.md"}
 # Reviewers run in parallel threads, and append mode on Windows is a seek and a write, not
 # one atomic append: two rows written at once can overwrite each other and break the file.
-USAGE_LOCK = threading.Lock()
+USAGE_LOCK = threading.RLock()  # reentrant: reserve() reads the usage files while it holds it
+RESERVATIONS = JOBS / "reservations.json"  # attempts running now, each holding room in the job and daily budgets
+# A reservation older than this was left by a run that died: no attempt can still be running for it (watch kills an
+# attempt past TIMEOUT, twice at most when it restarts for new MCP tools), so it no longer counts.
+RESERVATION_LIFE = 2 * TIMEOUT + 600
 RUN = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")  # this run's start, on each usage row: counts holds
 # The tools each MCP server has offered a stage, kept in the factory home: a server's first list is its baseline,
 # and a tool it adds later is quarantined (proc.mcp_grant). Parallel reviewers update it, so one at a time.
@@ -325,18 +340,74 @@ def record_mcp_tools(j, agent, servers, offered, statuses=None):
 
 
 def over_budget(j, agent):
-    """Why the job may not start another attempt of this stage, or None. Today's spend reaching the daily
-    budget ends the whole run instead (Halt), so every job waits for the next day. A central job_budget_usd
-    ceiling caps existing jobs too, even when job.json kept a higher stored budget."""
-    spent = sum(r["cost_usd"] for r in usage(j))
+    """Why the job may not start another attempt of this stage, or None, without counting open reservations.
+    Kept for test_policy_revisions.py; run_agent reserves through reserve() instead."""
+    return budget_room(j, agent, {})[0]
+
+
+def budget_room(j, agent, held):
+    """(why the attempt may not start or None, the dollars it may reserve): stage_budget_usd, or less when less is
+    left of the job's or today's budget once the open reservations (`held`) are counted. Today's spend reaching the
+    daily budget ends the whole run instead (Halt). A central job_budget_usd ceiling caps existing jobs too, even
+    when job.json kept a higher stored budget."""
+    def holding(usd):
+        return f" and holds ${usd:.2f} for stages running now" if usd else ""
+    room = [STAGE_BUDGET]
+    if DAILY_BUDGET is not None:
+        day, running = spent_today(), round(sum(r["usd"] for r in held.values()), 2)
+        if round(DAILY_BUDGET - day - running, 2) <= 0:
+            wait = "tomorrow's run" if day >= DAILY_BUDGET else "a run after the stages running now finish"
+            raise Halt(f"The project has spent ${day:.2f}{holding(running)} of its ${DAILY_BUDGET:.2f} daily budget "
+                       f"today, before {j['id']}'s {agent} stage. Every job waits for {wait}.")
+        room.append(round(DAILY_BUDGET - day - running, 2))
     limits = [v for v in (j.get("budget_usd"), CENTRAL_JOB_BUDGET) if v is not None]
-    budget = min(limits) if limits else None
-    if DAILY_BUDGET is not None and spent_today() >= DAILY_BUDGET:
-        raise Halt(f"The project has spent ${spent_today():.2f} of its ${DAILY_BUDGET:.2f} daily budget today, "
-                   f"before {j['id']}'s {agent} stage. Every job waits for tomorrow's run.")
-    if budget is not None and spent >= budget:
-        return f"The job has spent ${spent:.2f} of its ${budget:.2f} budget, before the {agent} stage."
-    return None
+    if limits:
+        budget, spent = min(limits), sum(r["cost_usd"] for r in usage(j))
+        mine = round(sum(r["usd"] for r in held.values() if r["job"] == j["id"]), 2)
+        if round(budget - spent - mine, 2) <= 0:
+            return (f"The job has spent ${spent:.2f}{holding(mine)} of its ${budget:.2f} budget, "
+                    f"before the {agent} stage."), 0
+        room.append(round(budget - spent - mine, 2))
+    return None, min(room)
+
+
+@contextmanager
+def budget_lock():
+    """Hold the project's budget lock, against this run's other threads and any other process, and yield the open
+    reservations (id -> job, agent, usd, at) without those past RESERVATION_LIFE. save() writes them back."""
+    JOBS.mkdir(parents=True, exist_ok=True)
+    with USAGE_LOCK, (JOBS / "budget.lock").open("w") as f:
+        proc.lock(f)
+        held = json.loads(RESERVATIONS.read_text()) if RESERVATIONS.exists() else {}
+        yield {k: r for k, r in held.items() if time.time() - r["at"] < RESERVATION_LIFE}
+
+
+def save(held):
+    """Write the reservations in one replace, while budget_lock is held."""
+    part = RESERVATIONS.with_suffix(".part")
+    part.write_text(json.dumps(held, indent=1) + "\n", encoding="utf-8")
+    os.replace(part, RESERVATIONS)
+
+
+def reserve(j, agent):
+    """Before an attempt: reserve its cost against the job and daily budgets, so the reservations of attempts running
+    at once never add up past either. Returns (reservation id, dollars reserved, which is the attempt's cost cap), or
+    (None, why it may not start); raises Halt when today's budget is spent."""
+    with budget_lock() as held:
+        why, usd = budget_room(j, agent, held)
+        if why:
+            return None, why
+        rid = uuid.uuid4().hex
+        held[rid] = {"job": j["id"], "agent": agent, "usd": usd, "at": time.time()}
+        save(held)
+        return rid, usd
+
+
+def release(rid):
+    """Drop a reservation whose attempt never wrote its usage row. Nothing to do once it was settled."""
+    with budget_lock() as held:
+        if held.pop(rid, None):
+            save(held)
 
 
 def failure_class(how, result, tail):
@@ -406,7 +477,17 @@ def quota_seen(j, agent, started, ran):
 
 def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None):
     """One stage: a headless Claude Code run, inside its limits. True when it finished cleanly.
-    `tools` narrows which tools exist, `allow` what they may do without asking; the rest is denied."""
+    `tools` narrows which tools exist, `allow` what they may do without asking; the rest is denied.
+    However it ends, a reservation an attempt took and did not settle is released."""
+    reserved = []
+    try:
+        return attempts(j, agent, message, reserved, model, resume, allow, tools)
+    finally:
+        for rid in reserved:
+            release(rid)
+
+
+def attempts(j, agent, message, reserved, model, resume, allow, tools):
     d = JOBS / j["id"]
     definition = agent_definition(agent)
     definition["model"] = model or definition["model"]
@@ -473,8 +554,10 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
             time.sleep(wait)
             # Every attempt, not only the first: a retry or a model further down the ladder spends too.
             over_quota(j, agent)
-            if over := over_budget(j, agent):
-                return stop(j, over)
+            rid, cap = reserve(j, agent)
+            if rid is None:
+                return stop(j, cap)
+            reserved.append(rid)
             grants, denied = mcp_rules()
 
             def unruled(offered):  # tools of a narrowed server this stage has no rule for: offered for the first time
@@ -488,7 +571,7 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
                     "--settings", json.dumps({"env": pinned}),
                     *(["--mcp-config", f"{jd}/{mcp.name}"] if servers else []),
                     *(["--disallowedTools", *denied] if denied else []),
-                    "--max-turns", str(MAX_TURNS), "--max-budget-usd", str(STAGE_BUDGET),
+                    "--max-turns", str(MAX_TURNS), "--max-budget-usd", str(cap),
                     "--permission-mode", "dontAsk", "--tools", *(tools or definition["tools"]),
                     "--allowedTools", *(allow or definition["tools"]), *grants,
                     "--add-dir", *(["/job", "/out"] if DOCKER else [d.as_posix(), REPO.as_posix()])]
@@ -518,18 +601,18 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
                     (d / name).parent.mkdir(parents=True, exist_ok=True)
                     (d / name).write_bytes(data)
             said = str(result.get("result") or " ".join(tail))[-300:].strip()
-            # A stage that reported no cost (killed, stalled, crashed) is charged its whole stage budget,
-            # marked as an estimate: it may have spent that much, and the job and daily budgets count it.
+            # A stage that reported no cost (killed, stalled, crashed) is charged its whole reservation (its cost
+            # cap), marked as an estimate: it may have spent that much, and the job and daily budgets count it.
             cost = result.get("total_cost_usd")
             row = {"agent": agent, "model": m, "mcp": sorted(servers), "round": j["round"], "ok": how == "ok",
-                   "how": how, "class": failure_class(how, result, tail), "cost_usd": STAGE_BUDGET if cost is None else cost,
+                   "how": how, "class": failure_class(how, result, tail), "cost_usd": cap if cost is None else cost,
                    "session": result.get("session_id"), "seconds": int(time.monotonic() - start), "day": today(),
                    "policy_id": POLICY, "run": RUN}
             if cost is None:
                 row["estimated"] = True
             if row["class"] == "quota" and quota_clear(started):  # the windows have room: retry, or the ladder, as before
                 row["class"] = "failed" if UNAVAILABLE.search(str(result.get("result") or "")) else "transient"
-            with USAGE_LOCK:  # one read and write: parallel reviewers each count their own holds, not each other's
+            with budget_lock() as running:  # parallel reviewers each count their own holds, not each other's
                 path = d / "usage.jsonl"
                 held = set()  # the runs that held this stage for the usage limit since it last finished
                 for i, r in enumerate(json.loads(line) for line in (path.read_text().splitlines() if path.exists() else [])):
@@ -540,6 +623,8 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
                     said += f" ({row['why']}; not held again)"
                 with path.open("a") as f:
                     f.write(json.dumps(row) + "\n")
+                running.pop(rid, None)  # settled: the row now counts what the reservation held
+                save(running)
             quota_seen(j, agent, started, (bool(result.get("session_id")) and row["class"] != "config") or spoke)
             if row["class"] == "quota":  # not the job's fault: it stays in its stage, its round unused, until the reset
                 raise Halt(f"{j['id']}'s {agent} stage hit the subscription's usage limit ({said}). The job stays in "
@@ -566,7 +651,7 @@ def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None
     if how == "stall":
         return stop(j, f"The {agent} stage produced no output for {STALL // 60} minutes and was stopped.")
     if "max_" in str(result.get("subtype")):  # the CLI's own turn or cost cap
-        return stop(j, f"The {agent} stage hit its limit ({result['subtype']}): {MAX_TURNS} turns or ${STAGE_BUDGET}.")
+        return stop(j, f"The {agent} stage hit its limit ({result['subtype']}): {MAX_TURNS} turns or ${cap}.")
     return say(j, f"{agent} failed: {said}")
 
 

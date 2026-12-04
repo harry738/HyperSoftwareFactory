@@ -308,7 +308,7 @@ def wizard(name, only=None, approval=None):
 
 def loop(name, every):
     """Run the queue, wait `every` seconds after it ends, and repeat until work/<name>/stop exists.
-    The stop file is only read between runs: a run in progress is never interrupted."""
+    The loop reads the stop file only between runs; within a run, only the gate's checks are cancelled by it."""
     if name not in projects():
         die(f"no project {name!r} in {HOME / 'projects'}; onboard it first")
     stop = HOME / "work" / name / "stop"
