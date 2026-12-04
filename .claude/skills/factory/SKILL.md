@@ -158,7 +158,8 @@ finished:
   After CI it checks the always-stop rules again, and if the base moved it syncs, gates and waits for CI
   again, up to three times. A PR a person merged during the wait ends the job `merged`. If any
   of that fails it moves the job to `needs-human` and says why. When
-  `unattended_merge` is off in `config.json` it refuses: run
+  `unattended_merge` is off in `config.json`, or a `merge` block keeps the
+  project supervised, it refuses: run
   `factory/bin/job advance <id> needs-human`, which marks the PR ready and
   leaves the merge to a person.
 - `ESCALATE`: `factory/bin/job advance <id> needs-human`. It marks the PR ready,
