@@ -4,7 +4,10 @@ issue (AC-1, AC-2, ...), and a spec that drops one does not pass. Plain text mat
 The issue's criteria are the top-level list items under its `Acceptance` heading (`## Acceptance`,
 `**Acceptance criteria**`, or `Acceptance:` on a line of its own), up to the next heading or `Label:` line.
 The spec carries criterion N as `AC-N: <the issue's words>` under `## Acceptance criteria`, then how to verify
-it. Markdown marks (`*`, `_`, backticks) and case do not count in the match."""
+it. Markdown marks (`*`, `_`, backticks) and case do not count in the match.
+
+RM-079: the code review must give PASS for every AC ID in the spec. A FAIL, an ID with no verdict, or a spec
+or review that cannot be read turns its PASS into CHANGES (`verdict_problems`, applied by `job sync`)."""
 
 import re
 
@@ -88,6 +91,21 @@ def verdicts(review_md):
     found = {}
     for line in section(review_md, "Acceptance"):
         m = VERDICT.search(line)
-        if m:
-            found.setdefault(m.group(1), m.group(2))
+        if m and found.get(m.group(1)) != "FAIL":  # an ID given twice: a FAIL anywhere stands
+            found[m.group(1)] = m.group(2)
     return found
+
+
+def verdict_problems(spec_md, review_md):
+    """Why the code review cannot pass the spec's acceptance criteria, or "" when every AC ID has a PASS.
+    Fails closed: a spec with no AC IDs, or a text that is not a string, has a problem."""
+    if not isinstance(spec_md, str) or not isinstance(review_md, str):
+        return "spec.md or review-code.md could not be read."
+    ids = spec_entries(spec_md)[0]
+    if not ids:
+        return "spec.md has no AC IDs to check the code review against."
+    found = verdicts(review_md)
+    failed = [i for i in ids if found.get(i) == "FAIL"]
+    missing = [i for i in ids if i not in found]
+    why = ([f"review-code.md gives FAIL for {', '.join(failed)}."] if failed else []) +           ([f"review-code.md gives no PASS or FAIL for {', '.join(missing)} under `## Acceptance`."] if missing else [])
+    return " ".join(why)
