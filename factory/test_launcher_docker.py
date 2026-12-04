@@ -530,7 +530,7 @@ def accepted(agent, issue, prompt):
     elif agent == "spec-writer" and issue == 4:
         (out / "spec.md").write_text("STATUS: BLOCKED\n\nStop after setup.\n")
     elif agent == "spec-writer":
-        (out / "spec.md").write_text("# Add a file\n\n## Acceptance criteria\n1. feature.txt exists\n")
+        (out / "spec.md").write_text("# Add a file\n\n## Acceptance criteria\n1. AC-1: feature.txt exists\n")
     elif agent == "builder":
         Path("/work/feature.txt").write_text("issue 3\n")
         command = re.search(r"Checks command: (.+?)\.(?: |$)", prompt).group(1)
