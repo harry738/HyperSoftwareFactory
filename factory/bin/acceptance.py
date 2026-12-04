@@ -2,20 +2,23 @@
 issue (AC-1, AC-2, ...), and a spec that drops one does not pass. Plain text matching: no model decides it.
 
 The issue's criteria are the top-level list items under its `Acceptance` heading (`## Acceptance`,
-`**Acceptance criteria**`, or `Acceptance:` on a line of its own), up to the next heading. The spec carries
-criterion N as `AC-N: <the issue's words>` under `## Acceptance criteria`, then how to verify it."""
+`**Acceptance criteria**`, or `Acceptance:` on a line of its own), up to the next heading or `Label:` line.
+The spec carries criterion N as `AC-N: <the issue's words>` under `## Acceptance criteria`, then how to verify
+it. Markdown marks (`*`, `_`, backticks) and case do not count in the match."""
 
 import re
 
-ISSUE_HEADING = re.compile(r"#{1,6}\s*acceptance\b.*|(\*\*|__)acceptance\b.*\1:?|acceptance( criteria)?:", re.I)
+ISSUE_HEADING = re.compile(r"#{1,6}\s*acceptance(?:\s+criteria)?\s*:?|(\*\*|__)acceptance(?:\s+criteria)?[.:]?\1:?"
+                           r"|acceptance(?: criteria)?:", re.I)
 OTHER_HEADING = re.compile(r"#{1,6}\s|(\*\*|__)[^*_].*\1:?$")
+LABEL = re.compile(r"[A-Za-z][^:]{0,60}:")  # `Out of scope:` on a line of its own, not indented
 ITEM = re.compile(r"(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.*)")
-SPEC_ENTRY = re.compile(r"\s*(?:[-*+]|\d+[.)])?\s*[*_`]*(AC-\d+)\b[*_`]*[:.)]?\s*(.*)")
+SPEC_ENTRY = re.compile(r"(\s*)((?:[-*+]|\d+[.)])?)\s*[*_`]*(AC-\d+)\b[*_`]*[:.)]?\s*(.*)")
 VERDICT = re.compile(r"\b(AC-\d+)\b\W*(PASS|FAIL)\b")
 
 
 def norm(text):
-    return " ".join(text.lower().split()).rstrip(".;:,")
+    return " ".join(re.sub(r"[*_`]", "", text).lower().split()).rstrip(".;:,")
 
 
 def issue_body(issue_md):
@@ -34,7 +37,7 @@ def issue_criteria(issue_md):
             continue
         if not inside:
             continue
-        if OTHER_HEADING.match(bare):
+        if OTHER_HEADING.match(bare) or (criteria and LABEL.fullmatch(line)):
             break
         item = ITEM.fullmatch(line)
         if item:
@@ -55,18 +58,19 @@ def spec_entries(spec_md):
     entries, twice, last = {}, [], None
     for line in section(spec_md, "Acceptance"):
         m = SPEC_ENTRY.fullmatch(line)
-        if m:
-            last = m.group(1)
+        if m and (m.group(2) or not m.group(1)):  # an indented line with no bullet goes on the entry before it
+            last = m.group(3)
             if last in entries:
                 twice.append(last)
-            entries[last] = m.group(2)
+            entries[last] = m.group(4)
         elif last:
             entries[last] += " " + line.strip()
     return {k: norm(v) for k, v in entries.items()}, twice
 
 
-def problems(issue_md, spec_md):
-    """Why the spec breaks the contract, or "" when it keeps it."""
+def problems(issue_md, spec_md, rescoped=False):
+    """Why the spec breaks the contract, or "" when it keeps it. Only a rescoped job (intake's
+    `RESCOPED: yes`) may mark an issue criterion `Out of scope`."""
     entries, twice = spec_entries(spec_md)
     if not entries:
         return "spec.md has no acceptance criteria with IDs: write each as `AC-<n>: ...` under `## Acceptance criteria`."
@@ -74,6 +78,8 @@ def problems(issue_md, spec_md):
     for n, criterion in enumerate(issue_criteria(issue_md), 1):
         if criterion not in entries.get(f"AC-{n}", ""):
             why.append(f"AC-{n} must carry the issue's acceptance criterion {n} word for word: \"{criterion}\".")
+        elif not rescoped and "out of scope" in entries[f"AC-{n}"].replace(criterion, ""):
+            why.append(f"AC-{n} is marked out of scope, but intake did not rescope the issue.")
     return " ".join(why)
 
 

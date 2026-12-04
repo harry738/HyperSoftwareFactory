@@ -74,10 +74,11 @@ The approver escalates to a human when one of these is a product decision.
   heading. Criterion N of that list is `AC-N`: copy its words exactly after
   the ID, in the same order, then add how to check it. Number your own
   criteria after the issue's. Never drop, merge, reword or renumber one: the
-  factory checks this by script and sends back a spec that does. If intake's
-  Scope leaves one out, keep its line and write `Out of scope: <why>` after
-  it, so the narrowing is explicit. With no `Acceptance` heading in the
-  issue, write your own criteria from AC-1.
+  factory checks this by script and sends back a spec that does. If intake
+  says `RESCOPED: yes` and its Scope leaves one out, keep its line and write
+  `Out of scope: <why>` after it, so the narrowing is explicit; the script
+  refuses that mark when intake did not rescope. With no `Acceptance` heading
+  in the issue, write your own criteria from AC-1.
 - Don't stop to ask. Intake already asked the author everything only they
   could answer. Make the remaining calls yourself and list them under
   Assumptions.
