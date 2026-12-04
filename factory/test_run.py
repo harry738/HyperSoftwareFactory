@@ -122,10 +122,12 @@ elif a[:2] == ["pr", "checks"]:
     if os.environ.get("FAKE_CHECKS") and not (os.environ.get("FAKE_RERUN_PASSES") and pr().get("rerun")):  # they stay on the PR until a re-run, as on GitHub
         pr()["checks"] = json.loads(os.environ["FAKE_CHECKS"])
         path.write_text(json.dumps(s, indent=1))
-    if "--watch" in a and "--fail-fast" not in a:  # a watch that lasts until every check has finished
-        pr()["finished"] = True
-    for c in pr().get("checks") if pr().get("finished") and isinstance(pr().get("checks"), list) else []:
-        c["bucket"] = "pass" if c["bucket"] == "pending" else c["bucket"]
+    run_of = lambda c: (re.search(r"/runs/(\d+)/", c.get("link") or "") or [None, None])[1]
+    if "--watch" in a and "--fail-fast" not in a:  # a watch that lasts until every check has finished: their runs end
+        s.setdefault("finished_runs", []).extend(run_of(c) for c in pr().get("checks") or [] if isinstance(c, dict))
+    for p in s["prs"]:  # a run that ended has ended on every PR whose checks point at it, as on GitHub
+        for c in p.get("checks") if isinstance(p.get("checks"), list) else []:
+            c["bucket"] = "pass" if c["bucket"] == "pending" and run_of(c) in s.get("finished_runs", []) else c["bucket"]
     path.write_text(json.dumps(s, indent=1))  # a failed watch exits before the end
     if "--watch" in a:  # the CI wait: the base and the labels can change while it lasts
         waits = pr()["ci_waits"] = pr().get("ci_waits", 0) + 1
