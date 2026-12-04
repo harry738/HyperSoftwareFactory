@@ -20,7 +20,7 @@ pip install -r requirements.txt
 bash scripts/test.sh
 ```
 
-`scripts/test.sh` runs every `test_*.py` under `scripts/` and `factory/` and stops at the first failure. CI runs the same command. It needs Python 3, git and bash, and `lsof` on Linux. It needs no GitHub access and makes no model calls.
+`scripts/test.sh` runs every `test_*.py` under `scripts/` and `factory/` and stops at the first failure. A local run sets nothing and runs every file in order. CI calls the same script: one job runs the ordered prefix of `factory/test_run.py`, other jobs run the later tests in that file in parallel, and one job runs every other file. The required checks pass only when all of those jobs passed. It needs Python 3, git and bash, and `lsof` on Linux. It needs no GitHub access and makes no model calls.
 
 - Tests are plain Python scripts: `test_*` functions with bare `assert`, run from `__main__`. There is no test framework.
 - `factory/test_run.py` runs the central layout end to end, with stand-ins for `gh` and `claude`.
