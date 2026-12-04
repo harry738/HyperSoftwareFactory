@@ -36,7 +36,7 @@ def load_script(name):
 
 
 job = load_script("job")
-job.JOBS = TMP  # job folders go here, not in factory/jobs
+job.JOBS = TMP  # job folders go here, not in the home's work/test/jobs
 REAL_RUN = job.run  # tests that fake git replace job.run, then restore this
 
 

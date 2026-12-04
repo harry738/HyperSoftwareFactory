@@ -142,6 +142,11 @@ def setup():
     os.environ["GCM_INTERACTIVE"] = "never"
 
 
+# A project's folder name under <home>/projects/ and <home>/work/: onboard refuses any other, and layout() checks it.
+PROJECT_NAME = r"[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9_-])?"
+PROJECT_NAME_RULE = 'use ASCII letters, digits, ".", "_" and "-", start with a letter or digit, and do not end with "."'
+
+
 def layout():
     """Where the factory's files are.
 
@@ -149,8 +154,9 @@ def layout():
     is installed. A project's config is in <home>/projects/<project>/, and its
     clone, worktrees and jobs are in <home>/work/<project>/, so nothing of the
     factory's is inside the project's repo.
-    When either is unset or empty, this prints how to set them and exits 1,
-    before reading or writing anything.
+    When either is unset or empty, FACTORY_PROJECT is not a plain folder name, or
+    the project has no config.json, this says so and exits 1, before reading or
+    writing anything else.
     """
     home, project = os.environ.get("FACTORY_HOME"), os.environ.get("FACTORY_PROJECT")
     if not (home and project):
@@ -162,7 +168,15 @@ def layout():
               "  FACTORY_HOME=<home> FACTORY_PROJECT=<project> python factory/bin/job feedback <id>",
               file=sys.stderr)
         sys.exit(1)
+    if not re.fullmatch(PROJECT_NAME, project):  # so it cannot point outside <home>/projects/
+        print(f'factory: FACTORY_PROJECT "{project}" is not a plain folder name: {PROJECT_NAME_RULE}',
+              file=sys.stderr)
+        sys.exit(1)
     conf, work = Path(home) / "projects" / project, Path(home) / "work" / project
+    if not (conf / "config.json").is_file():
+        print(f"factory: project {project!r} has no {conf / 'config.json'}; onboard it first:\n"
+              f"  python factory/bin/factory onboard <owner/repo> --name {project}", file=sys.stderr)
+        sys.exit(1)
     return {"repo": work / "repo", "jobs": work / "jobs", "worktrees": work / "worktrees",
             "config": conf / "config.json", "checks": conf / "checks.sh", "setup": conf / "setup.sh"}
 
