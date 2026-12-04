@@ -823,7 +823,7 @@ def test_a_stopped_check_is_told_again_after_the_line_fully_clears():
     assert res.returncode == 0 and (job(8)["round"], feedbacks(8)) == (before[0] + 1, before[1] + 1), res.stdout + res.stderr
     feedback = (folder(8) / f"feedback-{feedbacks(8)}.md").read_text()
     assert "- lint:" in feedback and "- tests:" not in feedback, feedback
-    assert next(e for e in reversed(events(8)) if e["from"] == "needs-human")["ci_class"] == "code", events(8)
+    assert next(e for e in reversed(events(8)) if e.get("from") == "needs-human")["ci_class"] == "code", events(8)
     checks_on([other, *mine], [])
     res = factory("run", "demo")
     assert res.returncode == 0 and "line cleared: tests" in res.stdout, res.stdout + res.stderr
