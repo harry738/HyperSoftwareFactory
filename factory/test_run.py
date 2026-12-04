@@ -870,6 +870,27 @@ def test_an_unattended_merge_fails_closed_unless_set_to_true():
     assert job_for_issue(17)["stage"] == "needs-human", job_for_issue(17)
 
 
+def test_a_supervised_merge_profile_keeps_a_person_merging():
+    config(unattended_merge=True, merge={"mode": "supervised"})  # the profile tightens: a person merges
+    label(99)
+    try:
+        res = factory("run", "demo")
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert job_for_issue(99)["stage"] == "needs-human", job_for_issue(99)
+        rows = json.loads(factory("check", "demo", "--json").stdout)
+        assert {"id": "run-profile", "ok": True, "what": "Run profile: merge", "fix": "", "change": ""} in rows, rows
+        config(merge={"mode": "full_auto"})  # not built: check says so, and the run refuses
+        out = factory("check", "demo").stdout
+        assert "NO   Run profile: merge.mode: full_auto is not built yet" in out, out
+        before = len(calls())
+        res = factory("run", "demo")
+        assert res.returncode != 0 and "merge.mode: full_auto is not built yet" in res.stdout + res.stderr, res.stdout + res.stderr
+        assert len(calls()) == before, "the run must not start"
+    finally:
+        c = config(unattended_merge=False)
+        c.pop("merge")
+        (CONF / "config.json").write_text(json.dumps(c))
+
 def test_an_unavailable_model_falls_to_the_next_one_down_the_ladder():
     label(18)
     res = factory("run", "demo", FAKE_UNAVAILABLE="fable")
@@ -978,7 +999,8 @@ def test_an_invalid_pr_policy_refuses_the_run():
                             ({"rules": [{"if": {"draft": "yes"}, "then": "notify", "why": "x"}]}, "pr rule 1: if:"),
                             ({"rules": [{"then": "notify", "why": " "}]}, "pr rule 1: why:"),
                             ({"rules": [{"then": "label", "why": "x"}]}, "pr rule 1: label:"),
-                            ({"max_open": 3}, "pr: unknown key max_open")]:
+                            ({"max_opn": 3}, "pr: unknown key max_opn"),
+                            ({"max_open": 0}, "pr.max_open: give it as a whole number from 1 to 100")]:
             config(pr=pr)
             res = policy()
             assert res.returncode == 2 and message in res.stdout + res.stderr, (pr, res.stdout + res.stderr)

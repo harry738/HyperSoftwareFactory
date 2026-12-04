@@ -221,6 +221,68 @@ def test_record_policy_uses_passed_snapshots_and_rollback_is_serialised():
     assert json.loads(proj.read_text(encoding="utf-8")) == final[-1]["after"], final[-2:]
 
 
+def test_a_run_profile_is_validated_naming_the_bad_setting():
+    ok = {"schedule": {"windows": [{"start_day": "fri", "start": "22:00", "end_day": "mon", "end": "05:00"}]},
+          "tests": {"profile": "full", "flaky": "rerun-once-record-both"},
+          "pr": {"rules": [], "draft": True, "one_job_one_pr": True, "max_open": 3},
+          "merge": {"mode": "supervised", "ceiling": "LOW", "daily_cap": 0}}
+    assert proc.profile_problem(ok) is None and proc.pr_rules_problem(ok["pr"]) is None
+    assert proc.profile_problem({}) is None  # every block is optional
+    window = ok["schedule"]["windows"][0]
+    cases = [({"schedule": []}, "schedule: give it as an object"),
+             ({"schedule": {"every": 5}}, "schedule.every: unknown setting"),
+             ({"schedule": {"windows": {}}}, "schedule.windows: give them as a list"),
+             ({"schedule": {"windows": [{**window, "start_day": "friday"}]}}, "schedule.windows[0].start_day: use one of mon"),
+             ({"schedule": {"windows": [{**window, "end": "24:00"}]}}, "schedule.windows[0].end: give it as HH:MM"),
+             ({"schedule": {"windows": [{**window, "tz": "UTC"}]}}, "schedule.windows[0]: give it as an object with exactly"),
+             ({"schedule": {"windows": [{**window, "end_day": "fri", "end": "22:00"}]}}, "schedule.windows[0]: it starts when it ends"),
+             ({"tests": {"profile": "quick"}}, 'tests.profile: use "full"'),
+             ({"tests": {"flaky": "ignore"}}, "tests.flaky: use"),
+             ({"tests": {"skip": True}}, "tests.skip: unknown setting"),
+             ({"merge": None}, "merge: give it as an object"),
+             ({"merge": {"mode": "full_auto"}}, "merge.mode: full_auto is not built yet"),
+             ({"merge": {"mode": "auto"}}, 'merge.mode: use "supervised" or "unattended"'),
+             ({"merge": {"mode": None}}, "merge.mode: use"),
+             ({"merge": {"ceiling": "low"}}, "merge.ceiling: use"),
+             ({"merge": {"daily_cap": -1}}, "merge.daily_cap: give it as a whole number from 0 to 100"),
+             ({"merge": {"daily_cap": True}}, "merge.daily_cap: give it as a whole number"),
+             ({"merge": {"daily_cap": 1.5}}, "merge.daily_cap: give it as a whole number"),
+             ({"merge": {"unattended": True}}, "merge.unattended: unknown setting")]
+    for project, problem in cases:
+        found = proc.profile_problem(project)
+        assert found and found.startswith(problem), (project, found)
+    for pr, problem in [({"draft": False}, "pr.draft: use true"), ({"one_job_one_pr": 1}, "pr.one_job_one_pr: use true"),
+                        ({"max_open": 0}, "pr.max_open: give it as a whole number from 1 to 100"),
+                        ({"max_open": "3"}, "pr.max_open: give it"), ({"max_opn": 3}, "pr: unknown key max_opn")]:
+        found = proc.pr_rules_problem(pr)
+        assert found and found.startswith(problem), (pr, found)
+    # Onboarding and every run make the one check that covers the container and run limits, and the profile.
+    write(HOME / "config.json", {})
+    assert proc.containers_problem(HOME, {"merge": {"mode": "full_auto"}}).startswith("merge.mode: full_auto")
+    assert proc.containers_problem(HOME, ok) is None
+
+
+def test_a_merge_profile_only_tightens_unattended_merge():
+    assert proc.unattended_merge({"unattended_merge": True}) is True  # no profile: as before
+    for config in [{}, {"unattended_merge": "true"}, {"unattended_merge": False, "merge": {"mode": "unattended"}},
+                   {"unattended_merge": True, "merge": {}},  # a merge block's mode defaults to supervised
+                   {"unattended_merge": True, "merge": {"mode": "supervised"}},
+                   {"unattended_merge": True, "merge": {"mode": "full_auto"}},
+                   {"unattended_merge": True, "merge": None}, {"unattended_merge": True, "merge": "unattended"}]:
+        assert proc.unattended_merge(config) is False, config
+    assert proc.unattended_merge({"unattended_merge": True, "merge": {"mode": "unattended"}}) is True
+
+
+def test_a_run_refuses_an_invalid_run_profile_naming_the_setting():
+    write(HOME / "config.json", {})
+    write(HOME / "projects" / "iota" / "config.json", {"base_branch": "main", "schedule": {"windows": [{"start": "9"}]}})
+    env = {**os.environ, "FACTORY_PROJECT": "iota", "FACTORY_GH": FAIL, "FACTORY_CLAUDE": FAIL}
+    res = subprocess.run([sys.executable, "-X", "utf8", str(BIN / "run")], env=env, capture_output=True, text=True)
+    out = res.stdout + res.stderr
+    assert res.returncode != 0 and "schedule.windows[0]: give it as an object with exactly" in out, out
+    assert "this run does not start" in out and "checkout:" not in out, out
+
+
 if __name__ == "__main__":
     for name, test in list(globals().items()):
         if name.startswith("test_"):

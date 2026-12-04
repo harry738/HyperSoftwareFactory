@@ -201,6 +201,9 @@ def readiness_rows(repo, conf):
     problem = proc.pr_rules_problem(config.get("pr"))
     rows.append(row("pr-policy", problem is None, "PR policy" + ("" if problem else f": {len((config.get('pr') or {}).get('rules', []))} rules"),
                     problem or ""))
+    problem = proc.profile_problem(config)  # schedule, tests and merge (RM-015); onboard and every run refuse it too
+    rows.append(row("run-profile", problem is None, "Run profile" + ("" if problem else ": " + (", ".join(b for b in proc.PROFILE if b in config) or "none")),
+                    problem or ""))
     return rows
 
 
