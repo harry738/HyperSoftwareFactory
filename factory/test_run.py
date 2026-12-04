@@ -1791,18 +1791,62 @@ def move_base(name):
 def test_a_dirty_checkout_stops_the_run_and_is_left_as_it_was():
     label(70)  # a queued issue: without the stop, intake would run
     agents_md = REPO / "AGENTS.md"
-    original = agents_md.read_text()
+    original = agents_md.read_bytes()  # bytes, so the restore keeps the line endings whatever git's settings
     head, made = rev("rev-parse", "HEAD"), len(calls())
     try:
-        agents_md.write_text(original + "an edit in progress\n")
+        agents_md.write_bytes(original + b"an edit in progress\n")
         res = factory("run", "demo")
         assert res.returncode != 0, res.stdout + res.stderr
         assert "checkout:" in res.stdout and "uncommitted changes" in res.stdout, res.stdout + res.stderr
         assert len(calls()) == made, calls()[made:]
         assert rev("rev-parse", "HEAD") == head and rev("symbolic-ref", "--short", "HEAD") == "main"
-        assert agents_md.read_text() == original + "an edit in progress\n"
+        assert agents_md.read_bytes() == original + b"an edit in progress\n"
     finally:
-        agents_md.write_text(original)
+        agents_md.write_bytes(original)
+        gh_state(lambda s: s["issues"][69].update(labels=[]))
+
+
+def test_a_checkout_git_cannot_read_stops_the_run():
+    label(70)
+    index = REPO / ".git" / "index"
+    original, made = index.read_bytes(), len(calls())
+    try:
+        index.write_bytes(b"not an index")  # git status fails: it must not read as clean
+        res = factory("run", "demo")
+        assert res.returncode != 0, res.stdout + res.stderr
+        assert "checkout: git status failed" in res.stdout, res.stdout + res.stderr
+        assert len(calls()) == made, calls()[made:]
+    finally:
+        index.write_bytes(original)
+        gh_state(lambda s: s["issues"][69].update(labels=[]))
+
+
+def test_a_detached_checkout_stops_the_run_and_is_left_as_it_was():
+    label(70)
+    head, made = rev("rev-parse", "HEAD"), len(calls())
+    git("checkout", "-q", "--detach", cwd=REPO)
+    try:
+        res = factory("run", "demo")
+        assert res.returncode != 0, res.stdout + res.stderr
+        assert "found a detached HEAD, expected main" in res.stdout, res.stdout + res.stderr
+        assert len(calls()) == made, calls()[made:]
+        assert rev("rev-parse", "HEAD") == head
+    finally:
+        git("checkout", "-q", "main", cwd=REPO)
+        gh_state(lambda s: s["issues"][69].update(labels=[]))
+
+
+def test_a_checkout_that_cannot_fetch_stops_the_run():
+    label(70)
+    url, made = rev("remote", "get-url", "origin"), len(calls())
+    git("remote", "set-url", "origin", str(TMP / "no-such-origin.git"), cwd=REPO)
+    try:
+        res = factory("run", "demo")
+        assert res.returncode != 0, res.stdout + res.stderr
+        assert "checkout: fetch failed" in res.stdout, res.stdout + res.stderr
+        assert len(calls()) == made, calls()[made:]
+    finally:
+        git("remote", "set-url", "origin", url, cwd=REPO)
         gh_state(lambda s: s["issues"][69].update(labels=[]))
 
 
