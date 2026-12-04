@@ -1609,7 +1609,7 @@ def test_a_human_merge_label_added_during_the_ci_wait_stops_the_merge():
 
 
 def test_a_pr_merged_by_hand_during_the_ci_wait_ends_the_job_merged():
-    j, pr = run_with_a_ci_wait(67, FAKE_CI_HAND_MERGE="1", FAKE_CI_HEADS="1")
+    j, pr = run_with_a_ci_wait(68, FAKE_CI_HAND_MERGE="1", FAKE_CI_HEADS="1")
     assert j["stage"] == "merged", j
     assert len(pr["ci_heads"]) == 1, pr["ci_heads"]  # no second cycle against the merged PR
     assert "merge_args" not in pr, pr  # the factory did not merge it
