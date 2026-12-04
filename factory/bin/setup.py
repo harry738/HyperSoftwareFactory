@@ -435,10 +435,12 @@ def tiers_row(config):
     project's call. Tier 1 paths fail the gate as protected paths do; tiers 2 and 3 change nothing yet."""
     tiers = config.get("risk_tiers")
     problem = proc.risk_tiers_problem(tiers)
+    if problem:  # before counting: an invalid block need not be a dict of lists
+        return {"id": "risk-tiers", "ok": False, "what": "risk tiers", "fix": problem}
     counts = ", ".join(f"{t}: {len((tiers or {}).get(t, []))}" for t in ("1", "2", "3"))
-    mapped = not problem and any((tiers or {}).values())
-    return {"id": "risk-tiers", "ok": mapped, "what": "risk tiers" + ("" if problem else f" (patterns per tier {counts})"),
-            "fix": "" if mapped else problem or 'map paths to tiers in config.json risk_tiers, as {"1": [...], '
+    mapped = any((tiers or {}).values())
+    return {"id": "risk-tiers", "ok": mapped, "what": f"risk tiers (patterns per tier {counts})",
+            "fix": "" if mapped else 'map paths to tiers in config.json risk_tiers, as {"1": [...], '
             '"2": [...], "3": [...]}; a branch that changes a tier 1 path fails the gate, as a protected path does'}
 
 

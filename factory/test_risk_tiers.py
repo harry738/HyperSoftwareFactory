@@ -36,8 +36,12 @@ def test_the_readiness_row_says_whether_paths_are_mapped_to_tiers():
         assert r["id"] == "risk-tiers" and r["ok"] is False and "map paths to tiers" in r["fix"], r
     r = row({"risk_tiers": {"1": ["src/billing/*"], "3": ["docs/*", "*.md"]}})
     assert r == {"id": "risk-tiers", "ok": True, "what": "risk tiers (patterns per tier 1: 1, 2: 0, 3: 2)", "fix": ""}, r
-    r = row({"risk_tiers": {"1": "src/*"}})
-    assert r["ok"] is False and r["fix"] == "risk_tiers: 1: give it as a list of path patterns", r
+    for tiers, problem in (({"1": "src/*"}, "risk_tiers: 1: give it as a list of path patterns"),
+                           ({"1": None}, "risk_tiers: 1: give it as a list of path patterns"),
+                           ({"1": 5}, "risk_tiers: 1: give it as a list of path patterns"),
+                           (["src/*"], "risk_tiers: give it as an object"), ("x", "risk_tiers: give it as an object")):
+        r = row({"risk_tiers": tiers})  # an invalid shape is reported, not a crash
+        assert r == {"id": "risk-tiers", "ok": False, "what": "risk tiers", "fix": problem}, (tiers, r)
     template = json.loads((BIN.parent / "config.json").read_text(encoding="utf-8"))
     assert template["risk_tiers"] == {"1": [], "2": [], "3": []}, "onboarding writes the empty tiers to fill in"
 
