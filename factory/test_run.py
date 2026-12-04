@@ -1045,6 +1045,34 @@ def test_a_head_that_moved_after_the_gate_is_not_merged():
     assert "factory:needs-human" in gh_state()["issues"][20]["labels"]
 
 
+def test_a_stopped_merge_gate_leaves_the_job_in_merging():  # RM-004: cancelled, not failed
+    stop = JOBS.parent / "stop"
+    checks = (CONF / "checks.sh").read_text()
+    # Issue 23's build gate run passes; its merge gate run drops the stop file and waits, so the gate cancels it.
+    (CONF / "checks.sh").write_text('#!/usr/bin/env bash\ntest -f feature.txt || exit 1\n'
+                                    f'n="{TMP.as_posix()}/gate-runs-$(git rev-parse --abbrev-ref HEAD | tr / -)"\n'
+                                    'if [ "$FACTORY_GATE" = 1 ] && [[ "$n" == *-23 ]]; then echo x >> "$n"; '
+                                    f'if [ "$(wc -l < "$n")" -eq 2 ]; then touch "{stop.as_posix()}"; sleep 120; fi; fi\n')
+    config(unattended_merge=True)
+    label(23)
+    try:
+        res = factory("run", "demo")
+        j = job_for_issue(23)
+        assert j["stage"] == "merging", (j, res.stdout + res.stderr)
+        assert "the stop file cancelled the merge gate" in res.stdout + res.stderr, res.stdout + res.stderr
+        pr = next(p for p in gh_state()["prs"] if p["number"] == j["pr"])
+        assert not any("gate failed" in c["body"] for c in pr["comments"]), pr["comments"]
+        assert "factory:needs-human" not in gh_state()["issues"][22]["labels"]
+        stop.unlink()
+        res = factory("run", "demo")  # the next run gates it again and merges
+    finally:
+        stop.unlink(missing_ok=True)
+        (CONF / "checks.sh").write_text(checks)
+        config(unattended_merge=False)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert job_for_issue(23)["stage"] == "merged", res.stdout + res.stderr
+
+
 def run_with_checks_that_fail_once(n, **changes):
     """Run issue n with a checks.sh whose first gate run for the job's branch fails and every later one passes. The
     mark is kept by branch, outside the checkout: in docker mode each gate run gets a fresh clean checkout."""

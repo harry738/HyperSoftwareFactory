@@ -479,6 +479,7 @@ def test_parallel_reservations_never_overshoot_the_budget():  # RM-004: a lock a
     got = results([reserve("002-day", 15, 4), reserve("003-day", 15, 4)])
     halted = [g for g in got if g[0] == "halt"]
     assert len(halted) == 1 and "daily budget" in halted[0][1], got
+    assert "after the stages running now finish" in halted[0][1], halted  # held, not spent: not tomorrow
     assert [g[1] for g in got if g[0] != "halt"] == [4], got
     # Released when the stage never ran: the room is back, and the file holds nothing.
     loader = importlib.machinery.SourceFileLoader("run", str(BIN / "run"))

@@ -44,8 +44,11 @@ and every job stays where it is, for the next run to pick up.
 Before each attempt of a stage, its cost is reserved against the job and daily budgets, under a lock and in one
 write of the jobs folder's reservations.json, so stages running at once (parallel reviewers, or another run) count
 each other: it reserves stage_budget_usd, or what is left of either budget when that is less, and the attempt's
-cost cap is what it reserved. When the attempt ends its usage row settles the reservation, at its real cost or,
-when it reported none, at the reservation; an attempt that never ran releases it.
+cost cap is what it reserved. The reservations never add up past either budget, but the cap is the CLI's
+--max-budget-usd, which can overshoot by its last turn, so the real spend can. When the attempt ends its usage row
+settles the reservation, at its real cost or, when it reported none, at the reservation; an attempt that never ran
+releases it. Every open reservation counts against today's room, whatever day it was made, since its usage row is
+charged to the day it settles.
 
 Each row in a job's usage.jsonl has a `class`: why the stage ended (ok, quota, transient, timeout, stall,
 limit, config or failed). A stage that hits the subscription's usage limit (quota) is not the job's fault:
@@ -336,25 +339,26 @@ def record_mcp_tools(j, agent, servers, offered, statuses=None):
         os.replace(part, MCP_RECORD)
 
 
-def over_budget(j, agent, held=None):
-    """Why the job may not start another attempt of this stage, or None. Today's spend reaching the daily
-    budget ends the whole run instead (Halt), so every job waits for the next day. A central job_budget_usd
-    ceiling caps existing jobs too, even when job.json kept a higher stored budget. `held` are the open
-    reservations, which count as spent."""
-    return budget_room(j, agent, held or {})[0]
+def over_budget(j, agent):
+    """Why the job may not start another attempt of this stage, or None, without counting open reservations.
+    Kept for test_policy_revisions.py; run_agent reserves through reserve() instead."""
+    return budget_room(j, agent, {})[0]
 
 
 def budget_room(j, agent, held):
     """(why the attempt may not start or None, the dollars it may reserve): stage_budget_usd, or less when less is
-    left of the job's or today's budget once the open reservations (`held`) are counted."""
+    left of the job's or today's budget once the open reservations (`held`) are counted. Today's spend reaching the
+    daily budget ends the whole run instead (Halt). A central job_budget_usd ceiling caps existing jobs too, even
+    when job.json kept a higher stored budget."""
     def holding(usd):
         return f" and holds ${usd:.2f} for stages running now" if usd else ""
     room = [STAGE_BUDGET]
     if DAILY_BUDGET is not None:
-        day, running = spent_today(), round(sum(r["usd"] for r in held.values() if r["day"] == today()), 2)
+        day, running = spent_today(), round(sum(r["usd"] for r in held.values()), 2)
         if round(DAILY_BUDGET - day - running, 2) <= 0:
+            wait = "tomorrow's run" if day >= DAILY_BUDGET else "a run after the stages running now finish"
             raise Halt(f"The project has spent ${day:.2f}{holding(running)} of its ${DAILY_BUDGET:.2f} daily budget "
-                       f"today, before {j['id']}'s {agent} stage. Every job waits for tomorrow's run.")
+                       f"today, before {j['id']}'s {agent} stage. Every job waits for {wait}.")
         room.append(round(DAILY_BUDGET - day - running, 2))
     limits = [v for v in (j.get("budget_usd"), CENTRAL_JOB_BUDGET) if v is not None]
     if limits:
@@ -370,7 +374,7 @@ def budget_room(j, agent, held):
 @contextmanager
 def budget_lock():
     """Hold the project's budget lock, against this run's other threads and any other process, and yield the open
-    reservations (id -> job, agent, day, usd, at) without those past RESERVATION_LIFE. save() writes them back."""
+    reservations (id -> job, agent, usd, at) without those past RESERVATION_LIFE. save() writes them back."""
     JOBS.mkdir(parents=True, exist_ok=True)
     with USAGE_LOCK, (JOBS / "budget.lock").open("w") as f:
         proc.lock(f)
@@ -386,15 +390,15 @@ def save(held):
 
 
 def reserve(j, agent):
-    """Before an attempt: reserve its cost against the job and daily budgets, so attempts running at once can never
-    together pass either. Returns (reservation id, dollars reserved, which is the attempt's cost cap), or
+    """Before an attempt: reserve its cost against the job and daily budgets, so the reservations of attempts running
+    at once never add up past either. Returns (reservation id, dollars reserved, which is the attempt's cost cap), or
     (None, why it may not start); raises Halt when today's budget is spent."""
     with budget_lock() as held:
         why, usd = budget_room(j, agent, held)
         if why:
             return None, why
         rid = uuid.uuid4().hex
-        held[rid] = {"job": j["id"], "agent": agent, "day": today(), "usd": usd, "at": time.time()}
+        held[rid] = {"job": j["id"], "agent": agent, "usd": usd, "at": time.time()}
         save(held)
         return rid, usd
 

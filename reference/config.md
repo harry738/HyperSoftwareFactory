@@ -40,11 +40,11 @@ The cost cap in USD across all of a job's stages. A new job's `budget_usd` is se
 
 ### `daily_budget_usd`
 
-The project's cost cap in USD per UTC day, across all its jobs. Once today's spend reaches it, the run ends before the next stage and every job stays where it is. A missing key means no daily cap. Default: `50`. Read by `factory/bin/run`.
+The project's cost cap in USD per UTC day, across all its jobs. Once today's spend, with what the stages running now have reserved (see `stage_budget_usd`), reaches it, the run ends before the next stage and every job stays where it is. A missing key means no daily cap. Default: `50`. Read by `factory/bin/run`.
 
 ### `stage_budget_usd`
 
-The cost cap in USD for one stage. Before each attempt of a stage, `factory/bin/run` reserves this much against the job's and the day's budgets, or what is left of either when that is less, under a lock and in one write of the jobs folder's `reservations.json`, so stages running at once (parallel reviewers, or another run) can never together pass either budget; the attempt's `--max-budget-usd` is what it reserved. Its usage row settles the reservation at the real cost, or at the reservation (`"estimated": true`) when the stage reported none; an attempt that never ran releases it. A reservation older than twice `stage_timeout_minutes` plus ten minutes was left by a run that died and no longer counts. Default: `5` (also `run`'s fallback). Read by `factory/bin/run`.
+The cost cap in USD for one stage. Before each attempt of a stage, `factory/bin/run` reserves this much against the job's and the day's budgets, or what is left of either when that is less, under a lock and in one write of the jobs folder's `reservations.json`, so the reservations of stages running at once (parallel reviewers, or another run) never add up past either budget; the attempt's `--max-budget-usd` is what it reserved. The real spend can still pass a budget, since the CLI can overshoot that cap by its last turn. Every open reservation counts against today's daily budget, whatever day it was made, since its usage row is charged to the day it settles. Its usage row settles the reservation at the real cost, or at the reservation (`"estimated": true`) when the stage reported none; an attempt that never ran releases it. A reservation older than twice `stage_timeout_minutes` plus ten minutes was left by a run that died and no longer counts. Default: `5` (also `run`'s fallback). Read by `factory/bin/run`.
 
 ### `stage_max_turns`
 

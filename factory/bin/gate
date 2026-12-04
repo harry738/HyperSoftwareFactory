@@ -45,8 +45,8 @@ else, the default "fail" included, fails it.
 
 Each checks.sh and setup.sh run is cancelled when the project's stop file (work/<project>/stop) appears or when it
 runs past `stage_timeout_minutes`: its whole process tree is killed and the checks lock released. A stop ends the
-gate with exit 2 and no verdict, so the job stays in the gate for the next run. A run past the time limit is a
-failed check (exit 124 in checks.md), not run a second time.
+gate with exit 2 and no verdict, so the job stays in its stage (gate, or merging for `job merge`'s gate) for the
+next run. A run past the time limit is a failed check (exit 124 in checks.md), not run a second time.
 """
 
 import fnmatch
@@ -122,7 +122,10 @@ def finish(p, name):
         stopped, late = STOP.exists(), time.monotonic() > deadline
         if stopped or late:
             proc.kill_tree(p.pid)
-            out, err = p.communicate()
+            try:  # bounded: a process that left the tree may still hold the pipes open
+                out, err = p.communicate(timeout=30)
+            except subprocess.TimeoutExpired:
+                out, err = "", f"\ngate: {name}'s output stayed open after its process tree was killed\n"
             if stopped:
                 raise Stopped(f"the stop file {STOP} appeared, so {name} was cancelled")
             late = f"\ngate: {name} ran past {TIMEOUT // 60} minutes and was stopped\n"
