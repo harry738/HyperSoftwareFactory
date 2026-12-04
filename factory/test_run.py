@@ -57,8 +57,10 @@ elif a[0] == "api" and "/actions/jobs/" in a[1]:
     out({"conclusion": "timed_out" if a[1].endswith("/902") else "failure",
          "steps": [{"name": "test", "conclusion": step}] if ran else [], "runner_name": "runner-1" if ran else ""})
 elif a[:2] == ["run", "rerun"]:
-    s.setdefault("reruns", []).extend(p["number"] for p in s["prs"]  # the PRs whose checks this run holds
-                                      if any("/runs/%s/" % a[2] in (c.get("link") or "") for c in p.get("checks") or []))
+    held = {p["number"]: [c for c in p.get("checks") or [] if "/runs/%s/" % a[2] in (c.get("link") or "")] for p in s["prs"]}
+    if any(c["bucket"] == "pending" for cs in held.values() for c in cs):  # GitHub re-runs only a finished run
+        sys.exit("run %s cannot be rerun; This workflow is already running" % a[2])
+    s.setdefault("reruns", []).extend(n for n, cs in held.items() if cs)  # the PRs whose checks this run holds
     if not os.environ.get("FAKE_CHECKS") or os.environ.get("FAKE_RERUN_PASSES"):  # the account is fixed: the re-run passes
         for p in s["prs"]:
             p["checks"], p["rerun"] = [], True
@@ -115,11 +117,16 @@ elif a[:2] == ["pr", "view"]:
     p = pr()
     out({"isDraft": p["isDraft"], "state": p["state"], "comments": p["comments"], "reviews": p.get("reviews", []),
          "mergeable": os.environ.get("FAKE_MERGEABLE") or p.get("mergeable", "MERGEABLE"),
-         "headRefOid": p.get("headRefOid", "sha0")})
+         "headRefOid": None if os.environ.get("FAKE_NO_HEAD_SHA") else p.get("headRefOid", "sha0")})
 elif a[:2] == ["pr", "checks"]:
     if os.environ.get("FAKE_CHECKS") and not (os.environ.get("FAKE_RERUN_PASSES") and pr().get("rerun")):  # they stay on the PR until a re-run, as on GitHub
         pr()["checks"] = json.loads(os.environ["FAKE_CHECKS"])
         path.write_text(json.dumps(s, indent=1))
+    if "--watch" in a and "--fail-fast" not in a:  # a watch that lasts until every check has finished
+        pr()["finished"] = True
+    for c in pr().get("checks") if pr().get("finished") and isinstance(pr().get("checks"), list) else []:
+        c["bucket"] = "pass" if c["bucket"] == "pending" else c["bucket"]
+    path.write_text(json.dumps(s, indent=1))  # a failed watch exits before the end
     if "--watch" in a:  # the CI wait: the base and the labels can change while it lasts
         waits = pr()["ci_waits"] = pr().get("ci_waits", 0) + 1
         if os.environ.get("FAKE_CI_HEADS"):
@@ -798,6 +805,7 @@ def test_a_stopped_check_is_told_again_after_the_line_fully_clears():
     assert res.returncode == 0 and (job(8)["round"], feedbacks(8)) == (before[0] + 1, before[1] + 1), res.stdout + res.stderr
     feedback = (folder(8) / f"feedback-{feedbacks(8)}.md").read_text()
     assert "- lint:" in feedback and "- tests:" not in feedback, feedback
+    assert next(e for e in reversed(events(8)) if e["from"] == "needs-human")["ci_class"] == "code", events(8)
     checks_on([other, *mine], [])
     res = factory("run", "demo")
     assert res.returncode == 0 and "line cleared: tests" in res.stdout, res.stdout + res.stderr
@@ -1571,7 +1579,7 @@ def left_merging(n):
 def test_ci_that_lost_its_runner_is_rerun_once_and_merges():
     j, pr = run_with_a_ci_wait(57, FAKE_CHECKS=failing(903), FAKE_RERUN_PASSES="1")
     assert j["stage"] == "merged" and reruns(j["pr"]) == 1, (j, gh_state().get("reruns"))
-    assert events(57)[-1]["to"] == "merged" and events(57)[-1]["ci_class"] == "transient", events(57)[-1]
+    assert events(57)[-1]["to"] == "merged" and events(57)[-1]["ci_class"] is None, events(57)[-1]  # CI passed in the end
 
 
 def test_ci_that_times_out_twice_goes_to_a_person_after_one_rerun():
@@ -1595,6 +1603,37 @@ def test_ci_that_fails_a_test_is_not_rerun():
     assert j["stage"] == "needs-human" and reruns(j["pr"]) == 0, (j, gh_state().get("reruns"))
     assert "CI didn't pass" in pr["comments"][-1]["body"], pr["comments"][-1]
     assert left_merging(59)["ci_class"] == "code", events(59)
+
+
+def test_a_transient_failure_is_rerun_once_its_workflow_run_has_finished():
+    still_running = {"name": "e2e", "bucket": "pending", "link": "https://example.test/o/r/actions/runs/903/job/905"}
+    j, pr = run_with_a_ci_wait(74, FAKE_CHECKS=json.dumps([*json.loads(failing(903, "lint")), still_running]),
+                               FAKE_RERUN_PASSES="1")
+    assert j["stage"] == "merged" and reruns(j["pr"]) == 1, (j, pr["comments"], gh_state().get("reruns"))
+
+
+def test_a_rerun_github_refuses_is_said_and_tried_again_and_costs_no_round():
+    j, pr = run_with_a_ci_wait(75, FAKE_CHECKS=failing(903), FAKE_GH_FAIL="run rerun")
+    assert j["stage"] == "needs-human" and reruns(j["pr"]) == 0 and "ci_rerun_sha" not in j, j
+    assert "refused the re-run" in pr["comments"][-1]["body"], pr["comments"][-1]
+    assert "after one re-run" not in pr["comments"][-1]["body"], pr["comments"][-1]
+    said = job_cmd("pr-feedback", j["id"])  # GitHub takes it now
+    assert "re-ran it once" in said and reruns(j["pr"]) == 1, (said, gh_state().get("reruns"))
+    # With no rounds left, a timed-out job on a new commit is still re-run once, and so is a cancelled one.
+    path = JOBS / j["id"] / "job.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "round": j["round_limit"]}))
+    cancelled = [{"name": "e2e", "bucket": "cancel", "link": "https://example.test/o/r/actions/runs/906/job/906"}]
+    for n, (sha, checks) in enumerate([("sha75", json.loads(failing(902))), ("sha75b", cancelled)], start=2):
+        gh_state(lambda s: next(p for p in s["prs"] if p["number"] == j["pr"]).update(headRefOid=sha, checks=checks))
+        said = job_cmd("pr-feedback", j["id"])
+        assert "re-ran it once" in said and reruns(j["pr"]) == n, (said, gh_state().get("reruns"))
+    assert job_for_issue(75)["round"] == j["round_limit"] and job_for_issue(75)["stage"] == "needs-human"
+
+
+def test_a_transient_failure_on_an_unreadable_head_commit_is_not_rerun():
+    j, pr = run_with_a_ci_wait(76, FAKE_CHECKS=failing(903), FAKE_NO_HEAD_SHA="1")
+    assert j["stage"] == "needs-human" and reruns(j["pr"]) == 0, (j, gh_state().get("reruns"))
+    assert "head commit could not be read" in pr["comments"][-1]["body"], pr["comments"][-1]
 
 
 def setup_cmd(*args, answers=None, **extra):

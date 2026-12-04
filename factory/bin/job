@@ -1236,23 +1236,31 @@ def wait_for_ci(job, settle=None):
     if never_started(stale):  # GitHub never retries these itself, and an unchanged commit starts nothing new
         rerun([c for c in stale if c["bucket"] == "fail"])
         time.sleep(settle)
+    fail_fast, why = True, None
     while True:
-        res = run([*GH, "pr", "checks", str(job["pr"]), "--watch", "--fail-fast", "--interval", "20"], check=False)
+        res = run([*GH, "pr", "checks", str(job["pr"]), "--watch", *(["--fail-fast"] if fail_fast else []),
+                   "--interval", "20"], check=False)
         out = (res.stdout + res.stderr).strip()
         if "no checks reported" in out:
             return None
         checks = pr_checks(job)
         if res.returncode == 0 and not any(c["bucket"] == "cancel" for c in checks):  # `gh` exits 0 for cancels too
+            job.pop("ci_class", None)  # CI passed: an earlier failure is not why the job stops, if it does
             return None
         job["ci_class"] = ci_class(checks) or "code"
-        if job["ci_class"] != "transient" or not rerun_once(job, checks):
+        if job["ci_class"] == "transient" and fail_fast:
+            # GitHub re-runs a workflow run only once it has finished, and the jobs still running may fail too.
+            fail_fast = False
+            continue
+        if job["ci_class"] != "transient" or (why := rerun_once(job, checks)):
             break
+        fail_fast = True
         time.sleep(settle)
     if job["ci_class"] == "billing":
         return CI_NOT_STARTED
     if job["ci_class"] == "transient":
-        return (f"CI failed again on PR #{job['pr']} after one re-run, for a reason outside the change (a lost runner, "
-                f"a time-out or a cancel): {', '.join(c['name'] for c in failed_checks(checks))}")
+        return (f"CI failed on PR #{job['pr']} for a reason outside the change (a lost runner, a time-out or a "
+                f"cancel): {', '.join(c['name'] for c in failed_checks(checks))}. {why}")
     return f"CI didn't pass on PR #{job['pr']}:\n\n```\n{out[-3000:]}\n```"
 
 
@@ -1286,18 +1294,28 @@ def not_the_change(check):
 
 
 def rerun_once(job, checks, sha=None):
-    """Re-run the failed GitHub Actions jobs, once per commit of the PR. False when this commit had its re-run."""
+    """Re-run the failed GitHub Actions jobs, once per commit of the PR. None when they were re-run now, else
+    why not, as a sentence. A re-run GitHub refused is not counted: it is tried again next time."""
     sha = sha or gh_json("pr", "view", str(job["pr"]), "--json", "headRefOid").get("headRefOid")
+    if not sha:
+        return "The PR's head commit could not be read, so it was not re-run."
     if job.get("ci_rerun_sha") == sha:
-        return False
+        return "It failed again after one re-run."
+    refused = rerun(failed_checks(checks))
+    if refused:
+        return f"GitHub refused the re-run:\n\n```\n{refused[-3000:]}\n```"
     job["ci_rerun_sha"] = sha
-    rerun(failed_checks(checks))
-    return True
+    return None
 
 
 def rerun(checks):
+    """Re-run the failed jobs of the GitHub Actions runs behind these checks. What `gh` said for any it refused."""
+    refused = []
     for run_id in sorted({found[1] for c in checks if (found := CI_LINK.search(c.get("link") or ""))}):
-        run([*GH, "run", "rerun", run_id, "--failed"], check=False)
+        res = run([*GH, "run", "rerun", run_id, "--failed"], check=False)
+        if res.returncode != 0:
+            refused.append((res.stdout + res.stderr).strip() or f"gh run rerun {run_id} failed")
+    return "\n".join(refused)
 
 
 # `run` ends the run when it sees "CI never started": nothing else should try to merge.
@@ -1555,18 +1573,19 @@ def cmd_pr_feedback(job):
         text = "\n\n".join(body.removeprefix("/factory").strip() or "(see the inline comments)" for _, body in said)
         return cmd_feedback(job, text + ("\n\nInline comments:\n" + "\n".join(lines) if lines else ""),
                             who="a review on the pull request")
-    if job["round"] < job["round_limit"] and job.get("ci_feedback_sha") != pr["headRefOid"]:
-        checks = pr_checks(job)
+    checks = pr_checks(job) if job.get("ci_feedback_sha") != pr["headRefOid"] else []
+    kind = ci_class(checks)
+    if kind == "transient":  # not the change's fault: re-run once per commit, which costs no round, then a person looks
+        why = rerun_once(job, checks, pr["headRefOid"])
+        if why:
+            return print(f"{job['id']}: CI failed on PR #{job['pr']} for a reason outside the change. "
+                         + why.splitlines()[0])
+        save(job)
+        return print(f"{job['id']}: CI failed on PR #{job['pr']} for a reason outside the change; re-ran it once")
+    if job["round"] < job["round_limit"] and kind:
         failed = [c for c in checks if c["bucket"] == "fail"]
-        kind = ci_class(checks) if failed else None
         if kind == "billing":  # not the change's fault, so no build round
             return print(f"{job['id']}: " + CI_NOT_STARTED.format(pr=job["pr"], id=job["id"]).split(" Fix")[0])
-        if kind == "transient":  # not the change's fault either: re-run once per commit, then a person looks
-            if not rerun_once(job, checks, pr["headRefOid"]):
-                return print(f"{job['id']}: CI failed again on PR #{job['pr']} after one re-run, "
-                             "for a reason outside the change; waiting for a person")
-            save(job)
-            return print(f"{job['id']}: CI failed on PR #{job['pr']} for a reason outside the change; re-ran it once")
         if failed:
             failed, said = stop_the_line(failed)
             if said:
