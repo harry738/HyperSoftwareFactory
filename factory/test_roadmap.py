@@ -240,7 +240,7 @@ def test_top_level_not_an_object():
 
 
 def test_missing_and_unparsable_file():
-    for text, word in ((None, "missing"), ("{not json", "unparsable"), ("﻿﻿", "unparsable"),
+    for text, word in ((None, "missing"), ("{not json", "unparsable"), ("\ufeff\ufeff", "unparsable"),
                        ("[" * 100000 + "]" * 100000, "unparsable"), ('{"version": 1, "version": 1}', "unparsable"),
                        ('{"version": NaN}', "unparsable"), ('{"version": 1, "x": Infinity}', "unparsable")):
         root = home(text=text)
