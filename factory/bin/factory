@@ -28,10 +28,12 @@
                                                                      or a project's, recorded by `factory run`
   factory config rollback <rev>                                      write revision <rev>'s content back to its file,
                                                                      recorded as a new revision; history is kept
-  factory test-drive                                                 one job end to end in a new throwaway home, with
+  factory test-drive [--pace <seconds>]                              one job end to end in a new throwaway home, with
                                                                      the tests' stand-ins for gh and claude: no network,
                                                                      tokens, Docker or Claude sign-in; the home is kept.
-                                                                     Refuses when FACTORY_HOME is a factory home
+                                                                     Refuses when FACTORY_HOME is a factory home. Prints
+                                                                     the dashboard command for that home; --pace (0-60)
+                                                                     waits that long in each stage, so the board shows it
 
 The factory home is $FACTORY_HOME (default ~/factory-home). It holds
 projects/<project>/ (config.json, checks.sh, an optional setup.sh) and
@@ -310,9 +312,10 @@ def loop(name, every):
     say("stop file found, stopping")
 
 
-def test_drive():
+def test_drive(pace=0):
     """One job end to end in a new temporary home: test_run.py's stand-ins for gh and claude (read from its source,
-    not run), a local bare repo as origin and one queued issue. Starts no service and writes no cron entry."""
+    not run), a local bare repo as origin and one queued issue. Starts no service and writes no cron entry.
+    pace: seconds each stand-in stage waits, so a dashboard on this home shows the job move."""
     real = os.environ.get("FACTORY_HOME")
     if real and any((Path(real) / m).exists() for m in ("projects", "config.json", "work")):
         die(f"FACTORY_HOME is {real}, a factory home: test-drive makes its own, so unset FACTORY_HOME first")
@@ -339,7 +342,8 @@ def test_drive():
            "QUOTA_FILE": str(tmp / "quota.json"),
            "GIT_CONFIG_PARAMETERS": f"'commit.gpgsign=false' 'core.hooksPath={os.devnull}'",
            "FACTORY_GH": shlex.join([py, (tmp / "fake_gh.py").as_posix()]),
-           "FACTORY_CLAUDE": shlex.join([py, (tmp / "fake_claude.py").as_posix()])}
+           "FACTORY_CLAUDE": shlex.join([py, (tmp / "fake_claude.py").as_posix()]),
+           **({"FAKE_PACE": str(pace)} if pace else {})}
     git = ["git", "-c", "user.email=t@example.test", "-c", "user.name=t"]
     seed, origin = tmp / "seed", (tmp / "origin.git").as_posix()
     try:
@@ -352,15 +356,21 @@ def test_drive():
         die(f"test-drive: seeding the demo repo failed ({(getattr(e, 'stderr', None) or str(e)).strip()}); the home is in {tmp}")
     me, conf = [sys.executable, str(BIN / "factory")], tmp / "home" / "projects" / "demo"
     conf.mkdir(parents=True)
+    (tmp / "home" / "test-drive").write_text("stand-ins for gh and claude; see `factory test-drive`\n")  # the dashboard says so
     (conf / "checks.sh").write_text("#!/usr/bin/env bash\ntest -f feature.txt\n")  # onboarding keeps it
     if subprocess.call([*me, "onboard", origin, "--name", "demo"], env=env, stdin=subprocess.DEVNULL) != 0:
         die(f"test-drive: onboarding failed; the home is in {tmp}")
     config = json.loads((conf / "config.json").read_text())
     config.pop("dev_server", None)  # the demo has no pages to review
     (conf / "config.json").write_text(json.dumps({**config, "stage_timeout_minutes": 2, "retry_waits_seconds": [0]}, indent=2))
+    # Without this env the dashboard reads ~/factory-home, the real one, and asks the real gh and claude.
+    dashboard = " ".join([f"FACTORY_HOME={shlex.quote((tmp / 'home').as_posix())}",f"FACTORY_GH={shlex.quote(env['FACTORY_GH'])}",
+                          f"FACTORY_CLAUDE={shlex.quote(env['FACTORY_CLAUDE'])}", shlex.quote(py),
+                          shlex.quote((BIN.parent.parent / "scripts" / "factory-dashboard.py").as_posix())])
+    print(f"test-drive: to watch it, start the dashboard on this home (bash), then open http://localhost:8020/\n  {dashboard}", flush=True)
     code = subprocess.call([*me, "run", "demo"], env=env, stdin=subprocess.DEVNULL)
     print(f"\ntest-drive: {'done' if code == 0 else f'run exited {code}'}. The job is in {tmp / 'home' / 'work' / 'demo' / 'jobs'}, "
-          f"the stand-in GitHub's issues and PRs in {tmp / 'gh-state.json'}.")
+          f"the stand-in GitHub's issues and PRs in {tmp / 'gh-state.json'}. The dashboard on this home (bash):\n  {dashboard}")
     sys.exit(code)
 
 
@@ -390,8 +400,9 @@ def main(argv):
         except ValueError as e:
             die(str(e))
         print(f"{file} is revision {argv[2]} again ({digest[:12]}), recorded as a new revision")
-    elif argv == ["test-drive"]:
-        test_drive()
+    elif argv[:1] == ["test-drive"] and (len(argv) == 1 or (len(argv) == 3 and argv[1] == "--pace"
+                                                          and re.fullmatch(r"[0-9]+", argv[2]) and int(argv[2]) <= 60)):
+        test_drive(int(argv[2]) if len(argv) == 3 else 0)
     elif argv[:1] == ["status"] and len(argv) <= 2:
         for name in argv[1:] or projects():
             print(f"== {name}", flush=True)

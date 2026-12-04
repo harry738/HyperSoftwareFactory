@@ -14,7 +14,9 @@ Serves factory/dashboard-pixel.html at / (the previous layout, factory/dashboard
   projects/<project>/config.json gets a board reading work/<project>/jobs/.
 
 Each tab lists the repo's pull requests, read with the GitHub CLI (`gh`, signed in).
-The project list is read at startup; restart after adding one.
+The project list is read again each time the page loads. A factory home made by `factory test-drive`
+(it holds a test-drive file) is flagged, and the page says it runs on stand-ins; start the dashboard
+on it with the command test-drive prints, so FACTORY_GH and FACTORY_CLAUDE name the stand-ins too.
 
 /<slug>/settings.json is a central project's settings, read-only: its config.json with
 secrets hidden, the readiness checklist from `factory check <project> --json`, and
@@ -131,6 +133,9 @@ def redact(value):
 
 def redact_config(config):
     out = redact(config)
+    repo = out.get("repo")
+    if isinstance(repo, str) and re.match(r"[A-Za-z]:[\\/]|[/\\~]", repo):  # a local path, as a test-drive's: no user names on screen
+        out["repo"] = "\u2026/" + re.split(r"[\\/]", repo.rstrip("\\/"))[-1]
     # An MCP server's headers and env carry its credentials whatever their names, so all their values go.
     # ponytail: a secret written into a server's url or args is still shown; put it in headers or env.
     mcp = out.get("mcp") if isinstance(out.get("mcp"), dict) else {}
@@ -256,8 +261,11 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_error(403)
         path = urlsplit(self.path).path
         if path == "/projects.json":
+            Handler.projects = load_projects()  # a project onboarded since start, as a test-drive's is, shows on reload
+            demo = (HOME / "test-drive").is_file()
             return self.send_json([{"slug": s, "name": p["name"], "installed": p["jobs"] is not None,
-                                    "project": p.get("project"), "repo": p["repo"]}
+                                    "project": p.get("project"), "repo": p["repo"],
+                                    **({"test_drive": True} if demo and p.get("project") else {})}
                                    for s, p in self.projects.items()])
         slug, _, leaf = path.lstrip("/").partition("/")
         if leaf == "prs.json" and self.projects.get(slug, {}).get("repo"):
@@ -334,6 +342,9 @@ def main():
         print(f"  no projects: onboard one into {HOME}, or create {CONFIG_PATH} (see projects.example.yaml)")
     for slug, p in Handler.projects.items():
         print(f"  {slug:<12} {p['jobs'] or 'no local checkout: set `path` in config/projects.yaml'}")
+    for p in Handler.projects.values():  # Settings runs `factory check`, which takes seconds: have it ready
+        if p.get("project"):
+            threading.Thread(target=readiness, args=(p["project"],), daemon=True).start()
     print(f"http://localhost:{port}/")
     ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
 

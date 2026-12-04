@@ -49,7 +49,7 @@
   .brand h1 span { color: var(--mint); }
   .picker { display: flex; align-items: center; gap: 10px; }
   .picker[hidden] { display: none; }
-  .picker label { font-size: 9px; letter-spacing: .1em; color: var(--muted); }
+  .picker label { font-size: 11px; letter-spacing: .1em; color: var(--muted); }
   .project {
     appearance: none; -webkit-appearance: none; height: 44px; min-width: 260px; padding: 0 40px 0 14px; cursor: pointer;
     background: var(--raised) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' shape-rendering='crispEdges'%3E%3Cpath fill='%238eabff' d='M0 0h10v2H8v2H6v2H4V4H2V2H0z'/%3E%3C/svg%3E") no-repeat right 14px center;
@@ -78,7 +78,9 @@
     padding: 12px 16px; border: 1px solid var(--peri); background: var(--raised);
     color: var(--text); font-family: var(--mono); font-size: 13px;
   }
-  .banner::before { content: "PROBLEM  "; font-family: var(--px); font-size: 9px; color: var(--peri); }
+  .banner::before { content: "PROBLEM  "; font-family: var(--px); font-size: 11px; color: var(--peri); }
+  .banner.demo { border-color: var(--mint); }
+  .banner.demo::before { content: "TEST DRIVE  "; color: var(--mint); }
   #banner:empty { display: none; }
   #banner { display: flex; flex-direction: column; gap: 8px; }
 
@@ -89,7 +91,7 @@
   }
   .attn:empty { display: none; }
   .attn-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 15px; }
-  .tag { font-family: var(--px); font-size: 9px; letter-spacing: .06em; padding: 5px 7px; white-space: nowrap; }
+  .tag { font-family: var(--px); font-size: 11px; letter-spacing: .06em; padding: 5px 7px; white-space: nowrap; }
   .tag.human { background: var(--amber); color: var(--bg); }
   .attn-row { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; border-top: 1px solid var(--line); padding-top: 12px; }
   .attn-row .t { flex: 1 1 240px; font-size: 15px; }
@@ -110,7 +112,7 @@
   .kpi[aria-pressed="true"] { background: var(--panel); border-color: var(--peri); }
   .kpi.amber { border-top-color: var(--amber); } .kpi.amber[aria-pressed="true"] { border-color: var(--amber); }
   .kpi.mint { border-top-color: var(--mint); } .kpi.mint[aria-pressed="true"] { border-color: var(--mint); background: var(--verified); }
-  .kpi .l { font-family: var(--px); font-size: 9px; letter-spacing: .1em; color: var(--muted); }
+  .kpi .l { font-family: var(--px); font-size: 11px; letter-spacing: .1em; color: var(--muted); }
   .kpi .v { display: flex; align-items: baseline; gap: 10px; }
   .kpi .n { font-size: 36px; font-weight: 700; line-height: 1; font-variant-numeric: tabular-nums; }
   .kpi .s { font-size: 13px; color: var(--text2); }
@@ -130,11 +132,11 @@
 
   /* Board */
   .board-wrap { overflow-x: auto; padding-bottom: 8px; }
-  .board { display: grid; grid-template-columns: repeat(7, minmax(210px, 1fr)); gap: 16px; align-items: start; }
+  .board { display: grid; grid-template-columns: repeat(7, minmax(150px, 1fr)); gap: 16px; align-items: start; }
   .col { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
   .col-head { display: flex; flex-direction: column; gap: 6px; padding-bottom: 10px; border-bottom: 2px solid var(--line); }
   .col-head > div { display: flex; align-items: center; gap: 8px; }
-  .col-head h2 { margin: 0; font-size: 10px; letter-spacing: .08em; }
+  .col-head h2 { margin: 0; font-size: 12px; letter-spacing: .08em; }
   .col-head .count {
     margin-left: auto; font-family: var(--mono); font-size: 12px; color: var(--text2);
     background: var(--raised); border: 1px solid var(--line); min-width: 24px; text-align: center; padding: 1px 6px;
@@ -162,7 +164,7 @@
   .dot { width: 8px; height: 8px; flex: none; background: var(--connector); }
   .dot.live { background: var(--peri); animation: blink 1.2s steps(2, start) infinite; }
   .dot.human { background: var(--amber); } .dot.merged { background: var(--mint); }
-  .flag { margin-left: auto; font-family: var(--px); font-size: 8px; padding: 3px 5px; white-space: nowrap; border: 1px solid var(--connector); color: var(--muted); }
+  .flag { margin-left: auto; font-family: var(--px); font-size: 10px; padding: 3px 5px; white-space: nowrap; border: 1px solid var(--connector); color: var(--muted); }
   .flag.human { background: var(--amber); border-color: var(--amber); color: var(--bg); }
   .flag.info { border-color: var(--peri); color: var(--peri); }
   .flag.mint { background: var(--mint); border-color: var(--mint); color: var(--bg); }
@@ -181,7 +183,7 @@
   .chip.wait { animation: breathe 1.6s ease-in-out infinite; }
   .chip.PASS { border: 1px solid var(--verified); background: var(--verified); color: var(--mint); }
   .chip.CHANGES { border: 1px solid var(--peri); color: var(--peri); }
-  .chip.FAIL { border: 1px solid var(--peri); background: var(--panel-hover); color: var(--text); }
+  .chip.FAIL { border: 1px solid var(--amber); background: none; color: var(--amber); }
   .chip.bad { border: 1px solid var(--amber); color: var(--amber); }
   .meta { display: flex; gap: 12px; font-family: var(--mono); font-size: 12px; color: var(--muted); }
   .meta .risk-high { color: var(--amber); } .meta .risk-medium { color: var(--text2); }
@@ -225,7 +227,7 @@
   .close:hover { color: var(--text); border-color: var(--text); }
   .d-body { display: grid; grid-template-columns: 240px 1fr; min-height: 0; }
   .files { border-right: 1px solid var(--line); padding: 14px 10px; overflow-y: auto; }
-  .files .group { font-family: var(--px); font-size: 8px; letter-spacing: .1em; color: var(--muted); padding: 14px 10px 6px; }
+  .files .group { font-family: var(--px); font-size: 10px; letter-spacing: .1em; color: var(--muted); padding: 14px 10px 6px; }
   .files .group:first-child { padding-top: 0; }
   .file {
     display: flex; align-items: center; gap: 10px; width: 100%; min-height: 36px; text-align: left;
@@ -242,7 +244,7 @@
   /* Settings panel: the same drawer, one scrolling column */
   .s-body { overflow-y: auto; padding: 22px 28px 60px; min-width: 0; display: flex; flex-direction: column; gap: 26px; }
   .s-note { margin: 0; padding: 12px 16px; border: 1px solid var(--line); border-left: 2px solid var(--peri); background: var(--raised); color: var(--text2); }
-  .s-sec h4 { margin: 0 0 10px; font-family: var(--px); font-size: 9px; font-weight: 400; letter-spacing: .1em; color: var(--muted); }
+  .s-sec h4 { margin: 0 0 10px; font-family: var(--px); font-size: 11px; font-weight: 400; letter-spacing: .1em; color: var(--muted); }
   .kv { width: 100%; border-collapse: collapse; font-size: 13px; }
   .kv th, .kv td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
   .kv th { width: 34%; font-family: var(--mono); font-weight: 400; color: var(--text2); background: var(--raised); }
@@ -250,7 +252,7 @@
   .kv code, .ready code { font-family: var(--mono); font-size: 12px; background: var(--raised); padding: 1px 5px; margin: 0 4px 2px 0; display: inline-block; }
   .ready { display: grid; gap: 6px; }
   .ready div { display: flex; gap: 12px; align-items: baseline; padding: 6px 10px; border: 1px solid var(--line); background: var(--raised); }
-  .ready .yn { flex: none; width: 34px; font-family: var(--px); font-size: 9px; color: var(--mint); }
+  .ready .yn { flex: none; width: 40px; font-family: var(--px); font-size: 11px; color: var(--mint); }
   .ready .no { border-color: var(--amber); }
   .ready .no .yn { color: var(--amber); }
   .ready .fix { display: block; color: var(--text2); font-family: var(--mono); font-size: 12px; }
@@ -293,7 +295,7 @@
     background: var(--raised); border: 1px solid var(--line); border-top: 2px solid var(--peri);
     padding: 14px 18px 4px; margin: 0 0 22px; color: var(--text);
   }
-  .md .summary h2 { margin: 0 0 8px; font-family: var(--px); font-size: 9px; font-weight: 400; letter-spacing: .1em; color: var(--muted); }
+  .md .summary h2 { margin: 0 0 8px; font-family: var(--px); font-size: 11px; font-weight: 400; letter-spacing: .1em; color: var(--muted); }
   .md .summary ul { margin: 0 0 .6em; }
 
   @media (max-width: 760px) {
@@ -342,7 +344,7 @@
       <input id="search" class="search" type="search" placeholder="Search by title or job id" autocomplete="off">
     </div>
     <span class="showing" id="showing"></span>
-    <div class="cmds"><span>/factory run</span><span>/factory run &lt;n&gt;</span><span>/factory &lt;anything&gt;</span></div>
+    <div class="cmds"><span>/factory run</span><span>/factory run &lt;n&gt;</span><span title="a comment on a waiting job's PR: another round with your note">/factory &lt;feedback&gt;</span></div>
   </div>
   <div class="board-wrap"><div class="board" id="board"></div></div>
 </main>
@@ -447,6 +449,7 @@ async function roundVerdicts(job, n, base) {
   const dir = `${base}${job.id}/round-${n}/`
   const key = dir
   if (roundCache.has(key)) return roundCache.get(key)
+  if (n === job.round && job.stage === 'build') return { gate: 'pending', reviews: {} }
   const v = { gate: verdictOf(await fetchFirst(dir + 'checks.md')), reviews: {} }
   if (v.gate === 'PASS') {
     await Promise.all(Object.keys(job.agents?.reviewers || {}).map(async (r) => {
@@ -518,12 +521,17 @@ function card(job, rounds) {
       <div class="links">${links(job)}</div>
       ${rounds.length ? `<div class="rounds">${rounds.join('')}</div>` : ''}
       <div class="meta">${meta}</div>
-      ${human ? `<div class="hint">${job.pr ? `merge PR #${job.pr} to approve<br>` : ''}or give feedback: /factory &lt;anything&gt;</div>` : ''}
+      ${human ? `<div class="hint">${job.pr ? `merge PR #${job.pr} to approve<br>` : ''}or ${feedback(job)}</div>` : ''}
     </article>`
 }
 
-function kpi(key, label, value, sub, cls = '', color = 'var(--text)') {
-  return `<button type="button" class="kpi ${cls}" data-filter="${key}" aria-pressed="${filter === key}">
+// How to ask for another round: a /factory comment on the PR (factory/bin/job pr-feedback), or the CLI before there is one.
+const feedback = (job) => job.pr ? `comment /factory &lt;feedback&gt; on the PR`
+  : `run factory job ${esc(current.project || '<project>')} feedback ${esc(job.issue)} &lt; note.md`
+const API_EQUIVALENT = 'What these tokens would cost on the API. The Claude subscription pays; nothing is billed per token.'
+
+function kpi(key, label, value, sub, cls = '', color = 'var(--text)', title = '') {
+  return `<button type="button" class="kpi ${cls}" data-filter="${key}" aria-pressed="${filter === key}"${title ? ` title="${esc(title)}"` : ''}>
     <span class="l">${label}</span>
     <span class="v"><span class="n" style="color:${color}">${value}</span><span class="s">${esc(sub)}</span></span>
   </button>`
@@ -535,7 +543,7 @@ function attention(waiting) {
     <div class="attn-row">
       <span class="mono" style="color:var(--muted)">${esc(j.id.split('-')[0])}</span>
       <span class="t">${esc(j.title)}</span>
-      <span class="h">${j.pr ? `merge PR #${j.pr} to approve, or ` : ''}/factory &lt;anything&gt;</span>
+      <span class="h">${j.pr ? `merge PR #${j.pr} to approve, or ` : ''}${feedback(j)}</span>
       <button type="button" class="btn" data-open="${esc(j.id)}">REVIEW FILES</button>
     </div>`).join('')
   const n = waiting.length
@@ -548,6 +556,9 @@ async function render() {
   const base = jobsDir() // one project for the whole render, even if the selection changes mid-way
   const problems = current.installed ? []
     : [`${current.slug} has no local checkout with factory/ in it: set its path in config/projects.yaml`]
+  // factory test-drive's home: say so, since its readiness rows, links and specs come from stand-ins.
+  const demo = current.test_drive ? '<div class="banner demo">Stand-ins for GitHub and Claude: no model calls, nothing leaves '
+    + 'this machine. Issue and PR links point at example.test and do not open.</div>' : ''
   const q = query.trim().toLowerCase()
   const shown = (j) => FILTERS[filter](j) && (!q || j.id.toLowerCase().includes(q) || String(j.title).toLowerCase().includes(q))
   const cards = new Map(COLUMNS.map((c) => [c, []]))
@@ -577,12 +588,12 @@ async function render() {
   const merged = jobs.filter((j) => j.stage === 'merged').length
   const cost = jobs.reduce((sum, j) => sum + Number(j.cost_usd), 0)
   const kpis = [
-    kpi('all', 'ALL JOBS', jobs.length, `$${cost.toFixed(2)} API-equivalent`),
+    kpi('all', 'ALL JOBS', jobs.length, `$${cost.toFixed(2)} API-equivalent`, '', 'var(--text)', API_EQUIVALENT),
     kpi('live', 'RUNNING', running, 'agents at work', '', 'var(--peri)'),
     kpi('human', 'NEEDS YOU', waiting.length, waiting.length ? 'escalated' : 'nothing waiting', 'amber', waiting.length ? 'var(--amber)' : 'var(--text)'),
     kpi('done', 'MERGED', merged, 'verified and shipped', 'mint', 'var(--mint)'),
   ].join('')
-  const banner = problems.map((p) => `<div class="banner">${esc(p)}</div>`).join('')
+  const banner = demo + problems.map((p) => `<div class="banner">${esc(p)}</div>`).join('')
   const attn = attention(waiting)
 
   const html = board + banner + kpis + attn
@@ -599,6 +610,7 @@ async function render() {
   const noun = jobs.length === 1 ? 'job' : 'jobs'
   $('showing').textContent = count === jobs.length ? `Showing ${jobs.length} ${noun}` : `Showing ${count} of ${jobs.length} ${noun}`
   $('totals').textContent = `${running} running · $${cost.toFixed(2)} API-equivalent`
+  $('totals').title = API_EQUIVALENT
 }
 
 async function poll() {
@@ -919,11 +931,12 @@ function spendHtml(c, spend) {
 
 // The subscription quota gate (RM-101): a line per window, or the warning when the gate is blind.
 function quotaRows(q) {
-  if (!q) return [['quota', '<span class="note">no reading yet</span>']]
+  const none = [['quota', '<span class="note">no reading yet: only the model proxy (docker runner) measures it</span>']]
+  if (!q) return none
   if (q.blind) return [['quota', 'quota gate blind: a stage made model calls and no reading arrived']]
   const rows = ['5h', '7d'].filter((w) => q[w] && typeof q[w].utilization === 'number').map((w) =>
     [`quota ${w}`, `${(q[w].utilization * 100).toFixed(0)}% used, resets ${esc(q[w].reset_at ?? 'unknown')}`])
-  return rows.length ? rows : [['quota', 'quota: no reading yet']]
+  return rows.length ? rows : none
 }
 
 function mcpHtml(mcp) {

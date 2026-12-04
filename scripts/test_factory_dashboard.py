@@ -55,6 +55,21 @@ with tempfile.TemporaryDirectory() as tmp:
         {"slug": "delta", "name": "delta", "installed": True, "project": "delta", "repo": None},
         {"slug": "gamma", "name": "gamma", "installed": True, "project": "gamma", "repo": "o/gamma"},
     ]
+    # /projects.json reads the list again, so a project onboarded after start (a test-drive's) shows on reload,
+    # and a test-drive home (its marker file) is flagged so the page can say it runs on stand-ins.
+    (fd.HOME / "projects" / "epsilon").mkdir()
+    (fd.HOME / "projects" / "epsilon" / "config.json").write_text('{"repo": "o/epsilon"}')
+    (fd.HOME / "test-drive").write_text("")
+    listed = {p["slug"]: p for p in json.loads(get("/projects.json")[1])}
+    assert listed["epsilon"]["test_drive"] is True and "test_drive" not in listed["alpha"], listed
+    (fd.HOME / "test-drive").unlink()
+    (fd.HOME / "projects" / "epsilon" / "config.json").unlink()
+    (fd.HOME / "projects" / "epsilon").rmdir()
+    assert "epsilon" not in get("/projects.json")[1]
+    # A local-path repo (a test-drive's origin) shows by its folder name only: no machine paths on screen.
+    for local in ("C:/Users/someone/AppData/Local/Temp/x/origin.git", "/tmp/x/origin.git", r"C:\Temp\origin.git"):
+        assert fd.redact_config({"repo": local})["repo"] == "…/origin.git", local
+    assert fd.redact_config({"repo": "o/gamma"})["repo"] == "o/gamma"
     assert json.loads(get("/gamma/prs.json")[1]) == {"prs": [{"number": 7, "checks": "fail"}]}
     assert get("/alpha/prs.json")[0] == 404, "no repo, no PRs"
     try:
