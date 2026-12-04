@@ -126,6 +126,8 @@ elif a[:2] == ["pr", "checks"]:
             pr().setdefault("ci_heads", []).append(origin("rev-parse", "refs/heads/" + pr()["head"]).stdout.strip())
         if os.environ.get("FAKE_BASE_MOVES") == "every" or (os.environ.get("FAKE_BASE_MOVES") == "first" and waits == 1):
             move_base()
+        if os.environ.get("FAKE_BASE_RED"):  # the base's own CI fails meanwhile
+            s.setdefault("check_runs", {})["main"] = [{"name": os.environ["FAKE_BASE_RED"], "status": "completed", "conclusion": "failure"}]
         if os.environ.get("FAKE_CI_HAND_MERGE"):  # a person merges the PR by hand, which moves the base
             pr()["state"] = "MERGED"
             move_base()
@@ -185,6 +187,8 @@ elif a[0] == "api" and "/actions/runs" in a[1]:  # workflow_runs: {sha: [{id, ev
     out({"workflow_runs": runs})
 elif a[0] == "api" and "/check-runs" in a[1]:  # check_runs: {commit or branch: [runs]}
     out({"check_runs": s.get("check_runs", {}).get(a[1].split("/commits/")[1].split("/")[0], [])})
+elif a[0] == "api" and a[1].endswith("/status"):  # statuses: {commit or branch: [commit statuses]}
+    out({"statuses": s.get("statuses", {}).get(a[1].split("/commits/")[1].split("/")[0], [])})
 elif a[0] == "api" and "/contents/" in a[1]:  # GitHub's copy of the clone's origin
     from urllib.parse import unquote, urlsplit
     u = urlsplit(a[1])
@@ -279,8 +283,9 @@ elif agent == "intake":
     (folder / "intake.md").write_text("DECISION: ACCEPT\nRISK: low\nSURFACES: none\nRESCOPED: no\n\n## Summary\n- small and clear\n\n## Scope\nAdd the file.\n")
 elif agent == "spec-writer" and os.environ.get("FAKE_SPEC"):
     (folder / "spec.md").write_text(os.environ["FAKE_SPEC"] + "\n\n## Why\nThree features in one issue: split it into three.\n")
-elif agent == "spec-writer":
-    (folder / "spec.md").write_text("# %s\n\n## Acceptance criteria\n1. feature.txt exists\n" % job["title"])
+elif agent == "spec-writer":  # FAKE_SPEC_FIXED: what it writes when sent back
+    criteria = ("--resume" in a and os.environ.get("FAKE_SPEC_FIXED")) or os.environ.get("FAKE_SPEC_AC") or "1. AC-1: feature.txt exists"
+    (folder / "spec.md").write_text("# %s\n\n## Acceptance criteria\n" % job["title"] + criteria + "\n\n## Out of scope\nNothing.\n")
 elif agent == "builder":
     skip = os.environ.get("FAKE_GATE_FAIL", "") and job["round"] == 1  # round 1 commits without the file checks.sh tests
     (worktree / ("draft.txt" if skip else "feature.txt")).write_text("issue %d round %d\n" % (job["issue"], job["round"]))
@@ -301,7 +306,8 @@ elif agent.startswith("reviewer-"):
         (folder / "silent-done").write_text("")  # replies with its verdict, writes no review file
     else:
         (rd / ("review-%s.md" % agent.split("-", 1)[1])).write_text(
-            "VERDICT: PASS\n\n## Summary\n- fine, ask @someone\n\n## Evidence\n- feature.txt:1: read it\n\n## Findings\nNone.\n"
+            "VERDICT: PASS\n\n## Summary\n- fine, ask @someone\n\n## Evidence\n- feature.txt:1: read it\n\n"
+            "## Acceptance\n- AC-1: PASS feature.txt:1\n\n## Findings\nNone.\n"
             "\n## Notes\n- feature.txt could have a newline\n")
     if os.environ.get("FAKE_EDIT") == agent:  # a reviewer that commits to the branch it reviews
         (worktree / "feature.txt").write_text("edited by a reviewer\n")
@@ -635,7 +641,7 @@ def test_low_risk_paths_and_the_council_slot():
     assert res.returncode == 0, res.stdout + res.stderr
     j = job(8)
     assert j["risk"] == "low" and j["agents"]["reviewers"] == {"code": "haiku"}, j  # every changed file is on a low path
-    assert [e["to"] for e in events(8)][-3:] == ["approve", "council", "needs-human"]  # the Dev council's slot, empty for now
+    assert [e["to"] for e in events(8) if "to" in e][-3:] == ["approve", "council", "needs-human"]  # the Dev council's slot, empty for now
     assert j["stage"] == "needs-human" and "approver" in stages_run(8)
 
 
@@ -652,7 +658,7 @@ def test_the_gate_runs_the_checks_with_the_build_cache_off():
     finally:
         (CONF / "checks.sh").write_text(checks)
     j = job(9)
-    assert j["stage"] == "needs-human" and [e["gate"] for e in events(9) if e["to"] == "review"] == ["PASS"], j
+    assert j["stage"] == "needs-human" and [e["gate"] for e in events(9) if e.get("to") == "review"] == ["PASS"], j
     assert "cache: 1 true true off" in (folder(9) / "round-1" / "checks.log").read_text()
 
 
@@ -832,6 +838,54 @@ def test_a_line_count_that_cannot_read_the_prs_starts_the_round_as_today():
     assert res.returncode == 0 and j["round"] == before + 2 <= j["round_limit"], res.stdout + res.stderr
     assert f"PR #{unreadable}" in res.stdout and not STOPPED.exists(), res.stdout + res.stderr
     checks_on([pr, other, unreadable], [])
+
+
+RED_BASE = JOBS / "red-base.json"
+
+
+def base_checks(runs=(), statuses=()):
+    """The check runs and commit statuses on the base branch's newest commit."""
+    gh_state(lambda s: (s.setdefault("check_runs", {}).update(main=list(runs)), s.setdefault("statuses", {}).update(main=list(statuses))))
+
+
+def red_base(*names):
+    """These checks fail on the base branch's newest commit; with none, it is green."""
+    base_checks([{"name": n, "status": "completed", "conclusion": "failure"} for n in names]
+                or [{"name": "tests", "status": "completed", "conclusion": "success"}])
+
+
+def test_a_red_base_stops_ci_rounds_until_it_is_green():
+    pr, before = job(3)["pr"], (job(3)["round"], feedbacks(3))
+    assert job(3)["stage"] == "needs-human" and before[0] < job(3)["round_limit"], job(3)
+    red_base("tests", "lint")
+    checks_on([pr], TESTS_FAIL, sha="red-1")
+    green = {"name": "tests", "status": "completed", "conclusion": "success"}
+    outs = []
+    try:
+        for fakes, red, runs, statuses in (
+                ({}, ["lint", "tests"], None, ()),
+                ({"FAKE_GH_FAIL": "api repos/{owner}/{repo}/commits/"}, ["lint", "tests"], None, ()),  # unread: it stays
+                ({}, ["lint", "tests"], [green, {"name": "lint", "status": "in_progress", "conclusion": None}], ()),  # running
+                ({}, ["lint", "tests"], [], ()),  # a new commit whose CI has not started is not green either
+                ({}, ["ci/legacy"], [green], [{"context": "ci/legacy", "state": "failure"}])):  # a commit status
+            if runs is not None:
+                base_checks(runs, statuses)
+            res = factory("run", "demo", **fakes)
+            assert res.returncode == 0 and (job(3)["round"], feedbacks(3)) == before, res.stdout + res.stderr
+            assert json.loads(RED_BASE.read_text()) == red and job(3).get("ci_feedback_sha") != "red-1", res.stdout
+            assert "line cleared" not in res.stdout, res.stdout
+            outs.append(res.stdout)
+        assert outs[0].count("line stopped: main is red (lint, tests)") == 1, outs[0]
+        assert "line stopped" not in outs[1] and "could not read the checks on main" in outs[1], outs[1]
+        assert not any("line stopped" in out for out in outs[2:]), outs[2:]
+        red_base()
+        res = factory("run", "demo")
+        assert res.returncode == 0 and "line cleared: main is green" in res.stdout, res.stdout + res.stderr
+        assert not RED_BASE.exists() and (job(3)["round"], feedbacks(3)) == (before[0] + 1, before[1] + 1), job(3)
+    finally:
+        red_base()
+        RED_BASE.unlink(missing_ok=True)
+    checks_on([pr], [])
 
 
 def test_a_waiting_pr_that_conflicts_gets_one_merge_main_round():
@@ -1479,7 +1533,7 @@ def test_a_failed_gate_sends_the_build_back_and_the_next_round_passes():
     again = mine[1]
     assert again[again.index("--resume") + 1] == "s-builder", "round 2 should resume the builder's session"
     assert "The gate failed" in again[again.index("-p") + 1], again
-    to = [e["to"] for e in events(48)]
+    to = [e["to"] for e in events(48) if "to" in e]
     assert to[:7] == ["intake", "spec", "build", "gate", "build", "gate", "review"], to
 
 
@@ -1740,6 +1794,43 @@ def test_a_human_merge_label_added_during_the_ci_wait_stops_the_merge():
     assert j["always_stop"] == ["the issue is labelled `human-merge`"], j
     assert "human-merge" in pr["comments"][-1]["body"], pr["comments"][-1]
     assert events(62)[-1]["to"] == "needs-human" and events(62)[-1]["always_stop"], events(62)[-1]
+
+
+def test_a_red_base_holds_the_merge_until_it_is_green_and_the_run_goes_on():
+    before = config()
+    config(unattended_merge=True, ci_settle_seconds=0, concurrency=2)
+    label(65)
+    label(66)  # queued after the merging job: it still runs
+    red_base("tests")
+    try:
+        res = factory("run", "demo")
+        assert res.returncode == 0 and "main is red (tests), so nothing merges" in res.stdout, res.stdout + res.stderr
+        assert "waits in merging" in res.stdout and "this run stops here" not in res.stdout, res.stdout
+        for n in (65, 66):
+            j = job_for_issue(n)
+            pr = next(p for p in gh_state()["prs"] if p["number"] == j["pr"])
+            assert j["stage"] == "merging" and pr["state"] == "OPEN" and "merge_args" not in pr, (j, pr)
+        red_base()
+        res = factory("run", "demo")
+        assert res.returncode == 0 and "line cleared: main is green" in res.stdout, res.stdout + res.stderr
+        assert [job_for_issue(n)["stage"] for n in (65, 66)] == ["merged", "merged"], res.stdout
+    finally:
+        red_base()
+        RED_BASE.unlink(missing_ok=True)
+        (CONF / "config.json").write_text(json.dumps(before))
+
+
+def test_a_base_that_turns_red_during_the_ci_wait_holds_the_merge():
+    try:
+        j, pr = run_with_a_ci_wait(67, FAKE_BASE_RED="tests")
+        assert j["stage"] == "merging" and pr["state"] == "OPEN" and "merge_args" not in pr, (j, pr)
+        assert json.loads(RED_BASE.read_text()) == ["tests"]
+        red_base()
+        j, pr = run_with_a_ci_wait(67)
+        assert j["stage"] == "merged" and "merge_args" in pr, (j, pr)
+    finally:
+        red_base()
+        RED_BASE.unlink(missing_ok=True)
 
 
 def test_a_pr_merged_by_hand_during_the_ci_wait_ends_the_job_merged():
@@ -2530,6 +2621,70 @@ def test_mcp_tools_are_allowlisted_and_new_ones_quarantined():
     finally:
         config(mcp={})
 
+
+ACCEPTANCE_ISSUE = ("Please add feature.txt\r\n\r\n**Acceptance**\r\n- feature.txt exists\r\n- [ ] It holds the issue number,\r\n"
+                    "  and the round.\r\n\r\n**Why**\r\n- not a criterion\r\n")
+
+
+def test_the_spec_contract_reads_ids_from_the_issue_order():
+    sys.path.insert(0, str(BIN))
+    import acceptance
+    issue = "# Issue #1: x\n\n## Body\n\n" + "\n".join("> " + l for l in ACCEPTANCE_ISSUE.splitlines()) + \
+            "\n\n## Comments\n\n> ## Acceptance\n> - from a comment, not the body\n"
+    assert acceptance.issue_criteria(issue) == ["feature.txt exists", "it holds the issue number, and the round"]
+    assert acceptance.issue_criteria("## Body\n\n> ## Acceptance criteria\n> 1. one\n> 2. two\n> ## Notes\n> - three\n") == ["one", "two"]
+    assert acceptance.issue_criteria("## Body\n\n> Acceptance:\n> * one\n") == ["one"]
+    assert acceptance.issue_criteria("## Body\n\n> Please add feature.txt\n> - not under a heading\n") == []
+    kept = ("## Acceptance criteria\n1. **AC-1**: Feature.txt  exists. Check: `test -f feature.txt`\n"
+            "2. AC-2: It holds the issue number,\n   and the round. Check: cat it\n3. AC-3: extra\n")
+    assert acceptance.problems(issue, kept) == "", acceptance.problems(issue, kept)
+    dropped = acceptance.problems(issue, "## Acceptance criteria\n- AC-1: feature.txt exists\n- AC-2: it holds the issue number\n")
+    assert dropped.startswith("AC-2 must carry") and "and the round" in dropped, dropped
+    swapped = acceptance.problems(issue, kept.replace("AC-1", "AC-9").replace("AC-2", "AC-1"))
+    assert "AC-1 must" in swapped and "AC-2 must" in swapped, swapped  # renumbered is dropped
+    assert "given twice" in acceptance.problems(issue, kept.replace("AC-3", "AC-2"))
+    assert "no acceptance criteria with IDs" in acceptance.problems("## Body\n\n> x\n", "## Acceptance criteria\n1. it works\n")
+    # a plain `Label:` line ends the list; a heading that only starts with the word is not the list
+    assert acceptance.issue_criteria("## Body\n\n> Acceptance:\n> - a\n> - b\n>\n> Out of scope:\n> - c\n") == ["a", "b"]
+    assert acceptance.issue_criteria("## Body\n\n> ## Acceptance tests fail on CI\n> - steps\n") == []
+    assert acceptance.issue_criteria("## Body\n\n> **Acceptance.**\n> - `a_b` runs\n") == ["ab runs"]
+    # an indented line that starts with an ID goes on the entry before it; markdown marks do not count
+    assert acceptance.problems(issue, kept.replace("Check: cat it", "Check: cat it\n   AC-1 is covered too")) == ""
+    assert acceptance.problems(issue, kept.replace("feature.txt  exists", "`feature.txt` *exists*")) == ""
+    narrowed = kept.replace("and the round.", "and the round. Out of scope: intake left it out")
+    assert acceptance.problems(issue, narrowed).startswith("AC-2 is marked out of scope"), acceptance.problems(issue, narrowed)
+    assert acceptance.problems(issue, narrowed, rescoped=True) == ""
+    assert acceptance.verdicts("VERDICT: PASS\n\n## Acceptance\n- AC-1: PASS a.py:1\n- AC-2 -- FAIL no test\n\n## Findings\n- AC-3: PASS\n") \
+        == {"AC-1": "PASS", "AC-2": "FAIL"}
+
+
+def test_a_spec_that_drops_a_criterion_is_sent_back_once_and_reviewers_answer_per_id():
+    gh_state(lambda s: s["issues"][65].update(body=ACCEPTANCE_ISSUE))
+    label(66)
+    res = factory("run", "demo", FAKE_SPEC_AC="1. AC-1: feature.txt exists. Check: test -f feature.txt",
+                  FAKE_SPEC_FIXED="1. AC-1: feature.txt exists\n2. AC-2: It holds the issue number, and the round.\n3. AC-3: extra")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "the spec contract refused spec.md: AC-2 must carry" in res.stdout, res.stdout
+    assert stages_run(66)[:4] == ["intake", "spec-writer", "spec-writer", "builder"], stages_run(66)
+    again = [c["args"] for c in calls() if c["agent"] == "spec-writer"][-1]
+    assert again[again.index("--resume") + 1] == "s-spec-writer" and "AC-2" in again[again.index("-p") + 1], again
+    j = job_for_issue(66)
+    assert j["stage"] == "needs-human" and "stopped_in" not in j, j
+    rows = [e for e in events(66) if e.get("type") == "acceptance"]
+    assert [(r["reviewer"], r["round"], r["verdicts"], r["missing"]) for r in rows] == \
+        [("code", 1, {"AC-1": "PASS"}, ["AC-2", "AC-3"])], rows
+
+
+def test_a_spec_that_still_drops_a_criterion_goes_to_a_person():
+    gh_state(lambda s: s["issues"][66].update(body=ACCEPTANCE_ISSUE))
+    label(67)
+    res = factory("run", "demo", FAKE_SPEC_AC="1. AC-1: feature.txt exists")
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(67)
+    assert j["stage"] == "needs-human" and j["stopped_in"] == "spec", j
+    assert stages_run(67) == ["intake", "spec-writer", "spec-writer"], stages_run(67)
+    said = gh_state()["issues"][66]["comments"][-1]
+    assert "drops acceptance criteria" in said and "and the round" in said, said
 
 if __name__ == "__main__":
     began = time.monotonic()

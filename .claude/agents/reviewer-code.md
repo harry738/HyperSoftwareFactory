@@ -73,6 +73,10 @@ VERDICT: PASS | CHANGES
 - <path:line>: what you checked there
 - ... one line per file you read in the diff, and the page and width for anything you looked at
 
+## Acceptance
+- AC-1: PASS | FAIL <path:line or the check that shows it>
+- ... one line per AC ID in the spec's acceptance criteria
+
 ## Findings
 1. <path:line> <the problem and the fix you want>
 
@@ -86,6 +90,11 @@ Non-blocking observations. Optional.
   that doesn't change how the code behaves or reads under Notes.
 - `## Summary` comes right after the header: 3 to 5 short bullets a human can
   skim on the dashboard. The detail goes in the sections below it.
+- `## Acceptance` gives a verdict for every `AC-<n>` ID in spec.md, in order:
+  PASS when the change meets it, FAIL when it doesn't. One FAIL means
+  `VERDICT: CHANGES`, with the fix under Findings. A criterion the spec marks
+  `Out of scope` is PASS when the change leaves it alone. The factory records
+  these verdicts in the job's events.
 - Under Findings, write "None." when there are none.
 - Notes are only changes worth making to the code later; they become a
   follow-up issue. What you did or didn't read, or the scope of the review,
