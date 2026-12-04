@@ -6,6 +6,8 @@ Needs git and bash. No GitHub access and no model calls. A full run takes severa
 minutes on Windows; the runner prints the seconds per test and in total.
 """
 
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -55,6 +57,7 @@ elif a[0] == "api" and "/actions/jobs/" in a[1]:
     ran = not a[1].endswith("/901")  # job 901 is the one GitHub never started
     out({"conclusion": "failure", "steps": [{"name": "test"}] if ran else [], "runner_name": "runner-1" if ran else ""})
 elif a[:2] == ["run", "rerun"]:
+    s.setdefault("reruns", []).append(a[2])
     if not os.environ.get("FAKE_CHECKS"):  # the account is fixed: the re-run passes
         for p in s["prs"]:
             p["checks"] = []
@@ -121,6 +124,9 @@ elif a[:2] == ["pr", "checks"]:
         if os.environ.get("FAKE_CI_HEADS"):
             pr().setdefault("ci_heads", []).append(origin("rev-parse", "refs/heads/" + pr()["head"]).stdout.strip())
         if os.environ.get("FAKE_BASE_MOVES") == "every" or (os.environ.get("FAKE_BASE_MOVES") == "first" and waits == 1):
+            move_base()
+        if os.environ.get("FAKE_CI_HAND_MERGE"):  # a person merges the PR by hand, which moves the base
+            pr()["state"] = "MERGED"
             move_base()
         if os.environ.get("FAKE_CI_LABEL"):
             i = next(i for i in s["issues"] if i["number"] == int(os.environ["FAKE_CI_LABEL"]))
@@ -311,7 +317,7 @@ JOBS = HOME / "work" / "demo" / "jobs"
 def env(**extra):
     # UTF-8 mode on, so proc.setup() starts each engine script once rather than twice on Windows.
     return {**os.environ, "PYTHONUTF8": "1", "FACTORY_HOME": str(HOME), "GH_TOKEN": "secret", "FAKE_FAIL": "", "FAKE_UNAVAILABLE": "", "FAKE_STALL": "", "FAKE_FLAKY": "", "FAKE_INTAKE": "", "FAKE_TOUCH": "", "FAKE_SILENT": "", "FAKE_EDIT": "", "FAKE_SPEC": "", "FAKE_CHECKS": "", "FAKE_MERGEABLE": "", "FAKE_HEAD_MOVED": "", "FAKE_GATE_FAIL": "", "FAKE_GH_FAIL": "", "FAKE_PR_LIST_FAIL": "",
-            "FAKE_BASE_MOVES": "", "FAKE_MCP_TOOLS": "", "FAKE_MCP_SERVERS": "", "FAKE_INIT_WAIT": "", "FAKE_CI_LABEL": "", "FAKE_CI_HEADS": "", "FAKE_MERGE_BASE": "",
+            "FAKE_BASE_MOVES": "", "FAKE_MCP_TOOLS": "", "FAKE_MCP_SERVERS": "", "FAKE_INIT_WAIT": "", "FAKE_CI_LABEL": "", "FAKE_CI_HAND_MERGE": "", "FAKE_CI_HEADS": "", "FAKE_MERGE_BASE": "",
             "FACTORY_GH": f"{PY} {(TMP / 'fake_gh.py').as_posix()}", "FACTORY_CLAUDE": f"{PY} {(TMP / 'fake_claude.py').as_posix()}", **extra}
 
 
@@ -1033,11 +1039,86 @@ def test_an_invalid_pr_policy_refuses_the_run():
     assert config()["pr"] == {"rules": []} and gh_state()["issues"][19]["labels"] == []
 
 
+def test_the_pr_policy_reruns_rounds_and_stops_only_trusted_job_prs():
+    waiting = [j for j in (json.loads(f.read_text()) for f in sorted(JOBS.glob("*/job.json")))
+               if j["stage"] == "needs-human" and j["pr"] and not j.get("stopped_in") and j["round"] < j["round_limit"]]
+    assert waiting, "a waiting job with rounds left"
+    j = waiting[0]
+    n, kept, reran = j["pr"], gh_state()["prs"], gh_state().get("reruns", [])  # earlier tests re-ran CI too
+    outsider = other_pr()
+    fail = [{"name": "tests", "bucket": "fail", "link": "https://github.com/o/demo/actions/runs/555/job/556"}]
+
+    def only_these(s):  # every other open PR is a draft, so a rule on ready PRs sees only the job's PR and an outsider
+        for p in s["prs"]:
+            p["isDraft"] = p["number"] not in {n, outsider}
+            if not p["isDraft"]:
+                p.update(author="stranger", headRefOid="sha7", checks=fail)
+    gh_state(only_these)
+    rows = lambda: [r for r in map(json.loads, (JOBS / "events.jsonl").read_text().splitlines()) if r.get("type") == "pr-policy"]
+    pr = lambda: next(p for p in gh_state()["prs"] if p["number"] == n)
+    try:
+        # rerun: nobody is trusted by default, and an outsider's PR is never a job's
+        config(pr={"rules": [{"if": {"draft": False}, "then": "rerun", "why": "flaky CI"}]})
+        res = policy()
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert f"policy: PR #{n} rule 1 (rerun) refused: author stranger is not the operator or in trusted_logins" in res.stdout, res.stdout
+        assert f"policy: PR #{outsider} rule 1 (rerun) refused: not a same-repo PR on a job's branch" in res.stdout, res.stdout
+        assert gh_state().get("reruns", []) == reran, gh_state().get("reruns")
+        assert [(r["pr"], r["action"], r["outcome"]) for r in rows()[-2:]] == [(n, "rerun", "refused"), (outsider, "rerun", "refused")], rows()
+        config(trusted_logins=["stranger"])
+        res = policy()
+        assert f"policy: PR #{n} rule 1 (rerun): re-ran failed CI run 555" in res.stdout, res.stdout
+        assert f"policy: PR #{outsider} rule 1 (rerun) refused: not a same-repo PR on a job's branch" in res.stdout, res.stdout
+        assert gh_state()["reruns"] == [*reran, "555"], gh_state()["reruns"]
+        assert rows()[-2]["outcome"] == "done" and rows()[-2]["pr"] == n and re.fullmatch(r"[0-9a-f]{12}\.[0-9a-f]{12}", rows()[-2]["policy_id"]), rows()
+        gh_state(lambda s: next(p for p in s["prs"] if p["number"] == n).update(checks=fail))  # it failed again
+        res = policy()
+        assert f"policy: PR #{n} rule 1 (rerun): CI was re-run once on this commit" in res.stdout, res.stdout
+        assert gh_state()["reruns"] == [*reran, "555"], "once per pushed commit"
+
+        # stop-line: recorded beside RM-008's stops, kept by `job line`, and it holds the job's CI round
+        config(pr={"rules": [{"if": {"draft": False}, "then": "stop-line", "why": "hold CI rounds on ready PRs"}]})
+        res = policy()
+        assert f"policy: PR #{n} rule 1 (stop-line): line stopped" in res.stdout, res.stdout
+        stopped = json.loads((JOBS / "stopped-checks.json").read_text())
+        assert stopped["pr.rules rule 1"] == sorted([n, outsider]), stopped
+        job_cmd("line")
+        assert json.loads((JOBS / "stopped-checks.json").read_text())["pr.rules rule 1"] == sorted([n, outsider])
+        gh_state(lambda s: next(p for p in s["prs"] if p["number"] == n).update(headRefOid="sha8", checks=fail))
+        out = job_cmd("pr-feedback", j["id"])
+        assert "line stopped by the PR policy" in out and job(j["issue"])["round"] == j["round"], out
+        assert rows()[-1]["action"] == "stop-line" and rows()[-1]["outcome"] == "done", rows()
+        config(pr={"rules": []})
+        assert policy().returncode == 0 and not (JOBS / "stopped-checks.json").exists(), "a rule that is gone stops nothing"
+
+        # round: the operator's PR goes back to the builder once, inside the round budget
+        config(trusted_logins=[], pr={"rules": [{"if": {"draft": False}, "then": "round", "why": "one more pass on the docs"}]})
+        res = policy()
+        assert f"policy: PR #{n} rule 1 (round) refused: author stranger" in res.stdout and job(j["issue"])["stage"] == "needs-human", res.stdout
+        gh_state(lambda s: next(p for p in s["prs"] if p["number"] == n).update(author="operator"))
+        res = policy()
+        assert f"policy: PR #{n} rule 1 (round): {j['id']}: feedback-" in res.stdout, res.stdout + res.stderr
+        after = job(j["issue"])
+        assert after["stage"] == "build" and after["round"] == j["round"] + 1 and after["round_limit"] == j["round_limit"], after
+        feedback = sorted(folder(j["issue"]).glob("feedback-*.md"))[-1].read_text()
+        assert "one more pass on the docs" in feedback and "the PR policy" in feedback, feedback
+        assert rows()[-2]["action"] == "round" and rows()[-2]["outcome"] == "done", rows()
+        res = policy()
+        assert f"policy: PR #{n} rule 1 (round): {j['id']}: nothing" in res.stdout and job(j["issue"])["round"] == j["round"] + 1, res.stdout
+        assert pr()["author"] == "operator"
+    finally:
+        config(trusted_logins=[], pr={"rules": []})
+        gh_state(lambda s: s.update(prs=kept))
+    res = factory("run", "demo")  # the round the policy started runs to the end
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert job(j["issue"])["stage"] == "needs-human" and job(j["issue"])["round"] == j["round"] + 1, job(j["issue"])
+
+
 def test_a_retry_does_not_start_once_the_job_budget_is_spent():
     config(job_budget_usd=1)
     try:
         label(24)
-        res = factory("run", "demo", FAKE_FLAKY="intake")  # a passing failure that reports no cost: charged $5
+        res = factory("run", "demo", FAKE_FLAKY="intake")  # a passing failure that reports no cost
     finally:
         config(job_budget_usd=15)
     assert res.returncode == 0, res.stdout + res.stderr
@@ -1045,6 +1126,11 @@ def test_a_retry_does_not_start_once_the_job_budget_is_spent():
     assert j["stage"] == "needs-human" and j["stopped_in"] == "intake", j
     rows = [json.loads(line) for line in (JOBS / j["id"] / "usage.jsonl").read_text().splitlines()]
     assert [r["how"] for r in rows if r["agent"] == "intake"] == ["failed"], rows  # no second try past the budget
+    # It reserved only the $1 left of the job's budget, ran capped at that, and was settled at it as an estimate.
+    assert [(r["cost_usd"], r.get("estimated")) for r in rows] == [(1, True)], rows
+    intake = [c["args"] for c in calls() if c["agent"] == "intake" and "Issue: #24." in c["args"][c["args"].index("-p") + 1]]
+    assert [a[a.index("--max-budget-usd") + 1] for a in intake] == ["1"], intake
+    assert json.loads((JOBS / "reservations.json").read_text()) == {}, "a settled reservation is not held any more"
 
 
 def gated_commit(j):
@@ -1083,6 +1169,34 @@ def test_a_head_that_moved_after_the_gate_is_not_merged():
     said = pr["comments"][-1]["body"]
     assert "changed after the merge gate passed" in said and gated_commit(j) in said, said
     assert "factory:needs-human" in gh_state()["issues"][20]["labels"]
+
+
+def test_a_stopped_merge_gate_leaves_the_job_in_merging():  # RM-004: cancelled, not failed
+    stop = JOBS.parent / "stop"
+    checks = (CONF / "checks.sh").read_text()
+    # Issue 23's build gate run passes; its merge gate run drops the stop file and waits, so the gate cancels it.
+    (CONF / "checks.sh").write_text('#!/usr/bin/env bash\ntest -f feature.txt || exit 1\n'
+                                    f'n="{TMP.as_posix()}/gate-runs-$(git rev-parse --abbrev-ref HEAD | tr / -)"\n'
+                                    'if [ "$FACTORY_GATE" = 1 ] && [[ "$n" == *-23 ]]; then echo x >> "$n"; '
+                                    f'if [ "$(wc -l < "$n")" -eq 2 ]; then touch "{stop.as_posix()}"; sleep 120; fi; fi\n')
+    config(unattended_merge=True)
+    label(23)
+    try:
+        res = factory("run", "demo")
+        j = job_for_issue(23)
+        assert j["stage"] == "merging", (j, res.stdout + res.stderr)
+        assert "the stop file cancelled the merge gate" in res.stdout + res.stderr, res.stdout + res.stderr
+        pr = next(p for p in gh_state()["prs"] if p["number"] == j["pr"])
+        assert not any("gate failed" in c["body"] for c in pr["comments"]), pr["comments"]
+        assert "factory:needs-human" not in gh_state()["issues"][22]["labels"]
+        stop.unlink()
+        res = factory("run", "demo")  # the next run gates it again and merges
+    finally:
+        stop.unlink(missing_ok=True)
+        (CONF / "checks.sh").write_text(checks)
+        config(unattended_merge=False)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert job_for_issue(23)["stage"] == "merged", res.stdout + res.stderr
 
 
 def run_with_checks_that_fail_once(n, **changes):
@@ -1240,12 +1354,33 @@ def test_onboard_refuses_a_name_that_belongs_to_another_source():
     res = factory("onboard", first, "--name", "demo")  # the same source is let through, as before
     assert res.returncode == 0 and "Project demo" in res.stdout, res.stdout + res.stderr
     assert state() == before
-    saved = (CONF / "config.json").read_bytes()  # a hand-written config without repo is not refused
+    saved = (CONF / "config.json").read_bytes()  # a hand-written config without repo is not refused for that
     (CONF / "config.json").write_text(json.dumps({k: v for k, v in json.loads(saved).items() if k != "repo"}))
-    res = factory("onboard", other.as_posix(), "--name", "demo")
+    res = factory("onboard", first, "--name", "demo")
     assert res.returncode == 0, res.stdout + res.stderr
     assert "repo" not in json.loads((CONF / "config.json").read_text())
+    after = state()  # but the clone it would reuse is of another repo, so it is refused, changing nothing
+    res = factory("onboard", other.as_posix(), "--name", "demo")
+    assert res.returncode != 0 and all(t in res.stderr for t in (first, other.as_posix(), "clone")), res.stderr
+    assert "Traceback" not in res.stderr and state() == after
+    (CONF / "config.json").write_text('["repo"]')  # a JSON list holding "repo": refused, naming the file
+    res = factory("onboard", first, "--name", "demo")
+    assert res.returncode != 0 and "must be a JSON object" in res.stderr and "Traceback" not in res.stderr, res.stderr
+    assert (CONF / "config.json").read_text() == '["repo"]'
     (CONF / "config.json").write_bytes(saved)
+
+
+def test_a_clone_from_gh_matches_its_owner_and_repo_only():
+    sys.path.insert(0, str(BIN))  # bin/factory imports proc and setup from beside it
+    loader = importlib.machinery.SourceFileLoader("factory_cli", str(BIN / "factory"))
+    cli = importlib.util.module_from_spec(importlib.util.spec_from_loader("factory_cli", loader))
+    loader.exec_module(cli)
+    for origin in ("https://github.com/your-org/project-alpha.git", "git@github.com:Your-Org/project-alpha.git",
+                   "https://github.com/your-org/project-alpha"):
+        assert cli.same_source(origin, "your-org/project-alpha"), origin
+    for origin in ("https://github.com/other-org/project-alpha.git", "https://github.com/xyour-org/project-alpha.git",
+                   "https://github.com/your-org/project-alpha-2.git"):
+        assert not cli.same_source(origin, "your-org/project-alpha"), origin
 
 
 def test_the_tenth_feedback_is_the_newest():
@@ -1623,6 +1758,13 @@ def test_a_human_merge_label_added_during_the_ci_wait_stops_the_merge():
     assert j["always_stop"] == ["the issue is labelled `human-merge`"], j
     assert "human-merge" in pr["comments"][-1]["body"], pr["comments"][-1]
     assert events(62)[-1]["to"] == "needs-human" and events(62)[-1]["always_stop"], events(62)[-1]
+
+
+def test_a_pr_merged_by_hand_during_the_ci_wait_ends_the_job_merged():
+    j, pr = run_with_a_ci_wait(68, FAKE_CI_HAND_MERGE="1", FAKE_CI_HEADS="1")
+    assert j["stage"] == "merged", j
+    assert len(pr["ci_heads"]) == 1, pr["ci_heads"]  # no second cycle against the merged PR
+    assert "merge_args" not in pr, pr  # the factory did not merge it
 
 
 def run_to_a_merge(n):

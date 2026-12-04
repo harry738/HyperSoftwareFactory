@@ -40,11 +40,11 @@ The cost cap in USD across all of a job's stages. A new job's `budget_usd` is se
 
 ### `daily_budget_usd`
 
-The project's cost cap in USD per UTC day, across all its jobs. Once today's spend reaches it, the run ends before the next stage and every job stays where it is. A missing key means no daily cap. Default: `50`. Read by `factory/bin/run`.
+The project's cost cap in USD per UTC day, across all its jobs. Once today's spend, with what the stages running now have reserved (see `stage_budget_usd`), reaches it, the run ends before the next stage and every job stays where it is. A missing key means no daily cap. Default: `50`. Read by `factory/bin/run`.
 
 ### `stage_budget_usd`
 
-The cost cap in USD for one stage. Default: `5` (also `run`'s fallback). Read by `factory/bin/run`.
+The cost cap in USD for one stage. Before each attempt of a stage, `factory/bin/run` reserves this much against the job's and the day's budgets, or what is left of either when that is less, under a lock and in one write of the jobs folder's `reservations.json`, so the reservations of stages running at once (parallel reviewers, or another run) never add up past either budget; the attempt's `--max-budget-usd` is what it reserved. The real spend can still pass a budget, since the CLI can overshoot that cap by its last turn. Every open reservation counts against today's daily budget, whatever day it was made, since its usage row is charged to the day it settles. Its usage row settles the reservation at the real cost, or at the reservation (`"estimated": true`) when the stage reported none; an attempt that never ran releases it. A reservation older than twice `stage_timeout_minutes` plus ten minutes was left by a run that died and no longer counts. Default: `5` (also `run`'s fallback). Read by `factory/bin/run`.
 
 ### `stage_max_turns`
 
@@ -52,7 +52,7 @@ The turn cap for one stage. Default: `300` (also `run`'s fallback). Read by `fac
 
 ### `stage_timeout_minutes`
 
-The wall-clock limit for one stage, in minutes. Default: `60` (also `run`'s fallback). Read by `factory/bin/run`.
+The wall-clock limit for one stage, in minutes, and for each `checks.sh` and `setup.sh` run of the gate: one that runs past it is killed with its whole process tree and fails the gate with exit 124, without the flake retry. Default: `60` (also `run`'s fallback). Read by `factory/bin/run` and `factory/bin/gate`.
 
 ### `stage_command_timeout_minutes`
 
@@ -92,13 +92,21 @@ Each service is an object with `name`, `image` and optionally `env`:
 
 ### `pr`
 
-The PR policy. Its only key is `rules`: an ordered list, checked for every open PR at the start of each run, where the first rule whose `if` holds wins. A rule has `if` (optional; `draft` and `factory`, each `true` or `false`, where a factory PR is a same-repo PR on a job's branch), `then` (`notify`, or `label` with a `label` to add) and `why`. A PR no rule matches is notified. An invalid block refuses the run and names the rule and the field. A missing block, or one with no `rules`, is an empty list. Default: `{"rules": []}`. Read by `factory/bin/policy` and `factory/bin/factory` (the readiness checklist shows the rule count or the problem).
+The PR policy. Its only key is `rules`: an ordered list, checked for every open PR at the start of each run, where the first rule whose `if` holds wins. A rule has `if` (optional; `draft` and `factory`, each `true` or `false`, where a factory PR is a same-repo PR on a job's branch), `then` and `why`. `then` is one of:
+
+- `notify`: print the rule.
+- `label`: add the rule's `label` when the PR lacks it.
+- `rerun`: re-run the PR's failed GitHub Actions runs (`gh run rerun --failed`), once per pushed commit, kept in `<home>/work/<project>/jobs/policy-reruns.json`.
+- `round`: send a waiting job's PR back to the builder for one more round, once per pushed commit and inside the job's round budget. A job a limit stopped (`stopped_in`) is left for a person.
+- `stop-line`: record the PR under `pr.rules rule <n>` in `stopped-checks.json`, beside the checks that stopped the line (`RM-008`). While it is there, failed CI starts no round for the PR's job; a `/factory` comment still does. The stop goes when no rule matches the PR.
+
+`rerun` and `round` change CI or code, so they act only on a factory PR whose author is the operator or on `trusted_logins`; nobody else is trusted. Every rerun, round, new stop and refusal is a `"type": "pr-policy"` row in `events.jsonl`. `update` and `merge` are not built: a rule naming them is invalid. A PR no rule matches is notified. An invalid block refuses the run and names the rule and the field. A missing block, or one with no `rules`, is an empty list. Default: `{"rules": []}`. Read by `factory/bin/policy` and `factory/bin/factory` (the readiness checklist shows the rule count or the problem).
 
 The block may also hold three [run profile](#run-profiles) keys, validated and reserved: the engine does not read them yet. `pr.draft` may only be `true` (every factory PR is opened as a draft); `pr.one_job_one_pr` may only be `true` (a job opens one PR); `pr.max_open` is a whole number from 1 to 100, the most open factory PRs a project will have once it is wired. Any other value refuses the run, naming `pr.<key>`.
 
 ### `trusted_logins`
 
-GitHub logins, besides the operator's, whose `/factory` comments and changes-requested reviews on a waiting job's PR start its next round. Default: `[]`. Read by `factory/bin/job`.
+GitHub logins, besides the operator's, whose `/factory` comments and changes-requested reviews on a waiting job's PR start its next round, and whose PRs the `pr` rules `rerun` and `round` act on. Default: `[]`. Read by `factory/bin/job`.
 
 ### `labels`
 
