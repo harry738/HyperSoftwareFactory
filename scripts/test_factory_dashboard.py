@@ -101,6 +101,9 @@ with tempfile.TemporaryDirectory() as tmp:
         "from pathlib import Path\n"
         "with open(Path(__file__).with_name('check-calls.txt'), 'a') as f: f.write(' '.join(sys.argv[1:]) + ' ' + os.environ['FACTORY_HOME'] + '\\n')\n"
         "if sys.argv[1] == 'setup': print('fixed ' + sys.argv[4]); sys.exit(0 if sys.argv[4] != 'labels' else 1)\n"
+        "if sys.argv[1] == 'job' and sys.argv[3] == 'stop': print('stopped: ' + sys.stdin.read()); sys.exit(0)\n"
+        "if sys.argv[1] == 'job' and len(sys.argv) == 5: print('002-y: stopped_in build, round 1.\\n  job retry 002-y abcdef0123456789'); sys.exit(0)\n"
+        "if sys.argv[1] == 'job': print('002-y: back in build'); sys.exit(0 if sys.argv[5] == 'abcdef0123456789' else 1)\n"
         "if sys.argv[2] == 'delta': sys.exit('factory: delta has no clone; onboard it again')\n"
         "if sys.argv[2] == 'beta': import subprocess; subprocess.run([sys.executable, '-c',"
         " 'import sys, time; time.sleep(3); open(sys.argv[1], \"w\")', str(Path(__file__).with_name('orphan.txt'))])\n"
@@ -188,6 +191,43 @@ with tempfile.TemporaryDirectory() as tmp:
                          f"setup gamma --fix labels --approve fedcba9876543210 {fd.HOME}"], calls
     get("/gamma/settings.json")
     assert (tmp / "check-calls.txt").read_text().splitlines()[-1] == f"check gamma --json {fd.HOME}", "a fix drops the cached checklist"
+
+    # RM-094: RETRY and STOP a job, each previewed with a hash approval and acted on only while it still matches.
+    assert fd.loopback("127.0.0.1") and fd.loopback("::1") and not fd.loopback("192.168.1.5") and not fd.loopback("x")
+    (central / "job.json").write_text(json.dumps({"id": "002-y", "stage": "build", "round": 1, "pr": None}))
+    events = central.parent / "events.jsonl"
+    calls_before = len((tmp / "check-calls.txt").read_text().splitlines())
+    for leaf in ("retry", "stop"):
+        assert post(f"/gamma/{leaf}", b'{"job": "002-y"}', Origin="https://evil.example")[0] == 403, leaf
+        assert post(f"/gamma/{leaf}", b'{"job": "002-y"}', **{"Content-Type": "text/plain"})[0] == 415, leaf
+        for bad in (b'{"job": "--all"}', b'{"job": "../x"}', b'{"job": "12"}', b'{"job": 1}', b"[]",
+                    b'{"job": "002-y", "approval": "--all"}', b'{"job": "002-y", "approval": "0123456789ABCDEF"}'):
+            assert post(f"/gamma/{leaf}", bad)[0] == 400, (leaf, bad)
+        assert post(f"/gamma/{leaf}", b'{"job": "009-gone"}')[0] == 404, "no such job"
+        assert post(f"/alpha/{leaf}", b'{"job": "001-x"}')[0] == 404, "a registry-only project has no job command"
+    assert len((tmp / "check-calls.txt").read_text().splitlines()) == calls_before, "the refused requests ran nothing"
+    assert post("/gamma/retry", b'{"job": "002-y"}') == (200, {
+        "ok": True, "output": "002-y: stopped_in build, round 1.\n  job retry 002-y abcdef0123456789",
+        "approval": "abcdef0123456789"}), "RETRY previews with the approval `job retry` prints"
+    assert post("/gamma/retry", b'{"job": "002-y", "approval": "abcdef0123456789"}') == (200, {"ok": True, "output": "002-y: back in build"})
+    assert post("/gamma/retry", b'{"job": "002-y", "approval": "0000000000000000"}')[1]["ok"] is False, "job retry refused it"
+    shown = {"stage": "build", "round": 1, "pr": None}
+    preview = post("/gamma/stop", b'{"job": "002-y"}')
+    assert preview[0] == 200 and preview[1]["ok"] and preview[1]["approval"] == fd.proc.approval("stop", "002-y", shown), preview
+    assert "build" in preview[1]["output"], preview
+    assert post("/gamma/stop", b'{"job": "002-y", "approval": "0000000000000000"}')[1]["ok"] is False, "approved something else"
+    assert json.loads(events.read_text().splitlines()[-1]) | {"at": None} == {
+        "at": None, "approval": "stop", "target": "002-y", "hash": "0000000000000000", "ok": False}, "the refusal is logged"
+    ok = json.dumps({"job": "002-y", "approval": preview[1]["approval"]}).encode()
+    assert post("/gamma/stop", ok) == (200, {"ok": True, "output": "stopped: Stopped by the operator from the dashboard."})
+    assert json.loads(events.read_text().splitlines()[-1])["ok"] is True, "the STOP is logged"
+    (central / "job.json").write_text(json.dumps({"id": "002-y", "stage": "review", "round": 1, "pr": None}))
+    assert post("/gamma/stop", ok)[1]["ok"] is False, "the job moved on since the operator was shown it"
+    (central / "job.json").write_text(json.dumps({"id": "002-y", "stage": "needs-human", "round": 1, "pr": None}))
+    assert post("/gamma/stop", b'{"job": "002-y"}')[1] == {"ok": False, "output": "002-y is already needs-human"}
+    calls = (tmp / "check-calls.txt").read_text().splitlines()[calls_before:]
+    assert calls == [f"job gamma retry 002-y {fd.HOME}", f"job gamma retry 002-y abcdef0123456789 {fd.HOME}",
+                     f"job gamma retry 002-y 0000000000000000 {fd.HOME}", f"job gamma stop 002-y {fd.HOME}"], calls
 
     fd.HOME = tmp / "none"
     assert fd.load_projects()["beta"]["jobs"] is None, "no checkout, no board"

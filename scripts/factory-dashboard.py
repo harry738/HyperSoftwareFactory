@@ -21,16 +21,20 @@ secrets hidden, the readiness checklist from `factory check <project> --json`, a
 today's spend (UTC) against its daily budget, and the subscription quota gate's last reading
 (work/<project>/quota-status.json, which factory/bin/run writes after each stage). (Readiness's
 one write, an empty-body no-op PATCH on the queue label, proves the token has label write access:
-Issues or Pull requests.) POST /<slug>/fix {"id", "approval"} is the one
-write: the Settings page's Fix button runs `factory setup <project> --fix <id>` after the
-operator confirms the change it shows.
+Issues or Pull requests.) POST /<slug>/fix {"id", "approval"} is the Settings page's Fix
+button: it runs `factory setup <project> --fix <id>` after the operator confirms the change it
+shows. POST /<slug>/retry and /<slug>/stop {"job"[, "approval"]} are a job's RETRY and STOP
+buttons (RM-094): without an approval they preview what would happen and the approval for
+exactly that; with one they run `factory job <project> retry <job> <approval>`, or re-check the
+approval against job.json and run `factory job <project> stop <job>`. These are the only writes,
+and only from this machine.
 
 config/projects.yaml is gitignored: this repo is public, and the registry names
 real projects and paths on your machine. config/projects.example.yaml shows its shape.
 
 Requires PyYAML (pip install -r requirements.txt). Listens on localhost only.
 """
-import json, os, re, shlex, subprocess, sys, threading, time
+import ipaddress, json, os, re, shlex, subprocess, sys, threading, time
 from datetime import datetime, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -50,6 +54,9 @@ pr_cache = {}  # repo -> (fetched at, payload)
 FACTORY = [sys.executable, str(FACTORY_ROOT / "factory" / "bin" / "factory")]
 CHECK_TTL, CHECK_TIMEOUT = 60, 45  # seconds; the checklist asks gh several times, so a slow gh must not hang the page
 FIX_TIMEOUT = 120  # seconds; a fix re-reads the checklist, then may push a branch and open a PR
+JOB_TIMEOUT = 60  # seconds; `job retry` and `job stop` read the job's head and label the issue
+STOP_WHY = "Stopped by the operator from the dashboard."
+WAITING = {"merged", "rejected", "needs-info", "needs-human"}  # as factory/bin/job: `job stop` refuses these
 check_cache = {}  # project -> (fetched at, rows or {"error": ...})
 check_locks = {}  # project -> Lock: one factory check at a time, so requests during a slow one wait for it
 SECRET = re.compile(r"token|secret|password|passwd|api[_-]?key|authorization|credential|private[_-]?key|auth[_-]?config", re.I)
@@ -159,26 +166,69 @@ def readiness(project):
         return payload
 
 
+def run_factory(args, timeout, stdin=None):
+    """Run `factory <args>`, with `stdin` as its input: {"ok", "output"}. On timeout the process tree is stopped."""
+    try:
+        with subprocess.Popen([*FACTORY, *args], stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                              errors="replace", env={**os.environ, "FACTORY_HOME": str(HOME)},
+                              start_new_session=True) as child:
+            try:
+                out, _ = child.communicate(stdin, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill_tree(child.pid)
+                child.communicate()
+                return {"ok": False, "output": f"factory {args[0]} took longer than {timeout}s and was stopped"}
+    except OSError as e:
+        return {"ok": False, "output": str(e)}
+    return {"ok": child.returncode == 0, "output": out.strip()}
+
+
 def run_fix(project, row, approval):
     """Run `factory setup <project> --fix <row> --approve <approval>`: {"ok", "output"}. The cached checklist is
     dropped, so the page's next read shows the row as it is now."""
     with check_locks.setdefault(project, threading.Lock()):  # not while a check of the same project runs
         try:
-            with subprocess.Popen([*FACTORY, "setup", project, "--fix", row, "--approve", approval],
-                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
-                                  env={**os.environ, "FACTORY_HOME": str(HOME)}, start_new_session=True) as child:
-                try:
-                    out, _ = child.communicate(timeout=FIX_TIMEOUT)
-                except subprocess.TimeoutExpired:
-                    proc.kill_tree(child.pid)
-                    child.communicate()
-                    return {"ok": False, "output": f"factory setup took longer than {FIX_TIMEOUT}s and was stopped"}
-        except OSError as e:
-            return {"ok": False, "output": str(e)}
+            return run_factory(["setup", project, "--fix", row, "--approve", approval], FIX_TIMEOUT)
         finally:
             check_cache.pop(project, None)
-    return {"ok": child.returncode == 0, "output": out.strip()}
+
+
+def run_retry(project, job_id, approval):
+    """RETRY: without an approval, `job retry <job>`'s preview and the approval it prints; with one, `job retry
+    <job> <approval>`, which re-checks it against the job as it is now and logs the check to events.jsonl."""
+    if approval:
+        return run_factory(["job", project, "retry", job_id, approval], JOB_TIMEOUT)
+    out = run_factory(["job", project, "retry", job_id], JOB_TIMEOUT)
+    found = re.search(rf"job retry {re.escape(job_id)} ([0-9a-f]{{16}})\s*$", out["output"]) if out["ok"] else None
+    return {**out, "approval": found.group(1)} if found else {**out, "ok": False}
+
+
+def run_stop(jobs, project, job_id, approval):
+    """STOP: `job stop <job>` from a running stage to needs-human, as when a limit is hit. The approval is of the
+    job's stage, round and PR; it is re-checked against job.json now, and the check logged to events.jsonl."""
+    try:
+        job = json.loads((jobs / job_id / "job.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        return {"ok": False, "output": f"cannot read {job_id}'s job.json: {e}"}
+    shown = {"stage": job.get("stage"), "round": job.get("round"), "pr": job.get("pr")}
+    if not approval:
+        if shown["stage"] in WAITING:
+            return {"ok": False, "output": f"{job_id} is already {shown['stage']}"}
+        said = ", ".join(f"{k} {v}" for k, v in shown.items())
+        return {"ok": True, "output": f"{job_id}: {said}. STOP sends it to needs-human.",
+                "approval": proc.approval("stop", job_id, shown)}
+    if not proc.approved(jobs, "stop", job_id, shown, approval):
+        return {"ok": False, "output": f"{job_id} is not what approval {approval} was for; press STOP again"}
+    return run_factory(["job", project, "stop", job_id], JOB_TIMEOUT, stdin=STOP_WHY)
+
+
+def loopback(address):
+    """Whether a client address is this machine."""
+    try:
+        return ipaddress.ip_address(address).is_loopback
+    except ValueError:
+        return False
 
 
 def run_check(project):
@@ -273,13 +323,16 @@ class Handler(SimpleHTTPRequestHandler):
     def do_POST(self):
         """POST /<slug>/fix {"id": "<row id>", "approval": ...}: the Settings page's Fix button, after the operator
         confirmed it. Runs `factory setup <project> --fix <id> --approve <approval>`, which refuses when the row
-        is no longer the one the operator was shown. Only the page itself can send it: the Host must be this
-        machine, the Origin this server, and the body JSON, which a form on another site cannot send."""
+        is no longer the one the operator was shown. POST /<slug>/retry and /<slug>/stop {"job": "<id>"[,
+        "approval": ...]}: a job's RETRY and STOP buttons, previewed first, acted on only with the approval of
+        what the operator was shown. Only the page itself can send them: the client must be this machine, the
+        Host too, the Origin this server, and the body JSON, which a form on another site cannot send."""
         host = self.headers.get("Host", "")
-        if urlsplit("//" + host).hostname not in ("localhost", "127.0.0.1") or self.headers.get("Origin") != f"http://{host}":
+        if (not loopback(self.client_address[0]) or urlsplit("//" + host).hostname not in ("localhost", "127.0.0.1")
+                or self.headers.get("Origin") != f"http://{host}"):
             return self.send_error(403)
         slug, _, leaf = urlsplit(self.path).path.lstrip("/").partition("/")
-        if leaf != "fix":
+        if leaf not in ("fix", "retry", "stop"):
             return self.send_error(501)
         project = self.projects.get(slug, {}).get("project")
         if not project:
@@ -297,9 +350,22 @@ class Handler(SimpleHTTPRequestHandler):
             if len(body) != length:
                 return self.send_error(400)
             parsed = json.loads(body)
-            row, approval = (parsed.get("id"), parsed.get("approval")) if isinstance(parsed, dict) else (None, None)
         except ValueError:
-            row = approval = None
+            parsed = None
+        if not isinstance(parsed, dict):
+            return self.send_error(400)
+        approval = parsed.get("approval")
+        if leaf != "fix":
+            job_id, jobs = parsed.get("job"), self.projects[slug]["jobs"]
+            if not isinstance(job_id, str) or not re.fullmatch(r"[0-9]+-[a-z0-9-]{1,80}", job_id):
+                return self.send_error(400)  # a job id, never an issue number or an option
+            if approval is not None and not (isinstance(approval, str) and re.fullmatch(r"[0-9a-f]{16}", approval)):
+                return self.send_error(400)
+            if not (jobs / job_id / "job.json").is_file():
+                return self.send_error(404)
+            act = run_retry(project, job_id, approval) if leaf == "retry" else run_stop(jobs, project, job_id, approval)
+            return self.send_json(act)
+        row = parsed.get("id")
         if not isinstance(row, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", row):
             return self.send_error(400)
         if not isinstance(approval, str) or not re.fullmatch(r"[0-9a-f]{16}", approval):
