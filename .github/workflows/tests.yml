@@ -5,6 +5,10 @@ on:
   pull_request:
 permissions:
   contents: read
+# A new push to a PR cancels that PR's run still in progress. Runs on main are never cancelled.
+concurrency:
+  group: tests-${{ github.event_name == 'pull_request' && github.head_ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   test:
     strategy:
@@ -12,14 +16,36 @@ jobs:
       matrix:
         # factory/test_factory.py runs only on Windows; the engine's target is Linux.
         os: [ubuntu-latest, windows-latest]
+        # factory/test_run.py is most of the time, so it runs beside the other files.
+        suite: [engine, others]
     runs-on: ${{ matrix.os }}
-    # ponytail: the Windows job takes 21 to 30 minutes and was being cancelled; speed up the suite to bring this back down
+    name: test (${{ matrix.os }}, ${{ matrix.suite }})
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v6
         with:
           python-version: "3.x"
-      - run: pip install -r requirements.txt
-      - run: bash scripts/test.sh
+          cache: pip
+      # On a PR, a change to docs or only the dashboard runs only the tests that cover it (scripts/ci-scope.sh).
+      - name: scope
+        id: scope
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [[ -n $BASE ]]; then scope=$(git diff --name-only "$BASE"...HEAD | bash scripts/ci-scope.sh); else scope=full; fi
+          case $scope/${{ matrix.suite }} in
+            full/*) suite=${{ matrix.suite }} ;;
+            */engine) suite=none ;;
+            *) suite=$scope ;;
+          esac
+          echo "scope $scope: suite $suite"
+          echo "suite=$suite" >> "$GITHUB_OUTPUT"
+      - if: steps.scope.outputs.suite != 'none'
+        run: pip install -r requirements.txt
+      - if: steps.scope.outputs.suite != 'none'
+        run: bash scripts/test.sh ${{ steps.scope.outputs.suite }}
         shell: bash

@@ -20,7 +20,7 @@ pip install -r requirements.txt
 bash scripts/test.sh
 ```
 
-`scripts/test.sh` runs every `test_*.py` under `scripts/` and `factory/` and stops at the first failure. CI runs the same command. It needs Python 3, git and bash, and `lsof` on Linux. It needs no GitHub access and makes no model calls.
+`scripts/test.sh` runs every `test_*.py` under `scripts/` and `factory/` and stops at the first failure. `scripts/test.sh engine` runs only `factory/test_run.py`, and `scripts/test.sh others` runs the rest; CI runs those two side by side on each OS. On a PR, CI narrows the run with `scripts/ci-scope.sh`: a change to Markdown only (outside `.claude/` and `reference/config.md`) runs `scripts/test.sh docs`, and a change to only the dashboard and its tests runs `scripts/test.sh dashboard`. A new push to a PR cancels that PR's earlier run. It needs Python 3, git and bash, and `lsof` on Linux. It needs no GitHub access and makes no model calls.
 
 - Tests are plain Python scripts: `test_*` functions with bare `assert`, run from `__main__`. There is no test framework.
 - `factory/test_run.py` runs the central layout end to end, with stand-ins for `gh` and `claude`.
