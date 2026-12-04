@@ -6,6 +6,8 @@ Needs git and bash. No GitHub access and no model calls. A full run takes severa
 minutes on Windows; the runner prints the seconds per test and in total.
 """
 
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -1220,12 +1222,33 @@ def test_onboard_refuses_a_name_that_belongs_to_another_source():
     res = factory("onboard", first, "--name", "demo")  # the same source is let through, as before
     assert res.returncode == 0 and "Project demo" in res.stdout, res.stdout + res.stderr
     assert state() == before
-    saved = (CONF / "config.json").read_bytes()  # a hand-written config without repo is not refused
+    saved = (CONF / "config.json").read_bytes()  # a hand-written config without repo is not refused for that
     (CONF / "config.json").write_text(json.dumps({k: v for k, v in json.loads(saved).items() if k != "repo"}))
-    res = factory("onboard", other.as_posix(), "--name", "demo")
+    res = factory("onboard", first, "--name", "demo")
     assert res.returncode == 0, res.stdout + res.stderr
     assert "repo" not in json.loads((CONF / "config.json").read_text())
+    after = state()  # but the clone it would reuse is of another repo, so it is refused, changing nothing
+    res = factory("onboard", other.as_posix(), "--name", "demo")
+    assert res.returncode != 0 and all(t in res.stderr for t in (first, other.as_posix(), "clone")), res.stderr
+    assert "Traceback" not in res.stderr and state() == after
+    (CONF / "config.json").write_text('["repo"]')  # a JSON list holding "repo": refused, naming the file
+    res = factory("onboard", first, "--name", "demo")
+    assert res.returncode != 0 and "must be a JSON object" in res.stderr and "Traceback" not in res.stderr, res.stderr
+    assert (CONF / "config.json").read_text() == '["repo"]'
     (CONF / "config.json").write_bytes(saved)
+
+
+def test_a_clone_from_gh_matches_its_owner_and_repo_only():
+    sys.path.insert(0, str(BIN))  # bin/factory imports proc and setup from beside it
+    loader = importlib.machinery.SourceFileLoader("factory_cli", str(BIN / "factory"))
+    cli = importlib.util.module_from_spec(importlib.util.spec_from_loader("factory_cli", loader))
+    loader.exec_module(cli)
+    for origin in ("https://github.com/your-org/project-alpha.git", "git@github.com:Your-Org/project-alpha.git",
+                   "https://github.com/your-org/project-alpha"):
+        assert cli.same_source(origin, "your-org/project-alpha"), origin
+    for origin in ("https://github.com/other-org/project-alpha.git", "https://github.com/xyour-org/project-alpha.git",
+                   "https://github.com/your-org/project-alpha-2.git"):
+        assert not cli.same_source(origin, "your-org/project-alpha"), origin
 
 
 def test_the_tenth_feedback_is_the_newest():
