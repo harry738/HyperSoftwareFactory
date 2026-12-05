@@ -1,5 +1,6 @@
 # The factory behind its egress proxies, with a launcher for job containers. From the repo root:
 #   docker compose -f deploy/compose.yaml up -d --build
+# With the version and commit on the image (RM-108), build first with HSF_VERSION and HSF_REVISION set: deploy/README.md.
 # control: the engine and the GitHub token, no Docker socket. launcher: the Docker socket, no network.
 # egress: control's proxy (the control list). egress-jobs: the job containers' proxy (project registries only).
 # egress-model: authenticating reverse proxy for agent stages only (injects the model login outside job containers).
@@ -24,6 +25,11 @@ services:
       args:
         CLAUDE_VERSION: ${CLAUDE_VERSION:-}
         PLAYWRIGHT_VERSION: ${PLAYWRIGHT_VERSION:-}
+        # RM-108: the image's version and commit labels, and the commit factory --version reports without .git.
+        HSF_VERSION: ${HSF_VERSION:-}
+        HSF_REVISION: ${HSF_REVISION:-}
+      # A version tag beside software-factory:local, which every service and job container runs.
+      tags: ["software-factory:${HSF_VERSION:-dev}"]
     command: ["sleep", "infinity"]
     networks: [inside]
     # egress-model first: its read-write mount of the quota volume fills a new volume from the image, owner and all.

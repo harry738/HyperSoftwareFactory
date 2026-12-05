@@ -57,6 +57,14 @@ The operator does these steps; nothing in the factory does them on its own. Run 
 
 Tokens are passed at run time, from the shell or `deploy/.env` (ignored by git): `CLAUDE_CODE_OAUTH_TOKEN` (used by `egress-model` in docker mode, and by `control` only in local mode) and the project's `GH_TOKEN` (`control` only). `CLAUDE_VERSION` pins Claude Code (the apt version, such as `2.1.323-1`); `PLAYWRIGHT_VERSION` adds Chromium for projects with pages.
 
+To stamp the image with HSF's version and commit (`RM-108`), build with both set:
+
+```sh
+HSF_VERSION=$(cat factory/VERSION) HSF_REVISION=$(git rev-parse --short HEAD) docker compose -f deploy/compose.yaml build
+```
+
+The image is then also tagged `software-factory:<version>` beside `software-factory:local`, which every service and job container runs, and carries the OCI labels `org.opencontainers.image.version` and `org.opencontainers.image.revision` (`docker inspect software-factory:local`). `HSF_REVISION` is set in the image, so `factory --version` in a container, which has no `.git`, prints `hsf <version>+<commit>`. A `HSF_VERSION` other than `factory/VERSION` fails the build. Built without them, the extra tag is `software-factory:dev`, the labels are empty and `factory --version` prints `+unknown`.
+
 Clones, worktrees and job records are in the `software-factory-work` volume, mounted at `factory-home/work` in `control`. An install from before the launcher kept them in the `home` volume, where the new mount hides them: copy that folder into the new volume before upgrading, or let running jobs finish first.
 
 ## Job containers
