@@ -10,6 +10,10 @@ Each project has a `config.json` in `$FACTORY_HOME/projects/<name>/`. `factory o
 
 ## Keys
 
+### `schema_version`
+
+The schema of this `config.json`, a whole number (`RM-108`). The central `$FACTORY_HOME/config.json` takes it too. This engine reads schema `1`: `factory onboard` and every `factory run` refuse a newer or unknown value, or one that is not a whole number, in either file. A missing key is read as `1`, the schema of homes made before the key, and the `factory check` row `schema-version` reports it until the key is added. Default: `1`. Read by `factory/bin/proc.py` (`schema_problem`).
+
 ### `concurrency`
 
 How many jobs can be running at once. `factory/bin/job` refuses to start a job past it and holds the rest in the frontier. Default: `1`. Read by `factory/bin/job`.
