@@ -24,10 +24,24 @@ HOME = TMP / "home"
 PY = Path(sys.executable).as_posix()
 
 FAKE_GH = r'''
-import json, os, re, subprocess, sys
+import json, os, re, subprocess, sys, time
 from datetime import datetime, timezone
 from pathlib import Path
 path = Path(__file__).with_name("gh-state.json")
+# One call at a time reads, changes and writes the state: a demo's dashboard runs `factory check` alongside the
+# engine, and two calls at once would read a half-written file or write back a stale copy. Freed on exit.
+held = open(path.with_name("gh-state.lock"), "w")
+if os.name == "nt":
+    import msvcrt
+    while True:
+        try:
+            msvcrt.locking(held.fileno(), msvcrt.LK_NBLCK, 1)
+            break
+        except OSError:
+            time.sleep(0.05)
+else:
+    import fcntl
+    fcntl.flock(held, fcntl.LOCK_EX)
 s = json.loads(path.read_text())
 origin = lambda *args, **kw: subprocess.run(["git", "--git-dir", str(path.with_name("origin.git")), *args],
                                             capture_output=True, text=True, **kw)
