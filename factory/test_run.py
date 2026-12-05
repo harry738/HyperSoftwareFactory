@@ -477,6 +477,26 @@ def test_run_takes_an_issue_to_a_pr_waiting_for_the_operator():
     assert not (HOME / "work" / "demo" / "repo" / "factory").exists(), "nothing of the factory belongs in the project's repo"
 
 
+def test_the_pr_carries_the_digest_of_a_signed_evidence_bundle():
+    j, d = job(1), folder(1)
+    bundle = json.loads((d / "evidence-bundle.json").read_text(encoding="utf-8"))
+    entries = bundle["entries"]
+    head = subprocess.run(["git", "-C", j["worktree"], "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    assert entries[0]["kind"] == "commit" and entries[0]["commit"] == head and entries[0]["prev"] == "0" * 64, entries[0]
+    kinds = [e["kind"] for e in entries]
+    assert kinds[:4] == ["commit", "spec", "gate", "review"] and "usage" in kinds and kinds[-1] == "policy", kinds
+    assert entries[2]["result"] == "PASS" and entries[2]["commit"] == head, entries[2]
+    assert entries[3]["reviewer"] == "code" and entries[3]["verdict"] == "PASS", entries[3]
+    usage = [e["row"] for e in entries if e["kind"] == "usage"]
+    assert len(usage) == 4 and all("class" in r and r["policy_id"] for r in usage), usage  # the stages before the approver
+    assert all(e["revisions"] for e in entries if e["kind"] == "policy"), entries[-1]
+    assert (HOME / "evidence.key").exists()
+    evidence = gh_state()["prs"][0]["comments"][-2]["body"]
+    assert f"Evidence bundle: `{bundle['digest']}` for commit `{head}`" in evidence, evidence
+    res = factory("evidence", "verify", j["id"])
+    assert res.returncode == 0 and bundle["digest"] in res.stdout, res.stdout + res.stderr
+
+
 def test_a_job_made_from_a_follow_up_issue_files_no_follow_ups():
     # Both title-prefixed follow-up jobs and renamed follow-up issues (recorded via is_followup) file no follow-ups.
     follow = gh_state()["issues"][-1]
