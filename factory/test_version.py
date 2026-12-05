@@ -3,6 +3,7 @@ it is also the release check that factory/VERSION is valid SemVer and CHANGELOG.
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -124,6 +125,24 @@ def test_factory_version_command():
     assert out.returncode == 0, out.stderr
     v = re.escape(version.read_version())
     assert re.fullmatch(rf"hsf {v}\+([0-9a-f]{{7,40}}(\.dirty)?|unknown)\n", out.stdout), out.stdout
+
+
+def test_ci_runs_the_suite_when_only_the_changelog_changes():
+    # The docs-only classifier in tests.yml must count CHANGELOG.md as code, or the
+    # changelog check above is skipped on a pull request that changes only CHANGELOG.md.
+    workflow = (REPO / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+    lines = workflow.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.strip() == "is_docs() {")
+    indent = lines[start][:len(lines[start]) - len(lines[start].lstrip())]
+    end = next(i for i in range(start + 1, len(lines)) if lines[i] == indent + "}")
+    func = "".join(line + chr(10) for line in lines[start:end + 1])
+    bash = shutil.which("bash")
+    assert bash, "bash is needed to check the CI docs-only classifier"
+    script = func + 'for p in "$@"; do if is_docs "$p"; then echo "$p docs"; else echo "$p code"; fi; done\n'
+    out = subprocess.run([bash, "-c", script, "is_docs", "CHANGELOG.md", "README.md", "factory/VERSION"],
+                         capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.splitlines()[:3] == ["CHANGELOG.md code", "README.md docs", "factory/VERSION code"], out.stdout
 
 
 if __name__ == "__main__":
