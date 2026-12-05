@@ -28,6 +28,11 @@ A project with a roadmap.json then syncs its roadmap (factory/bin/roadmap sync
 --run), before any job. The sync drives nothing yet: a refused, halted or failed
 sync is reported and the run goes on.
 
+A merged job's working copy is not deleted when it merges: the run deletes the copies of merged jobs in a background
+thread from its start (factory/bin/cleanup.py), and once more after its last job. Only a folder inside the project's
+worktrees area is deleted, never through a link; a refusal or a failed delete is a `cleanup` row in events.jsonl and
+never fails the run.
+
 With `runner` "docker" in $FACTORY_HOME/config.json, each agent stage runs in its own job container, started
 by the launcher (factory/bin/launcher): it sees the job's working copy at /work, its inputs (the job folder without
 job.json and the cost rows) read-only at /job, and writes to an empty /out, from which this script copies in only
@@ -81,6 +86,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import acceptance
+import cleanup
 import proc
 
 proc.setup()
@@ -680,6 +686,13 @@ def build(j):
             message += f" The gate failed: read round-{n - 1}/checks.md and checks.log, fix it, commit, and update build.md."
         else:
             message += f" Round {n - 1} reviews are in round-{n - 1}/. Address every VERDICT: CHANGES, commit, and update build.md for round {n}."
+            if (prev / "review-code.md").exists():  # RM-079: a PASS that `job sync` turned into CHANGES
+                try:
+                    why = acceptance.verdict_problems((d / "spec.md").read_text(), (prev / "review-code.md").read_text())
+                except (OSError, UnicodeDecodeError) as e:
+                    why = f"could not read them: {e}"
+                if why:
+                    message += f" The code review's acceptance verdicts block approval: {why}"
     if not run_agent(j, "builder", message, resume=last_session(j, "builder") if n > 1 else None):
         return False
     if first_line(d / "build.md") == "STATUS: BLOCKED":
@@ -957,6 +970,8 @@ def roadmap_sync():
 
 def main(argv):
     update_checkout()
+    sweep = (JOBS, LAYOUT["worktrees"], None if DOCKER else REPO)
+    sweeping = cleanup.start(*sweep)  # merged jobs' working copies, deleted beside the run (RM-083)
     roadmap_sync()
     only = int(argv[0]) if argv else None
     res = script("policy")
@@ -996,6 +1011,8 @@ def main(argv):
             break
     if touched:
         print(job("summary", *dict.fromkeys(touched))[1], flush=True)
+    sweeping.join()
+    cleanup.sweep(*sweep)  # and those merged during this run, once its jobs are done
     sys.exit(1 if failed else 0)
 
 
