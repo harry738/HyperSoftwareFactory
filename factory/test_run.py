@@ -2669,10 +2669,14 @@ def test_a_spec_that_drops_a_criterion_is_sent_back_once_and_reviewers_answer_pe
     again = [c["args"] for c in calls() if c["agent"] == "spec-writer"][-1]
     assert again[again.index("--resume") + 1] == "s-spec-writer" and "AC-2" in again[again.index("-p") + 1], again
     j = job_for_issue(46)
-    assert j["stage"] == "needs-human" and "stopped_in" not in j, j
+    # RM-079: the stand-in review answers only AC-1, so its PASS counts as CHANGES every round
+    assert j["stage"] == "needs-human" and "stopped_in" not in j and j["reviews"] == {"code": "CHANGES"}, j
+    assert stages_run(46)[4:] == ["reviewer-code", "builder", "reviewer-code", "builder", "reviewer-code"], stages_run(46)
     rows = [e for e in events(46) if e.get("type") == "acceptance"]
     assert [(r["reviewer"], r["round"], r["verdicts"], r["missing"]) for r in rows] == \
-        [("code", 1, {"AC-1": "PASS"}, ["AC-2", "AC-3"])], rows
+        [("code", n, {"AC-1": "PASS"}, ["AC-2", "AC-3"]) for n in (1, 2, 3)], rows
+    told = [c["args"] for c in calls() if c["agent"] == "builder"][-1]
+    assert "acceptance verdicts block approval" in told[told.index("-p") + 1], told
 
 
 def test_a_spec_that_still_drops_a_criterion_goes_to_a_person():
