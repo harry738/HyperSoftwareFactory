@@ -268,6 +268,7 @@ def test_worktree_cleanup_can_be_repeated():  # the trial-1 leftover that blocke
 def test_review_without_evidence_is_refused():  # hardening: no 8-second reviews
     d = TMP / "007-evidence"
     (d / "round-1").mkdir(parents=True)
+    (d / "spec.md").write_text("## Acceptance criteria\n1. AC-1: it works\n")  # RM-079: the code review answers each AC ID
     review = d / "round-1" / "review-code.md"
     review.write_text("VERDICT: PASS\n\n## Summary\n- looks fine\n\n## Findings\nNone.\n")
     j = {"id": "007-evidence", "issue": 7, "stage": "review", "round": 1, "round_limit": 3, "pr": 1,
@@ -280,13 +281,14 @@ def test_review_without_evidence_is_refused():  # hardening: no 8-second reviews
         raise AssertionError("a review with no evidence went to approve")
     except job.Refused as e:
         assert "Evidence" in str(e), e
-    review.write_text("VERDICT: PASS\n\n## Summary\n- fine\n\n## Evidence\n- src/lib/payments.ts:65: new pattern\n\n## Findings\nNone.\n")
+    review.write_text("VERDICT: PASS\n\n## Summary\n- fine\n\n## Evidence\n- src/lib/payments.ts:65: new pattern\n\n## Acceptance\n- AC-1: PASS src/lib/payments.ts:65\n\n## Findings\nNone.\n")
     assert job.advance(job.sync(dict(j)), "approve")["stage"] == "approve"
 
 
 def test_evidence_may_cite_a_path_without_extension():  # the engine's own scripts have no extension
     d = TMP / "029-evidence"
     (d / "round-1").mkdir(parents=True)
+    (d / "spec.md").write_text("## Acceptance criteria\n1. AC-1: it works\n")  # RM-079: the code review answers each AC ID
     review = d / "round-1" / "review-code.md"
     j = {"id": "029-evidence", "issue": 29, "stage": "review", "round": 1, "round_limit": 3, "pr": None,
          "worktree": str(TMP), "intake": None, "gate": None, "agents": {"reviewers": {"code": "haiku"}}, "reviews": {}}
@@ -294,7 +296,7 @@ def test_evidence_may_cite_a_path_without_extension():  # the engine's own scrip
     job.always_stop = lambda j: []
 
     def verdict(evidence):
-        review.write_text(f"VERDICT: PASS\n\n## Summary\n- fine\n\n## Evidence\n- {evidence}\n\n## Findings\nNone.\n")
+        review.write_text(f"VERDICT: PASS\n\n## Summary\n- fine\n\n## Evidence\n- {evidence}\n\n## Acceptance\n- AC-1: PASS\n\n## Findings\nNone.\n")
         return job.sync(dict(j))["reviews"]["code"]
 
     for cited in ("factory/bin/job:848", "./Dockerfile:12", "src/lib/payments.ts:65"):
@@ -508,7 +510,8 @@ def test_merge_waits_for_ci():  # main requires CI, so job merge must wait for i
         watched = [c for c in calls if "--watch" in c]
         assert watched and watched[-1][:6] == [*job.GH, "pr", "checks", "9"], calls
         job.run = fake_run(0, '[{"name": "tests", "bucket": "cancel", "link": ""}]')
-        assert "CI was cancelled on PR #9" in job.wait_for_ci(j, settle=0)
+        # a cancel `gh` exits 0 for still fails; with no GitHub Actions run to re-run, it is a `code` failure (RM-003)
+        assert "CI didn't pass on PR #9" in job.wait_for_ci(j, settle=0) and j.pop("ci_class") == "code", j
         job.run = fake_run(1, "checks\tfail\n")
         assert "CI didn't pass on PR #9" in job.wait_for_ci(j, settle=0)
         job.run = fake_run(1, "no checks reported on the 'factory/009-ci' branch")

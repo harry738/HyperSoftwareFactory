@@ -1,10 +1,21 @@
 #!/usr/bin/env bash
-# Every test file, stopping at the first failure. CI and the project's checks.sh run this.
+# The test files of one suite, stopping at the first failure. CI and the project's checks.sh run this.
+#   all (the default)  every test file
+#   engine             factory/test_run.py alone, the longest file
+#   others             every file but factory/test_run.py
 set -euo pipefail
 cd "$(dirname "$0")/.."
 py=$(command -v python || command -v python3)
+suite=${1:-all}
 
-for t in scripts/test_*.py factory/test_*.py; do
+case $suite in
+  all|others) files=(scripts/test_*.py factory/test_*.py) ;;
+  engine) files=(factory/test_run.py) ;;
+  *) echo "unknown suite: $suite (all, engine or others)" >&2; exit 2 ;;
+esac
+
+for t in "${files[@]}"; do
+  [[ $suite == others && $t == factory/test_run.py ]] && continue
   # factory/test_factory.py covers the Windows patches and exits 1 on any other system.
   if [[ $t == factory/test_factory.py && ! $(uname -s) =~ ^(MINGW|MSYS|CYGWIN) ]]; then
     echo "== $t skipped: Windows only"
@@ -13,4 +24,4 @@ for t in scripts/test_*.py factory/test_*.py; do
   echo "== $t"
   "$py" "$t"
 done
-echo "all test files passed"
+echo "all test files passed ($suite)"

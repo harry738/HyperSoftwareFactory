@@ -132,7 +132,7 @@
 
   /* Board */
   .board-wrap { overflow-x: auto; padding-bottom: 8px; }
-  .board { display: grid; grid-template-columns: repeat(7, minmax(150px, 1fr)); gap: 16px; align-items: start; }
+  .board { display: grid; grid-template-columns: repeat(9, minmax(116px, 1fr)); gap: 10px; align-items: start; }
   .col { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
   .col-head { display: flex; flex-direction: column; gap: 6px; padding-bottom: 10px; border-bottom: 2px solid var(--line); }
   .col-head > div { display: flex; align-items: center; gap: 8px; }
@@ -187,6 +187,8 @@
   .chip.bad { border: 1px solid var(--amber); color: var(--amber); }
   .meta { display: flex; gap: 12px; font-family: var(--mono); font-size: 12px; color: var(--muted); }
   .meta .risk-high { color: var(--amber); } .meta .risk-medium { color: var(--text2); }
+  .meta { flex-wrap: wrap; gap: 6px; }
+  .badge { border: 1px solid var(--connector); padding: 1px 5px; white-space: nowrap; }
   .hint {
     padding-top: 8px; border-top: 1px solid var(--line);
     font-family: var(--mono); font-size: 11px; color: var(--text2); line-height: 1.6; overflow-wrap: anywhere;
@@ -257,7 +259,8 @@
   .d-head.merged { border-top-color: var(--mint); }
   .d-head .num { font-family: var(--mono); font-size: 12px; color: var(--muted); }
   .d-head h3 { margin: 8px 56px 10px 0; font-size: 22px; line-height: 1.3; }
-  .d-actions { display: flex; gap: 8px; margin-top: 12px; }
+  .d-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .d-actions textarea { flex: 1 1 100%; min-height: 72px; font: 13px var(--mono); }
   .d-actions:empty, .d-said:empty { display: none; }
   .d-said { margin: 8px 0 0; white-space: pre-wrap; font-family: var(--mono); font-size: 12px; }
   .close {
@@ -443,11 +446,13 @@ const POLL_MS = 2000
 const COLUMNS = [
   { label: 'INTAKE', who: 'intake · issue triage', stages: ['intake', 'needs-info'] },
   { label: 'SPEC', who: 'spec-writer', stages: ['spec'] },
-  { label: 'BUILD', who: 'builder · gate', stages: ['build', 'gate'] },
-  { label: 'REVIEW', who: 'routed reviewers', stages: ['review'] },
-  { label: 'APPROVE', who: 'approver · merge', stages: ['approve', 'merging'] },
+  { label: 'BUILD', who: 'builder', stages: ['build'] },
+  { label: 'GATE', who: 'checks.sh', stages: ['gate'] },
+  { label: 'REVIEW', who: 'reviewers · approver', stages: ['review', 'approve'] },
+  { label: 'COUNCIL', who: 'dev council', stages: ['council'] },
+  { label: 'MERGING', who: 'job merge', stages: ['merging'] },
   { label: 'NEEDS HUMAN', who: 'you', stages: ['needs-human'], cls: 'human' },
-  { label: 'DONE', who: 'merged · rejected', stages: ['merged', 'rejected'], cls: 'done-col' },
+  { label: 'MERGED', who: 'merged · rejected', stages: ['merged', 'rejected'], cls: 'done-col' },
 ]
 const STAGES = new Set(COLUMNS.flatMap((c) => c.stages))
 const LIVE = new Set(['intake', 'spec', 'build', 'gate', 'review', 'approve', 'merging'])
@@ -550,7 +555,16 @@ function links(job) {
 
 const tint = (stage) => stage === 'needs-human' ? 'human' : stage === 'merged' ? 'merged' : stage === 'rejected' ? 'rejected' : LIVE.has(stage) ? '' : 'idle'
 
-function card(job, rounds) {
+// Time in the current stage: since the job's last move into it in the jobs folder's events.jsonl (factory/bin/job
+// log_event). No such row, or a finished job: no badge, rather than a guess.
+function inStage(job, events) {
+  if (DONE.has(job.stage)) return ''
+  const at = events.filter((e) => e.job === job.id && e.to === job.stage && !e.type && e.at).map((e) => String(e.at)).sort().pop()
+  if (!at || isNaN(new Date(at))) return ''
+  return `<span class="badge" data-badge="stage" title="time in ${esc(job.stage)}">${esc(job.stage)} ${elapsed({ started: at })}</span>`
+}
+
+function card(job, rounds, events = []) {
   const live = LIVE.has(job.stage)
   const human = job.stage === 'needs-human'
   const [num, ...slug] = job.id.split('-')
@@ -561,8 +575,9 @@ function card(job, rounds) {
   const risk = job.intake?.risk
   const meta = [
     risk ? `<span class="risk-${esc(risk)}">${esc(risk)}</span>` : '',
-    `<span>$${Number(job.cost_usd).toFixed(2)}</span>`,
-    `<span>${elapsed(job)}</span>`,
+    `<span class="badge" data-badge="cost" title="${esc(API_EQUIVALENT)}">$${Number(job.cost_usd || 0).toFixed(2)}</span>`,
+    inStage(job, events),
+    `<span title="since the job started">${elapsed(job)}</span>`,
   ].join('')
   return `
     <article class="card ${tint(job.stage)}" data-job="${esc(job.id)}" tabindex="0"
@@ -619,13 +634,15 @@ async function render() {
   const cards = new Map(COLUMNS.map((c) => [c, []]))
   let count = 0
   const shownJobs = jobsSlug === current.slug ? jobs : []
+  // ponytail: the whole events.jsonl each render, as the drawer reads it; read from an offset when it grows large.
+  const events = shownJobs.length ? await jsonRows(`${base}events.jsonl`).catch(() => []) : []
   for (const job of shownJobs) {
     if (!STAGES.has(job.stage)) { problems.push(`Job ${job.id} has unknown stage "${job.stage}"`); continue }
     if (!shown(job)) continue
     count++
     const rounds = []
     for (let n = 1; n <= job.round; n++) rounds.push(roundRow(job, n, await roundVerdicts(job, n, base)))
-    cards.get(COLUMNS.find((c) => c.stages.includes(job.stage))).push(card(job, rounds))
+    cards.get(COLUMNS.find((c) => c.stages.includes(job.stage))).push(card(job, rounds, events))
   }
   if (gen !== renderSeq) return // superseded: do not overwrite the board with older results
   // Newest first within a column.
@@ -871,12 +888,17 @@ async function evidenceHtml(job, dir) {
 let lastLinksHtml = ''
 let lastActionsHtml = null
 
-// RETRY (a job a limit stopped) and STOP (a running job), on a factory-home project served by
-// scripts/factory-dashboard.py only: each previews first, then sends the approval of exactly what it showed.
+// RETRY (a job a limit stopped), FEEDBACK (a job waiting for a person, sent back to build with the typed text) and
+// STOP (a running job), on a factory-home project served by scripts/factory-dashboard.py only: each previews first,
+// then sends the approval of exactly what it showed.
 function actionsHtml(job) {
   if (!current.project) return ''
-  if (job.stage === 'needs-human' && job.stopped_in) return '<button type="button" class="btn d-act" data-act="retry">RETRY</button>'
-  return LIVE.has(job.stage) ? '<button type="button" class="btn d-act" data-act="stop">STOP</button>' : ''
+  if (LIVE.has(job.stage)) return '<button type="button" class="btn d-act" data-act="stop">STOP</button>'
+  if (job.stage !== 'needs-human') return ''
+  const retry = job.stopped_in ? '<button type="button" class="btn d-act" data-act="retry">RETRY</button>' : ''
+  if (['intake', 'spec'].includes(job.stopped_in)) return retry // stopped before it was built: nothing to give feedback on
+  return `<textarea id="d-feedback" maxlength="4000" aria-label="Feedback for the builder" placeholder="Feedback for the next round"></textarea>
+    <button type="button" class="btn d-act" data-act="feedback">FEEDBACK</button>${retry}`
 }
 let drawerGen = 0 // bumped by every drawer selection, so an older load can't overwrite a newer one
 async function refreshDrawer(gen = drawerGen) {
@@ -978,6 +1000,7 @@ $('d-actions').addEventListener('click', async (e) => {
   const b = e.target.closest('.d-act')
   if (!b || b.disabled) return
   const slug = current.slug, id = openJobId, act = b.dataset.act, gen = drawerGen
+  const text = act === 'feedback' ? $('d-feedback').value : undefined // sent as JSON data, shown with textContent only
   const stale = () => gen !== drawerGen || openJobId !== id || current.slug !== slug // closed, or another job or project
   const send = async (body) => {
     const res = await fetch(`${slug}/${act}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
@@ -985,15 +1008,15 @@ $('d-actions').addEventListener('click', async (e) => {
     return res.json()
   }
   b.disabled = true
-  $('d-said').textContent = act === 'retry' ? 'Reading what RETRY would do…' : 'Reading what STOP would do…'
+  $('d-said').textContent = `Reading what ${act.toUpperCase()} would do…`
   let said = ''
   try {
-    const shown = await send({ job: id })
+    const shown = await send({ job: id, text })
     if (stale()) return
     if (!shown.ok) said = `Not done: ${shown.output}`
     else if (window.confirm(`${act.toUpperCase()} ${id}?\n\n${shown.output}`)) {
       if (stale()) return
-      const r = await send({ job: id, approval: shown.approval })
+      const r = await send({ job: id, text, approval: shown.approval })
       said = `${r.ok ? 'Done' : 'Not done'}: ${r.output}`
     }
   } catch (err) {
@@ -1334,7 +1357,7 @@ function markdown(src) {
     i = 1
     // The rest of a KEY: value header block (intake.md, checks.md).
     const extra = []
-    while (i < lines.length && /^[A-Z-]+:\s/.test(lines[i])) extra.push(lines[i++])
+    while (i < lines.length && /^[A-Z0-9_-]+:\s/.test(lines[i])) extra.push(lines[i++])
     if (extra.length) html += `<div class="head">${esc(extra.join('\n'))}</div>`
   }
   if (split.summary !== null) html += `<section class="summary"><h2>SUMMARY</h2>${markdown(split.summary)}</section>`
