@@ -225,6 +225,34 @@ def test_ignores_inherited_quota_file():
     assert job["stage"] == "needs-human" and job["pr"] == 10, job
 
 
+def test_stand_in_gh_keeps_every_write_under_concurrent_reads():
+    # The demo's dashboard runs `factory check` (only gh reads) while the engine writes, both through the stand-in gh.
+    import ast
+    source = (BIN.parent / "test_run.py").read_text(encoding="utf-8")
+    fake = next(ast.literal_eval(n.value) for n in ast.parse(source).body
+                if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "FAKE_GH")
+    d = TMP / "gh-race"
+    d.mkdir()
+    (d / "fake_gh.py").write_text(fake, encoding="utf-8")
+    (d / "gh-state.json").write_text(json.dumps({"prs": [], "issues": []}))
+    gh, errors = [sys.executable, str(d / "fake_gh.py")], []
+
+    def call(*args):
+        res = subprocess.run([*gh, *args], capture_output=True, text=True)
+        if res.returncode:
+            errors.append(res.stderr.strip()[-200:])
+
+    readers = [threading.Thread(target=lambda: [call("api", "user") for _ in range(30)]) for _ in range(3)]
+    for t in readers:
+        t.start()
+    for i in range(30):
+        call("issue", "create", "--title", f"t{i}", "--body", "b")
+    for t in readers:
+        t.join()
+    titles = [i["title"] for i in json.loads((d / "gh-state.json").read_text())["issues"]]
+    assert not errors and titles == [f"t{i}" for i in range(30)], (errors[:3], titles)
+
+
 def test_demo_refuses_a_real_factory_home():
     home = real_home(TMP / "demo-refused")
     before = snapshot(home)

@@ -75,7 +75,7 @@ With `{"runner": "docker"}` in `factory-home/config.json`, each agent stage, eac
 |---|---|---|
 | `/work` | the job's own git clone; for `setup-base`, a clean copy of the base branch's commit; for `setup-gate` and `checks`, the gate's clean checkout of the commit it checks | writable for the builder, `setup`, `setup-base`, `setup-gate`, `checks` and `sync`, read-only for every other stage |
 | `/out` | an empty folder for this run | writable |
-| `/job` | a copy of the job folder without `job.json`, `usage.jsonl` and `isolation.md`; for `setup`, `setup-base`, `setup-gate` and `checks`, only the script; for `sync`, only the bundle it fetches | read-only |
+| `/job` | a copy of the job folder without `job.json`, `usage.jsonl`, `isolation.md` and `evidence-bundle.json`; for `setup`, `setup-base`, `setup-gate` and `checks`, only the script; for `sync`, only the bundle it fetches | read-only |
 | `/home/factory/.claude` | the job's Claude session folder (agent stages only) | writable, so a retried stage resumes |
 | `/checks` | the builder only: the project's `checks.sh`, without the rest of its config folder | read-only |
 | `/cache` | the project's package cache, with `XDG_CACHE_HOME` and `npm_config_cache` pointing into it: the job's private cache for the builder and `setup`, the trusted cache for `setup-base` and `checks`, a fresh copy of the trusted cache for `setup-gate` | writable, except the trusted cache for `checks` |

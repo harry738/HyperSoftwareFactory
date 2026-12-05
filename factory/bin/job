@@ -62,6 +62,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import acceptance  # RM-010 spec contract, factory/bin/acceptance.py
+import evidence  # the signed evidence bundle, factory/bin/evidence.py
 import proc  # binley: Windows process helpers, factory/bin/proc.py
 
 proc.setup()
@@ -555,14 +556,63 @@ def fenced(text):
     return f"{fence}\n{text}\n{fence}"
 
 
+def policy_entries(ids):
+    """For each policy id ("<central>.<project>"), the revision numbers whose hashes it names."""
+    revs, out = proc.policy_revisions(os.environ["FACTORY_HOME"]), []
+    files = ("config.json", f"projects/{os.environ['FACTORY_PROJECT']}/config.json")
+    for pid in ids:
+        parts = pid.split(".")
+        out.append({"kind": "policy", "policy_id": pid,
+                    "revisions": [r["rev"] for r in revs if len(parts) == 2
+                                  and any(r["file"] == f and r["hash"].startswith(h) for f, h in zip(files, parts))]})
+    return out
+
+
+def rows(path):
+    """The JSON rows of a .jsonl file, or [] when there is none."""
+    return [json.loads(l) for l in path.read_text().splitlines() if l.strip()] if path.exists() else []
+
+
+def write_evidence(job):
+    """RM-091: evidence-bundle.json in the job folder, a signed hash chain binding the job's head commit to the spec's
+    acceptance criteria, this round's gate and reviews, every usage row and the policy revisions. Returns
+    (digest, commit), or (None, why) when it could not be written: the bundle is evidence, the job does not wait on it."""
+    d, rd = job_dir(job["id"]), round_dir(job)
+    try:
+        sha = git(job, "rev-parse", head(job)).stdout.strip()
+        checks = header(rd / "checks.md") if (rd / "checks.md").exists() else {}
+        usage = rows(d / "usage.jsonl")
+        logged = [e.get("policy_id") for e in rows(JOBS / "events.jsonl") if e.get("job") == job["id"]]
+        ids = dict.fromkeys([*(r.get("policy_id") for r in usage), *logged, current_policy()])
+        entries = [
+            {"kind": "commit", "job": job["id"], "issue": job["issue"], "branch": job["branch"], "pr": job["pr"],
+             "round": job["round"], "commit": sha},
+            {"kind": "spec", "acceptance_criteria": section(d / "spec.md", "Acceptance criteria") if (d / "spec.md").exists() else None},
+            {"kind": "gate", "round": job["round"], "result": checks.get("GATE"), "commit": checks.get("COMMIT")},
+            *({"kind": "review", "reviewer": r, "verdict": v,
+               "commit": header(rd / f"review-{r}.md").get("COMMIT") if (rd / f"review-{r}.md").exists() else None}
+              for r, v in (job.get("reviews") or {}).items()),
+            *({"kind": "usage", "row": r} for r in usage),
+            *policy_entries([i for i in ids if i]),
+        ]
+        return evidence.write(os.environ["FACTORY_HOME"], d, entries), sha
+    except (Refused, OSError, ValueError) as e:
+        print(f"{job['id']}: could not write the evidence bundle: {e}", file=sys.stderr)
+        return None, str(e)
+
+
 def post_evidence(job):
     """E4.3: what the reviewers saw and what the checks printed, on the PR, once per round."""
     if not job["pr"]:
         return
     rd = round_dir(job)
+    digest, sha = write_evidence(job)
     try:  # the evidence is for the operator to read; the job doesn't depend on it
         names = reviewers(job)
-        parts = [f"### Factory: round {job['round']} evidence"]
+        parts = [f"### Factory: round {job['round']} evidence",
+                 f"Evidence bundle: `{digest}` for commit `{sha}`, signed by the factory; "
+                 f"check it with `factory evidence verify {job['id']}`." if digest
+                 else f"Evidence bundle: not written ({publishable(job, sha, 300)})."]
         for r in names:
             path = rd / f"review-{r}.md"
             body = "\n\n".join(f"{h}:\n{section(path, h)}" for h in ("Summary", "Evidence") if section(path, h))
@@ -861,6 +911,7 @@ def advance(job, stage):
                 prs = find()
             require(len(prs) == 1, f"expected one open PR from {job['branch']}, found {len(prs)}")
             job["pr"], job["pr_url"] = prs[0]["number"], prs[0]["url"]
+        write_evidence(job)  # the PR was opened or updated: bind its new head commit
 
     elif old == "build":  # → needs-human
         status = first_line(d / "build.md")

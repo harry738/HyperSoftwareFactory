@@ -312,7 +312,7 @@ LOGIN_ROUTE = {
     "NODE_USE_ENV_PROXY": "1",
     "NODE_TLS_REJECT_UNAUTHORIZED": "1",
 }
-ENGINE_RECORDS = {"job.json", "usage.jsonl", "isolation.md"}  # never copied into a stage's inputs
+ENGINE_RECORDS = {"job.json", "usage.jsonl", "isolation.md", "evidence-bundle.json"}  # never copied into a stage's inputs
 OUTPUT_LIMIT = 1_000_000  # bytes: a larger file in a stage's output folder is not copied in
 
 
