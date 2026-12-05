@@ -97,6 +97,7 @@ CLAUDE = shlex.split(os.environ.get("FACTORY_CLAUDE", "claude"))  # tests point 
 DOCKER = proc.runner(CENTRAL) == "docker"  # an unsupported runner refuses the whole run here, before any job moves
 # The policy this run works under, recorded first when either config.json changed; every usage row carries it.
 POLICY = os.environ["FACTORY_POLICY"] = proc.record_policy(os.environ["FACTORY_HOME"], os.environ["FACTORY_PROJECT"], CENTRAL, CONFIG)
+HSF = proc.hsf()  # this run's build identity (RM-108), on every usage and event row it writes
 if LIMITS := proc.containers_problem(os.environ["FACTORY_HOME"], CONFIG, CENTRAL):  # and so does a project outside a central limit
     sys.exit(f"factory: {LIMITS} ({LAYOUT['config']}); this run does not start")
 CONTAINERS = proc.containers(CENTRAL, CONFIG)[0]  # valid: checked just above
@@ -307,7 +308,7 @@ def mcp_record():
 def mcp_event(j, row, kind="mcp"):
     """An MCP grant decision (or, with kind, another typed row), in the job event log beside its stage changes."""
     row = {"at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "job": j["id"], "issue": j["issue"],
-           "type": kind, "policy_id": POLICY, **row}
+           "type": kind, "policy_id": POLICY, "hsf": HSF, **row}
     with (JOBS / "events.lock").open("w") as held:  # the lock factory/bin/job takes for the same file
         proc.lock(held)
         with (JOBS / "events.jsonl").open("a") as f:
@@ -612,7 +613,7 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools):
             row = {"agent": agent, "model": m, "mcp": sorted(servers), "round": j["round"], "ok": how == "ok",
                    "how": how, "class": failure_class(how, result, tail), "cost_usd": cap if cost is None else cost,
                    "session": result.get("session_id"), "seconds": int(time.monotonic() - start), "day": today(),
-                   "policy_id": POLICY, "run": RUN}
+                   "policy_id": POLICY, "hsf": HSF, "run": RUN}
             if cost is None:
                 row["estimated"] = True
             if row["class"] == "quota" and quota_clear(started):  # the windows have room: retry, or the ladder, as before

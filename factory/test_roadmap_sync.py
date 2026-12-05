@@ -447,7 +447,7 @@ def test_entry_contents():
 # 18: the run log, roadmap.runs.jsonl (slice 4)
 STATUSES = {"planned": 0, "in progress": 0, "blocked": 0, "implemented": 0, "superseded": 0, "verified": 0,
             "released": 0}
-KEYS = ["time", "origin", "outcome", "items", "unmapped", "mismatches", "reason"]
+KEYS = ["time", "origin", "outcome", "items", "unmapped", "mismatches", "reason", "hsf"]
 
 
 def test_a_sync_appends_one_line_with_its_counts():

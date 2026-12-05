@@ -248,7 +248,8 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "build" in preview[1]["output"], preview
     assert post("/gamma/stop", b'{"job": "002-y", "approval": "0000000000000000"}')[1]["ok"] is False, "approved something else"
     assert json.loads(events.read_text().splitlines()[-1]) | {"at": None} == {
-        "at": None, "approval": "stop", "target": "002-y", "hash": "0000000000000000", "ok": False}, "the refusal is logged"
+        "at": None, "approval": "stop", "target": "002-y", "hash": "0000000000000000", "ok": False,
+        "hsf": fd.proc.hsf()}, "the refusal is logged, with the build identity (RM-108)"
     ok = json.dumps({"job": "002-y", "approval": preview[1]["approval"]}).encode()
     assert post("/gamma/stop", ok) == (200, {"ok": True, "output": "stopped: Stopped by the operator from the dashboard."})
     assert json.loads(events.read_text().splitlines()[-1])["ok"] is True, "the STOP is logged"

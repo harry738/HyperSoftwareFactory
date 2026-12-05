@@ -6,7 +6,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 
 ### Added
 
-- `RM-108`: one SemVer version in `factory/VERSION`, the build identity (`0.1.0+<commit>`, `.dirty` for local changes, `HSF_REVISION` or `unknown` without git), `factory --version`, this changelog and a CI check that `VERSION` is valid and has its section here.
+- `RM-108`: one SemVer version in `factory/VERSION`, the build identity (`0.1.0+<commit>`, `.dirty` for local changes, `HSF_REVISION` or `unknown` without git), `factory --version`, this changelog and a CI check that `VERSION` is valid and has its section here. The identity is stamped as `hsf` on every `events.jsonl`, `usage.jsonl`, `roadmap.runs.jsonl` and `policy-revisions.jsonl` row and in `job.json`, and every PR body and comment the engine posts ends with `HSF <identity> · policy <id>`.
 - `RM-087`: zero-credential authenticating model proxy for job containers.
 - `RM-005` (container isolation), slices 1 to 10: one run-a-command function, the launcher and agent stages in job containers, a job network with a short allowlist, `setup.sh` and the builder's checks in containers, a clone per job with commits imported as a bundle, the gate in a fresh container, central container limits a project can only tighten, a limited model login, test services from a central list, Docker self-hosting docs and one run per project at a time.
 - `RM-023` (roadmap autopilot RA-1): the roadmap file and `factory roadmap check`, `sync`, rank and `ROADMAP.md`, a sync at the start of every run with a run log, and a published snapshot with a stale-snapshot report.

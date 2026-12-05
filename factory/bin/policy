@@ -72,7 +72,7 @@ def log(n, k, action, outcome, why):
     """A row in the jobs' events.jsonl, beside their stage changes."""
     row = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "type": "pr-policy", "pr": n, "rule": k,
            "action": action, "outcome": outcome, "why": why,
-           "policy_id": proc.record_policy(os.environ["FACTORY_HOME"], os.environ["FACTORY_PROJECT"])}
+           "policy_id": proc.record_policy(os.environ["FACTORY_HOME"], os.environ["FACTORY_PROJECT"]), "hsf": proc.hsf()}
     JOBS.mkdir(parents=True, exist_ok=True)
     with (JOBS / "events.lock").open("w") as held:  # the lock factory/bin/job takes for the same file
         proc.lock(held)

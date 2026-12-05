@@ -530,6 +530,29 @@ def containers_problem(home, project, central=None):
         return str(e)
 
 
+_hsf = None
+FOOTER = re.compile(r"\s*^HSF \S+ · policy \S+\s*\Z", re.M)  # the last line footer() adds
+
+
+def hsf():
+    """The build identity (factory/bin/version.py, RM-108), worked out once per process: the "hsf" field on every
+    row HSF writes. A VERSION that is not SemVer raises ValueError: nothing is stamped with a wrong version."""
+    global _hsf
+    if _hsf is None:
+        import version  # here, not at the top: a copy of proc.py loaded on its own still imports
+        _hsf = version.identity()
+    return _hsf
+
+
+def footer(body, policy):
+    """body with the line every PR body and comment the engine posts ends with: HSF <identity> · policy <id>."""
+    return f"{body.rstrip()}\n\nHSF {hsf()} · policy {policy}"
+
+
+def without_footer(body):
+    return FOOTER.sub("", body)
+
+
 def policy_hash(data):
     """The sha256 of a config object, whatever its key order and whitespace."""
     return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -553,7 +576,7 @@ def _append_revision(home, file, after, **extra):
     before = last["after"] if last else None
     changed = sorted(k for k in {*(before or {}), *after} if (before or {}).get(k, ...) != after.get(k, ...))
     row = {"rev": len(rows) + 1, "time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "file": file,
-           "hash": digest, "changed": changed, "before": before, "after": after, **extra}
+           "hash": digest, "changed": changed, "before": before, "after": after, "hsf": hsf(), **extra}
     with (Path(home) / POLICY_REVISIONS).open("a", encoding="utf-8") as f:
         f.write(json.dumps(row) + "\n")
     return digest
@@ -936,7 +959,7 @@ def approved(jobs, action, target, shown, given):
         lock(held)
         with (jobs / "events.jsonl").open("a") as f:
             f.write(json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "approval": action,
-                                "target": target, "hash": given, "ok": ok}) + "\n")
+                                "target": target, "hash": given, "ok": ok, "hsf": hsf()}) + "\n")
     return ok
 
 
