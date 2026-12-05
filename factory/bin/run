@@ -28,6 +28,11 @@ A project with a roadmap.json then syncs its roadmap (factory/bin/roadmap sync
 --run), before any job. The sync drives nothing yet: a refused, halted or failed
 sync is reported and the run goes on.
 
+A merged job's working copy is not deleted when it merges: the run deletes the copies of merged jobs in a background
+thread from its start (factory/bin/cleanup.py), and once more after its last job. Only a folder inside the project's
+worktrees area is deleted, never through a link; a refusal or a failed delete is a `cleanup` row in events.jsonl and
+never fails the run.
+
 With `runner` "docker" in $FACTORY_HOME/config.json, each agent stage runs in its own job container, started
 by the launcher (factory/bin/launcher): it sees the job's working copy at /work, its inputs (the job folder without
 job.json and the cost rows) read-only at /job, and writes to an empty /out, from which this script copies in only
@@ -80,6 +85,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import acceptance
+import cleanup
 import proc
 
 proc.setup()
@@ -953,6 +959,8 @@ def roadmap_sync():
 
 def main(argv):
     update_checkout()
+    sweep = (JOBS, LAYOUT["worktrees"], None if DOCKER else REPO)
+    sweeping = cleanup.start(*sweep)  # merged jobs' working copies, deleted beside the run (RM-083)
     roadmap_sync()
     only = int(argv[0]) if argv else None
     res = script("policy")
@@ -992,6 +1000,8 @@ def main(argv):
             break
     if touched:
         print(job("summary", *dict.fromkeys(touched))[1], flush=True)
+    sweeping.join()
+    cleanup.sweep(*sweep)  # and those merged during this run, once its jobs are done
     sys.exit(1 if failed else 0)
 
 
