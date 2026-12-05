@@ -682,6 +682,13 @@ def build(j):
             message += f" The gate failed: read round-{n - 1}/checks.md and checks.log, fix it, commit, and update build.md."
         else:
             message += f" Round {n - 1} reviews are in round-{n - 1}/. Address every VERDICT: CHANGES, commit, and update build.md for round {n}."
+            if (prev / "review-code.md").exists():  # RM-079: a PASS that `job sync` turned into CHANGES
+                try:
+                    why = acceptance.verdict_problems((d / "spec.md").read_text(), (prev / "review-code.md").read_text())
+                except (OSError, UnicodeDecodeError) as e:
+                    why = f"could not read them: {e}"
+                if why:
+                    message += f" The code review's acceptance verdicts block approval: {why}"
     if not run_agent(j, "builder", message, resume=last_session(j, "builder") if n > 1 else None):
         return False
     if first_line(d / "build.md") == "STATUS: BLOCKED":

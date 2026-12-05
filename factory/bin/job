@@ -61,6 +61,7 @@ from urllib.parse import quote as url_quote
 from datetime import datetime, timezone
 from pathlib import Path
 
+import acceptance  # RM-010 spec contract, factory/bin/acceptance.py
 import proc  # binley: Windows process helpers, factory/bin/proc.py
 
 proc.setup()
@@ -433,6 +434,14 @@ def cost_usd(job):
 # ---- Sync: fields derived from files ---------------------------------------
 
 
+def ac_problems(d, review):
+    """RM-079: why the code review's per-AC verdicts block approval; unreadable files block too."""
+    try:
+        return acceptance.verdict_problems((d / "spec.md").read_text(), review.read_text())
+    except (OSError, UnicodeDecodeError) as e:
+        return f"could not read the spec or the code review: {e}"
+
+
 def sync(job):
     d = job_dir(job["id"])
     intake = d / "intake.md"
@@ -457,6 +466,8 @@ def sync(job):
                 verdict = m.group(1) if m else ("pending" if line is None else "invalid")
                 if verdict in {"PASS", "CHANGES"} and not has_evidence(rd / f"review-{r}.md"):
                     verdict = "no-evidence"  # binley: a review that cites nothing wasn't done
+                if r == "code" and verdict == "PASS" and ac_problems(d, rd / "review-code.md"):
+                    verdict = "CHANGES"  # RM-079: a FAIL or a missing AC verdict never approves
                 job["reviews"][r] = verdict
     job["cost_usd"] = cost_usd(job)
     return job
