@@ -375,8 +375,9 @@ def test_job_retry_and_stop_buttons():
     make_hub_site(site)
     (site / "projects.json").write_text(json.dumps([{"slug": "alpha", "name": "Alpha", "installed": True,
                                                      "project": "alpha"}]), encoding="utf-8")
-    for job_id, job in {"001-stopped": {"stage": "needs-human", "stopped_in": "build"},
-                        "002-running": {"stage": "build"}, "003-merged": {"stage": "merged"}}.items():
+    for job_id, job in {"001-stopped": {"stage": "needs-human", "stopped_in": "intake"},  # no FEEDBACK before a build
+                        "002-running": {"stage": "build"}, "003-merged": {"stage": "merged"},
+                        "004-waiting": {"stage": "needs-human"}}.items():
         (site / "alpha" / "jobs" / job_id).mkdir()
         (site / "alpha" / "jobs" / job_id / "job.json").write_text(json.dumps(
             {"id": job_id, "title": job_id, "round": 1, "cost_usd": 0, "issue": 1, **job}), encoding="utf-8")
@@ -422,6 +423,16 @@ def test_job_retry_and_stop_buttons():
                 assert page.inner_text("#d-said") == "Done: done 00112233445566ff"
                 page.keyboard.press("Escape")
                 page.wait_for_timeout(200)
+            page.click("[data-job='004-waiting']")  # FEEDBACK sends the typed text with the preview and the approval
+            page.wait_for_selector("#d-actions [data-act='feedback']")
+            page.fill("#d-feedback", "<b>rename</b> it")
+            page.once("dialog", lambda d: d.accept())
+            page.click("#d-actions [data-act='feedback']")
+            page.wait_for_function("document.querySelector('#d-said').textContent.startsWith('Done')")
+            body = {"job": "004-waiting", "text": "<b>rename</b> it"}
+            assert [x[2] for x in posts[-2:]] == [body, {**body, "approval": "00112233445566ff"}], posts
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(200)
             page.click("[data-job='003-merged']")
             page.wait_for_timeout(600)
             assert page.locator("#d-actions .d-act").count() == 0, "a merged job has no action"

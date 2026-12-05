@@ -257,7 +257,8 @@
   .d-head.merged { border-top-color: var(--mint); }
   .d-head .num { font-family: var(--mono); font-size: 12px; color: var(--muted); }
   .d-head h3 { margin: 8px 56px 10px 0; font-size: 22px; line-height: 1.3; }
-  .d-actions { display: flex; gap: 8px; margin-top: 12px; }
+  .d-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .d-actions textarea { flex: 1 1 100%; min-height: 72px; font: 13px var(--mono); }
   .d-actions:empty, .d-said:empty { display: none; }
   .d-said { margin: 8px 0 0; white-space: pre-wrap; font-family: var(--mono); font-size: 12px; }
   .close {
@@ -871,12 +872,17 @@ async function evidenceHtml(job, dir) {
 let lastLinksHtml = ''
 let lastActionsHtml = null
 
-// RETRY (a job a limit stopped) and STOP (a running job), on a factory-home project served by
-// scripts/factory-dashboard.py only: each previews first, then sends the approval of exactly what it showed.
+// RETRY (a job a limit stopped), FEEDBACK (a job waiting for a person, sent back to build with the typed text) and
+// STOP (a running job), on a factory-home project served by scripts/factory-dashboard.py only: each previews first,
+// then sends the approval of exactly what it showed.
 function actionsHtml(job) {
   if (!current.project) return ''
-  if (job.stage === 'needs-human' && job.stopped_in) return '<button type="button" class="btn d-act" data-act="retry">RETRY</button>'
-  return LIVE.has(job.stage) ? '<button type="button" class="btn d-act" data-act="stop">STOP</button>' : ''
+  if (LIVE.has(job.stage)) return '<button type="button" class="btn d-act" data-act="stop">STOP</button>'
+  if (job.stage !== 'needs-human') return ''
+  const retry = job.stopped_in ? '<button type="button" class="btn d-act" data-act="retry">RETRY</button>' : ''
+  if (['intake', 'spec'].includes(job.stopped_in)) return retry // stopped before it was built: nothing to give feedback on
+  return `<textarea id="d-feedback" maxlength="4000" aria-label="Feedback for the builder" placeholder="Feedback for the next round"></textarea>
+    <button type="button" class="btn d-act" data-act="feedback">FEEDBACK</button>${retry}`
 }
 let drawerGen = 0 // bumped by every drawer selection, so an older load can't overwrite a newer one
 async function refreshDrawer(gen = drawerGen) {
@@ -978,6 +984,7 @@ $('d-actions').addEventListener('click', async (e) => {
   const b = e.target.closest('.d-act')
   if (!b || b.disabled) return
   const slug = current.slug, id = openJobId, act = b.dataset.act, gen = drawerGen
+  const text = act === 'feedback' ? $('d-feedback').value : undefined // sent as JSON data, shown with textContent only
   const stale = () => gen !== drawerGen || openJobId !== id || current.slug !== slug // closed, or another job or project
   const send = async (body) => {
     const res = await fetch(`${slug}/${act}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
@@ -985,15 +992,15 @@ $('d-actions').addEventListener('click', async (e) => {
     return res.json()
   }
   b.disabled = true
-  $('d-said').textContent = act === 'retry' ? 'Reading what RETRY would do…' : 'Reading what STOP would do…'
+  $('d-said').textContent = `Reading what ${act.toUpperCase()} would do…`
   let said = ''
   try {
-    const shown = await send({ job: id })
+    const shown = await send({ job: id, text })
     if (stale()) return
     if (!shown.ok) said = `Not done: ${shown.output}`
     else if (window.confirm(`${act.toUpperCase()} ${id}?\n\n${shown.output}`)) {
       if (stale()) return
-      const r = await send({ job: id, approval: shown.approval })
+      const r = await send({ job: id, text, approval: shown.approval })
       said = `${r.ok ? 'Done' : 'Not done'}: ${r.output}`
     }
   } catch (err) {
