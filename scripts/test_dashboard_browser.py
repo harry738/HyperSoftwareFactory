@@ -99,7 +99,7 @@ def test_dashboard_keyboard_focus():
             page.wait_for_timeout(1200)  # let the first poll finish
 
             card = page.locator("[data-job='002-fix-login']")
-            card.click()
+            card.locator(".feature").click()  # a card is narrow: its centre can be the issue link
             page.wait_for_timeout(600)  # the drawer slides in over .25s, then takes focus
 
             opened = state(page)
@@ -317,7 +317,7 @@ def test_settings_fix_does_not_reopen_or_leak_after_close():
 
 
 def test_demo_on_a_projector():
-    """A test-drive board at 1280x720: all seven columns fit, the stand-in banner shows, a failed gate reads as one,
+    """A test-drive board at 1280x720: all nine columns fit, the stand-in banner shows, a failed gate reads as one,
     the labels are readable, and a job still in build asks for no checks.md it cannot have yet."""
     from playwright.sync_api import sync_playwright
 
@@ -504,6 +504,53 @@ def test_job_evidence_view():
         shutil.rmtree(site, ignore_errors=True)
 
 
+def test_kanban_view():
+    """The board is a Kanban (RM-075): a column per stage in pipeline order, the council and gate stages in their own
+    columns, each card with a cost badge and a time-in-stage badge from events.jsonl, and a card opens its drawer."""
+    from playwright.sync_api import sync_playwright
+
+    site = Path(tempfile.mkdtemp(prefix="dash-browser-"))
+    make_site(site)
+    common = {"cost_usd": 0.5, "started": "2026-11-27T08:00:00Z", "round": 1, "agents": {"reviewers": {"code": "sonnet"}}}
+    for job_id, stage in (("004-in-gate", "gate"), ("005-in-council", "council")):
+        (site / "jobs" / job_id).mkdir()
+        (site / "jobs" / job_id / "job.json").write_text(json.dumps(
+            {"id": job_id, "title": f"Job in {stage}", "stage": stage, "issue": 30, **common}), encoding="utf-8")
+    (site / "jobs" / "events.jsonl").write_text("\n".join(json.dumps(r) for r in [
+        {"at": "2026-11-27T08:00:00Z", "job": "005-in-council", "from": None, "to": "intake", "round": 0},
+        {"at": "2026-11-27T09:00:00Z", "job": "005-in-council", "from": "approve", "to": "council", "round": 1},
+        {"at": "2026-11-27T09:30:00Z", "job": "005-in-council", "type": "mcp", "to": "council"},  # not a stage move
+    ]) + "\n", encoding="utf-8")
+    server = serve(site)
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page(viewport={"width": 1280, "height": 720})
+            page.clock.install(time="2026-11-27T10:15:00Z")
+            page.goto(f"http://127.0.0.1:{server.server_address[1]}/dashboard.html")
+            page.wait_for_selector("[data-job='005-in-council']")
+            heads = page.eval_on_selector_all("#board .col", "cs => cs.map((c) => c.getAttribute('aria-label'))")
+            assert heads == ["INTAKE", "SPEC", "BUILD", "GATE", "REVIEW", "COUNCIL", "MERGING", "NEEDS HUMAN", "MERGED"], heads
+            for col, job_id in (("GATE", "004-in-gate"), ("COUNCIL", "005-in-council"), ("BUILD", "002-fix-login"),
+                                ("NEEDS HUMAN", "001-add-export"), ("MERGED", "003-dark-mode")):
+                assert page.locator(f"#board .col[aria-label='{col}'] [data-job='{job_id}']").count() == 1, (col, job_id)
+            assert "unknown stage" not in page.inner_text("#banner"), page.inner_text("#banner")
+            council = page.locator("[data-job='005-in-council']")
+            assert council.locator("[data-badge='cost']").inner_text() == "$0.50"
+            assert council.locator("[data-badge='stage']").inner_text() == "council 1h15m", "time since the move into council"
+            assert page.locator("[data-job='004-in-gate'] [data-badge='stage']").count() == 0, "no event: no guessed badge"
+            assert page.locator("[data-job='003-dark-mode'] [data-badge='stage']").count() == 0, "a merged job has no stage time"
+            wrap = page.evaluate("(() => { const w = document.querySelector('.board-wrap'); return [w.scrollWidth, w.clientWidth] })()")
+            assert wrap[0] <= wrap[1], f"the nine columns do not fit at 1280x720: {wrap}"
+            council.click()
+            page.wait_for_selector("#d-doc .ev")
+            assert "approve → council" in page.inner_text("#d-doc"), "the card opens the job's event trail"
+            browser.close()
+    finally:
+        server.shutdown()
+        shutil.rmtree(site, ignore_errors=True)
+
+
 def test_roadmap_view():
     """The Roadmap view shows totals, stages with the current one marked, ready next and the filtered items."""
     from playwright.sync_api import sync_playwright
@@ -585,6 +632,8 @@ def main() -> int:
     print("ok  browser: RETRY and STOP preview first, then send the approval they showed")
     test_job_evidence_view()
     print("ok  browser: a job opens on its evidence trail")
+    test_kanban_view()
+    print("ok  browser: the Kanban board, a column per stage, cost and time-in-stage badges")
     test_roadmap_view()
     print("ok  browser: the Roadmap view, in both colour schemes and at phone width")
     return 0

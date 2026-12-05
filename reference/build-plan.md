@@ -216,7 +216,7 @@ Status values: `planned`, `proposed`, `in progress`, `blocked`, `implemented`, `
 | RM-072 | F7 | P3 | Second real project onboarded with `factory onboard` | Planned | — |
 | RM-073 | F8 | P4 | Other external intake (monitoring alerts, error trackers) through tool-less summariser | Planned | — |
 | RM-074 | F9 | P2 | **Quota-aware & grade-based model router** (pulled into Phase 2 for flat-rate subscription quota preservation across `claude`/`codex`/`gemini`) | Planned | — |
-| RM-075 | F10 | P3 | Kanban job view on the dashboard (stage columns, cost/duration badges, event detail) | Planned | — |
+| RM-075 | F10 | P3 | Kanban job view on the dashboard (stage columns, cost/duration badges, event detail) | In progress | stand-in tested (browser) |
 | RM-076 | F11 | P5 | Plugin / thin-client distribution for one-line install over container engine | Planned | — |
 | RM-077 | — | P1/P2 | Complexity check, secret scan and dependency audit examples in template `checks.sh` | Unscheduled | — |
 | RM-078 | — | P1 | Verify model prices in `factory/config.json` against published price lists | Unscheduled | — |
@@ -440,7 +440,7 @@ Rather than burning pay-per-token API credits from day one, v7.0 is architected 
 - **Cursor CLI overflow worker pool (`RM-093`):** Integrates `cursor-agent` into the `RM-088` CLI Harness Contract as an overflow parallel worker pool to absorb burst DAG concurrency and relieve primary lab quota ceilings.
 - **Mission Control Dashboard (`RM-057`, `RM-075`, `RM-084`, `RM-094`):**
   - **Roadmap view (`RM-084`, Issue #163, implemented):** Shows each project's items with the status, rank and readiness the last sync wrote: totals per status, stages, ready next and items by stage. Mismatch counts are not shown yet.
-  - **Kanban job view (`RM-075`):** Stage columns (`Intake → Spec → Build → Gate → Review → Merge`), cost/duration badges, attention indicators and drill-down event logs.
+  - **Kanban job view (`RM-075`, in progress):** Stage columns (`Intake → Spec → Build → Gate → Review → Merge`), cost/duration badges, attention indicators and drill-down event logs. Built: the board has a column per stage (intake, spec, build, gate, review/approve, council, merging, needs human, merged), each card a cost badge and a time-in-stage badge (since the job's last move into its stage in `events.jsonl`; none when no such row exists), and a card opens the job drawer's evidence trail (`RM-107`). Read-only, from the existing job files. Tested in `scripts/test_dashboard_browser.py`. Not built: per-stage duration history on the card and a column filter.
   - **Localhost Interactive Operator Console (`RM-094`):** Bound strictly to `127.0.0.1`, enabling explicitly confirmed operator setup and triage actions (e.g., `factory setup --fix`, job `retry`, `feedback`, `stop`, `approve`). Every mutating action requires explicit confirmation, invokes the engine CLI scripts directly, never exposes secrets, and appends an audit entry.
   - **Remote / tunnelled console (`RM-057`):** Served from the container over a private tunnel (e.g. Tailscale) in **strictly read-only mode** throughout Phase 3; authenticated remote mutations wait for Phase 4 (`RM-096`).
 

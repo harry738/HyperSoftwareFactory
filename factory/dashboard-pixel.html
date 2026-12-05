@@ -132,7 +132,7 @@
 
   /* Board */
   .board-wrap { overflow-x: auto; padding-bottom: 8px; }
-  .board { display: grid; grid-template-columns: repeat(7, minmax(150px, 1fr)); gap: 16px; align-items: start; }
+  .board { display: grid; grid-template-columns: repeat(9, minmax(116px, 1fr)); gap: 10px; align-items: start; }
   .col { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
   .col-head { display: flex; flex-direction: column; gap: 6px; padding-bottom: 10px; border-bottom: 2px solid var(--line); }
   .col-head > div { display: flex; align-items: center; gap: 8px; }
@@ -187,6 +187,8 @@
   .chip.bad { border: 1px solid var(--amber); color: var(--amber); }
   .meta { display: flex; gap: 12px; font-family: var(--mono); font-size: 12px; color: var(--muted); }
   .meta .risk-high { color: var(--amber); } .meta .risk-medium { color: var(--text2); }
+  .meta { flex-wrap: wrap; gap: 6px; }
+  .badge { border: 1px solid var(--connector); padding: 1px 5px; white-space: nowrap; }
   .hint {
     padding-top: 8px; border-top: 1px solid var(--line);
     font-family: var(--mono); font-size: 11px; color: var(--text2); line-height: 1.6; overflow-wrap: anywhere;
@@ -444,11 +446,13 @@ const POLL_MS = 2000
 const COLUMNS = [
   { label: 'INTAKE', who: 'intake · issue triage', stages: ['intake', 'needs-info'] },
   { label: 'SPEC', who: 'spec-writer', stages: ['spec'] },
-  { label: 'BUILD', who: 'builder · gate', stages: ['build', 'gate'] },
-  { label: 'REVIEW', who: 'routed reviewers', stages: ['review'] },
-  { label: 'APPROVE', who: 'approver · merge', stages: ['approve', 'merging'] },
+  { label: 'BUILD', who: 'builder', stages: ['build'] },
+  { label: 'GATE', who: 'checks.sh', stages: ['gate'] },
+  { label: 'REVIEW', who: 'reviewers · approver', stages: ['review', 'approve'] },
+  { label: 'COUNCIL', who: 'dev council', stages: ['council'] },
+  { label: 'MERGING', who: 'job merge', stages: ['merging'] },
   { label: 'NEEDS HUMAN', who: 'you', stages: ['needs-human'], cls: 'human' },
-  { label: 'DONE', who: 'merged · rejected', stages: ['merged', 'rejected'], cls: 'done-col' },
+  { label: 'MERGED', who: 'merged · rejected', stages: ['merged', 'rejected'], cls: 'done-col' },
 ]
 const STAGES = new Set(COLUMNS.flatMap((c) => c.stages))
 const LIVE = new Set(['intake', 'spec', 'build', 'gate', 'review', 'approve', 'merging'])
@@ -551,7 +555,16 @@ function links(job) {
 
 const tint = (stage) => stage === 'needs-human' ? 'human' : stage === 'merged' ? 'merged' : stage === 'rejected' ? 'rejected' : LIVE.has(stage) ? '' : 'idle'
 
-function card(job, rounds) {
+// Time in the current stage: since the job's last move into it in the jobs folder's events.jsonl (factory/bin/job
+// log_event). No such row, or a finished job: no badge, rather than a guess.
+function inStage(job, events) {
+  if (DONE.has(job.stage)) return ''
+  const at = events.filter((e) => e.job === job.id && e.to === job.stage && !e.type && e.at).map((e) => String(e.at)).sort().pop()
+  if (!at || isNaN(new Date(at))) return ''
+  return `<span class="badge" data-badge="stage" title="time in ${esc(job.stage)}">${esc(job.stage)} ${elapsed({ started: at })}</span>`
+}
+
+function card(job, rounds, events = []) {
   const live = LIVE.has(job.stage)
   const human = job.stage === 'needs-human'
   const [num, ...slug] = job.id.split('-')
@@ -562,8 +575,9 @@ function card(job, rounds) {
   const risk = job.intake?.risk
   const meta = [
     risk ? `<span class="risk-${esc(risk)}">${esc(risk)}</span>` : '',
-    `<span>$${Number(job.cost_usd).toFixed(2)}</span>`,
-    `<span>${elapsed(job)}</span>`,
+    `<span class="badge" data-badge="cost" title="${esc(API_EQUIVALENT)}">$${Number(job.cost_usd || 0).toFixed(2)}</span>`,
+    inStage(job, events),
+    `<span title="since the job started">${elapsed(job)}</span>`,
   ].join('')
   return `
     <article class="card ${tint(job.stage)}" data-job="${esc(job.id)}" tabindex="0"
@@ -620,13 +634,15 @@ async function render() {
   const cards = new Map(COLUMNS.map((c) => [c, []]))
   let count = 0
   const shownJobs = jobsSlug === current.slug ? jobs : []
+  // ponytail: the whole events.jsonl each render, as the drawer reads it; read from an offset when it grows large.
+  const events = shownJobs.length ? await jsonRows(`${base}events.jsonl`).catch(() => []) : []
   for (const job of shownJobs) {
     if (!STAGES.has(job.stage)) { problems.push(`Job ${job.id} has unknown stage "${job.stage}"`); continue }
     if (!shown(job)) continue
     count++
     const rounds = []
     for (let n = 1; n <= job.round; n++) rounds.push(roundRow(job, n, await roundVerdicts(job, n, base)))
-    cards.get(COLUMNS.find((c) => c.stages.includes(job.stage))).push(card(job, rounds))
+    cards.get(COLUMNS.find((c) => c.stages.includes(job.stage))).push(card(job, rounds, events))
   }
   if (gen !== renderSeq) return // superseded: do not overwrite the board with older results
   // Newest first within a column.
