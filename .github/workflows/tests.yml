@@ -116,7 +116,7 @@ jobs:
 
   test:
     needs: changes
-    # The matrix always runs, so test (ubuntu-latest) and test (windows-latest)
+    # The matrix always runs, so all four test (<os>, <suite>) checks
     # are created on every pull request. A docs-only diff skips the suite in
     # the gate step, and the job succeeds.
     # !cancelled() replaces the default success() check: a failed changes
@@ -127,7 +127,10 @@ jobs:
       matrix:
         # factory/test_factory.py runs only on Windows; the engine's target is Linux.
         os: [ubuntu-latest, windows-latest]
+        # factory/test_run.py is most of the time, so it runs beside the other files.
+        suite: [engine, others]
     runs-on: ${{ matrix.os }}
+    name: test (${{ matrix.os }}, ${{ matrix.suite }})
     # ponytail: a docs-only pull request skips the suite on both runners and the jobs still succeed. Limit: a path classified as docs is not executed, so reference/config.md, config/README.template.md and .claude/agents/ stay on the code side. A code pull request and every push to main run the full suite. Windows median is about 49 min and Ubuntu about 39, so the timeout stays 90.
     timeout-minutes: 90
     steps:
@@ -152,10 +155,31 @@ jobs:
         if: steps.gate.outputs.skip != 'true'
         with:
           python-version: "3.x"
+          cache: pip
       - name: Install dependencies
         if: steps.gate.outputs.skip != 'true'
         run: pip install -r requirements.txt
       - name: Test
         if: steps.gate.outputs.skip != 'true'
-        run: bash scripts/test.sh
+        run: bash scripts/test.sh ${{ matrix.suite }}
         shell: bash
+
+  # Branch protection requires "test (ubuntu-latest)" and "test (windows-latest)".
+  # These keep those names and pass only when every test leg passed. Fail closed:
+  # a failed, cancelled or skipped leg fails them.
+  result:
+    needs: test
+    if: ${{ always() }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ubuntu-latest
+    name: test (${{ matrix.os }})
+    timeout-minutes: 5
+    steps:
+      - name: Every test leg passed
+        env:
+          RESULT: ${{ needs.test.result }}
+        run: |
+          echo "test legs: $RESULT"
+          [ "$RESULT" = success ]
