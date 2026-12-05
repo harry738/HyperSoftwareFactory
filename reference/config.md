@@ -108,6 +108,8 @@ The PR policy. Its only key is `rules`: an ordered list, checked for every open 
 
 The block may also hold three [run profile](#run-profiles) keys, validated and reserved: the engine does not read them yet. `pr.draft` may only be `true` (every factory PR is opened as a draft); `pr.one_job_one_pr` may only be `true` (a job opens one PR); `pr.max_open` is a whole number from 1 to 100, the most open factory PRs a project will have once it is wired. Any other value refuses the run, naming `pr.<key>`.
 
+`pr.route_labels` (`RM-082`) is read: a list of distinct label names, each without commas or edge spaces. When `factory/bin/job` opens a job's PR, it adds each listed label the job's issue carries, for a project whose GitHub merge rule reads PR labels. Default: absent, so no label is copied. An invalid list refuses the run, and the move to the gate, naming `pr.route_labels`.
+
 ### `trusted_logins`
 
 GitHub logins, besides the operator's, whose `/factory` comments and changes-requested reviews on a waiting job's PR start its next round, and whose PRs the `pr` rules `rerun` and `round` act on. Default: `[]`. Read by `factory/bin/job`.
