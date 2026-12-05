@@ -508,7 +508,8 @@ def test_merge_waits_for_ci():  # main requires CI, so job merge must wait for i
         watched = [c for c in calls if "--watch" in c]
         assert watched and watched[-1][:6] == [*job.GH, "pr", "checks", "9"], calls
         job.run = fake_run(0, '[{"name": "tests", "bucket": "cancel", "link": ""}]')
-        assert "CI was cancelled on PR #9" in job.wait_for_ci(j, settle=0)
+        # a cancel `gh` exits 0 for still fails; with no GitHub Actions run to re-run, it is a `code` failure (RM-003)
+        assert "CI didn't pass on PR #9" in job.wait_for_ci(j, settle=0) and j.pop("ci_class") == "code", j
         job.run = fake_run(1, "checks\tfail\n")
         assert "CI didn't pass on PR #9" in job.wait_for_ci(j, settle=0)
         job.run = fake_run(1, "no checks reported on the 'factory/009-ci' branch")

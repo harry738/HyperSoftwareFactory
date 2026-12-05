@@ -30,7 +30,10 @@ button: it runs `factory setup <project> --fix <id>` after the operator confirms
 shows. POST /<slug>/retry and /<slug>/stop {"job"[, "approval"]} are a job's RETRY and STOP
 buttons (RM-094): without an approval they preview what would happen and the approval for
 exactly that; with one they run `factory job <project> retry <job> <approval>`, or re-check the
-approval against job.json and run `factory job <project> stop <job>`. These are the only writes,
+approval against job.json and run `factory job <project> stop <job>`. POST /<slug>/feedback {"job",
+"text"[, "approval"]} is the drawer's FEEDBACK for a job waiting for a person: the approval binds its
+stage, round, PR and the exact text; re-checked against job.json, the text goes on stdin to `factory
+job <project> feedback <job>`, the path a `/factory` PR comment takes. These are the only writes,
 and only from this machine.
 
 /<slug>/roadmap.json is a central project's roadmap.json items, each with the status, rank and readiness
@@ -63,6 +66,9 @@ CHECK_TTL, CHECK_TIMEOUT = 60, 45  # seconds; the checklist asks gh several time
 FIX_TIMEOUT = 120  # seconds; a fix re-reads the checklist, then may push a branch and open a PR
 JOB_TIMEOUT = 60  # seconds; `job retry` and `job stop` read the job's head and label the issue
 STOP_WHY = "Stopped by the operator from the dashboard."
+FEEDBACK_LIMIT = 4000  # characters of feedback text; the POST body may be up to FEEDBACK_BODY bytes
+FEEDBACK_BODY = 16384  # JSON escapes a non-ASCII character as 6 bytes
+CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")  # feedback is text: newlines and tabs only
 WAITING = {"merged", "rejected", "needs-info", "needs-human"}  # as factory/bin/job: `job stop` refuses these
 check_cache = {}  # project -> (fetched at, rows or {"error": ...})
 check_locks = {}  # project -> Lock: one factory check at a time, so requests during a slow one wait for it
@@ -206,8 +212,8 @@ def run_factory(args, timeout, stdin=None):
     try:
         with subprocess.Popen([*FACTORY, *args], stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                              errors="replace", env={**os.environ, "FACTORY_HOME": str(HOME)},
-                              start_new_session=True) as child:
+                              errors="replace", env={**os.environ, "FACTORY_HOME": str(HOME), "PYTHONIOENCODING": "utf-8"},
+                              start_new_session=True) as child:  # utf-8 both ways: feedback text on stdin
             try:
                 out, _ = child.communicate(stdin, timeout=timeout)
             except subprocess.TimeoutExpired:
@@ -256,6 +262,32 @@ def run_stop(jobs, project, job_id, approval):
     if not proc.approved(jobs, "stop", job_id, shown, approval):
         return {"ok": False, "output": f"{job_id} is not what approval {approval} was for; press STOP again"}
     return run_factory(["job", project, "stop", job_id], JOB_TIMEOUT, stdin=STOP_WHY)
+
+
+def run_feedback(jobs, project, job_id, approval, text):
+    """FEEDBACK: `job feedback <job>` sends a job waiting for a person back to build, with `text` as its next
+    feedback-<k>.md, in a new round. The approval is of the job's stage, round, PR and the exact text; it is
+    re-checked against job.json now, and the check logged to events.jsonl. The text is data: it goes on stdin."""
+    if not isinstance(text, str) or not text.strip():
+        return {"ok": False, "output": "type the feedback first"}
+    if len(text) > FEEDBACK_LIMIT or CONTROL.search(text):
+        return {"ok": False, "output": f"feedback is plain text of at most {FEEDBACK_LIMIT} characters"}
+    try:
+        job = json.loads((jobs / job_id / "job.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        return {"ok": False, "output": f"cannot read {job_id}'s job.json: {e}"}
+    shown = {"stage": job.get("stage"), "round": job.get("round"), "pr": job.get("pr"), "feedback": text}
+    if not approval:
+        if shown["stage"] != "needs-human":
+            return {"ok": False, "output": f"{job_id} is in {shown['stage']}, not needs-human"}
+        if job.get("stopped_in") in {"intake", "spec"}:
+            return {"ok": False, "output": f"{job_id} was stopped before it was built; use RETRY"}
+        return {"ok": True, "output": f"{job_id}: stage needs-human, round {shown['round']}, pr {shown['pr']}. "
+                f"FEEDBACK sends it back to build with your {len(text)} characters, in a new round.",
+                "approval": proc.approval("feedback", job_id, shown)}
+    if not proc.approved(jobs, "feedback", job_id, shown, approval):
+        return {"ok": False, "output": f"{job_id} is not what approval {approval} was for; press FEEDBACK again"}
+    return run_factory(["job", project, "feedback", job_id], JOB_TIMEOUT, stdin=text)
 
 
 def loopback(address):
@@ -391,7 +423,7 @@ class Handler(SimpleHTTPRequestHandler):
         """POST /<slug>/fix {"id": "<row id>", "approval": ...}: the Settings page's Fix button, after the operator
         confirmed it. Runs `factory setup <project> --fix <id> --approve <approval>`, which refuses when the row
         is no longer the one the operator was shown. POST /<slug>/retry and /<slug>/stop {"job": "<id>"[,
-        "approval": ...]}: a job's RETRY and STOP buttons, previewed first, acted on only with the approval of
+        "approval": ...]}: a job's RETRY and STOP buttons, and /<slug>/feedback with its "text", previewed first, acted on only with the approval of
         what the operator was shown. Only the page itself can send them: the client must be this machine, the
         Host too, the Origin this server, and the body JSON, which a form on another site cannot send."""
         host = self.headers.get("Host", "")
@@ -399,7 +431,7 @@ class Handler(SimpleHTTPRequestHandler):
                 or self.headers.get("Origin") != f"http://{host}"):
             return self.send_error(403)
         slug, _, leaf = urlsplit(self.path).path.lstrip("/").partition("/")
-        if leaf not in ("fix", "retry", "stop"):
+        if leaf not in ("fix", "retry", "stop", "feedback"):
             return self.send_error(501)
         project = self.projects.get(slug, {}).get("project")
         if not project:
@@ -410,8 +442,9 @@ class Handler(SimpleHTTPRequestHandler):
         if len(lengths) != 1 or not lengths[0].strip().isdigit():
             return self.send_error(400)
         length = int(lengths[0].strip())
-        if length < 1 or length > 4096:
-            return self.send_error(413 if length > 4096 else 400)
+        most = FEEDBACK_BODY if leaf == "feedback" else 4096
+        if length < 1 or length > most:
+            return self.send_error(413 if length > most else 400)
         try:
             body = self.rfile.read(length)
             if len(body) != length:
@@ -430,6 +463,8 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_error(400)
             if not (jobs / job_id / "job.json").is_file():
                 return self.send_error(404)
+            if leaf == "feedback":
+                return self.send_json(run_feedback(jobs, project, job_id, approval, parsed.get("text")))
             act = run_retry(project, job_id, approval) if leaf == "retry" else run_stop(jobs, project, job_id, approval)
             return self.send_json(act)
         row = parsed.get("id")
