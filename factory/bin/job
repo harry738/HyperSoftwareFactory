@@ -285,6 +285,18 @@ def risk_floor(names):
     return "low" if names and all(matches(n, paths.get("low", [])) for n in names) else "medium"
 
 
+def route_labels(job):
+    """The issue's labels that config.json's pr.route_labels names, to copy onto its PR (RM-082); none unless the
+    project lists some. An invalid pr block refuses the move, so a broken config copies nothing."""
+    problem = proc.pr_rules_problem(CONFIG.get("pr"))
+    require(problem is None, f"config.json {problem}")
+    wanted = (CONFIG.get("pr") or {}).get("route_labels", [])
+    if not wanted:
+        return []
+    have = {l["name"] for l in gh_json("issue", "view", str(job["issue"]), "--json", "labels")["labels"]}
+    return [name for name in wanted if name in have]
+
+
 def always_stop(job):
     """Why this job must go to a person whatever the reviews, the approver or a council say.
     Checked here, by a script, so no model is asked first and none can be talked out of it."""
@@ -901,6 +913,7 @@ def advance(job, stage):
         require(int(git(job, "rev-list", "--count", f"origin/{BASE}..{head(job)}").stdout) > 0,
                 f"{job['branch']} has no commits on top of origin/{BASE}")
         # The factory pushes and opens the PR itself, so no agent needs a GitHub token.
+        copy = route_labels(job) if not job["pr"] else []  # before the push: an invalid pr block stops here
         git(job, "push", "-u", "origin", job["branch"])
         if not job["pr"]:
             find = lambda: gh_json("pr", "list", "--head", job["branch"], "--state", "open", "--json", "number,url")
@@ -910,6 +923,8 @@ def advance(job, stage):
                    "--title", job["title"], "--body", proc.footer(f"Closes #{job['issue']}", current_policy()))
                 prs = find()
             require(len(prs) == 1, f"expected one open PR from {job['branch']}, found {len(prs)}")
+            for name in copy:  # before job["pr"] is set, so a failed call is tried again on the next try
+                gh("pr", "edit", str(prs[0]["number"]), "--add-label", name)
             job["pr"], job["pr_url"] = prs[0]["number"], prs[0]["url"]
         write_evidence(job)  # the PR was opened or updated: bind its new head commit
 
