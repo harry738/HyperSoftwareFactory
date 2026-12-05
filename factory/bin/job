@@ -947,8 +947,8 @@ def advance(job, stage):
     if stage == "review":
         start_dev_server(job)
 
-    if stage in TERMINAL:  # a merged job's copy is left for factory run's background sweep (factory/bin/cleanup.py)
-        remove_worktree(job, keep_copy=stage == "merged")
+    if stage in TERMINAL:
+        remove_worktree(job)
 
     job["stage"] = stage
     job["ended"] = now() if stage in TERMINAL | WAITING else None
@@ -980,27 +980,24 @@ def trusted_setup(job, setup):
     shutil.rmtree(checkout, ignore_errors=True)
 
 
-def remove_worktree(job, keep_copy=False):
+def remove_worktree(job):
     """Delete a finished job's worktree and branch. binley: safe to repeat, and
     never fails the transition: on Windows a file another process still holds
     can stop the delete half-way, which left git's record gone and the folder
-    there, and every later `job queue` failed on it. With keep_copy (a merged
-    job) the working copy itself stays, for cleanup.sweep to delete in the
-    background; in local mode its branch, still checked out there, stays until then."""
+    there, and every later `job queue` failed on it."""
     path = Path(job["worktree"])
     if not DOCKER:
         proc.stop_port(port(job, 0))  # a server still running there holds files open
     stop_dev_server(job)
-    if not DOCKER and not keep_copy:  # a clone is not the engine's worktree: it is only deleted
+    if not DOCKER:  # a clone is not the engine's worktree: it is only deleted
         run(["git", "worktree", "remove", "--force", str(path)], check=False)
-    if not keep_copy:
-        proc.remove_tree(path)  # the clone is agent-written: never through a link in it
+    proc.remove_tree(path)  # the clone is agent-written: never through a link in it
     run(["git", "worktree", "prune"], check=False)
     run(["git", "branch", "-D", job["branch"]], check=False)
     shutil.rmtree(WORKTREES.parent / "caches" / "jobs" / job["id"], ignore_errors=True)  # docker mode's private cache
     proc.remove_tree(WORKTREES.parent / "runs" / job["id"] / "gate")  # the gate's clean checkout, if a gate was killed
     shutil.rmtree(WORKTREES.parent / "caches" / "gate" / job["id"], ignore_errors=True)
-    if path.exists() and not keep_copy:
+    if path.exists():
         print(f"job: warning: couldn't delete {path}; delete it by hand", file=sys.stderr)
 
 
