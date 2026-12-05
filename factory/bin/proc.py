@@ -7,6 +7,8 @@
   containers(...)         a project's job container image, hosts, limits and test services, within the central block
   run_limits_problem(...) a project's budget, time or turn limit that is looser than the central one, named
   profile_problem(...)    a project's schedule, tests or merge block that is invalid, named (RM-015)
+  schema_problem(...)     a config.json schema_version this engine cannot read, named (RM-108)
+  file_sha256(path)       the sha256 of a file, or None when it cannot be read (RM-108)
   unattended_merge(...)   whether an approved job may merge without a person: unattended_merge, tightened by merge.mode
   record_policy(...)      record a change to the central or project config.json as a policy revision; the policy id
   rollback_policy(...)    write an old policy revision back to its file, recorded as a new revision
@@ -520,12 +522,41 @@ def run_limits_problem(central, project):
     return None
 
 
+# RM-108: the config.json schema this engine reads. A newer or unknown schema_version is refused (fail closed); a
+# missing one is read as 1, the schema of homes made before the field, and `factory check` reports it.
+CONFIG_SCHEMA = 1
+
+
+def schema_problem(config, which=""):
+    """Why a config.json's schema_version is not one this engine reads, naming it (which: "central " for the
+    central file), or None. A missing schema_version is read as 1."""
+    if "schema_version" not in config:
+        return None
+    v = config["schema_version"]
+    if not isinstance(v, int) or isinstance(v, bool):
+        return f"{which}schema_version: give it as a whole number; this engine reads {CONFIG_SCHEMA}"
+    if v != CONFIG_SCHEMA:
+        return (f"{which}schema_version: {v} is not a schema this engine reads (it reads {CONFIG_SCHEMA}); "
+                "update HSF or fix the file")
+    return None
+
+
+def file_sha256(path):
+    """The sha256 of the file at path, or None when it cannot be read."""
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
 def containers_problem(home, project, central=None):
-    """Why a project's config.json is outside a central limit in <home>/config.json, a container limit or a run
-    limit (run_limits_problem), or has an invalid run profile (profile_problem), or None."""
+    """Why a project's or the central config.json has a schema_version this engine cannot read (schema_problem), or
+    the project's is outside a central limit in <home>/config.json, a container limit or a run limit
+    (run_limits_problem), or has an invalid run profile (profile_problem), or None."""
     try:
         central = central_config(home) if central is None else central
-        return containers(central, project)[1] or run_limits_problem(central, project) or profile_problem(project)
+        return (schema_problem(central, "central ") or schema_problem(project) or containers(central, project)[1]
+                or run_limits_problem(central, project) or profile_problem(project))
     except ValueError as e:
         return str(e)
 

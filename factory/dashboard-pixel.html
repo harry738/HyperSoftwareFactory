@@ -1357,7 +1357,7 @@ function markdown(src) {
     i = 1
     // The rest of a KEY: value header block (intake.md, checks.md).
     const extra = []
-    while (i < lines.length && /^[A-Z-]+:\s/.test(lines[i])) extra.push(lines[i++])
+    while (i < lines.length && /^[A-Z0-9_-]+:\s/.test(lines[i])) extra.push(lines[i++])
     if (extra.length) html += `<div class="head">${esc(extra.join('\n'))}</div>`
   }
   if (split.summary !== null) html += `<section class="summary"><h2>SUMMARY</h2>${markdown(split.summary)}</section>`

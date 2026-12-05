@@ -248,6 +248,16 @@ def readiness_rows(repo, conf):
     problem = proc.profile_problem(config)  # schedule, tests and merge (RM-015); onboard and every run refuse it too
     rows.append(row("run-profile", problem is None, "Run profile" + ("" if problem else ": " + (", ".join(b for b in proc.PROFILE if b in config) or "none")),
                     problem or ""))
+    try:  # RM-108: a newer or unknown schema_version is refused by onboard and every run; a missing one is read as 1
+        central = proc.central_config(HOME)
+        problem = proc.schema_problem(central, "central ") or proc.schema_problem(config)
+    except ValueError as e:
+        central, problem = {}, str(e)
+    files = [("project", config)] + ([("central", central)] if (HOME / "config.json").exists() else [])
+    missing = [f"{w} config.json" for w, c in files if "schema_version" not in c]
+    rows.append(row("schema-version", not problem and not missing, f"config.json schema_version {proc.CONFIG_SCHEMA}",
+                    problem or missing and f"{' and '.join(missing)} has no schema_version, so it is read as "
+                    f"{proc.CONFIG_SCHEMA}; add \"schema_version\": {proc.CONFIG_SCHEMA}" or ""))
     return rows
 
 
