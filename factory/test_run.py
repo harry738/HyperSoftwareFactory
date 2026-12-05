@@ -454,7 +454,7 @@ def test_run_takes_an_issue_to_a_pr_waiting_for_the_operator():
     assert j["cost_usd"] == 0.05, j["cost_usd"]  # five headless stages, from usage.jsonl
     state = gh_state()
     pr, issue = state["prs"][0], state["issues"][0]
-    assert pr["isDraft"] is False and pr["body"] == "Closes #1", pr
+    assert pr["isDraft"] is False and re.fullmatch(r"Closes #1\n\nHSF \S+ · policy [0-9a-f.]+", pr["body"]), pr
     assert "approved, waiting for you to merge" in pr["comments"][-1]["body"], pr["comments"]
     evidence = pr["comments"][-2]["body"]
     assert "round 1 evidence" in evidence and "feature.txt:1: read it" in evidence and "checks: PASS" in evidence, evidence

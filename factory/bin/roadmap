@@ -299,7 +299,7 @@ def log_run(outcome, reason=None, out=None):
     if ORIGIN is None:
         return
     line = {"time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "origin": ORIGIN, "outcome": outcome,
-            "items": None, "unmapped": None, "mismatches": None, "reason": reason}
+            "items": None, "unmapped": None, "mismatches": None, "reason": reason, "hsf": proc.hsf()}
     if out is not None:
         line["items"] = {s: sum(1 for e in out["items"] if e["status"] == s) for s in STATUSES}
         line["unmapped"], line["mismatches"] = len(out["unmapped"]), out["mismatch_counts"]

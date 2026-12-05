@@ -166,6 +166,7 @@ def load(job_id):
 
 def save(job):
     ci_class = job.pop("ci_class", None)  # why CI failed, logged on the stage change it caused and not kept
+    stamp(job)
     path = job_dir(job["id"]) / "job.json"
     before = json.loads(path.read_text()) if path.exists() else {}
     tmp = path.with_suffix(".tmp")
@@ -173,6 +174,13 @@ def save(job):
     tmp.replace(path)
     if (before.get("stage"), before.get("round")) != (job["stage"], job["round"]):
         log_event(job, before.get("stage"), ci_class)
+
+
+def stamp(job):
+    """RM-108: the build identity each stage and round ran under, in job.json; create records created_by."""
+    run = {"stage": job["stage"], "round": job["round"], "hsf": proc.hsf()}
+    if (job.setdefault("stage_runs", []) or [None])[-1] != run:
+        job["stage_runs"].append(run)
 
 
 _policy = None
@@ -196,7 +204,7 @@ def log_event(job, old, ci_class=None):
            "gate": job.get("gate"), "reviews": job.get("reviews"),
            "pr": job.get("pr"), "decision": first_line(job_dir(job["id"]) / "decision.md"),
            "stopped_in": job.get("stopped_in"), "ci_class": ci_class,
-           "policy_id": current_policy()}  # matches the central and project config snapshot this process decided with
+           "policy_id": current_policy(), "hsf": proc.hsf()}  # matches the central and project config snapshot this process decided with
     # Two `job` processes (a run, and a person's command) can log at once; append isn't atomic on Windows.
     with (JOBS / "events.lock").open("w") as held:
         proc.lock(held)
@@ -359,8 +367,9 @@ def comment(kind, number, body):
     after a failed step doesn't post it twice."""  # binley: the pilot posted intake twice
     body = f"{MARKER}\n{body}"
     posted = gh_json(kind, "view", str(number), "--json", "comments")["comments"]
-    if not any(c["body"].strip() == body.strip() for c in posted):
-        gh(kind, "comment", str(number), "--body", body)
+    # the footer is left out of the match: a re-run under a new build or policy still finds its comment
+    if not any(proc.without_footer(c["body"]).strip() == body.strip() for c in posted):
+        gh(kind, "comment", str(number), "--body", proc.footer(body, current_policy()))
 
 
 def label(kind, number, add=None, remove=None):
@@ -603,7 +612,7 @@ def file_follow_ups(job):
             intro = (f"Non-blocking notes from the reviews of #{job['issue']}. Not queued: add the "
                      f"`{LABELS['queue']}` label to have the factory work on it.\n\n")
             job["followup_issue"] = gh("issue", "create", "--title", f"Follow-ups from #{job['issue']}: {job['title']}",
-                                       "--body", intro + body).strip()
+                                       "--body", proc.footer(intro + body, current_policy())).strip()
         job["followup_round"] = job["round"]
     except (Refused, OSError, ValueError) as e:
         print(f"{job['id']}: could not file the follow-up issue: {e}", file=sys.stderr)
@@ -630,7 +639,7 @@ def file_flake_issue():
                 "| Day | Job | Round | Commit | Run |\n|---|---|---|---|---|\n" + history + "\n\n"
                 f"Not queued: add the `{LABELS['queue']}` label to have the factory work on it.")
         url = gh("issue", "create", "--title", f"Flaky checks: checks.sh flaked {len(rows)} times",
-                 "--body", publishable({}, body, 20000)).strip()
+                 "--body", proc.footer(publishable({}, body, 20000), current_policy())).strip()
         FLAKE_ISSUE.write_text(url + "\n")
     except (Refused, OSError, ValueError) as e:
         print(f"could not file the flaky checks issue: {e}", file=sys.stderr)
@@ -848,7 +857,7 @@ def advance(job, stage):
             prs = find()
             if not prs:
                 gh("pr", "create", "--draft", "--base", BASE, "--head", job["branch"],
-                   "--title", job["title"], "--body", f"Closes #{job['issue']}")
+                   "--title", job["title"], "--body", proc.footer(f"Closes #{job['issue']}", current_policy()))
                 prs = find()
             require(len(prs) == 1, f"expected one open PR from {job['branch']}, found {len(prs)}")
             job["pr"], job["pr_url"] = prs[0]["number"], prs[0]["url"]
@@ -1123,6 +1132,7 @@ def cmd_create(number):
         "cost_usd": 0.0, "started": now(), "ended": None,
         "budget_usd": CONFIG.get("job_budget_usd"),  # across every stage; factory/bin/run stops the job at it
         "is_followup": is_followup_issue(issue, jobs),
+        "created_by": proc.hsf(),  # RM-108: the build identity that made the job
     }
     if DOCKER:  # intake reads the code in /work, so its clone is made now, before saving, so a failed clone can retry
         make_worktree(job)  # ponytail: at create's base; a base that moves before the build is met by merge-main
