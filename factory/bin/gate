@@ -21,6 +21,9 @@ replays results without running the tests. It sets FACTORY_GATE=1, TURBO_FORCE
 and NX_SKIP_NX_CACHE, plus config.json `gate_env` for any other tool's switch;
 checks.sh can test FACTORY_GATE for a cache that has no environment switch.
 
+checks.md starts with GATE, FLAKY when it flaked, COMMIT and CHECKS_SHA256: the
+sha256 of the project's checks.sh as the gate read it when it began (RM-108).
+
 With `runner` "docker", the gate never runs in the builder's working copy. The
 commit and the protected paths are read from the job's branch in the engine's
 own clone, where `job` imported the job's commits; no git runs in the job's
@@ -232,6 +235,7 @@ def gate(job_id, merge):
     protected = protected_changes(repo, ref)
     name = "merge-checks" if merge else "checks"
     env, retry, setup = {**os.environ, **NO_CACHE}, None, None
+    checks_sha256 = proc.file_sha256(CHECKS) or "unreadable"  # RM-108: which checks.sh judged this commit
     try:
         checkout = clean_checkout(job, commit) if DOCKER else worktree
         if DOCKER and SETUP.exists():
@@ -290,7 +294,8 @@ def gate(job_id, merge):
                            "and removed with it")
     again = f", then exit {retry[0]} in {retry[2]}s on the second attempt" if retry else ""
     (round_dir / f"{name}.md").write_text(
-        f"GATE: {verdict}\n" + ("FLAKY: yes\n" if flaky else "") + f"COMMIT: {commit}\n\n"
+        f"GATE: {verdict}\n" + ("FLAKY: yes\n" if flaky else "") + f"COMMIT: {commit}\n"
+        f"CHECKS_SHA256: {checks_sha256}\n\n"
         "## Summary\n" + "\n".join(f"- {s}" for s in summary) + "\n\n"
         "## Protected paths\n"
         + ("\n".join(f"- {p}" for p in protected) if protected else "None changed.")

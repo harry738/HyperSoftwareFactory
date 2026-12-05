@@ -64,6 +64,7 @@ a higher one) whose reset is still ahead ends the run the same way, until the re
 run. A stage that made model calls while no new reading arrived prints "quota gate blind", a warning only.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -228,11 +229,14 @@ class Wait(Exception):
 
 
 def agent_definition(name):
-    """One agent from .claude/agents/<name>.md: its instructions, model and tools.
-    Hooks in the file are dropped: this script runs the gate itself."""
-    _, front, body = (AGENTS / f"{name}.md").read_text(encoding="utf-8").split("---\n", 2)
+    """One agent from .claude/agents/<name>.md: its instructions, model and tools, and the file's sha256 (RM-108),
+    which each stage run's usage row records. Hooks in the file are dropped: this script runs the gate itself."""
+    raw = (AGENTS / f"{name}.md").read_bytes()  # hashed as read: the hash is of exactly what the stage runs with
+    text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")  # newlines as read_text reads them
+    _, front, body = text.split("---\n", 2)
     meta = dict(re.findall(r"^(tools|model): *(.+)$", front, re.M))
-    return {"prompt": body.strip(), "model": meta["model"], "tools": [t.strip() for t in meta["tools"].split(",")]}
+    return {"prompt": body.strip(), "model": meta["model"], "tools": [t.strip() for t in meta["tools"].split(",")],
+            "sha256": hashlib.sha256(raw).hexdigest()}
 
 
 def last_session(j, agent):
@@ -612,7 +616,7 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools):
             row = {"agent": agent, "model": m, "mcp": sorted(servers), "round": j["round"], "ok": how == "ok",
                    "how": how, "class": failure_class(how, result, tail), "cost_usd": cap if cost is None else cost,
                    "session": result.get("session_id"), "seconds": int(time.monotonic() - start), "day": today(),
-                   "policy_id": POLICY, "run": RUN}
+                   "policy_id": POLICY, "run": RUN, "agent_sha256": definition["sha256"]}
             if cost is None:
                 row["estimated"] = True
             if row["class"] == "quota" and quota_clear(started):  # the windows have room: retry, or the ladder, as before
