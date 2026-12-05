@@ -88,10 +88,11 @@ jobs:
           #   reference/config.md          factory/test_config_doc.py
           #   config/README.template.md    scripts/factory-onboard.py
           #   .claude/agents/*.md          the engine loads these
+          #   CHANGELOG.md                 factory/test_version.py
           # Brand/ is images, video and a zip. LICENSE text is not executed.
           is_docs() {
             case "$1" in
-              reference/config.md|config/README.template.md|.claude/agents/*)
+              reference/config.md|config/README.template.md|.claude/agents/*|CHANGELOG.md)
                 return 1 ;;
               docs/*|reference/*|Brand/*|*.md|LICENSE|*/LICENSE)
                 return 0 ;;

@@ -101,6 +101,7 @@ python factory/bin/factory roadmap project-alpha sync    # compute each item's s
 python factory/bin/factory roadmap project-alpha view    # print ROADMAP.md; --table prints the snapshot table; reads only
 python factory/bin/factory config history                # list append-only policy revisions from policy-revisions.jsonl
 python factory/bin/factory config rollback 2             # restore revision 2 to its config.json as a new revision
+python factory/bin/factory --version                     # the build identity, e.g. hsf 0.1.0+abc1234 (RM-108)
 # Process the project's queue when ready:
 python factory/bin/factory run project-alpha
 # Or work it every 600 seconds until a stop file appears:
@@ -477,7 +478,7 @@ python -m pip install -r requirements.txt
 bash scripts/test.sh
 ```
 
-CI uses the same test entry point. The central runner is tested with stand-ins for GitHub and Claude; Windows-only tests are skipped elsewhere. See [AGENTS.md](AGENTS.md) for repository conventions.
+CI uses the same test entry point. The version is in `factory/VERSION` (SemVer); changes are recorded in [CHANGELOG.md](CHANGELOG.md), and `factory --version` prints the version and commit ([AGENTS.md](AGENTS.md#versioning-and-releases)). The central runner is tested with stand-ins for GitHub and Claude; Windows-only tests are skipped elsewhere. See [AGENTS.md](AGENTS.md) for repository conventions.
 
 ## Contributing
 
