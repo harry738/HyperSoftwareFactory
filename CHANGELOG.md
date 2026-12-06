@@ -23,6 +23,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 - `RM-103`: hash-bound operator approvals.
 - `RM-104`: `factory test-drive`, and `--demo` with six scenario jobs on the dashboard.
 - `RM-105`: per-server MCP tool allowlist with quarantine.
+- `RM-062` (slice 1): post-merge watch. `job watch`, run each `factory run`, reads the base's CI on each factory merge commit; red opens a revert PR labelled `human-merge` (never merged by the factory) and logs a `post-merge-red` row in `events.jsonl`.
 - `RM-107`: a job's evidence trail on the dashboard.
 - `RM-094`: hash-bound `RETRY` and `STOP` for a job on localhost.
 - `RM-094`: hash-bound `pause`, `resume` (the project's stop file) and roadmap `sync` POST actions on the localhost dashboard, one sync per project at a time; no buttons yet.
