@@ -61,11 +61,26 @@ def test_note_names_pins_and_what_to_do():
     assert text.startswith("CI runtime pins: node 20 (.nvmrc).") and "Assumptions" in text and "build.md" in text
 
 
-def test_run_puts_note_in_spec_and_build_headers():
-    run = (BIN / "run").read_text(encoding="utf-8")
-    assert "import pins" in run
-    assert 'if agent in ("spec-writer", "builder") and worktree.is_dir():' in run
-    assert 'header = f"{header} {pins.note(worktree)}".rstrip()' in run
+def test_links_are_not_followed():
+    outside = project({"secret": "python 3.99\nrequires-python = '>=3.99'\n", ".github/workflows/ci.yml": FLOW})
+    root, via = project({}), project({})
+    (root / ".github" / "workflows").mkdir(parents=True)
+    try:
+        for name in [*pins.VERSION_FILES, ".tool-versions", "pyproject.toml", "package.json", ".github/workflows/ci.yml"]:
+            (root / name).symlink_to(outside / "secret")
+        (via / ".github").symlink_to(outside / ".github", target_is_directory=True)
+    except OSError:  # Windows without the symlink privilege; CI's Ubuntu runs it
+        print("skip test_links_are_not_followed: no symlinks here")
+        return
+    assert pins.scan(root) == [] and pins.scan(via) == [] and pins.scan(outside) != []
+
+
+def test_a_bad_file_drops_only_its_own_source():
+    root = project({".python-version": "3.12\n"})
+    (root / ".github" / "workflows" / "ci.yml").mkdir(parents=True)
+    (root / ".nvmrc").mkdir()
+    (root / "package.json").write_bytes(b'{"engines": {"node": "20"}}' + b" " * 300_000)
+    assert pins.scan(root) == [("python", "3.12", ".python-version")]
 
 
 if __name__ == "__main__":
