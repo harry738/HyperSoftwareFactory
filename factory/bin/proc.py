@@ -655,12 +655,21 @@ def project_policy(conf):
 
 def round_policy(conf, rd):
     """The policy.md the reviewers of round folder rd read: copied there once, so every reviewer in the round reads
-    the same bytes. Returns the copy's sha256, or None when the project has none. Raises ValueError as above."""
-    copy = Path(rd) / "policy.md"
-    if not copy.exists() and (found := project_policy(conf)):
+    the same bytes. Returns the project file's sha256, or None when the project has none, and then removes any copy
+    (a page reviewer's node can write one). Raises ValueError as above, and for a copy that is a link, not a file,
+    or differs from the project's file (edited by a reviewer, or the rules changed mid-round): never trusted."""
+    copy, found = Path(rd) / "policy.md", project_policy(conf)
+    if copy.is_symlink() or (copy.exists() and not copy.is_file()):
+        raise ValueError(f"{copy} is a link or not a regular file")
+    if not found:
+        copy.unlink(missing_ok=True)
+        return None
+    if not copy.exists():
         copy.parent.mkdir(parents=True, exist_ok=True)
         copy.write_bytes(found[0])
-    return hashlib.sha256(copy.read_bytes()).hexdigest() if copy.is_file() else None
+    elif hashlib.sha256(copy.read_bytes()).hexdigest() != found[1]:
+        raise ValueError(f"{copy} differs from the project's policy.md")
+    return found[1]
 
 
 def rollback_policy(home, rev):

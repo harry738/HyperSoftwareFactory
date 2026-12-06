@@ -46,6 +46,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 
 ### Fixed
 
+- `RM-060` (slice 1): a review round's `policy.md` copy is checked against the project's file every time the round starts or resumes: a copy is removed when the project has none, and one that differs (a reviewer edited it, or the rules changed mid-round) or is a link stops the review instead of being cited and hashed.
 - `RM-001` (test hygiene): `factory/test_issue_numbers.py` fails, naming the tests, when two tests in `factory/test_run.py` label the same fake issue number.
 - `job merge` merges the base again when it moves during the CI wait, and ends as merged when the PR was merged by hand.
 - Fail closed when `git status` fails in the checkout update, for a bad `FACTORY_PROJECT` or a missing config, and when `factory onboard` names another repo's project.
