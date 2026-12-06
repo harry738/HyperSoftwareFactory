@@ -718,7 +718,14 @@ async function loadJobs(dir) {
     .filter((h) => h.endsWith('/'))
     .map((h) => h.slice(0, -1))
     .sort()
-  return Promise.all(ids.map(async (id) => JSON.parse(await fetchText(`${dir}${id}/job.json`))))
+  // A folder with no job.json is not a job (claims/ from factory/bin/claim.py): skip it, never fail the board.
+  const jobs = await Promise.all(ids.map(async (id) => {
+    try { return JSON.parse(await fetchText(`${dir}${id}/job.json`)) } catch (err) {
+      if (/HTTP 404/.test(err.message)) return null
+      throw err
+    }
+  }))
+  return jobs.filter(Boolean)
 }
 
 // ---- Projects ------------------------------------------------------------
