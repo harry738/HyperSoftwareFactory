@@ -6,6 +6,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 
 ### Added
 
+- `RM-018` (first slice): a project can keep a context pack per stage at `context/<agent>.md` in its factory home config folder; the engine appends it to that stage's instructions and records its sha256 as `context_sha256` on the stage's `usage.jsonl` row (null without a pack). A pack that is not UTF-8 or cannot be read stops the stage.
 - `RM-108`: one SemVer version in `factory/VERSION`, the build identity (`0.1.0+<commit>`, `.dirty` for local changes, `HSF_REVISION` or `unknown` without git), `factory --version`, this changelog and a CI check that `VERSION` is valid and has its section here; the Docker image's OCI version and revision labels, a `software-factory:<version>` tag beside `:local`, and `HSF_REVISION` set in the image. The identity is stamped as `hsf` on every `events.jsonl`, `usage.jsonl`, `roadmap.runs.jsonl` and `policy-revisions.jsonl` row and in `job.json`, and every PR body and comment the engine posts ends with `HSF <identity> · policy <id>`.
 - `RM-108`: `schema_version` in central and project `config.json` (newer or unknown refused, missing read as 1 and reported by `factory check`), `agent_sha256` on each stage's usage row and `CHECKS_SHA256` in `checks.md`.
 - `RM-087`: zero-credential authenticating model proxy for job containers.
