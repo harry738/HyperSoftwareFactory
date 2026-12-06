@@ -46,6 +46,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 
 ### Fixed
 
+- `RM-079`: the Kanban round chips in both dashboards show the code review as CHANGES when `job sync` turned its `VERDICT: PASS` into CHANGES for an AC FAIL or a missing AC ID: the current round from `job.reviews`, any round from its last `acceptance` row in `events.jsonl`. They showed the file's PASS before.
 - `RM-001` (test hygiene): `factory/test_issue_numbers.py` fails, naming the tests, when two tests in `factory/test_run.py` label the same fake issue number.
 - `job merge` merges the base again when it moves during the CI wait, and ends as merged when the PR was merged by hand.
 - Fail closed when `git status` fails in the checkout update, for a bad `FACTORY_PROJECT` or a missing config, and when `factory onboard` names another repo's project.
