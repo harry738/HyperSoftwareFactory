@@ -93,7 +93,8 @@ def test_status_reports_the_newest_job_for_the_issue():
     got = json.loads(out)
     assert code == 0 and got["job"] == "010-new" and got["stage"] == "review" and got["pr"] == 12, (out, err)
     assert got["evidence"] is None, "an unsigned bundle is not evidence"
-    evidence.write(HOME, jobs / "010-new", [{"kind": "commit", "round": 1, "commit": "a" * 40}])
+    evidence.write(HOME, jobs / "010-new", [{"kind": "commit", "round": 1, "commit": "a" * 40},
+                                          {"kind": "criteria", "map": {}}])
     got = json.loads(factory("status", "alpha", "752")[1])
     assert got["evidence"] == str(jobs / "010-new" / "evidence-bundle.json") and got["evidence_commit"] == "a" * 40, got
 
