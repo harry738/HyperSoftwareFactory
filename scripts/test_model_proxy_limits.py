@@ -12,14 +12,20 @@ import proxy  # noqa: E402
 CAP = 64
 
 
-async def exchange(payload):
-    """Run payload through handle_model against a localhost stand-in; return (response, bodies upstream received)."""
+async def exchange(payload, raw=False):
+    """Run payload through handle_model against a localhost stand-in; return (response, bodies upstream received).
+    raw=True: the stand-in records every byte after the request head unparsed (it cannot parse chunk extensions)."""
     seen = []
 
     async def upstream(reader, writer):
         try:
             head = (await reader.readuntil(b"\r\n\r\n")).decode("latin1").lower()
-            if "transfer-encoding: chunked" in head:
+            if raw:  # until EOF, or 1 s idle; then answer 200 as a real upstream would
+                body = b""
+                with contextlib.suppress(asyncio.TimeoutError):
+                    while data := await asyncio.wait_for(reader.read(65536), 1):
+                        body += data
+            elif "transfer-encoding: chunked" in head:
                 body = b""
                 while size := int((await reader.readline()).strip(), 16):
                     body += await reader.readexactly(size)
@@ -74,6 +80,14 @@ def test_an_over_cap_chunked_body_is_aborted_with_413():
     chunks = b"28\r\n" + b"a" * 40 + b"\r\n28\r\n" + b"b" * 40 + b"\r\n0\r\n\r\n"
     resp, seen = asyncio.run(exchange(post(b"Transfer-Encoding: chunked\r\n", chunks)))
     assert resp.startswith(b"HTTP/1.1 413 ") and seen == [], (resp, seen)
+
+
+def test_chunk_extensions_and_trailers_count_toward_the_cap():
+    for chunks in (b"1;e=" + b"x" * 200 + b"\r\na\r\n0\r\n\r\n",
+                   b"1;e\r\na\r\n0\r\nX-T: " + b"t" * 200 + b"\r\n\r\n"):
+        resp, seen = asyncio.run(exchange(post(b"Transfer-Encoding: chunked\r\n", chunks), raw=True))
+        assert resp.startswith(b"HTTP/1.1 413 "), resp
+        assert len(seen) == 1 and len(seen[0]) <= CAP and b"\r\n\r\n" not in seen[0], seen
 
 
 def test_101_header_lines_are_refused_and_100_pass():

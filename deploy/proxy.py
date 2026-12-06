@@ -194,7 +194,7 @@ async def forward_chunked(reader, upstream, limit):
         if not re.fullmatch(rb"[0-9A-Fa-f]+", size_hex):
             raise ValueError("bad chunk size")
         size = int(size_hex, 16)
-        total += size
+        total += len(line) + (size + 2 if size else 0)  # wire bytes: size line, extensions, data and CRLF
         if total > limit:
             raise BodyTooLarge("chunked body over MODEL_MAX_BODY")
         upstream.write(line)
@@ -204,6 +204,9 @@ async def forward_chunked(reader, upstream, limit):
                 trailer = await asyncio.wait_for(reader.readline(), 60)
                 if not trailer:
                     raise EOFError("truncated chunk trailer")
+                total += len(trailer)
+                if total > limit:
+                    raise BodyTooLarge("chunked trailer over MODEL_MAX_BODY")
                 upstream.write(trailer)
                 await upstream.drain()
                 if trailer == b"\r\n":
