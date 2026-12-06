@@ -23,6 +23,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 - `RM-105`: per-server MCP tool allowlist with quarantine.
 - `RM-107`: a job's evidence trail on the dashboard.
 - `RM-094`: hash-bound `RETRY` and `STOP` for a job on localhost.
+- `RM-094`: hash-bound `pause`, `resume` (the project's stop file) and roadmap `sync` POST actions on the localhost dashboard, one sync per project at a time; no buttons yet.
 - `RM-004`: atomic stage budget reservations, and a stopped gate is cancelled.
 - `RM-006`: one issue filed when `checks.sh` flakes repeatedly.
 - `RM-063` (slice 1): `factory grade <project>`, a report-only grading of factory merges 14 days on: reverted, hot-fixed or clean, from merged PRs citing them, with the verdict and policy beside each row in `jobs/grading.jsonl`.
