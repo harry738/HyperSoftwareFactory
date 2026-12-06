@@ -51,6 +51,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 - Fail closed when `git status` fails in the checkout update, for a bad `FACTORY_PROJECT` or a missing config, and when `factory onboard` names another repo's project.
 - Hardened roadmap sync, roadmap check, stage waits and MCP quarantine; read-only tokens are caught.
 - `RM-094`: the dashboard test's timed-out-check orphan case no longer flakes on a slow runner; it stops the check only once its stand-in `gh` runs, and polls to a deadline instead of a fixed 2-second sleep.
+- `RM-070`: in docker mode the gate's `holdouts.log` and `merge-holdouts.log` were copied from each round folder into later builder and reviewer inputs, and `checks.md` pointed at them; they are now left out of every stage's inputs at any depth, and `checks.md` gives only the holdouts' exit code.
 
 ## [0.1.0]
 
