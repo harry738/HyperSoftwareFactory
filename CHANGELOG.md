@@ -7,12 +7,16 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 ### Added
 
 - `RM-091` (slice 2): the evidence bundle carries an `acceptance` entry, the code review's PASS or FAIL for each of the spec's AC IDs (none when missing) and the reasons it cannot pass.
+- `RM-060` (slice 1): an optional `policy.md` in a project's factory home folder is copied into each review round for the reviewers to cite, the sha256 of the copy they were handed goes on each reviewer's `usage.jsonl` row as `policy_md_sha256`, and `factory check` reports it (row `policy-md`); a `policy.md` that is a link or a folder stops the review, and so does a reviewer that changes the round's copy. Merging is unchanged.
 - `RM-077`: commented, opt-in secret scan (gitleaks), dependency audit (osv-scanner) and complexity limit (lizard) examples in the template `factory/checks.sh`, which still fails until a project sets it up.
 - `RM-108`: one SemVer version in `factory/VERSION`, the build identity (`0.1.0+<commit>`, `.dirty` for local changes, `HSF_REVISION` or `unknown` without git), `factory --version`, this changelog and a CI check that `VERSION` is valid and has its section here; the Docker image's OCI version and revision labels, a `software-factory:<version>` tag beside `:local`, and `HSF_REVISION` set in the image. The identity is stamped as `hsf` on every `events.jsonl`, `usage.jsonl`, `roadmap.runs.jsonl` and `policy-revisions.jsonl` row and in `job.json`, and every PR body and comment the engine posts ends with `HSF <identity> · policy <id>`.
 - `RM-108`: `schema_version` in central and project `config.json` (newer or unknown refused, missing read as 1 and reported by `factory check`), `agent_sha256` on each stage's usage row and `CHECKS_SHA256` in `checks.md`.
+- `RM-070` (unseen holdout checks), slice 1: config.json `holdouts`; a `holdout` stage writes `holdouts.sh` from `spec.md` before the first build, kept out of every stage's inputs and in its own session folder; the gate runs it after `checks.sh`, and a failing or missing one fails the gate.
 - `RM-087`: zero-credential authenticating model proxy for job containers.
+- `RM-014`: `factory run` claims each job before it moves it (`factory/bin/claim.py`): an atomic claim file with owner and lease, renewed before each step and released after; a job another run holds is left, and an expired lease is reclaimed with a `claim-reclaimed` row in `events.jsonl`.
 - `RM-005` (container isolation), slices 1 to 10: one run-a-command function, the launcher and agent stages in job containers, a job network with a short allowlist, `setup.sh` and the builder's checks in containers, a clone per job with commits imported as a bundle, the gate in a fresh container, central container limits a project can only tighten, a limited model login, test services from a central list, Docker self-hosting docs and one run per project at a time.
 - `RM-023` (roadmap autopilot RA-1): the roadmap file and `factory roadmap check`, `sync`, rank and `ROADMAP.md`, a sync at the start of every run with a run log, and a published snapshot with a stale-snapshot report.
+- `RM-023`: `factory roadmap <project> streak` counts the clean `run` syncs in a row in `roadmap.runs.jsonl` toward the 20-run dry-run bar and names the line that broke the count; it only reads.
 - `RM-084`: a roadmap view in the dashboard.
 - `RM-086`: the onboarding wizard, `factory setup` and the dashboard's `FIX` button.
 - `RM-101`: subscription quota gate and stage failure class.
@@ -22,8 +26,10 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 - `RM-105`: per-server MCP tool allowlist with quarantine.
 - `RM-107`: a job's evidence trail on the dashboard.
 - `RM-094`: hash-bound `RETRY` and `STOP` for a job on localhost.
+- `RM-094`: hash-bound `pause`, `resume` (the project's stop file) and roadmap `sync` POST actions on the localhost dashboard, one sync per project at a time; no buttons yet.
 - `RM-004`: atomic stage budget reservations, and a stopped gate is cancelled.
 - `RM-006`: one issue filed when `checks.sh` flakes repeatedly.
+- `RM-063` (slice 1): `factory grade <project>`, a report-only grading of factory merges 14 days on: reverted, hot-fixed or clean, from merged PRs citing them, with the verdict and policy beside each row in `jobs/grading.jsonl`.
 - `RM-007`: the author check, and `rerun`, `round` and `stop-line` actions in `pr.rules`.
 - `RM-008`: stop the line on a red base branch.
 - `RM-009`: one merge at a time per project, with a merge lock.
