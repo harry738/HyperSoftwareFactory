@@ -288,13 +288,19 @@ def risk_floor(names):
 
 
 def always_stop(job):
-    """Why this job must go to a person whatever the reviews, the approver or a council say.
-    Checked here, by a script, so no model is asked first and none can be talked out of it."""
+    """Why this job must go to a person whatever the reviews, the approver or a council say: the human-merge
+    label, a sensitive path, or a config.json risk_tiers tier 2 path (RM-013). Checked here, by a script,
+    so no model is asked first and none can be talked out of it."""
     label_name = LABELS.get("human_merge", "human-merge")
     labels = {l["name"] for l in gh_json("issue", "view", str(job["issue"]), "--json", "labels")["labels"]}
     touched = sensitive_changes(job)
+    problem = proc.risk_tiers_problem(CONFIG.get("risk_tiers"))  # an invalid block stops the merge too (fail closed)
+    tier_2 = [] if problem else [n for n in changed_files(job)
+                                 if matches(n, (CONFIG.get("risk_tiers") or {}).get("2", []))]
     return ([f"the issue is labelled `{label_name}`"] if label_name in labels else []) + (
-        ["it changes sensitive paths: " + ", ".join(touched)] if touched else [])
+        ["it changes sensitive paths: " + ", ".join(touched)] if touched else []) + (
+        [f"config.json {problem}"] if problem else []) + (
+        ["it changes risk tier 2 paths: " + ", ".join(tier_2)] if tier_2 else [])
 
 
 def decided_this_round(job):
