@@ -163,7 +163,7 @@ Status values: `planned`, `proposed`, `in progress`, `blocked`, `implemented`, `
 | RM-019 | R5.2 | P5 | Kaizen and controlled evaluations (`RM-068`/`RM-065`/`RM-099`) | Planned | — |
 | RM-020 | R5.3 | P5 | Paid multi-provider API layer (OpenRouter / LiteLLM / direct APIs, per `reference/llm-provider-integration.md`) | Planned | documented |
 | RM-021 | R6.1 | P5 | Governed autonomy & FullAuto (`RM-058`–`RM-064`) | Planned | — |
-| RM-022 | R6.2 | P4 | External intake: tool-less summarisation, provenance, dedup (`RM-069`/`RM-073`) | Planned | — |
+| RM-022 | R6.2 | P4 | External intake: tool-less summarisation, provenance, dedup (`RM-069`/`RM-073`) | In progress | stand-in tested (`RM-073` alert slice) |
 | RM-023 | RA-1 | P1 | Roadmap autopilot: format, validator and status sync (read-only, dry-run) | In progress | stand-in tested |
 | RM-024 | RA-2 | P5 | Roadmap autopilot: slice and queue (bounded by caps and self-stop) | Planned | — |
 | RM-025 | RA-3 | P5 | Roadmap autopilot: trusted-signal intake | Planned | — |
@@ -214,7 +214,7 @@ Status values: `planned`, `proposed`, `in progress`, `blocked`, `implemented`, `
 | RM-070 | F5 | P2 | Unseen holdout checks written from spec without diff (authored by a non-builder lab via `RM-089`) | Planned | — |
 | RM-071 | F6 | P4 | Staging/canary deploy step with post-deploy health check and rehearsed automatic rollback | Planned | — |
 | RM-072 | F7 | P3 | Second real project onboarded with `factory onboard` | Planned | — |
-| RM-073 | F8 | P4 | Other external intake (monitoring alerts, error trackers) through tool-less summariser | Planned | — |
+| RM-073 | F8 | P4 | Other external intake (monitoring alerts, error trackers) through tool-less summariser | In progress | stand-in tested (drop folder to unlabelled issues, `factory/bin/intake`) |
 | RM-074 | F9 | P2 | **Quota-aware & grade-based model router** (pulled into Phase 2 for flat-rate subscription quota preservation across `claude`/`codex`/`gemini`) | Planned | — |
 | RM-075 | F10 | P3 | Kanban job view on the dashboard (stage columns, cost/duration badges, event detail) | In progress | stand-in tested (browser) |
 | RM-076 | F11 | P5 | Plugin / thin-client distribution for one-line install over container engine | Planned | — |
@@ -292,7 +292,7 @@ Detailed delivery notes for the active and upcoming milestones across Phases 1�
 | RM-016 (R4.1) | P4 | planned | — | Release engineering & rehearsed rollback (`RM-071`, `RM-062`) | CI/CD adapters, staging/canary deploy, post-deploy health checks, automatic revert & rehearsed rollback. |
 | RM-095 | P4 | proposed | — | Autonomous incident-to-fix SRE loop | Alerts via `RM-073` trigger isolated container reproduction, regression-tested fix PR or rollback. |
 | RM-017 (R4.2) | P4 | planned | — | Remote Operations Centre & Hermes on Telegram (`RM-067`, `RM-096`) | Alerts, status, schedules and authenticated audited remote operator commands; zero GitHub write tokens outside `control`. |
-| RM-022 (R6.2) | P4 | planned | — | External intelligence & intake (`RM-069` Grok Bot, `RM-073`) | Grok Bot X/web market watch via untrusted drop-folder and tool-less summariser; alert intake; zero GitHub write tokens. |
+| RM-022 (R6.2) | P4 | in progress | — | External intelligence & intake (`RM-069` Grok Bot, `RM-073`) | Grok Bot X/web market watch via untrusted drop-folder and tool-less summariser; alert intake; zero GitHub write tokens. |
 | RM-106 | P4 | proposed | — | HSF adapter for external agent control planes | A thin adapter lets an agent control plane (e.g. Paperclip) hand a coding task to HSF and receive the verified PR and its evidence; HSF's gates and operator merge unchanged. After the packaging decision that follows R2. |
 | RM-018 (R5.1) | P5 | planned | — | Project knowledge engine & Living Knowledge Graph (`RM-098`) | Versioned role-specific context packs evolving into a structured architecture/ADR/incident graph. |
 | RM-019 (R5.2) | P5 | planned | — | Kaizen & self-optimizing replay evals (`RM-068`, `RM-065`, `RM-099`) | DORA/escape metrics, automated learnings and historical replay evals before proposing improvement PRs. |
