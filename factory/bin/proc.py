@@ -385,8 +385,9 @@ LOGIN_ROUTE = {
     "NODE_USE_ENV_PROXY": "1",
     "NODE_TLS_REJECT_UNAUTHORIZED": "1",
 }
-# never copied into a stage's inputs; holdouts.sh (RM-070) so no builder or reviewer ever sees the holdout checks
-ENGINE_RECORDS = {"job.json", "usage.jsonl", "isolation.md", "evidence-bundle.json", "holdouts.sh"}
+# never copied into a stage's inputs; holdouts.sh and its holdouts/ logs (RM-070) so no builder or reviewer ever
+# sees the holdout checks or their output
+ENGINE_RECORDS = {"job.json", "usage.jsonl", "isolation.md", "evidence-bundle.json", "holdouts.sh", "holdouts"}
 OUTPUT_LIMIT = 1_000_000  # bytes: a larger file in a stage's output folder is not copied in
 
 

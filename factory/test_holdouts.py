@@ -65,14 +65,19 @@ def test_the_gate_runs_the_holdouts_after_checks_and_a_failing_one_fails_it():
     with tempfile.TemporaryDirectory(prefix="holdouts-") as d:
         code, md, rnd = gate_on(Path(d), True, "grep -q feature app.txt && echo AC-1 held\n")
         assert code == 0 and md.startswith("GATE: PASS") and "- Holdouts: passed" in md, md
-        assert "AC-1 held" in (rnd / "holdouts.log").read_text()
+        assert "AC-1 held" in (rnd.parent / "holdouts" / "round-1-holdouts.log").read_text()
     with tempfile.TemporaryDirectory(prefix="holdouts-") as d:
         code, md, rnd = gate_on(Path(d), True, "echo AC-2 broken; exit 3\n")
         assert code == 1 and md.startswith("GATE: FAIL") and "Holdouts: failed with exit 3" in md, md
-        assert "AC-2 broken" in (rnd / "holdouts.log").read_text()
+        assert "AC-2 broken" in (rnd.parent / "holdouts" / "round-1-holdouts.log").read_text()
+        # the round folder goes to later stages: no holdout output in it, and checks.md names no log
+        assert not list(rnd.glob("*holdouts*")) and "holdouts.log" not in md, md
+        inputs, _ = proc.stage_folders(rnd.parent, "builder")
+        leaked = [p for p in inputs.rglob("*") if p.is_file() and "AC-2" in p.read_text(errors="ignore")]
+        assert not leaked and (inputs / "round-1" / "checks.md").exists(), leaked
     with tempfile.TemporaryDirectory(prefix="holdouts-") as d:  # checks.sh failed: the holdouts do not run
         code, md, rnd = gate_on(Path(d), True, "echo ran > ran.txt\n", checks="exit 1\n")
-        assert code == 1 and "Holdouts: not run" in md and not (rnd / "holdouts.log").exists(), md
+        assert code == 1 and "Holdouts: not run" in md and not (rnd.parent / "holdouts").exists(), md
 
 
 def test_a_missing_holdouts_file_fails_the_gate_closed_and_holdouts_off_ignores_it():
