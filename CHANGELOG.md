@@ -46,6 +46,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 
 ### Fixed
 
+- `RM-070` (test coverage): `factory/test_run.py` runs the holdout stage end to end: it runs after the spec and before the first build, the gate writes `round-1/holdouts.log`, and a stage that writes no `holdouts.sh` stops the job before any build.
 - `RM-001` (test hygiene): `factory/test_issue_numbers.py` fails, naming the tests, when two tests in `factory/test_run.py` label the same fake issue number.
 - `job merge` merges the base again when it moves during the CI wait, and ends as merged when the PR was merged by hand.
 - Fail closed when `git status` fails in the checkout update, for a bad `FACTORY_PROJECT` or a missing config, and when `factory onboard` names another repo's project.
