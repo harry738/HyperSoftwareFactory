@@ -56,11 +56,14 @@ releases it. Every open reservation counts against today's room, whatever day it
 charged to the day it settles.
 
 Before a job moves, the run claims it (factory/bin/claim.py, RM-014): one atomic claim file per job with an owner
-and a lease, renewed before each step and released when the run leaves the job. A job another run holds is left
-for later; a claim whose lease expired is reclaimed, and the reclaim is a row in events.jsonl.
+and a five-minute lease, renewed by a heartbeat while its stages run and released when the run leaves the job. A job
+another run holds is left for later; a claim whose lease expired is reclaimed, and the reclaim is a row in
+events.jsonl. A run starts by recovering the jobs of runs that died mid-stage: each expired claim is dropped with a
+`claim-recovered` row naming the stage, and a `recovery:` line, and the job resumes in that stage as a failed stage
+does, from the stage's start.
 
 Each row in a job's usage.jsonl has a `class`: why the stage ended (ok, quota, transient, timeout, stall,
-limit, config or failed). A stage that hits the subscription's usage limit (quota) is not the job's fault:
+lost, limit, config or failed); lost: this run's claim on the job was lost, so the stage was stopped. A stage that hits the subscription's usage limit (quota) is not the job's fault:
 the run ends the same way, the job stays in its stage, and the next run resumes the stage's session.
 Unless a reading taken since the stage started shows both windows below their thresholds: the 429 is then the
 model's own limit or a passing one, and the stage is retried or falls down the ladder as before. A stage held in 3
@@ -165,9 +168,12 @@ RESERVATIONS = JOBS / "reservations.json"  # attempts running now, each holding 
 # A reservation older than this was left by a run that died: no attempt can still be running for it (watch kills an
 # attempt past TIMEOUT, twice at most when it restarts for new MCP tools), so it no longer counts.
 RESERVATION_LIFE = 2 * TIMEOUT + 600
-# RM-014: this run's claim on the job it works, renewed before each step (a step runs at most two stages).
-# ponytail: renewed per step, not by a heartbeat; a step that outlives its lease can lose the job to a later run.
-OWNER, LEASE = f"run-{os.getpid()}-{uuid.uuid4().hex[:8]}", 2 * RESERVATION_LIFE
+# RM-014: this run's claim on the job it works, renewed by a heartbeat thread while it works the job and checked
+# before each step. A run killed mid-stage leaves a claim that expires within LEASE, for the next run to recover.
+# ponytail: a killed attempt's budget reservation still counts until RESERVATION_LIFE, and its agent may live on.
+# Tests shorten the lease with FACTORY_LEASE_SECONDS; it can never be longer than five minutes.
+OWNER, LEASE = f"run-{os.getpid()}-{uuid.uuid4().hex[:8]}", min(300, max(1, float(os.environ.get("FACTORY_LEASE_SECONDS", 300))))
+LOST = threading.Event()  # set by the heartbeat once this run's claim on the job it works is lost: the stage stops
 RUN = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")  # this run's start, on each usage row: counts holds
 # The tools each MCP server has offered a stage, kept in the factory home: a server's first list is its baseline,
 # and a tool it adds later is quarantined (proc.mcp_grant). Parallel reviewers update it, so one at a time.
@@ -298,7 +304,7 @@ def watch(job_id, cmd, cwd, env, stage, stall=None, unruled=None):
     while p.poll() is None and not how:
         time.sleep(0.5)
         now = time.monotonic()
-        how = "timeout" if now - start > TIMEOUT else "stall" if now - last[0] > stall else None
+        how = "timeout" if now - start > TIMEOUT else "stall" if now - last[0] > stall else "lost" if LOST.is_set() else None
     if how:
         proc.kill_tree(p.pid)
         p.wait()
@@ -438,7 +444,7 @@ def release(rid):
 def failure_class(how, result, tail):
     """Why a stage ended, for its usage row: a label that decides nothing except `quota`, which halts the run."""
     said = str(result.get("result") or " ".join(tail))[-300:]
-    if how in ("ok", "timeout", "stall"):
+    if how in ("ok", "timeout", "stall", "lost"):
         return how
     if "max_" in str(result.get("subtype")):  # the CLI's own turn or cost cap
         return "limit"
@@ -674,6 +680,8 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools, policy=No
         say(j, f"{agent}: {m} is not available ({said}); using {tried[tried.index(m) + 1]}")
     if how == "ok":
         return True
+    if how == "lost":  # another run may hold the job now: leave its state alone
+        return say(j, f"{agent} stopped: this run lost its claim on the job")
     if how == "timeout":
         return stop(j, f"The {agent} stage ran past its {TIMEOUT // 60}-minute limit and was stopped.")
     if how == "stall":
@@ -929,7 +937,7 @@ def process(job_id):
         j = load(job_id)
         if j["stage"] in DONE:
             return True
-        if not claim.renew(JOBS, job_id, OWNER, LEASE):  # its lease ran out and another run took the job
+        if LOST.is_set() or not claim.renew(JOBS, job_id, OWNER, LEASE):  # the heartbeat failed or another run took it
             return say(j, "this run lost its claim on the job; stopping this job")
         if not step(j):
             return load(job_id)["stage"] in DONE  # a limit handed it to a person: that isn't a failed run
@@ -1014,6 +1022,10 @@ def main(argv):
         sys.exit(res.returncode)
     res = script("frontier")
     print((res.stdout + res.stderr).strip(), flush=True)
+    stage_of = lambda i: load(i)["stage"] if (JOBS / i / "job.json").exists() else None
+    for row in claim.recover(JOBS, OWNER, stage_of):  # runs that died mid-stage: their jobs resume in that stage
+        print(f"recovery: {row['job']} was left in {row['stage']} by {row['expired_owner']}, whose lease expired; "
+              "this run resumes it", flush=True)
     waiting(only)
     failed, held, touched = set(), set(), []
     while True:
@@ -1044,7 +1056,10 @@ def main(argv):
                     failed.add(int(issue))
                     continue
             touched.append(job_id)
-            if not process(job_id):
+            LOST.clear()
+            with claim.heartbeat(JOBS, job_id, OWNER, LEASE, LOST):
+                moved = process(job_id)
+            if not moved:
                 failed.add(int(issue))
             if load(job_id)["stage"] == "merged":  # the base moved: other open PRs may conflict now
                 waiting(only)
