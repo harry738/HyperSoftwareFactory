@@ -35,10 +35,14 @@
                                                                      append one line to roadmap.runs.jsonl
   factory roadmap <project> view [--table]                           print ROADMAP.md, or with --table the roadmap as one
                                                                      Markdown table for a published snapshot; reads only
+  factory roadmap <project> streak                                   count clean run syncs in a row toward 20; reads only
   factory config history                                             every policy revision: each change to config.json
                                                                      or a project's, recorded by `factory run`
   factory config rollback <rev>                                      write revision <rev>'s content back to its file,
                                                                      recorded as a new revision; history is kept
+  factory grade <project>                                            grade the factory's merges 14 days on: reverted,
+                                                                     hot-fixed or clean, into jobs/grading.jsonl
+                                                                     (factory/bin/grade); report only
   factory evidence verify <job | project/job>                        check a job's evidence-bundle.json: its hash chain
                                                                      and its signature with the factory's evidence key
   factory test-drive [--pace <seconds>]                              one job end to end in a new throwaway home, with
@@ -670,7 +674,7 @@ def main(argv):
         wizard(argv[1], *argv[3:4], *argv[5:6])
     elif argv[:1] == ["check"] and (len(argv) == 2 or argv[2:] == ["--json"]):
         check(argv[1], len(argv) == 3)
-    elif argv[:1] == ["roadmap"] and argv[2:] in (["check"], ["sync"], ["view"], ["view", "--table"]):
+    elif argv[:1] == ["roadmap"] and argv[2:] in (["check"], ["sync"], ["view"], ["view", "--table"], ["streak"]):
         sys.exit(in_project(argv[1], "roadmap", *argv[2:]))
     elif argv == ["config", "history"]:
         for r in proc.policy_revisions(HOME):
@@ -682,6 +686,8 @@ def main(argv):
         except ValueError as e:
             die(str(e))
         print(f"{file} is revision {argv[2]} again ({digest[:12]}), recorded as a new revision")
+    elif argv[:1] == ["grade"] and len(argv) == 2:
+        sys.exit(in_project(argv[1], "grade"))
     elif argv[:2] == ["evidence", "verify"] and len(argv) == 3:
         verify_evidence(argv[2])
     elif argv[:1] == ["test-drive"] and (len(argv) == 1 or (len(argv) == 3 and argv[1] == "--pace"

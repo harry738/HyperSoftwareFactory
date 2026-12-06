@@ -103,6 +103,7 @@ python factory/bin/factory roadmap project-alpha sync    # compute each item's s
 python factory/bin/factory roadmap project-alpha view    # print ROADMAP.md; --table prints the snapshot table; reads only
 python factory/bin/factory config history                # list append-only policy revisions from policy-revisions.jsonl
 python factory/bin/factory config rollback 2             # restore revision 2 to its config.json as a new revision
+python factory/bin/factory grade project-alpha           # grade factory merges 14+ days old: reverted, hot-fixed or clean, into jobs/grading.jsonl; report only (RM-063)
 python factory/bin/factory --version                     # the build identity, e.g. hsf 0.1.0+abc1234 (RM-108); in the image, from HSF_REVISION
 # Process the project's queue when ready:
 python factory/bin/factory run project-alpha
