@@ -18,6 +18,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 - `RM-014`: `factory run` claims each job before it moves it (`factory/bin/claim.py`): an atomic claim file with owner and lease, renewed before each step and released after; a job another run holds is left, and an expired lease is reclaimed with a `claim-reclaimed` row in `events.jsonl`.
 - `RM-005` (container isolation), slices 1 to 10: one run-a-command function, the launcher and agent stages in job containers, a job network with a short allowlist, `setup.sh` and the builder's checks in containers, a clone per job with commits imported as a bundle, the gate in a fresh container, central container limits a project can only tighten, a limited model login, test services from a central list, Docker self-hosting docs and one run per project at a time.
 - `RM-023` (roadmap autopilot RA-1): the roadmap file and `factory roadmap check`, `sync`, rank and `ROADMAP.md`, a sync at the start of every run with a run log, and a published snapshot with a stale-snapshot report.
+- `RM-057`: an opt-in read-only dashboard container (`--profile console`), published on the host's `127.0.0.1` only, with no token and every POST refused (`FACTORY_DASHBOARD_READONLY`).
 - `RM-023`: `factory roadmap <project> streak` counts the clean `run` syncs in a row in `roadmap.runs.jsonl` toward the 20-run dry-run bar and names the line that broke the count; it only reads.
 - `RM-084`: a roadmap view in the dashboard.
 - `RM-086`: the onboarding wizard, `factory setup` and the dashboard's `FIX` button.
