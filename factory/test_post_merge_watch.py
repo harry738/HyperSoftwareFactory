@@ -97,6 +97,8 @@ def test_green_ends_the_watch_and_no_ci_waits():
         _, _, events = setup(tmp)
         out, _, j = watch(tmp, [])
         assert out == "" and j["watch"] == "pending", "no CI is not green"
+        out, _, j = watch(tmp, [{"name": "tests", "status": "completed", "conclusion": "cancelled"}])
+        assert out == "" and j["watch"] == "pending", "cancelled CI never tested the commit, so it is not green"
         out, s, j = watch(tmp, [{"name": "tests", "status": "completed", "conclusion": "success"}])
         assert out == "" and "created" not in s and j["watch"] == "green" and not events.exists()
 

@@ -1539,6 +1539,7 @@ def stop_the_line(failed):
 
 RED_BASE = JOBS / "red-base.json"  # the checks failing on the base's newest commit, while its own CI is red
 RED = {"failure", "timed_out", "error"}  # check run conclusions, and commit status states
+PASSED = {"success", "neutral", "skipped"}  # the only outcomes that prove a commit green
 
 
 def red_recorded():
@@ -1616,8 +1617,9 @@ def cmd_line():
 
 def cmd_watch():
     """RM-062: for each job the factory merged, read the base's CI on its merge commit. Green, once every check has
-    finished, ends the watch; unreadable, empty or unfinished waits for a later run. Red opens a revert PR labelled
-    human-merge, which the factory never merges, and logs a `post-merge-red` row in events.jsonl."""
+    finished with a passing outcome, ends the watch; unreadable, empty, unfinished or cancelled waits for a later run.
+    Red opens a revert PR labelled human-merge, which the factory never merges, and logs a `post-merge-red` row in
+    events.jsonl."""
     for j in all_jobs():
         if j.get("watch") != "pending":
             continue
@@ -1627,8 +1629,8 @@ def cmd_watch():
         if not checks:
             continue
         red = sorted({name for name, _, outcome in checks if outcome in RED})
-        if not red and any(status != "completed" for _, status, _ in checks):
-            continue
+        if not red and any(status != "completed" or outcome not in PASSED for _, status, outcome in checks):
+            continue  # unfinished, or cancelled or never run (unproven): a rerun can still decide it
         j["watch"] = "red" if red else "green"
         if red:
             try:
