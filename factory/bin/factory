@@ -11,6 +11,10 @@
   factory loop <project> --every <seconds>                           run the queue every <seconds> until
                                                                      work/<project>/stop exists
   factory status [<project>]                                         jobs by stage, cost and time
+  factory kaizen <project> [--days N] [--json]                       the Kaizen report (RM-068) for the last N days
+                                                                     (default 7) from events.jsonl and usage.jsonl:
+                                                                     jobs started and merged, lead time, rounds,
+                                                                     escalation, failed stages, cost per merge; reads only
   factory check <project> [--json]                                   the readiness checklist again, from the clone and
                                                                      config folder; clones and writes nothing. --json
                                                                      prints [{"id", "ok", "what", "fix", "change"}],
@@ -68,6 +72,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 import evidence  # factory/bin/evidence.py: the signed evidence bundle, written by job
+import kaizen  # factory/bin/kaizen.py: the weekly Kaizen report (RM-068)
 import proc  # factory/bin/proc.py: the MCP grant check shared with run
 import setup  # factory/bin/setup.py: the onboarding wizard's rows and fixes
 import version  # factory/bin/version.py: factory/VERSION and the build identity
@@ -550,6 +555,20 @@ def demo_loop(tmp, env, demo):
     return code
 
 
+def kaizen_options(args):
+    """[--days N] [--json] in any order, or None: N is 1-366."""
+    opts, args = {"--days": 7, "--json": False}, list(args)
+    while args:
+        a = args.pop(0)
+        if a == "--json" and not opts["--json"]:
+            opts["--json"] = True
+        elif a == "--days" and args and re.fullmatch(r"[0-9]+", args[0]) and 1 <= int(args[0]) <= 366:
+            opts["--days"] = int(args.pop(0))
+        else:
+            return None
+    return opts
+
+
 def main(argv):
     if argv == ["--version"]:
         try:
@@ -588,6 +607,11 @@ def main(argv):
         test_drive(int(argv[2]) if len(argv) == 3 else 0)
     elif argv[:2] == ["test-drive", "--demo"] and (opts := demo_options(argv[2:])):
         test_drive(demo=opts)
+    elif argv[:1] == ["kaizen"] and len(argv) >= 2 and (opts := kaizen_options(argv[2:])) is not None:
+        if argv[1] not in projects():
+            die(f"no project {argv[1]!r} in {HOME / 'projects'}; onboard it first")
+        rep = kaizen.report(HOME / "work" / argv[1] / "jobs", opts["--days"])
+        print(json.dumps(rep, indent=2) if opts["--json"] else kaizen.text(rep))
     elif argv[:1] == ["status"] and len(argv) <= 2:
         for name in argv[1:] or projects():
             print(f"== {name}", flush=True)
