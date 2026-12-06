@@ -35,7 +35,9 @@ to roadmap.runs.jsonl beside it: the time, the origin (`run` with --run, which
 factory/bin/run passes, otherwise `manual`), the outcome (`ok`, `invalid`,
 `halted` or `error`), the count of items by status, the count of unmapped issues
 and of each kind of mismatch (null unless ok), and the reason (null when ok).
-Nothing else writes that file.
+Nothing else writes that file. Once roadmap.json passes check, a sync holds
+roadmap.lock beside it until that line, so a second sync (a run's and the
+dashboard's) waits; it writes each file through a temp file of its own.
 
 view prints ROADMAP.md as the last sync wrote it. view --table prints one
 Markdown table of every item, ready items first, from roadmap.json and the status
@@ -58,6 +60,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import traceback
 from datetime import datetime, timezone
 
@@ -70,6 +73,7 @@ ROADMAP = LAYOUT["config"].parent / "roadmap.json"
 STATUS = LAYOUT["config"].parent / "roadmap.status.json"
 VIEW = LAYOUT["config"].parent / "ROADMAP.md"
 RUNS = LAYOUT["config"].parent / "roadmap.runs.jsonl"
+LOCK = LAYOUT["config"].parent / "roadmap.lock"  # held by a sync from load to its run-log line, across processes
 ORIGIN = None  # "run" or "manual" while a sync runs: only a sync writes the run log
 GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))  # tests point this at a stand-in
 LIMIT = 1000  # ponytail: one list call per kind, so a project with this many issues or PRs cannot be synced
@@ -558,11 +562,15 @@ def stale_snapshot(path, table):
 
 
 def write(path, text):
-    """The whole file at once: through <name>.tmp beside it and one rename."""
-    tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
-    os.replace(tmp, path)
+    """The whole file at once: through a temp file of its own beside it and one rename."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with open(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
 
 
 def sync(doc):
@@ -727,7 +735,10 @@ def main(argv):
         return print(f"ok: {ROADMAP}")
     ORIGIN = "run" if argv == ["sync", "--run"] else "manual"
     try:
-        sync(load())
+        doc = load()  # no roadmap.json: exit here, with no lock file
+        with open(LOCK, "w") as held:  # a run's sync and the dashboard's SYNC are two processes: one at a time
+            proc.lock(held)
+            sync(doc)
     except Exception as e:  # a refused file or a halted read exits through sys.exit, which is not caught here
         print(f"roadmap: unexpected error: {type(e).__name__}: {e}", file=sys.stderr)
         traceback.print_exc()
