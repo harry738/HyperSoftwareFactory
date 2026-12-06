@@ -218,7 +218,7 @@ Status values: `planned`, `proposed`, `in progress`, `blocked`, `implemented`, `
 | RM-074 | F9 | P2 | **Quota-aware & grade-based model router** (pulled into Phase 2 for flat-rate subscription quota preservation across `claude`/`codex`/`gemini`) | Planned | — |
 | RM-075 | F10 | P3 | Kanban job view on the dashboard (stage columns, cost/duration badges, event detail) | In progress | stand-in tested (browser) |
 | RM-076 | F11 | P5 | Plugin / thin-client distribution for one-line install over container engine | Planned | — |
-| RM-077 | — | P1/P2 | Complexity check, secret scan and dependency audit examples in template `checks.sh` | Implemented | tested (`factory/test_checks_template.py`: commented gitleaks, osv-scanner and lizard examples; template still fails by default and parses with `bash -n`) |
+| RM-077 | — | P1/P2 | Complexity check, secret scan and dependency audit examples in template `checks.sh` | Implemented | tested (`factory/test_checks_template.py`: commented gitleaks, osv-scanner and lizard examples; template still fails by default and parses with `bash -n`, using `proc.bash()` so it runs outside Git Bash on Windows) |
 | RM-078 | — | P1 | Verify model prices in `factory/config.json` against published price lists | Unscheduled | — |
 | RM-079 | — | P2 | Script-checkable rule detecting narrowed acceptance criteria | Implemented | stand-in tested |
 | RM-080 | — | P1 | CI parity: spec-writer checks environment pins; builder is informed where CI differs | Unscheduled | — |
