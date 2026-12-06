@@ -1675,6 +1675,9 @@ def cmd_feedback(job, text, who=None, keep_budget=False):
     if job.get("stopped_in") in {"intake", "spec"}:
         die(f"{job['id']} was stopped before it was built; use `job retry`")
     d = job_dir(job["id"])
+    # RM-070: run refuses to write holdouts.sh after round 1, so a new round without one could only stop again
+    if proc.holdouts_on(CONFIG) and not (d / "holdouts.sh").exists():
+        die(f"{job['id']} has no holdouts.sh and holdouts are on; use `job retry` to run the holdout stage again")
     k = len(list(d.glob("feedback-*.md"))) + 1
     (d / f"feedback-{k}.md").write_text(f"# Feedback {k}\n\nFrom {who or '@' + operator()} after the job stopped for a person.\n\n{text.strip()}\n")
     limit = job["round_limit"]
