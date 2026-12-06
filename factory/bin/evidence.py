@@ -4,6 +4,8 @@ A job's evidence-bundle.json is {"version", "entries", "digest", "signature"}. E
 "kind" and "prev": the sha256 of the entry before it (64 zeros for the first). An entry's hash is the sha256 of its
 canonical JSON (sorted keys, no spaces, UTF-8), prev included. The digest is the hash of the last entry, so it
 covers the whole chain, and the signature is HMAC-SHA256 of the digest with the factory's evidence key.
+Version 2 (RM-011) adds one "criteria" entry: a "map" from each AC-n id to its criterion and each reviewer's verdict
+and cited proof, so the bundle shows every criterion with its proof. Version 1 bundles no longer verify.
 
 The key is $FACTORY_HOME/evidence.key, made on first use, readable by its owner only. It is outside
 $FACTORY_HOME/work, the only part of the home that job containers mount, so with runner=docker no agent can sign a
@@ -20,7 +22,7 @@ from pathlib import Path
 
 KEY = "evidence.key"
 BUNDLE = "evidence-bundle.json"
-VERSION = 1
+VERSION = 2
 START = "0" * 64
 
 
@@ -75,6 +77,8 @@ def verify(home, bundle):
     entries = bundle.get("entries")
     if not isinstance(entries, list) or not entries or not all(isinstance(e, dict) for e in entries):
         return "the bundle has no entries"
+    if [isinstance(e.get("map"), dict) for e in entries if e.get("kind") == "criteria"] != [True]:
+        return "the bundle needs one criteria entry mapping each AC id to its proof"
     prev = START
     for i, e in enumerate(entries):
         if e.get("prev") != prev:
