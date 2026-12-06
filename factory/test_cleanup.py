@@ -105,6 +105,24 @@ def test_a_link_out_of_the_area_is_refused_and_not_followed():
     assert [r["result"] for r in events(jobs)] == ["refused", "refused"], events(jobs)
 
 
+def test_a_dotdot_after_a_link_is_refused_and_nothing_outside_is_deleted():
+    """worktrees/hop -> outside/child: worktrees/hop/../victim checks as worktrees/victim but deletes outside/victim."""
+    jobs, area = area_for("dotdot")
+    outside = TMP / "dotdot-outside"
+    (outside / "child").mkdir(parents=True)
+    victim = copy(outside / "victim")
+    hop = area / "hop"
+    try:
+        os.symlink(outside / "child", hop, target_is_directory=True)
+    except OSError:  # Windows without the symlink right: a junction, which needs none
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(hop), str(outside / "child")], capture_output=True, check=True)
+    (area / "victim").mkdir()  # so the folded path exists too
+    add_job(jobs, "008-dotdot", "merged", f"{hop}{os.sep}..{os.sep}victim")
+    assert cleanup.sweep(jobs, area) == []
+    assert (victim / "src" / "a.txt").exists(), "the folder outside the area is untouched"
+    assert [r["why"] for r in events(jobs)] == ["a '..' in the path"], events(jobs)
+
+
 def test_a_failed_delete_is_logged_and_never_raises():
     jobs, area = area_for("failed")
     wt = copy(area / "008-held")
