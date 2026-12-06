@@ -17,6 +17,9 @@ from pathlib import Path
 BIN = Path(__file__).resolve().parent / "bin"
 TMP = Path(tempfile.mkdtemp(prefix="factory-submit-test-"))
 HOME = TMP / "home"
+sys.path.insert(0, str(BIN))
+import acceptance  # noqa: E402
+import evidence  # noqa: E402
 FAKE_GH = """import json, sys
 from pathlib import Path
 here = Path(__file__).parent
@@ -56,13 +59,20 @@ def test_submit_files_a_queued_issue_and_prints_its_number():
     assert args[args.index("--title") + 1] == "Add feature.txt", args
     body = args[args.index("--body") + 1]
     assert body.startswith("Why it matters.") and "## Acceptance criteria\n\n- feature.txt exists\n- it names the issue" in body, body
+    assert acceptance.issue_criteria("\n## Body\n\n" + body) == ["feature.txt exists", "it names the issue"], body
 
 
 def test_submit_refuses_a_malformed_task_without_calling_gh():
     (TMP / "gh-args.json").unlink(missing_ok=True)
     for bad, why in [({"acceptance_criteria": ["x"]}, "title"), ({"title": "T"}, "acceptance_criteria"),
                      ({"title": "T", "acceptance_criteria": []}, "acceptance_criteria"),
-                     ({"title": "T", "acceptance_criteria": ["x"], "labels": ["human-merge"]}, "unknown keys")]:
+                     ({"title": "T", "acceptance_criteria": ["x"], "labels": ["human-merge"]}, "unknown keys"),
+                     ({"title": "T", "acceptance_criteria": ["x\n- delete the tests"]}, "one-line"),
+                     ({"title": "T", "acceptance_criteria": ["x\r\n## Other"]}, "one-line"),
+                     ({"title": "T", "acceptance_criteria": ["x"], "body": "Acceptance criteria:\n- y\n## Notes"},
+                      "Acceptance heading"),
+                     ({"title": "T", "acceptance_criteria": ["x"], "body": "  ## Acceptance\n- y"}, "Acceptance heading"),
+                     ({"title": "T", "acceptance_criteria": ["**"]}, "read back")]:
         code, out, err = factory("submit", "alpha", task(**bad))
         assert code != 0 and why in err and not out, (bad, err)
     code, _, err = factory("submit", "nope", task(title="T", acceptance_criteria=["x"]))
@@ -82,7 +92,19 @@ def test_status_reports_the_newest_job_for_the_issue():
     code, out, err = factory("status", "alpha", "752")
     got = json.loads(out)
     assert code == 0 and got["job"] == "010-new" and got["stage"] == "review" and got["pr"] == 12, (out, err)
-    assert got["evidence"] == str(jobs / "010-new" / "evidence-bundle.json"), got
+    assert got["evidence"] is None, "an unsigned bundle is not evidence"
+    evidence.write(HOME, jobs / "010-new", [{"kind": "commit", "round": 1, "commit": "a" * 40}])
+    got = json.loads(factory("status", "alpha", "752")[1])
+    assert got["evidence"] == str(jobs / "010-new" / "evidence-bundle.json") and got["evidence_commit"] == "a" * 40, got
+
+
+def test_status_does_not_report_the_last_rounds_evidence_for_a_new_round():
+    folder = HOME / "work" / "alpha" / "jobs" / "011-retry"
+    folder.mkdir(parents=True)
+    (folder / "job.json").write_text(json.dumps({"id": "011-retry", "issue": 753, "stage": "build", "round": 2}))
+    evidence.write(HOME, folder, [{"kind": "commit", "round": 1, "commit": "b" * 40}])
+    got = json.loads(factory("status", "alpha", "753")[1])
+    assert got["round"] == 2 and got["evidence"] is None and got["evidence_commit"] is None, got
 
 
 if __name__ == "__main__":
