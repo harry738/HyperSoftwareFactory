@@ -17,12 +17,15 @@ BIN = Path(__file__).resolve().parent / "bin"
 TMP = Path(tempfile.mkdtemp(prefix="factory-evidence-test-"))
 HOME = TMP / "factory-home"
 sys.path.insert(0, str(BIN))
+import acceptance  # noqa: E402
 import evidence  # noqa: E402
 
 ENTRIES = [{"kind": "commit", "job": "001-x", "commit": "a" * 40},
            {"kind": "spec", "acceptance_criteria": "1. feature.txt exists"},
            {"kind": "gate", "round": 1, "result": "PASS", "commit": "a" * 40},
            {"kind": "review", "reviewer": "code", "verdict": "PASS", "commit": "a" * 40},
+           {"kind": "criteria", "map": {"AC-1": {"criterion": "feature.txt exists",
+                                                 "reviews": {"code": {"verdict": "PASS", "proof": "feature.txt:1"}}}}},
            {"kind": "usage", "row": {"agent": "builder", "cost_usd": 0.01, "class": "ok", "policy_id": "b" * 12 + "." + "c" * 12}},
            {"kind": "policy", "policy_id": "b" * 12 + "." + "c" * 12, "revisions": [1, 2]}]
 
@@ -56,14 +59,14 @@ def test_a_sealed_bundle_chains_each_entry_to_the_one_before_and_verifies():
     digest = evidence.write(HOME, d, ENTRIES)
     bundle = json.loads((d / evidence.BUNDLE).read_text(encoding="utf-8"))
     entries = bundle["entries"]
-    assert bundle["version"] == 1 and bundle["digest"] == digest == evidence.entry_hash(entries[-1]), bundle
+    assert bundle["version"] == 2 and bundle["digest"] == digest == evidence.entry_hash(entries[-1]), bundle
     assert entries[0]["prev"] == "0" * 64, entries[0]
     for before, entry in zip(entries, entries[1:]):
         assert entry["prev"] == evidence.entry_hash(before), entry
     assert [{k: v for k, v in e.items() if k != "prev"} for e in entries] == ENTRIES
     assert evidence.verify(HOME, bundle) is None
     code, out = factory("evidence", "verify", "001-x")
-    assert code == 0 and digest in out and "a" * 40 in out and "6 entries" in out, out
+    assert code == 0 and digest in out and "a" * 40 in out and "7 entries" in out, out
 
 
 def test_verify_finds_an_edit_a_broken_link_a_wrong_digest_or_signature_and_a_missing_key():
@@ -77,11 +80,13 @@ def test_verify_finds_an_edit_a_broken_link_a_wrong_digest_or_signature_and_a_mi
         return evidence.verify(HOME, b)
 
     assert "entry 3" in tampered(lambda b: b["entries"][2].update(result="FAIL")), "an edited entry breaks the next link"
-    assert "entry 6" in tampered(lambda b: b["entries"][5].update(revisions=[9])), "an edited last entry breaks the digest"
+    assert "entry 7" in tampered(lambda b: b["entries"][6].update(revisions=[9])), "an edited last entry breaks the digest"
+    assert "entry 5" in tampered(lambda b: b["entries"][4]["map"]["AC-1"]["reviews"]["code"].update(verdict="FAIL"))
+    assert "criteria" in tampered(lambda b: b["entries"].pop(4)), "a version 2 bundle must map criteria to proof"
     assert tampered(lambda b: b["entries"].pop(3)), "a removed entry breaks the chain"
     assert "digest" in tampered(lambda b: b.update(digest="f" * 64))
     assert "signature" in tampered(lambda b: b.update(signature="0" * 64))
-    assert "version" in tampered(lambda b: b.update(version=2))
+    assert "version" in tampered(lambda b: b.update(version=1)), "a version 1 bundle has no criteria map"
     # Re-chained and re-hashed by someone without the key: only the signature gives it away.
     forged = json.loads(json.dumps(good))
     forged["entries"][2]["result"] = "FAIL"
@@ -104,6 +109,16 @@ def test_verify_finds_an_edit_a_broken_link_a_wrong_digest_or_signature_and_a_mi
     code, out = factory("evidence", "verify", "other/002-y")
     assert code == 1 and "no evidence key" in out, out
     assert not (HOME / evidence.KEY).exists(), "verify must never make a key"
+
+
+def test_the_criteria_map_gives_every_ac_id_each_reviewers_verdict_and_cited_proof():
+    spec = "## Acceptance criteria\n1. AC-1: feature.txt exists. Check: cat it\n2. AC-2: it says hi\n"
+    code = "VERDICT: CHANGES\n\n## Acceptance\n- AC-1: PASS feature.txt:1\n- AC-2: FAIL no test reads it\n"
+    assert acceptance.trace(spec, {"code": code, "security": "VERDICT: PASS\n"}) == {
+        "AC-1": {"criterion": "feature.txt exists. check: cat it",
+                 "reviews": {"code": {"verdict": "PASS", "proof": "feature.txt:1"}}},
+        "AC-2": {"criterion": "it says hi", "reviews": {"code": {"verdict": "FAIL", "proof": "no test reads it"}}}}
+    assert acceptance.trace(spec, {})["AC-2"]["reviews"] == {}, "a criterion no review judged is still listed"
 
 
 if __name__ == "__main__":

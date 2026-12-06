@@ -4,7 +4,9 @@
 Usage: policy
 
 Reads `pr.rules` from config.json: an ordered list where the first rule whose
-`if` holds wins. Prints one line per open PR, naming the rule or saying none
+`if` holds wins. An `if` of `ci` matches the PR's CI state (failing, pending,
+passing or none, from its statusCheckRollup); a PR whose state is unreadable
+stops at the first `ci` rule and matches none, later rules unchecked. Prints one line per open PR, naming the rule or saying none
 matched (which means notify). A `label` rule adds its label when the PR lacks
 it. `rerun` re-runs a PR's failed GitHub Actions runs once per pushed commit,
 and `round` sends a waiting job's PR back to the builder once per pushed
@@ -111,6 +113,29 @@ def rerun(n, k, p, reruns):
     return "; ".join(said)
 
 
+FAILED = {"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}  # check run conclusions
+PASSED = {"SUCCESS", "NEUTRAL", "SKIPPED"}
+
+
+def ci_state(rollup):
+    """The PR's CI as one of proc.PR_CI_STATES, from its statusCheckRollup, or None when that can't be read, so the
+    PR stops at its first `ci` rule and no rule matches (fails closed). An unknown status or conclusion counts as pending, never as passing."""
+    if not (isinstance(rollup, list) and all(isinstance(c, dict) for c in rollup)):
+        return None
+    failing = pending = False
+    for c in rollup:
+        if c.get("__typename") == "CheckRun":
+            done = c.get("status") == "COMPLETED"
+            failing |= done and c.get("conclusion") in FAILED
+            pending |= not done or c.get("conclusion") not in FAILED | PASSED
+        elif c.get("__typename") == "StatusContext":
+            failing |= c.get("state") in ("FAILURE", "ERROR")
+            pending |= c.get("state") not in ("FAILURE", "ERROR", "SUCCESS")  # PENDING, EXPECTED
+        else:
+            return None
+    return "failing" if failing else "pending" if pending else "passing" if rollup else "none"
+
+
 def main(argv):
     if argv:
         sys.exit(__doc__.strip())
@@ -122,7 +147,7 @@ def main(argv):
         sys.exit(2)
     rules = (pr or {}).get("rules", [])
     res = gh("pr", "list", "--state", "open", "--limit", "500",
-             "--json", "number,headRefName,headRefOid,isDraft,isCrossRepository,labels,author")
+             "--json", "number,headRefName,headRefOid,isDraft,isCrossRepository,labels,author,statusCheckRollup")
     if res.returncode != 0:
         print(f"policy: could not list open PRs: {res.stderr.strip()}")
         return  # the stops recorded so far stay
@@ -131,11 +156,18 @@ def main(argv):
     for p in prs:
         n = p["number"]
         # A fork can name its branch factory/<job-id>: only a same-repo branch of a real job counts.
-        facts = {"draft": p["isDraft"], "factory": not p["isCrossRepository"] and p["headRefName"] in branches}
-        match = next(((k, r) for k, r in enumerate(rules, 1)
-                      if all(facts[key] == value for key, value in r.get("if", {}).items())), None)
+        facts = {"draft": p["isDraft"], "factory": not p["isCrossRepository"] and p["headRefName"] in branches,
+                 "ci": ci_state(p.get("statusCheckRollup"))}
+        match = why = None
+        for k, r in enumerate(rules, 1):
+            if "ci" in r.get("if", {}) and facts["ci"] is None:
+                why = ": CI state unreadable"  # fails closed: stop here, never fall through to a later rule
+                break
+            if all(facts[key] == value for key, value in r.get("if", {}).items()):
+                match = k, r
+                break
         if match is None:
-            print(f"policy: PR #{n} no rule matched (notify)")
+            print(f"policy: PR #{n} no rule matched (notify){why or ''}")
             continue
         k, rule = match
         then = rule["then"]

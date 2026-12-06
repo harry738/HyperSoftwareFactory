@@ -76,7 +76,7 @@ CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")  # feedback is text: n
 WAITING = {"merged", "rejected", "needs-info", "needs-human"}  # as factory/bin/job: `job stop` refuses these
 check_cache = {}  # project -> (fetched at, rows or {"error": ...})
 check_locks = {}  # project -> Lock: one factory check at a time, so requests during a slow one wait for it
-sync_locks = {}  # project -> Lock: one roadmap sync at a time; its writers share a fixed .tmp file per output
+sync_locks = {}  # project -> Lock: refuses a second SYNC at once; roadmap.lock makes any other sync wait
 SECRET = re.compile(r"token|secret|password|passwd|api[_-]?key|authorization|credential|private[_-]?key|auth[_-]?config", re.I)
 HIDDEN = "[hidden]"
 

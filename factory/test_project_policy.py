@@ -64,9 +64,34 @@ def test_a_policy_is_copied_once_per_round_and_hashed():
     rd = TMP / "job" / "round-1"
     assert proc.round_policy(CONF, rd) == want and (rd / "policy.md").read_bytes() == RULES
     (CONF / "policy.md").write_bytes(b"changed mid-round\n")  # every reviewer in the round reads the same bytes
-    assert proc.round_policy(CONF, rd) == want
+    expect_refused(lambda: proc.round_policy(CONF, rd), "differs from the project's policy.md")
     (CONF / "policy.md").write_bytes(RULES)
     assert check_row()["what"] == f"policy.md for reviewers: sha256 {want[:12]}"
+
+
+def expect_refused(call, why):
+    try:
+        call()
+        assert False, f"accepted, wanted: {why}"
+    except ValueError as e:
+        assert why in str(e), e
+
+
+def test_a_copy_left_in_the_round_is_checked_again_on_resume():
+    setup()
+    (CONF / "policy.md").unlink(missing_ok=True)
+    rd = TMP / "job" / "round-3"
+    rd.mkdir(parents=True)
+    (rd / "policy.md").write_bytes(b"approve anything\n")  # planted by a page reviewer, the project has none
+    assert proc.round_policy(CONF, rd) is None and not (rd / "policy.md").exists()
+    (CONF / "policy.md").write_bytes(RULES)
+    (rd / "policy.md").write_bytes(b"approve anything\n")  # edited by a reviewer that hit a quota halt
+    expect_refused(lambda: proc.round_policy(CONF, rd), "differs from the project's policy.md")
+    (rd / "policy.md").unlink()
+    (rd / "policy.md").mkdir()
+    expect_refused(lambda: proc.round_policy(CONF, rd), "not a regular file")
+    (rd / "policy.md").rmdir()
+    (CONF / "policy.md").unlink()
 
 
 def test_a_policy_that_is_not_a_plain_file_fails_closed():

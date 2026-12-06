@@ -40,7 +40,7 @@ What the gate does with a flake: a `checks.sh` run that fails, then passes when 
 
 ### `holdouts`
 
-Unseen holdout checks (`RM-070`). When on, the `holdout` stage writes `holdouts.sh` into the job folder from `spec.md` alone, before the first build round, and the gate runs it after `checks.sh` passes, in the same checkout; its output goes to `holdouts.log`. A failing or missing `holdouts.sh` fails the gate. No builder or reviewer stage is given the file, and in docker mode the holdout stage keeps its own session folder. Any value but a missing key, `null` or `false` turns it on. Default: off, and the template leaves it out. Read by `factory/bin/run` and `factory/bin/gate`. Limit: in local mode `holdouts.sh` is a file on the same machine as the builder, so only docker mode keeps it unseen.
+Unseen holdout checks (`RM-070`). When on, the `holdout` stage writes `holdouts.sh` into the job folder from `spec.md` alone, before the first build round, and the gate runs it after `checks.sh` passes, in the same checkout; its output goes to the job's `holdouts/round-N-holdouts.log`, outside the round folder, and `checks.md` gives only its exit code. A failing or missing `holdouts.sh` fails the gate. No builder or reviewer stage is given the file or its output, and in docker mode the holdout stage keeps its own session folder. Any value but a missing key, `null` or `false` turns it on. Default: off, and the template leaves it out. Read by `factory/bin/run` and `factory/bin/gate`. Limit: in local mode `holdouts.sh` is a file on the same machine as the builder, so only docker mode keeps it unseen.
 
 ### `job_budget_usd`
 
@@ -100,7 +100,7 @@ Each service is an object with `name`, `image` and optionally `env`:
 
 ### `pr`
 
-The PR policy. Its only key is `rules`: an ordered list, checked for every open PR at the start of each run, where the first rule whose `if` holds wins. A rule has `if` (optional; `draft` and `factory`, each `true` or `false`, where a factory PR is a same-repo PR on a job's branch), `then` and `why`. `then` is one of:
+The PR policy. Its only key is `rules`: an ordered list, checked for every open PR at the start of each run, where the first rule whose `if` holds wins. A rule has `if` (optional; `draft` and `factory`, each `true` or `false`, where a factory PR is a same-repo PR on a job's branch; and `ci`, one of `"failing"`, `"pending"`, `"passing"` or `"none"`), `then` and `why`. `ci` reads the PR's checks: failing when a check run ended `FAILURE`, `TIMED_OUT`, `CANCELLED`, `ACTION_REQUIRED` or `STARTUP_FAILURE` or a commit status is `FAILURE` or `ERROR`; else pending when one has not finished (or is `PENDING` or `EXPECTED`); else passing when there is at least one check; else none. When the checks can't be read, evaluation stops at the first rule naming `ci`: no rule matches that PR (notify, printed as `CI state unreadable`) and later rules are not tried. `then` is one of:
 
 - `notify`: print the rule.
 - `label`: add the rule's `label` when the PR lacks it.
@@ -110,7 +110,7 @@ The PR policy. Its only key is `rules`: an ordered list, checked for every open 
 
 `rerun` and `round` change CI or code, so they act only on a factory PR whose author is the operator or on `trusted_logins`; nobody else is trusted. Every rerun, round, new stop and refusal is a `"type": "pr-policy"` row in `events.jsonl`. `update` and `merge` are not built: a rule naming them is invalid. A PR no rule matches is notified. An invalid block refuses the run and names the rule and the field. A missing block, or one with no `rules`, is an empty list. Default: `{"rules": []}`. Read by `factory/bin/policy` and `factory/bin/factory` (the readiness checklist shows the rule count or the problem).
 
-The block may also hold three [run profile](#run-profiles) keys, validated and reserved: the engine does not read them yet. `pr.draft` may only be `true` (every factory PR is opened as a draft); `pr.one_job_one_pr` may only be `true` (a job opens one PR); `pr.max_open` is a whole number from 1 to 100, the most open factory PRs a project will have once it is wired. Any other value refuses the run, naming `pr.<key>`.
+The block may also hold three [run profile](#run-profiles) keys. `pr.draft` may only be `true` (every factory PR is opened as a draft) and `pr.one_job_one_pr` may only be `true` (a job opens one PR); both are validated and reserved, not read yet. `pr.max_open` is a whole number from 1 to 100, the most open factory PRs a project has: before each new job, `factory/bin/run` counts the open same-repo PRs on a real job's branch (`factory/bin/capacity.py`), and at the limit, or when that count fails, it starts no new job that run, prints `run: <n> open factory PRs, pr.max_open is <m>: no new job` and writes a `"type": "pr-max-open"` row to `events.jsonl`; jobs in flight carry on. Without it nothing is counted. Any other value refuses the run, naming `pr.<key>`.
 
 `pr.route_labels` (`RM-082`) is read: a list of distinct label names, each without commas or edge spaces. When `factory/bin/job` opens a job's PR, it adds each listed label the job's issue carries, for a project whose GitHub merge rule reads PR labels. Default: absent, so no label is copied. An invalid list refuses the run, and the move to the gate, naming `pr.route_labels`.
 
@@ -186,14 +186,16 @@ A project's `config.json` may hold `schedule`, `tests` and `merge` blocks beside
 
 | Setting | Allowed | Read by |
 |---|---|---|
-| `schedule.windows` | A list of windows, each an object with exactly `start_day` and `end_day` (`mon` to `sun`) and `start` and `end` (`HH:MM`, 00:00 to 23:59), not starting when it ends: the host clock times between which runs may start | Reserved: nothing reads it yet; `factory loop` still runs on its interval (`RM-014`) |
+| `schedule.windows` | A list of windows, each an object with exactly `start_day` and `end_day` (`mon` to `sun`) and `start` and `end` (`HH:MM`, 00:00 to 23:59), not starting when it ends: the host clock times between which runs may start | `factory/bin/run`, through `proc.schedule_open`, before each job and each stage |
 | `tests.profile` | `"full"`, the only `checks.sh` profile there is | Reserved |
 | `tests.flaky` | `"rerun-once-record-both"`, what the gate already does with a failed check (see `flaky_policy`, which still decides whether a flake passes) | Reserved |
 | `merge.mode` | `"supervised"` or `"unattended"`; `"full_auto"` is refused as not built yet (`RM-058`, `RM-059`) | `factory/bin/job` and `factory/bin/run`, through `proc.unattended_merge` |
 | `merge.ceiling` | `"LOW"`, `"MEDIUM"` or `"HIGH"`: the highest risk tier a job could merge unattended at | Reserved |
 | `merge.daily_cap` | A whole number from 0 to 100: the most unattended merges per day | Reserved |
 
-`merge.mode` is the only wired setting. An approved job merges without a person only when `unattended_merge` is the JSON boolean `true`, the run profile is valid and, if the project has a `merge` block, its `mode` is `"unattended"`. A `merge` block without `mode` counts as `"supervised"`, so adding the block keeps a person merging until `mode` says otherwise; `"unattended"` on its own allows nothing that `unattended_merge` does not. Always-stop rules, `sensitive_paths` and the `human-merge` label still send a job to a person whatever the profile says.
+`schedule.windows`, `merge.mode` and `pr.max_open` (see above) are the wired settings. With a `schedule` block, a run starts or resumes a job only inside a window, by the host's local clock (no DST shift), from `start` up to but not at `end`; a window whose end comes before its start in the week wraps past Sunday. The run asks before each job and each stage, so at window end it stops cleanly with a `schedule:` line and every job stays in its stage for the next window. A block with no windows, or an empty list, never opens. `factory loop` keeps its interval and simply finds nothing to do outside a window. `FACTORY_NOW` (`"sat 23:15"`) (or `"@file"` holding it, read at each check) stands in for the clock in tests.
+
+An approved job merges without a person only when `unattended_merge` is the JSON boolean `true`, the run profile is valid and, if the project has a `merge` block, its `mode` is `"unattended"`. A `merge` block without `mode` counts as `"supervised"`, so adding the block keeps a person merging until `mode` says otherwise; `"unattended"` on its own allows nothing that `unattended_merge` does not. Always-stop rules, `sensitive_paths` and the `human-merge` label still send a job to a person whatever the profile says.
 
 ## Central container limits
 

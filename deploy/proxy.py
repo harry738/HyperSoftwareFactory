@@ -2,7 +2,8 @@
 
   PROXY_MODE=connect (default, port 3128): an HTTPS (CONNECT, port 443) proxy
   for listed hosts. Rules are one host per line in $ALLOW_DIR/*.txt;
-  ".example.com" matches its subdomains. The files are read on every request,
+  ".example.com" matches its subdomains; any other form (`*`, an IP, a port, a
+  scheme, a path, ".com") is skipped with a SKIPPED line. The files are read on every request,
   so a change needs no restart. $ALLOW_LIST picks the list:
 
     control   base.txt and control.txt (the model service and GitHub)
@@ -16,6 +17,8 @@
   injects Authorization: Bearer $CLAUDE_CODE_OAUTH_TOKEN, and forwards over TLS
   to $MODEL_UPSTREAM_HOST (default api.anthropic.com) after refusing private,
   loopback and link-local addresses. Job containers never hold the real token.
+  A request body above $MODEL_MAX_BODY bytes (default 32 MiB; a value that is not a positive integer falls back to
+  the default, with one message) is refused with 413, and more than 100 header lines with 431.
   From each response's anthropic-ratelimit- headers (only those: never the body, never a request header) it
   writes the subscription's 5-hour and 7-day window readings to $QUOTA_FILE, which `run` reads before each stage.
 """
@@ -41,6 +44,20 @@ MODEL_HOST = os.environ.get("MODEL_UPSTREAM_HOST", "api.anthropic.com")
 MODEL_UPSTREAM_PORT = int(os.environ.get("MODEL_UPSTREAM_PORT", "443"))
 MODEL_UPSTREAM_TLS = os.environ.get("MODEL_UPSTREAM_TLS", "1") != "0"
 MODEL_ALLOW_PRIVATE = os.environ.get("MODEL_ALLOW_PRIVATE", "0") == "1"
+DEFAULT_MAX_BODY = 32 * 1024 * 1024
+MAX_HEADER_LINES = 100
+
+
+def body_cap(raw):
+    """MODEL_MAX_BODY as a positive int; anything else falls back to the default, said once at startup."""
+    if raw is not None and raw.strip().isdigit() and int(raw) > 0:
+        return int(raw)
+    if raw is not None:
+        print(f"BAD MODEL_MAX_BODY {raw[:40]!r}: using {DEFAULT_MAX_BODY}", flush=True)
+    return DEFAULT_MAX_BODY
+
+
+MODEL_MAX_BODY = body_cap(os.environ.get("MODEL_MAX_BODY"))  # never raised by a request header
 MODEL_TOKEN = None  # tests may override; production reads CLAUDE_CODE_OAUTH_TOKEN from the environment
 MODEL_PATHS = frozenset({"/v1/messages", "/v1/messages/count_tokens"})
 HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
@@ -61,6 +78,19 @@ def files(which):
     return [ALLOW / "base.txt", *projects]
 
 
+SKIPPED = set()  # (file, rule) pairs already reported, so a bad rule is printed once, not on every request
+
+
+def rule_ok(rule):
+    """Why a rule is refused, or None: a host name, or ".name.tld" for its subdomains. No `*`, IP, port, scheme or path."""
+    name = rule[1:] if rule.startswith(".") else rule
+    if not HOST.fullmatch(name):
+        return "suffix needs two labels" if rule.startswith(".") and name.count(".") == 0 else "not a host name"
+    if name.rsplit(".", 1)[1].isdigit():
+        return "IP address"
+    return None
+
+
 def allowed(host, which=None):
     for f in files(LIST if which is None else which):
         try:
@@ -70,6 +100,11 @@ def allowed(host, which=None):
             continue
         for line in lines:
             rule = line.split("#", 1)[0].strip().lower()
+            if rule and (why := rule_ok(rule)):
+                if (f.name, rule) not in SKIPPED:
+                    SKIPPED.add((f.name, rule))
+                    print(f"SKIPPED {f.name}: {rule[:100]}: {why}", flush=True)
+                continue
             if rule and (host == rule or (rule.startswith(".") and host.endswith(rule))):
                 return True
     return False
@@ -164,7 +199,12 @@ async def forward_length(reader, upstream, length):
         remaining -= len(data)
 
 
-async def forward_chunked(reader, upstream):
+class BodyTooLarge(ValueError):
+    pass
+
+
+async def forward_chunked(reader, upstream, limit):
+    total = 0
     while True:
         line = await asyncio.wait_for(reader.readline(), 300)
         if not line.endswith(b"\r\n"):
@@ -173,6 +213,9 @@ async def forward_chunked(reader, upstream):
         if not re.fullmatch(rb"[0-9A-Fa-f]+", size_hex):
             raise ValueError("bad chunk size")
         size = int(size_hex, 16)
+        total += len(line) + (size + 2 if size else 0)  # wire bytes: size line, extensions, data and CRLF
+        if total > limit:
+            raise BodyTooLarge("chunked body over MODEL_MAX_BODY")
         upstream.write(line)
         await upstream.drain()
         if size == 0:
@@ -180,6 +223,9 @@ async def forward_chunked(reader, upstream):
                 trailer = await asyncio.wait_for(reader.readline(), 60)
                 if not trailer:
                     raise EOFError("truncated chunk trailer")
+                total += len(trailer)
+                if total > limit:
+                    raise BodyTooLarge("chunked trailer over MODEL_MAX_BODY")
                 upstream.write(trailer)
                 await upstream.drain()
                 if trailer == b"\r\n":
@@ -247,9 +293,11 @@ def record_quota(header_lines, status=None):
         print(f"FAIL_QUOTA {e}", flush=True)
 
 
-async def forward_response(up_reader, writer):
+async def forward_response(up_reader, writer, relayed=None):
     """Forward response status, headers (forcing Connection: close), and stream body byte-for-byte."""
     head = await asyncio.wait_for(up_reader.readuntil(b"\r\n\r\n"), 300)
+    if relayed is not None:
+        relayed.append(True)
     lines = head[:-4].split(b"\r\n")
     parts = lines[0].split(b" ", 2)
     status = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
@@ -293,12 +341,15 @@ async def handle(reader, writer):
 
 async def handle_model(reader, writer):
     upstream = None
+    relayed = []
     try:
         head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 30)
         lines = head[:-4].split(b"\r\n")
         parts = lines[0].decode("ascii").split(" ")
         if len(parts) != 3 or parts[2] not in ("HTTP/1.1", "HTTP/1.0"):
             return refuse(writer, "400 Bad Request")
+        if len(lines) - 1 > MAX_HEADER_LINES:
+            return refuse(writer, "431 Request Header Fields Too Large")
         method, target, _ = parts
         if method != "POST" or not model_path_allowed(target):
             print(f"DENY_MODEL {method[:20]!r} {target[:200]!r}", flush=True)
@@ -307,6 +358,9 @@ async def handle_model(reader, writer):
             headers, content_length, chunked, expect_continue = parse_model_headers(lines[1:])
         except ValueError:
             return refuse(writer, "400 Bad Request")
+        if content_length is not None and content_length > MODEL_MAX_BODY:
+            print(f"DENY_MODEL body {content_length} over {MODEL_MAX_BODY}", flush=True)
+            return refuse(writer, "413 Content Too Large")
         token = (MODEL_TOKEN if MODEL_TOKEN is not None else os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")).strip()
         if not token:
             print("FAIL_MODEL missing CLAUDE_CODE_OAUTH_TOKEN", flush=True)
@@ -332,12 +386,12 @@ async def handle_model(reader, writer):
         await upstream.drain()
         async def send_body():
             if chunked:
-                await forward_chunked(reader, upstream)
+                await forward_chunked(reader, upstream, MODEL_MAX_BODY)
             elif content_length:
                 await forward_length(reader, upstream, content_length)
 
         upload = asyncio.create_task(send_body())
-        response = asyncio.create_task(forward_response(up_reader, writer))
+        response = asyncio.create_task(forward_response(up_reader, writer, relayed))
         try:
             done, _ = await asyncio.wait({upload, response}, return_when=asyncio.FIRST_COMPLETED)
             if response in done:
@@ -367,6 +421,11 @@ async def handle_model(reader, writer):
             for task in (upload, response):
                 if not task.done():
                     task.cancel()
+    except BodyTooLarge:
+        upstream.close()  # abort, so upstream never sees a complete request
+        print(f"DENY_MODEL chunked body over {MODEL_MAX_BODY}", flush=True)
+        if not relayed:
+            refuse(writer, "413 Content Too Large")
     except (OSError, ValueError, EOFError, asyncio.TimeoutError, asyncio.LimitOverrunError):
         pass
     finally:

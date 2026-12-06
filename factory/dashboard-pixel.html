@@ -504,8 +504,17 @@ function verdictOf(line) {
   return m ? m[1] : 'invalid'
 }
 
+// RM-079: `job sync` turns a code PASS with an AC FAIL or a missing AC ID into CHANGES in job.json only; the
+// file keeps its PASS line. This round: job.reviews. Any round: the last `acceptance` row in events.jsonl.
+function acVerdict(job, n, r, v, events) {
+  if (r !== 'code' || v !== 'PASS') return v
+  if (n === job.round && job.reviews?.code === 'CHANGES') return 'CHANGES'
+  const row = events.filter((e) => e?.type === 'acceptance' && e.job === job.id && e.round === n && e.reviewer === 'code').pop()
+  return row && (Object.values(row.verdicts || {}).includes('FAIL') || (row.missing || []).length) ? 'CHANGES' : v
+}
+
 // A round's verdicts come from its files: the gate first, then each routed reviewer.
-async function roundVerdicts(job, n, base) {
+async function roundVerdicts(job, n, base, events = []) {
   const dir = `${base}${job.id}/round-${n}/`
   const key = dir
   if (roundCache.has(key)) return roundCache.get(key)
@@ -513,7 +522,7 @@ async function roundVerdicts(job, n, base) {
   const v = { gate: verdictOf(await fetchFirst(dir + 'checks.md')), reviews: {} }
   if (v.gate === 'PASS') {
     await Promise.all(Object.keys(job.agents?.reviewers || {}).map(async (r) => {
-      v.reviews[r] = verdictOf(await fetchFirst(`${dir}review-${r}.md`))
+      v.reviews[r] = acVerdict(job, n, r, verdictOf(await fetchFirst(`${dir}review-${r}.md`)), events)
     }))
   }
   const settled = v.gate === 'FAIL' || (v.gate === 'PASS' && Object.values(v.reviews).every((x) => x === 'PASS' || x === 'CHANGES'))
@@ -641,7 +650,7 @@ async function render() {
     if (!shown(job)) continue
     count++
     const rounds = []
-    for (let n = 1; n <= job.round; n++) rounds.push(roundRow(job, n, await roundVerdicts(job, n, base)))
+    for (let n = 1; n <= job.round; n++) rounds.push(roundRow(job, n, await roundVerdicts(job, n, base, events)))
     cards.get(COLUMNS.find((c) => c.stages.includes(job.stage))).push(card(job, rounds, events))
   }
   if (gen !== renderSeq) return // superseded: do not overwrite the board with older results
@@ -863,7 +872,7 @@ async function evidenceHtml(job, dir) {
   const quarantined = mcp.flatMap((e) => Array.isArray(e.quarantined) ? e.quarantined : [])
   const refused = approvals.filter((a) => !a.ok)
   const rounds = []
-  for (let n = 1; n <= job.round; n++) rounds.push(roundRow(job, n, await roundVerdicts(job, n, dir)))
+  for (let n = 1; n <= job.round; n++) rounds.push(roundRow(job, n, await roundVerdicts(job, n, dir, events)))
   return `<div class="ev">
     <p class="note">Read-only: job.json, usage.jsonl and the jobs folder's events.jsonl.</p>
     <div class="facts">
