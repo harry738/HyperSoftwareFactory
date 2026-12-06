@@ -26,3 +26,18 @@ exit 1
 # npm run typecheck
 # npm test
 # npm run build
+
+# Opt-in examples with common open-source tools (RM-077). Install the tool in the
+# project's image or setup.sh first: a missing tool fails the gate, as it should.
+#
+# Secret scan of the working tree (gitleaks, MIT):
+# gitleaks detect --no-banner --no-git --redact --source .
+#
+# Dependency audit against known vulnerabilities (osv-scanner, Apache-2.0; reads
+# package-lock.json, poetry.lock, go.sum, Cargo.lock and more). Or use the
+# ecosystem's own: npm audit --audit-level=high, pip-audit, cargo audit.
+# osv-scanner scan source --recursive .
+#
+# Complexity limit per function (lizard, MIT; many languages). Fails when any
+# function's cyclomatic complexity is over 15:
+# lizard --CCN 15 --warnings_only src
