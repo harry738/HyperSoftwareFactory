@@ -639,6 +639,30 @@ def record_policy(home, project, central=None, config=None):
     return ".".join(_revise(home, f, json_object(Path(home) / f) if data is None else data)[:12] for f, data in items)
 
 
+def project_policy(conf):
+    """RM-060: the project's optional <conf>/policy.md (conf is <home>/projects/<project>), plain-language rules the
+    reviewers cite, as (bytes, sha256), or None when there is none. It lives beside config.json, outside the repo,
+    so the branch under review cannot change it. Raises ValueError for a policy.md that is a link or not a file:
+    a rule file the engine cannot read whole stops the review instead of being skipped."""
+    path = Path(conf) / "policy.md"
+    if not path.exists() and not path.is_symlink():
+        return None
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"{path} is a link or not a regular file")
+    data = path.read_bytes()
+    return data, hashlib.sha256(data).hexdigest()
+
+
+def round_policy(conf, rd):
+    """The policy.md the reviewers of round folder rd read: copied there once, so every reviewer in the round reads
+    the same bytes. Returns the copy's sha256, or None when the project has none. Raises ValueError as above."""
+    copy = Path(rd) / "policy.md"
+    if not copy.exists() and (found := project_policy(conf)):
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        copy.write_bytes(found[0])
+    return hashlib.sha256(copy.read_bytes()).hexdigest() if copy.is_file() else None
+
+
 def rollback_policy(home, rev):
     """The operator's rollback: write revision rev's content back to its file and record that as a new revision with
     `rollback` set to rev, so history is never rewritten. A change made by hand since the file's last row is recorded
