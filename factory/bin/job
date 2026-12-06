@@ -285,6 +285,18 @@ def risk_floor(names):
     return "low" if names and all(matches(n, paths.get("low", [])) for n in names) else "medium"
 
 
+def route_labels(job):
+    """The issue's labels that config.json's pr.route_labels names, to copy onto its PR (RM-082); none unless the
+    project lists some. An invalid pr block refuses the move, so a broken config copies nothing."""
+    problem = proc.pr_rules_problem(CONFIG.get("pr"))
+    require(problem is None, f"config.json {problem}")
+    wanted = (CONFIG.get("pr") or {}).get("route_labels", [])
+    if not wanted:
+        return []
+    have = {l["name"] for l in gh_json("issue", "view", str(job["issue"]), "--json", "labels")["labels"]}
+    return [name for name in wanted if name in have]
+
+
 def always_stop(job):
     """Why this job must go to a person whatever the reviews, the approver or a council say: the human-merge
     label, a sensitive path, or a config.json risk_tiers tier 2 path (RM-013). Checked here, by a script,
@@ -907,6 +919,7 @@ def advance(job, stage):
         require(int(git(job, "rev-list", "--count", f"origin/{BASE}..{head(job)}").stdout) > 0,
                 f"{job['branch']} has no commits on top of origin/{BASE}")
         # The factory pushes and opens the PR itself, so no agent needs a GitHub token.
+        copy = route_labels(job) if not job["pr"] else []  # before the push: an invalid pr block stops here
         git(job, "push", "-u", "origin", job["branch"])
         if not job["pr"]:
             find = lambda: gh_json("pr", "list", "--head", job["branch"], "--state", "open", "--json", "number,url")
@@ -916,6 +929,8 @@ def advance(job, stage):
                    "--title", job["title"], "--body", proc.footer(f"Closes #{job['issue']}", current_policy()))
                 prs = find()
             require(len(prs) == 1, f"expected one open PR from {job['branch']}, found {len(prs)}")
+            for name in copy:  # before job["pr"] is set, so a failed call is tried again on the next try
+                gh("pr", "edit", str(prs[0]["number"]), "--add-label", name)
             job["pr"], job["pr_url"] = prs[0]["number"], prs[0]["url"]
         write_evidence(job)  # the PR was opened or updated: bind its new head commit
 
@@ -1675,6 +1690,9 @@ def cmd_feedback(job, text, who=None, keep_budget=False):
     if job.get("stopped_in") in {"intake", "spec"}:
         die(f"{job['id']} was stopped before it was built; use `job retry`")
     d = job_dir(job["id"])
+    # RM-070: run refuses to write holdouts.sh after round 1, so a new round without one could only stop again
+    if proc.holdouts_on(CONFIG) and not (d / "holdouts.sh").exists():
+        die(f"{job['id']} has no holdouts.sh and holdouts are on; use `job retry` to run the holdout stage again")
     k = len(list(d.glob("feedback-*.md"))) + 1
     (d / f"feedback-{k}.md").write_text(f"# Feedback {k}\n\nFrom {who or '@' + operator()} after the job stopped for a person.\n\n{text.strip()}\n")
     limit = job["round_limit"]
@@ -1706,7 +1724,9 @@ def cmd_stop(job, why):
 
 def cmd_retry(job, given=None):
     """Put a job that a limit stopped back in the stage it stopped in, with a fresh budget. The operator first
-    sees what would be retried, then approves exactly that: if the job moved in between, the approval is refused."""
+    sees what would be retried, then approves exactly that: if the job moved in between, the approval is refused.
+    A job stopped in spec reads its issue again and goes back to intake, so the issue as it is now is triaged, rated and
+    routed again before a spec writer or builder sees it."""
     if job["stage"] != "needs-human" or not job.get("stopped_in"):
         die(f"{job['id']} wasn't stopped by a limit; give feedback or merge its PR")
     wt = Path(job["worktree"])
@@ -1735,14 +1755,22 @@ def cmd_retry(job, given=None):
              "cost_usd": job.get("cost_usd")}
     said = ", ".join(f"{k} {v}" for k, v in shown.items())
     if given is None:  # a preview, not a failure
-        print(f"{job['id']}: {said}.\nTo put it back in {job['stopped_in']} with a fresh budget, approve exactly this:\n"
+        back = "intake" if job["stopped_in"] == "spec" else job["stopped_in"]
+        print(f"{job['id']}: {said}.\nTo put it back in {back} with a fresh budget, approve exactly this:\n"
               f"  job retry {job['id']} {proc.approval('retry', job['id'], shown)}")
         return
     if not proc.approved(JOBS, "retry", job["id"], shown, given):
         die(f"{job['id']} is not what approval {given} was for (now: {said}); run `job retry {job['id']}` again")
     require_slot(job["id"])
+    back = job.pop("stopped_in")
+    if back == "spec":  # the issue may have changed since intake saw it: intake triages it again, then route runs again
+        write_issue_md(job)
+        d = job_dir(job["id"])
+        if (d / "intake.md").exists():
+            (d / "intake.md").rename(d / f"intake-{len(list(d.glob('intake-*.md'))) + 1}.md")
+        back, job["intake"], job["agents"] = "intake", None, None
     label("issue", job["issue"], remove=LABELS["needs_human"])
-    job["stage"], job["ended"] = job.pop("stopped_in"), None
+    job["stage"], job["ended"] = back, None
     if CONFIG.get("job_budget_usd"):
         job["budget_usd"] = round(cost_usd(job) + CONFIG["job_budget_usd"], 2)
     save(job)

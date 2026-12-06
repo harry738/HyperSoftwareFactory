@@ -159,6 +159,22 @@ def risk_tiers_problem(tiers):
     return None
 
 
+def mutation_problem(mutation):
+    """Why the `mutation` block of config.json is invalid, or None when it is valid (a missing block is: off). It
+    holds `command`, an argv list, and `min_score`, a number from 0 to 100 (RM-090). The gate fails closed on an
+    invalid block, so a typo cannot switch the check off."""
+    if mutation is None:
+        return None
+    if not isinstance(mutation, dict) or set(mutation) != {"command", "min_score"}:
+        return "mutation: give it as an object with exactly the keys command and min_score"
+    command, score = mutation["command"], mutation["min_score"]
+    if not (isinstance(command, list) and command and all(isinstance(a, str) and a for a in command)):
+        return "mutation: command: give it as a list of non-empty strings"
+    if isinstance(score, bool) or not isinstance(score, (int, float)) or not 0 <= score <= 100:
+        return "mutation: min_score: give it as a number from 0 to 100"
+    return None
+
+
 # RM-015 run profiles: the blocks a project's config.json may hold beside `pr`, each key with a check that gives why its
 # value is invalid, or None. Only merge.mode is wired (unattended_merge); the rest are validated and reserved, and each
 # allows only what the engine already does, so a profile can tighten a control and never loosen one.
@@ -204,7 +220,16 @@ PROFILE = {
     "tests": {"profile": _one_of("full"), "flaky": _one_of("rerun-once-record-both")},
     "merge": {"mode": _merge_mode, "ceiling": _one_of("LOW", "MEDIUM", "HIGH"), "daily_cap": _whole(0, 100)},
 }
-PR_RESERVED = {"draft": _one_of(True), "one_job_one_pr": _one_of(True), "max_open": _whole(1, 100)}  # beside pr.rules
+def _label_names(v):  # RM-082 pr.route_labels: exact label names, so nothing but a listed label is copied
+    if isinstance(v, list) and len(set(map(str, v))) == len(v) and all(
+            isinstance(n, str) and n and n == n.strip() and "," not in n for n in v):
+        return None
+    return "give it as a list of distinct label names, without commas or edge spaces"
+
+
+# Beside pr.rules. Only route_labels is read (factory/bin/job, RM-082); the rest are validated and reserved.
+PR_RESERVED = {"draft": _one_of(True), "one_job_one_pr": _one_of(True), "max_open": _whole(1, 100),
+               "route_labels": _label_names}
 
 
 def profile_problem(project):

@@ -148,6 +148,27 @@ def context_md(name):
             "Fill in: what must never break (data, money, security). The Dev council reads this file.\n")
 
 
+ADR, ADR_DIRS = "docs/adr/0000-template.md", ("docs/adr", "docs/decisions")
+
+
+def adr_md():
+    return ("# NNNN: Title\n\nWrite one when a choice is hard to undo or a newcomer would ask why it was made.\n\n"
+            "## Status\n\nProposed, accepted, or superseded by NNNN.\n\n## Context\n\nFill in: the problem and what "
+            "constrains it.\n\n## Decision\n\nFill in: what was chosen.\n\n## Consequences\n\nFill in: what gets easier, "
+            "what gets harder, and what it rules out.\n")
+
+
+def has_adr(repo, base):
+    """Whether the repo has a Markdown file under docs/adr/ or docs/decisions/, in the clone or on GitHub's base."""
+    for d in ADR_DIRS:
+        if (repo / d).is_dir() and any((repo / d).glob("*.md")):
+            return True
+        listed = on_github(repo, d, base)
+        if isinstance(listed, list) and any(isinstance(f, dict) and fnmatchcase(f.get("name", ""), "*.md") for f in listed):
+            return True
+    return False
+
+
 # ---- branch protection ------------------------------------------------------------------------------------
 
 def read_protection(repo, base):
@@ -425,6 +446,9 @@ def rows(repo, conf, config, labels_missing):
     row("context", has("CONTEXT.md"), "CONTEXT.md",
         "what the product is and its hard rules; the Dev council reads it" + waiting("CONTEXT.md"),
         "add a starter CONTEXT.md to the onboarding PR" if not pending("CONTEXT.md") else "", context_md(name))
+    row("adr", has_adr(repo, base), "ADR folder (optional; nothing waits on it)",
+        "docs/adr/ records why the hard-to-undo choices were made" + waiting(ADR),
+        f"add a starter {ADR} to the onboarding PR" if not pending(ADR) else "", adr_md())
     out.append({**tiers_row(config), "change": ""})
     out.append({**token_row(repo), "change": ""})
     return out
@@ -522,9 +546,11 @@ def add_to_pr(repo, conf, config, say, path, text):
     if pr is False:  # do not open a second PR on a lookup that failed
         say(f"  {path} pushed to {BRANCH}, but gh could not tell whether its PR is open: run it again to open one")
         return False
+    # RM-108: the same footer the engine stamps; conf is <home>/projects/<name>, so the policy matches a job's
+    policy = proc.record_policy(conf.parent.parent, conf.name, config=config)
     ok, out, err = gh(repo, "pr", "create", "--head", BRANCH, "--base", base, "--title", "Onboarding: files the factory reads",
-                      "--body", "Added by `factory setup`: the files the factory and its agents read. Fill in the starter "
-                      "text, then merge. Nothing here is merged by the factory.")
+                      "--body", proc.footer("Added by `factory setup`: the files the factory and its agents read. Fill in "
+                      "the starter text, then merge. Nothing here is merged by the factory.", policy))
     say(f"  {path} added; PR {out.strip()}" if ok else f"  {path} pushed to {BRANCH}, but the PR was not opened: {err.strip()}")
     return ok
 
@@ -580,5 +606,7 @@ def fix(id, repo, conf, config, say=print, edit=None):
         return add_to_pr(repo, conf, config, say, "AGENTS.md", agents_md(conf.name, command_in(conf / "checks.sh") or (found or {}).get("checks")))
     if id == "context":
         return add_to_pr(repo, conf, config, say, "CONTEXT.md", context_md(conf.name))
+    if id == "adr":
+        return add_to_pr(repo, conf, config, say, ADR, adr_md())
     say(f"  {id!r} has no fix")
     return False

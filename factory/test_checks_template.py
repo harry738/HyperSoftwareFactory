@@ -1,11 +1,14 @@
 """The template checks.sh (RM-077): parses, fails by default, and carries opt-in examples."""
-import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 TEMPLATE = Path(__file__).resolve().parent / "checks.sh"
-BASH = shutil.which("bash")
+sys.path.insert(0, str(TEMPLATE.parent / "bin"))
+import proc  # noqa: E402
+
+BASH = proc.bash()  # binley: not shutil.which, which finds WSL bash outside Git Bash
 
 
 def test_template_parses_with_bash_n():

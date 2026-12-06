@@ -55,11 +55,19 @@ Each checks.sh, setup.sh and holdouts.sh run is cancelled when the project's sto
 runs past `stage_timeout_minutes`: its whole process tree is killed and the checks lock released. A stop ends the
 gate with exit 2 and no verdict, so the job stays in its stage (gate, or merging for `job merge`'s gate) for the
 next run. A run past the time limit is a failed check (exit 124 in checks.md), not run a second time.
+
+With config.json `mutation` ({"command": [argv], "min_score": n}, RM-090; off when missing), the gate runs that
+command in the job's working copy once checks.sh has passed, under the same checks lock, takes the score from its
+last `MUTATION_SCORE: <n>` line, and fails when the command fails, prints no score, or scores below min_score, or
+when the copy is not clean at the checked commit before or after it ran (the changed files are named in checks.md,
+not reverted); checks.md gets a MUTATION line.
+An invalid block stops the gate with exit 2, as does a block in docker mode, which does not run it yet.
 """
 
 import fnmatch
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -154,6 +162,41 @@ def finish(p, name):
             return TIMED_OUT, (out or "") + (err or "") + late
 
 
+def run_mutation(worktree, env, command, commit):
+    """RM-090: the project's mutation command in the job's working copy, under the worktree's checks lock and on a
+    clean tree at `commit` (mutation tools rewrite sources in place). Returns (exit code, log, score, problem): the
+    score is the number on the last `MUTATION_SCORE: <n>` line, or None when the command failed, printed none, or
+    `problem` says the tree was not clean at `commit` before or after it ran; changed files are named, not reverted."""
+    # ponytail: the last score line wins, so the command's own summary must come last in its output.
+    with open(git_dir(worktree) / "factory-checks.lock", "w") as f:
+        proc.lock(f)
+        if clean_head(worktree) != commit:
+            return None, "", None, f"the working copy was not clean at {commit[:7]}, so it did not run"
+        try:
+            # local mode only (gate() refuses it in docker mode), where run_command is subprocess.Popen unchanged
+            p = proc.run_command("checks", Path(worktree).name, command, worktree, env, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True, start_new_session=not proc.WINDOWS)
+        except OSError as e:
+            return 127, f"gate: the mutation command could not start: {e}\n", None, None
+        try:
+            code, log = finish(p, "the mutation command")
+        except Stopped as e:
+            raise Stopped(f"{e}{left_behind(worktree, commit)}") from None
+        if left := left_behind(worktree, commit):
+            return code, log, None, f"the working copy is not clean at {commit[:7]} after it ran{left}"
+    scores = re.findall(r"^MUTATION_SCORE: *([0-9]+(?:\.[0-9]+)?) *$", log, re.M)
+    return code, log, float(scores[-1]) if code == 0 and scores else None, None
+
+
+def left_behind(worktree, commit):
+    """'' when the worktree is clean at `commit`; else where HEAD moved and which files changed."""
+    if clean_head(worktree) == commit:
+        return ""
+    head = git(worktree, "rev-parse", "HEAD").strip()
+    files = ", ".join(line[3:] for line in git(worktree, "status", "--porcelain").splitlines())
+    return (f"; HEAD is now {head[:7]}" if head != commit else "") + (f"; changed files: {files}" if files else "")
+
+
 def git_dir(worktree):
     return Path(git(worktree, "rev-parse", "--absolute-git-dir").strip())
 
@@ -246,6 +289,11 @@ def gate(job_id, merge):
     if job["round"] < 1:
         die(f"{job_id} hasn't started a build round")
     round_dir = JOBS / job_id / f"round-{job['round']}"
+    mutation = CONFIG.get("mutation")
+    if problem := proc.mutation_problem(mutation):
+        die(f"config.json {problem}")
+    if mutation and DOCKER:  # ponytail: fail closed until the mutation command runs in a job container
+        die("config.json mutation: the gate runs it in local mode only, so far")
     repo, ref = (REPO, job["branch"]) if DOCKER else (worktree, "HEAD")  # docker mode: the engine's clone
     commit = git(repo, "rev-parse", ref).strip()
     protected = protected_changes(repo, ref)
@@ -275,7 +323,17 @@ def gate(job_id, merge):
     flaky = retry is not None and retry[0] == 0
     passed = code == 0 or (flaky and pass_flake)
     holdouts_ok = not proc.holdouts_on(CONFIG) or (holdout is not None and holdout[0] == 0)  # fail closed
-    verdict = "PASS" if passed and not protected and not setup_failed and holdouts_ok else "FAIL"
+    mutated = None
+    if mutation and passed and holdouts_ok and not protected and not setup_failed:  # local mode: checkout is the job's worktree
+        mutated = run_mutation(checkout, env, mutation["command"], commit)
+        (round_dir / f"{name}-mutation.log").write_text(mutated[1] + (f"\ngate: {mutated[3]}\n" if mutated[3] else ""))
+    mutation_ok = not mutation or bool(mutated and mutated[2] is not None and mutated[2] >= mutation["min_score"])
+    verdict = "PASS" if passed and not protected and not setup_failed and holdouts_ok and mutation_ok else "FAIL"
+    mutation_line = None
+    if mutation:
+        mutation_line = (f"MUTATION: {'not run' if mutated is None else 'no score' if mutated[2] is None else mutated[2]}"
+                         f" (minimum {mutation['min_score']}" + (f", command exit {mutated[0]}" if mutated and mutated[0] is not None else "")
+                         + (f"; {mutated[3]}" if mutated and mutated[3] else "") + ")")
     if not setup_failed:
         (round_dir / f"{name}.log").write_text(log)
     if holdout:
@@ -304,6 +362,8 @@ def gate(job_id, merge):
     if proc.holdouts_on(CONFIG):
         summary.append("Holdouts: " + ("not run: the gate already failed" if holdout is None else "passed"
                        if holdout[0] == 0 else f"failed with exit {holdout[0]}; see {name.replace('checks', 'holdouts')}.log"))
+    if mutation_line:
+        summary.append(f"Mutation score, from {name}-mutation.log: {mutation_line.split(': ', 1)[1]}")
     summary += [
         f"Protected paths: {'changed: ' + ', '.join(protected) if protected else 'none changed'}",
         f"Commit {commit[:7]}" + (", synced with the latest main before merging" if merge else ""),
@@ -320,7 +380,7 @@ def gate(job_id, merge):
     again = f", then exit {retry[0]} in {retry[2]}s on the second attempt" if retry else ""
     (round_dir / f"{name}.md").write_text(
         f"GATE: {verdict}\n" + ("FLAKY: yes\n" if flaky else "") + f"COMMIT: {commit}\n"
-        f"CHECKS_SHA256: {checks_sha256}\n\n"
+        f"CHECKS_SHA256: {checks_sha256}\n" + (f"{mutation_line}\n" if mutation_line else "") + "\n"
         "## Summary\n" + "\n".join(f"- {s}" for s in summary) + "\n\n"
         "## Protected paths\n"
         + ("\n".join(f"- {p}" for p in protected) if protected else "None changed.")
@@ -332,6 +392,7 @@ def gate(job_id, merge):
     print(f"GATE: {verdict} ({job_id} round {job['round']}, {'setup' if setup_failed else 'checks'}.sh exit {code} "
           f"in {seconds}s{again}"
           + (", flaky" if flaky else "") + (f", holdouts exit {holdout[0]}" if holdout else "")
+          + (f", {mutation_line}" if mutation_line else "")
           + (f", protected paths changed: {', '.join(protected)}" if protected else "") + ")")
     sys.exit(0 if verdict == "PASS" else 1)
 

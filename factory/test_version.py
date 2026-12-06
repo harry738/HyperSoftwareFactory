@@ -3,7 +3,6 @@ it is also the release check that factory/VERSION is valid SemVer and CHANGELOG.
 
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,6 +11,7 @@ from pathlib import Path
 BIN = Path(__file__).resolve().parent / "bin"
 REPO = BIN.parent.parent
 sys.path.insert(0, str(BIN))
+import proc  # noqa: E402
 import version  # noqa: E402
 
 
@@ -136,8 +136,7 @@ def test_ci_runs_the_suite_when_only_the_changelog_changes():
     indent = lines[start][:len(lines[start]) - len(lines[start].lstrip())]
     end = next(i for i in range(start + 1, len(lines)) if lines[i] == indent + "}")
     func = "".join(line + chr(10) for line in lines[start:end + 1])
-    bash = shutil.which("bash")
-    assert bash, "bash is needed to check the CI docs-only classifier"
+    bash = proc.bash()
     script = func + 'for p in "$@"; do if is_docs "$p"; then echo "$p docs"; else echo "$p code"; fi; done\n'
     out = subprocess.run([bash, "-c", script, "is_docs", "CHANGELOG.md", "README.md", "factory/VERSION"],
                          capture_output=True, text=True, stdin=subprocess.DEVNULL)

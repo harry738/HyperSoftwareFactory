@@ -101,6 +101,16 @@ A project's test services and the reviewers' dev server run in containers too. F
 
 The job's clone is made when the job is created, so intake reads the code in `/work` (read-only). Not done yet: job containers share one network, so two at once could reach each other; one job runs at a time. The design is `docs/specs/2026-11-29-container-isolation-design.md`.
 
+## Read-only dashboard (opt-in)
+
+`console` (`RM-057`) serves the dashboard from the image, beside `control`, and starts only when its profile is named:
+
+```sh
+dc --profile console up -d console   # then open http://127.0.0.1:8020/ (FACTORY_CONSOLE_PORT for another port)
+```
+
+It is read-only: it has no token, mounts the factory home and the job records read-only (never the logins in the rest of `home`), and runs with `FACTORY_DASHBOARD_READONLY=1`, so every POST (`FIX`, `RETRY`, `STOP`, `FEEDBACK`) is refused. The port is published on the host's `127.0.0.1` only, never `0.0.0.0`. It is on its own `console` network with no proxy and no outbound NAT, so pull requests and the readiness checks show as unavailable. For the actions, run the dashboard on the host (`RM-094`). It is not in `control` because `control`'s network has no route to publish a port and `control` holds the GitHub token. The script is mounted from this checkout: rebuild the image after pulling so the two match.
+
 ## Moving the factory's own project off the Windows loop
 
 Slice 10 of the design. Until the operator has done these steps, the Windows loop and its `# binley:` patches stay, and nothing here stops or replaces them.
