@@ -214,7 +214,7 @@ Status values: `planned`, `proposed`, `in progress`, `blocked`, `implemented`, `
 | RM-070 | F5 | P2 | Unseen holdout checks written from spec without diff (authored by a non-builder lab via `RM-089`) | Planned | — |
 | RM-071 | F6 | P4 | Staging/canary deploy step with post-deploy health check and rehearsed automatic rollback | Planned | — |
 | RM-072 | F7 | P3 | Second real project onboarded with `factory onboard` | Planned | — |
-| RM-073 | F8 | P4 | Other external intake (monitoring alerts, error trackers) through tool-less summariser | In progress | stand-in tested (drop folder to unlabelled issues, `factory/bin/intake`) |
+| RM-073 | F8 | P4 | Other external intake (monitoring alerts, error trackers) through tool-less summariser | In progress | stand-in tested (drop folder to unlabelled issues, `factory/bin/intake`; budget-capped, quota-gated, locked) |
 | RM-074 | F9 | P2 | **Quota-aware & grade-based model router** (pulled into Phase 2 for flat-rate subscription quota preservation across `claude`/`codex`/`gemini`) | Planned | — |
 | RM-075 | F10 | P3 | Kanban job view on the dashboard (stage columns, cost/duration badges, event detail) | In progress | stand-in tested (browser) |
 | RM-076 | F11 | P5 | Plugin / thin-client distribution for one-line install over container engine | Planned | — |
