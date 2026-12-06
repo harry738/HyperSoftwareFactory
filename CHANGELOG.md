@@ -49,6 +49,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 
 ### Fixed
 
+- `RM-070`: `job feedback` refuses a needs-human job that holdouts are on for and that has no `holdouts.sh` (the holdout stage wrote none), pointing to `job retry`; feedback used to start round 2, where run refuses to write `holdouts.sh`, so the job could only be rejected (`factory/test_holdout_feedback.py`).
 - `RM-001` (test hygiene): `factory/test_issue_numbers.py` fails, naming the tests, when two tests in `factory/test_run.py` label the same fake issue number.
 - `job merge` merges the base again when it moves during the CI wait, and ends as merged when the PR was merged by hand.
 - Fail closed when `git status` fails in the checkout update, for a bad `FACTORY_PROJECT` or a missing config, and when `factory onboard` names another repo's project.
