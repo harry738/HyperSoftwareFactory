@@ -71,7 +71,9 @@ def test_no_key_means_unchanged_behaviour():
 
 def test_run_asks_before_each_new_job():
     run = (ROOT / "factory" / "bin" / "run").read_text()
-    assert 'if action == "new" and (full := full or capacity.held(CONFIG, REPO, JOBS, issue))' in run
+    take = run[run.index("def take("):run.index("def work(")]  # every new job, paired or not, goes through take()
+    ask = take.index('full[0] = full[0] or capacity.held(CONFIG, REPO, JOBS, issue)')
+    assert ask < take.index('job("create", issue)'), "the limit is checked before the job is created"
 
 
 if __name__ == "__main__":
