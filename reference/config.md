@@ -100,7 +100,7 @@ Each service is an object with `name`, `image` and optionally `env`:
 
 ### `pr`
 
-The PR policy. Its only key is `rules`: an ordered list, checked for every open PR at the start of each run, where the first rule whose `if` holds wins. A rule has `if` (optional; `draft` and `factory`, each `true` or `false`, where a factory PR is a same-repo PR on a job's branch), `then` and `why`. `then` is one of:
+The PR policy. Its only key is `rules`: an ordered list, checked for every open PR at the start of each run, where the first rule whose `if` holds wins. A rule has `if` (optional; `draft` and `factory`, each `true` or `false`, where a factory PR is a same-repo PR on a job's branch; and `ci`, one of `"failing"`, `"pending"`, `"passing"` or `"none"`), `then` and `why`. `ci` reads the PR's checks: failing when a check run ended `FAILURE`, `TIMED_OUT`, `CANCELLED`, `ACTION_REQUIRED` or `STARTUP_FAILURE` or a commit status is `FAILURE` or `ERROR`; else pending when one has not finished (or is `PENDING` or `EXPECTED`); else passing when there is at least one check; else none. When the checks can't be read, evaluation stops at the first rule naming `ci`: no rule matches that PR (notify, printed as `CI state unreadable`) and later rules are not tried. `then` is one of:
 
 - `notify`: print the rule.
 - `label`: add the rule's `label` when the PR lacks it.
