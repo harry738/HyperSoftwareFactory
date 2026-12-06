@@ -241,7 +241,7 @@ Status values: `planned`, `proposed`, `in progress`, `blocked`, `implemented`, `
 | **RM-097** | — | **P5** | **Outcome-linked portfolio telemetry & Roadmap Autopilot** (ties product/business metrics into `RA-2`..`RA-4` ranking and self-grading) | Proposed | — |
 | **RM-098** | — | **P5** | **Living Engineering Knowledge Graph** (structured, versioned graph of architecture invariants, ADRs, API/DB contracts and incident learnings read by stages) | Proposed | — |
 | **RM-099** | — | **P5** | **Self-optimizing Kaizen replay eval harness** (replays historical jobs and escapes against candidate prompts/skills/routing in isolated sandboxes before opening improvement PRs) | Proposed | — |
-| **RM-100** | — | **P5** | **Open Standard Contracts & Pluggable Assurance Packs** (publishes the 5 versioned contracts and reference domain packs for external self-hosted adoption) | Proposed | — |
+| **RM-100** | — | **P5** | **Open Standard Contracts & Pluggable Assurance Packs** (publishes the 5 versioned contracts and reference domain packs for external self-hosted adoption) | In progress | slice 1: row contracts [events-v1](../docs/contracts/events-v1.md) and [usage-v1](../docs/contracts/usage-v1.md), checked against the demo's rows by `factory/test_contracts.py` |
 | RM-108 | — | P1 | Versioning and build identity (one SemVer version in `factory/VERSION`, `vX.Y.Z` release tags and `CHANGELOG.md`; the build identity `<version>+<commit>` printed by `factory --version` and stamped on what HSF produces; `schema_version` in `config.json`) | In progress | stand-in tested (version core, stamped outputs, controls, image) |
 
 ---
@@ -299,7 +299,7 @@ Detailed delivery notes for the active and upcoming milestones across Phases 1�
 | RM-024 (RA-2) | P5 | planned | — | Outcome-linked Roadmap Autopilot (`RM-025`, `RM-026`, `RM-097`) | Slice/queue, intake and outcome-linked self-grading after 20-run dry-run bar and Phase 1–4 gates. |
 | RM-021 (R6.1) | P5 | planned | — | Governed autonomy & FullAuto (`RM-058`–`RM-064`) | Operator opt-in only, after per-project L3/L4 evidence gates; always-stop rules never bypassed. |
 | RM-020 (R5.3) | P5 | planned | documented | Paid multi-provider API layer | OpenRouter / LiteLLM / direct APIs per `reference/llm-provider-integration.md` for pay-per-token and open-standard adopters. |
-| RM-100 | P5 | proposed | — | Open Standard Contracts & Pluggable Assurance Packs (`RM-076`) | Publishes the 5 versioned contracts, reference Assurance Packs and thin plugin distribution. |
+| RM-100 | P5 | in progress | [events-v1](../docs/contracts/events-v1.md), [usage-v1](../docs/contracts/usage-v1.md) (slice 1) | Open Standard Contracts & Pluggable Assurance Packs (`RM-076`) | Publishes the 5 versioned contracts, reference Assurance Packs and thin plugin distribution. |
 
 ### Published roadmap snapshot
 
