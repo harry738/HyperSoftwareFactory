@@ -142,7 +142,7 @@ Status values: `planned`, `proposed`, `in progress`, `blocked`, `implemented`, `
 
 | RM | Old ID | Phase | Feature | Status | Evidence |
 |---|---|---|---|---|---|
-| RM-001 | R1.1 | P1 | First real run (`RM-032`), readiness doctor (`RM-028`), CI parity (`RM-080`) | In progress | stand-in tested (readiness checklist) |
+| RM-001 | R1.1 | P1 | First real run (`RM-032`), readiness doctor (`RM-028`), CI parity (`RM-080`) | In progress | stand-in tested (readiness checklist; fake issue numbers checked unique) |
 | RM-002 | R1.2 | P1 | Fail-closed merge defaults and config validation | Implemented | stand-in tested |
 | RM-003 | R1.3 | P1 | CI classification and merge integrity (`RM-038`/`RM-052`/`RM-053`) | In progress | stand-in tested (head SHA and CI classes slices) |
 | RM-004 | R1.4 | P1 | Bounded gate and budgets (`RM-033`/`RM-034`/`RM-050`) | In progress | stand-in tested (gate cancellation in local mode) |
@@ -204,7 +204,7 @@ Status values: `planned`, `proposed`, `in progress`, `blocked`, `implemented`, `
 | RM-060 | A3 | P5 | Per-project `policy.md` in `$FACTORY_HOME` (plain-language rules cited by approver/judge) | Planned | — |
 | RM-061 | A4 | P5 | FullAuto judge in the `council` slot returning `MERGE`, `REWRITE` (within 3-round cap) or `DECLINE` | Planned | — |
 | RM-062 | A5 | P4 | Post-merge watch on base-branch CI and deploy health check, with automatic revert on failure | Planned | — |
-| RM-063 | A6 | P5 | 14-day post-merge grading (reverted or hot-fixed) linked to verdict and rule | Planned | — |
+| RM-063 | A6 | P5 | 14-day post-merge grading (reverted or hot-fixed) linked to verdict and rule | In progress | stand-in tested (slice 1: `factory grade <project>` writes `jobs/grading.jsonl`, report only; no allowance changes) |
 | RM-064 | A7 | P5 | Self-adjusting merge allowance (instant drop on escape; promote after clean streak up to `ceiling`) | Planned | — |
 | RM-065 | A8 | P5 | Engine-written project learnings from `CHANGES`, `DECLINE` and escapes, with weekly condensation | Planned | — |
 | RM-066 | F1 | P2 | **3-lab Shadow Dev Council** (pulled from R5 to Phase 2 via `RM-088` at $0 API spend; shadow-only until L3) | Planned | — |
@@ -218,7 +218,7 @@ Status values: `planned`, `proposed`, `in progress`, `blocked`, `implemented`, `
 | RM-074 | F9 | P2 | **Quota-aware & grade-based model router** (pulled into Phase 2 for flat-rate subscription quota preservation across `claude`/`codex`/`gemini`) | Planned | — |
 | RM-075 | F10 | P3 | Kanban job view on the dashboard (stage columns, cost/duration badges, event detail) | In progress | stand-in tested (browser) |
 | RM-076 | F11 | P5 | Plugin / thin-client distribution for one-line install over container engine | Planned | — |
-| RM-077 | — | P1/P2 | Complexity check, secret scan and dependency audit examples in template `checks.sh` | Unscheduled | — |
+| RM-077 | — | P1/P2 | Complexity check, secret scan and dependency audit examples in template `checks.sh` | Implemented | tested (`factory/test_checks_template.py`: commented gitleaks, osv-scanner and lizard examples; template still fails by default and parses with `bash -n`) |
 | RM-078 | — | P1 | Verify model prices in `factory/config.json` against published price lists | Unscheduled | — |
 | RM-079 | — | P2 | Script-checkable rule detecting narrowed acceptance criteria | Implemented | stand-in tested |
 | RM-080 | — | P1 | CI parity: spec-writer checks environment pins; builder is informed where CI differs | Unscheduled | — |
@@ -252,7 +252,7 @@ Detailed delivery notes for the active and upcoming milestones across Phases 1�
 
 | ID | Phase | Status | Evidence | Work item | Acceptance / notes |
 |---|---|---|---|---|---|
-| RM-001 (R1.1) | P1 | in progress | stand-in tested (readiness checklist) | First real run (`RM-032`), readiness doctor, CI parity | Readiness checklist (`factory onboard` / `factory check`) tested in `factory/test_run.py`. First live project runs (`RM-032`) started: 4 of the 10 supervised real jobs done, all clean single-round `APPROVE`. Remaining: the seeded gate failure, `CHANGES` round, escalation, runaway-stage kill and restart recovery runs, and CI parity (`RM-080`). |
+| RM-001 (R1.1) | P1 | in progress | stand-in tested (readiness checklist) | First real run (`RM-032`), readiness doctor, CI parity | Readiness checklist (`factory onboard` / `factory check`) tested in `factory/test_run.py`; `factory/test_issue_numbers.py` fails when two of its tests label the same fake issue number. First live project runs (`RM-032`) started: 4 of the 10 supervised real jobs done, all clean single-round `APPROVE`. Remaining: the seeded gate failure, `CHANGES` round, escalation, runaway-stage kill and restart recovery runs, and CI parity (`RM-080`). |
 | RM-002 (R1.2) | P1 | implemented | stand-in tested | Fail-closed merge defaults and config validation | Unattended merge requires explicit JSON boolean `true`; missing/other value forces human merge. Tested in `factory/test_run.py`. |
 | RM-003 (R1.3) | P1 | in progress | stand-in tested (head SHA and CI classes slices) | CI classification and merge integrity | `job merge` pins `--match-head-commit`. A failed CI is classed `transient` (lost runner, time-out, cancel: re-run once per commit after its workflow run finishes, no round), `code` (back to the builder) or `billing` (never started: stop and say so), recorded as `ci_class` on the event row. Remaining: re-review on material changes. |
 | RM-004 (R1.4) | P1 | in progress | stand-in tested (gate cancellation in local mode) | Bounded gate and budgets | Each stage attempt reserves `stage_budget_usd` (or what is left, if less) against the job and daily budgets under a lock and in one write of `reservations.json`, and is capped at it (the reservations never add up past a budget; the real spend can, by the CLI's last turn past its cap); its usage row settles it at the real cost, or at the reservation (`"estimated": true`) when no cost was reported; an attempt that never ran releases it. The stop file or `stage_timeout_minutes` cancels a gate's `checks.sh`/`setup.sh` with its process tree and frees the checks lock (stop: exit 2, no verdict, and the job stays in `gate` or `merging` for the next run; timeout: FAIL, exit 124). Tested in `factory/test_factory.py` (parallel reservations, cancelled gate) and `factory/test_run.py` (stopped merge gate). The job's `setup.sh` and git runs wait through `proc.communicate`, and the gate's through its `finish`, and each stops the run and its children if waiting fails (#166). Remaining: verify cancellation in docker mode. |
