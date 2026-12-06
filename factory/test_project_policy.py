@@ -133,6 +133,15 @@ def test_a_reviewer_that_rewrites_the_rules_stops_the_job_and_its_row_keeps_the_
     j = tr.job(2)
     assert j["stage"] == "needs-human" and j["stopped_in"] == "review", j
     assert "round-1/policy.md changed while reviewer-code ran" in tr.gh_state()["prs"][-1]["comments"][-1]["body"]
+    # An approved retry reviews the round again under the project's rules: no verdict written beside the changed
+    # copy is kept, and the copy is the project's file again.
+    rd = tr.folder(2) / "round-1"
+    assert (rd / "review-code.md").exists()
+    before = sum(c["agent"] == "reviewer-code" for c in tr.calls())
+    tr.retry(j["id"])
+    run_one(2)
+    assert sum(c["agent"] == "reviewer-code" for c in tr.calls()) > before, "the code reviewer ran again"
+    assert (rd / "policy.md").read_bytes() == RULES and not (rd / "policy-tampered").exists()
 
 
 def test_run_stops_before_any_reviewer_when_policy_md_is_a_folder():
