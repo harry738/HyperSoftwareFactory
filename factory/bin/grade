@@ -7,7 +7,8 @@ Usage:
              jobs/grading.jsonl: "reverted" when one is titled Revert..., "hot-fixed" when one says fix and merged
              within 14 days of it, else "clean". Each row keeps the verdict (decision, reviews) and the rule
              (policy_id, risk, always_stop) the merge was made under. Exits 1, writing no row for that PR, when a
-             GitHub call fails, so the next run asks again.
+             GitHub call fails or returns a full page (the answer may be cut off), so the next run asks again.
+             Exits 1 before grading anything when the project's clone is missing, so gh never asks another repo.
 
 Needs FACTORY_HOME and FACTORY_PROJECT, as `factory grade <project>` sets them.
 """
@@ -27,6 +28,7 @@ LAYOUT = proc.layout()
 JOBS, REPO = LAYOUT["jobs"], LAYOUT["repo"]
 GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))  # tests point this at a stand-in
 WINDOW = timedelta(days=14)
+LIMIT = 100
 
 
 def when(s):
@@ -41,15 +43,19 @@ def rows(path):
 def grade(m):
     """The grade of merge row m and the PRs behind it, or None when GitHub could not be asked."""
     n, merged = m["pr"], when(m["at"])
-    res = subprocess.run([*GH, "pr", "list", "--state", "merged", "--search", str(n), "--limit", "100",
-                          "--json", "number,title,body,mergedAt"], capture_output=True, text=True,
-                         cwd=REPO if REPO.exists() else None)
+    res = subprocess.run([*GH, "pr", "list", "--state", "merged", "--search", f"{n} merged:>={m['at'][:10]}",
+                          "--limit", str(LIMIT), "--json", "number,title,body,mergedAt"],
+                         capture_output=True, text=True, cwd=REPO)
     if res.returncode != 0:
         print(f"grade: PR #{n}: gh failed: {(res.stderr or res.stdout).strip()}", file=sys.stderr)
         return None
+    found = json.loads(res.stdout or "[]")
+    if len(found) >= LIMIT:  # a full page may hide the Revert or fix PR: ask again rather than call it clean
+        print(f"grade: PR #{n}: {len(found)} search hits, the page may be cut off; not graded", file=sys.stderr)
+        return None
     cites = re.compile(rf"(#|/pull/){n}(?!\d)")
     reverts, fixes = [], []
-    for p in json.loads(res.stdout or "[]"):
+    for p in found:
         text = f"{p.get('title') or ''}\n{p.get('body') or ''}"
         if p["number"] == n or not cites.search(text):
             continue
@@ -62,6 +68,9 @@ def grade(m):
 
 
 def main():
+    if not REPO.is_dir():  # gh would otherwise search whatever repo the shell is in and call every PR clean
+        print(f"grade: no project clone at {REPO}; nothing graded", file=sys.stderr)
+        sys.exit(1)
     out = JOBS / "grading.jsonl"
     done = {r["pr"] for r in rows(out)}
     now, failed = datetime.now(timezone.utc), False
