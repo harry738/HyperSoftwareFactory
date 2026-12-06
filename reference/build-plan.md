@@ -212,7 +212,7 @@ Status values: `planned`, `proposed`, `in progress`, `blocked`, `implemented`, `
 | RM-068 | F3 | P5 | Weekly Kaizen, inside view (DORA metrics, escalation/edit rates, cost per job, council agreement, curated learnings) | Planned | — |
 | RM-069 | F4 | P4 | **Grok Bot market watch** (external X & web intelligence via untrusted drop-folder + tool-less summariser; zero GitHub tokens) | Planned | — |
 | RM-070 | F5 | P2 | Unseen holdout checks written from spec without diff (authored by a non-builder lab via `RM-089`) | Planned | — |
-| RM-071 | F6 | P4 | Staging/canary deploy step with post-deploy health check and rehearsed automatic rollback | Planned | — |
+| RM-071 | F6 | P4 | Staging/canary deploy step with post-deploy health check and rehearsed automatic rollback; slice 1: `factory/bin/health.py`, an unwired stdlib probe (N consecutive good checks, http/https only, no credentials, redirects or cookies) for the deploy step and `RM-062` | In progress | stand-in tested (probe, slice 1) |
 | RM-072 | F7 | P3 | Second real project onboarded with `factory onboard` | Planned | — |
 | RM-073 | F8 | P4 | Other external intake (monitoring alerts, error trackers) through tool-less summariser | Planned | — |
 | RM-074 | F9 | P2 | **Quota-aware & grade-based model router** (pulled into Phase 2 for flat-rate subscription quota preservation across `claude`/`codex`/`gemini`) | Planned | — |

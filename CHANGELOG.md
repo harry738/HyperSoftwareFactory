@@ -22,6 +22,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 - `RM-094`: hash-bound `RETRY` and `STOP` for a job on localhost.
 - `RM-004`: atomic stage budget reservations, and a stopped gate is cancelled.
 - `RM-006`: one issue filed when `checks.sh` flakes repeatedly.
+- `RM-071` (slice 1): `factory/bin/health.py`, a post-deploy health probe that is healthy only after N consecutive good checks (status and optional body text), refuses non-http(s) URLs, credentials and redirects, sends no cookies or auth, and prints one JSON line (exit 0/1/2). Not wired into `run` or `job` yet.
 - `RM-007`: the author check, and `rerun`, `round` and `stop-line` actions in `pr.rules`.
 - `RM-008`: stop the line on a red base branch.
 - `RM-009`: one merge at a time per project, with a merge lock.
