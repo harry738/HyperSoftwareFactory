@@ -204,7 +204,16 @@ PROFILE = {
     "tests": {"profile": _one_of("full"), "flaky": _one_of("rerun-once-record-both")},
     "merge": {"mode": _merge_mode, "ceiling": _one_of("LOW", "MEDIUM", "HIGH"), "daily_cap": _whole(0, 100)},
 }
-PR_RESERVED = {"draft": _one_of(True), "one_job_one_pr": _one_of(True), "max_open": _whole(1, 100)}  # beside pr.rules
+def _label_names(v):  # RM-082 pr.route_labels: exact label names, so nothing but a listed label is copied
+    if isinstance(v, list) and len(set(map(str, v))) == len(v) and all(
+            isinstance(n, str) and n and n == n.strip() and "," not in n for n in v):
+        return None
+    return "give it as a list of distinct label names, without commas or edge spaces"
+
+
+# Beside pr.rules. Only route_labels is read (factory/bin/job, RM-082); the rest are validated and reserved.
+PR_RESERVED = {"draft": _one_of(True), "one_job_one_pr": _one_of(True), "max_open": _whole(1, 100),
+               "route_labels": _label_names}
 
 
 def profile_problem(project):
