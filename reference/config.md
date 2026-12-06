@@ -40,7 +40,7 @@ What the gate does with a flake: a `checks.sh` run that fails, then passes when 
 
 ### `holdouts`
 
-Unseen holdout checks (`RM-070`). When on, the `holdout` stage writes `holdouts.sh` into the job folder from `spec.md` alone, before the first build round, and the gate runs it after `checks.sh` passes, in the same checkout; its output goes to `holdouts.log`. A failing or missing `holdouts.sh` fails the gate. No builder or reviewer stage is given the file, and in docker mode the holdout stage keeps its own session folder. Any value but a missing key, `null` or `false` turns it on. Default: off, and the template leaves it out. Read by `factory/bin/run` and `factory/bin/gate`. Limit: in local mode `holdouts.sh` is a file on the same machine as the builder, so only docker mode keeps it unseen.
+Unseen holdout checks (`RM-070`). When on, the `holdout` stage writes `holdouts.sh` into the job folder from `spec.md` alone, before the first build round, and the gate runs it after `checks.sh` passes, in the same checkout; its output goes to the job's `holdouts/round-N-holdouts.log`, outside the round folder, and `checks.md` gives only its exit code. A failing or missing `holdouts.sh` fails the gate. No builder or reviewer stage is given the file or its output, and in docker mode the holdout stage keeps its own session folder. Any value but a missing key, `null` or `false` turns it on. Default: off, and the template leaves it out. Read by `factory/bin/run` and `factory/bin/gate`. Limit: in local mode `holdouts.sh` is a file on the same machine as the builder, so only docker mode keeps it unseen.
 
 ### `job_budget_usd`
 
