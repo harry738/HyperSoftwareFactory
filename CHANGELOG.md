@@ -6,6 +6,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 
 ### Added
 
+- `RM-077`: commented, opt-in secret scan (gitleaks), dependency audit (osv-scanner) and complexity limit (lizard) examples in the template `factory/checks.sh`, which still fails until a project sets it up.
 - `RM-108`: one SemVer version in `factory/VERSION`, the build identity (`0.1.0+<commit>`, `.dirty` for local changes, `HSF_REVISION` or `unknown` without git), `factory --version`, this changelog and a CI check that `VERSION` is valid and has its section here; the Docker image's OCI version and revision labels, a `software-factory:<version>` tag beside `:local`, and `HSF_REVISION` set in the image. The identity is stamped as `hsf` on every `events.jsonl`, `usage.jsonl`, `roadmap.runs.jsonl` and `policy-revisions.jsonl` row and in `job.json`, and every PR body and comment the engine posts ends with `HSF <identity> · policy <id>`.
 - `RM-108`: `schema_version` in central and project `config.json` (newer or unknown refused, missing read as 1 and reported by `factory check`), `agent_sha256` on each stage's usage row and `CHECKS_SHA256` in `checks.md`.
 - `RM-100` (slice 1): versioned row contracts for `events.jsonl` and `usage.jsonl` in `docs/contracts/`, and `factory/test_contracts.py`, which checks every row the demo writes against them.
@@ -40,9 +41,11 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 
 ### Fixed
 
+- `RM-001` (test hygiene): `factory/test_issue_numbers.py` fails, naming the tests, when two tests in `factory/test_run.py` label the same fake issue number.
 - `job merge` merges the base again when it moves during the CI wait, and ends as merged when the PR was merged by hand.
 - Fail closed when `git status` fails in the checkout update, for a bad `FACTORY_PROJECT` or a missing config, and when `factory onboard` names another repo's project.
 - Hardened roadmap sync, roadmap check, stage waits and MCP quarantine; read-only tokens are caught.
+- `RM-094`: the dashboard test's timed-out-check orphan case no longer flakes on a slow runner; it stops the check only once its stand-in `gh` runs, and polls to a deadline instead of a fixed 2-second sleep.
 
 ## [0.1.0]
 
