@@ -96,6 +96,7 @@ python factory/bin/factory run project-alpha 42
 python factory/bin/factory status project-alpha
 python factory/bin/factory submit project-alpha task.json   # RM-106: file {"title", "acceptance_criteria": [...]} as a queued issue; prints {"issue": N} JSON
 python factory/bin/factory status project-alpha 42        # RM-106: that issue's job stage, PR and evidence path as JSON
+python factory/bin/factory kaizen project-alpha   # the Kaizen report for the last 7 days (RM-068); --days N, --json
 python factory/bin/factory check project-alpha   # the readiness checklist again; --json for the rows
 python factory/bin/factory setup project-alpha   # the onboarding wizard: fix each row it can, asking first
 python factory/bin/factory roadmap project-alpha check   # check projects/project-alpha/roadmap.json; reads only
