@@ -12,6 +12,7 @@ expired owner. A claim file that cannot be read is never reclaimed: the job stay
 """
 
 import json
+import math
 import os
 import time
 from contextlib import contextmanager
@@ -30,14 +31,21 @@ def _locked(jobs, job_id):
     with (folder / "claims.lock").open("w") as f:
         proc.lock(f)
         path = folder / f"{job_id}.json"
-        try:
-            row = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
-        except (OSError, ValueError):
-            row = UNREADABLE
-        if row is not None and not (isinstance(row, dict) and isinstance(row.get("owner"), str)
-                                    and isinstance(row.get("expires_at"), (int, float))):
-            row = UNREADABLE
+        row = None  # no claim file: no claim
+        if path.exists():
+            try:
+                row = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                row = UNREADABLE
+            if not _valid(row):  # null, a list, a bool or NaN expiry, no owner: held, never reclaimed
+                row = UNREADABLE
         yield path, row
+
+
+def _valid(row):
+    expires = row.get("expires_at") if isinstance(row, dict) else None
+    return (isinstance(row, dict) and isinstance(row.get("owner"), str) and row["owner"] != ""
+            and type(expires) in (int, float) and math.isfinite(expires))
 
 
 def _write(path, job_id, owner, lease):
