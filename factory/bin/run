@@ -56,8 +56,11 @@ releases it. Every open reservation counts against today's room, whatever day it
 charged to the day it settles.
 
 Before a job moves, the run claims it (factory/bin/claim.py, RM-014): one atomic claim file per job with an owner
-and a lease, renewed before each step and released when the run leaves the job. A job another run holds is left
-for later; a claim whose lease expired is reclaimed, and the reclaim is a row in events.jsonl.
+and a five-minute lease, renewed by a heartbeat while its stages run and released when the run leaves the job. A job
+another run holds is left for later; a claim whose lease expired is reclaimed, and the reclaim is a row in
+events.jsonl. A run starts by recovering the jobs of runs that died mid-stage: each expired claim is dropped with a
+`claim-recovered` row naming the stage, and a `recovery:` line, and the job resumes in that stage as a failed stage
+does, from the stage's start.
 
 Each row in a job's usage.jsonl has a `class`: why the stage ended (ok, quota, transient, timeout, stall,
 limit, config or failed). A stage that hits the subscription's usage limit (quota) is not the job's fault:
@@ -165,9 +168,10 @@ RESERVATIONS = JOBS / "reservations.json"  # attempts running now, each holding 
 # A reservation older than this was left by a run that died: no attempt can still be running for it (watch kills an
 # attempt past TIMEOUT, twice at most when it restarts for new MCP tools), so it no longer counts.
 RESERVATION_LIFE = 2 * TIMEOUT + 600
-# RM-014: this run's claim on the job it works, renewed before each step (a step runs at most two stages).
-# ponytail: renewed per step, not by a heartbeat; a step that outlives its lease can lose the job to a later run.
-OWNER, LEASE = f"run-{os.getpid()}-{uuid.uuid4().hex[:8]}", 2 * RESERVATION_LIFE
+# RM-014: this run's claim on the job it works, renewed by a heartbeat thread while it works the job and checked
+# before each step. A run killed mid-stage leaves a claim that expires within LEASE, for the next run to recover.
+# ponytail: a killed attempt's budget reservation still counts until RESERVATION_LIFE, and its agent may live on.
+OWNER, LEASE = f"run-{os.getpid()}-{uuid.uuid4().hex[:8]}", 300
 RUN = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")  # this run's start, on each usage row: counts holds
 # The tools each MCP server has offered a stage, kept in the factory home: a server's first list is its baseline,
 # and a tool it adds later is quarantined (proc.mcp_grant). Parallel reviewers update it, so one at a time.
@@ -1001,6 +1005,10 @@ def main(argv):
         sys.exit(res.returncode)
     res = script("frontier")
     print((res.stdout + res.stderr).strip(), flush=True)
+    stage_of = lambda i: load(i)["stage"] if (JOBS / i / "job.json").exists() else None
+    for row in claim.recover(JOBS, OWNER, stage_of):  # runs that died mid-stage: their jobs resume in that stage
+        print(f"recovery: {row['job']} was left in {row['stage']} by {row['expired_owner']}, whose lease expired; "
+              "this run resumes it", flush=True)
     waiting(only)
     failed, held, touched = set(), set(), []
     while True:
@@ -1031,7 +1039,9 @@ def main(argv):
                     failed.add(int(issue))
                     continue
             touched.append(job_id)
-            if not process(job_id):
+            with claim.heartbeat(JOBS, job_id, OWNER, LEASE):
+                moved = process(job_id)
+            if not moved:
                 failed.add(int(issue))
             if load(job_id)["stage"] == "merged":  # the base moved: other open PRs may conflict now
                 waiting(only)
