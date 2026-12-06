@@ -49,6 +49,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 
 ### Fixed
 
+- `RM-060` (slice 1): a review round's `policy.md` copy is checked against the project's file every time the round starts or resumes: a copy is removed when the project has none, and one that differs (a reviewer edited it, or the rules changed mid-round) or is a link stops the review instead of being cited and hashed.
 - `RM-070`: `job feedback` refuses a needs-human job that holdouts are on for and that has no `holdouts.sh` (the holdout stage wrote none), pointing to `job retry`; feedback used to start round 2, where run refuses to write `holdouts.sh`, so the job could only be rejected (`factory/test_holdout_feedback.py`).
 - `RM-001` (test hygiene): `factory/test_issue_numbers.py` fails, naming the tests, when two tests in `factory/test_run.py` label the same fake issue number.
 - `RM-001` (test hygiene): issue 20 is no longer exempt in `factory/test_issue_numbers.py`; the invalid-PR-policy test labels its own issue 56 and checks for a job made from that issue, not for job id 020, so it no longer depends on running before the unattended-merge test.
