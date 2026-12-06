@@ -72,6 +72,10 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 
 ### Fixed
 
+- `RM-013`: the gate and the tier 2 always-stop read git's path list with `-z`, so a file whose name has a space, a quote or a non-ASCII byte is matched against `protected_paths` and the risk tiers; before, a tier 1 file such as `src/billing/café.py` passed the gate.
+- `RM-083`: cleanup refuses a merged job's working-copy path that holds `..`, which could fold away a link and delete a folder outside the worktrees area.
+- `RM-010`: two verdicts for one AC ID on the same `## Acceptance` line both count, so `AC-1: PASS a; AC-1: FAIL b` is a FAIL.
+- `RM-060`: when a reviewer changes the round's `policy.md`, an approved `job retry` drops that round's copy and every review written in it and reviews again under the project's file.
 - `RM-014`, `RM-075`: the dashboard no longer counts a `jobs/` folder without a `job.json` as a job. The `claims/` folder from `factory/bin/claim.py` had made the board show an HTTP 404 error and no jobs while jobs ran; a folder whose `job.json` is missing is now skipped and the rest of the board loads.
 - `RM-077`, `RM-108`: `factory/test_checks_template.py` and `factory/test_version.py` find bash through `proc.bash()`, so on Windows outside Git Bash they no longer pick WSL's bash, which cannot open Windows paths; `factory/test_bash_lookup.py` fails on any test that looks bash up with `shutil.which`.
 - `RM-108`: the build identity reads git with `--no-optional-locks`, so the factory processes that stamp it no longer take `.git/index.lock` in the HSF checkout and break a commit, checkout or pull running there at the same time.
