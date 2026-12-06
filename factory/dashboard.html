@@ -568,8 +568,7 @@ async function render() {
   const problems = current.installed ? []
     : [`${current.slug} has no local checkout with factory/ in it: set its path in config/projects.yaml`]
   const cards = new Map(COLUMNS.map((c) => [c, []]))
-  const events = jobs.length ? await fetchText(`${jobsDir()}events.jsonl`).then((t) => t.split('
-').flatMap((l) => {
+  const events = jobs.length ? await fetchText(`${jobsDir()}events.jsonl`).then((t) => t.split('\n').flatMap((l) => {
     try { return [JSON.parse(l)] } catch { return [] } // a row half-written by a running stage
   })).catch(() => []) : []
   for (const job of jobs) {

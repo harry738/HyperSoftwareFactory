@@ -3,7 +3,8 @@
 
     python scripts/test_dashboard_ac_chips.py
 
-Runs the pages' own verdictOf, acVerdict and roundVerdicts in node with a stubbed fetchFirst; prints a skip line
+Checks each page's whole inline script with node --check, then runs the pages' own verdictOf, acVerdict and
+roundVerdicts in node with a stubbed fetchFirst; prints a skip line
 and exits 0 when node is not installed.
 """
 
@@ -12,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -42,6 +44,19 @@ def chips(page, job, events):
     return json.loads(res.stdout)
 
 
+def test_every_inline_script_parses():
+    # the chip test runs only a few functions; a syntax error anywhere else would blank the page unseen
+    for page in PAGES:
+        scripts = re.findall(r"<script>(.*?)</script>", page.read_text(encoding="utf-8"), re.S)
+        assert scripts, page.name
+        for js in scripts:
+            with tempfile.TemporaryDirectory() as tmp:
+                f = Path(tmp) / "page.js"
+                f.write_text(js, encoding="utf-8")
+                res = subprocess.run(["node", "--check", str(f)], capture_output=True, text=True)
+            assert res.returncode == 0, (page.name, res.stderr)
+
+
 def test_ac_changes_show_on_round_chips():
     job = {"id": "007-x", "stage": "needs-human", "round": 3, "agents": {"reviewers": {"code": "s", "security": "s"}},
            "reviews": {"code": "CHANGES", "security": "PASS"}}
@@ -64,5 +79,6 @@ if __name__ == "__main__":
     if not shutil.which("node"):
         print("skip: node is not installed")
         sys.exit(0)
+    test_every_inline_script_parses()
     test_ac_changes_show_on_round_chips()
     print("ok")
