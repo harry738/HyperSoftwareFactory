@@ -44,6 +44,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 - `job merge` merges the base again when it moves during the CI wait, and ends as merged when the PR was merged by hand.
 - Fail closed when `git status` fails in the checkout update, for a bad `FACTORY_PROJECT` or a missing config, and when `factory onboard` names another repo's project.
 - Hardened roadmap sync, roadmap check, stage waits and MCP quarantine; read-only tokens are caught.
+- `RM-094`: the dashboard test's timed-out-check orphan case no longer flakes on a slow runner; it stops the check only once its stand-in `gh` runs, and polls to a deadline instead of a fixed 2-second sleep.
 
 ## [0.1.0]
 
