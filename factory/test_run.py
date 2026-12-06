@@ -394,7 +394,7 @@ def config(**changes):
 
 
 def label(n, *more):
-    gh_state(lambda s: s["issues"][n - 1].update(labels=["factory", *more]))
+    gh_state(lambda s: next(i for i in s["issues"] if i["number"] == n).update(labels=["factory", *more]))
 
 
 def stages_run(n):
@@ -426,7 +426,7 @@ def set_up():
     (TMP / "fake_gh.py").write_text(FAKE_GH)
     (TMP / "fake_claude.py").write_text(FAKE_CLAUDE)
     issues = [{"number": n, "title": f"Add feature {n}", "body": "Please add feature.txt", "labels": [],
-               "state": "OPEN", "comments": []} for n in range(1, 100)]
+               "state": "OPEN", "comments": []} for n in [*range(1, 100), *range(670, 675)]]  # 670-674: RM-010
     (TMP / "gh-state.json").write_text(json.dumps({"issues": issues, "prs": []}))
     label(1)  # the other issues join the queue one test at a time
     git("init", "-q", "--bare", "-b", "main", str(TMP / "origin.git"))
@@ -1097,14 +1097,15 @@ def test_the_pr_policy_reports_a_rule_for_every_open_pr():
 
 
 def test_an_invalid_pr_policy_refuses_the_run():
-    label(20)
+    label(56)
     jobs = {f: f.read_bytes() for f in JOBS.glob("*/job.json")}
     before = len(calls())
     config(pr={"rules": [{"then": "merge", "why": "it passed"}]})
     try:
         res = factory("run", "demo")
         assert res.returncode != 0 and "pr rule 1: then: merge is not built yet" in res.stdout, res.stdout + res.stderr
-        assert not list(JOBS.glob("020-*")) and len(calls()) == before, "the run must not start"
+        made = [f for f in JOBS.glob("*/job.json") if json.loads(f.read_text())["issue"] == 56]
+        assert not made and len(calls()) == before, "the run must not start"
         assert {f: f.read_bytes() for f in JOBS.glob("*/job.json")} == jobs, "no job changes"
         out = factory("onboard", (TMP / "origin.git").as_posix(), "--name", "demo").stdout
         assert "NO   PR policy: pr rule 1: then: merge is not built yet" in out, out
@@ -1120,8 +1121,8 @@ def test_an_invalid_pr_policy_refuses_the_run():
             assert res.returncode == 2 and message in res.stdout + res.stderr, (pr, res.stdout + res.stderr)
     finally:
         config(pr={"rules": []})
-        gh_state(lambda s: s["issues"][19].update(labels=[]))
-    assert config()["pr"] == {"rules": []} and gh_state()["issues"][19]["labels"] == []
+        gh_state(lambda s: s["issues"][55].update(labels=[]))
+    assert config()["pr"] == {"rules": []} and gh_state()["issues"][55]["labels"] == []
 
 
 def test_the_pr_policy_reruns_rounds_and_stops_only_trusted_job_prs():
@@ -2800,6 +2801,29 @@ def test_a_spec_that_drops_a_criterion_is_sent_back_once_and_reviewers_answer_pe
         [("code", n, {"AC-1": "PASS"}, ["AC-2", "AC-3"]) for n in (1, 2, 3)], rows
     told = [c["args"] for c in calls() if c["agent"] == "builder"][-1]
     assert "acceptance verdicts block approval" in told[told.index("-p") + 1], told
+
+
+def test_a_said_narrowing_stops_before_the_build_and_retry_reads_the_changed_issue():
+    issue = lambda s: next(i for i in s["issues"] if i["number"] == 670)
+    gh_state(lambda s: issue(s).update(body=ACCEPTANCE_ISSUE))
+    label(670)
+    res = factory("run", "demo", FAKE_SPEC_AC="1. AC-1: feature.txt exists\n2. AC-2: It holds the issue number.\n\n"
+                                              "## Notes\nNARROWED: AC-2: the round is not known when it is written")
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(670)
+    assert j["stage"] == "needs-human" and j["stopped_in"] == "spec", j
+    assert "builder" not in stages_run(670), stages_run(670)
+    said = issue(gh_state())["comments"][-1]
+    assert "narrows" in said and "and the round" in said and "the round is not known" in said, said
+    # the operator accepts it in the issue; retry writes the spec from the changed issue, not the old issue.md
+    gh_state(lambda s: issue(s).update(body=ACCEPTANCE_ISSUE.replace(",\r\n  and the round.", ".")))
+    retry(j["id"])
+    assert job_for_issue(670)["stage"] == "intake" and (JOBS / j["id"] / "intake-1.md").exists(), job_for_issue(670)
+    res = factory("run", "demo", FAKE_SPEC_AC="1. AC-1: feature.txt exists\n2. AC-2: It holds the issue number.")
+    assert res.returncode == 0, res.stdout + res.stderr
+    ran = stages_run(670)  # intake triaged the changed issue again before a spec writer or builder saw it
+    assert ran.count("intake") == 2 and ran.index("intake", 1) < ran.index("builder"), ran
+    assert "spec contract refused" not in res.stdout, res.stdout
 
 
 def test_a_spec_that_still_drops_a_criterion_goes_to_a_person():
