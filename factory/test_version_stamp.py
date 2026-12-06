@@ -112,8 +112,8 @@ def test_job_stamps_events_job_json_and_what_it_posts():
     assert out["posted"] == [f"<!-- factory -->\n### Factory: approved\n\nHSF {IDENTITY} · policy {out['policy']}"], out
     src = (BIN / "job").read_text(encoding="utf-8")
     assert '"created_by": proc.hsf()' in src
-    assert src.count('"--body", proc.footer(') == 4, "comments, the PR body and both issue bodies carry the footer"
-    assert src.count('"--body", ') == 4, "every body the engine posts carries the footer"
+    assert src.count('"--body", proc.footer(') == 5, "comments, both PR bodies and both issue bodies carry the footer"
+    assert src.count('"--body", ') == 5, "every body the engine posts carries the footer"
 
 
 def test_run_policy_and_roadmap_rows_carry_it():

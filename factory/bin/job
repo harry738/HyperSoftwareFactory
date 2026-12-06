@@ -1667,7 +1667,7 @@ def open_revert(job, sha, red):
     body = (f"{MARKER}\n{BASE} CI failed on {sha}, the merge commit of #{job['pr']}: {', '.join(red)}.\n\n"
             "This reverts it. The factory never merges this PR; the operator decides.")
     return gh("pr", "create", "--base", BASE, "--head", branch, "--title", f"Revert #{job['pr']}: {BASE} CI is red",
-              "--body", body, "--label", LABELS["human_merge"]).strip()
+              "--body", proc.footer(body, current_policy()), "--label", LABELS["human_merge"]).strip()
 
 
 def json_or_none(text):
