@@ -501,19 +501,20 @@ def quota_seen(j, agent, started, ran):
         QUOTA_STATUS.write_text(json.dumps({**(reading or {}), "blind": blind}), encoding="utf-8")
 
 
-def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None):
+def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None, policy=None):
     """One stage: a headless Claude Code run, inside its limits. True when it finished cleanly.
     `tools` narrows which tools exist, `allow` what they may do without asking; the rest is denied.
-    However it ends, a reservation an attempt took and did not settle is released."""
+    However it ends, a reservation an attempt took and did not settle is released. `policy` is the sha256 of the
+    policy.md the stage was handed, for its usage rows (RM-060)."""
     reserved = []
     try:
-        return attempts(j, agent, message, reserved, model, resume, allow, tools)
+        return attempts(j, agent, message, reserved, model, resume, allow, tools, policy)
     finally:
         for rid in reserved:
             release(rid)
 
 
-def attempts(j, agent, message, reserved, model, resume, allow, tools):
+def attempts(j, agent, message, reserved, model, resume, allow, tools, policy=None):
     d = JOBS / j["id"]
     definition = agent_definition(agent)
     definition["model"] = model or definition["model"]
@@ -636,6 +637,8 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools):
                    "policy_id": POLICY, "hsf": HSF, "run": RUN, "agent_sha256": definition["sha256"]}
             if cost is None:
                 row["estimated"] = True
+            if policy:  # RM-060: the rules it was handed, hashed before it ran, not the file as it left it
+                row["policy_md_sha256"] = policy
             if row["class"] == "quota" and quota_clear(started):  # the windows have room: retry, or the ladder, as before
                 row["class"] = "failed" if UNAVAILABLE.search(str(result.get("result") or "")) else "transient"
             with budget_lock() as running:  # parallel reviewers each count their own holds, not each other's
@@ -761,6 +764,13 @@ def review(j):
         subprocess.run(["git", *args], cwd=here, capture_output=True, check=True).stdout
         for args in (["log", "--oneline", span.replace("...", "..")], ["diff", "--no-color", "--no-ext-diff", "--no-textconv", span])))
 
+    try:  # RM-060: the project's policy.md, read-only, beside the diff; none is fine, an unreadable one is not
+        policy = proc.round_policy(LAYOUT["config"].parent, rd)
+    except ValueError as e:
+        return stop(j, f"policy.md: {e}; the reviewers do not start")
+    cite = (f" The project's policy is in round-{n}/policy.md: read it, do not change it, and cite each of its rules "
+            "your verdict applies.") if policy else ""
+
     def one(r, extra="", resume=None):
         page = f" Port: {port(j, 1)}." if r in {"ux", "ui"} else ""
         if page and DOCKER:  # the launcher starts the dev server beside the page reviewers' containers, under this name
@@ -775,8 +785,11 @@ def review(j):
         allow = ["Read", "Grep", "Glob", f"Edit(/{rule})", *(["Bash(node *)"] if page else [])]
         tools = ["Read", "Grep", "Glob", "Write", *(["Bash"] if page else [])]
         read = f" You cannot run git: the commits and the diff are in round-{n}/changes.diff."
-        ok = run_agent(j, f"reviewer-{r}", f"Review round {n}.{page}{read}{extra}", model=reviewers[r], resume=resume,
-                       allow=allow, tools=tools)
+        ok = run_agent(j, f"reviewer-{r}", f"Review round {n}.{page}{read}{cite}{extra}", model=reviewers[r], resume=resume,
+                       allow=allow, tools=tools, policy=policy)
+        copy = rd / "policy.md"  # a page reviewer's node can write anywhere: the rules the others read must not move
+        if policy and (not copy.is_file() or hashlib.sha256(copy.read_bytes()).hexdigest() != policy):
+            return stop(j, f"round-{n}/policy.md changed while reviewer-{r} ran; the round's verdicts do not count")
         if path.exists():  # the engine records which commit the verdict is for, as the gate does in checks.md
             verdict, _, rest = path.read_text().partition("\n")
             path.write_text(f"{verdict}\nCOMMIT: {commit}\n" + re.sub(r"\ACOMMIT:.*\n", "", rest))
