@@ -94,6 +94,7 @@ Label a small issue `factory` with acceptance criteria. Then run:
 ```bash
 python factory/bin/factory run project-alpha 42
 python factory/bin/factory status project-alpha
+python factory/bin/factory kaizen project-alpha   # the Kaizen report for the last 7 days (RM-068); --days N, --json
 python factory/bin/factory check project-alpha   # the readiness checklist again; --json for the rows
 python factory/bin/factory setup project-alpha   # the onboarding wizard: fix each row it can, asking first
 python factory/bin/factory roadmap project-alpha check   # check projects/project-alpha/roadmap.json; reads only

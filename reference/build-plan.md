@@ -209,7 +209,7 @@ Status values: `planned`, `proposed`, `in progress`, `blocked`, `implemented`, `
 | RM-065 | A8 | P5 | Engine-written project learnings from `CHANGES`, `DECLINE` and escapes, with weekly condensation | Planned | — |
 | RM-066 | F1 | P2 | **3-lab Shadow Dev Council** (pulled from R5 to Phase 2 via `RM-088` at $0 API spend; shadow-only until L3) | Planned | — |
 | RM-067 | F2 | P4 | **Hermes on Telegram** Operator Copilot & Watchdog (alerts, status, schedules, bounded commands; zero GitHub write tokens) | Planned | — |
-| RM-068 | F3 | P5 | Weekly Kaizen, inside view (DORA metrics, escalation/edit rates, cost per job, council agreement, curated learnings) | Planned | — |
+| RM-068 | F3 | P5 | Weekly Kaizen, inside view (DORA metrics, escalation/edit rates, cost per job, council agreement, curated learnings) | In progress | stand-in tested (slice 1: `factory kaizen` report, `factory/test_kaizen.py`) |
 | RM-069 | F4 | P4 | **Grok Bot market watch** (external X & web intelligence via untrusted drop-folder + tool-less summariser; zero GitHub tokens) | Planned | — |
 | RM-070 | F5 | P2 | Unseen holdout checks written from spec without diff (authored by a non-builder lab via `RM-089`) | Planned | — |
 | RM-071 | F6 | P4 | Staging/canary deploy step with post-deploy health check and rehearsed automatic rollback | Planned | — |
