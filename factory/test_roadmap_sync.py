@@ -401,8 +401,10 @@ def test_writes_only_the_status_file():
     changed = {k for k in before.keys() | after.keys() if before.get(k) != after.get(k)}
     assert changed == {str(Path("projects/project-alpha/roadmap.status.json")),
                        str(Path("projects/project-alpha/ROADMAP.md")),
-                       str(Path("projects/project-alpha/roadmap.runs.jsonl"))}, changed
-    assert not any(k.endswith(".lock") for k in after), after.keys()
+                       str(Path("projects/project-alpha/roadmap.runs.jsonl")),
+                       str(Path("projects/project-alpha/roadmap.lock"))}, changed  # empty: held, never written
+    assert [k for k in after if k.endswith(".lock")] == [str(Path("projects/project-alpha/roadmap.lock"))]
+    assert not [k for k in after if k.endswith(".tmp")], after.keys()
 
 
 # 15
