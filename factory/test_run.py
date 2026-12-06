@@ -2802,6 +2802,25 @@ def test_a_spec_that_drops_a_criterion_is_sent_back_once_and_reviewers_answer_pe
     assert "acceptance verdicts block approval" in told[told.index("-p") + 1], told
 
 
+def test_a_said_narrowing_stops_before_the_build_and_retry_reads_the_changed_issue():
+    gh_state(lambda s: s["issues"][40].update(body=ACCEPTANCE_ISSUE))
+    label(41)
+    res = factory("run", "demo", FAKE_SPEC_AC="1. AC-1: feature.txt exists\n2. AC-2: It holds the issue number.\n\n"
+                                              "## Notes\nNARROWED: AC-2: the round is not known when it is written")
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(41)
+    assert j["stage"] == "needs-human" and j["stopped_in"] == "spec", j
+    assert "builder" not in stages_run(41), stages_run(41)
+    said = gh_state()["issues"][40]["comments"][-1]
+    assert "narrows" in said and "and the round" in said and "the round is not known" in said, said
+    # the operator accepts it in the issue; retry writes the spec from the changed issue, not the old issue.md
+    gh_state(lambda s: s["issues"][40].update(body=ACCEPTANCE_ISSUE.replace(",\r\n  and the round.", ".")))
+    retry(j["id"])
+    res = factory("run", "demo", FAKE_SPEC_AC="1. AC-1: feature.txt exists\n2. AC-2: It holds the issue number.")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "builder" in stages_run(41) and "spec contract refused" not in res.stdout, res.stdout
+
+
 def test_a_spec_that_still_drops_a_criterion_goes_to_a_person():
     gh_state(lambda s: s["issues"][46].update(body=ACCEPTANCE_ISSUE))
     label(47)

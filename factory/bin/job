@@ -1700,7 +1700,8 @@ def cmd_stop(job, why):
 
 def cmd_retry(job, given=None):
     """Put a job that a limit stopped back in the stage it stopped in, with a fresh budget. The operator first
-    sees what would be retried, then approves exactly that: if the job moved in between, the approval is refused."""
+    sees what would be retried, then approves exactly that: if the job moved in between, the approval is refused.
+    A job stopped in spec reads its issue again first, so a changed acceptance list reaches the spec writer."""
     if job["stage"] != "needs-human" or not job.get("stopped_in"):
         die(f"{job['id']} wasn't stopped by a limit; give feedback or merge its PR")
     wt = Path(job["worktree"])
@@ -1735,6 +1736,8 @@ def cmd_retry(job, given=None):
     if not proc.approved(JOBS, "retry", job["id"], shown, given):
         die(f"{job['id']} is not what approval {given} was for (now: {said}); run `job retry {job['id']}` again")
     require_slot(job["id"])
+    if job["stopped_in"] == "spec":  # the stop asked for a change to the issue: write the spec from the issue as it is now
+        write_issue_md(job)
     label("issue", job["issue"], remove=LABELS["needs_human"])
     job["stage"], job["ended"] = job.pop("stopped_in"), None
     if CONFIG.get("job_budget_usd"):
