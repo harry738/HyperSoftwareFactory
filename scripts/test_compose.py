@@ -1,11 +1,16 @@
 """deploy/compose.yaml: only the launcher holds the Docker socket, the launcher has no network, job containers
-share their networks with their proxies only, and only egress-model injects the model login on an agent-only network."""
+share their networks with their proxies only, and only egress-model injects the model login on an agent-only network.
+Also deploy/Dockerfile's Python requirements: the image installs requirements.txt as root at build time, read-only
+for the factory user. The Docker test builds the real image and runs only where a Linux Docker engine answers."""
 
+import re
+import subprocess
 from pathlib import Path
 
 import yaml
 
-COMPOSE = yaml.safe_load((Path(__file__).resolve().parents[1] / "deploy" / "compose.yaml").read_text(encoding="utf-8"))
+ROOT = Path(__file__).resolve().parents[1]
+COMPOSE = yaml.safe_load((ROOT / "deploy" / "compose.yaml").read_text(encoding="utf-8"))
 SERVICES = COMPOSE["services"]
 
 
@@ -136,6 +141,44 @@ def test_the_quota_volume_is_written_by_egress_model_and_read_only_in_control():
     assert mounts == {"control": ["quota:/run/quota:ro"], "egress-model": ["quota:/run/quota"],
                       "launcher": [], "egress": [], "egress-jobs": []}, mounts
     assert "egress-model" in SERVICES["control"].get("depends_on", []), "the writer fills the new volume first"
+
+
+def test_the_image_installs_requirements_txt_as_root_and_names_no_package_itself():
+    dockerfile = (ROOT / "deploy" / "Dockerfile").read_text(encoding="utf-8")
+    ignore = (ROOT / "deploy" / "Dockerfile.dockerignore").read_text(encoding="utf-8").splitlines()
+    assert "!requirements.txt" in ignore, ignore
+    lines = dockerfile.splitlines()
+    assert [l for l in lines if l.startswith("COPY ") and "requirements.txt" in l], "the Dockerfile copies requirements.txt"
+    install = [i for i, l in enumerate(lines) if re.search(r"pip install .*-r \S*requirements\.txt", l)]
+    assert install, "the Dockerfile runs pip install -r on requirements.txt"
+    assert install[0] < lines.index("USER factory"), "the install runs as root, before USER factory"
+    names = [re.split(r"[\s<>=!~;\[]", l.split("#")[0].strip())[0]
+             for l in (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines() if l.split("#")[0].strip()]
+    assert names, "requirements.txt names packages"
+    for name in names:
+        assert name.lower() not in dockerfile.lower(), f"{name} comes from requirements.txt, not the Dockerfile"
+
+
+def test_yaml_imports_in_the_built_image_as_the_factory_user_from_a_root_owned_read_only_folder():
+    try:
+        res = subprocess.run(["docker", "info", "--format", "{{.OSType}}"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        res = None
+    if not res or res.returncode != 0 or res.stdout.strip() != "linux":
+        print("skipped: no Linux Docker engine here")
+        return
+    image = "software-factory:requirements-test"
+    res = subprocess.run(["docker", "build", "-t", image, "-f", str(ROOT / "deploy" / "Dockerfile"), str(ROOT)],
+                         capture_output=True, text=True, timeout=900)
+    assert res.returncode == 0, res.stdout + res.stderr
+    locked = ["docker", "run", "--rm", "--network", "none", "--user", "10001:10001", "--read-only",
+              "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", image]
+    res = subprocess.run([*locked, "python", "-c", "import yaml"], capture_output=True, text=True, timeout=120)
+    assert res.returncode == 0, res.stdout + res.stderr
+    check = ("import os, yaml; d = os.path.dirname(yaml.__file__); "
+             "print(os.stat(d).st_uid, os.access(d, os.W_OK))")
+    res = subprocess.run([*locked, "python", "-c", check], capture_output=True, text=True, timeout=120)
+    assert res.returncode == 0 and res.stdout.split() == ["0", "False"], res.stdout + res.stderr
 
 
 if __name__ == "__main__":
