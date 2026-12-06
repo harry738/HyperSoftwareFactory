@@ -37,6 +37,9 @@
                                                                      or a project's, recorded by `factory run`
   factory config rollback <rev>                                      write revision <rev>'s content back to its file,
                                                                      recorded as a new revision; history is kept
+  factory grade <project>                                            grade the factory's merges 14 days on: reverted,
+                                                                     hot-fixed or clean, into jobs/grading.jsonl
+                                                                     (factory/bin/grade); report only
   factory evidence verify <job | project/job>                        check a job's evidence-bundle.json: its hash chain
                                                                      and its signature with the factory's evidence key
   factory test-drive [--pace <seconds>]                              one job end to end in a new throwaway home, with
@@ -600,6 +603,8 @@ def main(argv):
         except ValueError as e:
             die(str(e))
         print(f"{file} is revision {argv[2]} again ({digest[:12]}), recorded as a new revision")
+    elif argv[:1] == ["grade"] and len(argv) == 2:
+        sys.exit(in_project(argv[1], "grade"))
     elif argv[:2] == ["evidence", "verify"] and len(argv) == 3:
         verify_evidence(argv[2])
     elif argv[:1] == ["test-drive"] and (len(argv) == 1 or (len(argv) == 3 and argv[1] == "--pace"
