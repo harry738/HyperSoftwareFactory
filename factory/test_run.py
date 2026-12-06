@@ -315,6 +315,8 @@ elif agent == "spec-writer" and os.environ.get("FAKE_SPEC"):
 elif agent == "spec-writer":  # FAKE_SPEC_FIXED: what it writes when sent back
     criteria = ("--resume" in a and os.environ.get("FAKE_SPEC_FIXED")) or os.environ.get("FAKE_SPEC_AC") or "1. AC-1: feature.txt exists"
     (folder / "spec.md").write_text("# %s\n\n## Acceptance criteria\n" % job["title"] + criteria + "\n\n## Out of scope\nNothing.\n")
+elif agent == "holdout" and os.environ.get("FAKE_SILENT") != agent:  # RM-070: written from spec.md only
+    (folder / "holdouts.sh").write_text("test -f feature.txt && echo AC-1 held\n")
 elif agent == "builder":
     skip = os.environ.get("FAKE_GATE_FAIL", "") and job["round"] == 1  # round 1 commits without the file checks.sh tests
     (worktree / ("draft.txt" if skip else "feature.txt")).write_text("issue %d round %d\n" % (job["issue"], job["round"]))
@@ -2886,6 +2888,28 @@ def test_a_closed_schedule_window_stops_the_run_before_the_next_stage():  # RM-0
         (CONF / "config.json").write_text(json.dumps(c))
     assert factory("run", "demo").returncode == 0 and job_for_issue(41)["stage"] == "needs-human", job_for_issue(41)
 
+
+def holdout_issue(n):  # RM-070: an issue past the 99 that set_up makes, queued
+    gh_state(lambda s: s["issues"].append({"number": n, "title": f"Add feature {n}", "body": "Please add feature.txt",
+                                           "labels": ["factory"], "state": "OPEN", "comments": []}))
+
+
+def test_the_holdout_stage_writes_holdouts_sh_before_the_first_build():
+    config(holdouts=True)
+    try:
+        holdout_issue(1340)
+        assert factory("run", "demo").returncode == 0
+        assert job_for_issue(1340)["stage"] == "needs-human", job_for_issue(1340)
+        assert stages_run(1340)[:4] == ["intake", "spec-writer", "holdout", "builder"], stages_run(1340)
+        assert "AC-1 held" in (JOBS / job_for_issue(1340)["id"] / "round-1" / "holdouts.log").read_text()
+        holdout_issue(1341)  # a holdout stage that writes nothing stops the job before any build
+        assert factory("run", "demo", FAKE_SILENT="holdout").returncode == 0
+        j = job_for_issue(1341)
+        assert j["stage"] == "needs-human" and j["stopped_in"] == "build" and "builder" not in stages_run(1341), j
+        said = next(i for i in gh_state()["issues"] if i["number"] == 1341)["comments"][-1]
+        assert "wrote no holdouts.sh" in said, said
+    finally:
+        config(holdouts=False)
 
 if __name__ == "__main__":
     began = time.monotonic()
