@@ -219,7 +219,7 @@ Status values: `planned`, `proposed`, `in progress`, `blocked`, `implemented`, `
 | RM-075 | F10 | P3 | Kanban job view on the dashboard (stage columns, cost/duration badges, event detail) | In progress | stand-in tested (browser) |
 | RM-076 | F11 | P5 | Plugin / thin-client distribution for one-line install over container engine | Planned | — |
 | RM-077 | — | P1/P2 | Complexity check, secret scan and dependency audit examples in template `checks.sh` | Unscheduled | — |
-| RM-078 | — | P1 | Verify model prices in `factory/config.json` against published price lists | Implemented | stand-in tested (all five entries matched the published pricing page on 2026-12-05; `factory/test_prices.py` checks each entry's keys and positive values) |
+| RM-078 | — | P1 | Verify model prices in `factory/config.json` against published price lists | Implemented | stand-in tested (all five entries matched the published pricing page on 2026-12-06; `factory/test_prices.py` checks each entry's keys and positive values) |
 | RM-079 | — | P2 | Script-checkable rule detecting narrowed acceptance criteria | Implemented | stand-in tested |
 | RM-080 | — | P1 | CI parity: spec-writer checks environment pins; builder is informed where CI differs | Unscheduled | — |
 | RM-081 | — | P2 | SQL/RLS security checklist in project-owned rules (kept out of project-neutral agents) | Unscheduled | — |
