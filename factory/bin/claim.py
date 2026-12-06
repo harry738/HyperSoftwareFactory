@@ -8,7 +8,8 @@
 A claim is jobs/claims/<job>.json, {"job", "owner", "at", "expires_at"} in epoch seconds, written in one replace
 while jobs/claims/claims.lock is held, so two processes can never both take a job. A claim past its expires_at may
 be taken by another owner, and that reclaim is a `claim-reclaimed` row in the jobs folder's events.jsonl naming the
-expired owner. A claim file that cannot be read is never reclaimed: the job stays held until a person removes it.
+expired owner, stamped with the run's policy id (FACTORY_POLICY) and `hsf`. A claim file that cannot be read is never
+reclaimed: the job stays held until a person removes it.
 """
 
 import json
@@ -64,7 +65,7 @@ def claim(jobs, job_id, owner, lease):
         if reclaimed:
             event = {"at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "job": job_id,
                      "type": "claim-reclaimed", "expired_owner": row["owner"], "expired_at": row["expires_at"],
-                     "owner": owner}
+                     "owner": owner, "policy_id": os.environ.get("FACTORY_POLICY"), "hsf": proc.hsf()}
             with (jobs / "events.lock").open("w") as held:  # the lock factory/bin/job takes for the same file
                 proc.lock(held)
                 with (jobs / "events.jsonl").open("a") as f:
