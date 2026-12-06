@@ -269,8 +269,10 @@ def section(path, heading):
 
 def changed_files(job):
     """Paths the branch changes. --no-renames lists both paths of a rename, as the gate's protected_changes does,
-    so a file moved out of a sensitive or risk tier 2 path still counts."""
-    return git(job, "diff", "--no-renames", "--name-only", f"origin/{BASE}...{head(job)}").stdout.split()
+    so a file moved out of a sensitive or risk tier 2 path still counts. -z: a path with a space, a quote or a
+    non-ASCII byte comes back whole and unquoted."""
+    out = git(job, "diff", "-z", "--no-renames", "--name-only", f"origin/{BASE}...{head(job)}").stdout
+    return [n for n in out.split("\0") if n]
 
 
 def matches(name, patterns):

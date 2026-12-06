@@ -103,7 +103,7 @@ def die(msg):
 
 
 def git(worktree, *args):
-    res = subprocess.run(["git", *args], cwd=worktree, capture_output=True, text=True)
+    res = subprocess.run(["git", *args], cwd=worktree, capture_output=True, encoding="utf-8", errors="replace")
     if res.returncode != 0:
         die(f"`git {' '.join(args)}` failed: {res.stderr.strip()}")
     return res.stdout
@@ -122,10 +122,12 @@ def protected_changes(worktree, ref="HEAD"):
     """Files under protected_paths or risk tier 1 that the branch (`ref` in the repository at
     `worktree`) added, modified, deleted, or renamed or copied in or out of."""
     patterns = protected_patterns()
-    diff = git(worktree, "diff", "--name-status", f"origin/{CONFIG['base_branch']}...{ref}")
+    # -z: a path with a quote, tab or non-ASCII byte comes back unquoted, so `.github/*` still matches it
+    tokens = git(worktree, "diff", "-z", "--name-status", f"origin/{CONFIG['base_branch']}...{ref}").split("\0")
     hits = []
-    for line in diff.splitlines():
-        status, *paths = line.split("\t")
+    while len(tokens) > 1:
+        status = tokens.pop(0)
+        paths = [tokens.pop(0) for _ in range(2 if status[:1] in "RC" else 1)]
         for path in paths:  # renames and copies list the old path and the new one
             if any(fnmatch.fnmatch(path, pattern) for pattern in patterns):
                 hits.append(f"{status[0]} {path}")
