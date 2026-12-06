@@ -23,6 +23,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 - `RM-094`: hash-bound `RETRY` and `STOP` for a job on localhost.
 - `RM-004`: atomic stage budget reservations, and a stopped gate is cancelled.
 - `RM-006`: one issue filed when `checks.sh` flakes repeatedly.
+- `RM-063` (slice 1): `factory grade <project>`, a report-only grading of factory merges 14 days on: reverted, hot-fixed or clean, from merged PRs citing them, with the verdict and policy beside each row in `jobs/grading.jsonl`.
 - `RM-007`: the author check, and `rerun`, `round` and `stop-line` actions in `pr.rules`.
 - `RM-008`: stop the line on a red base branch.
 - `RM-009`: one merge at a time per project, with a merge lock.
