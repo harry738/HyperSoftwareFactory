@@ -28,6 +28,11 @@ A project with a roadmap.json then syncs its roadmap (factory/bin/roadmap sync
 --run), before any job. The sync drives nothing yet: a refused, halted or failed
 sync is reported and the run goes on.
 
+A merged job's working copy is not deleted when it merges: the run deletes the copies of merged jobs in a background
+thread from its start (factory/bin/cleanup.py), and once more after its last job. Only a folder inside the project's
+worktrees area is deleted, never through a link; a refusal or a failed delete is a `cleanup` row in events.jsonl and
+never fails the run.
+
 With `runner` "docker" in $FACTORY_HOME/config.json, each agent stage runs in its own job container, started
 by the launcher (factory/bin/launcher): it sees the job's working copy at /work, its inputs (the job folder without
 job.json and the cost rows) read-only at /job, and writes to an empty /out, from which this script copies in only
@@ -50,6 +55,14 @@ settles the reservation, at its real cost or, when it reported none, at the rese
 releases it. Every open reservation counts against today's room, whatever day it was made, since its usage row is
 charged to the day it settles.
 
+Before a job moves, the run claims it (factory/bin/claim.py, RM-014): one atomic claim file per job with an owner
+and a lease, renewed before each step and released when the run leaves the job. A job another run holds is left
+for later; a claim whose lease expired is reclaimed, and the reclaim is a row in events.jsonl.
+
+With `concurrency` 2 or more in the project's config.json, the run works two claimed jobs at once, but only when
+both issue bodies declare paths under a `## Paths` heading and no path of one is, or lies under, a path of the other
+(factory/bin/disjoint.py, RM-049); otherwise one at a time. Merges stay one at a time (RM-009).
+
 Each row in a job's usage.jsonl has a `class`: why the stage ended (ok, quota, transient, timeout, stall,
 limit, config or failed). A stage that hits the subscription's usage limit (quota) is not the job's fault:
 the run ends the same way, the job stays in its stage, and the next run resumes the stage's session.
@@ -64,6 +77,7 @@ a higher one) whose reset is still ahead ends the run the same way, until the re
 run. A stage that made model calls while no new reading arrived prints "quota gate blind", a warning only.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -80,6 +94,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import acceptance
+import claim
+import cleanup
+import disjoint
 import proc
 
 proc.setup()
@@ -97,6 +114,7 @@ CLAUDE = shlex.split(os.environ.get("FACTORY_CLAUDE", "claude"))  # tests point 
 DOCKER = proc.runner(CENTRAL) == "docker"  # an unsupported runner refuses the whole run here, before any job moves
 # The policy this run works under, recorded first when either config.json changed; every usage row carries it.
 POLICY = os.environ["FACTORY_POLICY"] = proc.record_policy(os.environ["FACTORY_HOME"], os.environ["FACTORY_PROJECT"], CENTRAL, CONFIG)
+HSF = proc.hsf()  # this run's build identity (RM-108), on every usage and event row it writes
 if LIMITS := proc.containers_problem(os.environ["FACTORY_HOME"], CONFIG, CENTRAL):  # and so does a project outside a central limit
     sys.exit(f"factory: {LIMITS} ({LAYOUT['config']}); this run does not start")
 CONTAINERS = proc.containers(CENTRAL, CONFIG)[0]  # valid: checked just above
@@ -143,7 +161,8 @@ QUOTA_STATUS = JOBS.parent / "quota-status.json"  # the last reading and whether
 QUOTA_UNKNOWN = []  # "quota: unknown" is said once per run
 VERIFY = (BIN.parents[1] / "deploy" / "verify.py").as_posix()  # the same path in the image's job containers
 # docker mode: the one file each stage may write, copied from its output folder into the job folder.
-OUTPUTS = {"intake": "intake.md", "spec-writer": "spec.md", "builder": "build.md", "approver": "decision.md"}
+OUTPUTS = {"intake": "intake.md", "spec-writer": "spec.md", "holdout": "holdouts.sh", "builder": "build.md",
+           "approver": "decision.md"}
 # Reviewers run in parallel threads, and append mode on Windows is a seek and a write, not
 # one atomic append: two rows written at once can overwrite each other and break the file.
 USAGE_LOCK = threading.RLock()  # reentrant: reserve() reads the usage files while it holds it
@@ -151,11 +170,17 @@ RESERVATIONS = JOBS / "reservations.json"  # attempts running now, each holding 
 # A reservation older than this was left by a run that died: no attempt can still be running for it (watch kills an
 # attempt past TIMEOUT, twice at most when it restarts for new MCP tools), so it no longer counts.
 RESERVATION_LIFE = 2 * TIMEOUT + 600
+# RM-014: this run's claim on the job it works, renewed before each step (a step runs at most two stages).
+# ponytail: renewed per step, not by a heartbeat; a step that outlives its lease can lose the job to a later run.
+OWNER, LEASE = f"run-{os.getpid()}-{uuid.uuid4().hex[:8]}", 2 * RESERVATION_LIFE
 RUN = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")  # this run's start, on each usage row: counts holds
 # The tools each MCP server has offered a stage, kept in the factory home: a server's first list is its baseline,
 # and a tool it adds later is quarantined (proc.mcp_grant). Parallel reviewers update it, so one at a time.
 MCP_RECORD = LAYOUT["repo"].parent / "mcp-tools.json"
 MCP_LOCK = threading.Lock()
+# RM-049: with `concurrency` 2 or more, two claimed jobs on disjoint declared paths run at once (two at most for now).
+WIDTH = CONFIG.get("concurrency", 1)
+PAIRS = type(WIDTH) is int and WIDTH >= 2
 
 
 def script(name, *args, stdin=None):
@@ -228,11 +253,14 @@ class Wait(Exception):
 
 
 def agent_definition(name):
-    """One agent from .claude/agents/<name>.md: its instructions, model and tools.
-    Hooks in the file are dropped: this script runs the gate itself."""
-    _, front, body = (AGENTS / f"{name}.md").read_text(encoding="utf-8").split("---\n", 2)
+    """One agent from .claude/agents/<name>.md: its instructions, model and tools, and the file's sha256 (RM-108),
+    which each stage run's usage row records. Hooks in the file are dropped: this script runs the gate itself."""
+    raw = (AGENTS / f"{name}.md").read_bytes()  # hashed as read: the hash is of exactly what the stage runs with
+    text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")  # newlines as read_text reads them
+    _, front, body = text.split("---\n", 2)
     meta = dict(re.findall(r"^(tools|model): *(.+)$", front, re.M))
-    return {"prompt": body.strip(), "model": meta["model"], "tools": [t.strip() for t in meta["tools"].split(",")]}
+    return {"prompt": body.strip(), "model": meta["model"], "tools": [t.strip() for t in meta["tools"].split(",")],
+            "sha256": hashlib.sha256(raw).hexdigest()}
 
 
 def last_session(j, agent):
@@ -307,7 +335,7 @@ def mcp_record():
 def mcp_event(j, row, kind="mcp"):
     """An MCP grant decision (or, with kind, another typed row), in the job event log beside its stage changes."""
     row = {"at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "job": j["id"], "issue": j["issue"],
-           "type": kind, "policy_id": POLICY, **row}
+           "type": kind, "policy_id": POLICY, "hsf": HSF, **row}
     with (JOBS / "events.lock").open("w") as held:  # the lock factory/bin/job takes for the same file
         proc.lock(held)
         with (JOBS / "events.jsonl").open("a") as f:
@@ -480,19 +508,20 @@ def quota_seen(j, agent, started, ran):
         QUOTA_STATUS.write_text(json.dumps({**(reading or {}), "blind": blind}), encoding="utf-8")
 
 
-def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None):
+def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None, policy=None):
     """One stage: a headless Claude Code run, inside its limits. True when it finished cleanly.
     `tools` narrows which tools exist, `allow` what they may do without asking; the rest is denied.
-    However it ends, a reservation an attempt took and did not settle is released."""
+    However it ends, a reservation an attempt took and did not settle is released. `policy` is the sha256 of the
+    policy.md the stage was handed, for its usage rows (RM-060)."""
     reserved = []
     try:
-        return attempts(j, agent, message, reserved, model, resume, allow, tools)
+        return attempts(j, agent, message, reserved, model, resume, allow, tools, policy)
     finally:
         for rid in reserved:
             release(rid)
 
 
-def attempts(j, agent, message, reserved, model, resume, allow, tools):
+def attempts(j, agent, message, reserved, model, resume, allow, tools, policy=None):
     d = JOBS / j["id"]
     definition = agent_definition(agent)
     definition["model"] = model or definition["model"]
@@ -612,9 +641,11 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools):
             row = {"agent": agent, "model": m, "mcp": sorted(servers), "round": j["round"], "ok": how == "ok",
                    "how": how, "class": failure_class(how, result, tail), "cost_usd": cap if cost is None else cost,
                    "session": result.get("session_id"), "seconds": int(time.monotonic() - start), "day": today(),
-                   "policy_id": POLICY, "run": RUN}
+                   "policy_id": POLICY, "hsf": HSF, "run": RUN, "agent_sha256": definition["sha256"]}
             if cost is None:
                 row["estimated"] = True
+            if policy:  # RM-060: the rules it was handed, hashed before it ran, not the file as it left it
+                row["policy_md_sha256"] = policy
             if row["class"] == "quota" and quota_clear(started):  # the windows have room: retry, or the ladder, as before
                 row["class"] = "failed" if UNAVAILABLE.search(str(result.get("result") or "")) else "transient"
             with budget_lock() as running:  # parallel reviewers each count their own holds, not each other's
@@ -666,6 +697,15 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools):
 def build(j):
     d, n = JOBS / j["id"], j["round"]
     message = f"Build round {n}. Port: {port(j, 0)}."
+    # RM-070: the unseen holdout checks are written from spec.md before the first build, so there is no diff to see.
+    # ponytail: only docker mode keeps holdouts.sh from the builder; in local mode it is a file on the same machine.
+    if proc.holdouts_on(CONFIG) and not (d / "holdouts.sh").exists():
+        if n > 1:  # the branch has commits now: writing the holdouts here would let the stage see the diff
+            return stop(j, "Holdouts are on, but this job has no holdouts.sh from before its first build.")
+        if not run_agent(j, "holdout", "Write holdouts.sh from spec.md only."):
+            return False
+        if not (d / "holdouts.sh").is_file():
+            return stop(j, "Holdouts are on, but the holdout stage wrote no holdouts.sh. `job retry` runs it again.")
     if n > 1:
         prev = d / f"round-{n - 1}"
         feedback = max(d.glob("feedback-*.md"), key=lambda f: int(f.stem[9:]), default=None)  # feedback-10 after feedback-9
@@ -676,6 +716,13 @@ def build(j):
             message += f" The gate failed: read round-{n - 1}/checks.md and checks.log, fix it, commit, and update build.md."
         else:
             message += f" Round {n - 1} reviews are in round-{n - 1}/. Address every VERDICT: CHANGES, commit, and update build.md for round {n}."
+            if (prev / "review-code.md").exists():  # RM-079: a PASS that `job sync` turned into CHANGES
+                try:
+                    why = acceptance.verdict_problems((d / "spec.md").read_text(), (prev / "review-code.md").read_text())
+                except (OSError, UnicodeDecodeError) as e:
+                    why = f"could not read them: {e}"
+                if why:
+                    message += f" The code review's acceptance verdicts block approval: {why}"
     if not run_agent(j, "builder", message, resume=last_session(j, "builder") if n > 1 else None):
         return False
     if first_line(d / "build.md") == "STATUS: BLOCKED":
@@ -724,6 +771,13 @@ def review(j):
         subprocess.run(["git", *args], cwd=here, capture_output=True, check=True).stdout
         for args in (["log", "--oneline", span.replace("...", "..")], ["diff", "--no-color", "--no-ext-diff", "--no-textconv", span])))
 
+    try:  # RM-060: the project's policy.md, read-only, beside the diff; none is fine, an unreadable one is not
+        policy = proc.round_policy(LAYOUT["config"].parent, rd)
+    except ValueError as e:
+        return stop(j, f"policy.md: {e}; the reviewers do not start")
+    cite = (f" The project's policy is in round-{n}/policy.md: read it, do not change it, and cite each of its rules "
+            "your verdict applies.") if policy else ""
+
     def one(r, extra="", resume=None):
         page = f" Port: {port(j, 1)}." if r in {"ux", "ui"} else ""
         if page and DOCKER:  # the launcher starts the dev server beside the page reviewers' containers, under this name
@@ -738,8 +792,11 @@ def review(j):
         allow = ["Read", "Grep", "Glob", f"Edit(/{rule})", *(["Bash(node *)"] if page else [])]
         tools = ["Read", "Grep", "Glob", "Write", *(["Bash"] if page else [])]
         read = f" You cannot run git: the commits and the diff are in round-{n}/changes.diff."
-        ok = run_agent(j, f"reviewer-{r}", f"Review round {n}.{page}{read}{extra}", model=reviewers[r], resume=resume,
-                       allow=allow, tools=tools)
+        ok = run_agent(j, f"reviewer-{r}", f"Review round {n}.{page}{read}{cite}{extra}", model=reviewers[r], resume=resume,
+                       allow=allow, tools=tools, policy=policy)
+        copy = rd / "policy.md"  # a page reviewer's node can write anywhere: the rules the others read must not move
+        if policy and (not copy.is_file() or hashlib.sha256(copy.read_bytes()).hexdigest() != policy):
+            return stop(j, f"round-{n}/policy.md changed while reviewer-{r} ran; the round's verdicts do not count")
         if path.exists():  # the engine records which commit the verdict is for, as the gate does in checks.md
             verdict, _, rest = path.read_text().partition("\n")
             path.write_text(f"{verdict}\nCOMMIT: {commit}\n" + re.sub(r"\ACOMMIT:.*\n", "", rest))
@@ -812,6 +869,11 @@ def step(j):
             # RM-010: a script, not a model, holds the spec to every acceptance criterion in the issue
             rescoped = (d / "intake.md").exists() and re.search(r"^RESCOPED:\s*yes\s*$", (d / "intake.md").read_text(), re.M)
             why = acceptance.problems((d / "issue.md").read_text(), (d / "spec.md").read_text(), rescoped)
+            narrows = "" if why else acceptance.narrowings((d / "issue.md").read_text(), (d / "spec.md").read_text())
+            if narrows:  # an explicit narrowing is not the spec writer's call: a person decides
+                return stop(j, f"The spec narrows the issue's acceptance criteria: {narrows}\n\n"
+                               "Accept it by changing the issue's acceptance list, or reject it with an issue comment that"
+                               " the criterion stays; then `job retry` reads the issue again and writes the spec again.")
             if not why:
                 return advance(j, "build")
             say(j, f"the spec contract refused spec.md: {why}")
@@ -880,6 +942,8 @@ def process(job_id):
         j = load(job_id)
         if j["stage"] in DONE:
             return True
+        if not claim.renew(JOBS, job_id, OWNER, LEASE):  # its lease ran out and another run took the job
+            return say(j, "this run lost its claim on the job; stopping this job")
         if not step(j):
             return load(job_id)["stage"] in DONE  # a limit handed it to a person: that isn't a failed run
         after = load(job_id)
@@ -951,8 +1015,52 @@ def roadmap_sync():
         print(f"roadmap: the sync failed (exit {res.returncode}); the run goes on", flush=True)
 
 
+def take(row, failed, held):
+    """Create a queue row's job if it is new and claim it: (job id, its declared paths), or None when this run
+    may not work it now."""
+    action, issue, job_id, stage = row[:4]
+    if action == "new":
+        ok, out = job("create", issue)
+        if not ok:
+            print(out, flush=True)
+            failed.add(int(issue))
+            return None
+        job_id = out.splitlines()[-1].strip()
+    took, other = claim.claim(JOBS, job_id, OWNER, LEASE)  # before the job moves at all
+    if not took:
+        print(f"claim: {job_id} is held by {other['owner']}; this run leaves it", flush=True)
+        held.add(int(issue))
+        return None
+    if other:
+        print(f"claim: {job_id} reclaimed from {other['owner']}, whose lease had expired", flush=True)
+    if action != "new" and stage == "needs-info":  # the author replied
+        ok, out = job("advance", job_id, "intake")
+        if not ok:
+            print(out, flush=True)
+            failed.add(int(issue))
+            claim.release(JOBS, job_id, OWNER)
+            return None
+    issue_md = JOBS / job_id / "issue.md"
+    return job_id, disjoint.declared(issue_md.read_text(encoding="utf-8") if issue_md.exists() else "")
+
+
+def work(job_id, failed, held):
+    """Take one claimed job as far as it goes, then release it. A Halt goes up, to end the run."""
+    issue = load(job_id)["issue"]
+    try:
+        if not process(job_id):
+            failed.add(issue)
+    except Wait as e:
+        print(e, flush=True)
+        held.add(issue)
+    finally:
+        claim.release(JOBS, job_id, OWNER)
+
+
 def main(argv):
     update_checkout()
+    sweep = (JOBS, LAYOUT["worktrees"], None if DOCKER else REPO)
+    sweeping = cleanup.start(*sweep)  # merged jobs' working copies, deleted beside the run (RM-083)
     roadmap_sync()
     only = int(argv[0]) if argv else None
     res = script("policy")
@@ -967,31 +1075,40 @@ def main(argv):
         todo = [r for r in queue(only) if r[0] in {"new", "resume"} and int(r[1]) not in failed | held]
         if not todo:
             break
-        action, issue, job_id, stage = todo[0][:4]
-        ok, out = True, ""
-        if action == "new":
-            ok, out = job("create", issue)
-            job_id = out.splitlines()[-1].strip() if ok else None
-        elif stage == "needs-info":  # the author replied
-            ok, out = job("advance", job_id, "intake")
-        if not ok:
-            print(out, flush=True)
-            failed.add(int(issue))
+        first = take(todo[0], failed, held)
+        if not first:
             continue
-        touched.append(job_id)
-        try:
-            if not process(job_id):
-                failed.add(int(issue))
-            if load(job_id)["stage"] == "merged":  # the base moved: other open PRs may conflict now
-                waiting(only)
-        except Wait as e:
-            print(e, flush=True)
-            held.add(int(issue))
-        except Halt as e:
-            print(e, flush=True)
+        pair = [first]
+        for row in todo[1:] if PAIRS and first[1] else []:  # RM-049: a second job only on disjoint paths
+            second = take(row, failed, held)
+            if second and disjoint.disjoint(first[1], second[1]):
+                pair.append(second)
+                break
+            if second:  # it overlaps, or declares nothing: left for later, one at a time
+                claim.release(JOBS, second[0], OWNER)
+        touched += [job_id for job_id, _ in pair]
+        stops = []
+        if len(pair) == 1:
+            try:
+                work(first[0], failed, held)
+            except Halt as e:
+                stops = [e]
+        else:
+            print(f"concurrency: {pair[0][0]} and {pair[1][0]} run at once on disjoint paths", flush=True)
+            with ThreadPoolExecutor(2) as pool:
+                done = [pool.submit(work, job_id, failed, held) for job_id, _ in pair]
+            stops = [e for f in done if (e := f.exception())]  # a Halt, an isolation exit or a crash
+        if any(load(job_id)["stage"] == "merged" for job_id, _ in pair):  # the base moved: other PRs may conflict
+            waiting(only)
+        if stops:
+            if not isinstance(stops[0], Halt):
+                raise stops[0]
+            print(stops[0], flush=True)
             break
     if touched:
         print(job("summary", *dict.fromkeys(touched))[1], flush=True)
+    sweeping.join()
+    cleanup.sweep(*sweep)  # and those merged during this run, once its jobs are done
     sys.exit(1 if failed else 0)
 
 

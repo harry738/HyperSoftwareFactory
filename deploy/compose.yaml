@@ -1,5 +1,6 @@
 # The factory behind its egress proxies, with a launcher for job containers. From the repo root:
 #   docker compose -f deploy/compose.yaml up -d --build
+# With the version and commit on the image (RM-108), build first with HSF_VERSION and HSF_REVISION set: deploy/README.md.
 # control: the engine and the GitHub token, no Docker socket. launcher: the Docker socket, no network.
 # egress: control's proxy (the control list). egress-jobs: the job containers' proxy (project registries only).
 # egress-model: authenticating reverse proxy for agent stages only (injects the model login outside job containers).
@@ -24,6 +25,11 @@ services:
       args:
         CLAUDE_VERSION: ${CLAUDE_VERSION:-}
         PLAYWRIGHT_VERSION: ${PLAYWRIGHT_VERSION:-}
+        # RM-108: the image's version and commit labels, and the commit factory --version reports without .git.
+        HSF_VERSION: ${HSF_VERSION:-}
+        HSF_REVISION: ${HSF_REVISION:-}
+      # A version tag beside software-factory:local, which every service and job container runs.
+      tags: ["software-factory:${HSF_VERSION:-dev}"]
     command: ["sleep", "infinity"]
     networks: [inside]
     # egress-model first: its read-write mount of the quota volume fills a new volume from the image, owner and all.
@@ -110,6 +116,30 @@ services:
       # Passed through only when set in the shell or deploy/.env; never enters job containers.
       - CLAUDE_CODE_OAUTH_TOKEN
 
+  # RM-057, opt-in: `docker compose -f deploy/compose.yaml --profile console up -d console`, then http://127.0.0.1:8020/.
+  # The dashboard, read-only: no token, the factory home and job records mounted read-only, every POST refused
+  # (FACTORY_DASHBOARD_READONLY), and published on the host's 127.0.0.1 only. Not in control: control's network
+  # cannot publish a port, and control holds the GitHub token.
+  console:
+    <<: *locked
+    pull_policy: never
+    profiles: [console]
+    # ponytail: the dashboard script comes from this checkout, not the image; rebuild after pulling so they match.
+    command: ["python", "/opt/factory/scripts/factory-dashboard.py", "8020"]
+    networks: [console]
+    ports: ["127.0.0.1:${FACTORY_CONSOLE_PORT:-8020}:8020"]
+    depends_on: [control] # control's mount of the whole home volume creates the factory-home subpath
+    pids_limit: 256
+    mem_limit: 256m
+    tmpfs: ["/tmp:mode=1777"]
+    volumes:
+      - ../scripts/factory-dashboard.py:/opt/factory/scripts/factory-dashboard.py:ro
+      - {type: volume, source: home, target: /home/factory/factory-home, read_only: true, volume: {subpath: factory-home}}
+      - {type: volume, source: work, target: /home/factory/factory-home/work, read_only: true}
+    environment:
+      - FACTORY_DASHBOARD_READONLY=1
+      - FACTORY_DASHBOARD_BIND=0.0.0.0 # inside the container only; the host side is the 127.0.0.1 port above
+
 networks:
   inside:
     internal: true # no route out
@@ -129,6 +159,10 @@ networks:
     driver_opts:
       com.docker.network.bridge.gateway_mode_ipv4: isolated
   outside: {}
+  console:
+    # Not internal, or Docker publishes no port; no masquerade, so nothing in it reaches the internet.
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
 
 volumes:
   home: {}

@@ -76,6 +76,20 @@ ENV FACTORY_HOME=/home/factory/factory-home \
 # pip installs a project's tools here (the system is read-only). Appended, so they cannot shadow git or gh.
 ENV PATH=$PATH:/home/factory/.local/bin
 
+# The version and commit (RM-108), last so a new commit rebuilds only these layers. The labels are for
+# `docker inspect`; HSF_REVISION is the commit `factory --version` reports, since the image has no .git.
+# A version other than factory/VERSION fails the build, so a label never names another version.
+ARG HSF_VERSION=
+ARG HSF_REVISION=
+LABEL org.opencontainers.image.title="software-factory" \
+      org.opencontainers.image.source="https://github.com/harry738/HyperSoftwareFactory" \
+      org.opencontainers.image.version="${HSF_VERSION}" \
+      org.opencontainers.image.revision="${HSF_REVISION}"
+RUN if [ -n "$HSF_VERSION" ] && [ "$HSF_VERSION" != "$(cat /opt/factory/factory/VERSION)" ]; then \
+      echo "HSF_VERSION $HSF_VERSION is not factory/VERSION $(cat /opt/factory/factory/VERSION)" >&2; exit 1; \
+    fi
+ENV HSF_REVISION=${HSF_REVISION}
+
 USER factory
 WORKDIR /home/factory
 CMD ["sleep", "infinity"]

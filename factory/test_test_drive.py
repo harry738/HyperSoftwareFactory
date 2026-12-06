@@ -119,7 +119,7 @@ def test_runs_one_job_and_leaves_the_default_home_alone():
     job = json.loads(next((made / "home" / "work" / "demo" / "jobs").glob("001-*/job.json")).read_text())
     assert job["stage"] == "needs-human" and job["pr"] == 10, job  # approved, waiting for a person to merge
     pr = json.loads((made / "gh-state.json").read_text())["prs"][0]
-    assert pr["body"] == "Closes #1" and pr["isDraft"] is False, pr
+    assert pr["body"].startswith("Closes #1\n\nHSF ") and pr["isDraft"] is False, pr
     assert "test-drive: done." in res.stdout, res.stdout
     # The dashboard command for this home, with the stand-ins, so it never falls back to ~/factory-home or the real gh.
     command = f"FACTORY_HOME={shlex.quote((made / 'home').as_posix())}"  # quoted, as for a RUNNER~1 short path

@@ -1,0 +1,75 @@
+# Changelog
+
+All notable changes to HSF are recorded here. The format is [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and HSF uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). `factory/VERSION` holds the current version; a release is the annotated tag `vX.Y.Z` on `main`. While HSF is 0.x, a minor version brings features or breaking changes and a patch brings fixes. Features are named by their number in the [Feature register](reference/build-plan.md#feature-register).
+
+## [Unreleased]
+
+### Added
+
+- `RM-068` (slice 1): `factory kaizen <project> [--days N] [--json]`, a read-only report from `events.jsonl` and `usage.jsonl`: jobs started and merged, median lead time to merge, rounds per job, escalation rate, failed-stage rate and cost per merged job.
+- `RM-010` (slice 2): no silent narrowing. A spec that drops, merges or rewords an issue acceptance criterion passes the spec contract only with a line `NARROWED: AC-<n>: <why>`, and then `factory run` stops the job before the build for a person to decide. `job retry` on a job stopped in spec reads the issue again and puts the job back in intake, so the changed issue is triaged, rated and routed again before a spec writer sees it.
+- `RM-060` (slice 1): an optional `policy.md` in a project's factory home folder is copied into each review round for the reviewers to cite, the sha256 of the copy they were handed goes on each reviewer's `usage.jsonl` row as `policy_md_sha256`, and `factory check` reports it (row `policy-md`); a `policy.md` that is a link or a folder stops the review, and so does a reviewer that changes the round's copy. Merging is unchanged.
+- `RM-077`: commented, opt-in secret scan (gitleaks), dependency audit (osv-scanner) and complexity limit (lizard) examples in the template `factory/checks.sh`, which still fails until a project sets it up.
+- `RM-108`: one SemVer version in `factory/VERSION`, the build identity (`0.1.0+<commit>`, `.dirty` for local changes, `HSF_REVISION` or `unknown` without git), `factory --version`, this changelog and a CI check that `VERSION` is valid and has its section here; the Docker image's OCI version and revision labels, a `software-factory:<version>` tag beside `:local`, and `HSF_REVISION` set in the image. The identity is stamped as `hsf` on every `events.jsonl`, `usage.jsonl`, `roadmap.runs.jsonl` and `policy-revisions.jsonl` row and in `job.json`, and every PR body and comment the engine posts ends with `HSF <identity> · policy <id>`.
+- `RM-108`: `schema_version` in central and project `config.json` (newer or unknown refused, missing read as 1 and reported by `factory check`), `agent_sha256` on each stage's usage row and `CHECKS_SHA256` in `checks.md`.
+- `RM-108`: the onboarding PR `factory setup` opens ends with the same `HSF <identity> · policy <id>` footer.
+- `RM-070` (unseen holdout checks), slice 1: config.json `holdouts`; a `holdout` stage writes `holdouts.sh` from `spec.md` before the first build, kept out of every stage's inputs and in its own session folder; the gate runs it after `checks.sh`, and a failing or missing one fails the gate.
+- `RM-087`: zero-credential authenticating model proxy for job containers.
+- `RM-049` (concurrency), slice 1: with `concurrency` 2 in a project's `config.json`, `factory run` works two claimed jobs at once when both issue bodies declare disjoint paths under `## Paths` (`factory/bin/disjoint.py`); overlapping, undeclared or unsafe paths run one at a time, and merges stay one at a time.
+- `RM-014`: `factory run` claims each job before it moves it (`factory/bin/claim.py`): an atomic claim file with owner and lease, renewed before each step and released after; a job another run holds is left, and an expired lease is reclaimed with a `claim-reclaimed` row in `events.jsonl`.
+- `RM-005` (container isolation), slices 1 to 10: one run-a-command function, the launcher and agent stages in job containers, a job network with a short allowlist, `setup.sh` and the builder's checks in containers, a clone per job with commits imported as a bundle, the gate in a fresh container, central container limits a project can only tighten, a limited model login, test services from a central list, Docker self-hosting docs and one run per project at a time.
+- `RM-023` (roadmap autopilot RA-1): the roadmap file and `factory roadmap check`, `sync`, rank and `ROADMAP.md`, a sync at the start of every run with a run log, and a published snapshot with a stale-snapshot report.
+- `RM-057`: an opt-in read-only dashboard container (`--profile console`), published on the host's `127.0.0.1` only, with no token and every POST refused (`FACTORY_DASHBOARD_READONLY`).
+- `RM-023`: `factory roadmap <project> streak` counts the clean `run` syncs in a row in `roadmap.runs.jsonl` toward the 20-run dry-run bar and names the line that broke the count; it only reads.
+- `RM-084`: a roadmap view in the dashboard.
+- `RM-086`: the onboarding wizard, `factory setup` and the dashboard's `FIX` button.
+- `RM-101`: subscription quota gate and stage failure class.
+- `RM-102`: policy revisions, `factory config history` and `rollback`, and tighten-only run limits.
+- `RM-103`: hash-bound operator approvals.
+- `RM-104`: `factory test-drive`, and `--demo` with six scenario jobs on the dashboard.
+- `RM-105`: per-server MCP tool allowlist with quarantine.
+- `RM-081`: `reference/sql-rls-checklist.md`, a SQL and row-level security checklist for a project's own `AGENTS.md`, and `factory/test_agents_neutral.py`, which keeps database products and RLS terms out of `.claude/agents/`.
+- `RM-082`: `pr.route_labels` (default off) copies the listed labels a job's issue carries onto the PR the engine opens; an invalid list refuses the run.
+- `RM-107`: a job's evidence trail on the dashboard.
+- `RM-094`: hash-bound `RETRY` and `STOP` for a job on localhost.
+- `RM-094`: hash-bound `pause`, `resume` (the project's stop file) and roadmap `sync` POST actions on the localhost dashboard, one sync per project at a time; no buttons yet.
+- `RM-004`: atomic stage budget reservations, and a stopped gate is cancelled.
+- `RM-006`: one issue filed when `checks.sh` flakes repeatedly.
+- `RM-106` (slice 1): `factory submit <project> <task.json>` files a validated task as a queued issue and prints its number as JSON; `factory status <project> <issue>` prints the job's stage, PR and evidence path as JSON, the evidence only when its signed bundle verifies for the current round.
+- `RM-063` (slice 1): `factory grade <project>`, a report-only grading of factory merges 14 days on: reverted, hot-fixed or clean, from merged PRs citing them, with the verdict and policy beside each row in `jobs/grading.jsonl`.
+- `RM-007`: the author check, and `rerun`, `round` and `stop-line` actions in `pr.rules`.
+- `RM-008`: stop the line on a red base branch.
+- `RM-009`: one merge at a time per project, with a merge lock.
+- `RM-010`: spec contract with stable acceptance-criteria IDs and no dropped criteria.
+- `RM-013`: paths mapped to risk tiers; tier 1 fails the gate like a protected path.
+- `RM-013`: a tier 2 path is an always-stop, so a person merges the job.
+- `RM-013`: an optional `adr` readiness row; its FIX adds an ADR template to the onboarding PR.
+- `RM-015`: validated project run profiles (`schedule`, `tests`, `pr`, `merge`).
+- `factory loop`, a read-only dashboard Settings page, a PR policy report at the start of each run, and the main checkout brought up to the base branch at the start of every run.
+- Every feature has a permanent `RM-NNN` number; build rules for operator agents and shared review rules for CodeRabbit and Codex.
+- `RM-090` (first slice): an optional `mutation` command in a project's `config.json`; the gate runs it after `checks.sh` passes, records `MUTATION:` in `checks.md` and fails below `min_score`. Off by default; an invalid block fails closed.
+
+### Changed
+
+- The factory's command time limits win over project settings.
+- CI skips the suite on docs-only pull requests, cancels stale runs and gives the test jobs 90 minutes.
+
+### Fixed
+
+- `RM-014`, `RM-075`: the dashboard no longer counts a `jobs/` folder without a `job.json` as a job. The `claims/` folder from `factory/bin/claim.py` had made the board show an HTTP 404 error and no jobs while jobs ran; a folder whose `job.json` is missing is now skipped and the rest of the board loads.
+- `RM-077`, `RM-108`: `factory/test_checks_template.py` and `factory/test_version.py` find bash through `proc.bash()`, so on Windows outside Git Bash they no longer pick WSL's bash, which cannot open Windows paths; `factory/test_bash_lookup.py` fails on any test that looks bash up with `shutil.which`.
+- `RM-070`: `job feedback` refuses a needs-human job that holdouts are on for and that has no `holdouts.sh` (the holdout stage wrote none), pointing to `job retry`; feedback used to start round 2, where run refuses to write `holdouts.sh`, so the job could only be rejected (`factory/test_holdout_feedback.py`).
+- `RM-001` (test hygiene): `factory/test_issue_numbers.py` fails, naming the tests, when two tests in `factory/test_run.py` label the same fake issue number.
+- `RM-001` (test hygiene): issue 20 is no longer exempt in `factory/test_issue_numbers.py`; the invalid-PR-policy test labels its own issue 56 and checks for a job made from that issue, not for job id 020, so it no longer depends on running before the unattended-merge test.
+- `job merge` merges the base again when it moves during the CI wait, and ends as merged when the PR was merged by hand.
+- Fail closed when `git status` fails in the checkout update, for a bad `FACTORY_PROJECT` or a missing config, and when `factory onboard` names another repo's project.
+- Hardened roadmap sync, roadmap check, stage waits and MCP quarantine; read-only tokens are caught.
+- `RM-094`: the dashboard test's timed-out-check orphan case no longer flakes on a slow runner; it stops the check only once its stand-in `gh` runs, and polls to a deadline instead of a fixed 2-second sleep.
+
+## [0.1.0]
+
+The baseline before versioning. It has no tag; the first tag comes with the next release PR.
+
+### Added
+
+- Baseline: the central factory (`factory onboard`, `run`, `status`, `check`, `job`), the stage agents, the deterministic gate, independent reviewers and approver, fail-closed merge defaults, and the local dashboard.

@@ -4,6 +4,7 @@
 Usage: roadmap check
        roadmap sync [--run]
        roadmap view [--table]
+       roadmap streak
 
 check reads <home>/projects/<project>/roadmap.json and checks it against the
 format in reference/roadmap.md. Prints `ok: <path>` and exits 0 when the file is
@@ -41,6 +42,14 @@ Markdown table of every item, ready items first, from roadmap.json and the statu
 file, for a published snapshot. Both only read: no process, no network. Either
 exits 1 when there is nothing to print yet, or when the status file is behind
 roadmap.json.
+
+streak reads roadmap.runs.jsonl and walks back from its last line, counting the
+`run` lines with outcome `ok` and every mismatch count zero, toward RA-1's bar of
+20 in a row. It skips `manual` lines; any other line (another outcome, a
+mismatch, or a line that is not a JSON object) ends the count. It prints
+`streak: <n> of 20 clean run syncs`, then `broken at <time>: <why>` when a line
+ended it, and exits 0; a missing or unreadable file is one line and exit 1. It
+only reads: no process, no network, no file written.
 """
 
 import json
@@ -299,7 +308,7 @@ def log_run(outcome, reason=None, out=None):
     if ORIGIN is None:
         return
     line = {"time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "origin": ORIGIN, "outcome": outcome,
-            "items": None, "unmapped": None, "mismatches": None, "reason": reason}
+            "items": None, "unmapped": None, "mismatches": None, "reason": reason, "hsf": proc.hsf()}
     if out is not None:
         line["items"] = {s: sum(1 for e in out["items"] if e["status"] == s) for s in STATUSES}
         line["unmapped"], line["mismatches"] = len(out["unmapped"]), out["mismatch_counts"]
@@ -664,10 +673,53 @@ def view(table_only):
     emit(render_table(doc, out))
 
 
+def clean(line):
+    m = line.get("mismatches")
+    return line.get("outcome") == "ok" and isinstance(m, dict) and bool(m) and all(is_int(v) and v == 0
+                                                                                    for v in m.values())
+
+
+def streak():
+    """Clean `run` syncs in a row at the end of the run log; `manual` lines neither count nor break it."""
+    try:
+        lines = RUNS.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        print(f"missing: {RUNS} does not exist; run factory roadmap <project> sync first")
+        sys.exit(1)
+    except (OSError, ValueError) as e:
+        print(f"unreadable: {RUNS} ({e})")
+        sys.exit(1)
+    count, why, when = 0, None, "unknown"
+    for text in reversed(lines):
+        try:
+            line = json.loads(text, parse_constant=not_json)
+        except ValueError:
+            line = None
+        if isinstance(line, dict) and line.get("origin") == "manual":
+            continue
+        if isinstance(line, dict) and line.get("origin") == "run" and clean(line):
+            count += 1
+            continue
+        if not isinstance(line, dict) or line.get("origin") != "run":
+            why = "not a run line"
+        elif line.get("outcome") != "ok":
+            why = f"outcome {line.get('outcome')}: {line.get('reason')}"
+        else:
+            m = line.get("mismatches")
+            why = f"{m.get('total')} mismatches" if isinstance(m, dict) else "no mismatch counts"
+        when = line.get("time", "unknown") if isinstance(line, dict) else "unknown"
+        break
+    print(f"streak: {count} of 20 clean run syncs")
+    if why:
+        print("".join(c if c.isprintable() else " " for c in f"broken at {when}: {why}"))
+
+
 def main(argv):
     global ORIGIN
-    if argv not in (["check"], ["sync"], ["sync", "--run"], ["view"], ["view", "--table"]):
+    if argv not in (["check"], ["sync"], ["sync", "--run"], ["view"], ["view", "--table"], ["streak"]):
         sys.exit(__doc__.strip())
+    if argv == ["streak"]:
+        return streak()
     if argv[0] == "view":
         return view(argv == ["view", "--table"])
     if argv[0] == "check":
