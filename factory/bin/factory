@@ -29,6 +29,7 @@
                                                                      append one line to roadmap.runs.jsonl
   factory roadmap <project> view [--table]                           print ROADMAP.md, or with --table the roadmap as one
                                                                      Markdown table for a published snapshot; reads only
+  factory roadmap <project> streak                                   count clean run syncs in a row toward 20; reads only
   factory config history                                             every policy revision: each change to config.json
                                                                      or a project's, recorded by `factory run`
   factory config rollback <rev>                                      write revision <rev>'s content back to its file,
@@ -248,6 +249,11 @@ def readiness_rows(repo, conf):
         if problem is None and (held := proc.mcp_grant(name, e, record.get(name))[1]):
             rows.append(row(f"mcp-{name}-quarantine", False, f"MCP {name} new tools quarantined: {', '.join(held)}",
                             "list in its tools the ones its stages may call (a list grants only what it names)"))
+    try:  # RM-060: optional, so none is fine; a link or a folder in its place is not
+        found = proc.project_policy(conf)
+        rows.append(row("policy-md", True, "policy.md for reviewers: " + (f"sha256 {found[1][:12]}" if found else "none"), ""))
+    except ValueError as e:
+        rows.append(row("policy-md", False, "policy.md for reviewers", f"{e}; make it a plain file or remove it"))
     problem = proc.pr_rules_problem(config.get("pr"))
     rows.append(row("pr-policy", problem is None, "PR policy" + ("" if problem else f": {len((config.get('pr') or {}).get('rules', []))} rules"),
                     problem or ""))
@@ -572,7 +578,7 @@ def main(argv):
         wizard(argv[1], *argv[3:4], *argv[5:6])
     elif argv[:1] == ["check"] and (len(argv) == 2 or argv[2:] == ["--json"]):
         check(argv[1], len(argv) == 3)
-    elif argv[:1] == ["roadmap"] and argv[2:] in (["check"], ["sync"], ["view"], ["view", "--table"]):
+    elif argv[:1] == ["roadmap"] and argv[2:] in (["check"], ["sync"], ["view"], ["view", "--table"], ["streak"]):
         sys.exit(in_project(argv[1], "roadmap", *argv[2:]))
     elif argv == ["config", "history"]:
         for r in proc.policy_revisions(HOME):
