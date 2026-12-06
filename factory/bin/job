@@ -268,7 +268,9 @@ def section(path, heading):
 
 
 def changed_files(job):
-    return git(job, "diff", "--name-only", f"origin/{BASE}...{head(job)}").stdout.split()
+    """Paths the branch changes. --no-renames lists both paths of a rename, as the gate's protected_changes does,
+    so a file moved out of a sensitive or risk tier 2 path still counts."""
+    return git(job, "diff", "--no-renames", "--name-only", f"origin/{BASE}...{head(job)}").stdout.split()
 
 
 def matches(name, patterns):
