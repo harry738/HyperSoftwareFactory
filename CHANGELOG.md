@@ -27,6 +27,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 - `RM-103`: hash-bound operator approvals.
 - `RM-104`: `factory test-drive`, and `--demo` with six scenario jobs on the dashboard.
 - `RM-105`: per-server MCP tool allowlist with quarantine.
+- `RM-081`: `reference/sql-rls-checklist.md`, a SQL and row-level security checklist for a project's own `AGENTS.md`, and `factory/test_agents_neutral.py`, which keeps database products and RLS terms out of `.claude/agents/`.
 - `RM-082`: `pr.route_labels` (default off) copies the listed labels a job's issue carries onto the PR the engine opens; an invalid list refuses the run.
 - `RM-107`: a job's evidence trail on the dashboard.
 - `RM-094`: hash-bound `RETRY` and `STOP` for a job on localhost.

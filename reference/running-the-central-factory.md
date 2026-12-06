@@ -61,6 +61,10 @@ Runbook:
 
 A project is registered when `projects/<project>/config.json` exists. Nothing of the factory's goes inside the project's repo. The factory home names real projects, so keep it out of any public repo.
 
+## The project's security rules
+
+The security reviewer reads the project's `AGENTS.md` (or `CLAUDE.md`) for its security rules. The stage agents stay project-neutral, so rules for a particular stack belong there. A project with a SQL database can paste the [SQL and row-level security checklist](sql-rls-checklist.md) into that section (`RM-081`).
+
 ## Running `job` commands for one project
 
 `factory` passes only `status` through to `job`. For anything else, such as `job retry`, `job feedback` or `job reject`, call `factory/bin/job` directly with both `FACTORY_HOME` and `FACTORY_PROJECT` set:
