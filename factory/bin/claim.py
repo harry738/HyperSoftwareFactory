@@ -13,8 +13,8 @@
 A claim is jobs/claims/<job>.json, {"job", "owner", "at", "expires_at"} in epoch seconds, written in one replace
 while jobs/claims/claims.lock is held, so two processes can never both take a job. A claim past its expires_at may
 be taken by another owner, and that reclaim is a `claim-reclaimed` row in the jobs folder's events.jsonl naming the
-expired owner. A claim whose owner is a `factory run` (run-<pid>-<hex>) whose process on this host is gone is
-reclaimed at once, with reason "owner process gone": a hard-killed run never releases its claim. Not while the
+expired owner, stamped with the run's policy id (FACTORY_POLICY) and `hsf`. A claim whose owner is a `factory run`
+(run-<pid>-<hex>) whose process on this host is gone is reclaimed at once, with reason "owner process gone": a hard-killed run never releases its claim. Not while the
 jobs folder's reservations.json holds a reservation for the job younger than attempt_life: the stage that run
 started may outlive it (its own session, or its job container), so the claim then holds until its lease runs out.
 When either check cannot tell, or no attempt_life is given, the owner counts as alive. A claim file that cannot be
@@ -127,7 +127,8 @@ def claim(jobs, job_id, owner, lease, attempt_life=None):
         if reclaimed:
             event = {"at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "job": job_id,
                      "type": "claim-reclaimed", "expired_owner": row["owner"], "expired_at": row["expires_at"],
-                     "owner": owner, "reason": "owner process gone" if gone else "lease expired"}
+                     "owner": owner, "reason": "owner process gone" if gone else "lease expired",
+                     "policy_id": os.environ.get("FACTORY_POLICY"), "hsf": proc.hsf()}
             _log(jobs, event)
         _write(path, job_id, owner, lease)
         return True, reclaimed
