@@ -7,6 +7,7 @@
   containers(...)         a project's job container image, hosts, limits and test services, within the central block
   run_limits_problem(...) a project's budget, time or turn limit that is looser than the central one, named
   profile_problem(...)    a project's schedule, tests or merge block that is invalid, named (RM-015)
+  schedule_open(...)      whether a run may start or resume a job now, under the project's schedule windows (RM-015)
   schema_problem(...)     a config.json schema_version this engine cannot read, named (RM-108)
   file_sha256(path)       the sha256 of a file, or None when it cannot be read (RM-108)
   unattended_merge(...)   whether an approved job may merge without a person: unattended_merge, tightened by merge.mode
@@ -176,8 +177,9 @@ def mutation_problem(mutation):
 
 
 # RM-015 run profiles: the blocks a project's config.json may hold beside `pr`, each key with a check that gives why its
-# value is invalid, or None. Only merge.mode is wired (unattended_merge); the rest are validated and reserved, and each
-# allows only what the engine already does, so a profile can tighten a control and never loosen one.
+# value is invalid, or None. merge.mode (unattended_merge) and schedule.windows (schedule_open) are wired; the rest are
+# validated and reserved, and each allows only what the engine already does, so a profile can tighten a control and
+# never loosen one.
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 CLOCK = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]")
 
@@ -247,6 +249,41 @@ def profile_problem(project):
             if key in value and (why := check(value[key])):
                 return f"{block}.{key}" + ("" if why.startswith("[") else ": ") + why
     return None
+
+
+def schedule_open(config):
+    """Whether a run may start or resume a job now: always without a schedule block, otherwise only inside one of its
+    windows, by the host's local clock (no DST shift), from start up to but not at end. A block with no windows, an
+    invalid profile or an unreadable FACTORY_NOW is outside every window. FACTORY_NOW ("sat 23:15", or "@file" holding
+    it) stands in for the clock in tests. run asks this before each job and each stage, so a run stops cleanly at
+    window end, jobs left in their stages."""
+    if "schedule" not in config:
+        return True
+    if profile_problem(config):
+        return False
+    fake = os.environ.get("FACTORY_NOW")
+    if fake and fake.startswith("@"):  # tests: a file holding the fake clock, read at each check
+        try:
+            fake = Path(fake[1:]).read_text(encoding="utf-8").strip()
+        except OSError:
+            return False
+    if fake is None:
+        now = datetime.now()
+        day, clock = WEEKDAYS[now.weekday()], now.strftime("%H:%M")
+    else:
+        day, _, clock = fake.partition(" ")
+        if day not in WEEKDAYS or not CLOCK.fullmatch(clock):
+            return False
+
+    def minute(d, hm):  # minutes since Monday 00:00
+        return WEEKDAYS.index(d) * 1440 + int(hm[:2]) * 60 + int(hm[3:])
+
+    t = minute(day, clock)
+    for w in config["schedule"].get("windows", []):
+        s, e = minute(w["start_day"], w["start"]), minute(w["end_day"], w["end"])
+        if (s <= t < e) if s < e else (t >= s or t < e):  # a window past sun 23:59 wraps into the week
+            return True
+    return False
 
 
 def holdouts_on(config):
