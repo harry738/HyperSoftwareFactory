@@ -6,6 +6,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 
 ### Added
 
+- `RM-077`: commented, opt-in secret scan (gitleaks), dependency audit (osv-scanner) and complexity limit (lizard) examples in the template `factory/checks.sh`, which still fails until a project sets it up.
 - `RM-108`: one SemVer version in `factory/VERSION`, the build identity (`0.1.0+<commit>`, `.dirty` for local changes, `HSF_REVISION` or `unknown` without git), `factory --version`, this changelog and a CI check that `VERSION` is valid and has its section here; the Docker image's OCI version and revision labels, a `software-factory:<version>` tag beside `:local`, and `HSF_REVISION` set in the image. The identity is stamped as `hsf` on every `events.jsonl`, `usage.jsonl`, `roadmap.runs.jsonl` and `policy-revisions.jsonl` row and in `job.json`, and every PR body and comment the engine posts ends with `HSF <identity> · policy <id>`.
 - `RM-108`: `schema_version` in central and project `config.json` (newer or unknown refused, missing read as 1 and reported by `factory check`), `agent_sha256` on each stage's usage row and `CHECKS_SHA256` in `checks.md`.
 - `RM-087`: zero-credential authenticating model proxy for job containers.
@@ -28,6 +29,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 - `RM-009`: one merge at a time per project, with a merge lock.
 - `RM-010`: spec contract with stable acceptance-criteria IDs and no dropped criteria.
 - `RM-013`: paths mapped to risk tiers; tier 1 fails the gate like a protected path.
+- `RM-013`: a tier 2 path is an always-stop, so a person merges the job.
 - `RM-015`: validated project run profiles (`schedule`, `tests`, `pr`, `merge`).
 - `factory loop`, a read-only dashboard Settings page, a PR policy report at the start of each run, and the main checkout brought up to the base branch at the start of every run.
 - Every feature has a permanent `RM-NNN` number; build rules for operator agents and shared review rules for CodeRabbit and Codex.
@@ -39,6 +41,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 
 ### Fixed
 
+- `RM-001` (test hygiene): `factory/test_issue_numbers.py` fails, naming the tests, when two tests in `factory/test_run.py` label the same fake issue number.
 - `job merge` merges the base again when it moves during the CI wait, and ends as merged when the PR was merged by hand.
 - Fail closed when `git status` fails in the checkout update, for a bad `FACTORY_PROJECT` or a missing config, and when `factory onboard` names another repo's project.
 - Hardened roadmap sync, roadmap check, stage waits and MCP quarantine; read-only tokens are caught.
