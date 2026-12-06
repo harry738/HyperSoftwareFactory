@@ -575,7 +575,7 @@ def rows(path):
 
 def write_evidence(job):
     """RM-091: evidence-bundle.json in the job folder, a signed hash chain binding the job's head commit to the spec's
-    acceptance criteria, this round's gate and reviews, every usage row and the policy revisions. Returns
+    acceptance criteria, this round's gate and reviews, the code review's per-AC verdicts, every usage row and the policy revisions. Returns
     (digest, commit), or (None, why) when it could not be written: the bundle is evidence, the job does not wait on it."""
     d, rd = job_dir(job["id"]), round_dir(job)
     try:
@@ -592,6 +592,8 @@ def write_evidence(job):
             *({"kind": "review", "reviewer": r, "verdict": v,
                "commit": header(rd / f"review-{r}.md").get("COMMIT") if (rd / f"review-{r}.md").exists() else None}
               for r, v in (job.get("reviews") or {}).items()),
+            acceptance.evidence_entry(*(p.read_text() if p.exists() else None
+                                        for p in (d / "spec.md", rd / "review-code.md"))),
             *({"kind": "usage", "row": r} for r in usage),
             *policy_entries([i for i in ids if i]),
         ]
