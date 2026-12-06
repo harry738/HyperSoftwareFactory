@@ -151,7 +151,8 @@ QUOTA_STATUS = JOBS.parent / "quota-status.json"  # the last reading and whether
 QUOTA_UNKNOWN = []  # "quota: unknown" is said once per run
 VERIFY = (BIN.parents[1] / "deploy" / "verify.py").as_posix()  # the same path in the image's job containers
 # docker mode: the one file each stage may write, copied from its output folder into the job folder.
-OUTPUTS = {"intake": "intake.md", "spec-writer": "spec.md", "builder": "build.md", "approver": "decision.md"}
+OUTPUTS = {"intake": "intake.md", "spec-writer": "spec.md", "holdout": "holdouts.sh", "builder": "build.md",
+           "approver": "decision.md"}
 # Reviewers run in parallel threads, and append mode on Windows is a seek and a write, not
 # one atomic append: two rows written at once can overwrite each other and break the file.
 USAGE_LOCK = threading.RLock()  # reentrant: reserve() reads the usage files while it holds it
@@ -677,6 +678,15 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools):
 def build(j):
     d, n = JOBS / j["id"], j["round"]
     message = f"Build round {n}. Port: {port(j, 0)}."
+    # RM-070: the unseen holdout checks are written from spec.md before the first build, so there is no diff to see.
+    # ponytail: only docker mode keeps holdouts.sh from the builder; in local mode it is a file on the same machine.
+    if proc.holdouts_on(CONFIG) and not (d / "holdouts.sh").exists():
+        if n > 1:  # the branch has commits now: writing the holdouts here would let the stage see the diff
+            return stop(j, "Holdouts are on, but this job has no holdouts.sh from before its first build.")
+        if not run_agent(j, "holdout", "Write holdouts.sh from spec.md only."):
+            return False
+        if not (d / "holdouts.sh").is_file():
+            return stop(j, "Holdouts are on, but the holdout stage wrote no holdouts.sh. `job retry` runs it again.")
     if n > 1:
         prev = d / f"round-{n - 1}"
         feedback = max(d.glob("feedback-*.md"), key=lambda f: int(f.stem[9:]), default=None)  # feedback-10 after feedback-9
