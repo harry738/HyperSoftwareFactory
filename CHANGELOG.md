@@ -6,10 +6,12 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 
 ### Added
 
+- `RM-010` (slice 2): no silent narrowing. A spec that drops, merges or rewords an issue acceptance criterion passes the spec contract only with a line `NARROWED: AC-<n>: <why>`, and then `factory run` stops the job before the build for a person to decide. `job retry` on a job stopped in spec reads the issue again and puts the job back in intake, so the changed issue is triaged, rated and routed again before a spec writer sees it.
 - `RM-060` (slice 1): an optional `policy.md` in a project's factory home folder is copied into each review round for the reviewers to cite, the sha256 of the copy they were handed goes on each reviewer's `usage.jsonl` row as `policy_md_sha256`, and `factory check` reports it (row `policy-md`); a `policy.md` that is a link or a folder stops the review, and so does a reviewer that changes the round's copy. Merging is unchanged.
 - `RM-077`: commented, opt-in secret scan (gitleaks), dependency audit (osv-scanner) and complexity limit (lizard) examples in the template `factory/checks.sh`, which still fails until a project sets it up.
 - `RM-108`: one SemVer version in `factory/VERSION`, the build identity (`0.1.0+<commit>`, `.dirty` for local changes, `HSF_REVISION` or `unknown` without git), `factory --version`, this changelog and a CI check that `VERSION` is valid and has its section here; the Docker image's OCI version and revision labels, a `software-factory:<version>` tag beside `:local`, and `HSF_REVISION` set in the image. The identity is stamped as `hsf` on every `events.jsonl`, `usage.jsonl`, `roadmap.runs.jsonl` and `policy-revisions.jsonl` row and in `job.json`, and every PR body and comment the engine posts ends with `HSF <identity> · policy <id>`.
 - `RM-108`: `schema_version` in central and project `config.json` (newer or unknown refused, missing read as 1 and reported by `factory check`), `agent_sha256` on each stage's usage row and `CHECKS_SHA256` in `checks.md`.
+- `RM-108`: the onboarding PR `factory setup` opens ends with the same `HSF <identity> · policy <id>` footer.
 - `RM-070` (unseen holdout checks), slice 1: config.json `holdouts`; a `holdout` stage writes `holdouts.sh` from `spec.md` before the first build, kept out of every stage's inputs and in its own session folder; the gate runs it after `checks.sh`, and a failing or missing one fails the gate.
 - `RM-087`: zero-credential authenticating model proxy for job containers.
 - `RM-014`: `factory run` claims each job before it moves it (`factory/bin/claim.py`): an atomic claim file with owner and lease, renewed before each step and released after; a job another run holds is left, and an expired lease is reclaimed with a `claim-reclaimed` row in `events.jsonl`.
@@ -23,6 +25,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 - `RM-103`: hash-bound operator approvals.
 - `RM-104`: `factory test-drive`, and `--demo` with six scenario jobs on the dashboard.
 - `RM-105`: per-server MCP tool allowlist with quarantine.
+- `RM-082`: `pr.route_labels` (default off) copies the listed labels a job's issue carries onto the PR the engine opens; an invalid list refuses the run.
 - `RM-107`: a job's evidence trail on the dashboard.
 - `RM-094`: hash-bound `RETRY` and `STOP` for a job on localhost.
 - `RM-094`: hash-bound `pause`, `resume` (the project's stop file) and roadmap `sync` POST actions on the localhost dashboard, one sync per project at a time; no buttons yet.
@@ -47,7 +50,9 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 ### Fixed
 
 - `RM-079`: the Kanban round chips in both dashboards show the code review as CHANGES when `job sync` turned its `VERDICT: PASS` into CHANGES for an AC FAIL or a missing AC ID: the current round from `job.reviews`, any round from its last `acceptance` row in `events.jsonl`. They showed the file's PASS before.
+- `RM-070`: `job feedback` refuses a needs-human job that holdouts are on for and that has no `holdouts.sh` (the holdout stage wrote none), pointing to `job retry`; feedback used to start round 2, where run refuses to write `holdouts.sh`, so the job could only be rejected (`factory/test_holdout_feedback.py`).
 - `RM-001` (test hygiene): `factory/test_issue_numbers.py` fails, naming the tests, when two tests in `factory/test_run.py` label the same fake issue number.
+- `RM-001` (test hygiene): issue 20 is no longer exempt in `factory/test_issue_numbers.py`; the invalid-PR-policy test labels its own issue 56 and checks for a job made from that issue, not for job id 020, so it no longer depends on running before the unattended-merge test.
 - `job merge` merges the base again when it moves during the CI wait, and ends as merged when the PR was merged by hand.
 - Fail closed when `git status` fails in the checkout update, for a bad `FACTORY_PROJECT` or a missing config, and when `factory onboard` names another repo's project.
 - Hardened roadmap sync, roadmap check, stage waits and MCP quarantine; read-only tokens are caught.
