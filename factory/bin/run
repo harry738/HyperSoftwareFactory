@@ -1035,7 +1035,8 @@ def main(argv):
             held.add(int(issue))
             continue
         if other:
-            print(f"claim: {job_id} reclaimed from {other['owner']}, whose lease had expired", flush=True)
+            why = "whose lease had expired" if other["expires_at"] <= time.time() else "whose process is gone"
+            print(f"claim: {job_id} reclaimed from {other['owner']}, {why}", flush=True)
         try:
             if action != "new" and stage == "needs-info":  # the author replied
                 ok, out = job("advance", job_id, "intake")
