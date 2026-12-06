@@ -204,7 +204,7 @@ Status values: `planned`, `proposed`, `in progress`, `blocked`, `implemented`, `
 | RM-060 | A3 | P5 | Per-project `policy.md` in `$FACTORY_HOME` (plain-language rules cited by approver/judge) | In progress | stand-in tested (slice 1: reviewers read `projects/<project>/policy.md` copied once per round, `policy_md_sha256` on their usage rows, `factory check` row `policy-md`; `factory/test_project_policy.py`) |
 | RM-061 | A4 | P5 | FullAuto judge in the `council` slot returning `MERGE`, `REWRITE` (within 3-round cap) or `DECLINE` | Planned | — |
 | RM-062 | A5 | P4 | Post-merge watch on base-branch CI and deploy health check, with automatic revert on failure | Planned | — |
-| RM-063 | A6 | P5 | 14-day post-merge grading (reverted or hot-fixed) linked to verdict and rule | Planned | — |
+| RM-063 | A6 | P5 | 14-day post-merge grading (reverted or hot-fixed) linked to verdict and rule | In progress | stand-in tested (slice 1: `factory grade <project>` writes `jobs/grading.jsonl`, report only; no allowance changes) |
 | RM-064 | A7 | P5 | Self-adjusting merge allowance (instant drop on escape; promote after clean streak up to `ceiling`) | Planned | — |
 | RM-065 | A8 | P5 | Engine-written project learnings from `CHANGES`, `DECLINE` and escapes, with weekly condensation | Planned | — |
 | RM-066 | F1 | P2 | **3-lab Shadow Dev Council** (pulled from R5 to Phase 2 via `RM-088` at $0 API spend; shadow-only until L3) | Planned | — |
