@@ -11,6 +11,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 - `RM-087`: zero-credential authenticating model proxy for job containers.
 - `RM-005` (container isolation), slices 1 to 10: one run-a-command function, the launcher and agent stages in job containers, a job network with a short allowlist, `setup.sh` and the builder's checks in containers, a clone per job with commits imported as a bundle, the gate in a fresh container, central container limits a project can only tighten, a limited model login, test services from a central list, Docker self-hosting docs and one run per project at a time.
 - `RM-023` (roadmap autopilot RA-1): the roadmap file and `factory roadmap check`, `sync`, rank and `ROADMAP.md`, a sync at the start of every run with a run log, and a published snapshot with a stale-snapshot report.
+- `RM-023`: `factory roadmap <project> streak` counts the clean `run` syncs in a row in `roadmap.runs.jsonl` toward the 20-run dry-run bar and names the line that broke the count; it only reads.
 - `RM-084`: a roadmap view in the dashboard.
 - `RM-086`: the onboarding wizard, `factory setup` and the dashboard's `FIX` button.
 - `RM-101`: subscription quota gate and stage failure class.
