@@ -1,0 +1,88 @@
+#!/usr/bin/env python
+"""Grade factory merges 14 days on (RM-063, first slice): report only, it changes no allowance.
+
+Usage:
+  grade      for each PR the factory merged (a merging -> merged row in jobs/events.jsonl) at least 14 days ago and
+             not graded yet, ask GitHub for merged PRs that cite it (#N or /pull/N) and append one row to
+             jobs/grading.jsonl: "reverted" when one is titled Revert..., "hot-fixed" when one says fix and merged
+             within 14 days of it, else "clean". Each row keeps the verdict (decision, reviews) and the rule
+             (policy_id, risk, always_stop) the merge was made under. Exits 1, writing no row for that PR, when a
+             GitHub call fails, so the next run asks again.
+
+Needs FACTORY_HOME and FACTORY_PROJECT, as `factory grade <project>` sets them.
+"""
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+
+import proc  # factory/bin/proc.py
+
+proc.setup()
+LAYOUT = proc.layout()
+JOBS, REPO = LAYOUT["jobs"], LAYOUT["repo"]
+GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))  # tests point this at a stand-in
+WINDOW = timedelta(days=14)
+
+
+def when(s):
+    return datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+
+def rows(path):
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()] \
+        if path.exists() else []
+
+
+def grade(m):
+    """The grade of merge row m and the PRs behind it, or None when GitHub could not be asked."""
+    n, merged = m["pr"], when(m["at"])
+    res = subprocess.run([*GH, "pr", "list", "--state", "merged", "--search", str(n), "--limit", "100",
+                          "--json", "number,title,body,mergedAt"], capture_output=True, text=True,
+                         cwd=REPO if REPO.exists() else None)
+    if res.returncode != 0:
+        print(f"grade: PR #{n}: gh failed: {(res.stderr or res.stdout).strip()}", file=sys.stderr)
+        return None
+    cites = re.compile(rf"(#|/pull/){n}(?!\d)")
+    reverts, fixes = [], []
+    for p in json.loads(res.stdout or "[]"):
+        text = f"{p.get('title') or ''}\n{p.get('body') or ''}"
+        if p["number"] == n or not cites.search(text):
+            continue
+        if (p.get("title") or "").lower().startswith("revert"):
+            reverts.append(p["number"])
+        # ponytail: "fix" anywhere in a citing PR counts; a label or linked-issue check is the upgrade.
+        elif re.search(r"\bfix", text, re.I) and p.get("mergedAt") and when(p["mergedAt"]) - merged <= WINDOW:
+            fixes.append(p["number"])
+    return ("reverted", reverts) if reverts else ("hot-fixed", fixes) if fixes else ("clean", [])
+
+
+def main():
+    out = JOBS / "grading.jsonl"
+    done = {r["pr"] for r in rows(out)}
+    now, failed = datetime.now(timezone.utc), False
+    for m in rows(JOBS / "events.jsonl"):
+        if (m.get("from"), m.get("to")) != ("merging", "merged") or not m.get("pr") or m["pr"] in done \
+                or now - when(m["at"]) < WINDOW:
+            continue
+        got = grade(m)
+        if got is None:
+            failed = True
+            continue
+        row = {"at": now.isoformat(timespec="seconds").replace("+00:00", "Z"), "job": m["job"], "issue": m.get("issue"),
+               "pr": m["pr"], "merged_at": m["at"], "grade": got[0], "by": got[1], "decision": m.get("decision"),
+               "reviews": m.get("reviews"), "policy_id": m.get("policy_id"), "risk": m.get("risk"),
+               "always_stop": m.get("always_stop")}
+        with out.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row) + "\n")
+        done.add(m["pr"])
+        print(f"PR #{m['pr']} ({m['job']}): {got[0]}" + (f" by #{', #'.join(map(str, got[1]))}" if got[1] else ""))
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()
