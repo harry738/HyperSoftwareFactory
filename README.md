@@ -477,7 +477,7 @@ python -m pip install -r requirements.txt
 bash scripts/test.sh
 ```
 
-CI uses the same test entry point. The central runner is tested with stand-ins for GitHub and Claude; Windows-only tests are skipped elsewhere. See [AGENTS.md](AGENTS.md) for repository conventions.
+CI uses the same test entry point. When the factory builds this repo, its gate checks ([`config/self.example/checks.sh`](config/self.example/checks.sh)) run `scripts/test.sh others`, because `factory/test_run.py` alone outruns the stage limit; the required CI checks run `factory/test_run.py` on every pull request before merge. The central runner is tested with stand-ins for GitHub and Claude; Windows-only tests are skipped elsewhere. See [AGENTS.md](AGENTS.md) for repository conventions.
 
 ## Contributing
 
