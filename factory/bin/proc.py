@@ -229,13 +229,19 @@ def profile_problem(project):
 def schedule_open(config):
     """Whether a run may start or resume a job now: always without a schedule block, otherwise only inside one of its
     windows, by the host's local clock (no DST shift), from start up to but not at end. A block with no windows, an
-    invalid profile or an unreadable FACTORY_NOW is outside every window. FACTORY_NOW ("sat 23:15") stands in for the
-    clock in tests. run asks this before each job, so a run stops cleanly at window end, jobs left in their stages."""
+    invalid profile or an unreadable FACTORY_NOW is outside every window. FACTORY_NOW ("sat 23:15", or "@file" holding
+    it) stands in for the clock in tests. run asks this before each job and each stage, so a run stops cleanly at
+    window end, jobs left in their stages."""
     if "schedule" not in config:
         return True
     if profile_problem(config):
         return False
     fake = os.environ.get("FACTORY_NOW")
+    if fake and fake.startswith("@"):  # tests: a file holding the fake clock, read at each check
+        try:
+            fake = Path(fake[1:]).read_text(encoding="utf-8").strip()
+        except OSError:
+            return False
     if fake is None:
         now = datetime.now()
         day, clock = WEEKDAYS[now.weekday()], now.strftime("%H:%M")

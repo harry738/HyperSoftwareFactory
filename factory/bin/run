@@ -43,7 +43,8 @@ the review's diff and its check that the branch did not change read that clone. 
 isolation; a failing check stops the run.
 
 A project with a `schedule` block in its config.json (RM-015) starts or resumes a job only inside one of its windows,
-by the host's local clock; the run checks before each job and, outside every window, ends with a `schedule:` line.
+by the host's local clock; the run checks before each job and each stage and, outside every window, ends with a
+`schedule:` line, every job left in its stage.
 
 A project can also have a daily budget (`daily_budget_usd`, UTC days). Once
 today's spend across all its jobs reaches it, the run ends before the next stage
@@ -227,8 +228,8 @@ def spent_today():
 
 
 class Halt(Exception):
-    """End the run and leave every job where it is: today's spend reached daily_budget_usd, a stage hit the
-    subscription's usage limit, or CI is not running on GitHub, so nothing else may merge."""
+    """End the run and leave every job where it is: a schedule window closed, today's spend reached
+    daily_budget_usd, a stage hit the subscription's usage limit, or CI is not running on GitHub, so nothing else may merge."""
 
 
 class Wait(Exception):
@@ -810,6 +811,9 @@ def review(j):
 def step(j):
     """Do the job's next step. False when a stage failed or a limit stopped the job."""
     d, stage = JOBS / j["id"], j["stage"]
+    if not proc.schedule_open(CONFIG):  # RM-015: a window that closes mid-job stops it before its next stage
+        raise Halt(f"schedule: outside the project's run windows before {j['id']}'s {stage} stage; "
+                   "every job stays in its stage for the next window")
     if stage == "intake":
         if not run_agent(j, "intake", ""):
             return False

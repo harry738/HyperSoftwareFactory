@@ -270,6 +270,8 @@ print(json.dumps(init), flush=True)
 time.sleep(float(os.environ.get("FAKE_PACE") or 0))  # factory test-drive --pace: time for a dashboard to show the stage
 if os.environ.get("FAKE_INIT_WAIT") == agent:  # time for run to stop it at init, as a real CLI waits on the model
     time.sleep(3)
+if os.environ.get("FAKE_CLOSE_AFTER") == agent:  # the schedule window closes while this stage runs
+    Path(os.environ["FACTORY_NOW"][1:]).write_text("mon 05:00")
 if os.environ.get("FAKE_FAIL") == agent:
     if os.environ.get("FAKE_RAW"):  # a line of output as it came, before the CLI's result
         print(os.environ["FAKE_RAW"], flush=True)
@@ -2812,6 +2814,25 @@ def test_a_spec_that_still_drops_a_criterion_goes_to_a_person():
     assert stages_run(47) == ["intake", "spec-writer", "spec-writer"], stages_run(47)
     said = gh_state()["issues"][46]["comments"][-1]
     assert "drops acceptance criteria" in said and "and the round" in said, said
+
+def test_a_closed_schedule_window_stops_the_run_before_the_next_stage():  # RM-015
+    config(schedule={"windows": [{"start_day": "fri", "start": "22:00", "end_day": "mon", "end": "05:00"}]})
+    clock = TMP / "clock.txt"
+    clock.write_text("mon 04:59")
+    label(41)
+    try:
+        res = factory("run", "demo", FACTORY_NOW=f"@{clock}", FAKE_CLOSE_AFTER="intake")
+        assert res.returncode == 0 and "schedule:" in res.stdout, res.stdout + res.stderr
+        assert job_for_issue(41)["stage"] == "spec" and stages_run(41) == ["intake"], stages_run(41)
+        res = factory("run", "demo", FACTORY_NOW="wed 12:00")  # the resumable job is not advanced either
+        assert res.returncode == 0 and "schedule:" in res.stdout, res.stdout + res.stderr
+        assert job_for_issue(41)["stage"] == "spec" and stages_run(41) == ["intake"], stages_run(41)
+    finally:
+        c = config()
+        c.pop("schedule")
+        (CONF / "config.json").write_text(json.dumps(c))
+    assert factory("run", "demo").returncode == 0 and job_for_issue(41)["stage"] == "needs-human", job_for_issue(41)
+
 
 if __name__ == "__main__":
     began = time.monotonic()
