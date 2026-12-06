@@ -1,0 +1,79 @@
+"""Claims with leases: at most one run works a job at a time (RM-014, slice 1).
+
+  claim(jobs, job_id, owner, lease)    take the job for `lease` seconds: (True, the expired claim it reclaimed or
+                                       None), or (False, the live claim that holds it)
+  renew(jobs, job_id, owner, lease)    push the claim's expiry out; False when it is no longer this owner's
+  release(jobs, job_id, owner)         drop the claim if it is still this owner's
+
+A claim is jobs/claims/<job>.json, {"job", "owner", "at", "expires_at"} in epoch seconds, written in one replace
+while jobs/claims/claims.lock is held, so two processes can never both take a job. A claim past its expires_at may
+be taken by another owner, and that reclaim is a `claim-reclaimed` row in the jobs folder's events.jsonl naming the
+expired owner. A claim file that cannot be read is never reclaimed: the job stays held until a person removes it.
+"""
+
+import json
+import os
+import time
+from contextlib import contextmanager
+from datetime import datetime, timezone
+
+import proc
+
+UNREADABLE = {"owner": "an unreadable claim file", "expires_at": float("inf")}  # fail closed: never expires
+
+
+@contextmanager
+def _locked(jobs, job_id):
+    """Hold the claims lock and yield the claim's path and its row (None when there is no claim)."""
+    folder = jobs / "claims"
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / "claims.lock").open("w") as f:
+        proc.lock(f)
+        path = folder / f"{job_id}.json"
+        try:
+            row = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+        except (OSError, ValueError):
+            row = UNREADABLE
+        if row is not None and not (isinstance(row, dict) and isinstance(row.get("owner"), str)
+                                    and isinstance(row.get("expires_at"), (int, float))):
+            row = UNREADABLE
+        yield path, row
+
+
+def _write(path, job_id, owner, lease):
+    now = time.time()
+    part = path.with_suffix(".part")
+    part.write_text(json.dumps({"job": job_id, "owner": owner, "at": now, "expires_at": now + lease}) + "\n",
+                    encoding="utf-8")
+    os.replace(part, path)
+
+
+def claim(jobs, job_id, owner, lease):
+    with _locked(jobs, job_id) as (path, row):
+        if row and row["owner"] != owner and row["expires_at"] > time.time():
+            return False, row
+        reclaimed = row if row and row["owner"] != owner else None
+        if reclaimed:
+            event = {"at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "job": job_id,
+                     "type": "claim-reclaimed", "expired_owner": row["owner"], "expired_at": row["expires_at"],
+                     "owner": owner}
+            with (jobs / "events.lock").open("w") as held:  # the lock factory/bin/job takes for the same file
+                proc.lock(held)
+                with (jobs / "events.jsonl").open("a") as f:
+                    f.write(json.dumps(event) + "\n")
+        _write(path, job_id, owner, lease)
+        return True, reclaimed
+
+
+def renew(jobs, job_id, owner, lease):
+    with _locked(jobs, job_id) as (path, row):
+        if not row or row["owner"] != owner:
+            return False
+        _write(path, job_id, owner, lease)
+        return True
+
+
+def release(jobs, job_id, owner):
+    with _locked(jobs, job_id) as (path, row):
+        if row and row["owner"] == owner:
+            path.unlink()

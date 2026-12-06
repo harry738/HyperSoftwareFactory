@@ -55,6 +55,10 @@ settles the reservation, at its real cost or, when it reported none, at the rese
 releases it. Every open reservation counts against today's room, whatever day it was made, since its usage row is
 charged to the day it settles.
 
+Before a job moves, the run claims it (factory/bin/claim.py, RM-014): one atomic claim file per job with an owner
+and a lease, renewed before each step and released when the run leaves the job. A job another run holds is left
+for later; a claim whose lease expired is reclaimed, and the reclaim is a row in events.jsonl.
+
 Each row in a job's usage.jsonl has a `class`: why the stage ended (ok, quota, transient, timeout, stall,
 limit, config or failed). A stage that hits the subscription's usage limit (quota) is not the job's fault:
 the run ends the same way, the job stays in its stage, and the next run resumes the stage's session.
@@ -86,6 +90,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import acceptance
+import claim
 import cleanup
 import proc
 
@@ -159,6 +164,9 @@ RESERVATIONS = JOBS / "reservations.json"  # attempts running now, each holding 
 # A reservation older than this was left by a run that died: no attempt can still be running for it (watch kills an
 # attempt past TIMEOUT, twice at most when it restarts for new MCP tools), so it no longer counts.
 RESERVATION_LIFE = 2 * TIMEOUT + 600
+# RM-014: this run's claim on the job it works, renewed before each step (a step runs at most two stages).
+# ponytail: renewed per step, not by a heartbeat; a step that outlives its lease can lose the job to a later run.
+OWNER, LEASE = f"run-{os.getpid()}-{uuid.uuid4().hex[:8]}", 2 * RESERVATION_LIFE
 RUN = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")  # this run's start, on each usage row: counts holds
 # The tools each MCP server has offered a stage, kept in the factory home: a server's first list is its baseline,
 # and a tool it adds later is quarantined (proc.mcp_grant). Parallel reviewers update it, so one at a time.
@@ -898,6 +906,8 @@ def process(job_id):
         j = load(job_id)
         if j["stage"] in DONE:
             return True
+        if not claim.renew(JOBS, job_id, OWNER, LEASE):  # its lease ran out and another run took the job
+            return say(j, "this run lost its claim on the job; stopping this job")
         if not step(j):
             return load(job_id)["stage"] in DONE  # a limit handed it to a person: that isn't a failed run
         after = load(job_id)
@@ -992,14 +1002,25 @@ def main(argv):
         if action == "new":
             ok, out = job("create", issue)
             job_id = out.splitlines()[-1].strip() if ok else None
-        elif stage == "needs-info":  # the author replied
-            ok, out = job("advance", job_id, "intake")
         if not ok:
             print(out, flush=True)
             failed.add(int(issue))
             continue
-        touched.append(job_id)
+        took, other = claim.claim(JOBS, job_id, OWNER, LEASE)  # before the job moves at all
+        if not took:
+            print(f"claim: {job_id} is held by {other['owner']}; this run leaves it", flush=True)
+            held.add(int(issue))
+            continue
+        if other:
+            print(f"claim: {job_id} reclaimed from {other['owner']}, whose lease had expired", flush=True)
         try:
+            if action != "new" and stage == "needs-info":  # the author replied
+                ok, out = job("advance", job_id, "intake")
+                if not ok:
+                    print(out, flush=True)
+                    failed.add(int(issue))
+                    continue
+            touched.append(job_id)
             if not process(job_id):
                 failed.add(int(issue))
             if load(job_id)["stage"] == "merged":  # the base moved: other open PRs may conflict now
@@ -1010,6 +1031,8 @@ def main(argv):
         except Halt as e:
             print(e, flush=True)
             break
+        finally:
+            claim.release(JOBS, job_id, OWNER)
     if touched:
         print(job("summary", *dict.fromkeys(touched))[1], flush=True)
     sweeping.join()
