@@ -47,6 +47,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 
 ### Fixed
 
+- `RM-054`: the egress proxy skips an over-broad or malformed allowlist rule (`.com`, `.`, `*.example.com`, an IP, a port, a scheme or a path) with one `SKIPPED` line instead of letting it widen or silently mean nothing; the file's other rules still apply.
 - `RM-001` (test hygiene): `factory/test_issue_numbers.py` fails, naming the tests, when two tests in `factory/test_run.py` label the same fake issue number.
 - `job merge` merges the base again when it moves during the CI wait, and ends as merged when the PR was merged by hand.
 - Fail closed when `git status` fails in the checkout update, for a bad `FACTORY_PROJECT` or a missing config, and when `factory onboard` names another repo's project.
