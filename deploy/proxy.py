@@ -2,7 +2,8 @@
 
   PROXY_MODE=connect (default, port 3128): an HTTPS (CONNECT, port 443) proxy
   for listed hosts. Rules are one host per line in $ALLOW_DIR/*.txt;
-  ".example.com" matches its subdomains. The files are read on every request,
+  ".example.com" matches its subdomains; any other form (`*`, an IP, a port, a
+  scheme, a path, ".com") is skipped with a SKIPPED line. The files are read on every request,
   so a change needs no restart. $ALLOW_LIST picks the list:
 
     control   base.txt and control.txt (the model service and GitHub)
@@ -61,6 +62,19 @@ def files(which):
     return [ALLOW / "base.txt", *projects]
 
 
+SKIPPED = set()  # (file, rule) pairs already reported, so a bad rule is printed once, not on every request
+
+
+def rule_ok(rule):
+    """Why a rule is refused, or None: a host name, or ".name.tld" for its subdomains. No `*`, IP, port, scheme or path."""
+    name = rule[1:] if rule.startswith(".") else rule
+    if not HOST.fullmatch(name):
+        return "suffix needs two labels" if rule.startswith(".") and name.count(".") == 0 else "not a host name"
+    if name.rsplit(".", 1)[1].isdigit():
+        return "IP address"
+    return None
+
+
 def allowed(host, which=None):
     for f in files(LIST if which is None else which):
         try:
@@ -70,6 +84,11 @@ def allowed(host, which=None):
             continue
         for line in lines:
             rule = line.split("#", 1)[0].strip().lower()
+            if rule and (why := rule_ok(rule)):
+                if (f.name, rule) not in SKIPPED:
+                    SKIPPED.add((f.name, rule))
+                    print(f"SKIPPED {f.name}: {rule[:100]}: {why}", flush=True)
+                continue
             if rule and (host == rule or (rule.startswith(".") and host.endswith(rule))):
                 return True
     return False

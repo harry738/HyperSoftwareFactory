@@ -195,7 +195,7 @@ Status values: `planned`, `proposed`, `in progress`, `blocked`, `implemented`, `
 | RM-051 | E5.3 | P3 | Scheduled run (`factory loop` first slice exists; windows/service in `RM-014`/`RM-015`) | In progress | stand-in tested (interval loop) |
 | RM-052 | E5.4 | P1 | Post-merge `merge-main` round for conflicting open factory PRs | Implemented | stand-in tested |
 | RM-053 | E5.5 | P1 | Abandon stale review round when base moves and creates a conflict | Implemented | stand-in tested |
-| RM-054 | E6.1 | P1 | Network allowlist through egress proxy (`egress` and `egress-jobs`) | Implemented | stand-in tested |
+| RM-054 | E6.1 | P1 | Network allowlist through egress proxy (`egress` and `egress-jobs`); over-broad or malformed rules are skipped, never widened | Implemented | stand-in tested (`scripts/test_egress_proxy.py`, `scripts/test_allow_rules.py`) |
 | RM-055 | E6.2 | P1 | Dockerfile and Docker Desktop compose stack, with the operator's steps from a clean machine to a first job in `deploy/README.md` (not yet run signed in on a real project) | Implemented | stand-in tested |
 | RM-056 | E6.3 | P1 | Delete the old path (LLM loop, `/factory` skill loop, install-by-copy leftovers, Windows patches); Windows patches go only after the operator records real container jobs (`deploy/README.md`) | In progress | stand-in tested (legacy layout fallback removed) |
 | RM-057 | E6.4 | P3 | Web console: dashboard served from container (interactive on localhost via `RM-094`; read-only over private tunnel until `RM-096`) | In progress | stand-in tested (local read-only board + settings) |
