@@ -1495,6 +1495,33 @@ def test_the_tenth_feedback_is_the_newest():
     assert job_for_issue(80)["round"] == j["round"] + 1, job_for_issue(80)
 
 
+def test_ci_pins_reach_only_the_spec_writer_and_builder():
+    # RM-080: nothing pinned so far, so no earlier prompt names pins; then origin pins node for issue 25's job.
+    assert calls() and not any("CI runtime pins" in c["args"][c["args"].index("-p") + 1] for c in calls())
+    seed = TMP / "seed"
+    git("fetch", "-q", "origin", "main", cwd=seed)
+    git("reset", "-q", "--hard", "FETCH_HEAD", cwd=seed)
+    (seed / ".nvmrc").write_text("20.11.1\n")
+    git("add", "-A", cwd=seed)
+    git("commit", "-q", "-m", "pin node", cwd=seed)
+    git("push", "-q", "origin", "HEAD:main", cwd=seed)
+    try:
+        label(25)
+        res = factory("run", "demo")
+        assert res.returncode == 0, res.stdout + res.stderr
+        told = {c["agent"]: c["args"][c["args"].index("-p") + 1] for c in calls()
+                if "Issue: #25." in c["args"][c["args"].index("-p") + 1]}
+        assert {"intake", "spec-writer", "builder", "approver"} <= told.keys(), told.keys()
+        assert any(agent.startswith("reviewer-") for agent in told), told.keys()
+        for agent, prompt in told.items():
+            assert ("CI runtime pins: node 20.11.1 (.nvmrc)." in prompt) == (agent in ("spec-writer", "builder")), (agent, prompt)
+    finally:
+        git("rm", "-q", ".nvmrc", cwd=seed)
+        git("commit", "-q", "-m", "unpin node", cwd=seed)
+        git("pull", "-q", "--no-rebase", "--no-edit", "origin", "main", cwd=seed)
+        git("push", "-q", "origin", "HEAD:main", cwd=seed)
+
+
 def test_readiness_counts_tracked_python_tests():
     def origin(name, files):
         bare, seed = TMP / f"{name}.git", TMP / f"{name}-seed"

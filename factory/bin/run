@@ -97,6 +97,7 @@ import acceptance
 import claim
 import cleanup
 import disjoint
+import pins
 import proc
 
 proc.setup()
@@ -538,6 +539,8 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools, policy=No
                   f"Worktree: /work. Branch: {j['branch']}. "
                   f"Base: origin/{CONFIG['base_branch']}. Issue: #{j['issue']}."
                   + (" Checks command: bash /checks/checks.sh." if agent == "builder" else ""))
+    if agent in ("spec-writer", "builder") and worktree.is_dir():  # RM-080: tell them where CI pins its runtimes
+        header = f"{header} {pins.note(worktree)}".rstrip()
     # The agent's instructions go in by file, and it gets exactly its own tools: nothing else is
     # available (--tools), and nothing needs a person to approve it (--allowedTools, dontAsk).
     # Only the project's own settings load, never the operator's personal plugins and hooks. A narrowed
