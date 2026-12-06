@@ -47,6 +47,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 ### Fixed
 
 - `RM-001` (test hygiene): `factory/test_issue_numbers.py` fails, naming the tests, when two tests in `factory/test_run.py` label the same fake issue number.
+- `RM-001` (test hygiene): issue 20 is no longer exempt in `factory/test_issue_numbers.py`; the invalid-PR-policy test labels its own issue 56 and checks for a job made from that issue, not for job id 020, so it no longer depends on running before the unattended-merge test.
 - `job merge` merges the base again when it moves during the CI wait, and ends as merged when the PR was merged by hand.
 - Fail closed when `git status` fails in the checkout update, for a bad `FACTORY_PROJECT` or a missing config, and when `factory onboard` names another repo's project.
 - Hardened roadmap sync, roadmap check, stage waits and MCP quarantine; read-only tokens are caught.
