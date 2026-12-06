@@ -130,7 +130,8 @@ with tempfile.TemporaryDirectory() as tmp:
         "if sys.argv[1] == 'job': print('002-y: back in build'); sys.exit(0 if sys.argv[5] == 'abcdef0123456789' else 1)\n"
         "if sys.argv[2] == 'delta': sys.exit('factory: delta has no clone; onboard it again')\n"
         "if sys.argv[2] == 'beta': import subprocess; subprocess.run([sys.executable, '-c',"
-        " 'import sys, time; time.sleep(3); open(sys.argv[1], \"w\")', str(Path(__file__).with_name('orphan.txt'))])\n"
+        " 'import sys, time; open(sys.argv[2], \"w\").close(); time.sleep(3); open(sys.argv[1], \"w\")',"
+        " str(Path(__file__).with_name('orphan.txt')), str(Path(__file__).with_name('started.txt'))])\n"
         "print(json.dumps([{'ok': True, 'what': 'GitHub CLI signed in', 'fix': 'set GH_TOKEN'},"
         " {'ok': False, 'what': 'CONTEXT.md', 'fix': 'add <b>one</b>'},"
         " {'id': 'labels', 'ok': False, 'what': 'labels', 'fix': 'create them', 'change': 'gh label create'}]))\n")
@@ -162,12 +163,22 @@ with tempfile.TemporaryDirectory() as tmp:
     assert calls == [f"check gamma --json {fd.HOME}"], "the checklist runs once a minute per project, with FACTORY_HOME set"
     delta = json.loads(get("/delta/settings.json")[1])
     assert delta["readiness"] == {"error": "factory: delta has no clone; onboard it again"}, delta
+    real_kill, started = fd.proc.kill_tree, []
+    def kill_once_started(pid):  # stop a check that is waiting on its gh, not one a slow runner has yet to start it from
+        deadline = fd.time.time() + 30
+        while not (tmp / "started.txt").exists():
+            assert fd.time.time() < deadline, "the slow check never started its gh"
+            fd.time.sleep(0.05)
+        started.append(fd.time.time())
+        real_kill(pid)
+    fd.proc.kill_tree = kill_once_started
     slow = []  # two requests during one slow check: the second waits for the first instead of starting another
     pair = [threading.Thread(target=lambda: slow.append(json.loads(get("/beta/settings.json")[1]))) for _ in range(2)]
     for t in pair:
         t.start()
     for t in pair:
         t.join()
+    fd.proc.kill_tree = real_kill
     assert len(slow) == 2 and all("took longer than 2s" in r["readiness"]["error"] for r in slow), "a slow check does not hang the page"
     assert sum(" beta " in c for c in (tmp / "check-calls.txt").read_text().splitlines()) == 1, "one check at a time per project"
     # A fresh answer does not wait for a running check (keep_ready's, on a test drive); max_age sets fresh.
@@ -177,7 +188,10 @@ with tempfile.TemporaryDirectory() as tmp:
     real_check, fd.run_check = fd.run_check, lambda project: ["new rows"]
     assert fd.readiness("warm", max_age=30) == ["new rows"] and fd.readiness("warm") == ["new rows"]
     fd.run_check = real_check
-    fd.time.sleep(2)
+    assert len(started) == 1, started
+    while fd.time.time() < started[0] + 4:  # a gh that kept running writes orphan.txt 3s after it starts
+        assert not (tmp / "orphan.txt").exists(), "the gh a timed-out check was waiting on kept running"
+        fd.time.sleep(0.1)
     assert not (tmp / "orphan.txt").exists(), "the gh a timed-out check was waiting on kept running"
     assert "error" in json.loads(get("/alpha/settings.json")[1]), "a registry-only project has no central config"
     assert get("/nope/settings.json")[0] == 404
