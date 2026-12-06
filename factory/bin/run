@@ -626,6 +626,8 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools):
                    "policy_id": POLICY, "hsf": HSF, "run": RUN, "agent_sha256": definition["sha256"]}
             if cost is None:
                 row["estimated"] = True
+            if agent.startswith("reviewer-") and (pol := d / f"round-{j['round']}" / "policy.md").is_file():
+                row["policy_md_sha256"] = hashlib.sha256(pol.read_bytes()).hexdigest()  # RM-060: the rules it read
             if row["class"] == "quota" and quota_clear(started):  # the windows have room: retry, or the ladder, as before
                 row["class"] = "failed" if UNAVAILABLE.search(str(result.get("result") or "")) else "transient"
             with budget_lock() as running:  # parallel reviewers each count their own holds, not each other's
@@ -742,6 +744,13 @@ def review(j):
         subprocess.run(["git", *args], cwd=here, capture_output=True, check=True).stdout
         for args in (["log", "--oneline", span.replace("...", "..")], ["diff", "--no-color", "--no-ext-diff", "--no-textconv", span])))
 
+    try:  # RM-060: the project's policy.md, read-only, beside the diff; none is fine, an unreadable one is not
+        policy = proc.round_policy(LAYOUT["config"].parent, rd)
+    except ValueError as e:
+        return stop(j, f"policy.md: {e}; the reviewers do not start")
+    cite = (f" The project's policy is in round-{n}/policy.md: read it, do not change it, and cite each of its rules "
+            "your verdict applies.") if policy else ""
+
     def one(r, extra="", resume=None):
         page = f" Port: {port(j, 1)}." if r in {"ux", "ui"} else ""
         if page and DOCKER:  # the launcher starts the dev server beside the page reviewers' containers, under this name
@@ -756,7 +765,7 @@ def review(j):
         allow = ["Read", "Grep", "Glob", f"Edit(/{rule})", *(["Bash(node *)"] if page else [])]
         tools = ["Read", "Grep", "Glob", "Write", *(["Bash"] if page else [])]
         read = f" You cannot run git: the commits and the diff are in round-{n}/changes.diff."
-        ok = run_agent(j, f"reviewer-{r}", f"Review round {n}.{page}{read}{extra}", model=reviewers[r], resume=resume,
+        ok = run_agent(j, f"reviewer-{r}", f"Review round {n}.{page}{read}{cite}{extra}", model=reviewers[r], resume=resume,
                        allow=allow, tools=tools)
         if path.exists():  # the engine records which commit the verdict is for, as the gate does in checks.md
             verdict, _, rest = path.read_text().partition("\n")
