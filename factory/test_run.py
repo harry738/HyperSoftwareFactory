@@ -2817,9 +2817,12 @@ def test_a_said_narrowing_stops_before_the_build_and_retry_reads_the_changed_iss
     # the operator accepts it in the issue; retry writes the spec from the changed issue, not the old issue.md
     gh_state(lambda s: issue(s).update(body=ACCEPTANCE_ISSUE.replace(",\r\n  and the round.", ".")))
     retry(j["id"])
+    assert job_for_issue(670)["stage"] == "intake" and (JOBS / j["id"] / "intake-1.md").exists(), job_for_issue(670)
     res = factory("run", "demo", FAKE_SPEC_AC="1. AC-1: feature.txt exists\n2. AC-2: It holds the issue number.")
     assert res.returncode == 0, res.stdout + res.stderr
-    assert "builder" in stages_run(670) and "spec contract refused" not in res.stdout, res.stdout
+    ran = stages_run(670)  # intake triaged the changed issue again before a spec writer or builder saw it
+    assert ran.count("intake") == 2 and ran.index("intake", 1) < ran.index("builder"), ran
+    assert "spec contract refused" not in res.stdout, res.stdout
 
 
 def test_a_spec_that_still_drops_a_criterion_goes_to_a_person():
