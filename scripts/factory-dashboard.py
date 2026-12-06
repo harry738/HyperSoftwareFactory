@@ -42,7 +42,9 @@ the last `factory roadmap <project> sync` wrote to roadmap.status.json, for the 
 config/projects.yaml is gitignored: this repo is public, and the registry names
 real projects and paths on your machine. config/projects.example.yaml shows its shape.
 
-Requires PyYAML (pip install -r requirements.txt). Listens on localhost only.
+Requires PyYAML (pip install -r requirements.txt) for config/projects.yaml. Listens on localhost only, unless
+FACTORY_DASHBOARD_READONLY=1, which refuses every POST, and FACTORY_DASHBOARD_BIND names another address: the
+opt-in console container (RM-057, deploy/README.md), published on the host's 127.0.0.1 only.
 """
 import ipaddress, json, os, re, shlex, subprocess, sys, threading, time
 from datetime import datetime, timezone
@@ -50,14 +52,14 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import yaml
-
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "factory" / "bin"))
 import proc  # noqa: E402  kill_tree, for a factory check that runs too long
 
 FACTORY_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = Path(os.environ.get("FACTORY_REGISTRY") or FACTORY_ROOT / "config" / "projects.yaml")  # test-drive names none
 HOME = Path(os.environ.get("FACTORY_HOME") or Path.home() / "factory-home")  # as factory/bin/factory
+READ_ONLY = os.environ.get("FACTORY_DASHBOARD_READONLY") == "1"  # RM-057: no writes at all
+BIND = os.environ.get("FACTORY_DASHBOARD_BIND", "127.0.0.1")
 GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))
 PR_TTL = 60  # seconds; the page polls every 2s and GitHub rate-limits
 pr_cache = {}  # repo -> (fetched at, payload)
@@ -94,6 +96,7 @@ def load_projects():
     is left out: its real projects would come first on the page, and their names would be on screen."""
     config = {}
     if CONFIG_PATH.exists() and not test_drive():
+        import yaml  # only for the registry; the console container has none and no PyYAML
         config = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8")) or {}
     out = {}
     for slug, p in (config.get("projects") or {}).items():
@@ -427,7 +430,7 @@ class Handler(SimpleHTTPRequestHandler):
         what the operator was shown. Only the page itself can send them: the client must be this machine, the
         Host too, the Origin this server, and the body JSON, which a form on another site cannot send."""
         host = self.headers.get("Host", "")
-        if (not loopback(self.client_address[0]) or urlsplit("//" + host).hostname not in ("localhost", "127.0.0.1")
+        if (READ_ONLY or not loopback(self.client_address[0]) or urlsplit("//" + host).hostname not in ("localhost", "127.0.0.1")
                 or self.headers.get("Origin") != f"http://{host}"):
             return self.send_error(403)
         slug, _, leaf = urlsplit(self.path).path.lstrip("/").partition("/")
@@ -497,6 +500,8 @@ class Handler(SimpleHTTPRequestHandler):
 
 def main():
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8020
+    if not (READ_ONLY or loopback(BIND)):
+        sys.exit(f"FACTORY_DASHBOARD_BIND={BIND} needs FACTORY_DASHBOARD_READONLY=1: actions are for this machine only")
     Handler.projects = load_projects()
     if not Handler.projects:
         print(f"  no projects: onboard one into {HOME}, or create {CONFIG_PATH} (see projects.example.yaml)")
@@ -505,7 +510,7 @@ def main():
     if test_drive():  # Settings runs `factory check`, which takes seconds: keep it ready for a demo (stand-ins, no real gh)
         threading.Thread(target=keep_ready, daemon=True).start()
     print(f"http://localhost:{port}/")
-    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+    ThreadingHTTPServer((BIND, port), Handler).serve_forever()
 
 
 if __name__ == "__main__":
