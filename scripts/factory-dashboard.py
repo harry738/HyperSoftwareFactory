@@ -74,6 +74,7 @@ CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")  # feedback is text: n
 WAITING = {"merged", "rejected", "needs-info", "needs-human"}  # as factory/bin/job: `job stop` refuses these
 check_cache = {}  # project -> (fetched at, rows or {"error": ...})
 check_locks = {}  # project -> Lock: one factory check at a time, so requests during a slow one wait for it
+sync_locks = {}  # project -> Lock: one roadmap sync at a time; its writers share a fixed .tmp file per output
 SECRET = re.compile(r"token|secret|password|passwd|api[_-]?key|authorization|credential|private[_-]?key|auth[_-]?config", re.I)
 HIDDEN = "[hidden]"
 
@@ -327,7 +328,13 @@ def run_sync(project, approval):
                 "rewrites roadmap.status.json and ROADMAP.md.", "approval": proc.approval("sync", project, shown)}
     if not proc.approved(HOME / "work" / project / "jobs", "sync", project, shown, approval):
         return {"ok": False, "output": f"roadmap.json changed since approval {approval}; press SYNC again"}
-    return run_factory(["roadmap", project, "sync"], FIX_TIMEOUT)
+    lock = sync_locks.setdefault(project, threading.Lock())
+    if not lock.acquire(blocking=False):  # a double click or a second tab: refuse, never two writers at once
+        return {"ok": False, "output": f"a sync of {project} is already running; wait for it"}
+    try:
+        return run_factory(["roadmap", project, "sync"], FIX_TIMEOUT)
+    finally:
+        lock.release()
 
 
 def loopback(address):

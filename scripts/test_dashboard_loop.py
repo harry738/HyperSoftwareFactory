@@ -82,6 +82,44 @@ def test_pause_resume_sync():
             server.shutdown()
 
 
+def test_two_syncs_never_overlap():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        fd.CONFIG_PATH, fd.HOME = tmp / "projects.yaml", tmp / "home"
+        folder = fd.HOME / "projects" / "gamma"
+        folder.mkdir(parents=True)
+        (folder / "config.json").write_text('{"repo": "your-org/project-alpha"}')
+        (folder / "roadmap.json").write_text('{"items": []}')
+        stub, calls = tmp / "factory_stub.py", tmp / "calls.txt"  # a slow sync that logs when it starts and ends
+        stub.write_text("import os, time\nfrom pathlib import Path\n"
+                        "log = open(Path(os.environ['FACTORY_HOME']).with_name('calls.txt'), 'a')\n"
+                        "log.write('start\\n'); log.flush(); time.sleep(2); log.write('end\\n')\n")
+        fd.FACTORY = [sys.executable, str(stub)]
+        fd.Handler.projects = fd.load_projects()
+        server = ThreadingHTTPServer(("127.0.0.1", 0), fd.Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+
+        def post(body):
+            req = urllib.request.Request(f"{base}/gamma/sync", data=json.dumps(body).encode(), method="POST",
+                                         headers={"Origin": base, "Content-Type": "application/json"})
+            with urllib.request.urlopen(req) as r:
+                return json.loads(r.read())
+
+        try:
+            approval = post({})["approval"]  # one approval, used twice at once: a double click or two tabs
+            answers = []
+            both = [threading.Thread(target=lambda: answers.append(post({"approval": approval}))) for _ in range(2)]
+            [t.start() for t in both]
+            [t.join() for t in both]
+            log = calls.read_text().splitlines()
+            assert log and log == ["start", "end"] * (len(log) // 2), f"two syncs overlapped: {log}"
+            assert len(answers) == 2 and all(a["ok"] or "already running" in a["output"] for a in answers), answers
+        finally:
+            server.shutdown()
+
+
 if __name__ == "__main__":
     test_pause_resume_sync()
+    test_two_syncs_never_overlap()
     print("ok")
