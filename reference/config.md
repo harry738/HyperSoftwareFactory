@@ -38,6 +38,10 @@ Whether an approved job may merge without a person. It allows that only when it 
 
 What the gate does with a flake: a `checks.sh` run that fails, then passes when the gate runs it once more on the same commit. `"pass"` passes the gate; `"fail"` or any other value fails it. Either way `checks.md` says `FLAKY: yes` and the flake is a row in the project's `flakes.jsonl`. A missing key means `"fail"`. Default: `"fail"`. Read by `factory/bin/gate`. When `flakes.jsonl` reaches 3 flakes, `factory/bin/job` files one issue, without the queue label, naming `checks.sh` and its flake history; `flaky-checks-issue` in the jobs folder records it, so it is never filed twice.
 
+### `holdouts`
+
+Unseen holdout checks (`RM-070`). When on, the `holdout` stage writes `holdouts.sh` into the job folder from `spec.md` alone, before the first build round, and the gate runs it after `checks.sh` passes, in the same checkout; its output goes to `holdouts.log`. A failing or missing `holdouts.sh` fails the gate. No builder or reviewer stage is given the file, and in docker mode the holdout stage keeps its own session folder. Any value but a missing key, `null` or `false` turns it on. Default: off, and the template leaves it out. Read by `factory/bin/run` and `factory/bin/gate`. Limit: in local mode `holdouts.sh` is a file on the same machine as the builder, so only docker mode keeps it unseen.
+
 ### `job_budget_usd`
 
 The cost cap in USD across all of a job's stages. A new job's `budget_usd` is set from it, and `job retry` on a job a limit stopped tops its budget up by this much over what it has spent; `factory/bin/run` stops the job when it reaches its budget. Default: `15`. Read by `factory/bin/job`.
