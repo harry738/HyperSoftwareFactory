@@ -1914,6 +1914,8 @@ def cmd_split(job):
     job.setdefault("children", {})
     try:
         dag.file(children, job["issue"], gh, job["children"])
+    except ValueError as e:
+        die(f"the child list was refused: {e}")
     finally:
         save(job)  # what was filed stays recorded, so a retry files only the rest
     print(f"{job['id']}: filed " + " ".join(f"#{v['issue']} ({k})" for k, v in job["children"].items()))

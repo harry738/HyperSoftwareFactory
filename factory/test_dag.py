@@ -79,10 +79,24 @@ def test_a_retry_files_only_what_is_missing():
         assert False, "the gh failure should surface"
     except RuntimeError:
         pass
-    assert filed == {"contract": {"issue": 720, "linked": []}, "client": {"issue": 721, "linked": []}}
+    assert {k: (v["issue"], v["linked"]) for k, v in filed.items()} == {"contract": (720, []), "client": (721, [])}
     dag.file(kids(), 12, gh, filed)
     creates = [c for c in gh.calls if c[:2] == ("issue", "create")]
     assert len(creates) == 3 and filed["client"]["linked"] == ["contract"] and filed["server"]["issue"] == 722
+
+
+def test_a_changed_or_dropped_child_is_refused_before_any_gh_call():
+    gh, filed = FakeGh(), {}
+    dag.file(kids(), 12, gh, filed)
+    for change in (lambda c: c[2].update(body="new"), lambda c: c[1].update(after=[]), lambda c: c.pop(1)):
+        c, before = kids(), len(gh.calls)
+        change(c)
+        try:
+            dag.file(c, 12, gh, filed)
+            assert False, "a changed list should be refused"
+        except ValueError as e:
+            assert "was filed as #72" in str(e) and len(gh.calls) == before, e
+    dag.file(kids(), 12, gh, filed)  # the list as filed still passes
 
 
 if __name__ == "__main__":

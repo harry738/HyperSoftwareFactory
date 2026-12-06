@@ -4,8 +4,10 @@ A `STATUS: NEEDS-SPLIT` spec.md may carry, under `## Children`, one fenced json 
 {"key", "title", "body", "owns": [paths], "after": [keys]}. `problems` refuses a list whose edges
 name an unknown key or form a cycle, or whose children own the same path or one inside another.
 `file` creates the issues blockers first and links each to its blockers; a script decides, not a model.
+It refuses a list that no longer matches what an earlier call filed: a person decides about those issues.
 """
 
+import hashlib
 import json
 import re
 
@@ -64,16 +66,25 @@ def problems(children):
     return "" if order(children) else "the after edges form a cycle"
 
 
+def digest(c):
+    return hashlib.sha256(json.dumps([c["title"], c["body"], c["owns"], c.get("after", [])]).encode()).hexdigest()
+
+
 def file(children, parent, gh, filed):
     """Create each child issue, blockers first, and link it to its blockers. `filed` maps key ->
-    {"issue": number, "linked": [keys]} and is filled as it goes, so a retry files only what is missing."""
+    {"issue": number, "sha": digest, "linked": [keys]} and is filled as it goes, so a retry files only
+    what is missing. ValueError, before any gh call, when a filed child was dropped or changed."""
     by_key = {c["key"]: c for c in children}
+    for key, v in filed.items():
+        if key not in by_key or v.get("sha") != digest(by_key[key]):
+            raise ValueError(f"{key} was filed as #{v['issue']} and is now {'changed' if key in by_key else 'dropped'};"
+                             " put it back as filed, or a person settles the filed issues by hand")
     for key in order(children):
         c = by_key[key]
         if key not in filed:
             body = f"Split from #{parent}.\n\n{c['body']}\n\nOwns: {', '.join(c['owns'])}"
             url = gh("issue", "create", "--title", c["title"], "--body", body).strip()
-            filed[key] = {"issue": int(url.rsplit("/", 1)[-1]), "linked": []}
+            filed[key] = {"issue": int(url.rsplit("/", 1)[-1]), "sha": digest(c), "linked": []}
         for a in c.get("after", []):
             if a in filed[key]["linked"]:
                 continue
