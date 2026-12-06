@@ -522,8 +522,8 @@ def add_to_pr(repo, conf, config, say, path, text):
     if pr is False:  # do not open a second PR on a lookup that failed
         say(f"  {path} pushed to {BRANCH}, but gh could not tell whether its PR is open: run it again to open one")
         return False
-    try:  # conf is <home>/projects/<project>: the PR carries the policy id, like every body the engine posts
-        policy = proc.record_policy(conf.parent.parent, conf.name)
+    try:  # RM-108: the same footer the engine stamps; conf is <home>/projects/<name>, so the policy matches a job's
+        policy = proc.record_policy(conf.parent.parent, conf.name, config=config)
     except ValueError as e:
         say(f"  {path} pushed to {BRANCH}, but the PR was not opened: {e}")
         return False

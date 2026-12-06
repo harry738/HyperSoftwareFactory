@@ -7,7 +7,10 @@ The spec carries criterion N as `AC-N: <the issue's words>` under `## Acceptance
 it. Markdown marks (`*`, `_`, backticks) and case do not count in the match.
 
 RM-079: the code review must give PASS for every AC ID in the spec. A FAIL, an ID with no verdict, or a spec
-or review that cannot be read turns its PASS into CHANGES (`verdict_problems`, applied by `job sync`)."""
+or review that cannot be read turns its PASS into CHANGES (`verdict_problems`, applied by `job sync`).
+
+No silent narrowing: a spec that drops, merges or rewords an issue criterion is refused, unless it says so on a
+line `NARROWED: AC-<n>: <why>`. Then the job stops for a person (`narrowings`): no model narrows the scope."""
 
 import re
 
@@ -17,6 +20,7 @@ OTHER_HEADING = re.compile(r"#{1,6}\s|(\*\*|__)[^*_].*\1:?$")
 LABEL = re.compile(r"[A-Za-z][^:]{0,60}:")  # `Out of scope:` on a line of its own, not indented
 ITEM = re.compile(r"(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.*)")
 SPEC_ENTRY = re.compile(r"(\s*)((?:[-*+]|\d+[.)])?)\s*[*_`]*(AC-\d+)\b[*_`]*[:.)]?\s*(.*)")
+NARROWED = re.compile(r"\s*(?:[-*+]\s+)?[*_`]*NARROWED:[*_`]*\s*[*_`]*(AC-\d+)\b[*_`]*\W*(.*)")
 VERDICT = re.compile(r"\b(AC-\d+)\b\W*(PASS|FAIL)\b")
 
 
@@ -71,6 +75,23 @@ def spec_entries(spec_md):
     return {k: norm(v) for k, v in entries.items()}, twice
 
 
+def narrowed(spec_md):
+    """{AC-N: why} from the spec's `NARROWED: AC-N: <why>` lines. A line with no reason does not count."""
+    found = {}
+    for line in spec_md.splitlines():
+        m = NARROWED.fullmatch(line)
+        if m and m.group(2).strip():
+            found[m.group(1)] = m.group(2).strip()
+    return found
+
+
+def narrowings(issue_md, spec_md):
+    """What a person must decide before the build: each issue criterion the spec says it narrows, or ""."""
+    criteria, said = issue_criteria(issue_md), narrowed(spec_md)
+    return " ".join(f"{i}: \"{criteria[int(i[3:]) - 1]}\" is narrowed: {why}." for i, why in said.items()
+                    if 0 < int(i[3:]) <= len(criteria))
+
+
 def problems(issue_md, spec_md, rescoped=False):
     """Why the spec breaks the contract, or "" when it keeps it. Only a rescoped job (intake's
     `RESCOPED: yes`) may mark an issue criterion `Out of scope`."""
@@ -78,9 +99,15 @@ def problems(issue_md, spec_md, rescoped=False):
     if not entries:
         return "spec.md has no acceptance criteria with IDs: write each as `AC-<n>: ...` under `## Acceptance criteria`."
     why = [f"{i} is given twice." for i in dict.fromkeys(twice)]
-    for n, criterion in enumerate(issue_criteria(issue_md), 1):
+    criteria, said = issue_criteria(issue_md), narrowed(spec_md)
+    why += [f"NARROWED names {i}, which is not one of the issue's acceptance criteria." for i in said
+            if not 0 < int(i[3:]) <= len(criteria)]
+    for n, criterion in enumerate(criteria, 1):
+        if f"AC-{n}" in said:  # an explicit narrowing: a person decides it (`narrowings`), not this check
+            continue
         if criterion not in entries.get(f"AC-{n}", ""):
-            why.append(f"AC-{n} must carry the issue's acceptance criterion {n} word for word: \"{criterion}\".")
+            why.append(f"AC-{n} must carry the issue's acceptance criterion {n} word for word: \"{criterion}\""
+                       f" (or say why on a line `NARROWED: AC-{n}: <why>`, and a person decides).")
         elif not rescoped and "out of scope" in entries[f"AC-{n}"].replace(criterion, ""):
             why.append(f"AC-{n} is marked out of scope, but intake did not rescope the issue.")
     return " ".join(why)
