@@ -804,6 +804,9 @@ def review(j):
         subprocess.run(["git", *args], cwd=here, capture_output=True, check=True).stdout
         for args in (["log", "--oneline", span.replace("...", "..")], ["diff", "--no-color", "--no-ext-diff", "--no-textconv", span])))
 
+    if (rd / "policy-tampered").exists():  # verdicts written beside a changed policy.md never count: review again
+        for f in [rd / "policy.md", *rd.glob("review-*.md"), rd / "policy-tampered"]:
+            f.unlink(missing_ok=True)
     try:  # RM-060: the project's policy.md, read-only, beside the diff; none is fine, an unreadable one is not
         policy = proc.round_policy(LAYOUT["config"].parent, rd)
     except ValueError as e:
@@ -829,6 +832,7 @@ def review(j):
                        allow=allow, tools=tools, policy=policy)
         copy = rd / "policy.md"  # a page reviewer's node can write anywhere: the rules the others read must not move
         if policy and (not copy.is_file() or hashlib.sha256(copy.read_bytes()).hexdigest() != policy):
+            (rd / "policy-tampered").touch()  # the next review() drops the copy and the round's verdicts
             return stop(j, f"round-{n}/policy.md changed while reviewer-{r} ran; the round's verdicts do not count")
         if path.exists():  # the engine records which commit the verdict is for, as the gate does in checks.md
             verdict, _, rest = path.read_text().partition("\n")

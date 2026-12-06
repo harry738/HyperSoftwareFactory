@@ -99,6 +99,14 @@ def test_a_tier_1_path_fails_the_gate_as_a_protected_path_does():
     assert code == 0 and checks.startswith("GATE: PASS"), checks
 
 
+def test_a_tier_1_path_git_would_quote_still_fails_the_gate():
+    """git quotes a path with a quote or non-ASCII byte unless -z: `".github/x\\303\\251.yml"` matched no pattern."""
+    for path in ("src/billing/café.py", "src/billing/a b.py"):
+        with tempfile.TemporaryDirectory(prefix="tiers-") as d:
+            code, checks = gate_on(Path(d), path, {"1": ["src/billing/*"]})
+        assert code == 1 and "A src/billing/" in checks.split("## Protected paths", 1)[1], checks
+
+
 def test_an_invalid_risk_tiers_block_fails_the_gate_closed():
     with tempfile.TemporaryDirectory(prefix="tiers-") as d:
         code, out = gate_on(Path(d), "src/app.py", {"1": "src/*"})
@@ -155,6 +163,13 @@ def test_a_file_renamed_out_of_a_tier_2_path_is_an_always_stop():
         job.CONFIG["risk_tiers"] = {"1": [], "2": ["billing/*"], "3": []}
         assert job.always_stop({"issue": 640, "worktree": str(clone)}) == [
             "it changes risk tier 2 paths: billing/charge.py"]
+        # A path with a space comes back whole: split() made "release" and "settings.json" of it.
+        (clone / "release settings.json").write_text("{}\n")
+        git(clone, "add", ".")
+        git(clone, "commit", "-q", "-m", "space")
+        job.CONFIG["risk_tiers"] = {"1": [], "2": ["release settings.json"], "3": []}
+        assert job.always_stop({"issue": 640, "worktree": str(clone)}) == [
+            "it changes risk tier 2 paths: release settings.json"]
 
 
 if __name__ == "__main__":

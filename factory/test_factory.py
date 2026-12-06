@@ -312,7 +312,7 @@ def test_sensitive_path_adds_security_review():  # hardening: risk by path, not 
     (d / "round-1" / "checks.md").write_text("GATE: PASS\nCOMMIT: abc123\n\n## Summary\n- ok\n")
 
     def fake_run(cmd, cwd=None, check=True):
-        out = {"rev-parse": "abc123\n", "diff": "README.md\nsrc/lib/payments.ts\n"}.get(cmd[1], "")
+        out = {"rev-parse": "abc123\n", "diff": "README.md\0src/lib/payments.ts\0"}.get(cmd[1], "")
         return subprocess.CompletedProcess(cmd, 0, out, "")
 
     saved = {k: job.CONFIG.get(k) for k in ("sensitive_paths", "sensitive_reviewers")}

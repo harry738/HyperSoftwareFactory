@@ -39,6 +39,10 @@ def test_every_id_needs_a_pass():
     # An ID given twice: a FAIL anywhere stands, whichever comes first.
     assert check(SPEC, review("AC-1: PASS a:1", "AC-2: PASS b:1", "AC-2: FAIL c:1")) == "review-code.md gives FAIL for AC-2."
     assert acceptance.verdicts(review("AC-1: FAIL a:1", "AC-1: PASS a:1")) == {"AC-1": "FAIL"}
+    # Two verdicts on one line: each counts, and a FAIL stands.
+    said = check(SPEC, review("AC-1: PASS a:1; AC-1: FAIL b:2", "AC-2: PASS c:1"))
+    assert said == "review-code.md gives FAIL for AC-1.", said
+    assert acceptance.proofs(review("AC-1: PASS a:1; AC-2: FAIL b:2")) == {"AC-1": ("PASS", "a:1"), "AC-2": ("FAIL", "b:2")}
     # An ID the spec does not have does not count either way.
     assert check(SPEC, review("AC-1: PASS a:1", "AC-2: PASS b:1", "AC-9: FAIL")) == ""
 

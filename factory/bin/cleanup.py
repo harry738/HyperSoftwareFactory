@@ -24,6 +24,8 @@ def _link(p):
 
 def refusal(path, area):
     """Why `path` may not be deleted as a working copy in `area`, or None when it may."""
+    if ".." in Path(path).parts:  # abspath folds `link/..` away, but the delete would follow the link: refuse
+        return "a '..' in the path"
     path, area = Path(os.path.abspath(path)), Path(os.path.abspath(area))
     norm = lambda p: os.path.normcase(str(p))
     if norm(area) not in {norm(p) for p in path.parents}:

@@ -117,9 +117,10 @@ def proofs(review_md):
     """{AC-N: (PASS or FAIL, the proof the line cites after it)} from a review's `## Acceptance` section."""
     found = {}
     for line in section(review_md, "Acceptance"):
-        m = VERDICT.search(line)
-        if m and found.get(m.group(1), ("",))[0] != "FAIL":  # an ID given twice: a FAIL anywhere stands
-            found[m.group(1)] = (m.group(2), line[m.end():].strip(" :-"))
+        ms = list(VERDICT.finditer(line))  # every verdict on the line: `AC-1: PASS a; AC-1: FAIL b` is a FAIL
+        for m, nxt in zip(ms, ms[1:] + [None]):
+            if found.get(m.group(1), ("",))[0] != "FAIL":  # an ID given twice: a FAIL anywhere stands
+                found[m.group(1)] = (m.group(2), line[m.end():nxt.start() if nxt else None].strip(" :-;,"))
     return found
 
 
