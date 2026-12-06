@@ -98,6 +98,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import acceptance
+import capacity
 import claim
 import cleanup
 import disjoint
@@ -1046,11 +1047,15 @@ def roadmap_sync():
         print(f"roadmap: the sync failed (exit {res.returncode}); the run goes on", flush=True)
 
 
-def take(row, failed, held):
+def take(row, failed, held, full):
     """Create a queue row's job if it is new and claim it: (job id, its declared paths), or None when this run
-    may not work it now."""
+    may not work it now. `full` holds why no new job may start this run, once a pr.max_open check said so."""
     action, issue, job_id, stage = row[:4]
     if action == "new":
+        full[0] = full[0] or capacity.held(CONFIG, REPO, JOBS, issue)  # pr.max_open (RM-015)
+        if full[0]:
+            held.add(int(issue))
+            return None
         ok, out = job("create", issue)
         if not ok:
             print(out, flush=True)
@@ -1101,7 +1106,7 @@ def main(argv):
     res = script("frontier")
     print((res.stdout + res.stderr).strip(), flush=True)
     waiting(only)
-    failed, held, touched = set(), set(), []
+    failed, held, touched, full = set(), set(), [], [None]
     while True:
         todo = [r for r in queue(only) if r[0] in {"new", "resume"} and int(r[1]) not in failed | held]
         if not todo:
@@ -1110,12 +1115,12 @@ def main(argv):
             print("schedule: outside the project's run windows; jobs stay in their stages for the next window",
                   flush=True)
             break
-        first = take(todo[0], failed, held)
+        first = take(todo[0], failed, held, full)
         if not first:
             continue
         pair = [first]
         for row in todo[1:] if PAIRS and first[1] else []:  # RM-049: a second job only on disjoint paths
-            second = take(row, failed, held)
+            second = take(row, failed, held, full)
             if second and disjoint.disjoint(first[1], second[1]):
                 pair.append(second)
                 break
