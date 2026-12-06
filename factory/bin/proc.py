@@ -233,6 +233,13 @@ def profile_problem(project):
     return None
 
 
+def holdouts_on(config):
+    """RM-070: whether the project's unseen holdout checks are on. Any value but a missing key, null or false turns
+    them on, so a typo tightens. run and gate both ask this."""
+    v = config.get("holdouts")
+    return v is not None and v is not False  # identity, not ==: 0 == False would turn them off
+
+
 def unattended_merge(config):
     """Whether an approved job may merge without a person: only when unattended_merge is the JSON boolean true and a
     merge block, if the project has one, sets mode "unattended" (a block without mode is supervised), and the run
@@ -321,7 +328,8 @@ LOGIN_ROUTE = {
     "NODE_USE_ENV_PROXY": "1",
     "NODE_TLS_REJECT_UNAUTHORIZED": "1",
 }
-ENGINE_RECORDS = {"job.json", "usage.jsonl", "isolation.md", "evidence-bundle.json"}  # never copied into a stage's inputs
+# never copied into a stage's inputs; holdouts.sh (RM-070) so no builder or reviewer ever sees the holdout checks
+ENGINE_RECORDS = {"job.json", "usage.jsonl", "isolation.md", "evidence-bundle.json", "holdouts.sh"}
 OUTPUT_LIMIT = 1_000_000  # bytes: a larger file in a stage's output folder is not copied in
 
 
@@ -743,7 +751,7 @@ def stage_folders(job_folder, role, checks=None):
     shutil.copytree(job_folder, run / "in",
                     ignore=lambda d, names: ENGINE_RECORDS & set(names) if Path(d) == job_folder else ())
     (run / "out").mkdir()
-    for folder in (work / "sessions" / job_id, work / "worktrees" / job_id):
+    for folder in (work / "sessions" / job_id, work / "holdout-sessions" / job_id, work / "worktrees" / job_id):
         folder.mkdir(parents=True, exist_ok=True)
     if role == "builder":  # its own checks command: the project's checks.sh alone, and the job's private cache
         (run / "checks").mkdir()
