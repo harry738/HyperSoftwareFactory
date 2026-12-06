@@ -1,5 +1,6 @@
 """Risk tiers (RM-013): config.json `risk_tiers` is checked by proc.risk_tiers_problem, and a branch that changes
-a tier 1 path fails the gate as a protected path does. An invalid block fails the gate closed.
+a tier 1 path fails the gate as a protected path does, and a tier 2 path is an always-stop (a person merges).
+An invalid block fails the gate and the merge closed.
 
 Run from anywhere: python factory/test_risk_tiers.py
 """
@@ -89,7 +90,7 @@ def test_a_tier_1_path_fails_the_gate_as_a_protected_path_does():
         code, checks = gate_on(Path(d), "src/billing/charge.py", tiers)
     assert code == 1 and checks.startswith("GATE: FAIL"), checks
     assert "A src/billing/charge.py" in checks.split("## Protected paths", 1)[1], checks
-    for path in ("src/app.py", "docs/a.md"):  # tiers 2 and 3 change nothing yet
+    for path in ("src/app.py", "docs/a.md"):  # tiers 2 and 3 pass the gate
         with tempfile.TemporaryDirectory(prefix="tiers-") as d:
             code, checks = gate_on(Path(d), path, tiers)
         assert code == 0 and checks.startswith("GATE: PASS"), checks
@@ -102,6 +103,33 @@ def test_an_invalid_risk_tiers_block_fails_the_gate_closed():
     with tempfile.TemporaryDirectory(prefix="tiers-") as d:
         code, out = gate_on(Path(d), "src/app.py", {"1": "src/*"})
     assert code == 2 and "risk_tiers: 1: give it as a list of path patterns" in out, out
+
+
+def load_job(tmp):
+    """factory/bin/job imported as a module, against a home that holds the template config.json."""
+    import importlib.machinery
+    import importlib.util
+    conf = tmp / "projects" / "demo"
+    conf.mkdir(parents=True)
+    (conf / "config.json").write_text((BIN.parent / "config.json").read_text(encoding="utf-8"), encoding="utf-8")
+    os.environ.update(FACTORY_HOME=str(tmp), FACTORY_PROJECT="demo")
+    proc.setup = lambda: None  # no Windows UTF-8 re-exec of this test script
+    loader = importlib.machinery.SourceFileLoader("job", str(BIN / "job"))
+    job = importlib.util.module_from_spec(importlib.util.spec_from_loader("job", loader))
+    loader.exec_module(job)
+    return job
+
+
+def test_a_tier_2_path_is_an_always_stop():
+    with tempfile.TemporaryDirectory(prefix="tiers-") as d:
+        job = load_job(Path(d))
+        job.gh_json = lambda *a: {"labels": []}
+        job.changed_files = lambda j: ["src/app.py", "docs/a.md"]
+        stop = lambda tiers: (job.CONFIG.__setitem__("risk_tiers", tiers), job.always_stop({"issue": 640}))[1]
+        assert stop({"1": [], "2": ["src/*"], "3": ["docs/*"]}) == ["it changes risk tier 2 paths: src/app.py"]
+        assert stop({"1": [], "2": [], "3": ["docs/*", "src/*"]}) == [], "tier 3 changes nothing"
+        assert stop(None) == []
+        assert stop({"2": "src/*"}) == ["config.json risk_tiers: 2: give it as a list of path patterns"]
 
 
 if __name__ == "__main__":
