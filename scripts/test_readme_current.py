@@ -15,9 +15,9 @@ def test_readme_names_the_built_features():
 
 
 def test_readme_does_not_call_holdout_checks_planned():
-    improve = re.search(r"06 / IMPROVE</b><br/>(.*?)</td>", README).group(1)
-    assert "holdout" in improve and "RM-070" in improve, improve
-    assert not improve.endswith("<sub>Planned</sub>"), improve
+    rows = [l for l in README.splitlines() if l.startswith("| Holdout checks |")]
+    assert rows and all("Planned" not in r for r in rows), rows
+    assert "RM-070" in README
 
 
 if __name__ == "__main__":
