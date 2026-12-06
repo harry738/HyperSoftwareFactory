@@ -46,6 +46,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 
 ### Fixed
 
+- `RM-014`, `RM-083`: the `claim-reclaimed` and `cleanup` rows in `events.jsonl` now carry `hsf` and the run's `policy_id` like every other row (`factory/test_event_stamps.py`).
 - `RM-001` (test hygiene): `factory/test_issue_numbers.py` fails, naming the tests, when two tests in `factory/test_run.py` label the same fake issue number.
 - `job merge` merges the base again when it moves during the CI wait, and ends as merged when the PR was merged by hand.
 - Fail closed when `git status` fails in the checkout update, for a bad `FACTORY_PROJECT` or a missing config, and when `factory onboard` names another repo's project.

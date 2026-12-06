@@ -43,7 +43,8 @@ def refusal(path, area):
 
 def _event(jobs, job, result, path, why):
     row = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "job": job.get("id"), "issue": job.get("issue"),
-           "type": "cleanup", "result": result, "path": str(path), "why": why}
+           "type": "cleanup", "result": result, "path": str(path), "why": why,
+           "policy_id": os.environ.get("FACTORY_POLICY"), "hsf": proc.hsf()}  # the run's policy id, as on every row
     with (jobs / "events.lock").open("w") as held:  # the lock factory/bin/job takes for the same file
         proc.lock(held)
         with (jobs / "events.jsonl").open("a") as f:
