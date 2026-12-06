@@ -169,8 +169,9 @@ def run_mutation(worktree, env, command, commit):
         if clean_head(worktree) != commit:
             return None, "", None, f"the working copy was not clean at {commit[:7]}, so it did not run"
         try:
-            p = subprocess.Popen(command, cwd=worktree, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                 text=True, start_new_session=not proc.WINDOWS)
+            # local mode only (gate() refuses it in docker mode), where run_command is subprocess.Popen unchanged
+            p = proc.run_command("checks", Path(worktree).name, command, worktree, env, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True, start_new_session=not proc.WINDOWS)
         except OSError as e:
             return 127, f"gate: the mutation command could not start: {e}\n", None, None
         try:
