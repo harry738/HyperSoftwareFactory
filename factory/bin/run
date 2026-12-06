@@ -1029,7 +1029,7 @@ def main(argv):
             print(out, flush=True)
             failed.add(int(issue))
             continue
-        took, other = claim.claim(JOBS, job_id, OWNER, LEASE)  # before the job moves at all
+        took, other = claim.claim(JOBS, job_id, OWNER, LEASE, RESERVATION_LIFE)  # before the job moves at all
         if not took:
             print(f"claim: {job_id} is held by {other['owner']}; this run leaves it", flush=True)
             held.add(int(issue))

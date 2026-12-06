@@ -9,9 +9,11 @@ A claim is jobs/claims/<job>.json, {"job", "owner", "at", "expires_at"} in epoch
 while jobs/claims/claims.lock is held, so two processes can never both take a job. A claim past its expires_at may
 be taken by another owner, and that reclaim is a `claim-reclaimed` row in the jobs folder's events.jsonl naming the
 expired owner. A claim whose owner is a `factory run` (run-<pid>-<hex>) whose process on this host is gone is
-reclaimed at once, with reason "owner process gone": a hard-killed run never releases its claim. When the check
-cannot tell, the owner counts as alive. A claim file that cannot be read is never reclaimed: the job stays held
-until a person removes it.
+reclaimed at once, with reason "owner process gone": a hard-killed run never releases its claim. Not while the
+jobs folder's reservations.json holds a reservation for the job younger than attempt_life: the stage that run
+started may outlive it (its own session, or its job container), so the claim then holds until its lease runs out.
+When either check cannot tell, or no attempt_life is given, the owner counts as alive. A claim file that cannot be
+read is never reclaimed: the job stays held until a person removes it.
 """
 
 import json
@@ -81,6 +83,18 @@ def _gone(owner):
         return False
 
 
+def _attempt_open(jobs, job_id, life):
+    """True when reservations.json holds a reservation for job_id younger than life, or cannot be read."""
+    path = jobs / "reservations.json"
+    if not path.exists():
+        return False
+    try:
+        held = json.loads(path.read_text(encoding="utf-8"))
+        return any(r.get("job") == job_id and not time.time() - r["at"] >= life for r in held.values())
+    except Exception:  # unreadable or malformed: an attempt may be running
+        return True
+
+
 def _write(path, job_id, owner, lease):
     now = time.time()
     part = path.with_suffix(".part")
@@ -89,9 +103,10 @@ def _write(path, job_id, owner, lease):
     os.replace(part, path)
 
 
-def claim(jobs, job_id, owner, lease):
+def claim(jobs, job_id, owner, lease, attempt_life=None):
     with _locked(jobs, job_id) as (path, row):
-        gone = bool(row) and row["owner"] != owner and _gone(row["owner"])
+        gone = (attempt_life is not None and bool(row) and row["owner"] != owner and _gone(row["owner"])
+                and not _attempt_open(jobs, job_id, attempt_life))
         if row and row["owner"] != owner and row["expires_at"] > time.time() and not gone:
             return False, row
         reclaimed = row if row and row["owner"] != owner else None
