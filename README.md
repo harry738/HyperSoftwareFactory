@@ -400,10 +400,10 @@ python factory/bin/factory run project-alpha 42          # one issue
 python factory/bin/factory run project-alpha             # the queue
 python factory/bin/factory loop project-alpha --every 600
 python factory/bin/factory status project-alpha
+python factory/bin/factory kaizen project-alpha        # Kaizen report, last 7 days (RM-068); --days N, --json
 python factory/bin/factory job project-alpha feedback 42 < note.md
 python factory/bin/factory evidence verify <job>
 python factory/bin/factory --version
-python factory/bin/factory kaizen project-alpha   # Kaizen report for the last 7 days (RM-068); --days N, --json
 python factory/bin/factory roadmap project-alpha streak  # clean run syncs in a row toward 20 (RM-023)
 ```
 
