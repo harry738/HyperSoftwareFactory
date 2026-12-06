@@ -1,5 +1,6 @@
 """The PR policy's `ci` condition (RM-007): a rule's `if` may hold `ci`, one of failing, pending, passing or none,
-read from each open PR's statusCheckRollup. A PR whose rollup is missing or malformed matches no `ci` rule.
+read from each open PR's statusCheckRollup. A PR whose rollup is missing or malformed stops at its first `ci` rule:
+no rule matches it (notify), and later rules are not tried.
 
 Run from anywhere: python factory/test_policy_ci.py
 Uses a stand-in for gh; needs no git, Docker, network or model.
@@ -82,6 +83,13 @@ def test_each_ci_state_matches_only_its_prs():
 def test_a_failing_pr_gets_the_label_and_a_pending_one_does_not():
     out, edits = policy([{"if": {"ci": "failing", "draft": False}, "then": "label", "label": "ci-red", "why": "red"}])
     assert sorted(edits) == [[1, "ci-red"], [2, "ci-red"]], (edits, out)
+
+
+def test_an_unreadable_ci_stops_at_the_ci_rule_and_does_not_fall_through():
+    out, edits = policy([{"if": {"ci": "passing"}, "then": "notify", "why": "green"},
+                         {"then": "label", "label": "seen", "why": "catch-all"}])
+    assert sorted(edits) == [[n, "seen"] for n in (1, 2, 3, 4, 6)], (edits, out)
+    assert all(f"policy: PR #{n} no rule matched (notify): CI state unreadable" in out for n in (7, 8, 9)), out
 
 
 def test_the_validator_refuses_a_ci_that_is_not_a_state():
