@@ -32,6 +32,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 - `RM-094`: hash-bound `pause`, `resume` (the project's stop file) and roadmap `sync` POST actions on the localhost dashboard, one sync per project at a time; no buttons yet.
 - `RM-004`: atomic stage budget reservations, and a stopped gate is cancelled.
 - `RM-006`: one issue filed when `checks.sh` flakes repeatedly.
+- `RM-106` (slice 1): `factory submit <project> <task.json>` files a validated task as a queued issue and prints its number as JSON; `factory status <project> <issue>` prints the job's stage, PR and evidence path as JSON, the evidence only when its signed bundle verifies for the current round.
 - `RM-063` (slice 1): `factory grade <project>`, a report-only grading of factory merges 14 days on: reverted, hot-fixed or clean, from merged PRs citing them, with the verdict and policy beside each row in `jobs/grading.jsonl`.
 - `RM-007`: the author check, and `rerun`, `round` and `stop-line` actions in `pr.rules`.
 - `RM-008`: stop the line on a red base branch.
