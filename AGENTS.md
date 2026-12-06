@@ -56,6 +56,11 @@ The only page is the dashboard: `cd factory && python -m http.server`, then open
 - The operator merges, or an assistant session the operator has told to merge green pull requests. That session merges with `--match-head-commit`, so nothing pushed after the checks can slip in, and it skips anything that is not green.
 - Factory stage agents never merge by hand: factory jobs merge through `factory/bin/job merge`, and `.claude/hooks/no-hand-merge.py` blocks a hand merge in installs that load it. Unattended factory merges still follow `unattended_merge` and the always-stop rules in CONTEXT.md.
 
+## Friction
+
+- When building or running HSF costs you time (slow or flaky CI, a merge conflict, a missing tool, a confusing command), tell the operator in one line: what happened, what it cost, what you did. The operator keeps a private friction log and triages it weekly into issues.
+- Do not file an issue for it yourself; the weekly triage checks for duplicates and words it for this public repo.
+
 ## Public repo
 
 This repo is public. Nothing in it names a real project, a private repo or a local path: not code, tests, docs, examples or commit messages. Those live in the private factory home (`$FACTORY_HOME`), with each project's `checks.sh`, `setup.sh` and path rules. Secrets are in neither. Examples use placeholders such as `your-org/project-alpha`.
