@@ -49,7 +49,8 @@ else, the default "fail" included, fails it.
 
 With config.json `holdouts` on (RM-070), once checks.sh passes the gate runs the job folder's holdouts.sh, which the
 holdout stage wrote from spec.md before the first build, the same way and in the same checkout; its output goes to
-holdouts.log (merge-holdouts.log). A failing or missing holdouts.sh fails the gate. No builder or reviewer is given it.
+holdouts.log (merge-holdouts.log). A failing or missing holdouts.sh fails the gate. No builder or reviewer is given it
+or its log; checks.md gives only the holdouts' exit code.
 
 Each checks.sh, setup.sh and holdouts.sh run is cancelled when the project's stop file (work/<project>/stop) appears or when it
 runs past `stage_timeout_minutes`: its whole process tree is killed and the checks lock released. A stop ends the
@@ -303,7 +304,7 @@ def gate(job_id, merge):
             summary.append(f"Flaky: failed, then passed on the same commit; flaky_policy {'passes' if passed else 'fails'} it")
     if proc.holdouts_on(CONFIG):
         summary.append("Holdouts: " + ("not run: the gate already failed" if holdout is None else "passed"
-                       if holdout[0] == 0 else f"failed with exit {holdout[0]}; see {name.replace('checks', 'holdouts')}.log"))
+                       if holdout[0] == 0 else f"failed with exit {holdout[0]}"))
     summary += [
         f"Protected paths: {'changed: ' + ', '.join(protected) if protected else 'none changed'}",
         f"Commit {commit[:7]}" + (", synced with the latest main before merging" if merge else ""),

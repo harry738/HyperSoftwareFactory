@@ -321,6 +321,9 @@ LOGIN_ROUTE = {
 }
 # never copied into a stage's inputs; holdouts.sh (RM-070) so no builder or reviewer ever sees the holdout checks
 ENGINE_RECORDS = {"job.json", "usage.jsonl", "isolation.md", "evidence-bundle.json", "holdouts.sh"}
+# RM-070: the gate's holdouts output in each round folder names the failing AC and its output, which is what the
+# holdouts hide, so no stage's inputs carry it at any depth
+HOLDOUT_LOGS = {"holdouts.log", "merge-holdouts.log"}
 OUTPUT_LIMIT = 1_000_000  # bytes: a larger file in a stage's output folder is not copied in
 
 
@@ -764,7 +767,7 @@ def stage_folders(job_folder, role, checks=None):
     run = work / "runs" / job_id / role
     shutil.rmtree(run, ignore_errors=True)
     shutil.copytree(job_folder, run / "in",
-                    ignore=lambda d, names: ENGINE_RECORDS & set(names) if Path(d) == job_folder else ())
+                    ignore=lambda d, names: set(names) & (HOLDOUT_LOGS | (ENGINE_RECORDS if Path(d) == job_folder else set())))
     (run / "out").mkdir()
     for folder in (work / "sessions" / job_id, work / "holdout-sessions" / job_id, work / "worktrees" / job_id):
         folder.mkdir(parents=True, exist_ok=True)

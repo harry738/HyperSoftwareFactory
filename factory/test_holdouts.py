@@ -95,6 +95,21 @@ def test_no_stage_input_carries_the_holdouts():
             assert (inputs / "spec.md").exists() and not (inputs / "holdouts.sh").exists(), role
 
 
+def test_no_stage_input_carries_the_holdouts_logs_and_checks_md_does_not_point_at_them():
+    with tempfile.TemporaryDirectory(prefix="holdouts-") as d:
+        job = Path(d) / "work" / "demo" / "jobs" / "j1"
+        (job / "round-1").mkdir(parents=True)
+        for name in ("round-1/checks.md", "round-1/holdouts.log", "round-1/merge-holdouts.log"):
+            (job / name).write_text("AC-2 broken\n")
+        for role in ("builder", "reviewer-code"):
+            inputs, _ = proc.stage_folders(job, role)
+            assert (inputs / "round-1" / "checks.md").exists(), role
+            assert not list(inputs.rglob("*holdouts.log")), role
+    with tempfile.TemporaryDirectory(prefix="holdouts-") as d:
+        code, md, rnd = gate_on(Path(d), True, "echo AC-2 broken; exit 3\n")
+        assert code == 1 and "Holdouts: failed with exit 3" in md and "holdouts.log" not in md, md
+
+
 if __name__ == "__main__":
     for name, test in list(globals().items()):
         if name.startswith("test_"):
