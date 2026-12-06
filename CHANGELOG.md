@@ -27,6 +27,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 - `RM-009`: one merge at a time per project, with a merge lock.
 - `RM-010`: spec contract with stable acceptance-criteria IDs and no dropped criteria.
 - `RM-013`: paths mapped to risk tiers; tier 1 fails the gate like a protected path.
+- `RM-013`: a tier 2 path is an always-stop, so a person merges the job.
 - `RM-015`: validated project run profiles (`schedule`, `tests`, `pr`, `merge`).
 - `RM-015`: the `schedule` block is applied: a run starts or resumes jobs only inside its windows and stops cleanly before the next job or stage at window end.
 - `factory loop`, a read-only dashboard Settings page, a PR policy report at the start of each run, and the main checkout brought up to the base branch at the start of every run.
