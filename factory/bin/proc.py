@@ -100,6 +100,7 @@ def mcp_grant(name, entry, record):
 
 
 POLICY_STOP = "pr.rules rule "  # a stopped-checks.json key the PR policy's stop-line owns, then the rule's number
+PR_CI_STATES = ("failing", "pending", "passing", "none")  # what a pr.rules `if: ci` may name; factory/bin/policy reads them
 
 
 def pr_rules_problem(pr):
@@ -136,9 +137,12 @@ def pr_rules_problem(pr):
         if not isinstance(cond, dict):
             return f"pr rule {k}: if: give it as an object"
         for key, value in cond.items():
-            if key not in {"draft", "factory"}:
+            if key not in {"draft", "factory", "ci"}:
                 return f"pr rule {k}: if: unknown key {key}"
-            if not isinstance(value, bool):
+            if key == "ci":
+                if not (isinstance(value, str) and value in PR_CI_STATES):
+                    return f"pr rule {k}: if: ci must be failing, pending, passing or none"
+            elif not isinstance(value, bool):
                 return f"pr rule {k}: if: {key} must be true or false"
     return None
 
