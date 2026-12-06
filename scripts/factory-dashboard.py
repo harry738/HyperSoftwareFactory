@@ -33,8 +33,10 @@ exactly that; with one they run `factory job <project> retry <job> <approval>`, 
 approval against job.json and run `factory job <project> stop <job>`. POST /<slug>/feedback {"job",
 "text"[, "approval"]} is the drawer's FEEDBACK for a job waiting for a person: the approval binds its
 stage, round, PR and the exact text; re-checked against job.json, the text goes on stdin to `factory
-job <project> feedback <job>`, the path a `/factory` PR comment takes. These are the only writes,
-and only from this machine.
+job <project> feedback <job>`, the path a `/factory` PR comment takes. POST /<slug>/pause and /<slug>/resume
+{["approval"]} create and remove work/<project>/stop, which `factory loop` reads between runs and the gate
+reads during checks; the approval binds whether it exists. POST /<slug>/sync {["approval"]} runs `factory roadmap
+<project> sync`; the approval binds roadmap.json's bytes. These are the only writes, and only from this machine.
 
 /<slug>/roadmap.json is a central project's roadmap.json items, each with the status, rank and readiness
 the last `factory roadmap <project> sync` wrote to roadmap.status.json, for the Roadmap view. Read-only.
@@ -46,7 +48,7 @@ Requires PyYAML (pip install -r requirements.txt) for config/projects.yaml. List
 FACTORY_DASHBOARD_READONLY=1, which refuses every POST, and FACTORY_DASHBOARD_BIND names another address: the
 opt-in console container (RM-057, deploy/README.md), published on the host's 127.0.0.1 only.
 """
-import ipaddress, json, os, re, shlex, subprocess, sys, threading, time
+import hashlib, ipaddress, json, os, re, shlex, subprocess, sys, threading, time
 from datetime import datetime, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -74,6 +76,7 @@ CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")  # feedback is text: n
 WAITING = {"merged", "rejected", "needs-info", "needs-human"}  # as factory/bin/job: `job stop` refuses these
 check_cache = {}  # project -> (fetched at, rows or {"error": ...})
 check_locks = {}  # project -> Lock: one factory check at a time, so requests during a slow one wait for it
+sync_locks = {}  # project -> Lock: one roadmap sync at a time; its writers share a fixed .tmp file per output
 SECRET = re.compile(r"token|secret|password|passwd|api[_-]?key|authorization|credential|private[_-]?key|auth[_-]?config", re.I)
 HIDDEN = "[hidden]"
 
@@ -293,6 +296,50 @@ def run_feedback(jobs, project, job_id, approval, text):
     return run_factory(["job", project, "feedback", job_id], JOB_TIMEOUT, stdin=text)
 
 
+def run_loop(project, act, approval):
+    """PAUSE and RESUME: create or remove the project's stop file. The approval is of whether it exists; it is
+    re-checked now, and the check logged to events.jsonl. RESUME does not start a loop: run `factory loop` again."""
+    stop = HOME / "work" / project / "stop"
+    shown = {"paused": stop.exists()}
+    if shown["paused"] == (act == "pause"):
+        return {"ok": False, "output": f"{project} is already {'paused' if shown['paused'] else 'running'}"}
+    if not approval:
+        said = ("PAUSE writes the stop file: `factory loop` stops after its current run, and running checks are "
+                "cancelled." if act == "pause" else "RESUME removes the stop file; start `factory loop` again.")
+        return {"ok": True, "output": f"{project}: {said}", "approval": proc.approval(act, project, shown)}
+    if not proc.approved(HOME / "work" / project / "jobs", act, project, shown, approval):
+        return {"ok": False, "output": f"{project} is not what approval {approval} was for; press {act.upper()} again"}
+    try:
+        if act == "pause":
+            stop.parent.mkdir(parents=True, exist_ok=True)
+            stop.write_text("Paused by the operator from the dashboard.\n", encoding="utf-8")
+        else:
+            stop.unlink()
+    except OSError as e:
+        return {"ok": False, "output": str(e)}
+    return {"ok": True, "output": f"{project}: {'paused' if act == 'pause' else 'stop file removed'}"}
+
+
+def run_sync(project, approval):
+    """Re-sync: `factory roadmap <project> sync`. The approval is of roadmap.json's bytes, re-checked now."""
+    try:
+        shown = {"roadmap": hashlib.sha256((HOME / "projects" / project / "roadmap.json").read_bytes()).hexdigest()}
+    except OSError as e:
+        return {"ok": False, "output": f"cannot read {project}'s roadmap.json: {e}"}
+    if not approval:
+        return {"ok": True, "output": f"{project}: SYNC runs factory roadmap {project} sync, which reads GitHub and "
+                "rewrites roadmap.status.json and ROADMAP.md.", "approval": proc.approval("sync", project, shown)}
+    if not proc.approved(HOME / "work" / project / "jobs", "sync", project, shown, approval):
+        return {"ok": False, "output": f"roadmap.json changed since approval {approval}; press SYNC again"}
+    lock = sync_locks.setdefault(project, threading.Lock())
+    if not lock.acquire(blocking=False):  # a double click or a second tab: refuse, never two writers at once
+        return {"ok": False, "output": f"a sync of {project} is already running; wait for it"}
+    try:
+        return run_factory(["roadmap", project, "sync"], FIX_TIMEOUT)
+    finally:
+        lock.release()
+
+
 def loopback(address):
     """Whether a client address is this machine."""
     try:
@@ -434,7 +481,7 @@ class Handler(SimpleHTTPRequestHandler):
                 or self.headers.get("Origin") != f"http://{host}"):
             return self.send_error(403)
         slug, _, leaf = urlsplit(self.path).path.lstrip("/").partition("/")
-        if leaf not in ("fix", "retry", "stop", "feedback"):
+        if leaf not in ("fix", "retry", "stop", "feedback", "pause", "resume", "sync"):
             return self.send_error(501)
         project = self.projects.get(slug, {}).get("project")
         if not project:
@@ -458,6 +505,10 @@ class Handler(SimpleHTTPRequestHandler):
         if not isinstance(parsed, dict):
             return self.send_error(400)
         approval = parsed.get("approval")
+        if leaf in ("pause", "resume", "sync"):
+            if approval is not None and not (isinstance(approval, str) and re.fullmatch(r"[0-9a-f]{16}", approval)):
+                return self.send_error(400)
+            return self.send_json(run_sync(project, approval) if leaf == "sync" else run_loop(project, leaf, approval))
         if leaf != "fix":
             job_id, jobs = parsed.get("job"), self.projects[slug]["jobs"]
             if not isinstance(job_id, str) or not re.fullmatch(r"[0-9]+-[a-z0-9-]{1,80}", job_id):
