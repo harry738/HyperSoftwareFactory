@@ -1721,7 +1721,9 @@ def cmd_stop(job, why):
 
 def cmd_retry(job, given=None):
     """Put a job that a limit stopped back in the stage it stopped in, with a fresh budget. The operator first
-    sees what would be retried, then approves exactly that: if the job moved in between, the approval is refused."""
+    sees what would be retried, then approves exactly that: if the job moved in between, the approval is refused.
+    A job stopped in spec reads its issue again and goes back to intake, so the issue as it is now is triaged, rated and
+    routed again before a spec writer or builder sees it."""
     if job["stage"] != "needs-human" or not job.get("stopped_in"):
         die(f"{job['id']} wasn't stopped by a limit; give feedback or merge its PR")
     wt = Path(job["worktree"])
@@ -1750,14 +1752,22 @@ def cmd_retry(job, given=None):
              "cost_usd": job.get("cost_usd")}
     said = ", ".join(f"{k} {v}" for k, v in shown.items())
     if given is None:  # a preview, not a failure
-        print(f"{job['id']}: {said}.\nTo put it back in {job['stopped_in']} with a fresh budget, approve exactly this:\n"
+        back = "intake" if job["stopped_in"] == "spec" else job["stopped_in"]
+        print(f"{job['id']}: {said}.\nTo put it back in {back} with a fresh budget, approve exactly this:\n"
               f"  job retry {job['id']} {proc.approval('retry', job['id'], shown)}")
         return
     if not proc.approved(JOBS, "retry", job["id"], shown, given):
         die(f"{job['id']} is not what approval {given} was for (now: {said}); run `job retry {job['id']}` again")
     require_slot(job["id"])
+    back = job.pop("stopped_in")
+    if back == "spec":  # the issue may have changed since intake saw it: intake triages it again, then route runs again
+        write_issue_md(job)
+        d = job_dir(job["id"])
+        if (d / "intake.md").exists():
+            (d / "intake.md").rename(d / f"intake-{len(list(d.glob('intake-*.md'))) + 1}.md")
+        back, job["intake"], job["agents"] = "intake", None, None
     label("issue", job["issue"], remove=LABELS["needs_human"])
-    job["stage"], job["ended"] = job.pop("stopped_in"), None
+    job["stage"], job["ended"] = back, None
     if CONFIG.get("job_budget_usd"):
         job["budget_usd"] = round(cost_usd(job) + CONFIG["job_budget_usd"], 2)
     save(job)
