@@ -86,6 +86,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import acceptance
+import capacity
 import cleanup
 import proc
 
@@ -982,13 +983,16 @@ def main(argv):
     res = script("frontier")
     print((res.stdout + res.stderr).strip(), flush=True)
     waiting(only)
-    failed, held, touched = set(), set(), []
+    failed, held, touched, full = set(), set(), [], None
     while True:
         todo = [r for r in queue(only) if r[0] in {"new", "resume"} and int(r[1]) not in failed | held]
         if not todo:
             break
         action, issue, job_id, stage = todo[0][:4]
         ok, out = True, ""
+        if action == "new" and (full := full or capacity.held(CONFIG, REPO, JOBS, issue)):  # pr.max_open (RM-015)
+            held.add(int(issue))
+            continue
         if action == "new":
             ok, out = job("create", issue)
             job_id = out.splitlines()[-1].strip() if ok else None
