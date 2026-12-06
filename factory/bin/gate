@@ -47,7 +47,11 @@ checks-retry.log, and a row goes to flakes.jsonl in the jobs folder. Whether a
 flake passes is config.json `flaky_policy`: "pass" passes it, and anything
 else, the default "fail" included, fails it.
 
-Each checks.sh and setup.sh run is cancelled when the project's stop file (work/<project>/stop) appears or when it
+With config.json `holdouts` on (RM-070), once checks.sh passes the gate runs the job folder's holdouts.sh, which the
+holdout stage wrote from spec.md before the first build, the same way and in the same checkout; its output goes to
+holdouts.log (merge-holdouts.log). A failing or missing holdouts.sh fails the gate. No builder or reviewer is given it.
+
+Each checks.sh, setup.sh and holdouts.sh run is cancelled when the project's stop file (work/<project>/stop) appears or when it
 runs past `stage_timeout_minutes`: its whole process tree is killed and the checks lock released. A stop ends the
 gate with exit 2 and no verdict, so the job stays in its stage (gate, or merging for `job merge`'s gate) for the
 next run. A run past the time limit is a failed check (exit 124 in checks.md), not run a second time.
@@ -217,6 +221,17 @@ def run_checks(worktree, capture=True, env=None, values=None, job_id=None):
     return code, log, int(end - start), int(start - asked)
 
 
+def run_holdouts(job_id, checkout, env):
+    """RM-070: the job's holdouts.sh in the gate's checkout, as the gate runs checks.sh. Returns (exit code, log).
+    A missing holdouts.sh fails closed."""
+    script = JOBS / job_id / "holdouts.sh"
+    if not script.is_file():
+        return 1, f"gate: holdouts are on, but {script.name} is missing from the job folder\n"
+    p = proc.run_command("checks", job_id, [bash(), script.as_posix()], checkout, env, values=NO_CACHE,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=not proc.WINDOWS)
+    return finish(p, "holdouts.sh")
+
+
 def passed_on_head(worktree):
     """True when the last checks run in this worktree passed on the current, clean HEAD."""
     marker = git_dir(worktree) / "factory-checks-passed"
@@ -234,7 +249,8 @@ def gate(job_id, merge):
     commit = git(repo, "rev-parse", ref).strip()
     protected = protected_changes(repo, ref)
     name = "merge-checks" if merge else "checks"
-    env, retry, setup = {**os.environ, **NO_CACHE}, None, None
+    env, retry, setup, holdout = {**os.environ, **NO_CACHE}, None, None, None
+    pass_flake = CONFIG.get("flaky_policy", "fail") == "pass"
     checks_sha256 = proc.file_sha256(CHECKS) or "unreadable"  # RM-108: which checks.sh judged this commit
     try:
         checkout = clean_checkout(job, commit) if DOCKER else worktree
@@ -248,16 +264,21 @@ def gate(job_id, merge):
             # once more, same environment and checkout: a flake is not the change's fault. Not after a timeout.
             if code not in (0, TIMED_OUT) and not protected:
                 retry = run_checks(checkout, env=env, values=NO_CACHE, job_id=job_id)
+            if proc.holdouts_on(CONFIG) and not protected and (code == 0 or (retry and retry[0] == 0 and pass_flake)):
+                holdout = run_holdouts(job_id, checkout, env)  # RM-070: only after checks.sh passed
     finally:
         if DOCKER:  # pass or fail, the clean checkout and its setup's cache go
             proc.remove_tree(WORK / "runs" / job_id / "gate")
             shutil.rmtree(WORK / "caches" / "gate" / job_id, ignore_errors=True)
     setup_failed = bool(setup and setup[0] != 0)
     flaky = retry is not None and retry[0] == 0
-    passed = code == 0 or (flaky and CONFIG.get("flaky_policy", "fail") == "pass")
-    verdict = "PASS" if passed and not protected and not setup_failed else "FAIL"
+    passed = code == 0 or (flaky and pass_flake)
+    holdouts_ok = not proc.holdouts_on(CONFIG) or (holdout is not None and holdout[0] == 0)  # fail closed
+    verdict = "PASS" if passed and not protected and not setup_failed and holdouts_ok else "FAIL"
     if not setup_failed:
         (round_dir / f"{name}.log").write_text(log)
+    if holdout:
+        (round_dir / f"{name.replace('checks', 'holdouts')}.log").write_text(holdout[1])
     if retry:
         (round_dir / f"{name}-retry.log").write_text(retry[1])
     if flaky:
@@ -279,6 +300,9 @@ def gate(job_id, merge):
         summary.append(ran(" attempt 2", retry[0], retry[2], retry[3]))
         if flaky:
             summary.append(f"Flaky: failed, then passed on the same commit; flaky_policy {'passes' if passed else 'fails'} it")
+    if proc.holdouts_on(CONFIG):
+        summary.append("Holdouts: " + ("not run: the gate already failed" if holdout is None else "passed"
+                       if holdout[0] == 0 else f"failed with exit {holdout[0]}; see {name.replace('checks', 'holdouts')}.log"))
     summary += [
         f"Protected paths: {'changed: ' + ', '.join(protected) if protected else 'none changed'}",
         f"Commit {commit[:7]}" + (", synced with the latest main before merging" if merge else ""),
@@ -306,7 +330,7 @@ def gate(job_id, merge):
     )
     print(f"GATE: {verdict} ({job_id} round {job['round']}, {'setup' if setup_failed else 'checks'}.sh exit {code} "
           f"in {seconds}s{again}"
-          + (", flaky" if flaky else "")
+          + (", flaky" if flaky else "") + (f", holdouts exit {holdout[0]}" if holdout else "")
           + (f", protected paths changed: {', '.join(protected)}" if protected else "") + ")")
     sys.exit(0 if verdict == "PASS" else 1)
 
