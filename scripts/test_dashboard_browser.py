@@ -551,6 +551,32 @@ def test_kanban_view():
         shutil.rmtree(site, ignore_errors=True)
 
 
+def test_folders_without_job_json_are_not_jobs():
+    """A jobs/ folder with no job.json (claims/, from factory/bin/claim.py, RM-014) is not a job: the board still
+    shows every real job and no error chip, instead of an empty board and an HTTP 404."""
+    from playwright.sync_api import sync_playwright
+
+    site = Path(tempfile.mkdtemp(prefix="dash-browser-"))
+    make_site(site)
+    (site / "jobs" / "claims").mkdir()
+    (site / "jobs" / "claims" / "001-add-export.json").write_text("{}", encoding="utf-8")
+    server = serve(site)
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page()
+            page.goto(f"http://127.0.0.1:{server.server_address[1]}/dashboard.html")
+            page.wait_for_selector("[data-job='003-dark-mode']", timeout=5000)
+            for job_id in ("001-add-export", "002-fix-login", "003-dark-mode"):
+                assert page.locator(f"#board [data-job='{job_id}']").count() == 1, job_id
+            assert page.locator("[data-job='claims']").count() == 0
+            assert "404" not in page.inner_text("body"), "no error for a folder that is not a job"
+            browser.close()
+    finally:
+        server.shutdown()
+        shutil.rmtree(site, ignore_errors=True)
+
+
 def test_roadmap_view():
     """The Roadmap view shows totals, stages with the current one marked, ready next and the filtered items."""
     from playwright.sync_api import sync_playwright
@@ -634,6 +660,8 @@ def main() -> int:
     print("ok  browser: a job opens on its evidence trail")
     test_kanban_view()
     print("ok  browser: the Kanban board, a column per stage, cost and time-in-stage badges")
+    test_folders_without_job_json_are_not_jobs()
+    print("ok  browser: a jobs/ folder with no job.json (claims/) is skipped, not a 404 for the board")
     test_roadmap_view()
     print("ok  browser: the Roadmap view, in both colour schemes and at phone width")
     return 0

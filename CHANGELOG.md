@@ -56,6 +56,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 
 ### Fixed
 
+- `RM-014`, `RM-075`: the dashboard no longer counts a `jobs/` folder without a `job.json` as a job. The `claims/` folder from `factory/bin/claim.py` had made the board show an HTTP 404 error and no jobs while jobs ran; a folder whose `job.json` is missing is now skipped and the rest of the board loads.
 - `RM-077`, `RM-108`: `factory/test_checks_template.py` and `factory/test_version.py` find bash through `proc.bash()`, so on Windows outside Git Bash they no longer pick WSL's bash, which cannot open Windows paths; `factory/test_bash_lookup.py` fails on any test that looks bash up with `shutil.which`.
 - `RM-070`: `job feedback` refuses a needs-human job that holdouts are on for and that has no `holdouts.sh` (the holdout stage wrote none), pointing to `job retry`; feedback used to start round 2, where run refuses to write `holdouts.sh`, so the job could only be rejected (`factory/test_holdout_feedback.py`).
 - `RM-001` (test hygiene): `factory/test_issue_numbers.py` fails, naming the tests, when two tests in `factory/test_run.py` label the same fake issue number.
