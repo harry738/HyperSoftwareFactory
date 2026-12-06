@@ -59,6 +59,10 @@ Before a job moves, the run claims it (factory/bin/claim.py, RM-014): one atomic
 and a lease, renewed before each step and released when the run leaves the job. A job another run holds is left
 for later; a claim whose lease expired is reclaimed, and the reclaim is a row in events.jsonl.
 
+With `concurrency` 2 or more in the project's config.json, the run works two claimed jobs at once, but only when
+both issue bodies declare paths under a `## Paths` heading and no path of one is, or lies under, a path of the other
+(factory/bin/disjoint.py, RM-049); otherwise one at a time. Merges stay one at a time (RM-009).
+
 Each row in a job's usage.jsonl has a `class`: why the stage ended (ok, quota, transient, timeout, stall,
 limit, config or failed). A stage that hits the subscription's usage limit (quota) is not the job's fault:
 the run ends the same way, the job stays in its stage, and the next run resumes the stage's session.
@@ -92,6 +96,7 @@ from pathlib import Path
 import acceptance
 import claim
 import cleanup
+import disjoint
 import proc
 
 proc.setup()
@@ -173,6 +178,9 @@ RUN = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")  # this run's
 # and a tool it adds later is quarantined (proc.mcp_grant). Parallel reviewers update it, so one at a time.
 MCP_RECORD = LAYOUT["repo"].parent / "mcp-tools.json"
 MCP_LOCK = threading.Lock()
+# RM-049: with `concurrency` 2 or more, two claimed jobs on disjoint declared paths run at once (two at most for now).
+WIDTH = CONFIG.get("concurrency", 1)
+PAIRS = type(WIDTH) is int and WIDTH >= 2
 
 
 def script(name, *args, stdin=None):
@@ -989,6 +997,48 @@ def roadmap_sync():
         print(f"roadmap: the sync failed (exit {res.returncode}); the run goes on", flush=True)
 
 
+def take(row, failed, held):
+    """Create a queue row's job if it is new and claim it: (job id, its declared paths), or None when this run
+    may not work it now."""
+    action, issue, job_id, stage = row[:4]
+    if action == "new":
+        ok, out = job("create", issue)
+        if not ok:
+            print(out, flush=True)
+            failed.add(int(issue))
+            return None
+        job_id = out.splitlines()[-1].strip()
+    took, other = claim.claim(JOBS, job_id, OWNER, LEASE)  # before the job moves at all
+    if not took:
+        print(f"claim: {job_id} is held by {other['owner']}; this run leaves it", flush=True)
+        held.add(int(issue))
+        return None
+    if other:
+        print(f"claim: {job_id} reclaimed from {other['owner']}, whose lease had expired", flush=True)
+    if action != "new" and stage == "needs-info":  # the author replied
+        ok, out = job("advance", job_id, "intake")
+        if not ok:
+            print(out, flush=True)
+            failed.add(int(issue))
+            claim.release(JOBS, job_id, OWNER)
+            return None
+    issue_md = JOBS / job_id / "issue.md"
+    return job_id, disjoint.declared(issue_md.read_text(encoding="utf-8") if issue_md.exists() else "")
+
+
+def work(job_id, failed, held):
+    """Take one claimed job as far as it goes, then release it. A Halt goes up, to end the run."""
+    issue = load(job_id)["issue"]
+    try:
+        if not process(job_id):
+            failed.add(issue)
+    except Wait as e:
+        print(e, flush=True)
+        held.add(issue)
+    finally:
+        claim.release(JOBS, job_id, OWNER)
+
+
 def main(argv):
     update_checkout()
     sweep = (JOBS, LAYOUT["worktrees"], None if DOCKER else REPO)
@@ -1007,42 +1057,36 @@ def main(argv):
         todo = [r for r in queue(only) if r[0] in {"new", "resume"} and int(r[1]) not in failed | held]
         if not todo:
             break
-        action, issue, job_id, stage = todo[0][:4]
-        ok, out = True, ""
-        if action == "new":
-            ok, out = job("create", issue)
-            job_id = out.splitlines()[-1].strip() if ok else None
-        if not ok:
-            print(out, flush=True)
-            failed.add(int(issue))
+        first = take(todo[0], failed, held)
+        if not first:
             continue
-        took, other = claim.claim(JOBS, job_id, OWNER, LEASE)  # before the job moves at all
-        if not took:
-            print(f"claim: {job_id} is held by {other['owner']}; this run leaves it", flush=True)
-            held.add(int(issue))
-            continue
-        if other:
-            print(f"claim: {job_id} reclaimed from {other['owner']}, whose lease had expired", flush=True)
-        try:
-            if action != "new" and stage == "needs-info":  # the author replied
-                ok, out = job("advance", job_id, "intake")
-                if not ok:
-                    print(out, flush=True)
-                    failed.add(int(issue))
-                    continue
-            touched.append(job_id)
-            if not process(job_id):
-                failed.add(int(issue))
-            if load(job_id)["stage"] == "merged":  # the base moved: other open PRs may conflict now
-                waiting(only)
-        except Wait as e:
-            print(e, flush=True)
-            held.add(int(issue))
-        except Halt as e:
-            print(e, flush=True)
+        pair = [first]
+        for row in todo[1:] if PAIRS and first[1] else []:  # RM-049: a second job only on disjoint paths
+            second = take(row, failed, held)
+            if second and disjoint.disjoint(first[1], second[1]):
+                pair.append(second)
+                break
+            if second:  # it overlaps, or declares nothing: left for later, one at a time
+                claim.release(JOBS, second[0], OWNER)
+        touched += [job_id for job_id, _ in pair]
+        stops = []
+        if len(pair) == 1:
+            try:
+                work(first[0], failed, held)
+            except Halt as e:
+                stops = [e]
+        else:
+            print(f"concurrency: {pair[0][0]} and {pair[1][0]} run at once on disjoint paths", flush=True)
+            with ThreadPoolExecutor(2) as pool:
+                done = [pool.submit(work, job_id, failed, held) for job_id, _ in pair]
+            stops = [e for f in done if (e := f.exception())]  # a Halt, an isolation exit or a crash
+        if any(load(job_id)["stage"] == "merged" for job_id, _ in pair):  # the base moved: other PRs may conflict
+            waiting(only)
+        if stops:
+            if not isinstance(stops[0], Halt):
+                raise stops[0]
+            print(stops[0], flush=True)
             break
-        finally:
-            claim.release(JOBS, job_id, OWNER)
     if touched:
         print(job("summary", *dict.fromkeys(touched))[1], flush=True)
     sweeping.join()
