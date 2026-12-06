@@ -6,6 +6,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 
 ### Added
 
+- `RM-068` (slice 1): `factory kaizen <project> [--days N] [--json]`, a read-only report from `events.jsonl` and `usage.jsonl`: jobs started and merged, median lead time to merge, rounds per job, escalation rate, failed-stage rate and cost per merged job.
 - `RM-010` (slice 2): no silent narrowing. A spec that drops, merges or rewords an issue acceptance criterion passes the spec contract only with a line `NARROWED: AC-<n>: <why>`, and then `factory run` stops the job before the build for a person to decide. `job retry` on a job stopped in spec reads the issue again and puts the job back in intake, so the changed issue is triaged, rated and routed again before a spec writer sees it.
 - `RM-060` (slice 1): an optional `policy.md` in a project's factory home folder is copied into each review round for the reviewers to cite, the sha256 of the copy they were handed goes on each reviewer's `usage.jsonl` row as `policy_md_sha256`, and `factory check` reports it (row `policy-md`); a `policy.md` that is a link or a folder stops the review, and so does a reviewer that changes the round's copy. Merging is unchanged.
 - `RM-077`: commented, opt-in secret scan (gitleaks), dependency audit (osv-scanner) and complexity limit (lizard) examples in the template `factory/checks.sh`, which still fails until a project sets it up.

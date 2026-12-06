@@ -209,7 +209,7 @@ Status values: `planned`, `proposed`, `in progress`, `blocked`, `implemented`, `
 | RM-065 | A8 | P5 | Engine-written project learnings from `CHANGES`, `DECLINE` and escapes, with weekly condensation | Planned | — |
 | RM-066 | F1 | P2 | **3-lab Shadow Dev Council** (pulled from R5 to Phase 2 via `RM-088` at $0 API spend; shadow-only until L3) | Planned | — |
 | RM-067 | F2 | P4 | **Hermes on Telegram** Operator Copilot & Watchdog (alerts, status, schedules, bounded commands; zero GitHub write tokens) | Planned | — |
-| RM-068 | F3 | P5 | Weekly Kaizen, inside view (DORA metrics, escalation/edit rates, cost per job, council agreement, curated learnings) | Planned | — |
+| RM-068 | F3 | P5 | Weekly Kaizen, inside view (DORA metrics, escalation/edit rates, cost per job, council agreement, curated learnings) | In progress | stand-in tested (slice 1: `factory kaizen` report, `factory/test_kaizen.py`) |
 | RM-069 | F4 | P4 | **Grok Bot market watch** (external X & web intelligence via untrusted drop-folder + tool-less summariser; zero GitHub tokens) | Planned | — |
 | RM-070 | F5 | P2 | Unseen holdout checks written from spec without diff (authored by a non-builder lab via `RM-089`) | In progress | stand-in tested (slice 1: config.json `holdouts`, a `holdout` stage writes `holdouts.sh` from `spec.md` before the first build, kept out of every stage's inputs; the gate runs it after `checks.sh` and fails closed; `job feedback` refuses a job without one and points to `job retry`; `factory/test_holdouts.py`, `factory/test_holdout_feedback.py`). Remaining: a non-builder lab author (`RM-089`), local-mode isolation |
 | RM-071 | F6 | P4 | Staging/canary deploy step with post-deploy health check and rehearsed automatic rollback | Planned | — |
