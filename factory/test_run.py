@@ -2901,7 +2901,7 @@ def test_the_holdout_stage_writes_holdouts_sh_before_the_first_build():
         assert factory("run", "demo").returncode == 0
         assert job_for_issue(1340)["stage"] == "needs-human", job_for_issue(1340)
         assert stages_run(1340)[:4] == ["intake", "spec-writer", "holdout", "builder"], stages_run(1340)
-        assert "AC-1 held" in (JOBS / job_for_issue(1340)["id"] / "round-1" / "holdouts.log").read_text()
+        assert "AC-1 held" in (JOBS / job_for_issue(1340)["id"] / "holdouts" / "round-1-holdouts.log").read_text()
         holdout_issue(1341)  # a holdout stage that writes nothing stops the job before any build
         assert factory("run", "demo", FAKE_SILENT="holdout").returncode == 0
         j = job_for_issue(1341)
