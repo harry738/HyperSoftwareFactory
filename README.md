@@ -401,6 +401,7 @@ python factory/bin/factory run project-alpha             # the queue
 python factory/bin/factory loop project-alpha --every 600
 python factory/bin/factory status project-alpha
 python factory/bin/factory kaizen project-alpha        # Kaizen report, last 7 days (RM-068); --days N, --json
+python factory/bin/factory roadmap project-alpha streak   # clean run syncs in a row toward 20; reads only
 python factory/bin/factory job project-alpha feedback 42 < note.md
 python factory/bin/factory evidence verify <job>
 python factory/bin/factory --version
@@ -429,7 +430,9 @@ More: [operator guide](docs/operator-guide.md) · [full command line](reference/
 
 The local dashboard shows a Kanban board per project (a column per stage, cost and time on each card), a read-only roadmap view, and a job drawer that opens on the job's evidence: stage changes, round verdicts and each stage run with its model, cost and policy id. On localhost it offers confirmed `FIX`, `RETRY`, `FEEDBACK` and `STOP` actions; each shows the exact change first and is bound to a hash the server re-checks. Remote or tunnelled views stay read-only. Details: [operator guide, control room](docs/operator-guide.md#control-room).
 
-No screenshots yet. Real captures of the dashboard and of an issue-to-PR run are planned ([capture plan](docs/demo-capture-plan.md)); to see the board now, run `factory test-drive --demo`. The [illustrative animation](docs/assets/factory-flow.gif) is conceptual, not a recording.
+<img src="docs/assets/dashboard-test-drive.png" width="100%" alt="The local dashboard during factory test-drive --demo: a TEST DRIVE banner, a YOUR CALL banner for job 004 that edits CLAUDE.md, counters for 6 jobs, 1 running, 1 needing you and 4 merged, and a Kanban board with job 006 in REVIEW, job 004 in NEEDS HUMAN after three failed gate rounds, and merged jobs with their cost and round badges." />
+
+A real capture of `factory test-drive --demo` on 2026-12-06, with stand-ins for GitHub and Claude, so no model calls and links point at `example.test`. Run that command to see the board yourself. A capture of a real issue-to-PR run is still planned ([capture plan](docs/demo-capture-plan.md)). The [illustrative animation](docs/assets/factory-flow.gif) is conceptual, not a recording.
 
 ## 13 / Roadmap
 
