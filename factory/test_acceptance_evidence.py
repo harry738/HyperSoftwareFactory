@@ -39,7 +39,7 @@ def test_an_unreadable_spec_or_review_fails_closed():
 def test_the_entry_chains_into_a_bundle_that_verifies():
     home = Path(tempfile.mkdtemp(prefix="factory-ac-evidence-"))
     entry = acceptance.evidence_entry(SPEC, "## Acceptance\n- AC-1: PASS\n- AC-2: PASS\n")
-    evidence.write(home, home, [{"kind": "commit", "commit": "a" * 40}, entry])
+    evidence.write(home, home, [{"kind": "commit", "commit": "a" * 40}, entry, {"kind": "criteria", "map": {}}])
     bundle = json.loads((home / evidence.BUNDLE).read_text(encoding="utf-8"))
     assert bundle["entries"][1]["verdicts"] == {"AC-1": "PASS", "AC-2": "PASS"}, bundle
     assert evidence.verify(home, bundle) is None
