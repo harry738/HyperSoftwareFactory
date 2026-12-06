@@ -88,7 +88,11 @@ The approver escalates to a human when one of these is a product decision.
   `spec.md` is just a first line and the reason, and the factory hands the job
   to a person:
   - `STATUS: NEEDS-SPLIT` when the work is too big for one PR. Under
-    `## Why`, say why and list the separate issues it should become.
+    `## Why`, say why and list the separate issues it should become. You may
+    add `## Children` with one fenced `json` block: a list of
+    `{"key", "title", "body", "owns": [paths], "after": [keys]}`, the
+    interface or contract child first. The factory files them as issues only
+    when the `after` edges have no cycle and no two children own the same path.
   - `STATUS: BLOCKED` when something outside the repo is missing (an
     environment, a credential, a decision from another team). Under `## Why`,
     say what is missing and who can provide it.
