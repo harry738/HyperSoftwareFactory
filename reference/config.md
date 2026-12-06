@@ -16,7 +16,7 @@ The schema of this `config.json`, a whole number (`RM-108`). The central `$FACTO
 
 ### `concurrency`
 
-How many jobs can be running at once. `factory/bin/job` refuses to start a job past it and holds the rest in the frontier. Default: `1`. Read by `factory/bin/job`.
+How many jobs can be running at once. `factory/bin/job` refuses to start a job past it and holds the rest in the frontier. At 2 or more, `factory run` works two claimed jobs at the same time, but only when both issue bodies declare disjoint paths under a `## Paths` heading (one `- path` bullet each); otherwise one at a time (`RM-049`). Default: `1`. Read by `factory/bin/job` and `factory/bin/run`.
 
 ### `max_rounds`
 
