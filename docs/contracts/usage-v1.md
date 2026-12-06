@@ -1,0 +1,27 @@
+# usage.jsonl row contract
+
+Contract: usage v1 (`RM-100`). Checked by `factory/test_contracts.py`, which reads the table below.
+
+`work/<project>/jobs/<job>/usage.jsonl` holds one JSON object per line, one per headless agent stage that ended, written by `factory/bin/run`. Types and `hsf` are as in [events-v1.md](events-v1.md). A row has no keys beyond the table.
+
+## Kind `usage`
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `agent` | string | yes | agent stage, such as `builder` or `reviewer-code` |
+| `model` | string | yes | model it ran on |
+| `mcp` | array | yes | MCP servers it was given |
+| `round` | integer | yes | job round |
+| `ok` | boolean | yes | whether the stage finished |
+| `how` | string | yes | how the process ended |
+| `class` | string | yes | why it ended: `ok`, `quota`, `transient`, `timeout`, `stall`, `failed`, ... (`RM-101`) |
+| `cost_usd` | number | yes | API-equivalent cost; the stage's cap when it reported none |
+| `estimated` | boolean | no | present and true when `cost_usd` is the cap |
+| `why` | string | no | why a quota hold became `failed` |
+| `session` | string/null | yes | model session id, used to resume |
+| `seconds` | integer | yes | wall time |
+| `day` | string | yes | UTC day it ran, `YYYY-MM-DD` |
+| `policy_id` | string | yes | config snapshot id |
+| `hsf` | string | yes | build identity (`RM-108`) |
+| `run` | string | yes | start time of the run that wrote it |
+| `agent_sha256` | string | yes | hash of the agent definition used |
