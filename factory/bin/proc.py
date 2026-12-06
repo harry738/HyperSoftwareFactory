@@ -227,7 +227,8 @@ def profile_problem(project):
 def holdouts_on(config):
     """RM-070: whether the project's unseen holdout checks are on. Any value but a missing key, null or false turns
     them on, so a typo tightens. run and gate both ask this."""
-    return config.get("holdouts") not in (None, False)
+    v = config.get("holdouts")
+    return v is not None and v is not False  # identity, not ==: 0 == False would turn them off
 
 
 def unattended_merge(config):

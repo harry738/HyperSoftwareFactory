@@ -58,6 +58,7 @@ def test_holdouts_on_is_any_value_but_missing_null_or_false():
     assert not proc.holdouts_on({}) and not proc.holdouts_on({"holdouts": None})
     assert not proc.holdouts_on({"holdouts": False})
     assert proc.holdouts_on({"holdouts": True}) and proc.holdouts_on({"holdouts": "yes"}), "a typo tightens"
+    assert proc.holdouts_on({"holdouts": 0}) and proc.holdouts_on({"holdouts": 0.0}), "0 is not false"
 
 
 def test_the_gate_runs_the_holdouts_after_checks_and_a_failing_one_fails_it():

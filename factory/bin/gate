@@ -229,7 +229,8 @@ def run_holdouts(job_id, checkout, env):
         return 1, f"gate: holdouts are on, but {script.name} is missing from the job folder\n"
     p = proc.run_command("checks", job_id, [bash(), script.as_posix()], checkout, env, values=NO_CACHE,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=not proc.WINDOWS)
-    return finish(p, "holdouts.sh")
+    code, log = finish(p, "holdouts.sh")
+    return code, log
 
 
 def passed_on_head(worktree):
