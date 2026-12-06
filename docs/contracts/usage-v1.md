@@ -24,4 +24,5 @@ Contract: usage v1 (`RM-100`). Checked by `factory/test_contracts.py`, which rea
 | `policy_id` | string | yes | config snapshot id |
 | `hsf` | string | yes | build identity (`RM-108`) |
 | `run` | string | yes | start time of the run that wrote it |
+| `context_sha256` | string/null | yes | hash of the project context pack the stage was given, null when there is none (`RM-018`) |
 | `agent_sha256` | string | yes | hash of the agent definition used |
