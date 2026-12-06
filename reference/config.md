@@ -176,14 +176,16 @@ A project's `config.json` may hold `schedule`, `tests` and `merge` blocks beside
 
 | Setting | Allowed | Read by |
 |---|---|---|
-| `schedule.windows` | A list of windows, each an object with exactly `start_day` and `end_day` (`mon` to `sun`) and `start` and `end` (`HH:MM`, 00:00 to 23:59), not starting when it ends: the host clock times between which runs may start | Reserved: nothing reads it yet; `factory loop` still runs on its interval (`RM-014`) |
+| `schedule.windows` | A list of windows, each an object with exactly `start_day` and `end_day` (`mon` to `sun`) and `start` and `end` (`HH:MM`, 00:00 to 23:59), not starting when it ends: the host clock times between which runs may start | `factory/bin/run`, through `proc.schedule_open`, before each job |
 | `tests.profile` | `"full"`, the only `checks.sh` profile there is | Reserved |
 | `tests.flaky` | `"rerun-once-record-both"`, what the gate already does with a failed check (see `flaky_policy`, which still decides whether a flake passes) | Reserved |
 | `merge.mode` | `"supervised"` or `"unattended"`; `"full_auto"` is refused as not built yet (`RM-058`, `RM-059`) | `factory/bin/job` and `factory/bin/run`, through `proc.unattended_merge` |
 | `merge.ceiling` | `"LOW"`, `"MEDIUM"` or `"HIGH"`: the highest risk tier a job could merge unattended at | Reserved |
 | `merge.daily_cap` | A whole number from 0 to 100: the most unattended merges per day | Reserved |
 
-`merge.mode` is the only wired setting. An approved job merges without a person only when `unattended_merge` is the JSON boolean `true`, the run profile is valid and, if the project has a `merge` block, its `mode` is `"unattended"`. A `merge` block without `mode` counts as `"supervised"`, so adding the block keeps a person merging until `mode` says otherwise; `"unattended"` on its own allows nothing that `unattended_merge` does not. Always-stop rules, `sensitive_paths` and the `human-merge` label still send a job to a person whatever the profile says.
+`schedule.windows` and `merge.mode` are the wired settings. With a `schedule` block, a run starts or resumes a job only inside a window, by the host's local clock (no DST shift), from `start` up to but not at `end`; a window whose end comes before its start in the week wraps past Sunday. The run asks before each job, so at window end it stops cleanly with a `schedule:` line and every job stays in its stage for the next window. A block with no windows, or an empty list, never opens. `factory loop` keeps its interval and simply finds nothing to do outside a window. `FACTORY_NOW` (`"sat 23:15"`) stands in for the clock in tests.
+
+An approved job merges without a person only when `unattended_merge` is the JSON boolean `true`, the run profile is valid and, if the project has a `merge` block, its `mode` is `"unattended"`. A `merge` block without `mode` counts as `"supervised"`, so adding the block keeps a person merging until `mode` says otherwise; `"unattended"` on its own allows nothing that `unattended_merge` does not. Always-stop rules, `sensitive_paths` and the `human-merge` label still send a job to a person whatever the profile says.
 
 ## Central container limits
 
