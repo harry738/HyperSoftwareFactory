@@ -212,7 +212,9 @@ def plan(req):
             *mount("/work", work, role not in WRITES_WORK),
             *mount("/out", f"{run}/out", False),
             *mount("/job", f"{run}/in", True),
-            *(mount("/home/factory/.claude", f"sessions/{job}", False) if agent else []),
+            # RM-070: the holdout stage's session is its own, so no later stage of the job reads what it wrote
+            *(mount("/home/factory/.claude", ("holdout-" if role == "holdout" else "") + f"sessions/{job}", False)
+              if agent else []),
             *(mount("/checks", f"{run}/checks", True) if role == "builder" else []),
             *(mount("/cache", *cache) if cache else []),
             "--workdir", "/work", *(a for k, v in proxy_env.items() for a in ("-e", f"{k}={v}")),

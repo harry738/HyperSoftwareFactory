@@ -55,6 +55,10 @@ settles the reservation, at its real cost or, when it reported none, at the rese
 releases it. Every open reservation counts against today's room, whatever day it was made, since its usage row is
 charged to the day it settles.
 
+Before a job moves, the run claims it (factory/bin/claim.py, RM-014): one atomic claim file per job with an owner
+and a lease, renewed before each step and released when the run leaves the job. A job another run holds is left
+for later; a claim whose lease expired is reclaimed, and the reclaim is a row in events.jsonl.
+
 Each row in a job's usage.jsonl has a `class`: why the stage ended (ok, quota, transient, timeout, stall,
 limit, config or failed). A stage that hits the subscription's usage limit (quota) is not the job's fault:
 the run ends the same way, the job stays in its stage, and the next run resumes the stage's session.
@@ -86,6 +90,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import acceptance
+import claim
 import cleanup
 import proc
 
@@ -151,7 +156,8 @@ QUOTA_STATUS = JOBS.parent / "quota-status.json"  # the last reading and whether
 QUOTA_UNKNOWN = []  # "quota: unknown" is said once per run
 VERIFY = (BIN.parents[1] / "deploy" / "verify.py").as_posix()  # the same path in the image's job containers
 # docker mode: the one file each stage may write, copied from its output folder into the job folder.
-OUTPUTS = {"intake": "intake.md", "spec-writer": "spec.md", "builder": "build.md", "approver": "decision.md"}
+OUTPUTS = {"intake": "intake.md", "spec-writer": "spec.md", "holdout": "holdouts.sh", "builder": "build.md",
+           "approver": "decision.md"}
 # Reviewers run in parallel threads, and append mode on Windows is a seek and a write, not
 # one atomic append: two rows written at once can overwrite each other and break the file.
 USAGE_LOCK = threading.RLock()  # reentrant: reserve() reads the usage files while it holds it
@@ -159,6 +165,9 @@ RESERVATIONS = JOBS / "reservations.json"  # attempts running now, each holding 
 # A reservation older than this was left by a run that died: no attempt can still be running for it (watch kills an
 # attempt past TIMEOUT, twice at most when it restarts for new MCP tools), so it no longer counts.
 RESERVATION_LIFE = 2 * TIMEOUT + 600
+# RM-014: this run's claim on the job it works, renewed before each step (a step runs at most two stages).
+# ponytail: renewed per step, not by a heartbeat; a step that outlives its lease can lose the job to a later run.
+OWNER, LEASE = f"run-{os.getpid()}-{uuid.uuid4().hex[:8]}", 2 * RESERVATION_LIFE
 RUN = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")  # this run's start, on each usage row: counts holds
 # The tools each MCP server has offered a stage, kept in the factory home: a server's first list is its baseline,
 # and a tool it adds later is quarantined (proc.mcp_grant). Parallel reviewers update it, so one at a time.
@@ -491,19 +500,20 @@ def quota_seen(j, agent, started, ran):
         QUOTA_STATUS.write_text(json.dumps({**(reading or {}), "blind": blind}), encoding="utf-8")
 
 
-def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None):
+def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None, policy=None):
     """One stage: a headless Claude Code run, inside its limits. True when it finished cleanly.
     `tools` narrows which tools exist, `allow` what they may do without asking; the rest is denied.
-    However it ends, a reservation an attempt took and did not settle is released."""
+    However it ends, a reservation an attempt took and did not settle is released. `policy` is the sha256 of the
+    policy.md the stage was handed, for its usage rows (RM-060)."""
     reserved = []
     try:
-        return attempts(j, agent, message, reserved, model, resume, allow, tools)
+        return attempts(j, agent, message, reserved, model, resume, allow, tools, policy)
     finally:
         for rid in reserved:
             release(rid)
 
 
-def attempts(j, agent, message, reserved, model, resume, allow, tools):
+def attempts(j, agent, message, reserved, model, resume, allow, tools, policy=None):
     d = JOBS / j["id"]
     definition = agent_definition(agent)
     definition["model"] = model or definition["model"]
@@ -626,6 +636,8 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools):
                    "policy_id": POLICY, "hsf": HSF, "run": RUN, "agent_sha256": definition["sha256"]}
             if cost is None:
                 row["estimated"] = True
+            if policy:  # RM-060: the rules it was handed, hashed before it ran, not the file as it left it
+                row["policy_md_sha256"] = policy
             if row["class"] == "quota" and quota_clear(started):  # the windows have room: retry, or the ladder, as before
                 row["class"] = "failed" if UNAVAILABLE.search(str(result.get("result") or "")) else "transient"
             with budget_lock() as running:  # parallel reviewers each count their own holds, not each other's
@@ -677,6 +689,15 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools):
 def build(j):
     d, n = JOBS / j["id"], j["round"]
     message = f"Build round {n}. Port: {port(j, 0)}."
+    # RM-070: the unseen holdout checks are written from spec.md before the first build, so there is no diff to see.
+    # ponytail: only docker mode keeps holdouts.sh from the builder; in local mode it is a file on the same machine.
+    if proc.holdouts_on(CONFIG) and not (d / "holdouts.sh").exists():
+        if n > 1:  # the branch has commits now: writing the holdouts here would let the stage see the diff
+            return stop(j, "Holdouts are on, but this job has no holdouts.sh from before its first build.")
+        if not run_agent(j, "holdout", "Write holdouts.sh from spec.md only."):
+            return False
+        if not (d / "holdouts.sh").is_file():
+            return stop(j, "Holdouts are on, but the holdout stage wrote no holdouts.sh. `job retry` runs it again.")
     if n > 1:
         prev = d / f"round-{n - 1}"
         feedback = max(d.glob("feedback-*.md"), key=lambda f: int(f.stem[9:]), default=None)  # feedback-10 after feedback-9
@@ -742,6 +763,13 @@ def review(j):
         subprocess.run(["git", *args], cwd=here, capture_output=True, check=True).stdout
         for args in (["log", "--oneline", span.replace("...", "..")], ["diff", "--no-color", "--no-ext-diff", "--no-textconv", span])))
 
+    try:  # RM-060: the project's policy.md, read-only, beside the diff; none is fine, an unreadable one is not
+        policy = proc.round_policy(LAYOUT["config"].parent, rd)
+    except ValueError as e:
+        return stop(j, f"policy.md: {e}; the reviewers do not start")
+    cite = (f" The project's policy is in round-{n}/policy.md: read it, do not change it, and cite each of its rules "
+            "your verdict applies.") if policy else ""
+
     def one(r, extra="", resume=None):
         page = f" Port: {port(j, 1)}." if r in {"ux", "ui"} else ""
         if page and DOCKER:  # the launcher starts the dev server beside the page reviewers' containers, under this name
@@ -756,8 +784,11 @@ def review(j):
         allow = ["Read", "Grep", "Glob", f"Edit(/{rule})", *(["Bash(node *)"] if page else [])]
         tools = ["Read", "Grep", "Glob", "Write", *(["Bash"] if page else [])]
         read = f" You cannot run git: the commits and the diff are in round-{n}/changes.diff."
-        ok = run_agent(j, f"reviewer-{r}", f"Review round {n}.{page}{read}{extra}", model=reviewers[r], resume=resume,
-                       allow=allow, tools=tools)
+        ok = run_agent(j, f"reviewer-{r}", f"Review round {n}.{page}{read}{cite}{extra}", model=reviewers[r], resume=resume,
+                       allow=allow, tools=tools, policy=policy)
+        copy = rd / "policy.md"  # a page reviewer's node can write anywhere: the rules the others read must not move
+        if policy and (not copy.is_file() or hashlib.sha256(copy.read_bytes()).hexdigest() != policy):
+            return stop(j, f"round-{n}/policy.md changed while reviewer-{r} ran; the round's verdicts do not count")
         if path.exists():  # the engine records which commit the verdict is for, as the gate does in checks.md
             verdict, _, rest = path.read_text().partition("\n")
             path.write_text(f"{verdict}\nCOMMIT: {commit}\n" + re.sub(r"\ACOMMIT:.*\n", "", rest))
@@ -901,6 +932,8 @@ def process(job_id):
         j = load(job_id)
         if j["stage"] in DONE:
             return True
+        if not claim.renew(JOBS, job_id, OWNER, LEASE):  # its lease ran out and another run took the job
+            return say(j, "this run lost its claim on the job; stopping this job")
         if not step(j):
             return load(job_id)["stage"] in DONE  # a limit handed it to a person: that isn't a failed run
         after = load(job_id)
@@ -995,14 +1028,25 @@ def main(argv):
         if action == "new":
             ok, out = job("create", issue)
             job_id = out.splitlines()[-1].strip() if ok else None
-        elif stage == "needs-info":  # the author replied
-            ok, out = job("advance", job_id, "intake")
         if not ok:
             print(out, flush=True)
             failed.add(int(issue))
             continue
-        touched.append(job_id)
+        took, other = claim.claim(JOBS, job_id, OWNER, LEASE)  # before the job moves at all
+        if not took:
+            print(f"claim: {job_id} is held by {other['owner']}; this run leaves it", flush=True)
+            held.add(int(issue))
+            continue
+        if other:
+            print(f"claim: {job_id} reclaimed from {other['owner']}, whose lease had expired", flush=True)
         try:
+            if action != "new" and stage == "needs-info":  # the author replied
+                ok, out = job("advance", job_id, "intake")
+                if not ok:
+                    print(out, flush=True)
+                    failed.add(int(issue))
+                    continue
+            touched.append(job_id)
             if not process(job_id):
                 failed.add(int(issue))
             if load(job_id)["stage"] == "merged":  # the base moved: other open PRs may conflict now
@@ -1013,6 +1057,8 @@ def main(argv):
         except Halt as e:
             print(e, flush=True)
             break
+        finally:
+            claim.release(JOBS, job_id, OWNER)
     if touched:
         print(job("summary", *dict.fromkeys(touched))[1], flush=True)
     sweeping.join()

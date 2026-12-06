@@ -306,7 +306,7 @@ Any later change to an item's status, rank or fields makes the published table s
 | `mismatches` | `mismatch_counts` from the status file. `null` unless `ok` |
 | `reason` | What went wrong, in one line. `null` when `ok` |
 
-Counting runs in a row reads only the `run` lines, and any outcome other than `ok` breaks the count.
+Counting runs in a row reads only the `run` lines, and any outcome other than `ok` breaks the count. `python factory/bin/factory roadmap project-alpha streak` does that count toward RA-1's bar of 20: walking back from the last line, it counts each `run` line with outcome `ok` and every mismatch count zero and skips each `manual` line; any other line, including one that is not a JSON object, ends the count. It prints `streak: <n> of 20 clean run syncs`, then `broken at <time>: <why>` when a line ended it, and exits 0; a missing or unreadable log is one line and exit 1. It only reads the log: no process, no network, nothing written.
 
 ## In `factory run`
 
