@@ -432,7 +432,7 @@ def rows(repo, conf, config, labels_missing):
 
 def tiers_row(config):
     """Whether config.json maps paths to risk tiers 1-3 (RM-013). No fix: which paths are critical is the
-    project's call. Tier 1 paths fail the gate as protected paths do; tiers 2 and 3 change nothing yet."""
+    project's call. Tier 1 paths fail the gate as protected paths do; tier 2 paths are an always-stop."""
     tiers = config.get("risk_tiers")
     problem = proc.risk_tiers_problem(tiers)
     if problem:  # before counting: an invalid block need not be a dict of lists
