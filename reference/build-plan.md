@@ -201,7 +201,7 @@ Status values: `planned`, `proposed`, `in progress`, `blocked`, `implemented`, `
 | RM-057 | E6.4 | P3 | Web console: dashboard served from container (interactive on localhost via `RM-094`; read-only over private tunnel until `RM-096`) | In progress | stand-in tested (local read-only board + settings) |
 | RM-058 | A1 | P5 | FullAuto mode selection at job (`full-auto` label), run (`--full-auto`) and project level | Planned | — |
 | RM-059 | A2 | P5 | Run-profile `merge` block replacing `unattended_merge` (`supervised` / `unattended` / `full_auto`, `ceiling`, `daily_cap`) | Planned | — |
-| RM-060 | A3 | P5 | Per-project `policy.md` in `$FACTORY_HOME` (plain-language rules cited by approver/judge) | Planned | — |
+| RM-060 | A3 | P5 | Per-project `policy.md` in `$FACTORY_HOME` (plain-language rules cited by approver/judge) | In progress | stand-in tested (slice 1: reviewers read `projects/<project>/policy.md` copied once per round, `policy_md_sha256` on their usage rows, `factory check` row `policy-md`; `factory/test_project_policy.py`) |
 | RM-061 | A4 | P5 | FullAuto judge in the `council` slot returning `MERGE`, `REWRITE` (within 3-round cap) or `DECLINE` | Planned | — |
 | RM-062 | A5 | P4 | Post-merge watch on base-branch CI and deploy health check, with automatic revert on failure | Planned | — |
 | RM-063 | A6 | P5 | 14-day post-merge grading (reverted or hot-fixed) linked to verdict and rule | Planned | — |
