@@ -44,7 +44,7 @@ Coding agents generate software quickly. They do not, by themselves, provide a g
 | Limitation | Effect | HSF response |
 |---|---|---|
 | Code before specification | Agents solve the wrong problem or quietly drop requirements | Spec stage with stable acceptance-criterion IDs; narrowing must be declared and stops the job |
-| Weak architectural governance | Changes drift from project rules | Project `AGENTS.md`, `CONTEXT.md` and `policy.md` read by every relevant stage |
+| Weak architectural governance | Changes drift from project rules | Project `AGENTS.md`, `CONTEXT.md` and `policy.md` read by every relevant stage (its hash is recorded as `policy_md_sha256` on usage rows) |
 | Inconsistent security controls | Each session trusts different things | Engine-owned GitHub calls, per-stage tool and MCP grants, container isolation |
 | Insufficient testing | Passing output is taken as working software | Project `checks.sh` run in a clean container, plus holdout checks the builder never sees |
 | Poor traceability | Nobody can say why a change merged | Append-only event and usage logs; a signed evidence bundle per job |
@@ -296,7 +296,7 @@ Each gate below names where it lives. "Project-defined" means HSF runs it but th
 | Gate | Implementation | On pass | On fail |
 |---|---|---|---|
 | Project checks (lint, tests, build) | `checks.sh` per project, run by `factory/bin/gate` in a fresh container on a clean checkout, caches bypassed (`FACTORY_GATE=1`) | Job goes to review | Rework round with the log tail; a fail-then-pass is marked `FLAKY` and fails by default (`flaky_policy`) |
-| Holdout checks | `holdout` stage writes `holdouts.sh` from the spec before the build; kept out of every other stage | Counted in the gate | Gate fails closed; a missing script fails too |
+| Holdout checks | `holdout` stage writes `holdouts.sh` from the spec before the build; kept out of every other stage ([config](reference/config.md#holdouts)) | Counted in the gate | Gate fails closed; a missing script fails too |
 | Mutation threshold | Optional gate `mutation` command and `min_score`, local mode only (`factory/test_mutation_gate.py`) | Counted in the gate | Gate fails below `min_score` or with no score |
 | Secret scan, dependency audit, complexity | Commented opt-in examples (gitleaks, osv-scanner, lizard) in the `checks.sh` template | Project-defined | Project-defined |
 | Protected and risk-tier paths | `protected_paths`, `sensitive_paths`, `risk_tiers` in `config.json` | Normal routing | Tier 1 or protected path fails the gate; tier 2 or sensitive path stops for a person |
@@ -354,7 +354,7 @@ HSF is a supervised pilot, not a certified security boundary. [SECURITY.md](SECU
 | Evidence bundle | Partial | Hash-chained, HMAC-signed first slice | `factory/test_evidence.py` (`RM-091`) |
 | Dashboard | Implemented | Kanban, roadmap view, evidence trail, localhost actions | `scripts/factory-dashboard.py`, `scripts/test_dashboard_browser.py` |
 | Concurrency | Partial | Two jobs on disjoint declared paths | `factory/test_concurrency.py` (`RM-049`) |
-| Durable claims | Partial | Atomic claim with lease and reclaim | `factory/test_claims.py` (`RM-014`) |
+| Durable claims | Partial | Atomic claim with lease and reclaim; a reclaim is a `claim-reclaimed` row in `events.jsonl` | `factory/test_claims.py` (`RM-014`) |
 | Roadmap autopilot | Partial | Read-only check, sync and view | `factory/test_roadmap*.py` (`RM-023`) |
 | Post-merge grading | Partial | Report-only, 14 days on | `factory/test_grade.py` (`RM-063`) |
 | Versioning and build identity | Implemented | SemVer, identity stamped on every record | `factory/test_version*.py` (`RM-108`) |
@@ -404,9 +404,10 @@ python factory/bin/factory kaizen project-alpha        # Kaizen report, last 7 d
 python factory/bin/factory job project-alpha feedback 42 < note.md
 python factory/bin/factory evidence verify <job>
 python factory/bin/factory --version
+python factory/bin/factory roadmap project-alpha streak  # clean run syncs in a row toward 20 (RM-023)
 ```
 
-**Dashboard:** `python scripts/factory-dashboard.py`, then open `http://localhost:8020/`.
+**Dashboard:** `python scripts/factory-dashboard.py`, then open `http://localhost:8020/`. On `127.0.0.1` only, confirmed actions POST to `/pause`, `/resume` and `/sync` (the loop's stop file and a roadmap sync), beside FIX, RETRY, STOP and FEEDBACK.
 
 **Tests:** `bash scripts/test.sh` (the command CI runs). `bash scripts/test.sh engine` and `bash scripts/test.sh others` run the two halves. No GitHub access or model calls.
 

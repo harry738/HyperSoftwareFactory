@@ -42,6 +42,10 @@ runs there only in job containers: after the builder, `job` takes its commits in
 the review's diff and its check that the branch did not change read that clone. Before a job's first stage in a run, deploy/verify.py checks the job container's
 isolation; a failing check stops the run.
 
+A project with a `schedule` block in its config.json (RM-015) starts or resumes a job only inside one of its windows,
+by the host's local clock; the run checks before each job and each stage and, outside every window, ends with a
+`schedule:` line, every job left in its stage.
+
 A project can also have a daily budget (`daily_budget_usd`, UTC days). Once
 today's spend across all its jobs reaches it, the run ends before the next stage
 and every job stays where it is, for the next run to pick up.
@@ -56,15 +60,18 @@ releases it. Every open reservation counts against today's room, whatever day it
 charged to the day it settles.
 
 Before a job moves, the run claims it (factory/bin/claim.py, RM-014): one atomic claim file per job with an owner
-and a lease, renewed before each step and released when the run leaves the job. A job another run holds is left
-for later; a claim whose lease expired is reclaimed, and the reclaim is a row in events.jsonl.
+and a five-minute lease, renewed by a heartbeat while its stages run and released when the run leaves the job. A job
+another run holds is left for later; a claim whose lease expired is reclaimed, and the reclaim is a row in
+events.jsonl. A run starts by recovering the jobs of runs that died mid-stage: each expired claim is dropped with a
+`claim-recovered` row naming the stage, and a `recovery:` line, and the job resumes in that stage as a failed stage
+does, from the stage's start.
 
 With `concurrency` 2 or more in the project's config.json, the run works two claimed jobs at once, but only when
 both issue bodies declare paths under a `## Paths` heading and no path of one is, or lies under, a path of the other
 (factory/bin/disjoint.py, RM-049); otherwise one at a time. Merges stay one at a time (RM-009).
 
 Each row in a job's usage.jsonl has a `class`: why the stage ended (ok, quota, transient, timeout, stall,
-limit, config or failed). A stage that hits the subscription's usage limit (quota) is not the job's fault:
+lost, limit, config or failed); lost: this run's claim on the job was lost, so the stage was stopped. A stage that hits the subscription's usage limit (quota) is not the job's fault:
 the run ends the same way, the job stays in its stage, and the next run resumes the stage's session.
 Unless a reading taken since the stage started shows both windows below their thresholds: the 429 is then the
 model's own limit or a passing one, and the stage is retried or falls down the ladder as before. A stage held in 3
@@ -94,9 +101,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import acceptance
+import capacity
 import claim
 import cleanup
 import disjoint
+import pins
 import proc
 
 proc.setup()
@@ -170,9 +179,14 @@ RESERVATIONS = JOBS / "reservations.json"  # attempts running now, each holding 
 # A reservation older than this was left by a run that died: no attempt can still be running for it (watch kills an
 # attempt past TIMEOUT, twice at most when it restarts for new MCP tools), so it no longer counts.
 RESERVATION_LIFE = 2 * TIMEOUT + 600
-# RM-014: this run's claim on the job it works, renewed before each step (a step runs at most two stages).
-# ponytail: renewed per step, not by a heartbeat; a step that outlives its lease can lose the job to a later run.
-OWNER, LEASE = f"run-{os.getpid()}-{uuid.uuid4().hex[:8]}", 2 * RESERVATION_LIFE
+# RM-014: this run's claim on the job it works, renewed by a heartbeat thread while it works the job and checked
+# before each step. A run killed mid-stage leaves a claim that expires within LEASE, for the next run to recover.
+# ponytail: a killed attempt's budget reservation still counts until RESERVATION_LIFE, and its agent may live on.
+# Tests shorten the lease with FACTORY_LEASE_SECONDS; it can never be longer than five minutes.
+OWNER, LEASE = f"run-{os.getpid()}-{uuid.uuid4().hex[:8]}", min(300, max(1, float(os.environ.get("FACTORY_LEASE_SECONDS", 300))))
+# Per job this run works, the Event its heartbeat sets once the claim is lost: that job's stage stops. One per job,
+# since with `concurrency` two jobs run at once (RM-049) and one lost claim must not stop the other.
+LOST = {}
 RUN = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")  # this run's start, on each usage row: counts holds
 # The tools each MCP server has offered a stage, kept in the factory home: a server's first list is its baseline,
 # and a tool it adds later is quarantined (proc.mcp_grant). Parallel reviewers update it, so one at a time.
@@ -241,8 +255,8 @@ def spent_today():
 
 
 class Halt(Exception):
-    """End the run and leave every job where it is: today's spend reached daily_budget_usd, a stage hit the
-    subscription's usage limit, or CI is not running on GitHub, so nothing else may merge."""
+    """End the run and leave every job where it is: a schedule window closed, today's spend reached
+    daily_budget_usd, a stage hit the subscription's usage limit, or CI is not running on GitHub, so nothing else may merge."""
 
 
 class Wait(Exception):
@@ -261,6 +275,18 @@ def agent_definition(name):
     meta = dict(re.findall(r"^(tools|model): *(.+)$", front, re.M))
     return {"prompt": body.strip(), "model": meta["model"], "tools": [t.strip() for t in meta["tools"].split(",")],
             "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def context_pack(agent):
+    """The project's context pack for one stage (RM-018): <project config folder>/context/<agent>.md, kept in the
+    factory home, where no stage can change it, so the agents stay project-neutral. Its text and sha256, which the
+    stage's usage row records as context_sha256; (None, None) when the project keeps none for this stage. A pack
+    that is there but unreadable, or not UTF-8, raises: the stage does not run without it."""
+    path = LAYOUT["config"].parent / "context" / f"{agent}.md"
+    if not os.path.lexists(path):
+        return None, None
+    raw = path.read_bytes()  # hashed as read, like the agent definition
+    return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n").strip(), hashlib.sha256(raw).hexdigest()
 
 
 def last_session(j, agent):
@@ -306,7 +332,7 @@ def watch(job_id, cmd, cwd, env, stage, stall=None, unruled=None):
     while p.poll() is None and not how:
         time.sleep(0.5)
         now = time.monotonic()
-        how = "timeout" if now - start > TIMEOUT else "stall" if now - last[0] > stall else None
+        how = "timeout" if now - start > TIMEOUT else "stall" if now - last[0] > stall else "lost" if lost(job_id) else None
     if how:
         proc.kill_tree(p.pid)
         p.wait()
@@ -446,7 +472,7 @@ def release(rid):
 def failure_class(how, result, tail):
     """Why a stage ended, for its usage row: a label that decides nothing except `quota`, which halts the run."""
     said = str(result.get("result") or " ".join(tail))[-300:]
-    if how in ("ok", "timeout", "stall"):
+    if how in ("ok", "timeout", "stall", "lost"):
         return how
     if "max_" in str(result.get("subtype")):  # the CLI's own turn or cost cap
         return "limit"
@@ -538,6 +564,8 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools, policy=No
                   f"Worktree: /work. Branch: {j['branch']}. "
                   f"Base: origin/{CONFIG['base_branch']}. Issue: #{j['issue']}."
                   + (" Checks command: bash /checks/checks.sh." if agent == "builder" else ""))
+    if agent in ("spec-writer", "builder") and worktree.is_dir():  # RM-080: tell them where CI pins its runtimes
+        header = f"{header} {pins.note(worktree)}".rstrip()
     # The agent's instructions go in by file, and it gets exactly its own tools: nothing else is
     # available (--tools), and nothing needs a person to approve it (--allowedTools, dontAsk).
     # Only the project's own settings load, never the operator's personal plugins and hooks. A narrowed
@@ -546,7 +574,9 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools, policy=No
     # operator's own, nor the claude.ai connectors a signed-in CLI adds (mail, drives, docs), which also
     # cost hundreds of thousands of tokens a turn.
     instructions = d / f"agent-{agent}.md"
-    instructions.write_text(definition["prompt"], encoding="utf-8")
+    pack, pack_sha = context_pack(agent)  # the project's context for this role, after the neutral agent's own
+    instructions.write_text(definition["prompt"] + (f"\n\n## Project context pack\n\n{pack}" if pack else ""),
+                            encoding="utf-8")
     servers = stage_mcp(agent)
     mcp = d / f"mcp-{agent}.json"  # in the job folder, which only the factory and this job's agents read
     if servers:
@@ -641,7 +671,8 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools, policy=No
             row = {"agent": agent, "model": m, "mcp": sorted(servers), "round": j["round"], "ok": how == "ok",
                    "how": how, "class": failure_class(how, result, tail), "cost_usd": cap if cost is None else cost,
                    "session": result.get("session_id"), "seconds": int(time.monotonic() - start), "day": today(),
-                   "policy_id": POLICY, "hsf": HSF, "run": RUN, "agent_sha256": definition["sha256"]}
+                   "policy_id": POLICY, "hsf": HSF, "run": RUN,
+                   "context_sha256": pack_sha, "agent_sha256": definition["sha256"]}
             if cost is None:
                 row["estimated"] = True
             if policy:  # RM-060: the rules it was handed, hashed before it ran, not the file as it left it
@@ -682,6 +713,8 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools, policy=No
         say(j, f"{agent}: {m} is not available ({said}); using {tried[tried.index(m) + 1]}")
     if how == "ok":
         return True
+    if how == "lost":  # another run may hold the job now: leave its state alone
+        return say(j, f"{agent} stopped: this run lost its claim on the job")
     if how == "timeout":
         return stop(j, f"The {agent} stage ran past its {TIMEOUT // 60}-minute limit and was stopped.")
     if how == "stall":
@@ -846,6 +879,9 @@ def review(j):
 def step(j):
     """Do the job's next step. False when a stage failed or a limit stopped the job."""
     d, stage = JOBS / j["id"], j["stage"]
+    if not proc.schedule_open(CONFIG):  # RM-015: a window that closes mid-job stops it before its next stage
+        raise Halt(f"schedule: outside the project's run windows before {j['id']}'s {stage} stage; "
+                   "every job stays in its stage for the next window")
     if stage == "intake":
         if not run_agent(j, "intake", ""):
             return False
@@ -863,7 +899,10 @@ def step(j):
             if not run_agent(j, "spec-writer", sent_back, resume=last_session(j, "spec-writer") if why else None):
                 return False
             if (first_line(d / "spec.md") or "").startswith("STATUS:"):  # NEEDS-SPLIT or BLOCKED: a person decides
-                return stop(j, f"The spec writer stopped: {first_line(d / 'spec.md')}\n\n"
+                split = ""  # RM-092: a child list is checked and filed, unqueued; the job still stops
+                if first_line(d / "spec.md") == "STATUS: NEEDS-SPLIT" and "\n## Children" in (d / "spec.md").read_text():
+                    split = "\n\n" + job("split", j["id"])[1]
+                return stop(j, f"The spec writer stopped: {first_line(d / 'spec.md')}{split}\n\n"
                                + (d / "spec.md").read_text().split("\n", 1)[1].strip()
                                + "\n\nChange the issue (or split it), then `job retry` writes the spec again.")
             # RM-010: a script, not a model, holds the spec to every acceptance criterion in the issue
@@ -942,7 +981,7 @@ def process(job_id):
         j = load(job_id)
         if j["stage"] in DONE:
             return True
-        if not claim.renew(JOBS, job_id, OWNER, LEASE):  # its lease ran out and another run took the job
+        if lost(job_id) or not claim.renew(JOBS, job_id, OWNER, LEASE):  # the heartbeat failed or another run took it
             return say(j, "this run lost its claim on the job; stopping this job")
         if not step(j):
             return load(job_id)["stage"] in DONE  # a limit handed it to a person: that isn't a failed run
@@ -965,6 +1004,9 @@ def waiting(only):
     would move the job past it. A check that stopped the line is recounted first."""
     ok, out = job("line")
     if not out.endswith("nothing"):
+        print(out, flush=True)
+    ok, out = job("watch")  # RM-062: base CI on the factory's own merge commits
+    if out:
         print(out, flush=True)
     for row in queue(only):
         if row[0] == "wait" and row[3] == "needs-human":
@@ -1015,24 +1057,34 @@ def roadmap_sync():
         print(f"roadmap: the sync failed (exit {res.returncode}); the run goes on", flush=True)
 
 
-def take(row, failed, held):
+def lost(job_id):
+    """True once this run's heartbeat found its claim on the job lost (RM-014)."""
+    return job_id in LOST and LOST[job_id].is_set()
+
+
+def take(row, failed, held, full):
     """Create a queue row's job if it is new and claim it: (job id, its declared paths), or None when this run
-    may not work it now."""
+    may not work it now. `full` holds why no new job may start this run, once a pr.max_open check said so."""
     action, issue, job_id, stage = row[:4]
     if action == "new":
+        full[0] = full[0] or capacity.held(CONFIG, REPO, JOBS, issue)  # pr.max_open (RM-015)
+        if full[0]:
+            held.add(int(issue))
+            return None
         ok, out = job("create", issue)
         if not ok:
             print(out, flush=True)
             failed.add(int(issue))
             return None
         job_id = out.splitlines()[-1].strip()
-    took, other = claim.claim(JOBS, job_id, OWNER, LEASE)  # before the job moves at all
+    took, other = claim.claim(JOBS, job_id, OWNER, LEASE, RESERVATION_LIFE)  # before the job moves at all
     if not took:
         print(f"claim: {job_id} is held by {other['owner']}; this run leaves it", flush=True)
         held.add(int(issue))
         return None
     if other:
-        print(f"claim: {job_id} reclaimed from {other['owner']}, whose lease had expired", flush=True)
+        why = "whose lease had expired" if other["expires_at"] <= time.time() else "whose process is gone"
+        print(f"claim: {job_id} reclaimed from {other['owner']}, {why}", flush=True)
     if action != "new" and stage == "needs-info":  # the author replied
         ok, out = job("advance", job_id, "intake")
         if not ok:
@@ -1047,13 +1099,17 @@ def take(row, failed, held):
 def work(job_id, failed, held):
     """Take one claimed job as far as it goes, then release it. A Halt goes up, to end the run."""
     issue = load(job_id)["issue"]
+    LOST[job_id] = threading.Event()
     try:
-        if not process(job_id):
+        with claim.heartbeat(JOBS, job_id, OWNER, LEASE, LOST[job_id]):  # RM-014: the lease outlives a long stage
+            moved = process(job_id)
+        if not moved:
             failed.add(issue)
     except Wait as e:
         print(e, flush=True)
         held.add(issue)
     finally:
+        LOST.pop(job_id, None)
         claim.release(JOBS, job_id, OWNER)
 
 
@@ -1069,18 +1125,26 @@ def main(argv):
         sys.exit(res.returncode)
     res = script("frontier")
     print((res.stdout + res.stderr).strip(), flush=True)
+    stage_of = lambda i: load(i)["stage"] if (JOBS / i / "job.json").exists() else None
+    for row in claim.recover(JOBS, OWNER, stage_of):  # runs that died mid-stage: their jobs resume in that stage
+        print(f"recovery: {row['job']} was left in {row['stage']} by {row['expired_owner']}, whose lease expired; "
+              "this run resumes it", flush=True)
     waiting(only)
-    failed, held, touched = set(), set(), []
+    failed, held, touched, full = set(), set(), [], [None]
     while True:
         todo = [r for r in queue(only) if r[0] in {"new", "resume"} and int(r[1]) not in failed | held]
         if not todo:
             break
-        first = take(todo[0], failed, held)
+        if not proc.schedule_open(CONFIG):  # RM-015: outside every window nothing starts or resumes
+            print("schedule: outside the project's run windows; jobs stay in their stages for the next window",
+                  flush=True)
+            break
+        first = take(todo[0], failed, held, full)
         if not first:
             continue
         pair = [first]
         for row in todo[1:] if PAIRS and first[1] else []:  # RM-049: a second job only on disjoint paths
-            second = take(row, failed, held)
+            second = take(row, failed, held, full)
             if second and disjoint.disjoint(first[1], second[1]):
                 pair.append(second)
                 break

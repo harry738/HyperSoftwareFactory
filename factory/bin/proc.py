@@ -7,6 +7,7 @@
   containers(...)         a project's job container image, hosts, limits and test services, within the central block
   run_limits_problem(...) a project's budget, time or turn limit that is looser than the central one, named
   profile_problem(...)    a project's schedule, tests or merge block that is invalid, named (RM-015)
+  schedule_open(...)      whether a run may start or resume a job now, under the project's schedule windows (RM-015)
   schema_problem(...)     a config.json schema_version this engine cannot read, named (RM-108)
   file_sha256(path)       the sha256 of a file, or None when it cannot be read (RM-108)
   unattended_merge(...)   whether an approved job may merge without a person: unattended_merge, tightened by merge.mode
@@ -100,6 +101,7 @@ def mcp_grant(name, entry, record):
 
 
 POLICY_STOP = "pr.rules rule "  # a stopped-checks.json key the PR policy's stop-line owns, then the rule's number
+PR_CI_STATES = ("failing", "pending", "passing", "none")  # what a pr.rules `if: ci` may name; factory/bin/policy reads them
 
 
 def pr_rules_problem(pr):
@@ -136,9 +138,12 @@ def pr_rules_problem(pr):
         if not isinstance(cond, dict):
             return f"pr rule {k}: if: give it as an object"
         for key, value in cond.items():
-            if key not in {"draft", "factory"}:
+            if key not in {"draft", "factory", "ci"}:
                 return f"pr rule {k}: if: unknown key {key}"
-            if not isinstance(value, bool):
+            if key == "ci":
+                if not (isinstance(value, str) and value in PR_CI_STATES):
+                    return f"pr rule {k}: if: ci must be failing, pending, passing or none"
+            elif not isinstance(value, bool):
                 return f"pr rule {k}: if: {key} must be true or false"
     return None
 
@@ -176,8 +181,9 @@ def mutation_problem(mutation):
 
 
 # RM-015 run profiles: the blocks a project's config.json may hold beside `pr`, each key with a check that gives why its
-# value is invalid, or None. Only merge.mode is wired (unattended_merge); the rest are validated and reserved, and each
-# allows only what the engine already does, so a profile can tighten a control and never loosen one.
+# value is invalid, or None. merge.mode (unattended_merge) and schedule.windows (schedule_open) are wired; the rest are
+# validated and reserved, and each allows only what the engine already does, so a profile can tighten a control and
+# never loosen one.
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 CLOCK = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]")
 
@@ -247,6 +253,41 @@ def profile_problem(project):
             if key in value and (why := check(value[key])):
                 return f"{block}.{key}" + ("" if why.startswith("[") else ": ") + why
     return None
+
+
+def schedule_open(config):
+    """Whether a run may start or resume a job now: always without a schedule block, otherwise only inside one of its
+    windows, by the host's local clock (no DST shift), from start up to but not at end. A block with no windows, an
+    invalid profile or an unreadable FACTORY_NOW is outside every window. FACTORY_NOW ("sat 23:15", or "@file" holding
+    it) stands in for the clock in tests. run asks this before each job and each stage, so a run stops cleanly at
+    window end, jobs left in their stages."""
+    if "schedule" not in config:
+        return True
+    if profile_problem(config):
+        return False
+    fake = os.environ.get("FACTORY_NOW")
+    if fake and fake.startswith("@"):  # tests: a file holding the fake clock, read at each check
+        try:
+            fake = Path(fake[1:]).read_text(encoding="utf-8").strip()
+        except OSError:
+            return False
+    if fake is None:
+        now = datetime.now()
+        day, clock = WEEKDAYS[now.weekday()], now.strftime("%H:%M")
+    else:
+        day, _, clock = fake.partition(" ")
+        if day not in WEEKDAYS or not CLOCK.fullmatch(clock):
+            return False
+
+    def minute(d, hm):  # minutes since Monday 00:00
+        return WEEKDAYS.index(d) * 1440 + int(hm[:2]) * 60 + int(hm[3:])
+
+    t = minute(day, clock)
+    for w in config["schedule"].get("windows", []):
+        s, e = minute(w["start_day"], w["start"]), minute(w["end_day"], w["end"])
+        if (s <= t < e) if s < e else (t >= s or t < e):  # a window past sun 23:59 wraps into the week
+            return True
+    return False
 
 
 def holdouts_on(config):
@@ -344,8 +385,9 @@ LOGIN_ROUTE = {
     "NODE_USE_ENV_PROXY": "1",
     "NODE_TLS_REJECT_UNAUTHORIZED": "1",
 }
-# never copied into a stage's inputs; holdouts.sh (RM-070) so no builder or reviewer ever sees the holdout checks
-ENGINE_RECORDS = {"job.json", "usage.jsonl", "isolation.md", "evidence-bundle.json", "holdouts.sh"}
+# never copied into a stage's inputs; holdouts.sh and its holdouts/ logs (RM-070) so no builder or reviewer ever
+# sees the holdout checks or their output
+ENGINE_RECORDS = {"job.json", "usage.jsonl", "isolation.md", "evidence-bundle.json", "holdouts.sh", "holdouts"}
 OUTPUT_LIMIT = 1_000_000  # bytes: a larger file in a stage's output folder is not copied in
 
 
@@ -680,12 +722,21 @@ def project_policy(conf):
 
 def round_policy(conf, rd):
     """The policy.md the reviewers of round folder rd read: copied there once, so every reviewer in the round reads
-    the same bytes. Returns the copy's sha256, or None when the project has none. Raises ValueError as above."""
-    copy = Path(rd) / "policy.md"
-    if not copy.exists() and (found := project_policy(conf)):
+    the same bytes. Returns the project file's sha256, or None when the project has none, and then removes any copy
+    (a page reviewer's node can write one). Raises ValueError as above, and for a copy that is a link, not a file,
+    or differs from the project's file (edited by a reviewer, or the rules changed mid-round): never trusted."""
+    copy, found = Path(rd) / "policy.md", project_policy(conf)
+    if copy.is_symlink() or (copy.exists() and not copy.is_file()):
+        raise ValueError(f"{copy} is a link or not a regular file")
+    if not found:
+        copy.unlink(missing_ok=True)
+        return None
+    if not copy.exists():
         copy.parent.mkdir(parents=True, exist_ok=True)
         copy.write_bytes(found[0])
-    return hashlib.sha256(copy.read_bytes()).hexdigest() if copy.is_file() else None
+    elif hashlib.sha256(copy.read_bytes()).hexdigest() != found[1]:
+        raise ValueError(f"{copy} differs from the project's policy.md")
+    return found[1]
 
 
 def rollback_policy(home, rev):

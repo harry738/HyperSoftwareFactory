@@ -49,7 +49,8 @@ else, the default "fail" included, fails it.
 
 With config.json `holdouts` on (RM-070), once checks.sh passes the gate runs the job folder's holdouts.sh, which the
 holdout stage wrote from spec.md before the first build, the same way and in the same checkout; its output goes to
-holdouts.log (merge-holdouts.log). A failing or missing holdouts.sh fails the gate. No builder or reviewer is given it.
+the job's holdouts/round-N-holdouts.log (round-N-merge-holdouts.log), outside the round folder, and checks.md gives
+only its exit code. A failing or missing holdouts.sh fails the gate. No builder or reviewer is given it or its output.
 
 Each checks.sh, setup.sh and holdouts.sh run is cancelled when the project's stop file (work/<project>/stop) appears or when it
 runs past `stage_timeout_minutes`: its whole process tree is killed and the checks lock released. A stop ends the
@@ -337,7 +338,9 @@ def gate(job_id, merge):
     if not setup_failed:
         (round_dir / f"{name}.log").write_text(log)
     if holdout:
-        (round_dir / f"{name.replace('checks', 'holdouts')}.log").write_text(holdout[1])
+        held = JOBS / job_id / "holdouts"  # RM-070: not the round folder, which later stages are given
+        held.mkdir(exist_ok=True)
+        (held / f"round-{job['round']}-{name.replace('checks', 'holdouts')}.log").write_text(holdout[1])
     if retry:
         (round_dir / f"{name}-retry.log").write_text(retry[1])
     if flaky:
@@ -361,7 +364,7 @@ def gate(job_id, merge):
             summary.append(f"Flaky: failed, then passed on the same commit; flaky_policy {'passes' if passed else 'fails'} it")
     if proc.holdouts_on(CONFIG):
         summary.append("Holdouts: " + ("not run: the gate already failed" if holdout is None else "passed"
-                       if holdout[0] == 0 else f"failed with exit {holdout[0]}; see {name.replace('checks', 'holdouts')}.log"))
+                       if holdout[0] == 0 else f"failed with exit {holdout[0]}"))
     if mutation_line:
         summary.append(f"Mutation score, from {name}-mutation.log: {mutation_line.split(': ', 1)[1]}")
     summary += [
