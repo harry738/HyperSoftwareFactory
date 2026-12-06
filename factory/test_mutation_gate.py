@@ -37,7 +37,7 @@ def git(cwd, *args):
     subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=env, check=True)
 
 
-def gate_with(mutation, checks="exit 0\n"):
+def gate_with(mutation, checks="exit 0\n", runner=None):
     """Run the gate on a one-commit branch with `mutation` as config.json's block. (exit code, checks.md or output)."""
     with tempfile.TemporaryDirectory(prefix="mutation-") as d:
         tmp = Path(d)
@@ -59,6 +59,8 @@ def gate_with(mutation, checks="exit 0\n"):
         if mutation is not None:
             config["mutation"] = mutation
         (conf / "config.json").write_text(json.dumps(config))
+        if runner:
+            (home / "config.json").write_text(json.dumps({"runner": runner}))
         (conf / "checks.sh").write_text(checks, newline="\n")
         (jobs / "j1" / "job.json").write_text(json.dumps({"id": "j1", "worktree": str(clone), "round": 1, "branch": "job"}))
         env = {**os.environ, "FACTORY_HOME": str(home), "FACTORY_PROJECT": "demo", "PYTHONIOENCODING": "utf-8"}
@@ -95,6 +97,18 @@ def test_off_by_default_and_an_invalid_block_fails_closed():
     assert code == 0 and md.startswith("GATE: PASS") and "MUTATION" not in md, md
     code, out = gate_with({"command": "mutmut run", "min_score": 80})
     assert code == 2 and "mutation: command: give it as a list of non-empty strings" in out, out
+
+
+def test_docker_mode_fails_closed():
+    code, out = gate_with({"command": prints("MUTATION_SCORE: 100"), "min_score": 0}, runner="docker")
+    assert code == 2 and "local mode only" in out, out
+
+
+def test_a_command_that_leaves_the_tree_dirty_fails_the_gate():
+    edit = [sys.executable, "-c", "open('app.py', 'w').write('x = 2\\n'); print('MUTATION_SCORE: 100')"]
+    code, md = gate_with({"command": edit, "min_score": 0})
+    assert code == 1 and md.startswith("GATE: FAIL") and "MUTATION: no score" in md, md
+    assert "not clean" in md and "changed files: app.py" in md, md
 
 
 if __name__ == "__main__":
