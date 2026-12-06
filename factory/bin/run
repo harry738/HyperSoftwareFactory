@@ -246,6 +246,18 @@ def agent_definition(name):
             "sha256": hashlib.sha256(raw).hexdigest()}
 
 
+def context_pack(agent):
+    """The project's context pack for one stage (RM-018): <project config folder>/context/<agent>.md, kept in the
+    factory home, where no stage can change it, so the agents stay project-neutral. Its text and sha256, which the
+    stage's usage row records as context_sha256; (None, None) when the project keeps none for this stage. A pack
+    that is there but unreadable, or not UTF-8, raises: the stage does not run without it."""
+    path = LAYOUT["config"].parent / "context" / f"{agent}.md"
+    if not os.path.lexists(path):
+        return None, None
+    raw = path.read_bytes()  # hashed as read, like the agent definition
+    return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n").strip(), hashlib.sha256(raw).hexdigest()
+
+
 def last_session(j, agent):
     sessions = [r["session"] for r in usage(j) if r["agent"] == agent and r["ok"] and r.get("session")]
     return sessions[-1] if sessions else None
@@ -528,7 +540,9 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools):
     # operator's own, nor the claude.ai connectors a signed-in CLI adds (mail, drives, docs), which also
     # cost hundreds of thousands of tokens a turn.
     instructions = d / f"agent-{agent}.md"
-    instructions.write_text(definition["prompt"], encoding="utf-8")
+    pack, pack_sha = context_pack(agent)  # the project's context for this role, after the neutral agent's own
+    instructions.write_text(definition["prompt"] + (f"\n\n## Project context pack\n\n{pack}" if pack else ""),
+                            encoding="utf-8")
     servers = stage_mcp(agent)
     mcp = d / f"mcp-{agent}.json"  # in the job folder, which only the factory and this job's agents read
     if servers:
@@ -623,7 +637,8 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools):
             row = {"agent": agent, "model": m, "mcp": sorted(servers), "round": j["round"], "ok": how == "ok",
                    "how": how, "class": failure_class(how, result, tail), "cost_usd": cap if cost is None else cost,
                    "session": result.get("session_id"), "seconds": int(time.monotonic() - start), "day": today(),
-                   "policy_id": POLICY, "hsf": HSF, "run": RUN, "agent_sha256": definition["sha256"]}
+                   "policy_id": POLICY, "hsf": HSF, "run": RUN,
+                   "context_sha256": pack_sha, "agent_sha256": definition["sha256"]}
             if cost is None:
                 row["estimated"] = True
             if row["class"] == "quota" and quota_clear(started):  # the windows have room: retry, or the ladder, as before
