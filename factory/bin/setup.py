@@ -522,9 +522,14 @@ def add_to_pr(repo, conf, config, say, path, text):
     if pr is False:  # do not open a second PR on a lookup that failed
         say(f"  {path} pushed to {BRANCH}, but gh could not tell whether its PR is open: run it again to open one")
         return False
+    try:  # conf is <home>/projects/<project>: the PR carries the policy id, like every body the engine posts
+        policy = proc.record_policy(conf.parent.parent, conf.name)
+    except ValueError as e:
+        say(f"  {path} pushed to {BRANCH}, but the PR was not opened: {e}")
+        return False
     ok, out, err = gh(repo, "pr", "create", "--head", BRANCH, "--base", base, "--title", "Onboarding: files the factory reads",
-                      "--body", "Added by `factory setup`: the files the factory and its agents read. Fill in the starter "
-                      "text, then merge. Nothing here is merged by the factory.")
+                      "--body", proc.footer("Added by `factory setup`: the files the factory and its agents read. Fill in "
+                                            "the starter text, then merge. Nothing here is merged by the factory.", policy))
     say(f"  {path} added; PR {out.strip()}" if ok else f"  {path} pushed to {BRANCH}, but the PR was not opened: {err.strip()}")
     return ok
 
