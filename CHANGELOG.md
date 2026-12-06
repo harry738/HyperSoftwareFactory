@@ -46,6 +46,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 
 ### Fixed
 
+- `RM-014`: a claim held by a `factory run` whose process is gone (hard-killed, so it never released) is reclaimed by the next run at once, logged as `claim-reclaimed` with reason `owner process gone`, unless the job holds a reservation younger than the attempt life (its stage may outlive the run), instead of holding the job for the rest of its lease (about 4h20m).
 - `RM-001` (test hygiene): `factory/test_issue_numbers.py` fails, naming the tests, when two tests in `factory/test_run.py` label the same fake issue number.
 - `job merge` merges the base again when it moves during the CI wait, and ends as merged when the PR was merged by hand.
 - Fail closed when `git status` fails in the checkout update, for a bad `FACTORY_PROJECT` or a missing config, and when `factory onboard` names another repo's project.
