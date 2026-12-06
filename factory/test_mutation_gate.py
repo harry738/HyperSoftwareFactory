@@ -87,6 +87,13 @@ def test_no_score_or_a_failed_command_fails_the_gate():
         assert code == 1 and md.startswith("GATE: FAIL") and "MUTATION: no score" in md, (command, md)
 
 
+def test_the_last_score_wins_across_both_streams():
+    both = [sys.executable, "-c", "import sys; sys.stderr.write('MUTATION_SCORE: 100\\n'); sys.stderr.flush(); "
+            "print('MUTATION_SCORE: 10', flush=True)"]
+    code, md = gate_with({"command": both, "min_score": 80})
+    assert code == 1 and "MUTATION: 10.0 (minimum 80" in md, md
+
+
 def test_failed_checks_skip_the_mutation_command():
     code, md = gate_with({"command": prints("MUTATION_SCORE: 100"), "min_score": 0}, checks="exit 1\n")
     assert code == 1 and "MUTATION: not run" in md, md

@@ -169,7 +169,7 @@ def run_mutation(worktree, env, command, commit):
         if clean_head(worktree) != commit:
             return None, "", None, f"the working copy was not clean at {commit[:7]}, so it did not run"
         try:
-            p = subprocess.Popen(command, cwd=worktree, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            p = subprocess.Popen(command, cwd=worktree, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                  text=True, start_new_session=not proc.WINDOWS)
         except OSError as e:
             return 127, f"gate: the mutation command could not start: {e}\n", None, None
