@@ -132,6 +132,31 @@ def test_a_tier_2_path_is_an_always_stop():
         assert stop({"2": "src/*"}) == ["config.json risk_tiers: 2: give it as a list of path patterns"]
 
 
+def test_a_file_renamed_out_of_a_tier_2_path_is_an_always_stop():
+    """changed_files lists both paths of a rename, as the gate's protected_changes checks both."""
+    with tempfile.TemporaryDirectory(prefix="tiers-") as d:
+        tmp = Path(d)
+        job = load_job(tmp / "home")
+        bare, clone = tmp / "origin.git", tmp / "clone"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", job.BASE, str(bare)], check=True)
+        subprocess.run(["git", "clone", "-q", str(bare), str(clone)], check=True, capture_output=True)
+        (clone / "billing").mkdir()
+        (clone / "billing" / "charge.py").write_text("".join(f"line {i}\n" for i in range(20)))
+        git(clone, "add", ".")
+        git(clone, "commit", "-q", "-m", "init")
+        git(clone, "push", "-q", "origin", f"HEAD:{job.BASE}")
+        git(clone, "checkout", "-q", "-b", "job")
+        (clone / "util").mkdir()
+        git(clone, "mv", "billing/charge.py", "util/charge.py")
+        with open(clone / "util" / "charge.py", "a") as f:
+            f.write("edited\n")
+        git(clone, "commit", "-q", "-am", "move")
+        job.gh_json = lambda *a: {"labels": []}
+        job.CONFIG["risk_tiers"] = {"1": [], "2": ["billing/*"], "3": []}
+        assert job.always_stop({"issue": 640, "worktree": str(clone)}) == [
+            "it changes risk tier 2 paths: billing/charge.py"]
+
+
 if __name__ == "__main__":
     for name, test in list(globals().items()):
         if name.startswith("test_"):
