@@ -223,7 +223,7 @@ Status values: `planned`, `proposed`, `in progress`, `blocked`, `implemented`, `
 | RM-079 | — | P2 | Script-checkable rule detecting narrowed acceptance criteria | Implemented | stand-in tested |
 | RM-080 | — | P1 | CI parity: spec-writer checks environment pins; builder is informed where CI differs | Unscheduled | — |
 | RM-081 | — | P2 | SQL/RLS security checklist in project-owned rules (kept out of project-neutral agents) | Unscheduled | — |
-| RM-082 | — | P1 | Copy route label from issue to PR (only if a project's GitHub merge rule reads PR labels) | Unscheduled | — |
+| RM-082 | — | P1 | Copy route label from issue to PR (opt-in `pr.route_labels`, for a project whose GitHub merge rule reads PR labels) | Implemented | stand-in tested |
 | RM-083 | — | P1 | Remove merged job working copy/worktree in the background | Implemented | stand-in tested |
 | **RM-084** | — | **P3** | **Roadmap view in the dashboard** (Issue #163: shows each item's status, rank and readiness from the last sync's `roadmap.status.json` on the local dashboard) | Implemented | stand-in tested |
 | **RM-085** | — | **P2** | **Advisory Claude Security scan of each job's diff** (merged in v6.11 / PR #162: runs in job container after gate, before reviewers; advisory reviewer evidence only; trial first) | Proposed | documented |
