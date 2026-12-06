@@ -77,7 +77,9 @@ The approver escalates to a human when one of these is a product decision.
   factory checks this by script and sends back a spec that does. If intake
   says `RESCOPED: yes` and its Scope leaves one out, keep its line and write
   `Out of scope: <why>` after it, so the narrowing is explicit; the script
-  refuses that mark when intake did not rescope. With no `Acceptance` heading
+  refuses that mark when intake did not rescope. If a criterion cannot be
+  kept as written and intake did not rescope it, write a line
+  `NARROWED: AC-<n>: <why>`: the job then stops for a person to decide. With no `Acceptance` heading
   in the issue, write your own criteria from AC-1.
 - Don't stop to ask. Intake already asked the author everything only they
   could answer. Make the remaining calls yourself and list them under

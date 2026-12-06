@@ -830,6 +830,10 @@ def step(j):
             # RM-010: a script, not a model, holds the spec to every acceptance criterion in the issue
             rescoped = (d / "intake.md").exists() and re.search(r"^RESCOPED:\s*yes\s*$", (d / "intake.md").read_text(), re.M)
             why = acceptance.problems((d / "issue.md").read_text(), (d / "spec.md").read_text(), rescoped)
+            narrows = "" if why else acceptance.narrowings((d / "issue.md").read_text(), (d / "spec.md").read_text())
+            if narrows:  # an explicit narrowing is not the spec writer's call: a person decides
+                return stop(j, f"The spec narrows the issue's acceptance criteria: {narrows}\n\n"
+                               "Accept it by changing the issue's acceptance list, or reject it; then `job retry`.")
             if not why:
                 return advance(j, "build")
             say(j, f"the spec contract refused spec.md: {why}")
