@@ -590,6 +590,7 @@ def write_evidence(job):
         usage = rows(d / "usage.jsonl")
         logged = [e.get("policy_id") for e in rows(JOBS / "events.jsonl") if e.get("job") == job["id"]]
         ids = dict.fromkeys([*(r.get("policy_id") for r in usage), *logged, current_policy()])
+        spec = (d / "spec.md").read_text() if (d / "spec.md").exists() else ""
         entries = [
             {"kind": "commit", "job": job["id"], "issue": job["issue"], "branch": job["branch"], "pr": job["pr"],
              "round": job["round"], "commit": sha},
@@ -598,6 +599,9 @@ def write_evidence(job):
             *({"kind": "review", "reviewer": r, "verdict": v,
                "commit": header(rd / f"review-{r}.md").get("COMMIT") if (rd / f"review-{r}.md").exists() else None}
               for r, v in (job.get("reviews") or {}).items()),
+            {"kind": "criteria", "map": acceptance.trace(spec, {r: (rd / f"review-{r}.md").read_text()
+                                                                for r in (job.get("reviews") or {})
+                                                                if (rd / f"review-{r}.md").exists()})},
             *({"kind": "usage", "row": r} for r in usage),
             *policy_entries([i for i in ids if i]),
         ]
