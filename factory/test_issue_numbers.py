@@ -14,8 +14,7 @@ from pathlib import Path
 RUN = Path(__file__).with_name("test_run.py")
 
 # Numbers these tests share on purpose: each one takes the label off again and makes no job for it.
-SHARED = {20: {"test_an_invalid_pr_policy_refuses_the_run", "test_an_unattended_merge_pins_the_commit_the_gate_passed"},
-          70: {"test_a_dirty_checkout_stops_the_run_and_is_left_as_it_was", "test_a_checkout_git_cannot_read_stops_the_run",
+SHARED = {70: {"test_a_dirty_checkout_stops_the_run_and_is_left_as_it_was", "test_a_checkout_git_cannot_read_stops_the_run",
                "test_a_detached_checkout_stops_the_run_and_is_left_as_it_was",
                "test_a_checkout_that_cannot_fetch_stops_the_run",
                "test_a_checkout_on_another_branch_stops_the_run_and_is_left_as_it_was",

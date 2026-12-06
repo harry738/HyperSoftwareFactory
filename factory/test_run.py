@@ -1097,14 +1097,15 @@ def test_the_pr_policy_reports_a_rule_for_every_open_pr():
 
 
 def test_an_invalid_pr_policy_refuses_the_run():
-    label(20)
+    label(56)
     jobs = {f: f.read_bytes() for f in JOBS.glob("*/job.json")}
     before = len(calls())
     config(pr={"rules": [{"then": "merge", "why": "it passed"}]})
     try:
         res = factory("run", "demo")
         assert res.returncode != 0 and "pr rule 1: then: merge is not built yet" in res.stdout, res.stdout + res.stderr
-        assert not list(JOBS.glob("020-*")) and len(calls()) == before, "the run must not start"
+        made = [f for f in JOBS.glob("*/job.json") if json.loads(f.read_text())["issue"] == 56]
+        assert not made and len(calls()) == before, "the run must not start"
         assert {f: f.read_bytes() for f in JOBS.glob("*/job.json")} == jobs, "no job changes"
         out = factory("onboard", (TMP / "origin.git").as_posix(), "--name", "demo").stdout
         assert "NO   PR policy: pr rule 1: then: merge is not built yet" in out, out
@@ -1120,8 +1121,8 @@ def test_an_invalid_pr_policy_refuses_the_run():
             assert res.returncode == 2 and message in res.stdout + res.stderr, (pr, res.stdout + res.stderr)
     finally:
         config(pr={"rules": []})
-        gh_state(lambda s: s["issues"][19].update(labels=[]))
-    assert config()["pr"] == {"rules": []} and gh_state()["issues"][19]["labels"] == []
+        gh_state(lambda s: s["issues"][55].update(labels=[]))
+    assert config()["pr"] == {"rules": []} and gh_state()["issues"][55]["labels"] == []
 
 
 def test_the_pr_policy_reruns_rounds_and_stops_only_trusted_job_prs():
