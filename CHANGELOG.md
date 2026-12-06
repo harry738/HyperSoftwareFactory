@@ -36,6 +36,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 - `RM-105`: per-server MCP tool allowlist with quarantine.
 - `RM-081`: `reference/sql-rls-checklist.md`, a SQL and row-level security checklist for a project's own `AGENTS.md`, and `factory/test_agents_neutral.py`, which keeps database products and RLS terms out of `.claude/agents/`.
 - `RM-082`: `pr.route_labels` (default off) copies the listed labels a job's issue carries onto the PR the engine opens; an invalid list refuses the run.
+- `RM-062` (slice 1): post-merge watch. `job watch`, run each `factory run`, reads the base's CI on each factory merge commit; red opens a revert PR labelled `human-merge` (never merged by the factory) and logs a `post-merge-red` row in `events.jsonl`.
 - `RM-107`: a job's evidence trail on the dashboard.
 - `RM-094`: hash-bound `RETRY` and `STOP` for a job on localhost.
 - `RM-094`: hash-bound `pause`, `resume` (the project's stop file) and roadmap `sync` POST actions on the localhost dashboard, one sync per project at a time; no buttons yet.

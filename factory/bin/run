@@ -979,6 +979,9 @@ def waiting(only):
     ok, out = job("line")
     if not out.endswith("nothing"):
         print(out, flush=True)
+    ok, out = job("watch")  # RM-062: base CI on the factory's own merge commits
+    if out:
+        print(out, flush=True)
     for row in queue(only):
         if row[0] == "wait" and row[3] == "needs-human":
             for command in ("pr-feedback", "merge-main"):

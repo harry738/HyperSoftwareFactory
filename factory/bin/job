@@ -22,6 +22,7 @@ Usage:
   job merge-main <job>           a PR that conflicts with the base: start a round that merges it
   job split <job>                file a NEEDS-SPLIT spec's `## Children` list as issues, blocked_by linked (RM-092)
   job line                       recount the checks that stopped the line and clear the ones that recovered
+  job watch                      RM-062: base CI on each factory merge commit; red opens a revert PR for the operator
   job agents <job> <json>        record the routed agent set (called by factory/bin/route)
   job sync <job>                 refresh reviews, gate and cost from the job's files
   job import <job>               docker mode: take the commits in the job's clone into the engine's clone
@@ -208,6 +209,10 @@ def log_event(job, old, ci_class=None):
            "pr": job.get("pr"), "decision": first_line(job_dir(job["id"]) / "decision.md"),
            "stopped_in": job.get("stopped_in"), "ci_class": ci_class,
            "policy_id": current_policy(), "hsf": proc.hsf()}  # matches the central and project config snapshot this process decided with
+    append_event(row)
+
+
+def append_event(row):
     # Two `job` processes (a run, and a person's command) can log at once; append isn't atomic on Windows.
     with (JOBS / "events.lock").open("w") as held:
         proc.lock(held)
@@ -1388,6 +1393,7 @@ def merge_alone(job):
         return cmd_stop(job, CI_NOT_STARTED.format(pr=job["pr"], id=job["id"]))
     # GitHub may already have deleted the branch on merge.
     run(["git", "push", "origin", "--delete", job["branch"]], check=False)
+    job["watch"] = "pending"  # RM-062: `job watch` reads the base's CI on the merge commit in later runs
     save(advance(sync(job), "merged"))
     print(f"{job['id']}: merged PR #{job['pr']}")
 
@@ -1562,10 +1568,26 @@ def stop_the_line(failed):
 
 RED_BASE = JOBS / "red-base.json"  # the checks failing on the base's newest commit, while its own CI is red
 RED = {"failure", "timed_out", "error"}  # check run conclusions, and commit status states
+PASSED = {"success", "neutral", "skipped"}  # the only outcomes that prove a commit green
 
 
 def red_recorded():
     return json.loads(RED_BASE.read_text()) if RED_BASE.exists() else []
+
+
+def commit_checks(ref):
+    """(name, status, outcome) of every check run and commit status on a branch or commit, or None when GitHub
+    can't say."""
+    # ponytail: reads the first 100 check runs, so a failure past them is missed
+    ref = url_quote(ref, safe="")
+    runs = run([*GH, "api", f"repos/{{owner}}/{{repo}}/commits/{ref}/check-runs?per_page=100"], check=False)
+    statuses = run([*GH, "api", f"repos/{{owner}}/{{repo}}/commits/{ref}/status"], check=False)
+    found, combined = json_or_none(runs.stdout), json_or_none(statuses.stdout)
+    if runs.returncode or statuses.returncode or not isinstance(found, dict) or not isinstance(combined, dict):
+        return None
+    checks = [(r["name"], r.get("status"), r.get("conclusion")) for r in found.get("check_runs", [])]
+    return checks + [(c["context"], "pending" if c.get("state") == "pending" else "completed", c.get("state"))
+                     for c in combined.get("statuses", [])]
 
 
 def base_red():
@@ -1575,17 +1597,10 @@ def base_red():
     red base stays red until every check and status on the newest commit has finished, so a commit whose CI is still
     running, or has not started, is not green."""
     was = red_recorded()
-    # ponytail: reads the first 100 check runs, so a failure past them is missed
-    ref = url_quote(BASE, safe="")
-    runs = run([*GH, "api", f"repos/{{owner}}/{{repo}}/commits/{ref}/check-runs?per_page=100"], check=False)
-    statuses = run([*GH, "api", f"repos/{{owner}}/{{repo}}/commits/{ref}/status"], check=False)
-    found, combined = json_or_none(runs.stdout), json_or_none(statuses.stdout)
-    if runs.returncode or statuses.returncode or not isinstance(found, dict) or not isinstance(combined, dict):
+    checks = commit_checks(BASE)
+    if checks is None:
         print(f"could not read the checks on {BASE}; the line stays as it was", file=sys.stderr)
         return None, None
-    checks = [(r["name"], r.get("status"), r.get("conclusion")) for r in found.get("check_runs", [])]
-    checks += [(c["context"], "pending" if c.get("state") == "pending" else "completed", c.get("state"))
-               for c in combined.get("statuses", [])]
     red = sorted({name for name, _, outcome in checks if outcome in RED})
     if not red and was and (not checks or any(status != "completed" for _, status, _ in checks)):
         return was, None  # not finished, so not green yet
@@ -1627,6 +1642,55 @@ def cmd_line():
         lines += [f"line cleared: {name}" for name in cleared]
     if lines or not unknown:
         print("\n".join(lines) or "line: nothing")
+
+
+def cmd_watch():
+    """RM-062: for each job the factory merged, read the base's CI on its merge commit. Green, once every check has
+    finished with a passing outcome, ends the watch; unreadable, empty, unfinished or cancelled waits for a later run.
+    Red opens a revert PR labelled human-merge, which the factory never merges, and logs a `post-merge-red` row in
+    events.jsonl."""
+    for j in all_jobs():
+        if j.get("watch") != "pending":
+            continue
+        got = json_or_none(run([*GH, "pr", "view", str(j["pr"]), "--json", "mergeCommit"], check=False).stdout)
+        sha = (got.get("mergeCommit") or {}).get("oid") if isinstance(got, dict) else None
+        checks = commit_checks(sha) if sha else None
+        if not checks:
+            continue
+        red = sorted({name for name, _, outcome in checks if outcome in RED})
+        if not red and any(status != "completed" or outcome not in PASSED for _, status, outcome in checks):
+            continue  # unfinished, or cancelled or never run (unproven): a rerun can still decide it
+        j["watch"] = "red" if red else "green"
+        if red:
+            try:
+                j["revert_pr"] = open_revert(j, sha, red)
+                print(f"{j['id']}: {BASE} is red on merge commit {sha[:7]} ({', '.join(red)}); "
+                      f"revert PR {j['revert_pr']} waits for the operator")
+            except Refused as e:  # fail closed: the watch ends red and says so; the operator reverts by hand
+                j["revert_pr"] = None
+                print(f"{j['id']}: {BASE} is red on merge commit {sha[:7]}, and no revert PR was opened: {e}")
+            append_event({"at": now(), "job": j["id"], "issue": j.get("issue"), "pr": j["pr"],
+                          "type": "post-merge-red", "merge_sha": sha, "red": red, "revert_pr": j["revert_pr"],
+                          "policy_id": current_policy(), "hsf": proc.hsf()})
+        save(j)
+
+
+def open_revert(job, sha, red):
+    """Push a branch that reverts `sha` on the base and open its PR for the operator. The PR's URL."""
+    branch, tmp = f"factory/revert-{job['id']}", WORKTREES / f"revert-{job['id']}"
+    run(["git", "fetch", "origin", BASE])
+    run(["git", "worktree", "add", "--force", "--detach", str(tmp), f"origin/{BASE}"])
+    try:
+        # ponytail: a rebase merge's merge commit is its last commit, so only that one is reverted
+        parents = run(["git", "rev-list", "--parents", "-n", "1", sha]).stdout.split()
+        run(["git", "revert", "--no-edit", *(["-m", "1"] if len(parents) > 2 else []), sha], cwd=tmp)
+        run(["git", "push", "origin", f"HEAD:refs/heads/{branch}"], cwd=tmp)
+    finally:
+        run(["git", "worktree", "remove", "--force", str(tmp)], check=False)
+    body = (f"{MARKER}\n{BASE} CI failed on {sha}, the merge commit of #{job['pr']}: {', '.join(red)}.\n\n"
+            "This reverts it. The factory never merges this PR; the operator decides.")
+    return gh("pr", "create", "--base", BASE, "--head", branch, "--title", f"Revert #{job['pr']}: {BASE} CI is red",
+              "--body", proc.footer(body, current_policy()), "--label", LABELS["human_merge"]).strip()
 
 
 def json_or_none(text):
@@ -1995,6 +2059,8 @@ def main(argv):
             cmd_split(resolve(args[0]))
         elif cmd == "line" and not args:
             cmd_line()
+        elif cmd == "watch" and not args:
+            cmd_watch()
         elif cmd == "policy-round" and len(args) == 1:
             cmd_policy_round(resolve(args[0]), sys.stdin.read())
         elif cmd == "pr-feedback" and len(args) == 1:
