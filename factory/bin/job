@@ -20,6 +20,7 @@ Usage:
   job pr-feedback <job>          start the next round from a `/factory` PR comment, a changes-requested review or failed CI
   job policy-round <job>         the PR policy's `round`: one more round for a waiting job, the reason on stdin
   job merge-main <job>           a PR that conflicts with the base: start a round that merges it
+  job split <job>                file a NEEDS-SPLIT spec's `## Children` list as issues, blocked_by linked (RM-092)
   job line                       recount the checks that stopped the line and clear the ones that recovered
   job agents <job> <json>        record the routed agent set (called by factory/bin/route)
   job sync <job>                 refresh reviews, gate and cost from the job's files
@@ -62,6 +63,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import acceptance  # RM-010 spec contract, factory/bin/acceptance.py
+import dag  # RM-092 split child lists, factory/bin/dag.py
 import evidence  # the signed evidence bundle, factory/bin/evidence.py
 import proc  # binley: Windows process helpers, factory/bin/proc.py
 
@@ -1935,6 +1937,30 @@ def refuse_bundle(job, e):
     sys.exit(1)
 
 
+def cmd_split(job):
+    """RM-092: file a NEEDS-SPLIT spec's child list as issues with blocked_by links, not queued."""
+    spec = job_dir(job["id"]) / "spec.md"
+    require(job["stage"] == "spec" and (first_line(spec) or "") == "STATUS: NEEDS-SPLIT",
+            f"{job['id']} has no NEEDS-SPLIT spec")
+    try:
+        children = dag.parse(spec.read_text())
+    except ValueError as e:
+        die(f"the child list is not valid json: {e}")
+    require(children is not None, "spec.md has no ## Children json block")
+    why = dag.problems(children)
+    require(not why, f"the child list was refused: {why}")
+    for c in children:  # agent text, made fit to post
+        c["title"], c["body"] = publishable(job, c["title"], 200), publishable(job, c["body"], 20000)
+    job.setdefault("children", {})
+    try:
+        dag.file(children, job["issue"], gh, job["children"])
+    except ValueError as e:
+        die(f"the child list was refused: {e}")
+    finally:
+        save(job)  # what was filed stays recorded, so a retry files only the rest
+    print(f"{job['id']}: filed " + " ".join(f"#{v['issue']} ({k})" for k, v in job["children"].items()))
+
+
 def main(argv):
     if not argv or argv[0] in {"-h", "--help"}:
         print(__doc__.strip())
@@ -1965,6 +1991,8 @@ def main(argv):
             cmd_retry(resolve(args[0]), *args[1:])
         elif cmd == "merge-main" and len(args) == 1:
             cmd_merge_main(resolve(args[0]))
+        elif cmd == "split" and len(args) == 1:
+            cmd_split(resolve(args[0]))
         elif cmd == "line" and not args:
             cmd_line()
         elif cmd == "policy-round" and len(args) == 1:

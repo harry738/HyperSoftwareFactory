@@ -873,7 +873,10 @@ def step(j):
             if not run_agent(j, "spec-writer", sent_back, resume=last_session(j, "spec-writer") if why else None):
                 return False
             if (first_line(d / "spec.md") or "").startswith("STATUS:"):  # NEEDS-SPLIT or BLOCKED: a person decides
-                return stop(j, f"The spec writer stopped: {first_line(d / 'spec.md')}\n\n"
+                split = ""  # RM-092: a child list is checked and filed, unqueued; the job still stops
+                if first_line(d / "spec.md") == "STATUS: NEEDS-SPLIT" and "\n## Children" in (d / "spec.md").read_text():
+                    split = "\n\n" + job("split", j["id"])[1]
+                return stop(j, f"The spec writer stopped: {first_line(d / 'spec.md')}{split}\n\n"
                                + (d / "spec.md").read_text().split("\n", 1)[1].strip()
                                + "\n\nChange the issue (or split it), then `job retry` writes the spec again.")
             # RM-010: a script, not a model, holds the spec to every acceptance criterion in the issue
