@@ -73,6 +73,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 ### Fixed
 
 - `RM-077`, `RM-108`: `factory/test_checks_template.py` and `factory/test_version.py` find bash through `proc.bash()`, so on Windows outside Git Bash they no longer pick WSL's bash, which cannot open Windows paths; `factory/test_bash_lookup.py` fails on any test that looks bash up with `shutil.which`.
+- `RM-108`: the build identity reads git with `--no-optional-locks`, so the factory processes that stamp it no longer take `.git/index.lock` in the HSF checkout and break a commit, checkout or pull running there at the same time.
 - `RM-070`: `job feedback` refuses a needs-human job that holdouts are on for and that has no `holdouts.sh` (the holdout stage wrote none), pointing to `job retry`; feedback used to start round 2, where run refuses to write `holdouts.sh`, so the job could only be rejected (`factory/test_holdout_feedback.py`).
 - `RM-054`: the egress proxy skips an over-broad or malformed allowlist rule (`.com`, `.`, `*.example.com`, an IP, a port, a scheme or a path) with one `SKIPPED` line instead of letting it widen or silently mean nothing; the file's other rules still apply.
 - `RM-001` (test hygiene): `factory/test_issue_numbers.py` fails, naming the tests, when two tests in `factory/test_run.py` label the same fake issue number.

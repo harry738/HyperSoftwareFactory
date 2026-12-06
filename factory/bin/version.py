@@ -34,7 +34,9 @@ def read_version(factory=FACTORY):
 
 
 def _git(root, *args):
-    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True,
+    # --no-optional-locks: `git status` would otherwise refresh the index and briefly take
+    # .git/index.lock, and every factory process reads the identity in the operator's checkout.
+    return subprocess.run(["git", "--no-optional-locks", "-C", str(root), *args], capture_output=True, text=True,
                           timeout=10, stdin=subprocess.DEVNULL, check=True).stdout.strip()
 
 
