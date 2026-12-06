@@ -4,5 +4,6 @@
 !deploy/proxy.py
 !deploy/verify.py
 !deploy/managed-settings.json
+!requirements.txt
 factory/jobs
 **/__pycache__

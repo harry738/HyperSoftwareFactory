@@ -46,6 +46,10 @@ RUN git config --system user.name "Software Factory" \
 # The docker command, for the launcher. Without the socket, which only the launcher has, it can do nothing.
 COPY --from=docker /usr/local/bin/docker /usr/local/bin/docker
 
+# The factory's own Python requirements, root-owned in the system site-packages, so its checks run in a job container.
+COPY requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir -r /tmp/requirements.txt && rm /tmp/requirements.txt
+
 # Named volumes mounted on these folders take their owner, so the factory user can write in them.
 RUN groupadd -g 10001 factory \
  && useradd -u 10001 -g 10001 -m -s /bin/bash factory \

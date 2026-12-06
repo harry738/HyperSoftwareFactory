@@ -8,6 +8,8 @@ Five services from one image, and a job container for each stage run:
 - `egress-jobs` is the same CONNECT proxy for job containers, with the job list (project package registries only — no GitHub and no direct Anthropic CONNECT tunnels). It is the only other member of `software-factory-jobs`, which job containers join; that network has no route out and no address on the Docker host.
 - `egress-model` runs `proxy.py` in authenticating reverse-proxy mode (`PROXY_MODE=model`, port 3129) on `software-factory-model`, a separate internal network joined only by **agent stages** (never `setup`, `setup-base`, `setup-gate`, `checks`, `bundle` or `sync`). It holds `CLAUDE_CODE_OAUTH_TOKEN` outside job containers, accepts only `POST /v1/messages` and `/v1/messages/count_tokens`, strips client `Authorization`/`x-api-key` headers, injects `Authorization: Bearer <token>`, and forwards over verified TLS to `api.anthropic.com`. It refuses a request body over `MODEL_MAX_BODY` bytes with 413 (default 32 MiB; a value that is not a positive integer falls back to the default, with one log line; no request header can raise it) and more than 100 header lines with 431. If a proxy is down, nothing leaves the containers behind it.
 
+The image installs the repo's `requirements.txt` (PyYAML) at build time, as root, into the root-owned system site-packages, so the factory's own checks run in a job container with no install and no network at job time. Other projects' dependencies still come from each project's `setup.sh`.
+
 ## From a clean machine to a first job
 
 The operator does these steps; nothing in the factory does them on its own. Run them from the repo root, with `dc` short for the compose command: `alias dc='docker compose -f deploy/compose.yaml'`.
