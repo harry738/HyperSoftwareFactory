@@ -149,3 +149,12 @@ def verdict_problems(spec_md, review_md):
     missing = [i for i in ids if i not in found]
     why = ([f"review-code.md gives FAIL for {', '.join(failed)}."] if failed else []) +           ([f"review-code.md gives no PASS or FAIL for {', '.join(missing)} under `## Acceptance`."] if missing else [])
     return " ".join(why)
+
+
+def evidence_entry(spec_md, review_md):
+    """RM-091: the evidence bundle's record of the code review's verdict on each of the spec's AC IDs (None for an
+    ID with no verdict) and verdict_problems' reasons, "" when every ID has a PASS. Unreadable texts are None."""
+    ids = spec_entries(spec_md)[0] if isinstance(spec_md, str) else {}
+    found = verdicts(review_md) if isinstance(review_md, str) else {}
+    return {"kind": "acceptance", "verdicts": {i: found.get(i) for i in ids},
+            "problems": verdict_problems(spec_md, review_md)}

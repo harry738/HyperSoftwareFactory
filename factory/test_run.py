@@ -501,6 +501,8 @@ def test_the_pr_carries_the_digest_of_a_signed_evidence_bundle():
     assert kinds[:4] == ["commit", "spec", "gate", "review"] and "usage" in kinds and kinds[-1] == "policy", kinds
     assert entries[2]["result"] == "PASS" and entries[2]["commit"] == head, entries[2]
     assert entries[3]["reviewer"] == "code" and entries[3]["verdict"] == "PASS", entries[3]
+    ac = [e for e in entries if e["kind"] == "acceptance"]  # RM-091 slice 2: the code review's per-AC verdicts
+    assert len(ac) == 1 and ac[0]["verdicts"] and set(ac[0]["verdicts"].values()) == {"PASS"} and not ac[0]["problems"], ac
     usage = [e["row"] for e in entries if e["kind"] == "usage"]
     assert len(usage) == 4 and all("class" in r and r["policy_id"] for r in usage), usage  # the stages before the approver
     assert all(e["revisions"] for e in entries if e["kind"] == "policy"), entries[-1]
