@@ -4,8 +4,9 @@
                                        None), or (False, the live claim that holds it)
   renew(jobs, job_id, owner, lease)    push the claim's expiry out; False when it is no longer this owner's
   release(jobs, job_id, owner)         drop the claim if it is still this owner's
-  heartbeat(jobs, job_id, owner, lease)  a with-block: a thread renews the claim every third of its lease while it
-                                       runs, and the Event it yields is set once a renewal finds the claim lost
+  heartbeat(jobs, job_id, owner, lease, lost=None)  a with-block: a thread renews the claim every third of its
+                                       lease while it runs; the Event it yields (lost, if given) is set once a renewal
+                                       finds another owner, or two renewals in a row fail with an OSError
   recover(jobs, owner, stage_of)       at a run's start: drop every other owner's expired claim, each a
                                        `claim-recovered` row naming the job's stage, stage_of(job); returns the rows
 
@@ -98,17 +99,20 @@ def release(jobs, job_id, owner):
 
 
 @contextmanager
-def heartbeat(jobs, job_id, owner, lease):
-    stop, lost = threading.Event(), threading.Event()
+def heartbeat(jobs, job_id, owner, lease, lost=None):
+    stop, lost = threading.Event(), threading.Event() if lost is None else lost
 
     def beat():
+        errors = 0
         while not stop.wait(lease / 3):
             try:
-                if renew(jobs, job_id, owner, lease):
-                    continue
-            except OSError:
-                pass  # fail closed: a renewal that could not run counts as a lost claim
-            return lost.set()
+                if not renew(jobs, job_id, owner, lease):
+                    return lost.set()  # another owner holds it now
+                errors = 0
+            except OSError:  # a passing error (a Windows replace racing a reader) is retried on the next beat
+                errors += 1
+                if errors >= 2:  # fail closed: two thirds of the lease gone unrenewed, before it can expire
+                    return lost.set()
     thread = threading.Thread(target=beat, daemon=True)
     thread.start()
     try:
