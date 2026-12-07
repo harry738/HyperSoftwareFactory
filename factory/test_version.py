@@ -144,6 +144,290 @@ def test_ci_runs_the_suite_when_only_the_changelog_changes():
     assert out.stdout.splitlines()[:3] == ["CHANGELOG.md code", "README.md docs", "factory/VERSION code"], out.stdout
 
 
+def test_repo_changelog_fragments_are_valid():
+    version.check_fragments(REPO / "changelog.d")
+
+
+def test_fragment_rejects_invalid_inputs():
+    bad_cases = [
+        "",
+        "   \n\n  ",
+        "### Added\n\n- Added a feature without a number.\n",
+        "### Added\n\n- `RM-12`: too few digits.\n",
+        "### Added\n\n- `RM-abc`: non-numeric.\n",
+        "### Added\n\n- ARM-108: prefix should not match.\n",
+        "- `RM-108`: bullet before any heading.\n",
+        "### Misc\n\n- `RM-108`: unknown category.\n",
+        "## [0.2.0]\n\n- `RM-108`: release heading not allowed.\n",
+        "### Added\n",
+        "### Added\n\n### Fixed\n\n- `RM-108`: previous section was empty.\n",
+        "### Added\n\n-   \n",
+        "### Added\n\n-`RM-108`: missing space after dash.\n",
+        "### Added\n\nStray prose line with RM-108.\n",
+        "### Added\n\n- `RM-108`: first line.\n\n  orphan continuation.\n",
+        "### Added\n\n- `RM-108`: valid bullet.\n- Missing RM on second bullet.\n",
+    ]
+    for bad in bad_cases:
+        try:
+            version.parse_fragment(bad, name="bad.md")
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted invalid fragment: {bad!r}")
+
+    # Fail-then-pass: adding an RM number and valid heading passes.
+    good = version.parse_fragment("### Added\n\n- `RM-108`: valid entry.\n  continued line.\n", name="good.md")
+    assert good == [("Added", "- `RM-108`: valid entry.\n  continued line.")], good
+
+
+def test_fragment_directory_rejects_bad_files():
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp) / "changelog.d"
+        d.mkdir()
+        (d / "README.md").write_text("# ignored\n", encoding="utf-8")
+        (d / ".gitkeep").write_text("", encoding="utf-8")
+        assert version.check_fragments(d) == []
+
+        # Non-.md file rejected
+        bad_txt = d / "notes.txt"
+        bad_txt.write_text("### Added\n\n- `RM-108`: wrong suffix.\n", encoding="utf-8")
+        try:
+            version.check_fragments(d)
+            raise AssertionError("accepted non-.md file")
+        except ValueError:
+            pass
+        bad_txt.unlink()
+
+        # Subdirectory rejected
+        sub = d / "nested"
+        sub.mkdir()
+        try:
+            version.check_fragments(d)
+            raise AssertionError("accepted subdirectory")
+        except ValueError:
+            pass
+        sub.rmdir()
+
+        # Invalid UTF-8 rejected
+        bad_utf8 = d / "bad-utf8.md"
+        bad_utf8.write_bytes(b"\xff\xfe")
+        try:
+            version.check_fragments(d)
+            raise AssertionError("accepted non-UTF-8 fragment")
+        except ValueError:
+            pass
+        bad_utf8.unlink()
+
+        # Symlink rejected (skip symlink creation only if OS denies unprivileged symlinks)
+        outside = Path(tmp) / "outside.md"
+        outside.write_text("### Added\n\n- `RM-108`: symlinked.\n", encoding="utf-8")
+        link = d / "link.md"
+        try:
+            link.symlink_to(outside)
+        except OSError:
+            link = None
+        if link is not None:
+            try:
+                version.check_fragments(d)
+                raise AssertionError("accepted symlinked fragment")
+            except ValueError:
+                pass
+            link.unlink()
+
+
+def test_fold_merges_categories_deletes_fragments_and_is_idempotent():
+    base_changelog = (
+        "# Changelog\r\n\r\n"
+        "## [Unreleased]\r\n\r\n"
+        "### Added\r\n\r\n"
+        "- `RM-001`: existing feature.\r\n\r\n"
+        "### Fixed\r\n\r\n"
+        "- `RM-002`: existing fix.\r\n\r\n"
+        "## [0.1.0]\r\n\r\n"
+        "Baseline.\r\n"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cl = root / "CHANGELOG.md"
+        cl.write_bytes(base_changelog.encode("utf-8"))
+        d = root / "changelog.d"
+        d.mkdir()
+        (d / "README.md").write_text("# readme\n", encoding="utf-8")
+        (d / "01-alpha.md").write_text(
+            "### Added\n\n- `RM-108`: new feature A.\n\n### Changed\n\n- `RM-108`: changed behavior.\n",
+            encoding="utf-8",
+        )
+        (d / "02-beta.md").write_text(
+            "### Fixed\n\n- `RM-109`: fixed bug B.\n  with details.\n\n### Security\n\n- `RM-110`: hardened gate.\n",
+            encoding="utf-8",
+        )
+
+        folded = version.fold_changelog(cl, d)
+        assert [p.name for p in folded] == ["01-alpha.md", "02-beta.md"], folded
+        assert not (d / "01-alpha.md").exists() and not (d / "02-beta.md").exists()
+        assert (d / "README.md").exists()
+
+        after_first = cl.read_bytes()
+        assert b"\r\n" in after_first  # preserves existing CRLF line endings
+        expected = (
+            "# Changelog\r\n\r\n"
+            "## [Unreleased]\r\n\r\n"
+            "### Added\r\n\r\n"
+            "- `RM-001`: existing feature.\r\n"
+            "- `RM-108`: new feature A.\r\n\r\n"
+            "### Changed\r\n\r\n"
+            "- `RM-108`: changed behavior.\r\n\r\n"
+            "### Fixed\r\n\r\n"
+            "- `RM-002`: existing fix.\r\n"
+            "- `RM-109`: fixed bug B.\r\n"
+            "  with details.\r\n\r\n"
+            "### Security\r\n\r\n"
+            "- `RM-110`: hardened gate.\r\n\r\n"
+            "## [0.1.0]\r\n\r\n"
+            "Baseline.\r\n"
+        ).encode("utf-8")
+        assert after_first == expected, after_first.decode("utf-8")
+
+        # Second fold is a no-op
+        assert version.fold_changelog(cl, d) == []
+        assert cl.read_bytes() == after_first
+
+        # Crash-recovery idempotency: re-folding an already-present bullet does not duplicate it
+        (d / "01-alpha.md").write_text("### Added\n\n- `RM-108`: new feature A.\n", encoding="utf-8")
+        assert [p.name for p in version.fold_changelog(cl, d)] == ["01-alpha.md"]
+        assert not (d / "01-alpha.md").exists()
+        assert cl.read_bytes() == after_first
+
+        # Empty [Unreleased] right after a release creates the first category cleanly
+        empty_cl = root / "EMPTY.md"
+        empty_cl.write_text("# Changelog\n\n## [Unreleased]\n\n## [0.2.0]\n\nReleased.\n", encoding="utf-8")
+        (d / "03-gamma.md").write_text("### Added\n\n- `RM-111`: first after release.\n", encoding="utf-8")
+        assert [p.name for p in version.fold_changelog(empty_cl, d)] == ["03-gamma.md"]
+        assert empty_cl.read_text(encoding="utf-8") == (
+            "# Changelog\n\n## [Unreleased]\n\n### Added\n\n- `RM-111`: first after release.\n\n## [0.2.0]\n\nReleased.\n"
+        )
+
+
+def test_fold_fails_closed_without_partial_writes():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cl = root / "CHANGELOG.md"
+        original = "# Changelog\n\n## [Unreleased]\n\n### Added\n\n- `RM-001`: existing.\n"
+        cl.write_text(original, encoding="utf-8")
+        d = root / "changelog.d"
+        d.mkdir()
+        good = d / "01-good.md"
+        bad = d / "02-bad.md"
+        good.write_text("### Added\n\n- `RM-108`: valid.\n", encoding="utf-8")
+        bad.write_text("### Added\n\n- missing RM number.\n", encoding="utf-8")
+
+        try:
+            version.fold_changelog(cl, d)
+            raise AssertionError("fold succeeded with an invalid fragment")
+        except ValueError:
+            pass
+        assert cl.read_text(encoding="utf-8") == original
+        assert good.exists() and bad.exists()
+
+        # Broken CHANGELOG.md (missing Unreleased or duplicate category) fails closed without deleting valid fragments
+        bad.unlink()
+        for broken_cl in [
+            "# Changelog\n\n## [0.1.0]\n\nNo unreleased section.\n",
+            "# Changelog\n\n## [Unreleased]\n\n## [Unreleased]\n\n## [0.1.0]\n",
+            "# Changelog\n\n## [Unreleased]\n\n### Added\n\n- `RM-001`: a\n\n### Added\n\n- `RM-002`: b\n",
+        ]:
+            cl.write_text(broken_cl, encoding="utf-8")
+            try:
+                version.fold_changelog(cl, d)
+                raise AssertionError(f"fold succeeded on broken changelog: {broken_cl!r}")
+            except ValueError:
+                pass
+            assert good.exists()
+
+
+def test_version_cli_check_and_fold():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cl = root / "CHANGELOG.md"
+        cl.write_text("# Changelog\n\n## [Unreleased]\n\n## [0.1.0]\n", encoding="utf-8")
+        d = root / "changelog.d"
+        d.mkdir()
+        frag = d / "pr-1.md"
+        frag.write_text("### Added\n\n- no RM number\n", encoding="utf-8")
+
+        r_check_bad = subprocess.run([sys.executable, str(BIN / "version.py"), "check", "--dir", str(d)],
+                                     capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        assert r_check_bad.returncode == 1, r_check_bad.stdout + r_check_bad.stderr
+
+        r_fold_bad = subprocess.run(
+            [sys.executable, str(BIN / "version.py"), "fold", "--dir", str(d), "--changelog", str(cl)],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL,
+        )
+        assert r_fold_bad.returncode == 1, r_fold_bad.stdout + r_fold_bad.stderr
+        assert frag.exists()
+
+        # Fix the fragment (fail-then-pass)
+        frag.write_text("### Added\n\n- `RM-108`: CLI fold test.\n", encoding="utf-8")
+        r_check_ok = subprocess.run([sys.executable, str(BIN / "version.py"), "check", "--dir", str(d)],
+                                    capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        assert r_check_ok.returncode == 0, r_check_ok.stderr
+
+        r_fold_ok = subprocess.run(
+            [sys.executable, str(BIN / "version.py"), "fold", "--dir", str(d), "--changelog", str(cl)],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL,
+        )
+        assert r_fold_ok.returncode == 0, r_fold_ok.stderr
+        assert not frag.exists()
+        assert "`RM-108`: CLI fold test." in cl.read_text(encoding="utf-8")
+
+        r_fold_again = subprocess.run(
+            [sys.executable, str(BIN / "version.py"), "fold", "--dir", str(d), "--changelog", str(cl)],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL,
+        )
+        assert r_fold_again.returncode == 0, r_fold_again.stderr
+        assert "no fragments to fold" in r_fold_again.stdout
+
+
+def test_parallel_pr_changelog_fragments_do_not_conflict():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git(root, "init", "-q", "-b", "main")
+        (root / "CHANGELOG.md").write_text("# Changelog\n\n## [Unreleased]\n\n## [0.1.0]\n", encoding="utf-8")
+        d = root / "changelog.d"
+        d.mkdir()
+        (d / "README.md").write_text("# fragments\n", encoding="utf-8")
+        git(root, "add", ".")
+        git(root, "commit", "-q", "-m", "base")
+
+        git(root, "checkout", "-q", "-b", "pr-a", "main")
+        (d / "pr-a.md").write_text("### Added\n\n- `RM-101`: change from PR A.\n", encoding="utf-8")
+        git(root, "add", ".")
+        git(root, "commit", "-q", "-m", "PR A")
+
+        git(root, "checkout", "-q", "-b", "pr-b", "main")
+        (d / "pr-b.md").write_text("### Fixed\n\n- `RM-102`: fix from PR B.\n", encoding="utf-8")
+        git(root, "add", ".")
+        git(root, "commit", "-q", "-m", "PR B")
+
+        git(root, "checkout", "-q", "main")
+        git(root, "merge", "--no-ff", "-q", "-m", "merge PR A", "pr-a")
+        git(root, "merge", "--no-ff", "-q", "-m", "merge PR B", "pr-b")
+
+        folded = version.fold_changelog(root / "CHANGELOG.md", d)
+        assert [p.name for p in folded] == ["pr-a.md", "pr-b.md"], folded
+        text = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+        assert "- `RM-101`: change from PR A." in text
+        assert "- `RM-102`: fix from PR B." in text
+        assert version.fold_changelog(root / "CHANGELOG.md", d) == []
+
+
+def test_agents_md_and_cursor_rule_point_to_changelog_d():
+    agents = (REPO / "AGENTS.md").read_text(encoding="utf-8")
+    assert "changelog.d/" in agents and "version.py fold" in agents
+    mdc = (REPO / ".cursor" / "rules" / "factory.mdc").read_text(encoding="utf-8")
+    assert "alwaysApply: true" in mdc
+    assert "AGENTS.md" in mdc and "CONTEXT.md" in mdc
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):
