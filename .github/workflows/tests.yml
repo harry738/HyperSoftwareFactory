@@ -88,10 +88,11 @@ jobs:
           #   reference/config.md          factory/test_config_doc.py
           #   config/README.template.md    scripts/factory-onboard.py
           #   .claude/agents/*.md          the engine loads these
+          #   CHANGELOG.md                 factory/test_version.py
           # Brand/ is images, video and a zip. LICENSE text is not executed.
           is_docs() {
             case "$1" in
-              reference/config.md|config/README.template.md|.claude/agents/*)
+              reference/config.md|config/README.template.md|.claude/agents/*|CHANGELOG.md)
                 return 1 ;;
               docs/*|reference/*|Brand/*|*.md|LICENSE|*/LICENSE)
                 return 0 ;;
@@ -129,7 +130,11 @@ jobs:
         os: [ubuntu-latest, windows-latest]
         # factory/test_run.py is most of the time, so it runs beside the other files.
         suite: [engine, others]
-    runs-on: ${{ matrix.os }}
+    # Weekend sprint (temporary): pull requests into sprint/weekend skip the engine leg, per the
+    # operator's sprint rule (touched tests plus the others suite per PR; the full suite runs on the
+    # sprint branch's own PR to main). The skipped leg runs on a Linux runner so it frees the queue.
+    # Delete these lines when the sprint lands on main. Pull requests into main are unchanged.
+    runs-on: ${{ (matrix.suite == 'engine' && github.base_ref == 'sprint/weekend') && 'ubuntu-latest' || matrix.os }}
     name: test (${{ matrix.os }}, ${{ matrix.suite }})
     # ponytail: a docs-only pull request skips the suite on both runners and the jobs still succeed. Limit: a path classified as docs is not executed, so reference/config.md, config/README.template.md and .claude/agents/ stay on the code side. A code pull request and every push to main run the full suite. Windows median is about 49 min and Ubuntu about 39, so the timeout stays 90.
     timeout-minutes: 90
@@ -140,9 +145,14 @@ jobs:
         env:
           DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
           MATRIX_OS: ${{ matrix.os }}
+          SUITE: ${{ matrix.suite }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
-          if [ "$DOCS_ONLY" = "true" ]; then
+          if [ "$SUITE" = engine ] && [ "$BASE_REF" = sprint/weekend ]; then
+            echo "Weekend sprint PR: the engine suite runs on the sprint branch PR to main, not here."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          elif [ "$DOCS_ONLY" = "true" ]; then
             echo "Docs-only pull request: not running scripts/test.sh."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else

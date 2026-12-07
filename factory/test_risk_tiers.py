@@ -1,5 +1,6 @@
 """Risk tiers (RM-013): config.json `risk_tiers` is checked by proc.risk_tiers_problem, and a branch that changes
-a tier 1 path fails the gate as a protected path does. An invalid block fails the gate closed.
+a tier 1 path fails the gate as a protected path does, and a tier 2 path is an always-stop (a person merges).
+An invalid block fails the gate and the merge closed.
 
 Run from anywhere: python factory/test_risk_tiers.py
 """
@@ -89,7 +90,7 @@ def test_a_tier_1_path_fails_the_gate_as_a_protected_path_does():
         code, checks = gate_on(Path(d), "src/billing/charge.py", tiers)
     assert code == 1 and checks.startswith("GATE: FAIL"), checks
     assert "A src/billing/charge.py" in checks.split("## Protected paths", 1)[1], checks
-    for path in ("src/app.py", "docs/a.md"):  # tiers 2 and 3 change nothing yet
+    for path in ("src/app.py", "docs/a.md"):  # tiers 2 and 3 pass the gate
         with tempfile.TemporaryDirectory(prefix="tiers-") as d:
             code, checks = gate_on(Path(d), path, tiers)
         assert code == 0 and checks.startswith("GATE: PASS"), checks
@@ -98,10 +99,77 @@ def test_a_tier_1_path_fails_the_gate_as_a_protected_path_does():
     assert code == 0 and checks.startswith("GATE: PASS"), checks
 
 
+def test_a_tier_1_path_git_would_quote_still_fails_the_gate():
+    """git quotes a path with a quote or non-ASCII byte unless -z: `".github/x\\303\\251.yml"` matched no pattern."""
+    for path in ("src/billing/café.py", "src/billing/a b.py"):
+        with tempfile.TemporaryDirectory(prefix="tiers-") as d:
+            code, checks = gate_on(Path(d), path, {"1": ["src/billing/*"]})
+        assert code == 1 and "A src/billing/" in checks.split("## Protected paths", 1)[1], checks
+
+
 def test_an_invalid_risk_tiers_block_fails_the_gate_closed():
     with tempfile.TemporaryDirectory(prefix="tiers-") as d:
         code, out = gate_on(Path(d), "src/app.py", {"1": "src/*"})
     assert code == 2 and "risk_tiers: 1: give it as a list of path patterns" in out, out
+
+
+def load_job(tmp):
+    """factory/bin/job imported as a module, against a home that holds the template config.json."""
+    import importlib.machinery
+    import importlib.util
+    conf = tmp / "projects" / "demo"
+    conf.mkdir(parents=True)
+    (conf / "config.json").write_text((BIN.parent / "config.json").read_text(encoding="utf-8"), encoding="utf-8")
+    os.environ.update(FACTORY_HOME=str(tmp), FACTORY_PROJECT="demo")
+    proc.setup = lambda: None  # no Windows UTF-8 re-exec of this test script
+    loader = importlib.machinery.SourceFileLoader("job", str(BIN / "job"))
+    job = importlib.util.module_from_spec(importlib.util.spec_from_loader("job", loader))
+    loader.exec_module(job)
+    return job
+
+
+def test_a_tier_2_path_is_an_always_stop():
+    with tempfile.TemporaryDirectory(prefix="tiers-") as d:
+        job = load_job(Path(d))
+        job.gh_json = lambda *a: {"labels": []}
+        job.changed_files = lambda j: ["src/app.py", "docs/a.md"]
+        stop = lambda tiers: (job.CONFIG.__setitem__("risk_tiers", tiers), job.always_stop({"issue": 640}))[1]
+        assert stop({"1": [], "2": ["src/*"], "3": ["docs/*"]}) == ["it changes risk tier 2 paths: src/app.py"]
+        assert stop({"1": [], "2": [], "3": ["docs/*", "src/*"]}) == [], "tier 3 changes nothing"
+        assert stop(None) == []
+        assert stop({"2": "src/*"}) == ["config.json risk_tiers: 2: give it as a list of path patterns"]
+
+
+def test_a_file_renamed_out_of_a_tier_2_path_is_an_always_stop():
+    """changed_files lists both paths of a rename, as the gate's protected_changes checks both."""
+    with tempfile.TemporaryDirectory(prefix="tiers-") as d:
+        tmp = Path(d)
+        job = load_job(tmp / "home")
+        bare, clone = tmp / "origin.git", tmp / "clone"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", job.BASE, str(bare)], check=True)
+        subprocess.run(["git", "clone", "-q", str(bare), str(clone)], check=True, capture_output=True)
+        (clone / "billing").mkdir()
+        (clone / "billing" / "charge.py").write_text("".join(f"line {i}\n" for i in range(20)))
+        git(clone, "add", ".")
+        git(clone, "commit", "-q", "-m", "init")
+        git(clone, "push", "-q", "origin", f"HEAD:{job.BASE}")
+        git(clone, "checkout", "-q", "-b", "job")
+        (clone / "util").mkdir()
+        git(clone, "mv", "billing/charge.py", "util/charge.py")
+        with open(clone / "util" / "charge.py", "a") as f:
+            f.write("edited\n")
+        git(clone, "commit", "-q", "-am", "move")
+        job.gh_json = lambda *a: {"labels": []}
+        job.CONFIG["risk_tiers"] = {"1": [], "2": ["billing/*"], "3": []}
+        assert job.always_stop({"issue": 640, "worktree": str(clone)}) == [
+            "it changes risk tier 2 paths: billing/charge.py"]
+        # A path with a space comes back whole: split() made "release" and "settings.json" of it.
+        (clone / "release settings.json").write_text("{}\n")
+        git(clone, "add", ".")
+        git(clone, "commit", "-q", "-m", "space")
+        job.CONFIG["risk_tiers"] = {"1": [], "2": ["release settings.json"], "3": []}
+        assert job.always_stop({"issue": 640, "worktree": str(clone)}) == [
+            "it changes risk tier 2 paths: release settings.json"]
 
 
 if __name__ == "__main__":

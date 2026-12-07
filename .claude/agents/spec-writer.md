@@ -77,7 +77,9 @@ The approver escalates to a human when one of these is a product decision.
   factory checks this by script and sends back a spec that does. If intake
   says `RESCOPED: yes` and its Scope leaves one out, keep its line and write
   `Out of scope: <why>` after it, so the narrowing is explicit; the script
-  refuses that mark when intake did not rescope. With no `Acceptance` heading
+  refuses that mark when intake did not rescope. If a criterion cannot be
+  kept as written and intake did not rescope it, write a line
+  `NARROWED: AC-<n>: <why>`: the job then stops for a person to decide. With no `Acceptance` heading
   in the issue, write your own criteria from AC-1.
 - Don't stop to ask. Intake already asked the author everything only they
   could answer. Make the remaining calls yourself and list them under
@@ -86,7 +88,11 @@ The approver escalates to a human when one of these is a product decision.
   `spec.md` is just a first line and the reason, and the factory hands the job
   to a person:
   - `STATUS: NEEDS-SPLIT` when the work is too big for one PR. Under
-    `## Why`, say why and list the separate issues it should become.
+    `## Why`, say why and list the separate issues it should become. You may
+    add `## Children` with one fenced `json` block: a list of
+    `{"key", "title", "body", "owns": [paths], "after": [keys]}`, the
+    interface or contract child first. The factory files them as issues only
+    when the `after` edges have no cycle and no two children own the same path.
   - `STATUS: BLOCKED` when something outside the repo is missing (an
     environment, a credential, a decision from another team). Under `## Why`,
     say what is missing and who can provide it.
@@ -99,6 +105,9 @@ The approver escalates to a human when one of these is a product decision.
 - `factory/checks.sh` runs the repo's tests, lint and build on every round, so
   don't restate it as a criterion. Ask for new tests where the repo has a test
   runner and the behaviour can be tested.
+- When your prompt lists `CI runtime pins`, check the versions you run with and
+  name each difference under Assumptions, so the builder knows CI runs another
+  version and avoids features or syntax only one of them has.
 - Never require a change to, or a new file under, a path matching
   `protected_paths` in the factory's `config.json` (the `Config:` path in your prompt, or `factory/config.json` in the main checkout): the gate fails any branch that
   adds or modifies one. If the issue can't be met without it, say so under

@@ -6,7 +6,7 @@ Rules for changing this repo, for people and agents. What the product is and its
 
 | Path | What's in it |
 |---|---|
-| `factory/bin/` | The engine: `factory` (command line), `run` (the loop), `job` (state machine), `gate`, `route`, `frontier`, `roadmap`, `launcher` (starts job containers), `proc.py`, `setup.py` (the onboarding wizard) |
+| `factory/bin/` | The engine: `factory` (command line), `run` (the loop), `job` (state machine), `gate`, `route`, `frontier`, `roadmap`, `launcher` (starts job containers), `proc.py`, `setup.py` (the onboarding wizard), `version.py` (the version and build identity) |
 | `factory/config.json`, `factory/checks.sh` | Templates that `factory onboard` copies into a project's config folder |
 | `.claude/agents/`, `.claude/skills/factory/`, `.claude/hooks/` | The stage agents, the `/factory` skill and the hook that blocks hand merges |
 | `scripts/` | The registry wizard, the multi-project dashboard, and `test.sh` |
@@ -42,11 +42,24 @@ The only page is the dashboard: `cd factory && python -m http.server`, then open
 - `README.md` and the build plan's status column describe what exists. A change in behaviour updates them.
 - Every feature has an RM-NNN number from the [Feature register](reference/build-plan.md#feature-register). A new feature takes the next free number in the same PR that adds it; numbers are never reused or renumbered. An issue for a feature cites its number in parentheses as the last parenthesis of its title, for example `Add the base-branch slice (RM-008, slice 2)`. That is how the roadmap sync maps issues to items, and it matches the cited ID exactly, with no aliases. This rule takes effect when the pilot `roadmap.json` moves to RM-NNN ids and the open issues citing old IDs are retitled, in one PR; until then, issues cite the ID the roadmap file uses.
 
+## Versioning and releases
+
+- One version for HSF, [SemVer 2.0.0](https://semver.org/spec/v2.0.0.html), in `factory/VERSION` (`RM-108`). While it is 0.x, a minor version brings features or breaking changes and a patch brings fixes.
+- The build identity is the version plus the commit as build metadata, such as `0.1.0+abc1234`, with `.dirty` for local changes to tracked files; `factory --version` prints it. Without git it uses `HSF_REVISION`, else `unknown`.
+- A change updates the `[Unreleased]` section of [CHANGELOG.md](CHANGELOG.md) ([Keep a Changelog](https://keepachangelog.com/en/1.1.0/)) in the same PR, naming its RM number.
+- A release is one PR that bumps `factory/VERSION` and turns `[Unreleased]` into `## [X.Y.Z]`. After it merges, the operator tags the merge commit on `main`: `git tag -a vX.Y.Z -m "HSF X.Y.Z"` and `git push origin vX.Y.Z`.
+- `factory/test_version.py`, run by `scripts/test.sh` in CI, fails when `VERSION` is not valid SemVer or `CHANGELOG.md` has no `## [<VERSION>]` section.
+
 ## Merging
 
 - A pull request merges only when GitHub reports it mergeable and every required CI check has passed on its current head commit.
 - The operator merges, or an assistant session the operator has told to merge green pull requests. That session merges with `--match-head-commit`, so nothing pushed after the checks can slip in, and it skips anything that is not green.
 - Factory stage agents never merge by hand: factory jobs merge through `factory/bin/job merge`, and `.claude/hooks/no-hand-merge.py` blocks a hand merge in installs that load it. Unattended factory merges still follow `unattended_merge` and the always-stop rules in CONTEXT.md.
+
+## Friction
+
+- When building or running HSF costs you time (slow or flaky CI, a merge conflict, a missing tool, a confusing command), tell the operator in one line: what happened, what it cost, what you did. The operator keeps a private friction log and triages it weekly into issues.
+- Do not file an issue for it yourself; the weekly triage checks for duplicates and words it for this public repo.
 
 ## Public repo
 

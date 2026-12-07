@@ -6,7 +6,7 @@ Five services from one image, and a job container for each stage run:
 - `launcher` (`factory/bin/launcher`) holds the Docker socket and has no network at all. It listens on a Unix socket in the `launcher` volume, which only `control` shares, and starts job containers.
 - `egress` (a small proxy, `proxy.py`) forwards HTTPS for `control` to the hosts on the control list and nothing else.
 - `egress-jobs` is the same CONNECT proxy for job containers, with the job list (project package registries only — no GitHub and no direct Anthropic CONNECT tunnels). It is the only other member of `software-factory-jobs`, which job containers join; that network has no route out and no address on the Docker host.
-- `egress-model` runs `proxy.py` in authenticating reverse-proxy mode (`PROXY_MODE=model`, port 3129) on `software-factory-model`, a separate internal network joined only by **agent stages** (never `setup`, `setup-base`, `setup-gate`, `checks`, `bundle` or `sync`). It holds `CLAUDE_CODE_OAUTH_TOKEN` outside job containers, accepts only `POST /v1/messages` and `/v1/messages/count_tokens`, strips client `Authorization`/`x-api-key` headers, injects `Authorization: Bearer <token>`, and forwards over verified TLS to `api.anthropic.com`. If a proxy is down, nothing leaves the containers behind it.
+- `egress-model` runs `proxy.py` in authenticating reverse-proxy mode (`PROXY_MODE=model`, port 3129) on `software-factory-model`, a separate internal network joined only by **agent stages** (never `setup`, `setup-base`, `setup-gate`, `checks`, `bundle` or `sync`). It holds `CLAUDE_CODE_OAUTH_TOKEN` outside job containers, accepts only `POST /v1/messages` and `/v1/messages/count_tokens`, strips client `Authorization`/`x-api-key` headers, injects `Authorization: Bearer <token>`, and forwards over verified TLS to `api.anthropic.com`. It refuses a request body over `MODEL_MAX_BODY` bytes with 413 (default 32 MiB; a value that is not a positive integer falls back to the default, with one log line; no request header can raise it) and more than 100 header lines with 431. If a proxy is down, nothing leaves the containers behind it.
 
 The image installs the repo's `requirements.txt` (PyYAML) at build time, as root, into the root-owned system site-packages, so the factory's own checks run in a job container with no install and no network at job time. Other projects' dependencies still come from each project's `setup.sh`.
 
@@ -59,6 +59,14 @@ The operator does these steps; nothing in the factory does them on its own. Run 
 
 Tokens are passed at run time, from the shell or `deploy/.env` (ignored by git): `CLAUDE_CODE_OAUTH_TOKEN` (used by `egress-model` in docker mode, and by `control` only in local mode) and the project's `GH_TOKEN` (`control` only). `CLAUDE_VERSION` pins Claude Code (the apt version, such as `2.1.323-1`); `PLAYWRIGHT_VERSION` adds Chromium for projects with pages.
 
+To stamp the image with HSF's version and commit (`RM-108`), build with both set:
+
+```sh
+HSF_VERSION=$(cat factory/VERSION) HSF_REVISION=$(git rev-parse --short HEAD) docker compose -f deploy/compose.yaml build
+```
+
+The image is then also tagged `software-factory:<version>` beside `software-factory:local`, which every service and job container runs, and carries the OCI labels `org.opencontainers.image.version` and `org.opencontainers.image.revision` (`docker inspect software-factory:local`). `HSF_REVISION` is set in the image, so `factory --version` in a container, which has no `.git`, prints `hsf <version>+<commit>`. A `HSF_VERSION` other than `factory/VERSION` fails the build. Built without them, the extra tag is `software-factory:dev`, the labels are empty and `factory --version` prints `+unknown`.
+
 Clones, worktrees and job records are in the `software-factory-work` volume, mounted at `factory-home/work` in `control`. An install from before the launcher kept them in the `home` volume, where the new mount hides them: copy that folder into the new volume before upgrading, or let running jobs finish first.
 
 ## Job containers
@@ -94,6 +102,16 @@ Before a job's first stage in a run, `run` starts `verify.py job` in a job conta
 A project's test services and the reviewers' dev server run in containers too. For the builder, the setup runs, `checks.sh` and the page reviewers, the launcher makes a network private to that run, starts each service the project's `containers.services` declares on it, from the central `service_images` list, with no volume, and for a page reviewer the project's `dev_server` as `dev-server`, then the job container on the job network and that one (plus `software-factory-model` for agent stages). A job's two page reviewers share one such network, with one set of services and one dev server, since two dev servers in one working copy would fight over what they write there. They go when the run ends, passes, fails or is killed (for the page reviewers, when the last one ends); at start the launcher removes any a previous launcher on the same work volume left. Nothing in `control` and no other job's container is on that network.
 
 The job's clone is made when the job is created, so intake reads the code in `/work` (read-only). Not done yet: job containers share one network, so two at once could reach each other; one job runs at a time. The design is `docs/specs/2026-11-29-container-isolation-design.md`.
+
+## Read-only dashboard (opt-in)
+
+`console` (`RM-057`) serves the dashboard from the image, beside `control`, and starts only when its profile is named:
+
+```sh
+dc --profile console up -d console   # then open http://127.0.0.1:8020/ (FACTORY_CONSOLE_PORT for another port)
+```
+
+It is read-only: it has no token, mounts the factory home and the job records read-only (never the logins in the rest of `home`), and runs with `FACTORY_DASHBOARD_READONLY=1`, so every POST (`FIX`, `RETRY`, `STOP`, `FEEDBACK`) is refused. The port is published on the host's `127.0.0.1` only, never `0.0.0.0`. It is on its own `console` network with no proxy and no outbound NAT, so pull requests and the readiness checks show as unavailable. For the actions, run the dashboard on the host (`RM-094`). It is not in `control` because `control`'s network has no route to publish a port and `control` holds the GitHub token. The script is mounted from this checkout: rebuild the image after pulling so the two match.
 
 ## Moving the factory's own project off the Windows loop
 

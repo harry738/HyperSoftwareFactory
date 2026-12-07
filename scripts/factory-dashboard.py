@@ -30,8 +30,13 @@ button: it runs `factory setup <project> --fix <id>` after the operator confirms
 shows. POST /<slug>/retry and /<slug>/stop {"job"[, "approval"]} are a job's RETRY and STOP
 buttons (RM-094): without an approval they preview what would happen and the approval for
 exactly that; with one they run `factory job <project> retry <job> <approval>`, or re-check the
-approval against job.json and run `factory job <project> stop <job>`. These are the only writes,
-and only from this machine.
+approval against job.json and run `factory job <project> stop <job>`. POST /<slug>/feedback {"job",
+"text"[, "approval"]} is the drawer's FEEDBACK for a job waiting for a person: the approval binds its
+stage, round, PR and the exact text; re-checked against job.json, the text goes on stdin to `factory
+job <project> feedback <job>`, the path a `/factory` PR comment takes. POST /<slug>/pause and /<slug>/resume
+{["approval"]} create and remove work/<project>/stop, which `factory loop` reads between runs and the gate
+reads during checks; the approval binds whether it exists. POST /<slug>/sync {["approval"]} runs `factory roadmap
+<project> sync`; the approval binds roadmap.json's bytes. These are the only writes, and only from this machine.
 
 /<slug>/roadmap.json is a central project's roadmap.json items, each with the status, rank and readiness
 the last `factory roadmap <project> sync` wrote to roadmap.status.json, for the Roadmap view. Read-only.
@@ -39,15 +44,15 @@ the last `factory roadmap <project> sync` wrote to roadmap.status.json, for the 
 config/projects.yaml is gitignored: this repo is public, and the registry names
 real projects and paths on your machine. config/projects.example.yaml shows its shape.
 
-Requires PyYAML (pip install -r requirements.txt). Listens on localhost only.
+Requires PyYAML (pip install -r requirements.txt) for config/projects.yaml. Listens on localhost only, unless
+FACTORY_DASHBOARD_READONLY=1, which refuses every POST, and FACTORY_DASHBOARD_BIND names another address: the
+opt-in console container (RM-057, deploy/README.md), published on the host's 127.0.0.1 only.
 """
-import ipaddress, json, os, re, shlex, subprocess, sys, threading, time
+import hashlib, ipaddress, json, os, re, shlex, subprocess, sys, threading, time
 from datetime import datetime, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
-
-import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "factory" / "bin"))
 import proc  # noqa: E402  kill_tree, for a factory check that runs too long
@@ -55,6 +60,8 @@ import proc  # noqa: E402  kill_tree, for a factory check that runs too long
 FACTORY_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = Path(os.environ.get("FACTORY_REGISTRY") or FACTORY_ROOT / "config" / "projects.yaml")  # test-drive names none
 HOME = Path(os.environ.get("FACTORY_HOME") or Path.home() / "factory-home")  # as factory/bin/factory
+READ_ONLY = os.environ.get("FACTORY_DASHBOARD_READONLY") == "1"  # RM-057: no writes at all
+BIND = os.environ.get("FACTORY_DASHBOARD_BIND", "127.0.0.1")
 GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))
 PR_TTL = 60  # seconds; the page polls every 2s and GitHub rate-limits
 pr_cache = {}  # repo -> (fetched at, payload)
@@ -63,9 +70,13 @@ CHECK_TTL, CHECK_TIMEOUT = 60, 45  # seconds; the checklist asks gh several time
 FIX_TIMEOUT = 120  # seconds; a fix re-reads the checklist, then may push a branch and open a PR
 JOB_TIMEOUT = 60  # seconds; `job retry` and `job stop` read the job's head and label the issue
 STOP_WHY = "Stopped by the operator from the dashboard."
+FEEDBACK_LIMIT = 4000  # characters of feedback text; the POST body may be up to FEEDBACK_BODY bytes
+FEEDBACK_BODY = 16384  # JSON escapes a non-ASCII character as 6 bytes
+CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")  # feedback is text: newlines and tabs only
 WAITING = {"merged", "rejected", "needs-info", "needs-human"}  # as factory/bin/job: `job stop` refuses these
 check_cache = {}  # project -> (fetched at, rows or {"error": ...})
 check_locks = {}  # project -> Lock: one factory check at a time, so requests during a slow one wait for it
+sync_locks = {}  # project -> Lock: refuses a second SYNC at once; roadmap.lock makes any other sync wait
 SECRET = re.compile(r"token|secret|password|passwd|api[_-]?key|authorization|credential|private[_-]?key|auth[_-]?config", re.I)
 HIDDEN = "[hidden]"
 
@@ -88,6 +99,7 @@ def load_projects():
     is left out: its real projects would come first on the page, and their names would be on screen."""
     config = {}
     if CONFIG_PATH.exists() and not test_drive():
+        import yaml  # only for the registry; the console container has none and no PyYAML
         config = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8")) or {}
     out = {}
     for slug, p in (config.get("projects") or {}).items():
@@ -206,8 +218,8 @@ def run_factory(args, timeout, stdin=None):
     try:
         with subprocess.Popen([*FACTORY, *args], stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                              errors="replace", env={**os.environ, "FACTORY_HOME": str(HOME)},
-                              start_new_session=True) as child:
+                              errors="replace", env={**os.environ, "FACTORY_HOME": str(HOME), "PYTHONIOENCODING": "utf-8"},
+                              start_new_session=True) as child:  # utf-8 both ways: feedback text on stdin
             try:
                 out, _ = child.communicate(stdin, timeout=timeout)
             except subprocess.TimeoutExpired:
@@ -256,6 +268,76 @@ def run_stop(jobs, project, job_id, approval):
     if not proc.approved(jobs, "stop", job_id, shown, approval):
         return {"ok": False, "output": f"{job_id} is not what approval {approval} was for; press STOP again"}
     return run_factory(["job", project, "stop", job_id], JOB_TIMEOUT, stdin=STOP_WHY)
+
+
+def run_feedback(jobs, project, job_id, approval, text):
+    """FEEDBACK: `job feedback <job>` sends a job waiting for a person back to build, with `text` as its next
+    feedback-<k>.md, in a new round. The approval is of the job's stage, round, PR and the exact text; it is
+    re-checked against job.json now, and the check logged to events.jsonl. The text is data: it goes on stdin."""
+    if not isinstance(text, str) or not text.strip():
+        return {"ok": False, "output": "type the feedback first"}
+    if len(text) > FEEDBACK_LIMIT or CONTROL.search(text):
+        return {"ok": False, "output": f"feedback is plain text of at most {FEEDBACK_LIMIT} characters"}
+    try:
+        job = json.loads((jobs / job_id / "job.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        return {"ok": False, "output": f"cannot read {job_id}'s job.json: {e}"}
+    shown = {"stage": job.get("stage"), "round": job.get("round"), "pr": job.get("pr"), "feedback": text}
+    if not approval:
+        if shown["stage"] != "needs-human":
+            return {"ok": False, "output": f"{job_id} is in {shown['stage']}, not needs-human"}
+        if job.get("stopped_in") in {"intake", "spec"}:
+            return {"ok": False, "output": f"{job_id} was stopped before it was built; use RETRY"}
+        return {"ok": True, "output": f"{job_id}: stage needs-human, round {shown['round']}, pr {shown['pr']}. "
+                f"FEEDBACK sends it back to build with your {len(text)} characters, in a new round.",
+                "approval": proc.approval("feedback", job_id, shown)}
+    if not proc.approved(jobs, "feedback", job_id, shown, approval):
+        return {"ok": False, "output": f"{job_id} is not what approval {approval} was for; press FEEDBACK again"}
+    return run_factory(["job", project, "feedback", job_id], JOB_TIMEOUT, stdin=text)
+
+
+def run_loop(project, act, approval):
+    """PAUSE and RESUME: create or remove the project's stop file. The approval is of whether it exists; it is
+    re-checked now, and the check logged to events.jsonl. RESUME does not start a loop: run `factory loop` again."""
+    stop = HOME / "work" / project / "stop"
+    shown = {"paused": stop.exists()}
+    if shown["paused"] == (act == "pause"):
+        return {"ok": False, "output": f"{project} is already {'paused' if shown['paused'] else 'running'}"}
+    if not approval:
+        said = ("PAUSE writes the stop file: `factory loop` stops after its current run, and running checks are "
+                "cancelled." if act == "pause" else "RESUME removes the stop file; start `factory loop` again.")
+        return {"ok": True, "output": f"{project}: {said}", "approval": proc.approval(act, project, shown)}
+    if not proc.approved(HOME / "work" / project / "jobs", act, project, shown, approval):
+        return {"ok": False, "output": f"{project} is not what approval {approval} was for; press {act.upper()} again"}
+    try:
+        if act == "pause":
+            stop.parent.mkdir(parents=True, exist_ok=True)
+            stop.write_text("Paused by the operator from the dashboard.\n", encoding="utf-8")
+        else:
+            stop.unlink()
+    except OSError as e:
+        return {"ok": False, "output": str(e)}
+    return {"ok": True, "output": f"{project}: {'paused' if act == 'pause' else 'stop file removed'}"}
+
+
+def run_sync(project, approval):
+    """Re-sync: `factory roadmap <project> sync`. The approval is of roadmap.json's bytes, re-checked now."""
+    try:
+        shown = {"roadmap": hashlib.sha256((HOME / "projects" / project / "roadmap.json").read_bytes()).hexdigest()}
+    except OSError as e:
+        return {"ok": False, "output": f"cannot read {project}'s roadmap.json: {e}"}
+    if not approval:
+        return {"ok": True, "output": f"{project}: SYNC runs factory roadmap {project} sync, which reads GitHub and "
+                "rewrites roadmap.status.json and ROADMAP.md.", "approval": proc.approval("sync", project, shown)}
+    if not proc.approved(HOME / "work" / project / "jobs", "sync", project, shown, approval):
+        return {"ok": False, "output": f"roadmap.json changed since approval {approval}; press SYNC again"}
+    lock = sync_locks.setdefault(project, threading.Lock())
+    if not lock.acquire(blocking=False):  # a double click or a second tab: refuse, never two writers at once
+        return {"ok": False, "output": f"a sync of {project} is already running; wait for it"}
+    try:
+        return run_factory(["roadmap", project, "sync"], FIX_TIMEOUT)
+    finally:
+        lock.release()
 
 
 def loopback(address):
@@ -391,15 +473,15 @@ class Handler(SimpleHTTPRequestHandler):
         """POST /<slug>/fix {"id": "<row id>", "approval": ...}: the Settings page's Fix button, after the operator
         confirmed it. Runs `factory setup <project> --fix <id> --approve <approval>`, which refuses when the row
         is no longer the one the operator was shown. POST /<slug>/retry and /<slug>/stop {"job": "<id>"[,
-        "approval": ...]}: a job's RETRY and STOP buttons, previewed first, acted on only with the approval of
+        "approval": ...]}: a job's RETRY and STOP buttons, and /<slug>/feedback with its "text", previewed first, acted on only with the approval of
         what the operator was shown. Only the page itself can send them: the client must be this machine, the
         Host too, the Origin this server, and the body JSON, which a form on another site cannot send."""
         host = self.headers.get("Host", "")
-        if (not loopback(self.client_address[0]) or urlsplit("//" + host).hostname not in ("localhost", "127.0.0.1")
+        if (READ_ONLY or not loopback(self.client_address[0]) or urlsplit("//" + host).hostname not in ("localhost", "127.0.0.1")
                 or self.headers.get("Origin") != f"http://{host}"):
             return self.send_error(403)
         slug, _, leaf = urlsplit(self.path).path.lstrip("/").partition("/")
-        if leaf not in ("fix", "retry", "stop"):
+        if leaf not in ("fix", "retry", "stop", "feedback", "pause", "resume", "sync"):
             return self.send_error(501)
         project = self.projects.get(slug, {}).get("project")
         if not project:
@@ -410,8 +492,9 @@ class Handler(SimpleHTTPRequestHandler):
         if len(lengths) != 1 or not lengths[0].strip().isdigit():
             return self.send_error(400)
         length = int(lengths[0].strip())
-        if length < 1 or length > 4096:
-            return self.send_error(413 if length > 4096 else 400)
+        most = FEEDBACK_BODY if leaf == "feedback" else 4096
+        if length < 1 or length > most:
+            return self.send_error(413 if length > most else 400)
         try:
             body = self.rfile.read(length)
             if len(body) != length:
@@ -422,6 +505,10 @@ class Handler(SimpleHTTPRequestHandler):
         if not isinstance(parsed, dict):
             return self.send_error(400)
         approval = parsed.get("approval")
+        if leaf in ("pause", "resume", "sync"):
+            if approval is not None and not (isinstance(approval, str) and re.fullmatch(r"[0-9a-f]{16}", approval)):
+                return self.send_error(400)
+            return self.send_json(run_sync(project, approval) if leaf == "sync" else run_loop(project, leaf, approval))
         if leaf != "fix":
             job_id, jobs = parsed.get("job"), self.projects[slug]["jobs"]
             if not isinstance(job_id, str) or not re.fullmatch(r"[0-9]+-[a-z0-9-]{1,80}", job_id):
@@ -430,6 +517,8 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_error(400)
             if not (jobs / job_id / "job.json").is_file():
                 return self.send_error(404)
+            if leaf == "feedback":
+                return self.send_json(run_feedback(jobs, project, job_id, approval, parsed.get("text")))
             act = run_retry(project, job_id, approval) if leaf == "retry" else run_stop(jobs, project, job_id, approval)
             return self.send_json(act)
         row = parsed.get("id")
@@ -462,6 +551,8 @@ class Handler(SimpleHTTPRequestHandler):
 
 def main():
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8020
+    if not (READ_ONLY or loopback(BIND)):
+        sys.exit(f"FACTORY_DASHBOARD_BIND={BIND} needs FACTORY_DASHBOARD_READONLY=1: actions are for this machine only")
     Handler.projects = load_projects()
     if not Handler.projects:
         print(f"  no projects: onboard one into {HOME}, or create {CONFIG_PATH} (see projects.example.yaml)")
@@ -470,7 +561,7 @@ def main():
     if test_drive():  # Settings runs `factory check`, which takes seconds: keep it ready for a demo (stand-ins, no real gh)
         threading.Thread(target=keep_ready, daemon=True).start()
     print(f"http://localhost:{port}/")
-    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+    ThreadingHTTPServer((BIND, port), Handler).serve_forever()
 
 
 if __name__ == "__main__":

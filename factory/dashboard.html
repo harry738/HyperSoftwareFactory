@@ -433,15 +433,24 @@ function verdictOf(line) {
   return m ? m[1] : 'invalid'
 }
 
+// RM-079: `job sync` turns a code PASS with an AC FAIL or a missing AC ID into CHANGES in job.json only; the
+// file keeps its PASS line. This round: job.reviews. Any round: the last `acceptance` row in events.jsonl.
+function acVerdict(job, n, r, v, events) {
+  if (r !== 'code' || v !== 'PASS') return v
+  if (n === job.round && job.reviews?.code === 'CHANGES') return 'CHANGES'
+  const row = events.filter((e) => e?.type === 'acceptance' && e.job === job.id && e.round === n && e.reviewer === 'code').pop()
+  return row && (Object.values(row.verdicts || {}).includes('FAIL') || (row.missing || []).length) ? 'CHANGES' : v
+}
+
 // A round's verdicts come from its files: the gate first, then each routed reviewer.
-async function roundVerdicts(job, n) {
+async function roundVerdicts(job, n, events = []) {
   const dir = `${jobsDir()}${job.id}/round-${n}/`
   const key = dir
   if (roundCache.has(key)) return roundCache.get(key)
   const v = { gate: verdictOf(await fetchFirst(dir + 'checks.md')), reviews: {} }
   if (v.gate === 'PASS') {
     await Promise.all(Object.keys(job.agents?.reviewers || {}).map(async (r) => {
-      v.reviews[r] = verdictOf(await fetchFirst(`${dir}review-${r}.md`))
+      v.reviews[r] = acVerdict(job, n, r, verdictOf(await fetchFirst(`${dir}review-${r}.md`)), events)
     }))
   }
   const settled = v.gate === 'FAIL' || (v.gate === 'PASS' && Object.values(v.reviews).every((x) => x === 'PASS' || x === 'CHANGES'))
@@ -559,10 +568,13 @@ async function render() {
   const problems = current.installed ? []
     : [`${current.slug} has no local checkout with factory/ in it: set its path in config/projects.yaml`]
   const cards = new Map(COLUMNS.map((c) => [c, []]))
+  const events = jobs.length ? await fetchText(`${jobsDir()}events.jsonl`).then((t) => t.split('\n').flatMap((l) => {
+    try { return [JSON.parse(l)] } catch { return [] } // a row half-written by a running stage
+  })).catch(() => []) : []
   for (const job of jobs) {
     if (!STAGES.has(job.stage)) { problems.push(`Job ${job.id} has unknown stage "${job.stage}"`); continue }
     const rounds = []
-    for (let n = 1; n <= job.round; n++) rounds.push(roundRow(job, n, await roundVerdicts(job, n)))
+    for (let n = 1; n <= job.round; n++) rounds.push(roundRow(job, n, await roundVerdicts(job, n, events)))
     cards.get(COLUMNS.find((c) => c.stages.includes(job.stage))).push(card(job, rounds))
   }
   // Newest first within a column.
@@ -621,7 +633,14 @@ async function loadJobs(dir) {
     .filter((h) => h.endsWith('/'))
     .map((h) => h.slice(0, -1))
     .sort()
-  return Promise.all(ids.map(async (id) => JSON.parse(await fetchText(`${dir}${id}/job.json`))))
+  // A folder with no job.json is not a job (claims/ from factory/bin/claim.py): skip it, never fail the board.
+  const jobs = await Promise.all(ids.map(async (id) => {
+    try { return JSON.parse(await fetchText(`${dir}${id}/job.json`)) } catch (err) {
+      if (/HTTP 404/.test(err.message)) return null
+      throw err
+    }
+  }))
+  return jobs.filter(Boolean)
 }
 
 // ---- Projects ------------------------------------------------------------
@@ -841,7 +860,7 @@ function markdown(src) {
     i = 1
     // The rest of a KEY: value header block (intake.md, checks.md).
     const extra = []
-    while (i < lines.length && /^[A-Z-]+:\s/.test(lines[i])) extra.push(lines[i++])
+    while (i < lines.length && /^[A-Z0-9_-]+:\s/.test(lines[i])) extra.push(lines[i++])
     if (extra.length) html += `<div class="head">${esc(extra.join('\n'))}</div>`
   }
   if (split.summary !== null) html += `<section class="summary"><h2>Summary</h2>${markdown(split.summary)}</section>`

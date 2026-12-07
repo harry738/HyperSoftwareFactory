@@ -7,6 +7,9 @@
   containers(...)         a project's job container image, hosts, limits and test services, within the central block
   run_limits_problem(...) a project's budget, time or turn limit that is looser than the central one, named
   profile_problem(...)    a project's schedule, tests or merge block that is invalid, named (RM-015)
+  schedule_open(...)      whether a run may start or resume a job now, under the project's schedule windows (RM-015)
+  schema_problem(...)     a config.json schema_version this engine cannot read, named (RM-108)
+  file_sha256(path)       the sha256 of a file, or None when it cannot be read (RM-108)
   unattended_merge(...)   whether an approved job may merge without a person: unattended_merge, tightened by merge.mode
   record_policy(...)      record a change to the central or project config.json as a policy revision; the policy id
   rollback_policy(...)    write an old policy revision back to its file, recorded as a new revision
@@ -98,6 +101,7 @@ def mcp_grant(name, entry, record):
 
 
 POLICY_STOP = "pr.rules rule "  # a stopped-checks.json key the PR policy's stop-line owns, then the rule's number
+PR_CI_STATES = ("failing", "pending", "passing", "none")  # what a pr.rules `if: ci` may name; factory/bin/policy reads them
 
 
 def pr_rules_problem(pr):
@@ -134,9 +138,12 @@ def pr_rules_problem(pr):
         if not isinstance(cond, dict):
             return f"pr rule {k}: if: give it as an object"
         for key, value in cond.items():
-            if key not in {"draft", "factory"}:
+            if key not in {"draft", "factory", "ci"}:
                 return f"pr rule {k}: if: unknown key {key}"
-            if not isinstance(value, bool):
+            if key == "ci":
+                if not (isinstance(value, str) and value in PR_CI_STATES):
+                    return f"pr rule {k}: if: ci must be failing, pending, passing or none"
+            elif not isinstance(value, bool):
                 return f"pr rule {k}: if: {key} must be true or false"
     return None
 
@@ -157,9 +164,26 @@ def risk_tiers_problem(tiers):
     return None
 
 
+def mutation_problem(mutation):
+    """Why the `mutation` block of config.json is invalid, or None when it is valid (a missing block is: off). It
+    holds `command`, an argv list, and `min_score`, a number from 0 to 100 (RM-090). The gate fails closed on an
+    invalid block, so a typo cannot switch the check off."""
+    if mutation is None:
+        return None
+    if not isinstance(mutation, dict) or set(mutation) != {"command", "min_score"}:
+        return "mutation: give it as an object with exactly the keys command and min_score"
+    command, score = mutation["command"], mutation["min_score"]
+    if not (isinstance(command, list) and command and all(isinstance(a, str) and a for a in command)):
+        return "mutation: command: give it as a list of non-empty strings"
+    if isinstance(score, bool) or not isinstance(score, (int, float)) or not 0 <= score <= 100:
+        return "mutation: min_score: give it as a number from 0 to 100"
+    return None
+
+
 # RM-015 run profiles: the blocks a project's config.json may hold beside `pr`, each key with a check that gives why its
-# value is invalid, or None. Only merge.mode is wired (unattended_merge); the rest are validated and reserved, and each
-# allows only what the engine already does, so a profile can tighten a control and never loosen one.
+# value is invalid, or None. merge.mode (unattended_merge) and schedule.windows (schedule_open) are wired; the rest are
+# validated and reserved, and each allows only what the engine already does, so a profile can tighten a control and
+# never loosen one.
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 CLOCK = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]")
 
@@ -202,7 +226,16 @@ PROFILE = {
     "tests": {"profile": _one_of("full"), "flaky": _one_of("rerun-once-record-both")},
     "merge": {"mode": _merge_mode, "ceiling": _one_of("LOW", "MEDIUM", "HIGH"), "daily_cap": _whole(0, 100)},
 }
-PR_RESERVED = {"draft": _one_of(True), "one_job_one_pr": _one_of(True), "max_open": _whole(1, 100)}  # beside pr.rules
+def _label_names(v):  # RM-082 pr.route_labels: exact label names, so nothing but a listed label is copied
+    if isinstance(v, list) and len(set(map(str, v))) == len(v) and all(
+            isinstance(n, str) and n and n == n.strip() and "," not in n for n in v):
+        return None
+    return "give it as a list of distinct label names, without commas or edge spaces"
+
+
+# Beside pr.rules. Only route_labels is read (factory/bin/job, RM-082); the rest are validated and reserved.
+PR_RESERVED = {"draft": _one_of(True), "one_job_one_pr": _one_of(True), "max_open": _whole(1, 100),
+               "route_labels": _label_names}
 
 
 def profile_problem(project):
@@ -220,6 +253,48 @@ def profile_problem(project):
             if key in value and (why := check(value[key])):
                 return f"{block}.{key}" + ("" if why.startswith("[") else ": ") + why
     return None
+
+
+def schedule_open(config):
+    """Whether a run may start or resume a job now: always without a schedule block, otherwise only inside one of its
+    windows, by the host's local clock (no DST shift), from start up to but not at end. A block with no windows, an
+    invalid profile or an unreadable FACTORY_NOW is outside every window. FACTORY_NOW ("sat 23:15", or "@file" holding
+    it) stands in for the clock in tests. run asks this before each job and each stage, so a run stops cleanly at
+    window end, jobs left in their stages."""
+    if "schedule" not in config:
+        return True
+    if profile_problem(config):
+        return False
+    fake = os.environ.get("FACTORY_NOW")
+    if fake and fake.startswith("@"):  # tests: a file holding the fake clock, read at each check
+        try:
+            fake = Path(fake[1:]).read_text(encoding="utf-8").strip()
+        except OSError:
+            return False
+    if fake is None:
+        now = datetime.now()
+        day, clock = WEEKDAYS[now.weekday()], now.strftime("%H:%M")
+    else:
+        day, _, clock = fake.partition(" ")
+        if day not in WEEKDAYS or not CLOCK.fullmatch(clock):
+            return False
+
+    def minute(d, hm):  # minutes since Monday 00:00
+        return WEEKDAYS.index(d) * 1440 + int(hm[:2]) * 60 + int(hm[3:])
+
+    t = minute(day, clock)
+    for w in config["schedule"].get("windows", []):
+        s, e = minute(w["start_day"], w["start"]), minute(w["end_day"], w["end"])
+        if (s <= t < e) if s < e else (t >= s or t < e):  # a window past sun 23:59 wraps into the week
+            return True
+    return False
+
+
+def holdouts_on(config):
+    """RM-070: whether the project's unseen holdout checks are on. Any value but a missing key, null or false turns
+    them on, so a typo tightens. run and gate both ask this."""
+    v = config.get("holdouts")
+    return v is not None and v is not False  # identity, not ==: 0 == False would turn them off
 
 
 def unattended_merge(config):
@@ -310,7 +385,9 @@ LOGIN_ROUTE = {
     "NODE_USE_ENV_PROXY": "1",
     "NODE_TLS_REJECT_UNAUTHORIZED": "1",
 }
-ENGINE_RECORDS = {"job.json", "usage.jsonl", "isolation.md", "evidence-bundle.json"}  # never copied into a stage's inputs
+# never copied into a stage's inputs; holdouts.sh and its holdouts/ logs (RM-070) so no builder or reviewer ever
+# sees the holdout checks or their output
+ENGINE_RECORDS = {"job.json", "usage.jsonl", "isolation.md", "evidence-bundle.json", "holdouts.sh", "holdouts"}
 OUTPUT_LIMIT = 1_000_000  # bytes: a larger file in a stage's output folder is not copied in
 
 
@@ -520,14 +597,66 @@ def run_limits_problem(central, project):
     return None
 
 
+# RM-108: the config.json schema this engine reads. A newer or unknown schema_version is refused (fail closed); a
+# missing one is read as 1, the schema of homes made before the field, and `factory check` reports it.
+CONFIG_SCHEMA = 1
+
+
+def schema_problem(config, which=""):
+    """Why a config.json's schema_version is not one this engine reads, naming it (which: "central " for the
+    central file), or None. A missing schema_version is read as 1."""
+    if "schema_version" not in config:
+        return None
+    v = config["schema_version"]
+    if not isinstance(v, int) or isinstance(v, bool):
+        return f"{which}schema_version: give it as a whole number; this engine reads {CONFIG_SCHEMA}"
+    if v != CONFIG_SCHEMA:
+        return (f"{which}schema_version: {v} is not a schema this engine reads (it reads {CONFIG_SCHEMA}); "
+                "update HSF or fix the file")
+    return None
+
+
+def file_sha256(path):
+    """The sha256 of the file at path, or None when it cannot be read."""
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
 def containers_problem(home, project, central=None):
-    """Why a project's config.json is outside a central limit in <home>/config.json, a container limit or a run
-    limit (run_limits_problem), or has an invalid run profile (profile_problem), or None."""
+    """Why a project's or the central config.json has a schema_version this engine cannot read (schema_problem), or
+    the project's is outside a central limit in <home>/config.json, a container limit or a run limit
+    (run_limits_problem), or has an invalid run profile (profile_problem), or None."""
     try:
         central = central_config(home) if central is None else central
-        return containers(central, project)[1] or run_limits_problem(central, project) or profile_problem(project)
+        return (schema_problem(central, "central ") or schema_problem(project) or containers(central, project)[1]
+                or run_limits_problem(central, project) or profile_problem(project))
     except ValueError as e:
         return str(e)
+
+
+_hsf = None
+FOOTER = re.compile(r"\s*^HSF \S+ · policy \S+\s*\Z", re.M)  # the last line footer() adds
+
+
+def hsf():
+    """The build identity (factory/bin/version.py, RM-108), worked out once per process: the "hsf" field on every
+    row HSF writes. A VERSION that is not SemVer raises ValueError: nothing is stamped with a wrong version."""
+    global _hsf
+    if _hsf is None:
+        import version  # here, not at the top: a copy of proc.py loaded on its own still imports
+        _hsf = version.identity()
+    return _hsf
+
+
+def footer(body, policy):
+    """body with the line every PR body and comment the engine posts ends with: HSF <identity> · policy <id>."""
+    return f"{body.rstrip()}\n\nHSF {hsf()} · policy {policy}"
+
+
+def without_footer(body):
+    return FOOTER.sub("", body)
 
 
 def policy_hash(data):
@@ -553,7 +682,7 @@ def _append_revision(home, file, after, **extra):
     before = last["after"] if last else None
     changed = sorted(k for k in {*(before or {}), *after} if (before or {}).get(k, ...) != after.get(k, ...))
     row = {"rev": len(rows) + 1, "time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "file": file,
-           "hash": digest, "changed": changed, "before": before, "after": after, **extra}
+           "hash": digest, "changed": changed, "before": before, "after": after, "hsf": hsf(), **extra}
     with (Path(home) / POLICY_REVISIONS).open("a", encoding="utf-8") as f:
         f.write(json.dumps(row) + "\n")
     return digest
@@ -575,6 +704,39 @@ def record_policy(home, project, central=None, config=None):
     object."""
     items = (("config.json", central), (f"projects/{project}/config.json", config))
     return ".".join(_revise(home, f, json_object(Path(home) / f) if data is None else data)[:12] for f, data in items)
+
+
+def project_policy(conf):
+    """RM-060: the project's optional <conf>/policy.md (conf is <home>/projects/<project>), plain-language rules the
+    reviewers cite, as (bytes, sha256), or None when there is none. It lives beside config.json, outside the repo,
+    so the branch under review cannot change it. Raises ValueError for a policy.md that is a link or not a file:
+    a rule file the engine cannot read whole stops the review instead of being skipped."""
+    path = Path(conf) / "policy.md"
+    if not path.exists() and not path.is_symlink():
+        return None
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"{path} is a link or not a regular file")
+    data = path.read_bytes()
+    return data, hashlib.sha256(data).hexdigest()
+
+
+def round_policy(conf, rd):
+    """The policy.md the reviewers of round folder rd read: copied there once, so every reviewer in the round reads
+    the same bytes. Returns the project file's sha256, or None when the project has none, and then removes any copy
+    (a page reviewer's node can write one). Raises ValueError as above, and for a copy that is a link, not a file,
+    or differs from the project's file (edited by a reviewer, or the rules changed mid-round): never trusted."""
+    copy, found = Path(rd) / "policy.md", project_policy(conf)
+    if copy.is_symlink() or (copy.exists() and not copy.is_file()):
+        raise ValueError(f"{copy} is a link or not a regular file")
+    if not found:
+        copy.unlink(missing_ok=True)
+        return None
+    if not copy.exists():
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        copy.write_bytes(found[0])
+    elif hashlib.sha256(copy.read_bytes()).hexdigest() != found[1]:
+        raise ValueError(f"{copy} differs from the project's policy.md")
+    return found[1]
 
 
 def rollback_policy(home, rev):
@@ -680,7 +842,7 @@ def stage_folders(job_folder, role, checks=None):
     shutil.copytree(job_folder, run / "in",
                     ignore=lambda d, names: ENGINE_RECORDS & set(names) if Path(d) == job_folder else ())
     (run / "out").mkdir()
-    for folder in (work / "sessions" / job_id, work / "worktrees" / job_id):
+    for folder in (work / "sessions" / job_id, work / "holdout-sessions" / job_id, work / "worktrees" / job_id):
         folder.mkdir(parents=True, exist_ok=True)
     if role == "builder":  # its own checks command: the project's checks.sh alone, and the job's private cache
         (run / "checks").mkdir()
@@ -936,7 +1098,7 @@ def approved(jobs, action, target, shown, given):
         lock(held)
         with (jobs / "events.jsonl").open("a") as f:
             f.write(json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "approval": action,
-                                "target": target, "hash": given, "ok": ok}) + "\n")
+                                "target": target, "hash": given, "ok": ok, "hsf": hsf()}) + "\n")
     return ok
 
 

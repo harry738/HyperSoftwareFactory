@@ -20,7 +20,9 @@ Usage:
   job pr-feedback <job>          start the next round from a `/factory` PR comment, a changes-requested review or failed CI
   job policy-round <job>         the PR policy's `round`: one more round for a waiting job, the reason on stdin
   job merge-main <job>           a PR that conflicts with the base: start a round that merges it
+  job split <job>                file a NEEDS-SPLIT spec's `## Children` list as issues, blocked_by linked (RM-092)
   job line                       recount the checks that stopped the line and clear the ones that recovered
+  job watch                      RM-062: base CI on each factory merge commit; red opens a revert PR for the operator
   job agents <job> <json>        record the routed agent set (called by factory/bin/route)
   job sync <job>                 refresh reviews, gate and cost from the job's files
   job import <job>               docker mode: take the commits in the job's clone into the engine's clone
@@ -61,6 +63,8 @@ from urllib.parse import quote as url_quote
 from datetime import datetime, timezone
 from pathlib import Path
 
+import acceptance  # RM-010 spec contract, factory/bin/acceptance.py
+import dag  # RM-092 split child lists, factory/bin/dag.py
 import evidence  # the signed evidence bundle, factory/bin/evidence.py
 import proc  # binley: Windows process helpers, factory/bin/proc.py
 
@@ -166,6 +170,7 @@ def load(job_id):
 
 def save(job):
     ci_class = job.pop("ci_class", None)  # why CI failed, logged on the stage change it caused and not kept
+    stamp(job)
     path = job_dir(job["id"]) / "job.json"
     before = json.loads(path.read_text()) if path.exists() else {}
     tmp = path.with_suffix(".tmp")
@@ -173,6 +178,13 @@ def save(job):
     tmp.replace(path)
     if (before.get("stage"), before.get("round")) != (job["stage"], job["round"]):
         log_event(job, before.get("stage"), ci_class)
+
+
+def stamp(job):
+    """RM-108: the build identity each stage and round ran under, in job.json; create records created_by."""
+    run = {"stage": job["stage"], "round": job["round"], "hsf": proc.hsf()}
+    if (job.setdefault("stage_runs", []) or [None])[-1] != run:
+        job["stage_runs"].append(run)
 
 
 _policy = None
@@ -196,7 +208,11 @@ def log_event(job, old, ci_class=None):
            "gate": job.get("gate"), "reviews": job.get("reviews"),
            "pr": job.get("pr"), "decision": first_line(job_dir(job["id"]) / "decision.md"),
            "stopped_in": job.get("stopped_in"), "ci_class": ci_class,
-           "policy_id": current_policy()}  # matches the central and project config snapshot this process decided with
+           "policy_id": current_policy(), "hsf": proc.hsf()}  # matches the central and project config snapshot this process decided with
+    append_event(row)
+
+
+def append_event(row):
     # Two `job` processes (a run, and a person's command) can log at once; append isn't atomic on Windows.
     with (JOBS / "events.lock").open("w") as held:
         proc.lock(held)
@@ -252,7 +268,11 @@ def section(path, heading):
 
 
 def changed_files(job):
-    return git(job, "diff", "--name-only", f"origin/{BASE}...{head(job)}").stdout.split()
+    """Paths the branch changes. --no-renames lists both paths of a rename, as the gate's protected_changes does,
+    so a file moved out of a sensitive or risk tier 2 path still counts. -z: a path with a space, a quote or a
+    non-ASCII byte comes back whole and unquoted."""
+    out = git(job, "diff", "-z", "--no-renames", "--name-only", f"origin/{BASE}...{head(job)}").stdout
+    return [n for n in out.split("\0") if n]
 
 
 def matches(name, patterns):
@@ -276,14 +296,32 @@ def risk_floor(names):
     return "low" if names and all(matches(n, paths.get("low", [])) for n in names) else "medium"
 
 
+def route_labels(job):
+    """The issue's labels that config.json's pr.route_labels names, to copy onto its PR (RM-082); none unless the
+    project lists some. An invalid pr block refuses the move, so a broken config copies nothing."""
+    problem = proc.pr_rules_problem(CONFIG.get("pr"))
+    require(problem is None, f"config.json {problem}")
+    wanted = (CONFIG.get("pr") or {}).get("route_labels", [])
+    if not wanted:
+        return []
+    have = {l["name"] for l in gh_json("issue", "view", str(job["issue"]), "--json", "labels")["labels"]}
+    return [name for name in wanted if name in have]
+
+
 def always_stop(job):
-    """Why this job must go to a person whatever the reviews, the approver or a council say.
-    Checked here, by a script, so no model is asked first and none can be talked out of it."""
+    """Why this job must go to a person whatever the reviews, the approver or a council say: the human-merge
+    label, a sensitive path, or a config.json risk_tiers tier 2 path (RM-013). Checked here, by a script,
+    so no model is asked first and none can be talked out of it."""
     label_name = LABELS.get("human_merge", "human-merge")
     labels = {l["name"] for l in gh_json("issue", "view", str(job["issue"]), "--json", "labels")["labels"]}
     touched = sensitive_changes(job)
+    problem = proc.risk_tiers_problem(CONFIG.get("risk_tiers"))  # an invalid block stops the merge too (fail closed)
+    tier_2 = [] if problem else [n for n in changed_files(job)
+                                 if matches(n, (CONFIG.get("risk_tiers") or {}).get("2", []))]
     return ([f"the issue is labelled `{label_name}`"] if label_name in labels else []) + (
-        ["it changes sensitive paths: " + ", ".join(touched)] if touched else [])
+        ["it changes sensitive paths: " + ", ".join(touched)] if touched else []) + (
+        [f"config.json {problem}"] if problem else []) + (
+        ["it changes risk tier 2 paths: " + ", ".join(tier_2)] if tier_2 else [])
 
 
 def decided_this_round(job):
@@ -359,8 +397,9 @@ def comment(kind, number, body):
     after a failed step doesn't post it twice."""  # binley: the pilot posted intake twice
     body = f"{MARKER}\n{body}"
     posted = gh_json(kind, "view", str(number), "--json", "comments")["comments"]
-    if not any(c["body"].strip() == body.strip() for c in posted):
-        gh(kind, "comment", str(number), "--body", body)
+    # the footer is left out of the match: a re-run under a new build or policy still finds its comment
+    if not any(proc.without_footer(c["body"]).strip() == body.strip() for c in posted):
+        gh(kind, "comment", str(number), "--body", proc.footer(body, current_policy()))
 
 
 def label(kind, number, add=None, remove=None):
@@ -434,6 +473,14 @@ def cost_usd(job):
 # ---- Sync: fields derived from files ---------------------------------------
 
 
+def ac_problems(d, review):
+    """RM-079: why the code review's per-AC verdicts block approval; unreadable files block too."""
+    try:
+        return acceptance.verdict_problems((d / "spec.md").read_text(), review.read_text())
+    except (OSError, UnicodeDecodeError) as e:
+        return f"could not read the spec or the code review: {e}"
+
+
 def sync(job):
     d = job_dir(job["id"])
     intake = d / "intake.md"
@@ -458,6 +505,8 @@ def sync(job):
                 verdict = m.group(1) if m else ("pending" if line is None else "invalid")
                 if verdict in {"PASS", "CHANGES"} and not has_evidence(rd / f"review-{r}.md"):
                     verdict = "no-evidence"  # binley: a review that cites nothing wasn't done
+                if r == "code" and verdict == "PASS" and ac_problems(d, rd / "review-code.md"):
+                    verdict = "CHANGES"  # RM-079: a FAIL or a missing AC verdict never approves
                 job["reviews"][r] = verdict
     job["cost_usd"] = cost_usd(job)
     return job
@@ -555,7 +604,7 @@ def rows(path):
 
 def write_evidence(job):
     """RM-091: evidence-bundle.json in the job folder, a signed hash chain binding the job's head commit to the spec's
-    acceptance criteria, this round's gate and reviews, every usage row and the policy revisions. Returns
+    acceptance criteria, this round's gate and reviews, the code review's per-AC verdicts, every usage row and the policy revisions. Returns
     (digest, commit), or (None, why) when it could not be written: the bundle is evidence, the job does not wait on it."""
     d, rd = job_dir(job["id"]), round_dir(job)
     try:
@@ -564,6 +613,7 @@ def write_evidence(job):
         usage = rows(d / "usage.jsonl")
         logged = [e.get("policy_id") for e in rows(JOBS / "events.jsonl") if e.get("job") == job["id"]]
         ids = dict.fromkeys([*(r.get("policy_id") for r in usage), *logged, current_policy()])
+        spec = (d / "spec.md").read_text() if (d / "spec.md").exists() else ""
         entries = [
             {"kind": "commit", "job": job["id"], "issue": job["issue"], "branch": job["branch"], "pr": job["pr"],
              "round": job["round"], "commit": sha},
@@ -572,6 +622,11 @@ def write_evidence(job):
             *({"kind": "review", "reviewer": r, "verdict": v,
                "commit": header(rd / f"review-{r}.md").get("COMMIT") if (rd / f"review-{r}.md").exists() else None}
               for r, v in (job.get("reviews") or {}).items()),
+            {"kind": "criteria", "map": acceptance.trace(spec, {r: (rd / f"review-{r}.md").read_text()
+                                                                for r in (job.get("reviews") or {})
+                                                                if (rd / f"review-{r}.md").exists()})},
+            acceptance.evidence_entry(*(p.read_text() if p.exists() else None
+                                        for p in (d / "spec.md", rd / "review-code.md"))),
             *({"kind": "usage", "row": r} for r in usage),
             *policy_entries([i for i in ids if i]),
         ]
@@ -642,7 +697,7 @@ def file_follow_ups(job):
             intro = (f"Non-blocking notes from the reviews of #{job['issue']}. Not queued: add the "
                      f"`{LABELS['queue']}` label to have the factory work on it.\n\n")
             job["followup_issue"] = gh("issue", "create", "--title", f"Follow-ups from #{job['issue']}: {job['title']}",
-                                       "--body", intro + body).strip()
+                                       "--body", proc.footer(intro + body, current_policy())).strip()
         job["followup_round"] = job["round"]
     except (Refused, OSError, ValueError) as e:
         print(f"{job['id']}: could not file the follow-up issue: {e}", file=sys.stderr)
@@ -669,7 +724,7 @@ def file_flake_issue():
                 "| Day | Job | Round | Commit | Run |\n|---|---|---|---|---|\n" + history + "\n\n"
                 f"Not queued: add the `{LABELS['queue']}` label to have the factory work on it.")
         url = gh("issue", "create", "--title", f"Flaky checks: checks.sh flaked {len(rows)} times",
-                 "--body", publishable({}, body, 20000)).strip()
+                 "--body", proc.footer(publishable({}, body, 20000), current_policy())).strip()
         FLAKE_ISSUE.write_text(url + "\n")
     except (Refused, OSError, ValueError) as e:
         print(f"could not file the flaky checks issue: {e}", file=sys.stderr)
@@ -881,15 +936,18 @@ def advance(job, stage):
         require(int(git(job, "rev-list", "--count", f"origin/{BASE}..{head(job)}").stdout) > 0,
                 f"{job['branch']} has no commits on top of origin/{BASE}")
         # The factory pushes and opens the PR itself, so no agent needs a GitHub token.
+        copy = route_labels(job) if not job["pr"] else []  # before the push: an invalid pr block stops here
         git(job, "push", "-u", "origin", job["branch"])
         if not job["pr"]:
             find = lambda: gh_json("pr", "list", "--head", job["branch"], "--state", "open", "--json", "number,url")
             prs = find()
             if not prs:
                 gh("pr", "create", "--draft", "--base", BASE, "--head", job["branch"],
-                   "--title", job["title"], "--body", f"Closes #{job['issue']}")
+                   "--title", job["title"], "--body", proc.footer(f"Closes #{job['issue']}", current_policy()))
                 prs = find()
             require(len(prs) == 1, f"expected one open PR from {job['branch']}, found {len(prs)}")
+            for name in copy:  # before job["pr"] is set, so a failed call is tried again on the next try
+                gh("pr", "edit", str(prs[0]["number"]), "--add-label", name)
             job["pr"], job["pr_url"] = prs[0]["number"], prs[0]["url"]
         write_evidence(job)  # the PR was opened or updated: bind its new head commit
 
@@ -999,8 +1057,8 @@ def advance(job, stage):
     if stage == "review":
         start_dev_server(job)
 
-    if stage in TERMINAL:
-        remove_worktree(job)
+    if stage in TERMINAL:  # a merged job's copy is left for factory run's background sweep (factory/bin/cleanup.py)
+        remove_worktree(job, keep_copy=stage == "merged")
 
     job["stage"] = stage
     job["ended"] = now() if stage in TERMINAL | WAITING else None
@@ -1032,24 +1090,27 @@ def trusted_setup(job, setup):
     shutil.rmtree(checkout, ignore_errors=True)
 
 
-def remove_worktree(job):
+def remove_worktree(job, keep_copy=False):
     """Delete a finished job's worktree and branch. binley: safe to repeat, and
     never fails the transition: on Windows a file another process still holds
     can stop the delete half-way, which left git's record gone and the folder
-    there, and every later `job queue` failed on it."""
+    there, and every later `job queue` failed on it. With keep_copy (a merged
+    job) the working copy itself stays, for cleanup.sweep to delete in the
+    background; in local mode its branch, still checked out there, stays until then."""
     path = Path(job["worktree"])
     if not DOCKER:
         proc.stop_port(port(job, 0))  # a server still running there holds files open
     stop_dev_server(job)
-    if not DOCKER:  # a clone is not the engine's worktree: it is only deleted
+    if not DOCKER and not keep_copy:  # a clone is not the engine's worktree: it is only deleted
         run(["git", "worktree", "remove", "--force", str(path)], check=False)
-    proc.remove_tree(path)  # the clone is agent-written: never through a link in it
+    if not keep_copy:
+        proc.remove_tree(path)  # the clone is agent-written: never through a link in it
     run(["git", "worktree", "prune"], check=False)
     run(["git", "branch", "-D", job["branch"]], check=False)
     shutil.rmtree(WORKTREES.parent / "caches" / "jobs" / job["id"], ignore_errors=True)  # docker mode's private cache
     proc.remove_tree(WORKTREES.parent / "runs" / job["id"] / "gate")  # the gate's clean checkout, if a gate was killed
     shutil.rmtree(WORKTREES.parent / "caches" / "gate" / job["id"], ignore_errors=True)
-    if path.exists():
+    if path.exists() and not keep_copy:
         print(f"job: warning: couldn't delete {path}; delete it by hand", file=sys.stderr)
 
 
@@ -1160,6 +1221,7 @@ def cmd_create(number):
         "cost_usd": 0.0, "started": now(), "ended": None,
         "budget_usd": CONFIG.get("job_budget_usd"),  # across every stage; factory/bin/run stops the job at it
         "is_followup": is_followup_issue(issue, jobs),
+        "created_by": proc.hsf(),  # RM-108: the build identity that made the job
     }
     if DOCKER:  # intake reads the code in /work, so its clone is made now, before saving, so a failed clone can retry
         make_worktree(job)  # ponytail: at create's base; a base that moves before the build is met by merge-main
@@ -1335,6 +1397,7 @@ def merge_alone(job):
         return cmd_stop(job, CI_NOT_STARTED.format(pr=job["pr"], id=job["id"]))
     # GitHub may already have deleted the branch on merge.
     run(["git", "push", "origin", "--delete", job["branch"]], check=False)
+    job["watch"] = "pending"  # RM-062: `job watch` reads the base's CI on the merge commit in later runs
     save(advance(sync(job), "merged"))
     print(f"{job['id']}: merged PR #{job['pr']}")
 
@@ -1509,10 +1572,26 @@ def stop_the_line(failed):
 
 RED_BASE = JOBS / "red-base.json"  # the checks failing on the base's newest commit, while its own CI is red
 RED = {"failure", "timed_out", "error"}  # check run conclusions, and commit status states
+PASSED = {"success", "neutral", "skipped"}  # the only outcomes that prove a commit green
 
 
 def red_recorded():
     return json.loads(RED_BASE.read_text()) if RED_BASE.exists() else []
+
+
+def commit_checks(ref):
+    """(name, status, outcome) of every check run and commit status on a branch or commit, or None when GitHub
+    can't say."""
+    # ponytail: reads the first 100 check runs, so a failure past them is missed
+    ref = url_quote(ref, safe="")
+    runs = run([*GH, "api", f"repos/{{owner}}/{{repo}}/commits/{ref}/check-runs?per_page=100"], check=False)
+    statuses = run([*GH, "api", f"repos/{{owner}}/{{repo}}/commits/{ref}/status"], check=False)
+    found, combined = json_or_none(runs.stdout), json_or_none(statuses.stdout)
+    if runs.returncode or statuses.returncode or not isinstance(found, dict) or not isinstance(combined, dict):
+        return None
+    checks = [(r["name"], r.get("status"), r.get("conclusion")) for r in found.get("check_runs", [])]
+    return checks + [(c["context"], "pending" if c.get("state") == "pending" else "completed", c.get("state"))
+                     for c in combined.get("statuses", [])]
 
 
 def base_red():
@@ -1522,17 +1601,10 @@ def base_red():
     red base stays red until every check and status on the newest commit has finished, so a commit whose CI is still
     running, or has not started, is not green."""
     was = red_recorded()
-    # ponytail: reads the first 100 check runs, so a failure past them is missed
-    ref = url_quote(BASE, safe="")
-    runs = run([*GH, "api", f"repos/{{owner}}/{{repo}}/commits/{ref}/check-runs?per_page=100"], check=False)
-    statuses = run([*GH, "api", f"repos/{{owner}}/{{repo}}/commits/{ref}/status"], check=False)
-    found, combined = json_or_none(runs.stdout), json_or_none(statuses.stdout)
-    if runs.returncode or statuses.returncode or not isinstance(found, dict) or not isinstance(combined, dict):
+    checks = commit_checks(BASE)
+    if checks is None:
         print(f"could not read the checks on {BASE}; the line stays as it was", file=sys.stderr)
         return None, None
-    checks = [(r["name"], r.get("status"), r.get("conclusion")) for r in found.get("check_runs", [])]
-    checks += [(c["context"], "pending" if c.get("state") == "pending" else "completed", c.get("state"))
-               for c in combined.get("statuses", [])]
     red = sorted({name for name, _, outcome in checks if outcome in RED})
     if not red and was and (not checks or any(status != "completed" for _, status, _ in checks)):
         return was, None  # not finished, so not green yet
@@ -1574,6 +1646,55 @@ def cmd_line():
         lines += [f"line cleared: {name}" for name in cleared]
     if lines or not unknown:
         print("\n".join(lines) or "line: nothing")
+
+
+def cmd_watch():
+    """RM-062: for each job the factory merged, read the base's CI on its merge commit. Green, once every check has
+    finished with a passing outcome, ends the watch; unreadable, empty, unfinished or cancelled waits for a later run.
+    Red opens a revert PR labelled human-merge, which the factory never merges, and logs a `post-merge-red` row in
+    events.jsonl."""
+    for j in all_jobs():
+        if j.get("watch") != "pending":
+            continue
+        got = json_or_none(run([*GH, "pr", "view", str(j["pr"]), "--json", "mergeCommit"], check=False).stdout)
+        sha = (got.get("mergeCommit") or {}).get("oid") if isinstance(got, dict) else None
+        checks = commit_checks(sha) if sha else None
+        if not checks:
+            continue
+        red = sorted({name for name, _, outcome in checks if outcome in RED})
+        if not red and any(status != "completed" or outcome not in PASSED for _, status, outcome in checks):
+            continue  # unfinished, or cancelled or never run (unproven): a rerun can still decide it
+        j["watch"] = "red" if red else "green"
+        if red:
+            try:
+                j["revert_pr"] = open_revert(j, sha, red)
+                print(f"{j['id']}: {BASE} is red on merge commit {sha[:7]} ({', '.join(red)}); "
+                      f"revert PR {j['revert_pr']} waits for the operator")
+            except Refused as e:  # fail closed: the watch ends red and says so; the operator reverts by hand
+                j["revert_pr"] = None
+                print(f"{j['id']}: {BASE} is red on merge commit {sha[:7]}, and no revert PR was opened: {e}")
+            append_event({"at": now(), "job": j["id"], "issue": j.get("issue"), "pr": j["pr"],
+                          "type": "post-merge-red", "merge_sha": sha, "red": red, "revert_pr": j["revert_pr"],
+                          "policy_id": current_policy(), "hsf": proc.hsf()})
+        save(j)
+
+
+def open_revert(job, sha, red):
+    """Push a branch that reverts `sha` on the base and open its PR for the operator. The PR's URL."""
+    branch, tmp = f"factory/revert-{job['id']}", WORKTREES / f"revert-{job['id']}"
+    run(["git", "fetch", "origin", BASE])
+    run(["git", "worktree", "add", "--force", "--detach", str(tmp), f"origin/{BASE}"])
+    try:
+        # ponytail: a rebase merge's merge commit is its last commit, so only that one is reverted
+        parents = run(["git", "rev-list", "--parents", "-n", "1", sha]).stdout.split()
+        run(["git", "revert", "--no-edit", *(["-m", "1"] if len(parents) > 2 else []), sha], cwd=tmp)
+        run(["git", "push", "origin", f"HEAD:refs/heads/{branch}"], cwd=tmp)
+    finally:
+        run(["git", "worktree", "remove", "--force", str(tmp)], check=False)
+    body = (f"{MARKER}\n{BASE} CI failed on {sha}, the merge commit of #{job['pr']}: {', '.join(red)}.\n\n"
+            "This reverts it. The factory never merges this PR; the operator decides.")
+    return gh("pr", "create", "--base", BASE, "--head", branch, "--title", f"Revert #{job['pr']}: {BASE} CI is red",
+              "--body", proc.footer(body, current_policy()), "--label", LABELS["human_merge"]).strip()
 
 
 def json_or_none(text):
@@ -1645,6 +1766,9 @@ def cmd_feedback(job, text, who=None, keep_budget=False):
     if job.get("stopped_in") in {"intake", "spec"}:
         die(f"{job['id']} was stopped before it was built; use `job retry`")
     d = job_dir(job["id"])
+    # RM-070: run refuses to write holdouts.sh after round 1, so a new round without one could only stop again
+    if proc.holdouts_on(CONFIG) and not (d / "holdouts.sh").exists():
+        die(f"{job['id']} has no holdouts.sh and holdouts are on; use `job retry` to run the holdout stage again")
     k = len(list(d.glob("feedback-*.md"))) + 1
     (d / f"feedback-{k}.md").write_text(f"# Feedback {k}\n\nFrom {who or '@' + operator()} after the job stopped for a person.\n\n{text.strip()}\n")
     limit = job["round_limit"]
@@ -1676,7 +1800,9 @@ def cmd_stop(job, why):
 
 def cmd_retry(job, given=None):
     """Put a job that a limit stopped back in the stage it stopped in, with a fresh budget. The operator first
-    sees what would be retried, then approves exactly that: if the job moved in between, the approval is refused."""
+    sees what would be retried, then approves exactly that: if the job moved in between, the approval is refused.
+    A job stopped in spec reads its issue again and goes back to intake, so the issue as it is now is triaged, rated and
+    routed again before a spec writer or builder sees it."""
     if job["stage"] != "needs-human" or not job.get("stopped_in"):
         die(f"{job['id']} wasn't stopped by a limit; give feedback or merge its PR")
     wt = Path(job["worktree"])
@@ -1705,14 +1831,22 @@ def cmd_retry(job, given=None):
              "cost_usd": job.get("cost_usd")}
     said = ", ".join(f"{k} {v}" for k, v in shown.items())
     if given is None:  # a preview, not a failure
-        print(f"{job['id']}: {said}.\nTo put it back in {job['stopped_in']} with a fresh budget, approve exactly this:\n"
+        back = "intake" if job["stopped_in"] == "spec" else job["stopped_in"]
+        print(f"{job['id']}: {said}.\nTo put it back in {back} with a fresh budget, approve exactly this:\n"
               f"  job retry {job['id']} {proc.approval('retry', job['id'], shown)}")
         return
     if not proc.approved(JOBS, "retry", job["id"], shown, given):
         die(f"{job['id']} is not what approval {given} was for (now: {said}); run `job retry {job['id']}` again")
     require_slot(job["id"])
+    back = job.pop("stopped_in")
+    if back == "spec":  # the issue may have changed since intake saw it: intake triages it again, then route runs again
+        write_issue_md(job)
+        d = job_dir(job["id"])
+        if (d / "intake.md").exists():
+            (d / "intake.md").rename(d / f"intake-{len(list(d.glob('intake-*.md'))) + 1}.md")
+        back, job["intake"], job["agents"] = "intake", None, None
     label("issue", job["issue"], remove=LABELS["needs_human"])
-    job["stage"], job["ended"] = job.pop("stopped_in"), None
+    job["stage"], job["ended"] = back, None
     if CONFIG.get("job_budget_usd"):
         job["budget_usd"] = round(cost_usd(job) + CONFIG["job_budget_usd"], 2)
     save(job)
@@ -1871,6 +2005,30 @@ def refuse_bundle(job, e):
     sys.exit(1)
 
 
+def cmd_split(job):
+    """RM-092: file a NEEDS-SPLIT spec's child list as issues with blocked_by links, not queued."""
+    spec = job_dir(job["id"]) / "spec.md"
+    require(job["stage"] == "spec" and (first_line(spec) or "") == "STATUS: NEEDS-SPLIT",
+            f"{job['id']} has no NEEDS-SPLIT spec")
+    try:
+        children = dag.parse(spec.read_text())
+    except ValueError as e:
+        die(f"the child list is not valid json: {e}")
+    require(children is not None, "spec.md has no ## Children json block")
+    why = dag.problems(children)
+    require(not why, f"the child list was refused: {why}")
+    for c in children:  # agent text, made fit to post
+        c["title"], c["body"] = publishable(job, c["title"], 200), publishable(job, c["body"], 20000)
+    job.setdefault("children", {})
+    try:
+        dag.file(children, job["issue"], gh, job["children"])
+    except ValueError as e:
+        die(f"the child list was refused: {e}")
+    finally:
+        save(job)  # what was filed stays recorded, so a retry files only the rest
+    print(f"{job['id']}: filed " + " ".join(f"#{v['issue']} ({k})" for k, v in job["children"].items()))
+
+
 def main(argv):
     if not argv or argv[0] in {"-h", "--help"}:
         print(__doc__.strip())
@@ -1901,8 +2059,12 @@ def main(argv):
             cmd_retry(resolve(args[0]), *args[1:])
         elif cmd == "merge-main" and len(args) == 1:
             cmd_merge_main(resolve(args[0]))
+        elif cmd == "split" and len(args) == 1:
+            cmd_split(resolve(args[0]))
         elif cmd == "line" and not args:
             cmd_line()
+        elif cmd == "watch" and not args:
+            cmd_watch()
         elif cmd == "policy-round" and len(args) == 1:
             cmd_policy_round(resolve(args[0]), sys.stdin.read())
         elif cmd == "pr-feedback" and len(args) == 1:

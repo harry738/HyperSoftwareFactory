@@ -270,6 +270,8 @@ print(json.dumps(init), flush=True)
 time.sleep(float(os.environ.get("FAKE_PACE") or 0))  # factory test-drive --pace: time for a dashboard to show the stage
 if os.environ.get("FAKE_INIT_WAIT") == agent:  # time for run to stop it at init, as a real CLI waits on the model
     time.sleep(3)
+if os.environ.get("FAKE_CLOSE_AFTER") == agent:  # the schedule window closes while this stage runs
+    Path(os.environ["FACTORY_NOW"][1:]).write_text("mon 05:00")
 if os.environ.get("FAKE_FAIL") == agent:
     if os.environ.get("FAKE_RAW"):  # a line of output as it came, before the CLI's result
         print(os.environ["FAKE_RAW"], flush=True)
@@ -313,6 +315,8 @@ elif agent == "spec-writer" and os.environ.get("FAKE_SPEC"):
 elif agent == "spec-writer":  # FAKE_SPEC_FIXED: what it writes when sent back
     criteria = ("--resume" in a and os.environ.get("FAKE_SPEC_FIXED")) or os.environ.get("FAKE_SPEC_AC") or "1. AC-1: feature.txt exists"
     (folder / "spec.md").write_text("# %s\n\n## Acceptance criteria\n" % job["title"] + criteria + "\n\n## Out of scope\nNothing.\n")
+elif agent == "holdout" and os.environ.get("FAKE_SILENT") != agent:  # RM-070: written from spec.md only
+    (folder / "holdouts.sh").write_text("test -f feature.txt && echo AC-1 held\n")
 elif agent == "builder":
     skip = os.environ.get("FAKE_GATE_FAIL", "") and job["round"] == 1  # round 1 commits without the file checks.sh tests
     (worktree / ("draft.txt" if skip else "feature.txt")).write_text("issue %d round %d\n" % (job["issue"], job["round"]))
@@ -394,7 +398,7 @@ def config(**changes):
 
 
 def label(n, *more):
-    gh_state(lambda s: s["issues"][n - 1].update(labels=["factory", *more]))
+    gh_state(lambda s: next(i for i in s["issues"] if i["number"] == n).update(labels=["factory", *more]))
 
 
 def stages_run(n):
@@ -426,7 +430,7 @@ def set_up():
     (TMP / "fake_gh.py").write_text(FAKE_GH)
     (TMP / "fake_claude.py").write_text(FAKE_CLAUDE)
     issues = [{"number": n, "title": f"Add feature {n}", "body": "Please add feature.txt", "labels": [],
-               "state": "OPEN", "comments": []} for n in range(1, 100)]
+               "state": "OPEN", "comments": []} for n in [*range(1, 100), *range(670, 675)]]  # 670-674: RM-010
     (TMP / "gh-state.json").write_text(json.dumps({"issues": issues, "prs": []}))
     label(1)  # the other issues join the queue one test at a time
     git("init", "-q", "--bare", "-b", "main", str(TMP / "origin.git"))
@@ -468,7 +472,7 @@ def test_run_takes_an_issue_to_a_pr_waiting_for_the_operator():
     assert j["cost_usd"] == 0.05, j["cost_usd"]  # five headless stages, from usage.jsonl
     state = gh_state()
     pr, issue = state["prs"][0], state["issues"][0]
-    assert pr["isDraft"] is False and pr["body"] == "Closes #1", pr
+    assert pr["isDraft"] is False and re.fullmatch(r"Closes #1\n\nHSF \S+ · policy [0-9a-f.]+", pr["body"]), pr
     assert "approved, waiting for you to merge" in pr["comments"][-1]["body"], pr["comments"]
     evidence = pr["comments"][-2]["body"]
     assert "round 1 evidence" in evidence and "feature.txt:1: read it" in evidence and "checks: PASS" in evidence, evidence
@@ -501,6 +505,8 @@ def test_the_pr_carries_the_digest_of_a_signed_evidence_bundle():
     assert kinds[:4] == ["commit", "spec", "gate", "review"] and "usage" in kinds and kinds[-1] == "policy", kinds
     assert entries[2]["result"] == "PASS" and entries[2]["commit"] == head, entries[2]
     assert entries[3]["reviewer"] == "code" and entries[3]["verdict"] == "PASS", entries[3]
+    ac = [e for e in entries if e["kind"] == "acceptance"]  # RM-091 slice 2: the code review's per-AC verdicts
+    assert len(ac) == 1 and ac[0]["verdicts"] and set(ac[0]["verdicts"].values()) == {"PASS"} and not ac[0]["problems"], ac
     usage = [e["row"] for e in entries if e["kind"] == "usage"]
     assert len(usage) == 4 and all("class" in r and r["policy_id"] for r in usage), usage  # the stages before the approver
     assert all(e["revisions"] for e in entries if e["kind"] == "policy"), entries[-1]
@@ -1097,14 +1103,15 @@ def test_the_pr_policy_reports_a_rule_for_every_open_pr():
 
 
 def test_an_invalid_pr_policy_refuses_the_run():
-    label(20)
+    label(56)
     jobs = {f: f.read_bytes() for f in JOBS.glob("*/job.json")}
     before = len(calls())
     config(pr={"rules": [{"then": "merge", "why": "it passed"}]})
     try:
         res = factory("run", "demo")
         assert res.returncode != 0 and "pr rule 1: then: merge is not built yet" in res.stdout, res.stdout + res.stderr
-        assert not list(JOBS.glob("020-*")) and len(calls()) == before, "the run must not start"
+        made = [f for f in JOBS.glob("*/job.json") if json.loads(f.read_text())["issue"] == 56]
+        assert not made and len(calls()) == before, "the run must not start"
         assert {f: f.read_bytes() for f in JOBS.glob("*/job.json")} == jobs, "no job changes"
         out = factory("onboard", (TMP / "origin.git").as_posix(), "--name", "demo").stdout
         assert "NO   PR policy: pr rule 1: then: merge is not built yet" in out, out
@@ -1120,8 +1127,8 @@ def test_an_invalid_pr_policy_refuses_the_run():
             assert res.returncode == 2 and message in res.stdout + res.stderr, (pr, res.stdout + res.stderr)
     finally:
         config(pr={"rules": []})
-        gh_state(lambda s: s["issues"][19].update(labels=[]))
-    assert config()["pr"] == {"rules": []} and gh_state()["issues"][19]["labels"] == []
+        gh_state(lambda s: s["issues"][55].update(labels=[]))
+    assert config()["pr"] == {"rules": []} and gh_state()["issues"][55]["labels"] == []
 
 
 def test_the_pr_policy_reruns_rounds_and_stops_only_trusted_job_prs():
@@ -1492,6 +1499,33 @@ def test_the_tenth_feedback_is_the_newest():
     prompt = builder["args"][builder["args"].index("-p") + 1]
     assert "read feedback-10.md" in prompt, prompt
     assert job_for_issue(80)["round"] == j["round"] + 1, job_for_issue(80)
+
+
+def test_ci_pins_reach_only_the_spec_writer_and_builder():
+    # RM-080: nothing pinned so far, so no earlier prompt names pins; then origin pins node for issue 25's job.
+    assert calls() and not any("CI runtime pins" in c["args"][c["args"].index("-p") + 1] for c in calls())
+    seed = TMP / "seed"
+    git("fetch", "-q", "origin", "main", cwd=seed)
+    git("reset", "-q", "--hard", "FETCH_HEAD", cwd=seed)
+    (seed / ".nvmrc").write_text("20.11.1\n")
+    git("add", "-A", cwd=seed)
+    git("commit", "-q", "-m", "pin node", cwd=seed)
+    git("push", "-q", "origin", "HEAD:main", cwd=seed)
+    try:
+        label(25)
+        res = factory("run", "demo")
+        assert res.returncode == 0, res.stdout + res.stderr
+        told = {c["agent"]: c["args"][c["args"].index("-p") + 1] for c in calls()
+                if "Issue: #25." in c["args"][c["args"].index("-p") + 1]}
+        assert {"intake", "spec-writer", "builder", "approver"} <= told.keys(), told.keys()
+        assert any(agent.startswith("reviewer-") for agent in told), told.keys()
+        for agent, prompt in told.items():
+            assert ("CI runtime pins: node 20.11.1 (.nvmrc)." in prompt) == (agent in ("spec-writer", "builder")), (agent, prompt)
+    finally:
+        git("rm", "-q", ".nvmrc", cwd=seed)
+        git("commit", "-q", "-m", "unpin node", cwd=seed)
+        git("pull", "-q", "--no-rebase", "--no-edit", "origin", "main", cwd=seed)
+        git("push", "-q", "origin", "HEAD:main", cwd=seed)
 
 
 def test_readiness_counts_tracked_python_tests():
@@ -2792,10 +2826,37 @@ def test_a_spec_that_drops_a_criterion_is_sent_back_once_and_reviewers_answer_pe
     again = [c["args"] for c in calls() if c["agent"] == "spec-writer"][-1]
     assert again[again.index("--resume") + 1] == "s-spec-writer" and "AC-2" in again[again.index("-p") + 1], again
     j = job_for_issue(46)
-    assert j["stage"] == "needs-human" and "stopped_in" not in j, j
+    # RM-079: the stand-in review answers only AC-1, so its PASS counts as CHANGES every round
+    assert j["stage"] == "needs-human" and "stopped_in" not in j and j["reviews"] == {"code": "CHANGES"}, j
+    assert stages_run(46)[4:] == ["reviewer-code", "builder", "reviewer-code", "builder", "reviewer-code"], stages_run(46)
     rows = [e for e in events(46) if e.get("type") == "acceptance"]
     assert [(r["reviewer"], r["round"], r["verdicts"], r["missing"]) for r in rows] == \
-        [("code", 1, {"AC-1": "PASS"}, ["AC-2", "AC-3"])], rows
+        [("code", n, {"AC-1": "PASS"}, ["AC-2", "AC-3"]) for n in (1, 2, 3)], rows
+    told = [c["args"] for c in calls() if c["agent"] == "builder"][-1]
+    assert "acceptance verdicts block approval" in told[told.index("-p") + 1], told
+
+
+def test_a_said_narrowing_stops_before_the_build_and_retry_reads_the_changed_issue():
+    issue = lambda s: next(i for i in s["issues"] if i["number"] == 670)
+    gh_state(lambda s: issue(s).update(body=ACCEPTANCE_ISSUE))
+    label(670)
+    res = factory("run", "demo", FAKE_SPEC_AC="1. AC-1: feature.txt exists\n2. AC-2: It holds the issue number.\n\n"
+                                              "## Notes\nNARROWED: AC-2: the round is not known when it is written")
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(670)
+    assert j["stage"] == "needs-human" and j["stopped_in"] == "spec", j
+    assert "builder" not in stages_run(670), stages_run(670)
+    said = issue(gh_state())["comments"][-1]
+    assert "narrows" in said and "and the round" in said and "the round is not known" in said, said
+    # the operator accepts it in the issue; retry writes the spec from the changed issue, not the old issue.md
+    gh_state(lambda s: issue(s).update(body=ACCEPTANCE_ISSUE.replace(",\r\n  and the round.", ".")))
+    retry(j["id"])
+    assert job_for_issue(670)["stage"] == "intake" and (JOBS / j["id"] / "intake-1.md").exists(), job_for_issue(670)
+    res = factory("run", "demo", FAKE_SPEC_AC="1. AC-1: feature.txt exists\n2. AC-2: It holds the issue number.")
+    assert res.returncode == 0, res.stdout + res.stderr
+    ran = stages_run(670)  # intake triaged the changed issue again before a spec writer or builder saw it
+    assert ran.count("intake") == 2 and ran.index("intake", 1) < ran.index("builder"), ran
+    assert "spec contract refused" not in res.stdout, res.stdout
 
 
 def test_a_spec_that_still_drops_a_criterion_goes_to_a_person():
@@ -2808,6 +2869,47 @@ def test_a_spec_that_still_drops_a_criterion_goes_to_a_person():
     assert stages_run(47) == ["intake", "spec-writer", "spec-writer"], stages_run(47)
     said = gh_state()["issues"][46]["comments"][-1]
     assert "drops acceptance criteria" in said and "and the round" in said, said
+
+def test_a_closed_schedule_window_stops_the_run_before_the_next_stage():  # RM-015
+    config(schedule={"windows": [{"start_day": "fri", "start": "22:00", "end_day": "mon", "end": "05:00"}]})
+    clock = TMP / "clock.txt"
+    clock.write_text("mon 04:59")
+    label(41)
+    try:
+        res = factory("run", "demo", FACTORY_NOW=f"@{clock}", FAKE_CLOSE_AFTER="intake")
+        assert res.returncode == 0 and "schedule:" in res.stdout, res.stdout + res.stderr
+        assert job_for_issue(41)["stage"] == "spec" and stages_run(41) == ["intake"], stages_run(41)
+        res = factory("run", "demo", FACTORY_NOW="wed 12:00")  # the resumable job is not advanced either
+        assert res.returncode == 0 and "schedule:" in res.stdout, res.stdout + res.stderr
+        assert job_for_issue(41)["stage"] == "spec" and stages_run(41) == ["intake"], stages_run(41)
+    finally:
+        c = config()
+        c.pop("schedule")
+        (CONF / "config.json").write_text(json.dumps(c))
+    assert factory("run", "demo").returncode == 0 and job_for_issue(41)["stage"] == "needs-human", job_for_issue(41)
+
+
+def holdout_issue(n):  # RM-070: an issue past the 99 that set_up makes, queued
+    gh_state(lambda s: s["issues"].append({"number": n, "title": f"Add feature {n}", "body": "Please add feature.txt",
+                                           "labels": ["factory"], "state": "OPEN", "comments": []}))
+
+
+def test_the_holdout_stage_writes_holdouts_sh_before_the_first_build():
+    config(holdouts=True)
+    try:
+        holdout_issue(1340)
+        assert factory("run", "demo").returncode == 0
+        assert job_for_issue(1340)["stage"] == "needs-human", job_for_issue(1340)
+        assert stages_run(1340)[:4] == ["intake", "spec-writer", "holdout", "builder"], stages_run(1340)
+        assert "AC-1 held" in (JOBS / job_for_issue(1340)["id"] / "holdouts" / "round-1-holdouts.log").read_text()
+        holdout_issue(1341)  # a holdout stage that writes nothing stops the job before any build
+        assert factory("run", "demo", FAKE_SILENT="holdout").returncode == 0
+        j = job_for_issue(1341)
+        assert j["stage"] == "needs-human" and j["stopped_in"] == "build" and "builder" not in stages_run(1341), j
+        said = next(i for i in gh_state()["issues"] if i["number"] == 1341)["comments"][-1]
+        assert "wrote no holdouts.sh" in said, said
+    finally:
+        config(holdouts=False)
 
 if __name__ == "__main__":
     began = time.monotonic()
