@@ -31,8 +31,8 @@ def networks(service):
     return set(found if isinstance(found, list) else found.keys())
 
 
-def test_the_services_are_control_launcher_and_the_three_proxies():
-    assert set(SERVICES) == {"control", "launcher", "egress", "egress-jobs", "egress-model"}, set(SERVICES)
+def test_the_services_are_control_launcher_the_three_proxies_and_the_console():
+    assert set(SERVICES) == {"control", "launcher", "egress", "egress-jobs", "egress-model", "console"}, set(SERVICES)
 
 
 def test_the_launcher_has_no_network():
@@ -139,8 +139,50 @@ def test_the_quota_volume_is_written_by_egress_model_and_read_only_in_control():
     assert "quota" in COMPOSE["volumes"], COMPOSE["volumes"]
     mounts = {name: [v for v in volumes(SERVICES[name]) if v.split(":")[0] == "quota"] for name in SERVICES}
     assert mounts == {"control": ["quota:/run/quota:ro"], "egress-model": ["quota:/run/quota"],
-                      "launcher": [], "egress": [], "egress-jobs": []}, mounts
+                      "launcher": [], "egress": [], "egress-jobs": [], "console": []}, mounts
     assert "egress-model" in SERVICES["control"].get("depends_on", []), "the writer fills the new volume first"
+
+
+def test_the_console_is_opt_in_read_only_and_on_the_hosts_loopback_only():
+    # RM-057: the dashboard beside control, never on 0.0.0.0 of the host, holding no token.
+    console = SERVICES["console"]
+    assert console.get("profiles") == ["console"], "only `--profile console` starts it"
+    assert [p.split(":")[0] for p in console["ports"]] == ["127.0.0.1"], console["ports"]
+    assert environment("console")["FACTORY_DASHBOARD_READONLY"] == "1", environment("console")
+    assert not {"GH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"} & env_names("console"), env_names("console")
+    for v in console["volumes"]:
+        assert (v.get("read_only") is True) if isinstance(v, dict) else v.endswith(":ro"), v
+    homes = [v for v in console["volumes"] if isinstance(v, dict) and v.get("source") == "home"]
+    assert [v["volume"]["subpath"] for v in homes] == ["factory-home"], "never the logins in the rest of home"
+    assert networks("console") == {"console"}, networks("console")
+    assert [s for s in SERVICES if "console" in networks(s)] == ["console"], "no proxy, no control"
+    net = COMPOSE["networks"]["console"]
+    assert net["driver_opts"]["com.docker.network.bridge.enable_ip_masquerade"] == "false", net
+
+
+def test_the_read_only_dashboard_refuses_every_post_and_a_wide_bind_needs_it():
+    import importlib.util, os, subprocess, sys, threading, urllib.error, urllib.request
+    script = Path(__file__).with_name("factory-dashboard.py")
+    env = {**os.environ, "FACTORY_DASHBOARD_BIND": "0.0.0.0"}
+    env.pop("FACTORY_DASHBOARD_READONLY", None)
+    run = subprocess.run([sys.executable, str(script), "0"], env=env, capture_output=True, text=True, timeout=30)
+    assert run.returncode != 0 and "FACTORY_DASHBOARD_READONLY=1" in run.stderr, (run.returncode, run.stderr)
+    spec = importlib.util.spec_from_file_location("dash", script)
+    fd = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fd)
+    fd.READ_ONLY, fd.Handler.projects = True, {"alpha": {"project": "alpha"}}
+    server = fd.ThreadingHTTPServer(("127.0.0.1", 0), fd.Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    host = f"127.0.0.1:{server.server_address[1]}"
+    request = urllib.request.Request(f"http://{host}/alpha/stop", data=b'{"job": "001-x"}', method="POST",
+                                     headers={"Content-Type": "application/json", "Origin": f"http://{host}"})
+    try:
+        urllib.request.urlopen(request, timeout=10)
+        raise AssertionError("a read-only dashboard took a POST")
+    except urllib.error.HTTPError as e:
+        assert e.code == 403, e.code
+    finally:
+        server.shutdown()
 
 
 def test_the_image_installs_requirements_txt_as_root_and_names_no_package_itself():

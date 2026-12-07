@@ -268,6 +268,7 @@ def test_worktree_cleanup_can_be_repeated():  # the trial-1 leftover that blocke
 def test_review_without_evidence_is_refused():  # hardening: no 8-second reviews
     d = TMP / "007-evidence"
     (d / "round-1").mkdir(parents=True)
+    (d / "spec.md").write_text("## Acceptance criteria\n1. AC-1: it works\n")  # RM-079: the code review answers each AC ID
     review = d / "round-1" / "review-code.md"
     review.write_text("VERDICT: PASS\n\n## Summary\n- looks fine\n\n## Findings\nNone.\n")
     j = {"id": "007-evidence", "issue": 7, "stage": "review", "round": 1, "round_limit": 3, "pr": 1,
@@ -280,13 +281,14 @@ def test_review_without_evidence_is_refused():  # hardening: no 8-second reviews
         raise AssertionError("a review with no evidence went to approve")
     except job.Refused as e:
         assert "Evidence" in str(e), e
-    review.write_text("VERDICT: PASS\n\n## Summary\n- fine\n\n## Evidence\n- src/lib/payments.ts:65: new pattern\n\n## Findings\nNone.\n")
+    review.write_text("VERDICT: PASS\n\n## Summary\n- fine\n\n## Evidence\n- src/lib/payments.ts:65: new pattern\n\n## Acceptance\n- AC-1: PASS src/lib/payments.ts:65\n\n## Findings\nNone.\n")
     assert job.advance(job.sync(dict(j)), "approve")["stage"] == "approve"
 
 
 def test_evidence_may_cite_a_path_without_extension():  # the engine's own scripts have no extension
     d = TMP / "029-evidence"
     (d / "round-1").mkdir(parents=True)
+    (d / "spec.md").write_text("## Acceptance criteria\n1. AC-1: it works\n")  # RM-079: the code review answers each AC ID
     review = d / "round-1" / "review-code.md"
     j = {"id": "029-evidence", "issue": 29, "stage": "review", "round": 1, "round_limit": 3, "pr": None,
          "worktree": str(TMP), "intake": None, "gate": None, "agents": {"reviewers": {"code": "haiku"}}, "reviews": {}}
@@ -294,7 +296,7 @@ def test_evidence_may_cite_a_path_without_extension():  # the engine's own scrip
     job.always_stop = lambda j: []
 
     def verdict(evidence):
-        review.write_text(f"VERDICT: PASS\n\n## Summary\n- fine\n\n## Evidence\n- {evidence}\n\n## Findings\nNone.\n")
+        review.write_text(f"VERDICT: PASS\n\n## Summary\n- fine\n\n## Evidence\n- {evidence}\n\n## Acceptance\n- AC-1: PASS\n\n## Findings\nNone.\n")
         return job.sync(dict(j))["reviews"]["code"]
 
     for cited in ("factory/bin/job:848", "./Dockerfile:12", "src/lib/payments.ts:65"):
@@ -310,7 +312,7 @@ def test_sensitive_path_adds_security_review():  # hardening: risk by path, not 
     (d / "round-1" / "checks.md").write_text("GATE: PASS\nCOMMIT: abc123\n\n## Summary\n- ok\n")
 
     def fake_run(cmd, cwd=None, check=True):
-        out = {"rev-parse": "abc123\n", "diff": "README.md\nsrc/lib/payments.ts\n"}.get(cmd[1], "")
+        out = {"rev-parse": "abc123\n", "diff": "README.md\0src/lib/payments.ts\0"}.get(cmd[1], "")
         return subprocess.CompletedProcess(cmd, 0, out, "")
 
     saved = {k: job.CONFIG.get(k) for k in ("sensitive_paths", "sensitive_reviewers")}

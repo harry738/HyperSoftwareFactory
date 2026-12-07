@@ -10,9 +10,13 @@ Each project has a `config.json` in `$FACTORY_HOME/projects/<name>/`. `factory o
 
 ## Keys
 
+### `schema_version`
+
+The schema of this `config.json`, a whole number (`RM-108`). The central `$FACTORY_HOME/config.json` takes it too. This engine reads schema `1`: `factory onboard` and every `factory run` refuse a newer or unknown value, or one that is not a whole number, in either file. A missing key is read as `1`, the schema of homes made before the key, and the `factory check` row `schema-version` reports it until the key is added. Default: `1`. Read by `factory/bin/proc.py` (`schema_problem`).
+
 ### `concurrency`
 
-How many jobs can be running at once. `factory/bin/job` refuses to start a job past it and holds the rest in the frontier. Default: `1`. Read by `factory/bin/job`.
+How many jobs can be running at once. `factory/bin/job` refuses to start a job past it and holds the rest in the frontier. At 2 or more, `factory run` works two claimed jobs at the same time, but only when both issue bodies declare disjoint paths under a `## Paths` heading (one `- path` bullet each); otherwise one at a time (`RM-049`). Default: `1`. Read by `factory/bin/job` and `factory/bin/run`.
 
 ### `max_rounds`
 
@@ -33,6 +37,10 @@ Whether an approved job may merge without a person. It allows that only when it 
 ### `flaky_policy`
 
 What the gate does with a flake: a `checks.sh` run that fails, then passes when the gate runs it once more on the same commit. `"pass"` passes the gate; `"fail"` or any other value fails it. Either way `checks.md` says `FLAKY: yes` and the flake is a row in the project's `flakes.jsonl`. A missing key means `"fail"`. Default: `"fail"`. Read by `factory/bin/gate`. When `flakes.jsonl` reaches 3 flakes, `factory/bin/job` files one issue, without the queue label, naming `checks.sh` and its flake history; `flaky-checks-issue` in the jobs folder records it, so it is never filed twice.
+
+### `holdouts`
+
+Unseen holdout checks (`RM-070`). When on, the `holdout` stage writes `holdouts.sh` into the job folder from `spec.md` alone, before the first build round, and the gate runs it after `checks.sh` passes, in the same checkout; its output goes to the job's `holdouts/round-N-holdouts.log`, outside the round folder, and `checks.md` gives only its exit code. A failing or missing `holdouts.sh` fails the gate. No builder or reviewer stage is given the file or its output, and in docker mode the holdout stage keeps its own session folder. Any value but a missing key, `null` or `false` turns it on. Default: off, and the template leaves it out. Read by `factory/bin/run` and `factory/bin/gate`. Limit: in local mode `holdouts.sh` is a file on the same machine as the builder, so only docker mode keeps it unseen.
 
 ### `job_budget_usd`
 
@@ -92,7 +100,7 @@ Each service is an object with `name`, `image` and optionally `env`:
 
 ### `pr`
 
-The PR policy. Its only key is `rules`: an ordered list, checked for every open PR at the start of each run, where the first rule whose `if` holds wins. A rule has `if` (optional; `draft` and `factory`, each `true` or `false`, where a factory PR is a same-repo PR on a job's branch), `then` and `why`. `then` is one of:
+The PR policy. Its only key is `rules`: an ordered list, checked for every open PR at the start of each run, where the first rule whose `if` holds wins. A rule has `if` (optional; `draft` and `factory`, each `true` or `false`, where a factory PR is a same-repo PR on a job's branch; and `ci`, one of `"failing"`, `"pending"`, `"passing"` or `"none"`), `then` and `why`. `ci` reads the PR's checks: failing when a check run ended `FAILURE`, `TIMED_OUT`, `CANCELLED`, `ACTION_REQUIRED` or `STARTUP_FAILURE` or a commit status is `FAILURE` or `ERROR`; else pending when one has not finished (or is `PENDING` or `EXPECTED`); else passing when there is at least one check; else none. When the checks can't be read, evaluation stops at the first rule naming `ci`: no rule matches that PR (notify, printed as `CI state unreadable`) and later rules are not tried. `then` is one of:
 
 - `notify`: print the rule.
 - `label`: add the rule's `label` when the PR lacks it.
@@ -102,7 +110,9 @@ The PR policy. Its only key is `rules`: an ordered list, checked for every open 
 
 `rerun` and `round` change CI or code, so they act only on a factory PR whose author is the operator or on `trusted_logins`; nobody else is trusted. Every rerun, round, new stop and refusal is a `"type": "pr-policy"` row in `events.jsonl`. `update` and `merge` are not built: a rule naming them is invalid. A PR no rule matches is notified. An invalid block refuses the run and names the rule and the field. A missing block, or one with no `rules`, is an empty list. Default: `{"rules": []}`. Read by `factory/bin/policy` and `factory/bin/factory` (the readiness checklist shows the rule count or the problem).
 
-The block may also hold three [run profile](#run-profiles) keys, validated and reserved: the engine does not read them yet. `pr.draft` may only be `true` (every factory PR is opened as a draft); `pr.one_job_one_pr` may only be `true` (a job opens one PR); `pr.max_open` is a whole number from 1 to 100, the most open factory PRs a project will have once it is wired. Any other value refuses the run, naming `pr.<key>`.
+The block may also hold three [run profile](#run-profiles) keys. `pr.draft` may only be `true` (every factory PR is opened as a draft) and `pr.one_job_one_pr` may only be `true` (a job opens one PR); both are validated and reserved, not read yet. `pr.max_open` is a whole number from 1 to 100, the most open factory PRs a project has: before each new job, `factory/bin/run` counts the open same-repo PRs on a real job's branch (`factory/bin/capacity.py`), and at the limit, or when that count fails, it starts no new job that run, prints `run: <n> open factory PRs, pr.max_open is <m>: no new job` and writes a `"type": "pr-max-open"` row to `events.jsonl`; jobs in flight carry on. Without it nothing is counted. Any other value refuses the run, naming `pr.<key>`.
+
+`pr.route_labels` (`RM-082`) is read: a list of distinct label names, each without commas or edge spaces. When `factory/bin/job` opens a job's PR, it adds each listed label the job's issue carries, for a project whose GitHub merge rule reads PR labels. Default: absent, so no label is copied. An invalid list refuses the run, and the move to the gate, naming `pr.route_labels`.
 
 ### `trusted_logins`
 
@@ -138,7 +148,11 @@ The changed paths that set a job's lowest risk tier. An object with the keys `lo
 
 ### `risk_tiers`
 
-The project's paths by risk tier (`RM-013`): an object with the keys `"1"` (critical), `"2"` and `"3"`, each a list of [path patterns](#path-patterns). A branch that adds, modifies, deletes or renames a tier 1 file fails the gate exactly as a protected path does, so the job goes back to the builder and, in its last round, to a person (needs-human); `checks.md` lists the file under Protected paths. A project can only add tier 1 paths here: that tightens the gate and loosens nothing. Tiers 2 and 3 change nothing yet. An unknown key, or a tier that is not a list of non-empty strings, stops the gate with exit 2, so a typo cannot drop a tier 1 path; the job then stays in the gate stage on every run (not needs-human) until a person fixes the block, as on the gate's other config errors; a missing key means no tier 1 paths. The readiness checklist (`factory check`) has a `risk-tiers` row: `yes` when the block is valid and maps at least one path, `NO` with the problem or with how to map paths otherwise. It has no automatic fix, because which paths are critical is the project's call. Default: `{"1": [], "2": [], "3": []}`. Read by `factory/bin/gate` and `factory/bin/factory` (through `setup.tiers_row`).
+The project's paths by risk tier (`RM-013`): an object with the keys `"1"` (critical), `"2"` and `"3"`, each a list of [path patterns](#path-patterns). A branch that adds, modifies, deletes or renames a tier 1 file fails the gate exactly as a protected path does, so the job goes back to the builder and, in its last round, to a person (needs-human); `checks.md` lists the file under Protected paths. A branch that changes a tier 2 file passes the gate, but it is an always-stop rule, like a sensitive path: `factory/bin/job` sends the job to a person (needs-human) whatever the reviews or the approver say, and it never merges unattended; the stop names the files. A project can only add paths here: that tightens the gate and the merge and loosens nothing. Tier 3 changes nothing yet. An unknown key, or a tier that is not a list of non-empty strings, stops the gate with exit 2, so a typo cannot drop a tier 1 path; the job then stays in the gate stage on every run (not needs-human) until a person fixes the block, as on the gate's other config errors; a missing key means no tier 1 or tier 2 paths. At the approve stage an invalid block is itself an always-stop, so the job goes to a person rather than merge. The readiness checklist (`factory check`) has a `risk-tiers` row: `yes` when the block is valid and maps at least one path, `NO` with the problem or with how to map paths otherwise. It has no automatic fix, because which paths are critical is the project's call. Default: `{"1": [], "2": [], "3": []}`. Read by `factory/bin/gate`, `factory/bin/job` (tier 2) and `factory/bin/factory` (through `setup.tiers_row`).
+
+### `mutation`
+
+An optional mutation check at the gate (`RM-090`, first slice): an object with exactly the keys `command`, an argv list run in the job's working copy, and `min_score`, a number from 0 to 100. Once `checks.sh` passes, the gate runs the command and takes the score from the last line of its output that reads `MUTATION_SCORE: <n>`; it fails when the command exits non-zero, prints no score, or scores below `min_score`. `checks.md` gets a `MUTATION:` line with the score (or `no score`, or `not run` when `checks.sh` failed), and the output goes to `checks-mutation.log`. The command runs under the same time limit, stop file and per-worktree checks lock as `checks.sh`, without the flake retry. The working copy must be clean at the checked commit before and after it runs; otherwise the gate fails with `no score` and names the changed files (it does not revert them), so mutation tools must restore what they rewrite. A missing key means off. An invalid block, or any block in docker mode, which does not run it yet, stops the gate with exit 2. Example: `{"command": ["bash", "-c", "mutmut run >/dev/null; python mutation_score.py"], "min_score": 80}`. Read by `factory/bin/gate`.
 
 ### `ports`
 
@@ -172,14 +186,16 @@ A project's `config.json` may hold `schedule`, `tests` and `merge` blocks beside
 
 | Setting | Allowed | Read by |
 |---|---|---|
-| `schedule.windows` | A list of windows, each an object with exactly `start_day` and `end_day` (`mon` to `sun`) and `start` and `end` (`HH:MM`, 00:00 to 23:59), not starting when it ends: the host clock times between which runs may start | Reserved: nothing reads it yet; `factory loop` still runs on its interval (`RM-014`) |
+| `schedule.windows` | A list of windows, each an object with exactly `start_day` and `end_day` (`mon` to `sun`) and `start` and `end` (`HH:MM`, 00:00 to 23:59), not starting when it ends: the host clock times between which runs may start | `factory/bin/run`, through `proc.schedule_open`, before each job and each stage |
 | `tests.profile` | `"full"`, the only `checks.sh` profile there is | Reserved |
 | `tests.flaky` | `"rerun-once-record-both"`, what the gate already does with a failed check (see `flaky_policy`, which still decides whether a flake passes) | Reserved |
 | `merge.mode` | `"supervised"` or `"unattended"`; `"full_auto"` is refused as not built yet (`RM-058`, `RM-059`) | `factory/bin/job` and `factory/bin/run`, through `proc.unattended_merge` |
 | `merge.ceiling` | `"LOW"`, `"MEDIUM"` or `"HIGH"`: the highest risk tier a job could merge unattended at | Reserved |
 | `merge.daily_cap` | A whole number from 0 to 100: the most unattended merges per day | Reserved |
 
-`merge.mode` is the only wired setting. An approved job merges without a person only when `unattended_merge` is the JSON boolean `true`, the run profile is valid and, if the project has a `merge` block, its `mode` is `"unattended"`. A `merge` block without `mode` counts as `"supervised"`, so adding the block keeps a person merging until `mode` says otherwise; `"unattended"` on its own allows nothing that `unattended_merge` does not. Always-stop rules, `sensitive_paths` and the `human-merge` label still send a job to a person whatever the profile says.
+`schedule.windows`, `merge.mode` and `pr.max_open` (see above) are the wired settings. With a `schedule` block, a run starts or resumes a job only inside a window, by the host's local clock (no DST shift), from `start` up to but not at `end`; a window whose end comes before its start in the week wraps past Sunday. The run asks before each job and each stage, so at window end it stops cleanly with a `schedule:` line and every job stays in its stage for the next window. A block with no windows, or an empty list, never opens. `factory loop` keeps its interval and simply finds nothing to do outside a window. `FACTORY_NOW` (`"sat 23:15"`) (or `"@file"` holding it, read at each check) stands in for the clock in tests.
+
+An approved job merges without a person only when `unattended_merge` is the JSON boolean `true`, the run profile is valid and, if the project has a `merge` block, its `mode` is `"unattended"`. A `merge` block without `mode` counts as `"supervised"`, so adding the block keeps a person merging until `mode` says otherwise; `"unattended"` on its own allows nothing that `unattended_merge` does not. Always-stop rules, `sensitive_paths` and the `human-merge` label still send a job to a person whatever the profile says.
 
 ## Central container limits
 
@@ -218,7 +234,7 @@ The central `config.json` may also cap a project's numeric run limits, at its to
 
 ## Policy revisions
 
-At the start of every run, `factory/bin/run` hashes the central `config.json` and the project's (sha256 of the JSON, whatever its key order or whitespace) and, when either differs from its last recorded revision, appends one row to `$FACTORY_HOME/policy-revisions.jsonl`: `rev`, `time`, `file` (relative to the factory home), `hash`, the `changed` top-level keys, and the content `before` and `after`. It records before the limits check, so a refused policy is on record too. Rows are appended, never rewritten. The policy id, `<central hash>.<project hash>` with 12 characters of each, is written as `policy_id` on every stage's `usage.jsonl` row (from the run's startup snapshot) and on every `events.jsonl` row (from the snapshot `factory/bin/job` loaded for that decision), so a job's evidence shows which policy governed it. The file holds the full content of every config it records, so it is as sensitive as the configs themselves.
+At the start of every run, `factory/bin/run` hashes the central `config.json` and the project's (sha256 of the JSON, whatever its key order or whitespace) and, when either differs from its last recorded revision, appends one row to `$FACTORY_HOME/policy-revisions.jsonl`: `rev`, `time`, `file` (relative to the factory home), `hash`, the `changed` top-level keys, and the content `before` and `after`, and `hsf`, the build identity that recorded it (`RM-108`). It records before the limits check, so a refused policy is on record too. Rows are appended, never rewritten. The policy id, `<central hash>.<project hash>` with 12 characters of each, is written as `policy_id` on every stage's `usage.jsonl` row (from the run's startup snapshot) and on every `events.jsonl` row (from the snapshot `factory/bin/job` loaded for that decision), so a job's evidence shows which policy governed it. Beside it, each of those rows carries `hsf`, the build identity (`<version>+<commit>`, `RM-108`) of the HSF that wrote it. The file holds the full content of every config it records, so it is as sensitive as the configs themselves.
 
 `factory config history` lists the revisions. `factory config rollback <rev>` is the operator's undo: it writes revision `<rev>`'s content back to its file and records that as a new revision with `rollback` set to `<rev>`; a hand edit no run has recorded yet is recorded first. The factory itself only records and refuses: only the operator edits either file.
 

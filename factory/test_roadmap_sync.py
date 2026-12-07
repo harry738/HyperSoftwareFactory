@@ -401,8 +401,10 @@ def test_writes_only_the_status_file():
     changed = {k for k in before.keys() | after.keys() if before.get(k) != after.get(k)}
     assert changed == {str(Path("projects/project-alpha/roadmap.status.json")),
                        str(Path("projects/project-alpha/ROADMAP.md")),
-                       str(Path("projects/project-alpha/roadmap.runs.jsonl"))}, changed
-    assert not any(k.endswith(".lock") for k in after), after.keys()
+                       str(Path("projects/project-alpha/roadmap.runs.jsonl")),
+                       str(Path("projects/project-alpha/roadmap.lock"))}, changed  # empty: held, never written
+    assert [k for k in after if k.endswith(".lock")] == [str(Path("projects/project-alpha/roadmap.lock"))]
+    assert not [k for k in after if k.endswith(".tmp")], after.keys()
 
 
 # 15
@@ -447,7 +449,7 @@ def test_entry_contents():
 # 18: the run log, roadmap.runs.jsonl (slice 4)
 STATUSES = {"planned": 0, "in progress": 0, "blocked": 0, "implemented": 0, "superseded": 0, "verified": 0,
             "released": 0}
-KEYS = ["time", "origin", "outcome", "items", "unmapped", "mismatches", "reason"]
+KEYS = ["time", "origin", "outcome", "items", "unmapped", "mismatches", "reason", "hsf"]
 
 
 def test_a_sync_appends_one_line_with_its_counts():

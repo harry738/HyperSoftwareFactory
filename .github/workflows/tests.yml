@@ -14,6 +14,14 @@ permissions:
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Four parallel shards for the later factory/test_run.py tests. The shard
+# matrices below list 1..4 and the summary jobs require exactly this many
+# name files (plus 1 for the ordered prefix). A skipped or cancelled shard
+# uploads nothing, so the count and coverage checks fail closed.
+env:
+  FACTORY_TEST_SHARDS: "4"
+
 jobs:
   # Classifies a pull request diff. This workflow has no path filter: a
   # workflow that does not run never reports the required checks, so they stay pending.
@@ -88,10 +96,12 @@ jobs:
           #   reference/config.md          factory/test_config_doc.py
           #   config/README.template.md    scripts/factory-onboard.py
           #   .claude/agents/*.md          the engine loads these
+          #   CHANGELOG.md                 factory/test_version.py
+          #   changelog.d/*                factory/test_version.py
           # Brand/ is images, video and a zip. LICENSE text is not executed.
           is_docs() {
             case "$1" in
-              reference/config.md|config/README.template.md|.claude/agents/*)
+              reference/config.md|config/README.template.md|.claude/agents/*|CHANGELOG.md|changelog.d/*)
                 return 1 ;;
               docs/*|reference/*|Brand/*|*.md|LICENSE|*/LICENSE)
                 return 0 ;;
@@ -114,72 +124,310 @@ jobs:
         if: github.event_name != 'pull_request'
         run: echo "Push to main. Both runners run the suite. docs_only stays unset."
 
-  test:
+  # ponytail: the ordered prefix is still the longest single job, while later
+  # tests run across four parallel shards and other test files run beside them.
+  # Limit: a docs-only pull request skips all test jobs and only the required
+  # summary checks run and pass; a failed changes job still runs the full suite.
+  ordered-ubuntu:
+    name: test-run ordered (ubuntu-latest)
     needs: changes
-    # The matrix always runs, so all four test (<os>, <suite>) checks
-    # are created on every pull request. A docs-only diff skips the suite in
-    # the gate step, and the job succeeds.
-    # !cancelled() replaces the default success() check: a failed changes
-    # job still runs this matrix, and a cancelled workflow does not.
-    if: ${{ !cancelled() }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # factory/test_factory.py runs only on Windows; the engine's target is Linux.
-        os: [ubuntu-latest, windows-latest]
-        # factory/test_run.py is most of the time, so it runs beside the other files.
-        suite: [engine, others]
-    runs-on: ${{ matrix.os }}
-    name: test (${{ matrix.os }}, ${{ matrix.suite }})
-    # ponytail: a docs-only pull request skips the suite on both runners and the jobs still succeed. Limit: a path classified as docs is not executed, so reference/config.md, config/README.template.md and .claude/agents/ stay on the code side. A code pull request and every push to main run the full suite. Windows median is about 49 min and Ubuntu about 39, so the timeout stays 90.
-    timeout-minutes: 90
+    if: ${{ !cancelled() && !(github.event_name == 'pull_request' && needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - name: Decide whether to run the suite
-        id: gate
-        shell: bash
-        env:
-          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
-          MATRIX_OS: ${{ matrix.os }}
-        run: |
-          set -euo pipefail
-          if [ "$DOCS_ONLY" = "true" ]; then
-            echo "Docs-only pull request: not running scripts/test.sh."
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "Running scripts/test.sh on ${MATRIX_OS}."
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          fi
       - uses: actions/checkout@v5
-        if: steps.gate.outputs.skip != 'true'
       - uses: actions/setup-python@v6
-        if: steps.gate.outputs.skip != 'true'
         with:
           python-version: "3.x"
           cache: pip
       - name: Install dependencies
-        if: steps.gate.outputs.skip != 'true'
         run: pip install -r requirements.txt
-      - name: Test
-        if: steps.gate.outputs.skip != 'true'
-        run: bash scripts/test.sh ${{ matrix.suite }}
+      - name: Ordered prefix of factory/test_run.py
         shell: bash
+        env:
+          FACTORY_TEST_LIST_OUT: test-run-names.txt
+        run: bash scripts/test.sh engine-ordered
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-run-ordered-ubuntu-latest
+          path: test-run-names.txt
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+  ordered-windows:
+    name: test-run ordered (windows-latest)
+    needs: changes
+    if: ${{ !cancelled() && !(github.event_name == 'pull_request' && needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.x"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Ordered prefix of factory/test_run.py
+        shell: bash
+        env:
+          FACTORY_TEST_LIST_OUT: test-run-names.txt
+        run: bash scripts/test.sh engine-ordered
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-run-ordered-windows-latest
+          path: test-run-names.txt
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+  shard-ubuntu:
+    name: test-run shard (ubuntu-latest, ${{ matrix.shard }}/4)
+    needs: changes
+    if: ${{ !cancelled() && !(github.event_name == 'pull_request' && needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.x"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Parallel shard of factory/test_run.py
+        shell: bash
+        env:
+          FACTORY_TEST_LIST_OUT: test-run-names.txt
+        run: bash scripts/test.sh engine-shard ${{ matrix.shard }}/${{ env.FACTORY_TEST_SHARDS }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-run-shard-ubuntu-latest-${{ matrix.shard }}
+          path: test-run-names.txt
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+  shard-windows:
+    name: test-run shard (windows-latest, ${{ matrix.shard }}/4)
+    needs: changes
+    if: ${{ !cancelled() && !(github.event_name == 'pull_request' && needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.x"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Parallel shard of factory/test_run.py
+        shell: bash
+        env:
+          FACTORY_TEST_LIST_OUT: test-run-names.txt
+        run: bash scripts/test.sh engine-shard ${{ matrix.shard }}/${{ env.FACTORY_TEST_SHARDS }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-run-shard-windows-latest-${{ matrix.shard }}
+          path: test-run-names.txt
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+  other-ubuntu:
+    name: test (ubuntu-latest, others)
+    needs: changes
+    if: ${{ !cancelled() && !(github.event_name == 'pull_request' && needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.x"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Every test file except factory/test_run.py
+        shell: bash
+        run: bash scripts/test.sh others
+
+  other-windows:
+    name: test (windows-latest, others)
+    needs: changes
+    if: ${{ !cancelled() && !(github.event_name == 'pull_request' && needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.x"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Every test file except factory/test_run.py
+        shell: bash
+        run: bash scripts/test.sh others
 
   # Branch protection requires "test (ubuntu-latest)" and "test (windows-latest)".
-  # These keep those names and pass only when every test leg passed. Fail closed:
-  # a failed, cancelled or skipped leg fails them.
-  result:
-    needs: test
+  # Each summary job is strictly fail-closed: on a non-docs PR or push to main,
+  # every OS leg must succeed and the uploaded test-name artifacts must cover
+  # every factory/test_run.py test exactly once. On a docs-only PR, the test
+  # legs are skipped and the summary check passes unless anything failed or
+  # was cancelled.
+  test-ubuntu:
+    name: test (ubuntu-latest)
+    needs: [changes, ordered-ubuntu, shard-ubuntu, other-ubuntu]
     if: ${{ always() }}
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest]
     runs-on: ubuntu-latest
-    name: test (${{ matrix.os }})
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
-      - name: Every test leg passed
-        env:
-          RESULT: ${{ needs.test.result }}
+      - name: Fail if the workflow was cancelled
+        if: ${{ cancelled() }}
+        shell: bash
         run: |
-          echo "test legs: $RESULT"
-          [ "$RESULT" = success ]
+          echo "Workflow run was cancelled." >&2
+          exit 1
+      - name: Require every Ubuntu leg to have passed
+        id: gate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CHANGES: ${{ needs.changes.result }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          ORDERED: ${{ needs.ordered-ubuntu.result }}
+          SHARDS: ${{ needs.shard-ubuntu.result }}
+          OTHER: ${{ needs.other-ubuntu.result }}
+        run: |
+          set -euo pipefail
+          echo "event=$EVENT_NAME changes=$CHANGES docs_only=$DOCS_ONLY ordered=$ORDERED shards=$SHARDS other=$OTHER"
+          if [ "$EVENT_NAME" = pull_request ] && [ "$CHANGES" = success ] && [ "$DOCS_ONLY" = true ]; then
+            for r in "$ORDERED" "$SHARDS" "$OTHER"; do
+              if [ "$r" != skipped ] && [ "$r" != success ]; then
+                echo "docs-only PR had unexpected job result: $r" >&2
+                exit 1
+              fi
+            done
+            echo "Docs-only pull request: suite skipped."
+            echo "skip_coverage=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          test "$ORDERED" = success
+          test "$SHARDS" = success
+          test "$OTHER" = success
+          echo "skip_coverage=false" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v5
+        if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
+      - uses: actions/setup-python@v6
+        if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
+        with:
+          python-version: "3.x"
+      - uses: actions/download-artifact@v4
+        if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
+        with:
+          pattern: test-run-ordered-ubuntu-latest
+          path: got/ordered
+      - uses: actions/download-artifact@v4
+        if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
+        with:
+          pattern: test-run-shard-ubuntu-latest-*
+          path: got/shards
+      - name: The names run are every factory/test_run.py test, once
+        if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d got/ordered
+          test -d got/shards
+          ordered=$(find got/ordered -name test-run-names.txt | wc -l | tr -d '[:space:]')
+          shards=$(find got/shards -name test-run-names.txt | wc -l | tr -d '[:space:]')
+          echo "ordered files=$ordered shard files=$shards"
+          test "$ordered" = 1
+          test "$shards" = "$FACTORY_TEST_SHARDS"
+          mapfile -t files < <(find got -name test-run-names.txt | sort)
+          py=$(command -v python || command -v python3)
+          "$py" factory/test_run.py --check-coverage "${files[@]}"
+
+  test-windows:
+    name: test (windows-latest)
+    needs: [changes, ordered-windows, shard-windows, other-windows]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Fail if the workflow was cancelled
+        if: ${{ cancelled() }}
+        shell: bash
+        run: |
+          echo "Workflow run was cancelled." >&2
+          exit 1
+      - name: Require every Windows leg to have passed
+        id: gate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CHANGES: ${{ needs.changes.result }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          ORDERED: ${{ needs.ordered-windows.result }}
+          SHARDS: ${{ needs.shard-windows.result }}
+          OTHER: ${{ needs.other-windows.result }}
+        run: |
+          set -euo pipefail
+          echo "event=$EVENT_NAME changes=$CHANGES docs_only=$DOCS_ONLY ordered=$ORDERED shards=$SHARDS other=$OTHER"
+          if [ "$EVENT_NAME" = pull_request ] && [ "$CHANGES" = success ] && [ "$DOCS_ONLY" = true ]; then
+            for r in "$ORDERED" "$SHARDS" "$OTHER"; do
+              if [ "$r" != skipped ] && [ "$r" != success ]; then
+                echo "docs-only PR had unexpected job result: $r" >&2
+                exit 1
+              fi
+            done
+            echo "Docs-only pull request: suite skipped."
+            echo "skip_coverage=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          test "$ORDERED" = success
+          test "$SHARDS" = success
+          test "$OTHER" = success
+          echo "skip_coverage=false" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v5
+        if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
+      - uses: actions/setup-python@v6
+        if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
+        with:
+          python-version: "3.x"
+      - uses: actions/download-artifact@v4
+        if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
+        with:
+          pattern: test-run-ordered-windows-latest
+          path: got/ordered
+      - uses: actions/download-artifact@v4
+        if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
+        with:
+          pattern: test-run-shard-windows-latest-*
+          path: got/shards
+      - name: The names run are every factory/test_run.py test, once
+        if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d got/ordered
+          test -d got/shards
+          ordered=$(find got/ordered -name test-run-names.txt | wc -l | tr -d '[:space:]')
+          shards=$(find got/shards -name test-run-names.txt | wc -l | tr -d '[:space:]')
+          echo "ordered files=$ordered shard files=$shards"
+          test "$ordered" = 1
+          test "$shards" = "$FACTORY_TEST_SHARDS"
+          mapfile -t files < <(find got -name test-run-names.txt | sort)
+          py=$(command -v python || command -v python3)
+          "$py" factory/test_run.py --check-coverage "${files[@]}"
