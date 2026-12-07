@@ -69,11 +69,6 @@ esac
 
 for t in "${files[@]}"; do
   [[ $suite == others && $t == factory/test_run.py ]] && continue
-  # factory/test_factory.py covers the Windows patches and exits 1 on any other system.
-  if [[ $t == factory/test_factory.py && ! $(uname -s) =~ ^(MINGW|MSYS|CYGWIN) ]]; then
-    echo "== $t skipped: Windows only"
-    continue
-  fi
   echo "== $t"
   "$py" "$t"
 done

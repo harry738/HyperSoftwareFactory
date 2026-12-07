@@ -5,7 +5,7 @@ Usage: frontier
 
 Adds the `factory` label to every open issue labeled `ready-for-agent` that
 doesn't have it yet and whose blockers (GitHub issue dependencies, blocked_by)
-are all closed. Prints each issue it released. binley: not upstream.
+are all closed. Prints each issue it released.
 """
 
 import json

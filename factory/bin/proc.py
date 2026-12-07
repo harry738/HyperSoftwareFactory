@@ -1,4 +1,4 @@
-"""Process helpers shared by the factory scripts. binley: added for Windows; none of this is upstream.
+"""Process helpers shared by the factory scripts.
 
   setup()                 call first in every script: UTF-8, no git prompts, children die with the script
   layout()                where the project's repo, jobs, worktrees and config are, in the central home
@@ -935,7 +935,7 @@ def remove_tree(path):
     path = Path(path)
     if path.exists() and not WINDOWS:  # no handler that could chmod through a link
         shutil.rmtree(path, ignore_errors=True)
-    elif path.exists():  # binley: a clone's git objects are read-only files, which Windows will not delete as they are
+    elif path.exists():  # Windows: a clone's git objects are read-only files, which Windows will not delete as they are
         def writable(func, name, _):
             link = os.path.islink(name) or getattr(os.path, "isjunction", lambda _: False)(name)
             try:
@@ -976,7 +976,7 @@ def _read_no_links(root, name, limit):
     if any(part in ("", ".", "..") for part in parts):
         return None
     if not (hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd):
-        # binley: Windows has neither; docker mode's control always runs on Linux, so this path is for tests only.
+        # Windows has neither; docker mode's control always runs on Linux, so this path is for tests only.
         src = root / name
         if any((root / "/".join(parts[:i])).is_symlink() for i in range(1, len(parts) + 1)) or not src.is_file():
             return None
@@ -1001,7 +1001,7 @@ def _read_no_links(root, name, limit):
             os.close(fd)
 
 
-def bash():  # binley: outside Git Bash, "bash" on PATH is WSL, which can't read E:/ paths
+def bash():  # Windows: outside Git Bash, "bash" on PATH is WSL, which can't read E:/ paths
     git = shutil.which("git") if WINDOWS else None
     for root in (Path(git).resolve().parents[1:3] if git else ()):
         if (root / "bin" / "bash.exe").exists():

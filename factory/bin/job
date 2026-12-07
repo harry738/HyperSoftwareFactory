@@ -66,7 +66,7 @@ from pathlib import Path
 import acceptance  # RM-010 spec contract, factory/bin/acceptance.py
 import dag  # RM-092 split child lists, factory/bin/dag.py
 import evidence  # the signed evidence bundle, factory/bin/evidence.py
-import proc  # binley: Windows process helpers, factory/bin/proc.py
+import proc  # helpers shared by the factory scripts, factory/bin/proc.py
 
 proc.setup()
 
@@ -164,7 +164,7 @@ def load(job_id):
         die(f"no job {job_id}")
     if job_id not in _locks:
         _locks[job_id] = open(job_dir(job_id) / ".lock", "w")
-        proc.lock(_locks[job_id])  # binley: waits on Windows too
+        proc.lock(_locks[job_id])  # waits on Windows too
     return json.loads(path.read_text())
 
 
@@ -394,7 +394,7 @@ def replied_since_question(issue):
 
 def comment(kind, number, body):
     """Post a factory comment unless the same one is already there, so a re-run
-    after a failed step doesn't post it twice."""  # binley: the pilot posted intake twice
+    after a failed step doesn't post it twice."""  # the pilot posted intake twice
     body = f"{MARKER}\n{body}"
     posted = gh_json(kind, "view", str(number), "--json", "comments")["comments"]
     # the footer is left out of the match: a re-run under a new build or policy still finds its comment
@@ -437,7 +437,7 @@ def cost_usd(job):
     usage = job_dir(job["id"]) / "usage.jsonl"
     if usage.exists():  # factory/bin/run writes one line per headless stage
         return round(sum(json.loads(l).get("cost_usd") or 0 for l in usage.read_text().splitlines() if l.strip()), 2)
-    needle = f"Job folder: {job_dir(job['id']).as_posix()}/"  # binley: prompts use forward slashes
+    needle = f"Job folder: {job_dir(job['id']).as_posix()}/"  # prompts use forward slashes
     prices = CONFIG["prices_usd_per_mtok"]
     total = 0.0
     for path in transcripts_dir().glob("*/subagents/agent-*.jsonl"):
@@ -504,7 +504,7 @@ def sync(job):
                 m = re.fullmatch(r"VERDICT:\s*(PASS|CHANGES|BLOCKED)", line or "")
                 verdict = m.group(1) if m else ("pending" if line is None else "invalid")
                 if verdict in {"PASS", "CHANGES"} and not has_evidence(rd / f"review-{r}.md"):
-                    verdict = "no-evidence"  # binley: a review that cites nothing wasn't done
+                    verdict = "no-evidence"  # a review that cites nothing wasn't done
                 if r == "code" and verdict == "PASS" and ac_problems(d, rd / "review-code.md"):
                     verdict = "CHANGES"  # RM-079: a FAIL or a missing AC verdict never approves
                 job["reviews"][r] = verdict
@@ -833,7 +833,7 @@ EVIDENCE = re.compile(r"[\w./-]+\.\w+:\d+|(?<![\w./:-])(?:[\w.-]*/)+[\w.-]+:\d+"
 
 
 def has_evidence(path):
-    """binley: an `## Evidence` section citing at least one path:line."""
+    """An `## Evidence` section citing at least one path:line."""
     return bool(EVIDENCE.search(section(path, "Evidence") or ""))
 
 
@@ -878,7 +878,7 @@ def advance(job, stage):
         reason = (d / "rejection.md").read_text().split("\n", 1)[1].strip()
         comment("issue", job["issue"], f"### Factory: rejected\n\n{reason}")
         waiting = LABELS["needs_info"] if old == "needs-info" else LABELS["needs_human"]
-        # binley: also ready-for-agent, or frontier labels the issue factory again
+        # also ready-for-agent, or frontier labels the issue factory again
         label("issue", job["issue"], remove=f"{LABELS['queue']},{waiting},{LABELS['ready']}")
         if job["pr"]:
             gh("pr", "close", str(job["pr"]))
@@ -896,7 +896,7 @@ def advance(job, stage):
         if stage == "needs-info":
             label("issue", job["issue"], add=LABELS["needs_info"])
         elif stage == "rejected":
-            label("issue", job["issue"], remove=f"{LABELS['queue']},{LABELS['ready']}")  # binley: see above
+            label("issue", job["issue"], remove=f"{LABELS['queue']},{LABELS['ready']}")  # see above
         else:
             make_worktree(job)
             setup = LAYOUT["setup"]
@@ -973,7 +973,7 @@ def advance(job, stage):
                 job["agents"]["reviewers"].update(CONFIG["routing"][job["risk"]])
                 print(f"{job['id']}: intake rated this {rated}; its changed paths make it {job['risk']}")
             touched = sensitive_changes(job)
-            if touched:  # binley: risk by path, whatever intake rated it
+            if touched:  # risk by path, whatever intake rated it
                 job["agents"]["reviewers"].update(CONFIG["sensitive_reviewers"])
                 print(f"{job['id']}: sensitive paths changed ({', '.join(touched)}): reviewers "
                       + ", ".join(f"{k} {v}" for k, v in job["agents"]["reviewers"].items()))
@@ -993,7 +993,7 @@ def advance(job, stage):
         check_reviews_done(job)
         changes = [r for r, v in job["reviews"].items() if v == "CHANGES"]
         blocked = [r for r, v in job["reviews"].items() if v == "BLOCKED"]
-        if blocked:  # binley: a reviewer that couldn't open the page never passes
+        if blocked:  # a reviewer that couldn't open the page never passes
             require(stage == "needs-human", f"review-{blocked[0]}.md is BLOCKED: go to needs-human")
             escalate(job, "A reviewer could not do its review, so the job stops here:\n\n" + "\n\n".join(
                 f"**{r}**: " + (section(round_dir(job) / f"review-{r}.md", "Blocked") or "(no Blocked section)")
@@ -1052,7 +1052,7 @@ def advance(job, stage):
     if old == "review" and stage != "build":
         file_follow_ups(job)
 
-    if old == "review" or stage in TERMINAL:  # binley: the review dev server ends with the review
+    if old == "review" or stage in TERMINAL:  # the review dev server ends with the review
         stop_dev_server(job)
     if stage == "review":
         start_dev_server(job)
@@ -1091,7 +1091,7 @@ def trusted_setup(job, setup):
 
 
 def remove_worktree(job, keep_copy=False):
-    """Delete a finished job's worktree and branch. binley: safe to repeat, and
+    """Delete a finished job's worktree and branch. Safe to repeat, and
     never fails the transition: on Windows a file another process still holds
     can stop the delete half-way, which left git's record gone and the folder
     there, and every later `job queue` failed on it. With keep_copy (a merged
@@ -1115,7 +1115,7 @@ def remove_worktree(job, keep_copy=False):
 
 
 # ---- Review dev server ------------------------------------------------------
-# binley: Next allows one `next dev` per folder, so the ux and ui reviewers share
+# Next allows one `next dev` per folder, so the ux and ui reviewers share
 # one server, started when the job enters review and stopped when it leaves.
 # The command is config.json `dev_server`, run in the worktree with {port}
 # filled in; leave it out for a project with no pages to review.
@@ -1167,7 +1167,7 @@ def slugify(title):
 
 
 def make_worktree(job):
-    """The job's working copy at origin/<base>: in docker mode its own clone, otherwise a git worktree. binley: a
+    """The job's working copy at origin/<base>: in docker mode its own clone, otherwise a git worktree. A
     re-run may find it made; an empty folder (one a stage's mounts made) counts as not made."""
     run(["git", "fetch", "origin", BASE])
     wt = Path(job["worktree"])
@@ -1215,7 +1215,7 @@ def cmd_create(number):
         "id": job_id, "issue": issue["number"], "title": issue["title"], "issue_url": issue["url"],
         "pr": None, "pr_url": None,
         "branch": f"factory/{job_id}",
-        "worktree": (WORKTREES / job_id).as_posix(),  # binley: forward slashes for bash
+        "worktree": (WORKTREES / job_id).as_posix(),  # forward slashes for bash
         "stage": "intake", "round": 0, "round_limit": CONFIG["max_rounds"],
         "intake": None, "agents": None, "gate": None, "reviews": {},
         "cost_usd": 0.0, "started": now(), "ended": None,
@@ -1241,7 +1241,7 @@ def cmd_queue(only=None):
         if j["stage"] not in TERMINAL and j["pr"] and pr_state(j) == "MERGED":
             try:
                 save(advance(sync(j), "merged"))
-            except Refused as e:  # binley: one stuck job mustn't stop the queue
+            except Refused as e:  # one stuck job mustn't stop the queue
                 print(f"job: warning: {j['id']} stays {j['stage']}: {e}", file=sys.stderr)
     issues = gh_json("issue", "list", "--label", LABELS["queue"], "--state", "open",
                      "--limit", "200", "--json", "number,title")
@@ -1411,7 +1411,7 @@ def merge_alone(job):
 
 
 def wait_for_ci(job, settle=None):
-    """binley: main's ruleset requires CI, so wait for the PR's checks after the
+    """main's ruleset requires CI, so wait for the PR's checks after the
     push. None when they pass or the PR has none, else the reason. Both pauses last
     `settle` seconds: the project's `ci_settle_seconds`, or 20 without it."""
     if settle is None:

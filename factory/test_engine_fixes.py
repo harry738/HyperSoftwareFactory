@@ -1,6 +1,7 @@
-"""Checks for the factory's Windows fixes. binley: not upstream.
+"""Checks for engine fixes found while running the factory: locks, reruns, labels, evidence, budgets, merges.
+The child-process check is Windows only; the rest run everywhere.
 
-Run from the repo root: python factory/test_factory.py
+Run from the repo root: python factory/test_engine_fixes.py
 Needs `npm ci` done (for the dev server check) and no GitHub access. About a minute.
 """
 
@@ -47,8 +48,14 @@ def python(code):
 
 
 def alive(pid):
-    out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
-    return str(pid) in out.split()
+    if proc.WINDOWS:
+        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
+        return str(pid) in out.split()
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 def test_git_never_prompts():  # fix 2
@@ -68,7 +75,9 @@ def test_job_lock_waits():  # fix 5
     holder.wait()
 
 
-def test_children_die_with_the_script():  # fix 6
+def test_children_die_with_the_script():  # fix 6: a Windows job object; elsewhere control runs under an init
+    if not proc.WINDOWS:
+        return
     parent = python(
         "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
         "d = proc.spawn_detached([sys.executable, '-c', 'import time; time.sleep(120)'], '.', 'NUL')\n"
@@ -672,8 +681,6 @@ def test_cleanup_stops_builder_port_without_dev_server():  # the builder's AGENT
 
 
 if __name__ == "__main__":
-    if not proc.WINDOWS:
-        sys.exit("These checks are for the Windows patches; run them on Windows.")
     for name, test in list(globals().items()):
         if name.startswith("test_"):
             start = time.monotonic()

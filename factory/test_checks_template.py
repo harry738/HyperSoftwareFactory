@@ -8,7 +8,7 @@ TEMPLATE = Path(__file__).resolve().parent / "checks.sh"
 sys.path.insert(0, str(TEMPLATE.parent / "bin"))
 import proc  # noqa: E402
 
-BASH = proc.bash()  # binley: not shutil.which, which finds WSL bash outside Git Bash
+BASH = proc.bash()  # Windows: not shutil.which, which finds WSL bash outside Git Bash
 
 
 def test_template_parses_with_bash_n():

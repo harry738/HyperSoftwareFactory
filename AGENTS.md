@@ -26,7 +26,7 @@ A factory job does not run the full `bash scripts/test.sh` during a stage: see [
 
 - Tests are plain Python scripts: `test_*` functions with bare `assert`, run from `__main__`. There is no test framework.
 - `factory/test_run.py` runs the central layout end to end, with stand-ins for `gh` and `claude`.
-- `factory/test_factory.py` covers the Windows patches and runs only on Windows; `scripts/test.sh` skips it elsewhere.
+- `factory/test_engine_fixes.py` covers engine fixes found in live runs and runs on every system; only its child-process check is Windows only.
 - A pull request runs that suite on Ubuntu and Windows, and skips it on both when the diff is docs-only. A push to `main` always runs both.
 
 ### Factory jobs: leave the engine suite out
@@ -47,7 +47,7 @@ The only page is the dashboard: `cd factory && python -m http.server`, then open
 - `factory/bin/job` is the only writer of job state.
 - Enforce in scripts and platform settings, not in prompts. `factory run` owns the control flow; no model decides what happens next.
 - The agents are project-neutral: nothing in `.claude/agents/` names or assumes a project. A project's rules live in that project's own `AGENTS.md`.
-- A `# ponytail:` comment marks a deliberate simplification and names its limit. A `# binley:` comment marks a Windows patch, to be deleted once the container works.
+- A `# ponytail:` comment marks a deliberate simplification and names its limit. A `# Windows:` comment explains code that exists because the tests and local mode also run on Windows hosts; jobs run in Linux containers.
 - `factory/**`, `*.sh` and the agent definitions use LF line endings (`.gitattributes`).
 - `factory/`, `.claude/agents/` and `.claude/skills/factory/` are GPLv3; the rest is MIT. Vendored skills keep their own licences.
 - `README.md` and the build plan's status column describe what exists. A change in behaviour updates them.
