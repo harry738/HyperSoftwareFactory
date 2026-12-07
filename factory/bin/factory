@@ -9,7 +9,8 @@
   factory run <project> [<issue>]                                    work the project's queue, or one issue; refused
                                                                      while another run for the project is in progress
   factory loop <project> --every <seconds>                           run the queue every <seconds> until
-                                                                     work/<project>/stop exists
+                                                                     work/<project>/stop exists; restarts between
+                                                                     runs when factory/bin changes
   factory status [<project>]                                         jobs by stage, cost and time
   factory kaizen <project> [--days N] [--json]                       the Kaizen report (RM-068) for the last N days
                                                                      (default 7) from events.jsonl and usage.jsonl:
@@ -67,6 +68,7 @@ it out of any public repo.
 """
 
 import ast
+import hashlib
 import json
 import os
 import re
@@ -364,9 +366,39 @@ def wizard(name, only=None, approval=None):
     print(f"Run `factory check {name}` to see the checklist again.")
 
 
+def engine_digest(folder=BIN):
+    """SHA-256 over the engine files under `folder`, skipping bytecode caches; None if unreadable."""
+    try:
+        if not folder.is_dir():
+            return None
+        h = hashlib.sha256()
+        for p in sorted(folder.rglob("*")):
+            rel = p.relative_to(folder)
+            if "__pycache__" in rel.parts or p.suffix in {".pyc", ".pyo"} or not p.is_file():
+                continue
+            data = p.read_bytes()
+            h.update(rel.as_posix().encode("utf-8") + b"\0" + str(len(data)).encode("ascii") + b"\0" + data + b"\0")
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def restart_loop(name, every, next_run):
+    """Replace this loop process with a fresh one running the same command, keeping its run counter."""
+    cmd = [sys.executable, str(BIN / "factory"), "loop", name, "--every", str(every)]
+    os.environ["FACTORY_LOOP_RUN"] = str(next_run)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if proc.WINDOWS:  # binley: Windows _execv spawns a detached child and exits 0 immediately
+        sys.exit(subprocess.call(cmd))
+    os.execv(sys.executable, cmd)
+
+
 def loop(name, every):
     """Run the queue, wait `every` seconds after it ends, and repeat until work/<name>/stop exists.
-    The loop reads the stop file only between runs; within a run, only the gate's checks are cancelled by it."""
+    The loop reads the stop file only between runs; within a run, only the gate's checks are cancelled by it.
+    Between runs, if any file under factory/bin changed since startup, it restarts itself so the next run uses
+    the new engine while keeping the run counter."""
     if name not in projects():
         die(f"no project {name!r} in {HOME / 'projects'}; onboard it first")
     stop = HOME / "work" / name / "stop"
@@ -377,7 +409,9 @@ def loop(name, every):
     def utc():
         return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    n = 1
+    started = engine_digest()
+    raw = os.environ.pop("FACTORY_LOOP_RUN", None)
+    n = int(raw) if raw and re.fullmatch(r"[1-9][0-9]*", raw) else 1
     while not stop.exists():
         say(f"run {n} started {utc()}")
         code = run(name)
@@ -388,6 +422,13 @@ def loop(name, every):
                 break
             time.sleep(min(1, left))
         n += 1
+        if stop.exists():
+            break
+        current = engine_digest()
+        if current is not None and current != started:
+            old = started[:12] if started is not None else "unknown"
+            say(f"engine changed ({old} -> {current[:12]}), restarting before run {n}")
+            restart_loop(name, every, n)
     say("stop file found, stopping")
 
 
