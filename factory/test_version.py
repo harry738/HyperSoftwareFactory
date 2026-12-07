@@ -50,8 +50,21 @@ def test_semver_validation():
                  "1.0.0-beta+exp.sha.5114f85"]:
         assert version.is_semver(good), good
     for bad in ["", "1", "1.2", "v1.2.3", "01.2.3", "1.02.3", "1.2.3-", "1.2.3-01", "1.2.3+", "1.2.3+a..b", " 1.2.3",
-                "1.2.3.4", "1.2.3-alpha_1"]:
+                "1.2.3.4", "1.2.3-alpha_1", "1\u0662.2.3", "1.2.3-\u0661", "1.2.3-\u0661a", "1.2.3+\u0661"]:
         assert not version.is_semver(bad), bad
+
+
+    with tempfile.TemporaryDirectory() as tmp:
+        factory = fake_factory(tmp, "0.2.0-rc.1\n")
+        saved = os.environ.get("HSF_REVISION")
+        os.environ["HSF_REVISION"] = "abc1234"
+        try:
+            assert version.identity(factory) == "0.2.0-rc.1+abc1234"
+        finally:
+            if saved is None:
+                os.environ.pop("HSF_REVISION", None)
+            else:
+                os.environ["HSF_REVISION"] = saved
 
 
 def test_bad_version_file_is_refused():
