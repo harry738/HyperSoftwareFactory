@@ -21,13 +21,21 @@ SHARED = {70: {"test_a_dirty_checkout_stops_the_run_and_is_left_as_it_was", "tes
                "test_a_diverged_checkout_stops_the_run_and_is_left_as_it_was"}}
 
 
+def _walk_scope(node):
+    """Walk AST nodes in the same function/scope without descending into nested defs or classes."""
+    for child in ast.iter_child_nodes(node):
+        yield child
+        if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            yield from _walk_scope(child)
+
+
 def _assigned_targets(node):
     """Yield (var_name, value_or_None) for every assignment, loop, or walrus target in node."""
-    for child in ast.walk(node):
+    for child in _walk_scope(node):
         if isinstance(child, ast.Assign):
             for t in child.targets:
                 for sub in ast.walk(t):
-                    if isinstance(sub, ast.Name):
+                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
                         yield sub.id, child.value if len(child.targets) == 1 and sub is t else None
         elif isinstance(child, ast.AugAssign) and isinstance(child.target, ast.Name):
             yield child.target.id, None
@@ -35,7 +43,7 @@ def _assigned_targets(node):
             yield child.target.id, child.value
         elif isinstance(child, ast.For):
             for sub in ast.walk(child.target):
-                if isinstance(sub, ast.Name):
+                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
                     yield sub.id, None
         elif isinstance(child, ast.NamedExpr):
             yield child.target.id, None
@@ -66,7 +74,7 @@ def labellers(tree):
             p_set = param_map.setdefault(d.name, [])
             f_set = fixed_map.setdefault(d.name, set())
             known = {k for k, ps in param_map.items() if ps or fixed_map.get(k)}
-            for call in ast.walk(d):
+            for call in _walk_scope(d):
                 if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id in known):
                     continue
                 callee = call.func.id
@@ -96,18 +104,18 @@ def labellers(tree):
 
 
 def calls(node, param_map, skip=()):
-    """(call, callee, arg_or_None) for each call to a labeller under node, not descending into skipped defs."""
+    """(call, callee, has_param, arg_or_None) for each call to a labeller under node, not descending into skipped defs."""
     for child in ast.iter_child_nodes(node):
         if isinstance(child, ast.FunctionDef) and child.name in skip:
             continue
         if isinstance(child, ast.Call) and isinstance(child.func, ast.Name) and child.func.id in param_map:
             callee = child.func.id
             if not param_map[callee]:
-                yield child, callee, None
+                yield child, callee, False, None
             for i, name in param_map[callee]:
                 arg = child.args[i] if len(child.args) > i else next(
                     (k.value for k in child.keywords if k.arg == name), None)
-                yield child, callee, arg
+                yield child, callee, True, arg
         yield from calls(child, param_map, skip)
 
 
@@ -120,10 +128,10 @@ def numbers_per_test(source):
         if not (isinstance(test, ast.FunctionDef) and test.name.startswith("test_")):
             continue
         names = _single_int_names(test)
-        for call, callee, arg in calls(test, param_map, skip=param_map):
+        for call, callee, has_param, arg in calls(test, param_map, skip=param_map):
             if fixed_map.get(callee):
                 out.setdefault(test.name, set()).update(fixed_map[callee])
-            if arg is None:
+            if not has_param:
                 continue
             if isinstance(arg, ast.Constant) and type(arg.value) is int:
                 out.setdefault(test.name, set()).add(arg.value)
@@ -186,6 +194,33 @@ def test_a_reassigned_issue_variable_is_refused():
         assert "test_a" in str(e), e
     else:
         raise AssertionError("a reassigned issue variable passed")
+
+
+def test_subscript_store_using_n_as_index_does_not_mark_n_reassigned():
+    source = ("def label(n): pass\n"
+              "def test_a():\n    seen = {}\n    n = 605\n    seen[n] = True\n    label(n)\n")
+    assert numbers_per_test(source) == {"test_a": {605}}
+
+
+def test_uncalled_nested_def_in_helper_is_not_attributed_to_caller():
+    source = ("def label(n): pass\n"
+              "def run_to(n):\n    def unused():\n        label(606)\n    label(n)\n"
+              "def test_a():\n    run_to(605)\n"
+              "def test_b():\n    label(606)\n")
+    got = numbers_per_test(source)
+    assert got == {"test_a": {605}, "test_b": {606}}, got
+    assert clashes(got) == {}
+
+
+def test_kwargs_splat_to_tracked_param_fails_closed():
+    source = ("def label(n): pass\n"
+              "def test_a():\n    label(**{'n': 605})\n")
+    try:
+        numbers_per_test(source)
+    except AssertionError as e:
+        assert "test_a line 3" in str(e), e
+    else:
+        raise AssertionError("unreadable **kwargs call passed")
 
 
 if __name__ == "__main__":
