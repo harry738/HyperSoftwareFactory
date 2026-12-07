@@ -1,0 +1,5 @@
+---
+description: Follow repository rules in AGENTS.md and CONTEXT.md
+alwaysApply: true
+---
+Read [AGENTS.md](AGENTS.md) and [CONTEXT.md](CONTEXT.md) before changing this repo, and follow all rules in both files.
