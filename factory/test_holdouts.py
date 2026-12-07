@@ -160,6 +160,20 @@ assert run.build(j) is True
 assert calls == ["holdout", "holdout", "builder"], calls
 assert (job_dir / "holdouts" / "ready").is_file()
 assert "echo resumed-full" in (job_dir / "holdouts.sh").read_text(encoding="utf-8")
+
+# Case 3: stale holdouts/ready when holdouts.sh is missing is unlinked before regeneration
+(job_dir / "holdouts.sh").unlink()
+assert (job_dir / "holdouts" / "ready").is_file()
+run.run_agent = lambda *a, **k: False
+assert run.build(j) is False
+assert not (job_dir / "holdouts" / "ready").exists()
+
+# Case 4: n > 1 with holdouts.sh but no holdouts/ready names the missing completion marker
+(job_dir / "holdouts.sh").write_text("echo partial\n", encoding="utf-8")
+stopped = []
+run.stop = lambda job_obj, why: stopped.append(why) or False
+assert run.build({**j, "round": 2}) is False
+assert stopped and "holdouts/ready" in stopped[-1] and "no holdouts.sh" not in stopped[-1], stopped
 """
     with tempfile.TemporaryDirectory(prefix="holdouts-run-") as d:
         tmp = Path(d)

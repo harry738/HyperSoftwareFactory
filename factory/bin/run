@@ -735,7 +735,10 @@ def build(j):
     ready = d / "holdouts" / "ready"
     if proc.holdouts_on(CONFIG) and not ((d / "holdouts.sh").is_file() and ready.is_file()):
         if n > 1:  # the branch has commits now: writing the holdouts here would let the stage see the diff
+            if (d / "holdouts.sh").is_file():
+                return stop(j, "Holdouts are on, but this job's holdouts.sh has no holdouts/ready completion marker from before its first build.")
             return stop(j, "Holdouts are on, but this job has no holdouts.sh from before its first build.")
+        ready.unlink(missing_ok=True)
         try:
             ok = run_agent(j, "holdout", "Write holdouts.sh from spec.md only.")
         except Halt:
