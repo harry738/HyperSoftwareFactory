@@ -35,9 +35,19 @@ The user is the operator: the one person who sets policy and decides every job t
 
 The five-phase `RM-NNN` roadmap in the build plan governs delivery priority. Until a separately reviewed policy decision, rules 4 and 6 also bind FullAuto and council recommendations. The scripts enforce rules 1, 2 and 4 today. Rule 3 is a target and is not built.
 
+## Core operating principles
+
+First-class, script-enforced rules in the [v7.1 build plan](reference/build-plan.md#four-core-operating-principles) (targets, enforced in scripts and gates as each `RM-NNN` lands):
+
+- **Zero Lost Work (`RM-109`):** Never discard code, research, branches or unmerged PRs; archive unmerged diffs/bundles before worktree cleanup and record every closed PR's disposition (ported, harvested or archived) with its commit SHA.
+- **Structured Engineering Journal (`RM-110`, linked to `RM-068` / `#310`):** Record every run and daily summary deterministically under *What Worked / What Didn't Work / What To Do Better Next Time* to feed Kaizen and trace replay.
+- **Mistake-to-Guardrail Ratchet (`RM-111`):** Every escaped bug, stuck run, CI surprise or review miss closes with a journal root cause, a mechanical/scripted guardrail and a permanent fail-then-pass regression test — backed by a per-job property/invariant ledger (coverage hash, stale-on-change, must-fail-once), a stale/missing-check gate and a prove-it step.
+- **Continuous Plan-Aligned Self-Optimization (`RM-019`, `RM-063`, `RM-068`, `RM-099`):** Closed loop from Engineering Journal → Kaizen → isolated trace replay eval → operator-reviewed improvement PR → 14-day post-merge grading and roadmap alignment.
+
 ## Not building
 
 - Steering a run while it is in progress. Feedback goes in between rounds.
+- Unmanned production deploys from alerts — a production alert may only open a verified PR for operator review or invoke a rehearsed rollback (`RM-095`).
 - A paid API / multi-provider gateway before Phase 5 (`RM-020`). Claude Code is the only engine in Phase 1; Phase 2 adds a thin CLI Harness Adapter (`RM-088`) for cross-lab verification across flat-rate subscriptions (`claude`, `codex`, `gemini`), and Phase 3 adds `cursor-agent` overflow (`RM-093`).
 - Multi-tenant SaaS hosting, a merge queue, a webhook server, a mobile app.
 - Unstructured parallel builders editing overlapping files inside one spec (Phase 3 uses contract-first parallel DAG workstreams with disjoint file ownership, `RM-092`), Prometheus metrics, microVM isolation. Each waits for evidence that it is needed.
