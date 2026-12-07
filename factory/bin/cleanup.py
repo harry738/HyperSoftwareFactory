@@ -53,6 +53,39 @@ def _event(jobs, job, result, path, why):
             f.write(json.dumps(row) + "\n")
 
 
+def _has_branch(repo, branch):
+    return subprocess.run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
+                          cwd=repo, capture_output=True).returncode == 0
+
+
+def _has_worktree(repo, path):
+    r = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=repo, capture_output=True, text=True)
+    if r.returncode != 0:
+        return False
+    target = os.path.normcase(os.path.abspath(path))
+    return any(line.startswith("worktree ") and os.path.normcase(os.path.abspath(line[9:])) == target
+               for line in r.stdout.splitlines())
+
+
+def _git_cleanup(jobs, job, path, repo):
+    branch = job.get("branch") or ""
+    if not (repo and branch and not branch.startswith("-")):
+        return
+    need_prune = _has_worktree(repo, path)
+    need_branch = _has_branch(repo, branch)
+    if not (need_prune or need_branch):
+        return
+    cmds = (["worktree", "prune"],) if need_prune else ()
+    if need_branch:
+        cmds = (*cmds, ["branch", "-D", branch])
+    for cmd in cmds:
+        r = subprocess.run(["git", *cmd], cwd=repo, capture_output=True, text=True)
+        if r.returncode != 0:
+            msg = (r.stderr or r.stdout or f"git {cmd[0]} exited {r.returncode}").strip()
+            _event(jobs, job, "failed", path, f"git {' '.join(cmd)}: {msg}")
+            return
+
+
 def sweep(jobs, area, repo=None):
     """Delete the working copy of every merged job in `jobs` whose copy is still there. Returns the ids removed.
     With `repo` (local mode), git's record of the worktree and the job's branch go too. Never raises."""
@@ -64,6 +97,7 @@ def sweep(jobs, area, repo=None):
                 continue
             path = Path(job["worktree"])
             if not (path.exists() or _link(path)):
+                _git_cleanup(jobs, job, path, repo)
                 continue
             why = refusal(path, area)
             if why:
@@ -74,10 +108,7 @@ def sweep(jobs, area, repo=None):
                 _event(jobs, job, "failed", path, "the folder is still there (a file may be held open)")
                 continue
             removed.append(job["id"])
-            branch = job.get("branch") or ""
-            if repo and branch and not branch.startswith("-"):
-                for cmd in (["worktree", "prune"], ["branch", "-D", branch]):
-                    subprocess.run(["git", *cmd], cwd=repo, capture_output=True)
+            _git_cleanup(jobs, job, path, repo)
         except Exception as e:  # a removal problem is logged, never fails the run
             try:
                 _event(jobs, {"id": f.parent.name}, "failed", f.parent, f"{type(e).__name__}: {e}")

@@ -154,6 +154,67 @@ def test_local_mode_also_drops_git_s_worktree_and_the_branch():
     assert str(wt.name) not in git("worktree", "list"), git("worktree", "list")
 
 
+def _init_repo_with_worktree(name, area, job_id):
+    repo = TMP / name / "repo"
+    git = lambda *a: subprocess.run(["git", *a], cwd=repo, capture_output=True, text=True, check=True).stdout
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    git("-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "x")
+    wt = area / job_id
+    git("worktree", "add", "-q", "-b", f"factory/{job_id}", str(wt))
+    return repo, wt, git
+
+
+def test_failed_worktree_prune_logs_and_retries():
+    jobs, area = area_for("prune-fail")
+    repo, wt, git = _init_repo_with_worktree("prune-fail", area, "011-prune")
+    add_job(jobs, "011-prune", "merged", wt)
+    real_run = cleanup.subprocess.run
+
+    def fail_prune(cmd, *a, **kw):
+        if cmd[:3] == ["git", "worktree", "prune"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "simulated prune lock")
+        return real_run(cmd, *a, **kw)
+
+    cleanup.subprocess.run = fail_prune
+    try:
+        cleanup.sweep(jobs, area, repo)
+    finally:
+        cleanup.subprocess.run = real_run
+
+    assert not wt.exists(), "working copy was removed"
+    rows = events(jobs)
+    assert len(rows) == 1 and rows[0]["result"] == "failed" and "prune" in rows[0]["why"], rows
+    assert git("branch", "--list", "factory/011-prune").strip(), "branch still exists before retry"
+    cleanup.sweep(jobs, area, repo)
+    assert not git("branch", "--list", "factory/011-prune").strip(), "retry deleted the branch"
+    assert "011-prune" not in git("worktree", "list"), "retry pruned the worktree"
+
+
+def test_failed_branch_delete_logs_and_retries():
+    jobs, area = area_for("branch-fail")
+    repo, wt, git = _init_repo_with_worktree("branch-fail", area, "012-branch")
+    add_job(jobs, "012-branch", "merged", wt)
+    real_run = cleanup.subprocess.run
+
+    def fail_branch(cmd, *a, **kw):
+        if cmd[:3] == ["git", "branch", "-D"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "cannot lock ref")
+        return real_run(cmd, *a, **kw)
+
+    cleanup.subprocess.run = fail_branch
+    try:
+        cleanup.sweep(jobs, area, repo)
+    finally:
+        cleanup.subprocess.run = real_run
+
+    assert not wt.exists(), "working copy was removed"
+    rows = events(jobs)
+    assert len(rows) == 1 and rows[0]["result"] == "failed" and "cannot lock ref" in rows[0]["why"], rows
+    assert git("branch", "--list", "factory/012-branch").strip(), "branch still exists before retry"
+    cleanup.sweep(jobs, area, repo)
+    assert not git("branch", "--list", "factory/012-branch").strip(), "retry deleted the branch"
+
+
 if __name__ == "__main__":
     try:
         for name, fn in list(globals().items()):
