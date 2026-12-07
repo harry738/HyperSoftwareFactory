@@ -1315,22 +1315,28 @@ def cmd_merge(job):
 
 def merge_alone(job):
     sync(job)
-    if job["stage"] == "approve":
-        save(advance(job, "merging"))
-    if job["stage"] != "merging":
+    if job["stage"] not in ("approve", "merging"):
         die(f"{job['id']} is in {job['stage']}, not approve or merging")
     if job["pr"] and pr_state(job) == "MERGED":
         save(advance(sync(job), "merged"))
         print(f"{job['id']}: merged PR #{job['pr']}")
         return
 
-    if held_by_red_base(job):
-        return
-
     def fail(why):
         escalate(job, why)
         save(advance(sync(job), "needs-human"))
         print(f"{job['id']}: needs-human: {why.splitlines()[0]}")
+
+    stops = always_stop(job)
+    job["always_stop"] = stops
+    if stops:
+        return fail("An always-stop rule applies, so nothing was merged:\n\n"
+                    + "\n".join(f"- {s}" for s in stops))
+    if job["stage"] == "approve":
+        save(advance(job, "merging"))
+
+    if held_by_red_base(job):
+        return
 
     for cycle in range(1, MERGE_CYCLES + 1):
         git(job, "fetch", "origin", BASE)
