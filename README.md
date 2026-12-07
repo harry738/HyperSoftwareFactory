@@ -287,7 +287,14 @@ Defined in [`deploy/compose.yaml`](deploy/compose.yaml). `runner: "local"` (the 
 | 9 | Modular architecture | Small single-purpose scripts; stdlib-only engine | Implemented; versioned contracts planned (`RM-100`) |
 | 10 | Observability and traceability | Append-only logs, policy revisions, dashboard evidence trail | Implemented; signed audit trail in progress (`RM-091`) |
 | 11 | Controlled autonomy | Autonomy earned per project against measured thresholds (L1 to L4) | Planned; none earned |
-| 12 | Continuous improvement | Reviewer notes filed as issues; report-only post-merge grading | Implemented in part; Kaizen planned (`RM-068`) |
+| 12 | Continuous improvement | Reviewer notes filed as issues; report-only post-merge grading; Kaizen reports | Implemented in part; journal & replay planned (`RM-068`, `RM-099`, `RM-110`) |
+
+**Core operating principles ([build plan v7.1](reference/build-plan.md#four-core-operating-principles), script-enforced targets):**
+
+1. **Zero Lost Work (`RM-109`):** Archive unmerged diffs/bundles before worktree or branch cleanup; record every closed PR's disposition with its commit SHA.
+2. **Structured Engineering Journal (`RM-110`, linked to `#310`):** Deterministic per-run and daily summaries under *What Worked / What Didn't Work / What To Do Better Next Time*.
+3. **Mistake-to-Guardrail Ratchet & Property Ledger (`RM-111`):** Close every escape, stuck run, CI surprise or review miss with journal root cause + scripted guardrail + fail-then-pass regression test, backed by a per-job property ledger (coverage hash, must-fail-once), stale/missing-check gate and prove-it step.
+4. **Continuous Plan-Aligned Self-Optimization (`RM-019`, `RM-063`, `RM-068`, `RM-099`):** Journal → Kaizen → trace replay eval → reviewed improvement PR → 14-day post-merge grading and roadmap alignment.
 
 ## 08 / Quality engineering
 
@@ -358,6 +365,9 @@ HSF is a supervised pilot, not a certified security boundary. [SECURITY.md](SECU
 | Roadmap autopilot | Partial | Read-only check, sync and view | `factory/test_roadmap*.py` (`RM-023`) |
 | Post-merge grading | Partial | Report-only, 14 days on | `factory/test_grade.py` (`RM-063`) |
 | Versioning and build identity | Implemented | SemVer, identity stamped on every record | `factory/test_version*.py` (`RM-108`) |
+| Zero-lost-work job & branch archival | Planned | Archive unmerged diffs/bundles before cleanup; explicit closed-PR disposition | `RM-109` |
+| Structured engineering journal | Planned | Deterministic Worked / Didn't Work / Do Better Next Time summaries | `RM-110` (`#310`) |
+| Guardrail ratchet & property ledger | Planned | Per-job property ledger (coverage hash, must-fail-once), stale-check gate, prove-it step | `RM-111` |
 | CLI harness for Codex and Gemini | Planned | Cross-lab builds and reviews | `RM-088` |
 | Cross-lab verification | Planned | `builder_lab != verifier_lab` | `RM-089` |
 | Dev council | Planned | Shadow verdicts beside the operator | `RM-066` |
@@ -436,14 +446,16 @@ A real capture of `factory test-drive --demo` on 2026-12-06, with stand-ins for 
 
 ## 13 / Roadmap
 
-The [build plan](reference/build-plan.md) is the single roadmap. It numbers every feature `RM-NNN` and orders the work in five phases.
+The [build plan](reference/build-plan.md) (v7.1) is the single roadmap. It numbers every feature `RM-NNN` (`RM-001`–`RM-111`) and orders the work in five phases.
 
-**Delivered (baseline 0.1.0):** central engine and factory home, onboarding wizard, deterministic loop and gate, independent reviewers, fail-closed merge, budgets and quota gate, container slices 1–9 with the zero-credential model proxy, policy revisions, hash-bound approvals, dashboard with Kanban and roadmap views, versioning. Details in [CHANGELOG.md](CHANGELOG.md).
+**Delivered (baseline 0.1.0 + PR `#237` `sprint/weekend`):** central engine and factory home, onboarding wizard, deterministic loop and gate, independent reviewers, fail-closed merge, budgets and quota gate, container slices 1–9 with the zero-credential model proxy, policy revisions, hash-bound approvals, first slices of holdouts, mutation threshold, signed evidence bundles, durable claims, post-merge grading, Kaizen report and dashboard Kanban/roadmap/evidence views, and versioning. Details in [CHANGELOG.md](CHANGELOG.md).
+
+**Active execution sequence (post-PR `#237`):** **Stage A** hardens self-hosting and CI speed (`changelog.d/` `#305`, 4-way CI sharding `#224`, self-hosting fixes `#307`/`#310`/`#311`/`#333` and `#318`–`#331`, cutting `v0.2.0`); **Stage B** completes Phase 1 live proof (10 supervised real-project jobs + 20 clean `factory roadmap sync` runs); **Stage C** completes `RM-088` multi-lab flat-rate CLI harnesses (`claude -p`, `codex exec`, `gemini -p`, `cursor-agent`) and read-only outside-view market watch (`RM-069`).
 
 | Horizon | Phase | Focus | Exit criterion |
 |---|---|---|---|
-| **Now** | 1 · Zero-trust kernel and first live proof | Container slice 10 (`RM-005`), CI classification (`RM-003`), PR policy (`RM-007`), serial merge (`RM-009`), roadmap dry-run (`RM-023`), ten real jobs (`RM-001`, `RM-032`) | Ten supervised real-project jobs from isolated containers, including a seeded gate failure, a `CHANGES` round, an escalation, a runaway-stage kill and restart recovery. 4 of 10 done |
-| **Near term** | 2 · Multi-lab proof-carrying delivery | CLI harness (`RM-088`), cross-lab verification (`RM-089`), holdouts (`RM-070`), mutation and preview (`RM-090`), signed evidence (`RM-091`), shadow Dev council (`RM-066`) | Every accepted PR carries a signed evidence bundle with `builder_lab != verifier_lab` |
+| **Now** | 1 · Zero-trust kernel and first live proof | Container slice 10 (`RM-005`), CI classification (`RM-003`), PR policy (`RM-007`), serial merge (`RM-009`), roadmap dry-run (`RM-023`), zero-lost-work archival (`RM-109`), ten real jobs (`RM-001`, `RM-032`) | Ten supervised real-project jobs from isolated containers, including a seeded gate failure, a `CHANGES` round, an escalation, a runaway-stage kill and restart recovery. 4 of 10 done |
+| **Near term** | 2 · Multi-lab proof-carrying delivery | CLI harness (`RM-088`), cross-lab verification (`RM-089`), holdouts (`RM-070`), mutation and preview (`RM-090`), signed evidence (`RM-091`), structured journal (`RM-110`), guardrail ratchet & property ledger (`RM-111`), shadow Dev council (`RM-066`) | Every accepted PR carries a signed evidence bundle with `builder_lab != verifier_lab` |
 | **Medium term** | 3 · Parallel work, multi-project, mission control | Durable scheduler (`RM-014`), parallel DAGs (`RM-092`), run profiles (`RM-015`), second project (`RM-072`), localhost console (`RM-094`) | Three concurrent jobs across two real projects without state corruption |
 | | 4 · Delivery, SRE and remote operations | Staging deploy and rollback (`RM-016`, `RM-071`), incident-to-fix loop (`RM-095`), authenticated remote actions (`RM-096`) | One issue reaches healthy staging with rehearsed rollback |
 | **Long term** | 5 · Outcome-driven portfolio and open packaging | Roadmap autopilot (`RM-024`–`RM-026`), knowledge graph (`RM-098`), Kaizen replay (`RM-099`), earned autonomy (`RM-021`), open contracts (`RM-100`) | Measured improvement on replay benchmarks; L3/L4 evidence before any opt-in |
