@@ -20,12 +20,23 @@ pip install -r requirements.txt
 bash scripts/test.sh
 ```
 
+A factory job does not run the full `bash scripts/test.sh` during a stage: see [Factory jobs: leave the engine suite out](#factory-jobs-leave-the-engine-suite-out).
+
 `scripts/test.sh` runs every `test_*.py` under `scripts/` and `factory/` and stops at the first failure. `scripts/test.sh engine` runs only `factory/test_run.py`, and `scripts/test.sh others` runs the rest; CI runs those two side by side on each OS, and one `test (<os>)` check per OS passes only when all four pass. It needs Python 3, git and bash, and `lsof` on Linux. It needs no GitHub access and makes no model calls.
 
 - Tests are plain Python scripts: `test_*` functions with bare `assert`, run from `__main__`. There is no test framework.
 - `factory/test_run.py` runs the central layout end to end, with stand-ins for `gh` and `claude`.
 - `factory/test_factory.py` covers the Windows patches and runs only on Windows; `scripts/test.sh` skips it elsewhere.
 - A pull request runs that suite on Ubuntu and Windows, and skips it on both when the diff is docs-only. A push to `main` always runs both.
+
+### Factory jobs: leave the engine suite out
+
+This binds every factory job agent: the builder and any other stage agent.
+
+- During a stage, do not run the engine suite: not `scripts/test.sh engine`, not `factory/test_run.py` directly, and not the full `bash scripts/test.sh`, which includes it. Not in the foreground, not in the background. This holds when the change touches the engine too.
+- Why: `factory/test_run.py` takes 45 to 70 minutes and prints nothing while a test runs, so the stage stall timer (`stage_stall_minutes`) stops the job.
+- Run the job's checks command instead. For this repo it runs `scripts/test.sh others`. Single test files other than `factory/test_run.py` are fine too, for example `python factory/test_self_checks.py`.
+- The required CI checks run `factory/test_run.py` on every pull request before merge. A builder that adds or changes a test in `factory/test_run.py` says in `build.md` that CI will be the first run of it.
 
 The only page is the dashboard: `cd factory && python -m http.server`, then open `/dashboard.html`. Its user is the operator.
 
@@ -67,7 +78,7 @@ Codex follows this section ([Review GitHub pull requests with Codex](https://lea
 
 ## Build Rules for Operator Agents
 
-These rules bind a coding agent that changes this repo in its own session (Claude Code, Cursor, Codex). A factory job agent keeps following [.claude/agents/builder.md](.claude/agents/builder.md).
+These rules bind a coding agent that changes this repo in its own session (Claude Code, Cursor, Codex). A factory job agent keeps following [.claude/agents/builder.md](.claude/agents/builder.md), and follows [Factory jobs: leave the engine suite out](#factory-jobs-leave-the-engine-suite-out) instead of rule 2.
 
 1. **Spec gate** (principle 2, spec before build). Start the build, and open its pull request, from an approved issue or a roadmap row (an RM number, or RM-TBD) that already existed before this session's first commit. Link that issue or row in the pull request body. RM-TBD means a row that already existed and has no number yet. Writing it in the pull request does not create the row.
 2. **Pre-push self-check** (principle 3, fail-then-pass evidence). Before every push and every pull request update, run `bash scripts/test.sh`, the command CI runs. Paste that command and its result on the pull request. When the run covered one operating system, name it and why the other was not run.
