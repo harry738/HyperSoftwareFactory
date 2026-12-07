@@ -126,6 +126,35 @@ def test_failed_summarise_still_settles_reservation():
         assert len(usage) == 1 and usage[0]["cost_usd"] == 0.10 and usage[0]["class"] == "failed", usage
 
 
+def test_failed_record_retains_reservation_while_pre_invoke_error_releases_it():
+    with tempfile.TemporaryDirectory(prefix="i319-rec-err-") as d:
+        tmp = Path(d)
+        usage_path = tmp / "home" / "work" / "demo" / "jobs" / "alert-intake" / "usage.jsonl"
+        claude_script = (
+            f"import json, sys\n"
+            f"from pathlib import Path\n"
+            f"sys.stdin.read()\n"
+            f"Path({str(usage_path)!r}).mkdir(parents=True, exist_ok=True)\n"
+            f"print(json.dumps({{'result': 'Alert\\n\\nBody.', 'total_cost_usd': 0.02}}))\n"
+        )
+        _, drop, jobs, _, env = setup_env(tmp, daily_budget=0.20, claude_script=claude_script)
+        (drop / "a.txt").write_text("alert a", encoding="utf-8")
+        res = subprocess.run([sys.executable, str(BIN / "intake"), str(drop)], env=env, capture_output=True, text=True)
+        assert res.returncode != 0, (res.returncode, res.stdout, res.stderr)
+        retained = json.loads((jobs / "reservations.json").read_text(encoding="utf-8"))
+        assert len(retained) == 1, f"reservation must be retained when record() fails after model run: {retained}"
+
+    with tempfile.TemporaryDirectory(prefix="i319-pre-err-") as d:
+        tmp = Path(d)
+        _, drop, jobs, _, env = setup_env(tmp, daily_budget=0.20)
+        (drop / "b.txt").write_text("alert b", encoding="utf-8")
+        env["FACTORY_CLAUDE"] = str(tmp / "missing-claude-binary")
+        res = subprocess.run([sys.executable, str(BIN / "intake"), str(drop)], env=env, capture_output=True, text=True)
+        assert res.returncode != 0, (res.returncode, res.stdout, res.stderr)
+        after = json.loads((jobs / "reservations.json").read_text(encoding="utf-8"))
+        assert after == {}, f"reservation must be released when claude failed before invocation: {after}"
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

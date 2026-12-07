@@ -134,26 +134,31 @@ def record(digest, cost, ok, rid=None):
 def summarise(data, digest, rid=None):
     """The title and summary from the tool-less stage, or None when it failed."""
     env = {k: v for k, v in os.environ.items() if k not in TOKENS}
-    cost, text, settled = None, "", False
+    cost, text, invoked = None, "", False
     try:
-        try:
-            with tempfile.TemporaryDirectory() as empty:  # it starts in an empty folder, so it has nothing to read
-                res = subprocess.run([shutil.which(CLAUDE[0]) or CLAUDE[0], *CLAUDE[1:], "-p", PROMPT, "--model", MODEL,
-                                      "--tools", "", "--strict-mcp-config", "--setting-sources=", "--max-turns", "1",
-                                      "--max-budget-usd", str(INTAKE_BUDGET_USD),
-                                      "--permission-mode", "dontAsk", "--output-format", "json"],
-                                     input=data.decode("utf-8", "replace"), capture_output=True, text=True,
+        with tempfile.TemporaryDirectory() as empty:  # it starts in an empty folder, so it has nothing to read
+            cmd = [shutil.which(CLAUDE[0]) or CLAUDE[0], *CLAUDE[1:], "-p", PROMPT, "--model", MODEL,
+                   "--tools", "", "--strict-mcp-config", "--setting-sources=", "--max-turns", "1",
+                   "--max-budget-usd", str(INTAKE_BUDGET_USD),
+                   "--permission-mode", "dontAsk", "--output-format", "json"]
+            try:
+                invoked = True
+                res = subprocess.run(cmd, input=data.decode("utf-8", "replace"), capture_output=True, text=True,
                                      cwd=empty, env=env, timeout=300)
-            out = json.loads(res.stdout)
-            cost = out.get("total_cost_usd")
-            text = str(out["result"]).strip() if res.returncode == 0 else ""
-        except (subprocess.TimeoutExpired, ValueError, KeyError, TypeError, AttributeError):
-            pass
-        record(digest, cost, bool(text), rid=rid)
-        settled = True
+            except OSError:
+                invoked = False  # binary could not start: no model spend occurred
+                raise
+        out = json.loads(res.stdout)
+        cost = out.get("total_cost_usd")
+        text = str(out["result"]).strip() if res.returncode == 0 else ""
+    except (subprocess.TimeoutExpired, ValueError, KeyError, TypeError, AttributeError):
+        pass
     finally:
-        if rid and not settled:
+        if rid and not invoked:
             release(rid)
+    if invoked:
+        # Model may have been charged; if record() fails (e.g. OSError), retain rid so budget cannot be double-spent.
+        record(digest, cost, bool(text), rid=rid)
     title, _, summary = text.partition("\n")
     title = " ".join(title.split())[:100]
     return (title, summary.strip()[:2000]) if title else None
