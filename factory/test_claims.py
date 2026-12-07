@@ -70,7 +70,9 @@ def test_an_unreadable_claim_is_never_reclaimed():
     d = jobs()
     (d / "claims").mkdir()
     for text in ("{not json", "[]", '{"owner": "a"}', "null", '{"owner": "a", "expires_at": true}',
-                 '{"owner": "a", "expires_at": NaN}', '{"owner": "", "expires_at": 1}'):
+                 '{"owner": "a", "expires_at": NaN}', '{"owner": "", "expires_at": 1}',
+                 f'{{"owner": "a", "expires_at": {10**400}}}', f'{{"owner": "a", "expires_at": {-10**400}}}',
+                 '{"owner": "a", "expires_at": 1e309}'):
         (d / "claims" / "job-1.json").write_text(text)
         took, holder = claim.claim(d, "job-1", "b", 60)
         assert not took and holder is claim.UNREADABLE, (text, holder)
