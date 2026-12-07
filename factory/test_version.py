@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 BIN = Path(__file__).resolve().parent / "bin"
@@ -418,6 +419,79 @@ def test_parallel_pr_changelog_fragments_do_not_conflict():
         assert "- `RM-101`: change from PR A." in text
         assert "- `RM-102`: fix from PR B." in text
         assert version.fold_changelog(root / "CHANGELOG.md", d) == []
+
+
+def test_fold_serializes_concurrent_processes_and_releases_on_error():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cl = root / "CHANGELOG.md"
+        cl.write_text("# Changelog\n\n## [Unreleased]\n\n### Added\n\n- `RM-001`: existing.\n\n## [0.1.0]\n",
+                      encoding="utf-8")
+        d = root / "changelog.d"
+        d.mkdir()
+        (d / "01-a.md").write_text("### Added\n\n- `RM-101`: from A.\n", encoding="utf-8")
+
+        # Hold the fold lock to simulate Run A mid-transaction; Run B must wait and never read stale inputs.
+        with version._fold_lock(cl):
+            child = subprocess.Popen(
+                [sys.executable, str(BIN / "version.py"), "fold", "--dir", str(d), "--changelog", str(cl)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL,
+            )
+            time.sleep(0.6)
+            assert child.poll() is None, ("second fold did not wait for the lock", child.communicate())
+            assert (d / "01-a.md").exists()
+
+            # Simulate Run A finishing: writes RM-101 + RM-102, deletes 01-a.md, then a new fragment 03-c.md arrives.
+            cl.write_text(
+                "# Changelog\n\n## [Unreleased]\n\n### Added\n\n- `RM-001`: existing.\n"
+                "- `RM-101`: from A.\n- `RM-102`: from B.\n\n## [0.1.0]\n",
+                encoding="utf-8",
+            )
+            (d / "01-a.md").unlink()
+            (d / "03-c.md").write_text("### Added\n\n- `RM-103`: arrived after A.\n", encoding="utf-8")
+
+        out, err = child.communicate(timeout=30)
+        assert child.returncode == 0, (out, err)
+        final = cl.read_text(encoding="utf-8")
+        for needle in ("`RM-001`", "`RM-101`", "`RM-102`", "`RM-103`"):
+            assert needle in final, (needle, final)
+        assert not (d / "03-c.md").exists()
+        # Lockfile lives in system temp dir, never inside the repo or changelog.d/.
+        assert not [p for p in root.iterdir() if p.suffix == ".lock"]
+
+        # Lock is released when a fold fails on an invalid fragment, so a subsequent fold succeeds.
+        bad = d / "04-bad.md"
+        bad.write_text("### Added\n\n- missing RM number\n", encoding="utf-8")
+        try:
+            version.fold_changelog(cl, d)
+            raise AssertionError("expected ValueError on bad fragment")
+        except ValueError:
+            pass
+        bad.write_text("### Added\n\n- `RM-104`: fixed after failure.\n", encoding="utf-8")
+        r = subprocess.run(
+            [sys.executable, str(BIN / "version.py"), "fold", "--dir", str(d), "--changelog", str(cl)],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30,
+        )
+        assert r.returncode == 0, (r.stdout, r.stderr)
+        assert "`RM-104`" in cl.read_text(encoding="utf-8")
+
+        # Two real simultaneous fold subprocesses both succeed without dropping any fragment entry.
+        (d / "05-x.md").write_text("### Added\n\n- `RM-105`: concurrent X.\n", encoding="utf-8")
+        (d / "06-y.md").write_text("### Fixed\n\n- `RM-106`: concurrent Y.\n", encoding="utf-8")
+        p1 = subprocess.Popen(
+            [sys.executable, str(BIN / "version.py"), "fold", "--dir", str(d), "--changelog", str(cl)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL,
+        )
+        p2 = subprocess.Popen(
+            [sys.executable, str(BIN / "version.py"), "fold", "--dir", str(d), "--changelog", str(cl)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL,
+        )
+        o1, e1 = p1.communicate(timeout=30)
+        o2, e2 = p2.communicate(timeout=30)
+        assert p1.returncode == 0 and p2.returncode == 0, ((p1.returncode, o1, e1), (p2.returncode, o2, e2))
+        merged = cl.read_text(encoding="utf-8")
+        assert "`RM-105`" in merged and "`RM-106`" in merged, merged
+        assert not (d / "05-x.md").exists() and not (d / "06-y.md").exists()
 
 
 def test_agents_md_and_cursor_rule_point_to_changelog_d():

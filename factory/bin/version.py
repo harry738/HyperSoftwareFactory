@@ -17,11 +17,17 @@ section, and deletes the folded fragments; running it twice changes nothing.
 """
 
 import argparse
+import contextlib
+import errno
+import hashlib
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 FACTORY = Path(__file__).resolve().parent.parent  # factory/, which holds VERSION
@@ -290,34 +296,106 @@ def _atomic_write_bytes(path, data):
         raise
 
 
+_FOLD_THREAD_LOCKS = {}
+_FOLD_THREAD_LOCKS_GUARD = threading.Lock()
+
+
+def fold_lock_path(changelog_path=None):
+    """Path of the per-changelog fold lockfile in the system temp dir (never inside the repo)."""
+    cpath = Path(changelog_path) if changelog_path is not None else REPO / "CHANGELOG.md"
+    if cpath.is_symlink():
+        raise ValueError(f"{cpath}: must not be a symlink")
+    canonical = os.path.normcase(str(cpath.parent.resolve() / cpath.name))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+    return Path(tempfile.gettempdir()) / f"hsf-changelog-fold-{digest}.lock"
+
+
+@contextlib.contextmanager
+def _fold_lock(changelog_path):
+    """Hold an exclusive cross-process (and cross-thread) lock for folding changelog_path."""
+    lock_path = fold_lock_path(changelog_path)
+    key = str(lock_path)
+    with _FOLD_THREAD_LOCKS_GUARD:
+        tlock = _FOLD_THREAD_LOCKS.setdefault(key, threading.Lock())
+    with tlock:
+        if lock_path.is_symlink():
+            raise ValueError(f"{lock_path}: lockfile must not be a symlink")
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(lock_path), flags, 0o600)
+        except OSError as e:
+            if e.errno == getattr(errno, "ELOOP", None):
+                raise ValueError(f"{lock_path}: lockfile must not be a symlink") from e
+            raise
+        locked = False
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"{lock_path}: lockfile is not a regular file")
+            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                raise ValueError(f"{lock_path}: lockfile is not owned by the current user")
+            if sys.platform == "win32":
+                import msvcrt
+                while True:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError as e:
+                        if e.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                            raise
+                        time.sleep(0.05)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                locked = True
+            yield lock_path
+        finally:
+            if locked:
+                try:
+                    if sys.platform == "win32":
+                        import msvcrt
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            os.close(fd)
+
+
 def fold_changelog(changelog_path=None, fragments_dir=None):
     """Validate and fold all changelog.d/ fragments into CHANGELOG.md [Unreleased], then delete them.
 
     Idempotent: running again with no fragments leaves CHANGELOG.md untouched and returns [].
     Fails closed: if any fragment or CHANGELOG.md is invalid, nothing is modified or deleted.
+    Serialized across processes and threads via an exclusive lock for the full transaction.
     """
     cpath = Path(changelog_path) if changelog_path is not None else REPO / "CHANGELOG.md"
-    parsed = check_fragments(fragments_dir)
-    text, eol, trailing_nl, lines, start, end = _read_changelog(cpath)
-    if not parsed:
-        return []
-    by_cat = {}
-    for _, entries in parsed:
-        for cat, bullet in entries:
-            by_cat.setdefault(cat, []).append(bullet)
-    before = lines[:start + 1]
-    body = lines[start + 1:end]
-    after = lines[end:]
-    new_body = _merge_unreleased(body, by_cat, has_after=bool(after))
-    out_lines = before + new_body + after
-    new_text = eol.join(out_lines) + (eol if trailing_nl else "")
-    if new_text != text:
-        _atomic_write_bytes(cpath, new_text.encode("utf-8"))
-    folded = []
-    for path, _ in parsed:
-        path.unlink()
-        folded.append(path)
-    return folded
+    with _fold_lock(cpath):
+        parsed = check_fragments(fragments_dir)
+        text, eol, trailing_nl, lines, start, end = _read_changelog(cpath)
+        if not parsed:
+            return []
+        by_cat = {}
+        for _, entries in parsed:
+            for cat, bullet in entries:
+                by_cat.setdefault(cat, []).append(bullet)
+        before = lines[:start + 1]
+        body = lines[start + 1:end]
+        after = lines[end:]
+        new_body = _merge_unreleased(body, by_cat, has_after=bool(after))
+        out_lines = before + new_body + after
+        new_text = eol.join(out_lines) + (eol if trailing_nl else "")
+        if new_text != text:
+            _atomic_write_bytes(cpath, new_text.encode("utf-8"))
+        folded = []
+        for path, _ in parsed:
+            path.unlink()
+            folded.append(path)
+        return folded
 
 
 def main(argv=None):
