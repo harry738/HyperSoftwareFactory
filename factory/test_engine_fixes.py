@@ -55,7 +55,8 @@ def alive(pid):
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    return True
+    stat = Path(f"/proc/{pid}/stat")  # a killed child nobody has reaped yet is a zombie: dead
+    return not (stat.exists() and stat.read_text().rsplit(")", 1)[1].split()[0] == "Z")
 
 
 def test_git_never_prompts():  # fix 2
@@ -391,7 +392,6 @@ def test_hook_skips_checks_after_a_clean_pass():  # hardening: the Stop hook doe
 
 
 def test_a_stopped_gate_leaves_no_child_or_lock():  # RM-004: the stop file or the timeout cancels checks.sh
-    import msvcrt
     import threading
     gate = load_script("gate")
     repo = TMP / "stoprepo"
@@ -419,10 +419,8 @@ def test_a_stopped_gate_leaves_no_child_or_lock():  # RM-004: the stop file or t
         return False
 
     def lock_free():
-        with open(gate.git_dir(repo) / "factory-checks.lock", "w") as f:
-            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)  # raises while anyone holds it
-            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
-        return True
+        with open(gate.git_dir(repo) / "factory-checks.lock", "a") as f:
+            return proc.try_lock(f)  # False while anyone holds it; closing the file lets it go
 
     got = []
     t = threading.Thread(target=lambda: got.append(_raises(gate.Stopped, gate.run_checks, repo)))
