@@ -293,11 +293,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Fail if the workflow was cancelled
+        if: ${{ cancelled() }}
+        shell: bash
+        run: |
+          echo "Workflow run was cancelled." >&2
+          exit 1
       - name: Require every Ubuntu leg to have passed
         id: gate
         shell: bash
         env:
-          CANCELLED: ${{ cancelled() }}
           EVENT_NAME: ${{ github.event_name }}
           CHANGES: ${{ needs.changes.result }}
           DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
@@ -306,8 +311,7 @@ jobs:
           OTHER: ${{ needs.other-ubuntu.result }}
         run: |
           set -euo pipefail
-          echo "cancelled=$CANCELLED event=$EVENT_NAME changes=$CHANGES docs_only=$DOCS_ONLY ordered=$ORDERED shards=$SHARDS other=$OTHER"
-          test "$CANCELLED" != true
+          echo "event=$EVENT_NAME changes=$CHANGES docs_only=$DOCS_ONLY ordered=$ORDERED shards=$SHARDS other=$OTHER"
           if [ "$EVENT_NAME" = pull_request ] && [ "$CHANGES" = success ] && [ "$DOCS_ONLY" = true ]; then
             for r in "$ORDERED" "$SHARDS" "$OTHER"; do
               if [ "$r" != skipped ] && [ "$r" != success ]; then
@@ -324,23 +328,23 @@ jobs:
           test "$OTHER" = success
           echo "skip_coverage=false" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v5
-        if: steps.gate.outputs.skip_coverage != 'true'
+        if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
       - uses: actions/setup-python@v6
-        if: steps.gate.outputs.skip_coverage != 'true'
+        if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
         with:
           python-version: "3.x"
       - uses: actions/download-artifact@v4
-        if: steps.gate.outputs.skip_coverage != 'true'
+        if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
         with:
           pattern: test-run-ordered-ubuntu-latest
           path: got/ordered
       - uses: actions/download-artifact@v4
-        if: steps.gate.outputs.skip_coverage != 'true'
+        if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
         with:
           pattern: test-run-shard-ubuntu-latest-*
           path: got/shards
       - name: The names run are every factory/test_run.py test, once
-        if: steps.gate.outputs.skip_coverage != 'true'
+        if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -362,11 +366,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Fail if the workflow was cancelled
+        if: ${{ cancelled() }}
+        shell: bash
+        run: |
+          echo "Workflow run was cancelled." >&2
+          exit 1
       - name: Require every Windows leg to have passed
         id: gate
         shell: bash
         env:
-          CANCELLED: ${{ cancelled() }}
           EVENT_NAME: ${{ github.event_name }}
           CHANGES: ${{ needs.changes.result }}
           DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
@@ -375,8 +384,7 @@ jobs:
           OTHER: ${{ needs.other-windows.result }}
         run: |
           set -euo pipefail
-          echo "cancelled=$CANCELLED event=$EVENT_NAME changes=$CHANGES docs_only=$DOCS_ONLY ordered=$ORDERED shards=$SHARDS other=$OTHER"
-          test "$CANCELLED" != true
+          echo "event=$EVENT_NAME changes=$CHANGES docs_only=$DOCS_ONLY ordered=$ORDERED shards=$SHARDS other=$OTHER"
           if [ "$EVENT_NAME" = pull_request ] && [ "$CHANGES" = success ] && [ "$DOCS_ONLY" = true ]; then
             for r in "$ORDERED" "$SHARDS" "$OTHER"; do
               if [ "$r" != skipped ] && [ "$r" != success ]; then
@@ -393,23 +401,23 @@ jobs:
           test "$OTHER" = success
           echo "skip_coverage=false" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v5
-        if: steps.gate.outputs.skip_coverage != 'true'
+        if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
       - uses: actions/setup-python@v6
-        if: steps.gate.outputs.skip_coverage != 'true'
+        if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
         with:
           python-version: "3.x"
       - uses: actions/download-artifact@v4
-        if: steps.gate.outputs.skip_coverage != 'true'
+        if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
         with:
           pattern: test-run-ordered-windows-latest
           path: got/ordered
       - uses: actions/download-artifact@v4
-        if: steps.gate.outputs.skip_coverage != 'true'
+        if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
         with:
           pattern: test-run-shard-windows-latest-*
           path: got/shards
       - name: The names run are every factory/test_run.py test, once
-        if: steps.gate.outputs.skip_coverage != 'true'
+        if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
         shell: bash
         run: |
           set -euo pipefail

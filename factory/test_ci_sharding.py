@@ -233,44 +233,131 @@ def extract_gate_script(wf_text, step_name):
     return "\n".join(body) + "\n"
 
 
+def gha_expression_problems(wf_text):
+    """Static ratchet for GitHub Actions expression contexts that pass YAML parsing
+    but fail GitHub Actions workflow validation at parse time."""
+    problems = []
+    status_fn = re.compile(r"\b(?:always|success|failure|cancelled)\s*\(")
+    in_jobs = False
+    in_steps = False
+    in_block_scalar = False
+    block_indent = 0
+    current_job = None
+    job_needs = {}
+
+    for lineno, line in enumerate(wf_text.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if in_block_scalar:
+            if indent > block_indent:
+                continue
+            in_block_scalar = False
+
+        if indent == 0:
+            in_jobs = stripped == "jobs:"
+            in_steps = False
+            current_job = None
+        elif in_jobs and indent == 2 and stripped.endswith(":"):
+            current_job = stripped[:-1]
+            in_steps = False
+            job_needs[current_job] = set()
+        elif in_jobs and current_job and indent == 4:
+            if stripped == "steps:":
+                in_steps = True
+            else:
+                in_steps = False
+                m_needs = re.match(r"^needs:\s*(.+)$", stripped)
+                if m_needs:
+                    raw = m_needs.group(1).strip().strip("[]")
+                    job_needs[current_job] = {x.strip() for x in raw.split(",") if x.strip()}
+
+        if stripped.endswith(": |") or stripped.endswith(": >") or stripped.endswith(": |-"):
+            in_block_scalar = True
+            block_indent = indent
+
+        if line.count("${{") != line.count("}}"):
+            problems.append(f"L{lineno}: unbalanced ${{{{ / }}}} expression")
+
+        exprs = re.findall(r"\$\{\{(.*?)\}\}", line)
+        if not exprs:
+            continue
+
+        is_if_line = bool(re.match(r"^(?:-\s+)?if:\s", stripped))
+        for expr in exprs:
+            if status_fn.search(expr) and not is_if_line:
+                problems.append(f"L{lineno}: status function outside if: ({expr.strip()})")
+            if in_jobs and current_job and not in_steps:
+                if re.match(r"^(name|if|runs-on|strategy|timeout-minutes):", stripped) or indent >= 6:
+                    if re.search(r"\benv\.", expr):
+                        problems.append(f"L{lineno}: disallowed env.* in job-level key ({stripped})")
+                    if re.search(r"\bsteps\.", expr) and not stripped.startswith("docs_only:"):
+                        # steps.* is only allowed under job outputs:
+                        if indent == 4:
+                            problems.append(f"L{lineno}: disallowed steps.* in job-level key ({stripped})")
+            for dep in re.findall(r"\bneeds\.([A-Za-z0-9_-]+)\b", expr):
+                if current_job and dep not in job_needs.get(current_job, set()):
+                    problems.append(f"L{lineno}: needs.{dep} not declared in {current_job}.needs")
+    return problems
+
+
+def test_workflow_uses_only_valid_gha_expression_contexts():
+    wf = WORKFLOW.read_text(encoding="utf-8")
+    assert gha_expression_problems(wf) == [], gha_expression_problems(wf)
+
+    # Ratchet fail-then-pass proof: catch status functions in env: and env.* in job-level name:/if:.
+    bad_status = "jobs:\n  t:\n    steps:\n      - env:\n          CANCELLED: ${{ cancelled() }}\n"
+    assert any("status function outside if:" in p for p in gha_expression_problems(bad_status)), bad_status
+
+    bad_env_name = "jobs:\n  t:\n    name: shard (${{ env.FACTORY_TEST_SHARDS }})\n"
+    assert any("disallowed env.*" in p for p in gha_expression_problems(bad_env_name)), bad_env_name
+
+    bad_env_if = "jobs:\n  t:\n    if: ${{ env.FOO == '1' }}\n"
+    assert any("disallowed env.*" in p for p in gha_expression_problems(bad_env_if)), bad_env_if
+
+    bad_needs = "jobs:\n  t:\n    needs: [a]\n    steps:\n      - env:\n          X: ${{ needs.b.result }}\n"
+    assert any("needs.b not declared" in p for p in gha_expression_problems(bad_needs)), bad_needs
+
+
 def test_summary_gate_is_strictly_fail_closed():
     wf = WORKFLOW.read_text(encoding="utf-8")
     bash = proc.bash()
+
+    # Both summary jobs fail closed on workflow cancellation via a dedicated if: ${{ cancelled() }} step.
+    assert wf.count("- name: Fail if the workflow was cancelled") == 2
+    assert wf.count("if: ${{ cancelled() }}") == 2
 
     for step_name in ("Require every Ubuntu leg to have passed", "Require every Windows leg to have passed"):
         script = extract_gate_script(wf, step_name)
         cases = [
             # (label, env, expect_ok, expect_skip_coverage)
-            ("pr-code-all-success", dict(CANCELLED="false", EVENT_NAME="pull_request", CHANGES="success", DOCS_ONLY="false",
+            ("pr-code-all-success", dict(EVENT_NAME="pull_request", CHANGES="success", DOCS_ONLY="false",
                                          ORDERED="success", SHARDS="success", OTHER="success"), True, "false"),
-            ("push-main-all-success", dict(CANCELLED="false", EVENT_NAME="push", CHANGES="success", DOCS_ONLY="",
+            ("push-main-all-success", dict(EVENT_NAME="push", CHANGES="success", DOCS_ONLY="",
                                            ORDERED="success", SHARDS="success", OTHER="success"), True, "false"),
-            ("pr-changes-failed-all-success", dict(CANCELLED="false", EVENT_NAME="pull_request", CHANGES="failure", DOCS_ONLY="",
+            ("pr-changes-failed-all-success", dict(EVENT_NAME="pull_request", CHANGES="failure", DOCS_ONLY="",
                                                    ORDERED="success", SHARDS="success", OTHER="success"), True, "false"),
-            ("pr-docs-only-skipped", dict(CANCELLED="false", EVENT_NAME="pull_request", CHANGES="success", DOCS_ONLY="true",
+            ("pr-docs-only-skipped", dict(EVENT_NAME="pull_request", CHANGES="success", DOCS_ONLY="true",
                                           ORDERED="skipped", SHARDS="skipped", OTHER="skipped"), True, "true"),
             # Fail-closed cases:
-            ("pr-code-shard-failed", dict(CANCELLED="false", EVENT_NAME="pull_request", CHANGES="success", DOCS_ONLY="false",
+            ("pr-code-shard-failed", dict(EVENT_NAME="pull_request", CHANGES="success", DOCS_ONLY="false",
                                           ORDERED="success", SHARDS="failure", OTHER="success"), False, None),
-            ("pr-code-shard-cancelled", dict(CANCELLED="false", EVENT_NAME="pull_request", CHANGES="success", DOCS_ONLY="false",
+            ("pr-code-shard-cancelled", dict(EVENT_NAME="pull_request", CHANGES="success", DOCS_ONLY="false",
                                              ORDERED="success", SHARDS="cancelled", OTHER="success"), False, None),
-            ("pr-code-shard-skipped", dict(CANCELLED="false", EVENT_NAME="pull_request", CHANGES="success", DOCS_ONLY="false",
+            ("pr-code-shard-skipped", dict(EVENT_NAME="pull_request", CHANGES="success", DOCS_ONLY="false",
                                            ORDERED="success", SHARDS="skipped", OTHER="success"), False, None),
-            ("pr-code-ordered-skipped", dict(CANCELLED="false", EVENT_NAME="pull_request", CHANGES="success", DOCS_ONLY="false",
+            ("pr-code-ordered-skipped", dict(EVENT_NAME="pull_request", CHANGES="success", DOCS_ONLY="false",
                                              ORDERED="skipped", SHARDS="success", OTHER="success"), False, None),
-            ("pr-code-other-failed", dict(CANCELLED="false", EVENT_NAME="pull_request", CHANGES="success", DOCS_ONLY="false",
+            ("pr-code-other-failed", dict(EVENT_NAME="pull_request", CHANGES="success", DOCS_ONLY="false",
                                           ORDERED="success", SHARDS="success", OTHER="failure"), False, None),
-            ("pr-code-other-skipped", dict(CANCELLED="false", EVENT_NAME="pull_request", CHANGES="success", DOCS_ONLY="false",
+            ("pr-code-other-skipped", dict(EVENT_NAME="pull_request", CHANGES="success", DOCS_ONLY="false",
                                            ORDERED="success", SHARDS="success", OTHER="skipped"), False, None),
-            ("pr-code-workflow-cancelled", dict(CANCELLED="true", EVENT_NAME="pull_request", CHANGES="success", DOCS_ONLY="false",
-                                                ORDERED="success", SHARDS="success", OTHER="success"), False, None),
-            ("pr-docs-workflow-cancelled", dict(CANCELLED="true", EVENT_NAME="pull_request", CHANGES="success", DOCS_ONLY="true",
-                                                ORDERED="skipped", SHARDS="skipped", OTHER="skipped"), False, None),
-            ("pr-docs-shard-cancelled", dict(CANCELLED="false", EVENT_NAME="pull_request", CHANGES="success", DOCS_ONLY="true",
+            ("pr-docs-shard-cancelled", dict(EVENT_NAME="pull_request", CHANGES="success", DOCS_ONLY="true",
                                              ORDERED="skipped", SHARDS="cancelled", OTHER="skipped"), False, None),
-            ("push-main-never-skips", dict(CANCELLED="false", EVENT_NAME="push", CHANGES="success", DOCS_ONLY="true",
+            ("push-main-never-skips", dict(EVENT_NAME="push", CHANGES="success", DOCS_ONLY="true",
                                            ORDERED="skipped", SHARDS="skipped", OTHER="skipped"), False, None),
-            ("pr-changes-failed-never-skips", dict(CANCELLED="false", EVENT_NAME="pull_request", CHANGES="failure", DOCS_ONLY="true",
+            ("pr-changes-failed-never-skips", dict(EVENT_NAME="pull_request", CHANGES="failure", DOCS_ONLY="true",
                                                    ORDERED="skipped", SHARDS="skipped", OTHER="skipped"), False, None),
         ]
         with tempfile.TemporaryDirectory(prefix="ci-gate-") as tmp:
