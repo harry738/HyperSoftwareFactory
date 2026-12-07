@@ -58,8 +58,11 @@ def _locked(jobs, job_id):
 
 def _valid(row):
     expires = row.get("expires_at") if isinstance(row, dict) else None
-    return (isinstance(row, dict) and isinstance(row.get("owner"), str) and row["owner"] != ""
-            and type(expires) in (int, float) and math.isfinite(expires))
+    try:
+        return (isinstance(row, dict) and isinstance(row.get("owner"), str) and row["owner"] != ""
+                and type(expires) in (int, float) and math.isfinite(expires))
+    except OverflowError:
+        return False
 
 
 def _gone(owner):
