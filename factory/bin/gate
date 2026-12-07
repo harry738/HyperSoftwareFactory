@@ -22,7 +22,7 @@ and NX_SKIP_NX_CACHE, plus config.json `gate_env` for any other tool's switch;
 checks.sh can test FACTORY_GATE for a cache that has no environment switch.
 
 checks.md starts with GATE, FLAKY when it flaked, COMMIT and CHECKS_SHA256: the
-sha256 of the project's checks.sh as the gate read it when it began (RM-108).
+sha256 of the project's checks.sh snapshot the gate ran (RM-108).
 
 With `runner` "docker", the gate never runs in the builder's working copy. The
 commit and the protected paths are read from the job's branch in the engine's
@@ -65,13 +65,17 @@ not reverted); checks.md gets a MUTATION line.
 An invalid block stops the gate with exit 2, as does a block in docker mode, which does not run it yet.
 """
 
+import contextlib
 import fnmatch
+import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -236,11 +240,70 @@ def run_setup(job_id, checkout):
     return code, log, int(time.monotonic() - start)
 
 
-def run_checks(worktree, capture=True, env=None, values=None, job_id=None):
+def _read_regular_bytes(path, follow_symlinks=True):
+    """Read a regular file's exact bytes from one open descriptor, without blocking on a FIFO."""
+    if not follow_symlinks and path.is_symlink():
+        raise OSError(f"{path} is a symlink")
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    if not follow_symlinks:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{path} is not a regular file")
+        with os.fdopen(fd, "rb") as f:
+            fd = None
+            return f.read()
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+@contextlib.contextmanager
+def checks_snapshot():
+    """RM-108: snapshot CHECKS once, hash those exact bytes, and yield (snapshot_path, sha256).
+    The snapshot stays named checks.sh in a private temporary folder so both local runs and
+    docker mode's proc.script_run execute those exact bytes on every attempt."""
+    try:
+        data = _read_regular_bytes(CHECKS, follow_symlinks=True)
+    except OSError as e:
+        die(f"cannot read {CHECKS}: {e}")
+    digest = hashlib.sha256(data).hexdigest()
+    with tempfile.TemporaryDirectory(prefix="factory-checks-") as tmpdir:
+        snap = Path(tmpdir) / "checks.sh"
+        fd = None
+        try:
+            fd = os.open(snap, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+            with os.fdopen(fd, "wb") as f:
+                fd = None
+                f.write(data)
+                f.flush()
+                if not proc.WINDOWS and hasattr(os, "fchmod"):
+                    os.fchmod(f.fileno(), 0o500)
+        except OSError as e:
+            die(f"cannot snapshot {CHECKS}: {e}")
+        finally:
+            if fd is not None:
+                os.close(fd)
+        yield snap, digest
+
+
+def verify_snapshot(snap, expected):
+    """Fail closed if the snapshotted checks.sh was replaced or altered during the gate run."""
+    try:
+        actual = hashlib.sha256(_read_regular_bytes(snap, follow_symlinks=False)).hexdigest()
+    except OSError as e:
+        die(f"checks.sh snapshot became unreadable: {e}")
+    if actual != expected:
+        die("checks.sh snapshot changed during the gate run")
+
+
+def run_checks(worktree, capture=True, env=None, values=None, job_id=None, script=CHECKS):
     """Returns (exit code, log, seconds running, seconds waiting for the lock). `values` are the variables the
     gate sets, for docker mode's container; env already carries them for a local run."""
+    script = Path(script)
     if DOCKER:  # the gate's clean checkout, which the launcher mounts for job_id: no lock or pass marker needed
-        p = proc.run_command("checks", job_id or Path(worktree).name, [bash(), CHECKS.as_posix()], worktree, env,
+        p = proc.run_command("checks", job_id or Path(worktree).name, [bash(), script.as_posix()], worktree, env,
                              values=values, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                              start_new_session=not proc.WINDOWS)
         start = time.monotonic()
@@ -255,7 +318,7 @@ def run_checks(worktree, capture=True, env=None, values=None, job_id=None):
         start = time.monotonic()
         head = clean_head(worktree)
         pipe = subprocess.PIPE if capture else None
-        p = proc.run_command("checks", Path(worktree).name, [bash(), CHECKS.as_posix()], worktree, env,
+        p = proc.run_command("checks", Path(worktree).name, [bash(), script.as_posix()], worktree, env,
                              values=values, stdout=pipe, stderr=pipe, text=True, start_new_session=not proc.WINDOWS)
         code, log = finish(p, "checks.sh")
         # binley: remember a clean pass, so the Stop hook needn't run the same checks again
@@ -303,25 +366,29 @@ def gate(job_id, merge):
     name = "merge-checks" if merge else "checks"
     env, retry, setup, holdout = {**os.environ, **NO_CACHE}, None, None, None
     pass_flake = CONFIG.get("flaky_policy", "fail") == "pass"
-    checks_sha256 = proc.file_sha256(CHECKS) or "unreadable"  # RM-108: which checks.sh judged this commit
-    try:
-        checkout = clean_checkout(job, commit) if DOCKER else worktree
-        if DOCKER and SETUP.exists():
-            setup = run_setup(job_id, checkout)
-            (round_dir / f"{name}-setup.log").write_text(setup[1])
-        if setup and setup[0] != 0:  # nothing to check: the gate fails on the setup's exit code
-            code, log, seconds, waited = setup[0], setup[1], setup[2], 0
-        else:
-            code, log, seconds, waited = run_checks(checkout, env=env, values=NO_CACHE, job_id=job_id)  # the gate's own run
-            # once more, same environment and checkout: a flake is not the change's fault. Not after a timeout.
-            if code not in (0, TIMED_OUT) and not protected:
-                retry = run_checks(checkout, env=env, values=NO_CACHE, job_id=job_id)
-            if proc.holdouts_on(CONFIG) and not protected and (code == 0 or (retry and retry[0] == 0 and pass_flake)):
-                holdout = run_holdouts(job_id, checkout, env)  # RM-070: only after checks.sh passed
-    finally:
-        if DOCKER:  # pass or fail, the clean checkout and its setup's cache go
-            proc.remove_tree(WORK / "runs" / job_id / "gate")
-            shutil.rmtree(WORK / "caches" / "gate" / job_id, ignore_errors=True)
+    with checks_snapshot() as (checks_snap, checks_sha256):  # RM-108: hash and run the same bytes
+        try:
+            checkout = clean_checkout(job, commit) if DOCKER else worktree
+            if DOCKER and SETUP.exists():
+                setup = run_setup(job_id, checkout)
+                (round_dir / f"{name}-setup.log").write_text(setup[1])
+            if setup and setup[0] != 0:  # nothing to check: the gate fails on the setup's exit code
+                code, log, seconds, waited = setup[0], setup[1], setup[2], 0
+            else:
+                verify_snapshot(checks_snap, checks_sha256)
+                code, log, seconds, waited = run_checks(checkout, env=env, values=NO_CACHE, job_id=job_id,
+                                                        script=checks_snap)  # the gate's own run
+                # once more, same environment and checkout: a flake is not the change's fault. Not after a timeout.
+                if code not in (0, TIMED_OUT) and not protected:
+                    verify_snapshot(checks_snap, checks_sha256)
+                    retry = run_checks(checkout, env=env, values=NO_CACHE, job_id=job_id, script=checks_snap)
+                verify_snapshot(checks_snap, checks_sha256)
+                if proc.holdouts_on(CONFIG) and not protected and (code == 0 or (retry and retry[0] == 0 and pass_flake)):
+                    holdout = run_holdouts(job_id, checkout, env)  # RM-070: only after checks.sh passed
+        finally:
+            if DOCKER:  # pass or fail, the clean checkout and its setup's cache go
+                proc.remove_tree(WORK / "runs" / job_id / "gate")
+                shutil.rmtree(WORK / "caches" / "gate" / job_id, ignore_errors=True)
     setup_failed = bool(setup and setup[0] != 0)
     flaky = retry is not None and retry[0] == 0
     passed = code == 0 or (flaky and pass_flake)
