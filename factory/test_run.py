@@ -4,6 +4,11 @@ with stand-ins for gh and claude and a local bare repo as origin.
 Run from anywhere: python factory/test_run.py
 Needs git and bash. No GitHub access and no model calls. A full run takes several
 minutes on Windows; the runner prints the seconds per test and in total.
+
+Unset, every test runs in this process, in definition order. CI sets
+FACTORY_TEST_PART=ordered (or --ordered) for the prefix, or
+FACTORY_TEST_PART=parallel with FACTORY_TEST_SHARD and FACTORY_TEST_SHARDS
+(or --shard k/N) for one shard of the later tests.
 """
 
 import importlib.machinery
@@ -2911,13 +2916,218 @@ def test_the_holdout_stage_writes_holdouts_sh_before_the_first_build():
     finally:
         config(holdouts=False)
 
-if __name__ == "__main__":
+DEFAULT_SHARDS = 4
+
+# The two tests a parallel shard replays so the project exists and issue #1 is
+# no longer queued. They also run in the ordered prefix, which is where the suite
+# counts them.
+SETUP_TESTS = (
+    "test_onboard_registers_clones_and_reports",
+    "test_run_takes_an_issue_to_a_pr_waiting_for_the_operator",
+)
+
+# ponytail: tests after this one run in CI shards, each in its own process after
+# SETUP_TESTS only. Limit: a shard does not see jobs the ordered prefix created, so
+# only a test that passes in that fresh process belongs after this name. A local run
+# leaves FACTORY_TEST_PART unset and still runs every test in order in one process.
+PARALLEL_AFTER = "test_status_lists_every_job"
+
+
+def parse_pos_int(raw, label):
+    if not isinstance(raw, str) or not re.fullmatch(r"[1-9][0-9]*", raw):
+        sys.exit(f"invalid {label}: {raw!r}")
+    return int(raw)
+
+
+def parse_shard_spec(spec):
+    if not isinstance(spec, str) or not re.fullmatch(r"[1-9][0-9]*/[1-9][0-9]*", spec):
+        sys.exit(f"invalid shard spec {spec!r}; expected k/N with 1 <= k <= N")
+    shard_s, total_s = spec.split("/", 1)
+    shard, total = int(shard_s), int(total_s)
+    if not 1 <= shard <= total:
+        sys.exit(f"invalid shard spec {spec!r}; expected 1 <= k <= N")
+    return shard, total
+
+
+def case_names():
+    return [name for name, test in list(globals().items()) if name.startswith("test_") and callable(test)]
+
+
+def split_names(names):
+    if PARALLEL_AFTER not in names:
+        sys.exit(f"parallel boundary {PARALLEL_AFTER} is not a test")
+    cut = names.index(PARALLEL_AFTER) + 1
+    ordered, parallel = names[:cut], names[cut:]
+    missing_setup = [s for s in SETUP_TESTS if s not in ordered]
+    if missing_setup:
+        sys.exit(f"setup tests missing from ordered prefix: {', '.join(missing_setup)}")
+    if not ordered or not parallel:
+        sys.exit("the ordered prefix and the parallel tests must both be non-empty")
+    return ordered, parallel
+
+
+def shard_names(parallel, shard, total):
+    """1-based shard. Round-robin in definition order, so the split is stable and balanced."""
+    if (isinstance(shard, bool) or isinstance(total, bool)
+            or not isinstance(shard, int) or not isinstance(total, int)
+            or total < 1 or not 1 <= shard <= total):
+        sys.exit(f"FACTORY_TEST_SHARD must be from 1 to {total}, got {shard}")
+    return [name for i, name in enumerate(parallel) if i % total == shard - 1]
+
+
+def assert_coverage(groups, expected):
+    """Each name once, and the union equal to expected. A missing, extra or repeated name fails."""
+    flat = [name for group in groups for name in group]
+    seen, dupes = set(), set()
+    for name in flat:
+        if name in seen:
+            dupes.add(name)
+        seen.add(name)
+    if dupes:
+        sys.exit("duplicate tests: " + ", ".join(sorted(dupes)))
+    missing = [name for name in expected if name not in seen]
+    expected_set = set(expected)
+    extra = [name for name in flat if name not in expected_set]
+    if missing or extra or len(flat) != len(expected):
+        sys.exit(f"coverage mismatch: missing={missing} extra={extra} got={len(flat)} expected={len(expected)}")
+    print(f"coverage ok: {len(expected)} tests in {len(groups)} groups")
+
+
+def run_named(names):
+    funcs = {name: test for name, test in list(globals().items()) if name.startswith("test_") and callable(test)}
+    missing = [name for name in names if name not in funcs]
+    if missing:
+        sys.exit("unknown tests: " + ", ".join(missing))
     began = time.monotonic()
     set_up()
-    for name, test in list(globals().items()):
-        if name.startswith("test_"):
-            start = time.monotonic()
-            test()
-            print(f"ok  {name}  ({time.monotonic() - start:.0f}s)", flush=True)
+    for name in names:
+        start = time.monotonic()
+        funcs[name]()
+        print(f"ok  {name}  ({time.monotonic() - start:.0f}s)", flush=True)
     print(f"total  {time.monotonic() - began:.0f}s")
     print("all passed")
+
+
+def write_names(names):
+    path = os.environ.get("FACTORY_TEST_LIST_OUT")
+    if path:
+        Path(path).write_text("".join(name + "\n" for name in names), encoding="utf-8", newline="\n")
+
+
+def run_only(name):
+    """One test in this process. Replays its SETUP_TESTS prefix first; ordered tests
+    outside SETUP_TESTS may depend on earlier ordered tests and should use ordered mode."""
+    names = case_names()
+    if name not in names:
+        sys.exit(f"unknown test {name}")
+    if name in SETUP_TESTS:
+        seq = list(SETUP_TESTS[:SETUP_TESTS.index(name) + 1])
+    else:
+        seq = list(SETUP_TESTS) + [name]
+    run_named(seq)
+    write_names([name])
+
+
+def run_parallel(shard, total):
+    """Each chosen test in a fresh process, so one test cannot see the previous one's jobs."""
+    chosen = shard_names(split_names(case_names())[1], shard, total)
+    if not chosen:
+        sys.exit(f"shard {shard}/{total} has no tests")
+    for name in chosen:
+        env = os.environ.copy()
+        for key in ("FACTORY_TEST_PART", "FACTORY_TEST_SHARD", "FACTORY_TEST_SHARDS", "FACTORY_TEST_LIST_OUT"):
+            env.pop(key, None)
+        env["FACTORY_TEST_ONLY"] = name
+        res = subprocess.run([sys.executable, str(Path(__file__).resolve())], env=env)
+        if res.returncode != 0:
+            sys.exit(res.returncode)
+    write_names(chosen)
+    print("all passed")
+
+
+def cleanup_empty_tmp():
+    try:
+        TMP.rmdir()
+    except OSError:
+        pass
+
+
+def main(argv):
+    names = case_names()
+    if argv:
+        cmd, rest = argv[0], argv[1:]
+        if cmd == "--list" and not rest:
+            cleanup_empty_tmp()
+            print("\n".join(names))
+            return
+        if cmd == "--list-ordered" and not rest:
+            cleanup_empty_tmp()
+            ordered, _parallel = split_names(names)
+            print("\n".join(ordered))
+            return
+        if cmd == "--list-shard" and len(rest) == 1:
+            cleanup_empty_tmp()
+            shard, total = parse_shard_spec(rest[0])
+            _ordered, parallel = split_names(names)
+            chosen = shard_names(parallel, shard, total)
+            if not chosen:
+                sys.exit(f"shard {shard}/{total} has no tests")
+            print("\n".join(chosen))
+            return
+        if cmd == "--check-partition" and len(rest) <= 1:
+            cleanup_empty_tmp()
+            raw_total = rest[0] if rest else os.environ.get("FACTORY_TEST_SHARDS", str(DEFAULT_SHARDS))
+            total = parse_pos_int(raw_total, "FACTORY_TEST_SHARDS")
+            ordered, parallel = split_names(names)
+            groups = [ordered] + [shard_names(parallel, shard, total) for shard in range(1, total + 1)]
+            if any(not group for group in groups):
+                sys.exit(f"a shard is empty with {total} shards")
+            assert_coverage(groups, names)
+            return
+        if cmd == "--check-coverage":
+            cleanup_empty_tmp()
+            if not rest:
+                sys.exit("pass the name-list files")
+            groups = []
+            for path in rest:
+                p = Path(path)
+                if not p.is_file():
+                    sys.exit(f"missing name list: {path}")
+                got = [line.strip() for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+                if not got:
+                    sys.exit(f"empty name list: {path}")
+                groups.append(got)
+            assert_coverage(groups, names)
+            return
+        if cmd == "--ordered" and not rest:
+            ordered, _parallel = split_names(names)
+            run_named(ordered)
+            write_names(ordered)
+            return
+        if cmd == "--shard" and len(rest) == 1:
+            shard, total = parse_shard_spec(rest[0])
+            run_parallel(shard, total)
+            return
+        cleanup_empty_tmp()
+        sys.exit(f"unknown arguments: {' '.join(argv)}")
+
+    only = os.environ.get("FACTORY_TEST_ONLY")
+    part = os.environ.get("FACTORY_TEST_PART", "")
+    if only:
+        run_only(only)
+    elif part == "ordered":
+        ordered, _parallel = split_names(names)
+        run_named(ordered)
+        write_names(ordered)
+    elif part == "parallel":
+        shard = parse_pos_int(os.environ.get("FACTORY_TEST_SHARD", ""), "FACTORY_TEST_SHARD")
+        total = parse_pos_int(os.environ.get("FACTORY_TEST_SHARDS", ""), "FACTORY_TEST_SHARDS")
+        run_parallel(shard, total)
+    elif part:
+        sys.exit(f"unknown FACTORY_TEST_PART {part!r}")
+    else:
+        run_named(names)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
