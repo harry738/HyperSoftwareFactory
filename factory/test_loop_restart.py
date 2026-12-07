@@ -5,8 +5,10 @@ counter, never restarts mid-run, and still stops on the stop file.
 Run from anywhere: python factory/test_loop_restart.py
 """
 
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -176,6 +178,67 @@ def test_restart_uses_os_execv_on_posix_and_digest_ignores_pycache():
                     os.environ.pop("FACTORY_LOOP_RUN", None)
                 else:
                     os.environ["FACTORY_LOOP_RUN"] = prev
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_failed_startup_digest_restarts_once_digest_succeeds():
+    mod = load_factory_module()
+    tmp = Path(tempfile.mkdtemp(prefix="factory-startup-digest-"))
+    try:
+        home = tmp / "home"
+        (home / "projects" / "demo").mkdir(parents=True)
+        (home / "projects" / "demo" / "config.json").write_text(json.dumps({"repo": "example/demo"}), encoding="utf-8")
+        (home / "work" / "demo").mkdir(parents=True)
+        stop = home / "work" / "demo" / "stop"
+
+        class Restarted(Exception):
+            pass
+
+        calls = []
+
+        def fake_run(_name):
+            calls.append(1)
+            if len(calls) >= 2:
+                stop.touch()
+            return 0
+
+        def fake_restart(name, every, next_run):
+            raise Restarted((name, every, next_run))
+
+        buf = io.StringIO()
+        new_digest = "abcdef123456" + "0" * 52
+        with (
+            mock.patch.object(mod, "HOME", home),
+            mock.patch.object(mod, "run", side_effect=fake_run),
+            mock.patch.object(mod, "engine_digest", side_effect=[None, new_digest]),
+            mock.patch.object(mod, "restart_loop", side_effect=fake_restart),
+            mock.patch.object(mod.time, "sleep"),
+            contextlib.redirect_stdout(buf),
+        ):
+            try:
+                mod.loop("demo", 0)
+            except Restarted as e:
+                assert e.args[0] == ("demo", 0, 2), e.args
+            else:
+                raise AssertionError("expected restart once engine_digest succeeded after startup failure:\n" + buf.getvalue())
+        out = buf.getvalue()
+        assert "loop: engine changed (unknown -> abcdef123456), restarting before run 2" in out, out
+
+        # If engine_digest stays unreadable (None -> None), do not restart.
+        calls.clear()
+        stop.unlink(missing_ok=True)
+        buf2 = io.StringIO()
+        with (
+            mock.patch.object(mod, "HOME", home),
+            mock.patch.object(mod, "run", side_effect=fake_run),
+            mock.patch.object(mod, "engine_digest", side_effect=[None, None, None]),
+            mock.patch.object(mod, "restart_loop", side_effect=fake_restart),
+            mock.patch.object(mod.time, "sleep"),
+            contextlib.redirect_stdout(buf2),
+        ):
+            mod.loop("demo", 0)
+        assert "restarting" not in buf2.getvalue(), buf2.getvalue()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

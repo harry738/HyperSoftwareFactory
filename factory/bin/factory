@@ -425,8 +425,9 @@ def loop(name, every):
         if stop.exists():
             break
         current = engine_digest()
-        if started is not None and current is not None and current != started:
-            say(f"engine changed ({started[:12]} -> {current[:12]}), restarting before run {n}")
+        if current is not None and current != started:
+            old = started[:12] if started is not None else "unknown"
+            say(f"engine changed ({old} -> {current[:12]}), restarting before run {n}")
             restart_loop(name, every, n)
     say("stop file found, stopping")
 
