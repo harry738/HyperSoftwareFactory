@@ -421,6 +421,211 @@ def test_parallel_pr_changelog_fragments_do_not_conflict():
         assert version.fold_changelog(root / "CHANGELOG.md", d) == []
 
 
+def test_fenced_code_blocks_in_changelog_are_ignored():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        d = root / "changelog.d"
+        d.mkdir()
+        frag = d / "01-a.md"
+        frag.write_text("### Added\n\n- `RM-108`: real entry.\n", encoding="utf-8")
+
+        # Only a fenced Unreleased heading: must fail closed and leave fragment intact.
+        cl = root / "CHANGELOG.md"
+        fenced_only = (
+            "# Changelog\n\n"
+            "```markdown\n"
+            "## [Unreleased]\n\n"
+            "## [1.0.0]\n"
+            "```\n\n"
+            "## [0.1.0]\n"
+        )
+        cl.write_text(fenced_only, encoding="utf-8")
+        try:
+            version.fold_changelog(cl, d)
+            raise AssertionError("folded into a fenced [Unreleased] block")
+        except ValueError:
+            pass
+        assert cl.read_text(encoding="utf-8") == fenced_only
+        assert frag.exists()
+
+        # Fenced examples with ``` and ~~~ beside a real [Unreleased] section: fold hits only the real section.
+        real_with_fences = (
+            "# Changelog\n\n"
+            "~~~markdown\n"
+            "## [Unreleased]\n\n"
+            "### Added\n\n"
+            "- example\n"
+            "## [9.9.9]\n"
+            "~~~\n\n"
+            "## [Unreleased]\n\n"
+            "### Added\n\n"
+            "- `RM-001`: existing.\n"
+            "  ```markdown\n"
+            "  ## [0.9.0]\n"
+            "  ### Fixed\n"
+            "  ```\n\n"
+            "## [0.1.0]\n"
+        )
+        cl.write_text(real_with_fences, encoding="utf-8")
+        folded = version.fold_changelog(cl, d)
+        assert [p.name for p in folded] == ["01-a.md"]
+        out = cl.read_text(encoding="utf-8")
+        assert "~~~markdown\n## [Unreleased]\n\n### Added\n\n- example\n## [9.9.9]\n~~~" in out
+        assert "  ```\n- `RM-108`: real entry.\n\n## [0.1.0]\n" in out
+
+        # No-op fold (0 fragments) still rejects duplicate ### sections under [Unreleased].
+        cl.write_text("# Changelog\n\n## [Unreleased]\n\n### Added\n\n- a\n\n### Added\n\n- b\n", encoding="utf-8")
+        try:
+            version.fold_changelog(cl, d)
+            raise AssertionError("no-op fold accepted duplicate ### Added sections")
+        except ValueError:
+            pass
+
+
+def test_lock_path_ignores_tmpdir_and_serializes_shared_dir():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        cl = repo / "CHANGELOG.md"
+        cl.write_text("# Changelog\n\n## [Unreleased]\n\n## [0.1.0]\n", encoding="utf-8")
+        d = repo / "changelog.d"
+        d.mkdir()
+        (d / "README.md").write_text("# readme\n", encoding="utf-8")
+        git(repo, "add", ".")
+        git(repo, "commit", "-q", "-m", "init")
+
+        # Two processes with different TMPDIR/TEMP/TMP compute the exact same lockfile inside .git/.
+        probe = f"import sys; sys.path.insert(0, {str(BIN)!r}); import version; print(version.fold_lock_path({str(cl)!r}))"
+        t1, t2 = root / "tmp1", root / "tmp2"
+        t1.mkdir()
+        t2.mkdir()
+        env1 = {**os.environ, "TMPDIR": str(t1), "TEMP": str(t1), "TMP": str(t1)}
+        env2 = {**os.environ, "TMPDIR": str(t2), "TEMP": str(t2), "TMP": str(t2)}
+        p1 = subprocess.run([sys.executable, "-c", probe], env=env1, capture_output=True, text=True, check=True).stdout.strip()
+        p2 = subprocess.run([sys.executable, "-c", probe], env=env2, capture_output=True, text=True, check=True).stdout.strip()
+        assert p1 == p2, (p1, p2)
+        assert (repo / ".git").resolve() in Path(p1).resolve().parents, p1
+
+        # Folding leaves zero untracked lock/staging files in the git working tree.
+        (d / "01-a.md").write_text("### Added\n\n- `RM-108`: clean tree.\n", encoding="utf-8")
+        assert [p.name for p in version.fold_changelog(cl, d)] == ["01-a.md"]
+        status = subprocess.run(["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True, check=True).stdout
+        assert ".lock" not in status and "staging" not in status, status
+
+        # Shared --dir with two different --changelog targets still serializes via the dir lock.
+        cl_a = root / "CHANGELOG_A.md"
+        cl_b = root / "CHANGELOG_B.md"
+        shared_d = root / "shared.d"
+        shared_d.mkdir()
+        cl_a.write_text("# Changelog\n\n## [Unreleased]\n\n## [0.1.0]\n", encoding="utf-8")
+        cl_b.write_text("# Changelog\n\n## [Unreleased]\n\n## [0.1.0]\n", encoding="utf-8")
+        (shared_d / "01-shared.md").write_text("### Added\n\n- `RM-112`: shared dir item.\n", encoding="utf-8")
+        ready = root / "shared-ready"
+        child_code = (
+            f"import sys; sys.path.insert(0, {str(BIN)!r}); import version; from pathlib import Path\n"
+            f"real = version._acquire_one_lock\n"
+            f"def hooked(lp):\n"
+            f"    Path({str(ready)!r}).write_text('ready')\n"
+            f"    return real(lp)\n"
+            f"version._acquire_one_lock = hooked\n"
+            f"version.fold_changelog({str(cl_b)!r}, {str(shared_d)!r})\n"
+        )
+        with version._fold_lock(cl_a, shared_d):
+            child = subprocess.Popen([sys.executable, "-c", child_code], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     text=True, stdin=subprocess.DEVNULL)
+            deadline = time.monotonic() + 15
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert ready.exists(), "child did not reach lock attempt"
+            time.sleep(0.15)
+            assert child.poll() is None, ("child sharing --dir did not wait", child.communicate())
+            # Simulate first fold consuming the shared fragment while holding the lock.
+            cl_a.write_text("# Changelog\n\n## [Unreleased]\n\n### Added\n\n- `RM-112`: shared dir item.\n\n## [0.1.0]\n",
+                            encoding="utf-8")
+            (shared_d / "01-shared.md").unlink()
+        out, err = child.communicate(timeout=30)
+        assert child.returncode == 0, (out, err)
+        assert "`RM-112`" in cl_a.read_text(encoding="utf-8")
+        assert "`RM-112`" not in cl_b.read_text(encoding="utf-8")
+
+
+def test_concurrent_fragment_replacement_is_preserved_and_staging_recovers():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cl = root / "CHANGELOG.md"
+        cl.write_text("# Changelog\n\n## [Unreleased]\n\n## [0.1.0]\n", encoding="utf-8")
+        d = root / "changelog.d"
+        d.mkdir()
+        (d / "01-a.md").write_text("### Added\n\n- `RM-101`: original version.\n", encoding="utf-8")
+
+        # Simulate an external writer publishing a replacement 01-a.md AFTER fold claimed the original.
+        real_read = version._read_changelog
+        injected = []
+
+        def hook_read(path):
+            if not injected:
+                injected.append(True)
+                (d / "01-a.md").write_text("### Added\n\n- `RM-999`: concurrent update.\n", encoding="utf-8")
+            return real_read(path)
+
+        version._read_changelog = hook_read
+        try:
+            folded = version.fold_changelog(cl, d)
+        finally:
+            version._read_changelog = real_read
+
+        assert [p.name for p in folded] == ["01-a.md"]
+        assert "`RM-101`: original version." in cl.read_text(encoding="utf-8")
+        # The concurrent replacement MUST still exist and be folded by the next fold!
+        assert (d / "01-a.md").exists()
+        assert "`RM-999`" in (d / "01-a.md").read_text(encoding="utf-8")
+        assert [p.name for p in version.fold_changelog(cl, d)] == ["01-a.md"]
+        final = cl.read_text(encoding="utf-8")
+        assert "`RM-101`" in final and "`RM-999`" in final
+        assert not (d / "01-a.md").exists()
+
+        # Rollback on validation failure must NOT clobber a concurrent writer's replacement.
+        (d / "02-good.md").write_text("### Added\n\n- `RM-201`: staged before fail.\n", encoding="utf-8")
+        (d / "03-bad.md").write_text("### Added\n\n- missing RM\n", encoding="utf-8")
+        real_parse = version.parse_fragment
+        replaced_during_fail = []
+
+        def hook_parse(text, name="<fragment>"):
+            if name == "03-bad.md" and not replaced_during_fail:
+                replaced_during_fail.append(True)
+                (d / "02-good.md").write_text("### Added\n\n- `RM-888`: writer replaced during fail.\n", encoding="utf-8")
+            return real_parse(text, name=name)
+
+        version.parse_fragment = hook_parse
+        try:
+            try:
+                version.fold_changelog(cl, d)
+                raise AssertionError("expected ValueError on 03-bad.md")
+            except ValueError:
+                pass
+        finally:
+            version.parse_fragment = real_parse
+
+        assert "`RM-888`" in (d / "02-good.md").read_text(encoding="utf-8")
+        (d / "03-bad.md").write_text("### Added\n\n- `RM-202`: fixed bad.\n", encoding="utf-8")
+        version.fold_changelog(cl, d)
+        recovered_cl = cl.read_text(encoding="utf-8")
+        for needle in ("`RM-201`", "`RM-888`", "`RM-202`"):
+            assert needle in recovered_cl, (needle, recovered_cl)
+        assert not version._staging_dir_for(d).exists()
+
+        # Crash recovery: leftover file in staging dir is recovered on next fold and staging dir is removed.
+        staging = version._staging_dir_for(d)
+        staging.mkdir(mode=0o700, exist_ok=True)
+        (staging / "04-crashed.md").write_text("### Fixed\n\n- `RM-303`: recovered after crash.\n", encoding="utf-8")
+        folded_rec = version.fold_changelog(cl, d)
+        assert [p.name for p in folded_rec] == ["04-crashed.md"]
+        assert "`RM-303`: recovered after crash." in cl.read_text(encoding="utf-8")
+        assert not staging.exists()
+
+
 def test_fold_serializes_concurrent_processes_and_releases_on_error():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -431,14 +636,33 @@ def test_fold_serializes_concurrent_processes_and_releases_on_error():
         d.mkdir()
         (d / "01-a.md").write_text("### Added\n\n- `RM-101`: from A.\n", encoding="utf-8")
 
-        # Hold the fold lock to simulate Run A mid-transaction; Run B must wait and never read stale inputs.
-        with version._fold_lock(cl):
-            child = subprocess.Popen(
-                [sys.executable, str(BIN / "version.py"), "fold", "--dir", str(d), "--changelog", str(cl)],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL,
-            )
-            time.sleep(0.6)
+        # Synchronized handshake: child signals right before lock attempt and must not read inputs while lock is held.
+        ready_file = root / "child-ready"
+        read_marker = root / "child-read"
+        child_script = (
+            f"import sys; sys.path.insert(0, {str(BIN)!r}); import version; from pathlib import Path\n"
+            f"real_lock = version._acquire_one_lock\n"
+            f"real_read = version._read_changelog\n"
+            f"def hooked_lock(lp):\n"
+            f"    Path({str(ready_file)!r}).write_text('ready')\n"
+            f"    return real_lock(lp)\n"
+            f"def hooked_read(p):\n"
+            f"    Path({str(read_marker)!r}).write_text('read')\n"
+            f"    return real_read(p)\n"
+            f"version._acquire_one_lock = hooked_lock\n"
+            f"version._read_changelog = hooked_read\n"
+            f"version.fold_changelog({str(cl)!r}, {str(d)!r})\n"
+        )
+        with version._fold_lock(cl, d):
+            child = subprocess.Popen([sys.executable, "-c", child_script], stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
+            deadline = time.monotonic() + 15
+            while not ready_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert ready_file.exists(), "child never reached lock attempt"
+            time.sleep(0.15)
             assert child.poll() is None, ("second fold did not wait for the lock", child.communicate())
+            assert not read_marker.exists(), "child read changelog before acquiring lock"
             assert (d / "01-a.md").exists()
 
             # Simulate Run A finishing: writes RM-101 + RM-102, deletes 01-a.md, then a new fragment 03-c.md arrives.
@@ -452,12 +676,11 @@ def test_fold_serializes_concurrent_processes_and_releases_on_error():
 
         out, err = child.communicate(timeout=30)
         assert child.returncode == 0, (out, err)
+        assert read_marker.exists()
         final = cl.read_text(encoding="utf-8")
         for needle in ("`RM-001`", "`RM-101`", "`RM-102`", "`RM-103`"):
             assert needle in final, (needle, final)
         assert not (d / "03-c.md").exists()
-        # Lockfile lives in system temp dir, never inside the repo or changelog.d/.
-        assert not [p for p in root.iterdir() if p.suffix == ".lock"]
 
         # Lock is released when a fold fails on an invalid fragment, so a subsequent fold succeeds.
         bad = d / "04-bad.md"
@@ -475,17 +698,34 @@ def test_fold_serializes_concurrent_processes_and_releases_on_error():
         assert r.returncode == 0, (r.stdout, r.stderr)
         assert "`RM-104`" in cl.read_text(encoding="utf-8")
 
-        # Two real simultaneous fold subprocesses both succeed without dropping any fragment entry.
+        # Two simultaneous fold subprocesses synchronized at the lock attempt both succeed with zero dropped entries.
         (d / "05-x.md").write_text("### Added\n\n- `RM-105`: concurrent X.\n", encoding="utf-8")
         (d / "06-y.md").write_text("### Fixed\n\n- `RM-106`: concurrent Y.\n", encoding="utf-8")
-        p1 = subprocess.Popen(
-            [sys.executable, str(BIN / "version.py"), "fold", "--dir", str(d), "--changelog", str(cl)],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL,
-        )
-        p2 = subprocess.Popen(
-            [sys.executable, str(BIN / "version.py"), "fold", "--dir", str(d), "--changelog", str(cl)],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL,
-        )
+        r1, r2 = root / "p1-ready", root / "p2-ready"
+
+        def make_barrier_script(rf):
+            return (
+                f"import sys; sys.path.insert(0, {str(BIN)!r}); import version; from pathlib import Path\n"
+                f"real = version._acquire_one_lock\n"
+                f"def hooked(lp):\n"
+                f"    Path({str(rf)!r}).write_text('ready')\n"
+                f"    return real(lp)\n"
+                f"version._acquire_one_lock = hooked\n"
+                f"version.fold_changelog({str(cl)!r}, {str(d)!r})\n"
+            )
+
+        with version._fold_lock(cl, d):
+            p1 = subprocess.Popen([sys.executable, "-c", make_barrier_script(r1)], stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
+            p2 = subprocess.Popen([sys.executable, "-c", make_barrier_script(r2)], stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
+            deadline = time.monotonic() + 15
+            while not (r1.exists() and r2.exists()) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert r1.exists() and r2.exists(), "both children did not reach lock attempt"
+            time.sleep(0.15)
+            assert p1.poll() is None and p2.poll() is None, "a child bypassed the held lock"
+
         o1, e1 = p1.communicate(timeout=30)
         o2, e2 = p2.communicate(timeout=30)
         assert p1.returncode == 0 and p2.returncode == 0, ((p1.returncode, o1, e1), (p2.returncode, o2, e2))
