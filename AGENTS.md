@@ -61,6 +61,17 @@ The only page is the dashboard: `cd factory && python -m http.server`, then open
 - When building or running HSF costs you time (slow or flaky CI, a merge conflict, a missing tool, a confusing command), tell the operator in one line: what happened, what it cost, what you did. The operator keeps a private friction log and triages it weekly into issues.
 - Do not file an issue for it yourself; the weekly triage checks for duplicates and words it for this public repo.
 
+## Never lose work
+
+Agent runs cost money. Code or work that was paid for is not thrown away without a stated reason.
+
+- **Push early.** Commit and push work in progress to your own branch before any long test run or wait, and before your turn ends. A work-in-progress push is marked `wip:` in its commit subject and its pull request stays a draft; the pre-push self-check (Build Rule 2) applies when the pull request leaves draft, not to `wip:` pushes. "Not committed, not pushed" is a failure to report, not a status.
+- **Stay in your own lane.** Work only in your own worktree and on your own branch, named with your agent's prefix (`claude/`, `cursor/`, `antigravity/`, `codex/`). Never delete, reset, rebase or force-push a branch or worktree another agent or the factory made.
+- **No destructive shortcut on unsaved work.** Before `git reset --hard`, `git clean`, `git checkout -- <path>`, `git branch -D`, `git worktree remove` or deleting a checkout, the work is either pushed or saved (a commit, a stash, or a backup ref). Use `git push --force-with-lease`, never a plain `--force`, and never on `main` or a shared integration branch.
+- **Resolve, don't drop.** In a merge conflict keep both sides' intent. After resolving, check that the pull request's own diff against its base is unchanged and that nothing from the base was removed.
+- **A discard needs a reason.** Closing a pull request unmerged, rejecting a job or abandoning a branch gets one line on the pull request or issue saying why (duplicate of #N, superseded, wrong approach). Leave the branch in place; the operator deletes it.
+- **If work is lost anyway**, stop and tell the operator at once: what was lost, what it cost, and what destroyed it. Recover first (the remote, `git reflog`, a backup ref), then the loss goes in the friction log as a work-loss row. Its fix must include the guard that stops it happening again (a check, an archive step or a rule here), not only the repair.
+
 ## Public repo
 
 This repo is public. Nothing in it names a real project, a private repo or a local path: not code, tests, docs, examples or commit messages. Those live in the private factory home (`$FACTORY_HOME`), with each project's `checks.sh`, `setup.sh` and path rules. Secrets are in neither. Examples use placeholders such as `your-org/project-alpha`.
@@ -83,5 +94,5 @@ Codex follows this section ([Review GitHub pull requests with Codex](https://lea
 These rules bind a coding agent that changes this repo in its own session (Claude Code, Cursor, Codex). A factory job agent keeps following [.claude/agents/builder.md](.claude/agents/builder.md).
 
 1. **Spec gate** (principle 2, spec before build). Start the build, and open its pull request, from an approved issue or a roadmap row (an RM number, or RM-TBD) that already existed before this session's first commit. Link that issue or row in the pull request body. RM-TBD means a row that already existed and has no number yet. Writing it in the pull request does not create the row.
-2. **Pre-push self-check** (principle 3, fail-then-pass evidence). Before every push and every pull request update, run `bash scripts/test.sh`, the command CI runs. Paste that command and its result on the pull request. When the run covered one operating system, name it and why the other was not run.
+2. **Pre-push self-check** (principle 3, fail-then-pass evidence). Before every push and every pull request update, run `bash scripts/test.sh`, the command CI runs. The one exception is a `wip:` commit sent to a draft pull request (see [Never lose work](#never-lose-work)): the self-check then runs before the pull request leaves draft. Paste that command and its result on the pull request. When the run covered one operating system, name it and why the other was not run.
 3. **Size cap.** Keep one job to about 5 files or about 150 changed lines. Split a larger change into stacked pull requests, and keep each pull request in the stack inside that cap. Make each commit one concern: a feature, a fixture, docs, or a review fix.
