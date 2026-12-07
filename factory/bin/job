@@ -7,7 +7,7 @@ it and refuses anything else. GitHub side effects that belong to a transition
 orchestrator never improvises them.
 
 Usage:
-  job queue                      what /factory run should do with each labeled issue
+  job queue [<issue>]            what /factory run should do with each labeled issue (with <issue>, offer it a free slot first)
   job create <issue>             new job for an open `factory` issue; prints the job id
   job advance <job> <stage>      move a job to <stage>, or refuse
   job merge <job>                APPROVE → sync with the base branch, gate, re-check it after CI, merge the PR.
@@ -1231,9 +1231,10 @@ def cmd_create(number):
     print(job_id)
 
 
-def cmd_queue():
+def cmd_queue(only=None):
     """Rows in the order to start them. `resume` and `new` rows fit in the
-    concurrency slots; the rest show as `hold` until a running job finishes."""
+    concurrency slots; the rest show as `hold` until a running job finishes.
+    With `only`, that issue is offered a free slot ahead of other queued issues."""
     jobs = {j["issue"]: j for j in all_jobs()}
     # A job is done once its PR is merged on GitHub, which also closes the issue.
     for j in jobs.values():
@@ -1269,14 +1270,21 @@ def cmd_queue():
         if n not in open_numbers and j["stage"] not in TERMINAL | WAITING:
             other_rows.append(("skip", n, j["id"], j["stage"], f"issue is closed or no longer labeled {LABELS['queue']}"))
     # Jobs already in a running stage hold a slot whether or not an agent is on them.
-    slots = CONCURRENCY - len(running(jobs.values()))
+    busy = [j["id"] for j in running(jobs.values())]
+    slots = CONCURRENCY - len(busy)
     rows = list(running_rows)
-    for row in replied_rows + new_rows:
+    candidates = replied_rows + new_rows
+    if only is not None:
+        candidates = [r for r in candidates if r[1] == only] + [r for r in candidates if r[1] != only]
+    for row in candidates:
         if slots > 0:
             rows.append(row)
             slots -= 1
         else:
-            rows.append(("hold",) + row[1:4] + (f"concurrency {CONCURRENCY} reached",))
+            why = f"concurrency {CONCURRENCY} reached"
+            if only is not None and row[1] == only and busy:
+                why += f"; running: {', '.join(busy)}"
+            rows.append(("hold",) + row[1:4] + (why,))
     for row in rows + other_rows:
         print("\t".join(str(c) for c in row))
 
@@ -2035,8 +2043,8 @@ def main(argv):
         return
     cmd, args = argv[0], argv[1:]
     try:
-        if cmd == "queue" and not args:
-            cmd_queue()
+        if cmd == "queue" and (not args or (len(args) == 1 and args[0].isascii() and args[0].isdigit())):
+            cmd_queue(int(args[0]) if args else None)
         elif cmd == "create" and len(args) == 1 and args[0].isdigit():
             cmd_create(args[0])
         elif cmd == "advance" and len(args) == 2:
