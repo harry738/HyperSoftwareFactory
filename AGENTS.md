@@ -20,12 +20,23 @@ pip install -r requirements.txt
 bash scripts/test.sh
 ```
 
+A factory job does not run the full `bash scripts/test.sh` during a stage: see [Factory jobs: leave the engine suite out](#factory-jobs-leave-the-engine-suite-out).
+
 `scripts/test.sh` runs every `test_*.py` under `scripts/` and `factory/` and stops at the first failure. `scripts/test.sh engine` runs only `factory/test_run.py`, and `scripts/test.sh others` runs the rest; CI runs those two side by side on each OS, and one `test (<os>)` check per OS passes only when all four pass. It needs Python 3, git and bash, and `lsof` on Linux. It needs no GitHub access and makes no model calls.
 
 - Tests are plain Python scripts: `test_*` functions with bare `assert`, run from `__main__`. There is no test framework.
 - `factory/test_run.py` runs the central layout end to end, with stand-ins for `gh` and `claude`.
 - `factory/test_factory.py` covers the Windows patches and runs only on Windows; `scripts/test.sh` skips it elsewhere.
 - A pull request runs that suite on Ubuntu and Windows, and skips it on both when the diff is docs-only. A push to `main` always runs both.
+
+### Factory jobs: leave the engine suite out
+
+This binds every factory job agent: the builder and any other stage agent.
+
+- During a stage, do not run the engine suite: not `scripts/test.sh engine`, not `factory/test_run.py` directly, and not the full `bash scripts/test.sh`, which includes it. Not in the foreground, not in the background. This holds when the change touches the engine too.
+- Why: `factory/test_run.py` takes 45 to 70 minutes and prints nothing while a test runs, so the stage stall timer (`stage_stall_minutes`) stops the job.
+- Run the job's checks command instead. For this repo it runs `scripts/test.sh others`. Single test files other than `factory/test_run.py` are fine too, for example `python factory/test_self_checks.py`.
+- The required CI checks run `factory/test_run.py` on every pull request before merge. A builder that adds or changes a test in `factory/test_run.py` says in `build.md` that CI will be the first run of it.
 
 The only page is the dashboard: `cd factory && python -m http.server`, then open `/dashboard.html`. Its user is the operator.
 
@@ -46,9 +57,9 @@ The only page is the dashboard: `cd factory && python -m http.server`, then open
 
 - One version for HSF, [SemVer 2.0.0](https://semver.org/spec/v2.0.0.html), in `factory/VERSION` (`RM-108`). While it is 0.x, a minor version brings features or breaking changes and a patch brings fixes.
 - The build identity is the version plus the commit as build metadata, such as `0.1.0+abc1234`, with `.dirty` for local changes to tracked files; `factory --version` prints it. Without git it uses `HSF_REVISION`, else `unknown`.
-- A change updates the `[Unreleased]` section of [CHANGELOG.md](CHANGELOG.md) ([Keep a Changelog](https://keepachangelog.com/en/1.1.0/)) in the same PR, naming its RM number.
-- A release is one PR that bumps `factory/VERSION` and turns `[Unreleased]` into `## [X.Y.Z]`. After it merges, the operator tags the merge commit on `main`: `git tag -a vX.Y.Z -m "HSF X.Y.Z"` and `git push origin vX.Y.Z`.
-- `factory/test_version.py`, run by `scripts/test.sh` in CI, fails when `VERSION` is not valid SemVer or `CHANGELOG.md` has no `## [<VERSION>]` section.
+- A change adds a fragment file under [changelog.d/](changelog.d/README.md) (one `.md` file per PR, named after the branch or RM number, with a Keep a Changelog `### Added`/`Changed`/`Fixed`/etc. heading and `- ` entries naming an `RM-NNN` number) instead of editing [CHANGELOG.md](CHANGELOG.md) directly.
+- A release is one PR that runs `python factory/bin/version.py fold` to fold `changelog.d/` fragments into `## [Unreleased]` and delete them, bumps `factory/VERSION`, and turns `[Unreleased]` into `## [X.Y.Z]`. After it merges, the operator tags the merge commit on `main`: `git tag -a vX.Y.Z -m "HSF X.Y.Z"` and `git push origin vX.Y.Z`.
+- `factory/test_version.py`, run by `scripts/test.sh` in CI, fails when `VERSION` is not valid SemVer, `CHANGELOG.md` has no `## [<VERSION>]` section, or any `changelog.d/` fragment is empty, malformed, or missing an `RM-NNN` number.
 
 ## Merging
 
@@ -60,6 +71,17 @@ The only page is the dashboard: `cd factory && python -m http.server`, then open
 
 - When building or running HSF costs you time (slow or flaky CI, a merge conflict, a missing tool, a confusing command), tell the operator in one line: what happened, what it cost, what you did. The operator keeps a private friction log and triages it weekly into issues.
 - Do not file an issue for it yourself; the weekly triage checks for duplicates and words it for this public repo.
+
+## Never lose work
+
+Agent runs cost money. Code or work that was paid for is not thrown away without a stated reason.
+
+- **Push early.** Commit and push work in progress to your own branch before any long test run or wait, and before your turn ends. A work-in-progress push is marked `wip:` in its commit subject and its pull request stays a draft; the pre-push self-check (Build Rule 2) applies when the pull request leaves draft, not to `wip:` pushes. "Not committed, not pushed" is a failure to report, not a status.
+- **Stay in your own lane.** Work only in your own worktree and on your own branch, named with your agent's prefix (`claude/`, `cursor/`, `antigravity/`, `codex/`). Never delete, reset, rebase or force-push a branch or worktree another agent or the factory made.
+- **No destructive shortcut on unsaved work.** Before `git reset --hard`, `git clean`, `git checkout -- <path>`, `git branch -D`, `git worktree remove` or deleting a checkout, the work is either pushed or saved (a commit, a stash, or a backup ref). Use `git push --force-with-lease`, never a plain `--force`, and never on `main` or a shared integration branch.
+- **Resolve, don't drop.** In a merge conflict keep both sides' intent. After resolving, check that the pull request's own diff against its base is unchanged and that nothing from the base was removed.
+- **A discard needs a reason.** Closing a pull request unmerged, rejecting a job or abandoning a branch gets one line on the pull request or issue saying why (duplicate of #N, superseded, wrong approach). Leave the branch in place; the operator deletes it.
+- **If work is lost anyway**, stop and tell the operator at once: what was lost, what it cost, and what destroyed it. Recover first (the remote, `git reflog`, a backup ref), then the loss goes in the friction log as a work-loss row. Its fix must include the guard that stops it happening again (a check, an archive step or a rule here), not only the repair.
 
 ## Public repo
 
@@ -80,8 +102,8 @@ Codex follows this section ([Review GitHub pull requests with Codex](https://lea
 
 ## Build Rules for Operator Agents
 
-These rules bind a coding agent that changes this repo in its own session (Claude Code, Cursor, Codex). A factory job agent keeps following [.claude/agents/builder.md](.claude/agents/builder.md).
+These rules bind a coding agent that changes this repo in its own session (Claude Code, Cursor, Codex). A factory job agent keeps following [.claude/agents/builder.md](.claude/agents/builder.md), and follows [Factory jobs: leave the engine suite out](#factory-jobs-leave-the-engine-suite-out) instead of rule 2.
 
 1. **Spec gate** (principle 2, spec before build). Start the build, and open its pull request, from an approved issue or a roadmap row (an RM number, or RM-TBD) that already existed before this session's first commit. Link that issue or row in the pull request body. RM-TBD means a row that already existed and has no number yet. Writing it in the pull request does not create the row.
-2. **Pre-push self-check** (principle 3, fail-then-pass evidence). Before every push and every pull request update, run `bash scripts/test.sh`, the command CI runs. Paste that command and its result on the pull request. When the run covered one operating system, name it and why the other was not run.
+2. **Pre-push self-check** (principle 3, fail-then-pass evidence). Before every push and every pull request update, run `bash scripts/test.sh`, the command CI runs. The one exception is a `wip:` commit sent to a draft pull request (see [Never lose work](#never-lose-work)): the self-check then runs before the pull request leaves draft. Paste that command and its result on the pull request. When the run covered one operating system, name it and why the other was not run.
 3. **Size cap.** Keep one job to about 5 files or about 150 changed lines. Split a larger change into stacked pull requests, and keep each pull request in the stack inside that cap. Make each commit one concern: a feature, a fixture, docs, or a review fix.

@@ -995,7 +995,7 @@ def process(job_id):
 
 
 def queue(only):
-    ok, out = job("queue")
+    ok, out = job("queue", *([str(only)] if only is not None else []))
     if not ok:
         sys.exit(out)
     rows = [line.split("\t") for line in out.splitlines() if "\t" in line]
@@ -1136,8 +1136,14 @@ def main(argv):
     waiting(only)
     failed, held, touched, full = set(), set(), [], [None]
     while True:
-        todo = [r for r in queue(only) if r[0] in {"new", "resume"} and int(r[1]) not in failed | held]
+        rows = queue(only)
+        todo = [r for r in rows if r[0] in {"new", "resume"} and int(r[1]) not in failed | held]
         if not todo:
+            if only is not None and not touched and only not in failed | held:
+                for row in rows:
+                    if row[0] == "hold":
+                        print(f"#{only}: not started ({row[4]})", flush=True)
+                        failed.add(only)
             break
         if not proc.schedule_open(CONFIG):  # RM-015: outside every window nothing starts or resumes
             print("schedule: outside the project's run windows; jobs stay in their stages for the next window",

@@ -408,7 +408,7 @@ Then edit `$FACTORY_HOME/projects/project-alpha/checks.sh` (the template fails o
 ```bash
 python factory/bin/factory run project-alpha 42          # one issue
 python factory/bin/factory run project-alpha             # the queue
-python factory/bin/factory loop project-alpha --every 600
+python factory/bin/factory loop project-alpha --every 600 # repeats the queue; picks up a new engine between runs
 python factory/bin/factory status project-alpha
 python factory/bin/factory kaizen project-alpha        # Kaizen report, last 7 days (RM-068); --days N, --json
 python factory/bin/factory roadmap project-alpha streak   # clean run syncs in a row toward 20; reads only
@@ -490,7 +490,7 @@ The full list is in [what the pilot validated](reference/build-plan.md#what-binl
 1. **Propose:** open an issue describing the problem and acceptance criteria. Every feature cites its `RM-NNN` number from the [feature register](reference/build-plan.md#feature-register) as the last parenthesis of the title; a new feature takes the next free number in the PR that adds it.
 2. **Specify before building:** build only from an approved issue or an existing roadmap row, and link it in the PR.
 3. **Follow the conventions** in [AGENTS.md](AGENTS.md): stdlib-only engine, `factory/bin/job` as the only state writer, enforcement in scripts rather than prompts, project-neutral agents, plain-Python tests with bare `assert`.
-4. **Verify:** run `bash scripts/test.sh` before every push and paste the command and result on the PR, naming the OS it ran on. When the factory builds this repo, its gate checks ([`config/self.example/checks.sh`](config/self.example/checks.sh)) run `scripts/test.sh others`, because `factory/test_run.py` alone outruns the stage limit; the required CI checks run `factory/test_run.py` on every pull request before merge.
+4. **Verify:** run `bash scripts/test.sh` before every push and paste the command and result on the PR, naming the OS it ran on. When the factory builds this repo, its gate checks ([`config/self.example/checks.sh`](config/self.example/checks.sh)) run `scripts/test.sh others`, because `factory/test_run.py` alone outruns the stage limit; the required CI checks run `factory/test_run.py` on every pull request before merge. A factory job building this repo does not run `scripts/test.sh engine` or `factory/test_run.py` itself; the rule is in [AGENTS.md](AGENTS.md#factory-jobs-leave-the-engine-suite-out).
 5. **Keep it small:** about 5 files or 150 changed lines per PR; stack larger changes.
 6. **Record it:** update `[Unreleased]` in [CHANGELOG.md](CHANGELOG.md) with the RM number, and update this README and the build plan's status when behaviour changes.
 7. **Evidence:** show fail-then-pass for a fix. Required CI must be green on the head commit before merge; the operator merges.
