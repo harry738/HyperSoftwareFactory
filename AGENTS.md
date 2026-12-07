@@ -46,9 +46,9 @@ The only page is the dashboard: `cd factory && python -m http.server`, then open
 
 - One version for HSF, [SemVer 2.0.0](https://semver.org/spec/v2.0.0.html), in `factory/VERSION` (`RM-108`). While it is 0.x, a minor version brings features or breaking changes and a patch brings fixes.
 - The build identity is the version plus the commit as build metadata, such as `0.1.0+abc1234`, with `.dirty` for local changes to tracked files; `factory --version` prints it. Without git it uses `HSF_REVISION`, else `unknown`.
-- A change updates the `[Unreleased]` section of [CHANGELOG.md](CHANGELOG.md) ([Keep a Changelog](https://keepachangelog.com/en/1.1.0/)) in the same PR, naming its RM number.
-- A release is one PR that bumps `factory/VERSION` and turns `[Unreleased]` into `## [X.Y.Z]`. After it merges, the operator tags the merge commit on `main`: `git tag -a vX.Y.Z -m "HSF X.Y.Z"` and `git push origin vX.Y.Z`.
-- `factory/test_version.py`, run by `scripts/test.sh` in CI, fails when `VERSION` is not valid SemVer or `CHANGELOG.md` has no `## [<VERSION>]` section.
+- A change adds a fragment file under [changelog.d/](changelog.d/README.md) (one `.md` file per PR, named after the branch or RM number, with a Keep a Changelog `### Added`/`Changed`/`Fixed`/etc. heading and `- ` entries naming an `RM-NNN` number) instead of editing [CHANGELOG.md](CHANGELOG.md) directly.
+- A release is one PR that runs `python factory/bin/version.py fold` to fold `changelog.d/` fragments into `## [Unreleased]` and delete them, bumps `factory/VERSION`, and turns `[Unreleased]` into `## [X.Y.Z]`. After it merges, the operator tags the merge commit on `main`: `git tag -a vX.Y.Z -m "HSF X.Y.Z"` and `git push origin vX.Y.Z`.
+- `factory/test_version.py`, run by `scripts/test.sh` in CI, fails when `VERSION` is not valid SemVer, `CHANGELOG.md` has no `## [<VERSION>]` section, or any `changelog.d/` fragment is empty, malformed, or missing an `RM-NNN` number.
 
 ## Merging
 
