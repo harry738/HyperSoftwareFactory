@@ -215,6 +215,31 @@ def test_failed_branch_delete_logs_and_retries():
     assert not git("branch", "--list", "factory/012-branch").strip(), "retry deleted the branch"
 
 
+def test_prunable_worktree_with_aliased_path_still_prunes_before_branch_delete():
+    jobs, area = area_for("alias-prune")
+    repo, wt, git = _init_repo_with_worktree("alias-prune", area, "013-alias")
+    add_job(jobs, "013-alias", "merged", wt)
+    real_run = cleanup.subprocess.run
+
+    def aliased_list(cmd, *a, **kw):
+        res = real_run(cmd, *a, **kw)
+        if cmd[:3] == ["git", "worktree", "list"]:
+            res = subprocess.CompletedProcess(
+                cmd, res.returncode, res.stdout.replace(str(wt.name), "ALIAS~1"), res.stderr
+            )
+        return res
+
+    cleanup.subprocess.run = aliased_list
+    try:
+        assert cleanup.sweep(jobs, area, repo) == ["013-alias"]
+    finally:
+        cleanup.subprocess.run = real_run
+
+    assert events(jobs) == [], events(jobs)
+    assert not git("branch", "--list", "factory/013-alias").strip(), "branch was deleted"
+    assert "013-alias" not in git("worktree", "list"), "worktree was pruned"
+
+
 if __name__ == "__main__":
     try:
         for name, fn in list(globals().items()):

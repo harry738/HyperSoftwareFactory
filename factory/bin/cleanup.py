@@ -62,9 +62,12 @@ def _has_worktree(repo, path):
     r = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=repo, capture_output=True, text=True)
     if r.returncode != 0:
         return False
-    target = os.path.normcase(os.path.abspath(path))
-    return any(line.startswith("worktree ") and os.path.normcase(os.path.abspath(line[9:])) == target
-               for line in r.stdout.splitlines())
+    target = os.path.normcase(os.path.realpath(path))
+    return any(
+        line == "prunable" or line.startswith("prunable ")
+        or (line.startswith("worktree ") and os.path.normcase(os.path.realpath(line[9:])) == target)
+        for line in r.stdout.splitlines()
+    )
 
 
 def _git_cleanup(jobs, job, path, repo):
