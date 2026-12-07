@@ -167,6 +167,33 @@ def test_per_project_lock_prevents_duplicate_rows_across_overlapping_runs():
         assert len(rows) == 1, f"overlapping run appended duplicate row: {rows}"
 
 
+def test_same_repo_url_in_config_matches_owner_repo_and_pull_url():
+    for repo_url in (
+        "https://github.com/Your-Org/Project-Alpha.git",
+        "git@github.com:your-org/project-alpha.git/",
+    ):
+        with tempfile.TemporaryDirectory(prefix="i324-url-") as d:
+            tmp = Path(d)
+            m_ts = iso(20)
+            _, jobs, env = setup_project(
+                tmp,
+                repo=repo_url,
+                view={"10": m_ts, "11": m_ts, "12": m_ts},
+                prs={
+                    "10": [{"number": 20, "title": "Fix your-org/project-alpha#10", "body": "", "mergedAt": iso(19)}],
+                    "11": [{"number": 21, "title": "Fix", "body": "See https://github.com/your-org/project-alpha/pull/11", "mergedAt": iso(19)}],
+                    "12": [{"number": 22, "title": "Fix other-org/other-repo#12", "body": "", "mergedAt": iso(19)}],
+                },
+                events=[merge_event(10, 20), merge_event(11, 20), merge_event(12, 20)],
+            )
+            res = subprocess.run([sys.executable, str(BIN / "grade")], env=env, capture_output=True, text=True)
+            assert res.returncode == 0, res.stdout + res.stderr
+            got = {r["pr"]: r for r in read_grades(jobs)}
+            assert got[10]["grade"] == "hot-fixed" and got[10]["by"] == [20], (repo_url, got[10])
+            assert got[11]["grade"] == "hot-fixed" and got[11]["by"] == [21], (repo_url, got[11])
+            assert got[12]["grade"] == "clean" and got[12]["by"] == [], (repo_url, got[12])
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

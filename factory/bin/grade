@@ -61,10 +61,28 @@ def merged_at(n):
     return ts
 
 
+def _normalize_repo(repo):
+    """Normalize 'owner/repo', 'https://github.com/owner/repo.git/', or 'git@github.com:owner/repo.git' to 'owner/repo'."""
+    if not isinstance(repo, str):
+        return None
+    s = repo.strip().rstrip("/")
+    if s.lower().endswith(".git"):
+        s = s[:-4].rstrip("/")
+    for prefix in ("https://github.com/", "http://github.com/", "ssh://git@github.com/", "git@github.com:"):
+        if s.lower().startswith(prefix):
+            s = s[len(prefix):].strip("/")
+            break
+    else:
+        if "://" in s:
+            s = s.split("://", 1)[1].split("/", 1)[-1].strip("/")
+    parts = s.split("/")
+    return f"{parts[-2]}/{parts[-1]}".lower() if len(parts) >= 2 and parts[-2] and parts[-1] else None
+
+
 def cites_pr(text, n, repo=PROJECT_REPO):
     """True when text cites PR n in this repo (unqualified #N, or same-repo owner/repo#N or /owner/repo/pull/N),
     ignoring references qualified with another repository."""
-    own = repo.lower() if repo else None
+    own = _normalize_repo(repo)
     pattern = re.compile(rf"(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?(?:#|/pull/){n}(?!\d)", re.IGNORECASE)
     for match in pattern.finditer(text):
         qual = match.group(1)
