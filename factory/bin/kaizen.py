@@ -14,6 +14,7 @@ from datetime import date, datetime, timedelta, timezone
 from statistics import median
 
 DAY_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+BUDGET_WHY_RE = re.compile(r"\bbudget\b", re.I)
 LIMIT_CLASSES = frozenset({"timeout", "time-limit", "limit", "budget", "budget-limit"})
 
 
@@ -183,17 +184,40 @@ def _job_issue(jobs, jid, moves):
     return None
 
 
-def _event_failure_class(row):
+def _decision_why(jobs, jid):
+    """Read the ## Why body from <jobs>/<jid>/decision.md when it starts with ESCALATE."""
+    path = jobs / jid / "decision.md"
+    if not path.is_file():
+        return None
+    try:
+        text_body = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    lines = text_body.splitlines()
+    if not lines or lines[0].strip() != "ESCALATE":
+        return None
+    for i, line in enumerate(lines[1:], 1):
+        if line.strip() == "## Why":
+            why = "\n".join(lines[i + 1:]).strip()
+            return why or None
+    return None
+
+
+def _event_failure_class(row, why_text=None):
     for key in ("stop_reason", "ci_class", "class", "reason"):
         val = row.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
+    if why_text and BUDGET_WHY_RE.search(why_text):
+        return "budget"
     return None
 
 
-def _event_reason(row):
-    if cls := _event_failure_class(row):
+def _event_reason(row, why_text=None):
+    if cls := _event_failure_class(row, why_text):
         return cls
+    if why_text:
+        return why_text.splitlines()[0].strip()
     decision = row.get("decision")
     if isinstance(decision, str) and decision.strip():
         return decision.strip()
@@ -224,7 +248,7 @@ def _usage_stage(row):
     return "unknown"
 
 
-def _lesson_candidates(moves, usage_rows, flakes, win_start, win_end, win_start_day, day_str):
+def _lesson_candidates(jobs, moves, usage_rows, flakes, win_start, win_end, win_start_day, day_str, latest_esc):
     stage_limits = {}   # (stage, limit) -> [(occ_id, job_id)]
     fail_classes = {}   # cls -> [(occ_id, job_id)]
     flaky_checks = {}   # check -> [(occ_id, job_id)]
@@ -247,10 +271,11 @@ def _lesson_candidates(moves, usage_rows, flakes, win_start, win_end, win_start_
             continue
         if r.get("to") not in ("needs-human", "rejected") or _is_approve_handoff(r):
             continue
-        cls = _event_failure_class(r)
+        jid = r["job"]
+        why_text = _decision_why(jobs, jid) if r.get("to") == "needs-human" and latest_esc.get(jid) == t else None
+        cls = _event_failure_class(r, why_text)
         if not cls:
             continue
-        jid = r["job"]
         stage = str(r.get("stopped_in") or r.get("from") or "").strip()
         occ += 1
         fail_classes.setdefault(cls, []).append((occ, jid))
@@ -367,15 +392,22 @@ def daily_report(jobs, day=None, now=None):
             "cost_usd": cost,
         })
 
+    latest_esc = {}
+    for r in moves:
+        if r.get("to") == "needs-human" and not _is_approve_handoff(r):
+            latest_esc[r["job"]] = when(r)
+
     didnt_jobs = []
     for r in recent:
         if r.get("to") in ("needs-human", "rejected") and not _is_approve_handoff(r):
+            jid = r["job"]
             stage = str(r.get("stopped_in") or r.get("from") or r["to"]).strip()
+            why_text = _decision_why(jobs, jid) if r.get("to") == "needs-human" and latest_esc.get(jid) == when(r) else None
             didnt_jobs.append({
-                "job": r["job"],
+                "job": jid,
                 "to": r["to"],
                 "stage": stage,
-                "reason": _event_reason(r),
+                "reason": _event_reason(r, why_text),
             })
 
     failed_stages = []
@@ -402,7 +434,7 @@ def daily_report(jobs, day=None, now=None):
         for check, rec in sorted(flakes_by_check.items())
     ]
 
-    candidates = _lesson_candidates(moves, usage_rows, flakes, win_start, end, win_start_day, day_str)
+    candidates = _lesson_candidates(jobs, moves, usage_rows, flakes, win_start, end, win_start_day, day_str, latest_esc)
 
     return {
         "version": 1,

@@ -95,7 +95,7 @@ def setup_daily_project():
         # Inside 7-day window before target day (2026-06-03..2026-06-09)
         {"at": "2026-06-06T08:00:00Z", "job": "j-prev-budget", "issue": 95, "from": None, "to": "intake", "round": 1},
         {"at": "2026-06-06T09:00:00Z", "job": "j-prev-budget", "issue": 95, "from": "spec", "to": "needs-human",
-         "round": 1, "stopped_in": "spec-writer", "stop_reason": "budget", "decision": "ESCALATE"},
+         "round": 1, "stopped_in": "spec-writer", "decision": "ESCALATE"},
         {"at": "2026-06-09T22:00:00Z", "job": "j-prev", "issue": 101, "from": None, "to": "intake", "round": 1},
         # Target day (2026-06-10)
         {"at": "2026-06-10T01:30:00Z", "job": "j-prev", "issue": 101, "from": "merging", "to": "merged",
@@ -104,7 +104,7 @@ def setup_daily_project():
         {"at": "2026-06-10T04:00:00Z", "job": "j-win", "from": "merging", "to": "merged", "round": 1},
         {"at": "2026-06-10T04:30:00Z", "job": "j-esc", "issue": 103, "from": None, "to": "intake", "round": 1},
         {"at": "2026-06-10T05:00:00Z", "job": "j-esc", "issue": 103, "from": "spec", "to": "needs-human",
-         "round": 2, "stopped_in": "spec-writer", "stop_reason": "budget", "decision": "ESCALATE"},
+         "round": 2, "stopped_in": "spec-writer", "decision": "ESCALATE"},
         {"at": "2026-06-10T05:30:00Z", "job": "j-rej", "issue": 104, "from": None, "to": "intake", "round": 1},
         {"at": "2026-06-10T06:00:00Z", "job": "j-rej", "issue": 104, "from": "needs-human", "to": "rejected",
          "round": 1, "reason": "out-of-scope"},
@@ -122,6 +122,14 @@ def setup_daily_project():
     # j-win gets its issue number from job.json fallback
     (djobs / "j-win").mkdir()
     (djobs / "j-win" / "job.json").write_text(json.dumps({"id": "j-win", "issue": 102}), encoding="utf-8")
+
+    # Real decision.md files written by job.escalate() + run.budget_room() when reserve() stops a job
+    for jid in ("j-prev-budget", "j-esc"):
+        (djobs / jid).mkdir(exist_ok=True)
+        (djobs / jid / "decision.md").write_text(
+            "ESCALATE\n\n## Why\nThe job has spent $5.00 of its $5.00 budget, before the spec-writer stage.\n",
+            encoding="utf-8",
+        )
 
     usage = {
         "j-old-1": [{"agent": "builder", "ok": False, "class": "stall", "cost_usd": 1.0, "day": "2026-06-01"}],
