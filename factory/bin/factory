@@ -390,7 +390,7 @@ def restart_loop(name, every, next_run):
     os.environ["FACTORY_LOOP_RUN"] = str(next_run)
     sys.stdout.flush()
     sys.stderr.flush()
-    if proc.WINDOWS:  # binley: Windows _execv spawns a detached child and exits 0 immediately
+    if proc.WINDOWS:  # Windows: _execv spawns a detached child and exits 0 immediately
         sys.exit(subprocess.call(cmd))
     os.execv(sys.executable, cmd)
 

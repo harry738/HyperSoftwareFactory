@@ -1,7 +1,8 @@
-"""Checks for the factory's Windows fixes. binley: not upstream.
+"""Checks for engine fixes found while running the factory: locks, reruns, labels, evidence, budgets, merges.
+The child-process check is Windows only; the rest run everywhere.
 
-Run from the repo root: python factory/test_factory.py
-Needs `npm ci` done (for the dev server check) and no GitHub access. About a minute.
+Run from the repo root: python factory/test_engine_fixes.py
+Needs no GitHub access. About a minute.
 """
 
 import importlib.machinery
@@ -47,8 +48,15 @@ def python(code):
 
 
 def alive(pid):
-    out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
-    return str(pid) in out.split()
+    if proc.WINDOWS:
+        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
+        return str(pid) in out.split()
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    stat = Path(f"/proc/{pid}/stat")  # a killed child nobody has reaped yet is a zombie: dead
+    return not (stat.exists() and stat.read_text().rsplit(")", 1)[1].split()[0] == "Z")
 
 
 def test_git_never_prompts():  # fix 2
@@ -68,7 +76,9 @@ def test_job_lock_waits():  # fix 5
     holder.wait()
 
 
-def test_children_die_with_the_script():  # fix 6
+def test_children_die_with_the_script():  # fix 6: a Windows job object; elsewhere control runs under an init
+    if not proc.WINDOWS:
+        return
     parent = python(
         "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
         "d = proc.spawn_detached([sys.executable, '-c', 'import time; time.sleep(120)'], '.', 'NUL')\n"
@@ -382,7 +392,6 @@ def test_hook_skips_checks_after_a_clean_pass():  # hardening: the Stop hook doe
 
 
 def test_a_stopped_gate_leaves_no_child_or_lock():  # RM-004: the stop file or the timeout cancels checks.sh
-    import msvcrt
     import threading
     gate = load_script("gate")
     repo = TMP / "stoprepo"
@@ -410,10 +419,8 @@ def test_a_stopped_gate_leaves_no_child_or_lock():  # RM-004: the stop file or t
         return False
 
     def lock_free():
-        with open(gate.git_dir(repo) / "factory-checks.lock", "w") as f:
-            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)  # raises while anyone holds it
-            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
-        return True
+        with open(gate.git_dir(repo) / "factory-checks.lock", "a") as f:
+            return proc.try_lock(f)  # False while anyone holds it; closing the file lets it go
 
     got = []
     t = threading.Thread(target=lambda: got.append(_raises(gate.Stopped, gate.run_checks, repo)))
@@ -672,8 +679,6 @@ def test_cleanup_stops_builder_port_without_dev_server():  # the builder's AGENT
 
 
 if __name__ == "__main__":
-    if not proc.WINDOWS:
-        sys.exit("These checks are for the Windows patches; run them on Windows.")
     for name, test in list(globals().items()):
         if name.startswith("test_"):
             start = time.monotonic()

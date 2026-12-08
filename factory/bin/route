@@ -13,7 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-import proc  # binley: Windows process helpers, factory/bin/proc.py
+import proc  # helpers shared by the factory scripts, factory/bin/proc.py
 
 proc.setup()
 

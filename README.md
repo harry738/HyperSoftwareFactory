@@ -108,7 +108,7 @@ A failed gate or a `CHANGES` verdict sends the job back to the builder with the 
 | Evidence collection | `events.jsonl`, `usage.jsonl`, `evidence-bundle.json` (`factory/bin/evidence.py`) | Implemented; bundle signing is a first slice (`RM-091`) |
 | Observability | Local dashboard: Kanban, roadmap view, job evidence trail | Implemented, localhost |
 | GitHub integration | Engine-only `gh` calls: issues, PRs, CI status, merges | Implemented |
-| Container runtime | [`deploy/`](deploy/README.md): launcher, egress proxies, job containers | Implemented; slice 10 open (`RM-005`) |
+| Container runtime | [`deploy/`](deploy/README.md): launcher, egress proxies, job containers | Implemented; the factory's own jobs run from it (`RM-005`) |
 | Roadmap autopilot | `factory/bin/roadmap`: check, sync, view (read-only) | Dry-run (`RM-023`) |
 | Cross-lab verification, Dev council, deploy and rollback | | Planned |
 
@@ -353,7 +353,7 @@ HSF is a supervised pilot, not a certified security boundary. [SECURITY.md](SECU
 | Independent reviewers | Implemented | Code, security, UI, UX with read-only tools | `.claude/agents/`, `RM-044`–`RM-048` |
 | PR policy rules | Partial | `notify`, `label`, `rerun`, `round`, `stop-line` | `reference/config.md` (`RM-007`) |
 | Stop the line | Partial | Cross-PR failures and red base branch | `RM-008` |
-| Container isolation | Partial | Slices 1–9 done; slice 10 open | `factory/test_launcher_docker.py`, `deploy/verify.py` (`RM-005`) |
+| Container isolation | Partial | Slices 1–10 done; job containers still share one network | `factory/test_launcher_docker.py`, `deploy/verify.py` (`RM-005`) |
 | Zero-credential model proxy | Implemented | Real token never enters job containers | `deploy/proxy.py`, `scripts/test_egress_proxy.py` (`RM-087`) |
 | Budgets and quota gate | Implemented | Stage, job, daily and subscription limits | `RM-033`, `RM-050`, `RM-101` |
 | Policy revisions and rollback | Implemented | Append-only config history | `factory/test_policy_revisions.py` (`RM-102`) |
@@ -469,7 +469,7 @@ The build plan's [roadmap decisions](reference/build-plan.md#roadmap-decisions) 
 | Decision | Context and options | Rationale | Consequence |
 |---|---|---|---|
 | Scripts own control flow | Agent-driven loop vs script loop | The pilot showed script enforcement beat prompt instructions | `factory run` decides every transition; agents only work inside stages |
-| Containers are the one engine | Host worktrees with Windows patches vs Docker | Worktrees are not sandboxes, and Windows cost the most debugging time | Local mode kept only as a test harness; Windows patches being retired (`RM-056`) |
+| Containers are the one engine | Host worktrees with Windows patches vs Docker | Worktrees are not sandboxes, and Windows cost the most debugging time | Local mode kept only as a test harness; Windows patches retired, the Windows code tests still need marked `# Windows:` (`RM-056`) |
 | Zero-credential model proxy | Model login inside containers with nested sandboxing vs an external authenticating proxy | Removes the credential from the container and drops custom seccomp and unconfined AppArmor | Agents can still spend quota until timeout; stated as residual risk |
 | Fail-closed merge | Merge-by-default vs person-by-default | A missing or mistyped setting must never allow a merge | `unattended_merge` must be the JSON boolean `true` |
 | Tighten-only controls | Projects free to relax vs central ceilings | One project must not weaken the factory | Central config sets limits; a looser project is refused |

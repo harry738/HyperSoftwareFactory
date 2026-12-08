@@ -80,7 +80,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-import proc  # binley: Windows process helpers, factory/bin/proc.py
+import proc  # helpers shared by the factory scripts, factory/bin/proc.py
 
 proc.setup()
 
@@ -138,7 +138,7 @@ def protected_changes(worktree, ref="HEAD"):
     return hits
 
 
-bash = proc.bash  # binley: Git Bash on Windows, not WSL
+bash = proc.bash  # Windows: Git Bash, not WSL
 
 
 def finish(p, name):
@@ -309,7 +309,7 @@ def run_checks(worktree, capture=True, env=None, values=None, job_id=None, scrip
         start = time.monotonic()
         code, log = finish(p, "checks.sh")
         return code, log, int(time.monotonic() - start), 0
-    # binley: one checks.sh at a time per worktree, so the builder's run and its
+    # one checks.sh at a time per worktree, so the builder's run and its
     # Stop hook's run never install node_modules at once. The lock waits. A cancelled run leaves it by the with.
     marker = git_dir(worktree) / "factory-checks-passed"
     asked = time.monotonic()
@@ -321,7 +321,7 @@ def run_checks(worktree, capture=True, env=None, values=None, job_id=None, scrip
         p = proc.run_command("checks", Path(worktree).name, [bash(), script.as_posix()], worktree, env,
                              values=values, stdout=pipe, stderr=pipe, text=True, start_new_session=not proc.WINDOWS)
         code, log = finish(p, "checks.sh")
-        # binley: remember a clean pass, so the Stop hook needn't run the same checks again
+        # remember a clean pass, so the Stop hook needn't run the same checks again
         if code == 0 and head and clean_head(worktree) == head:
             marker.write_text(head)
         else:
@@ -479,7 +479,7 @@ def hook():
     job_id = prompt.split("Job: ", 1)[1].split(".", 1)[0]
     job = json.loads((JOBS / job_id / "job.json").read_text())
     if passed_on_head(job["worktree"]):
-        sys.exit(0)  # binley: the builder's own run already passed on this commit
+        sys.exit(0)  # the builder's own run already passed on this commit
     code, log, _, _ = run_checks(job["worktree"])
     if code != 0:
         tail = "\n".join(log.rstrip().splitlines()[-40:])
