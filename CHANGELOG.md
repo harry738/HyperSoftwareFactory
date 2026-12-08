@@ -45,7 +45,7 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 - `RM-082`: `pr.route_labels` (default off) copies the listed labels a job's issue carries onto the PR the engine opens; an invalid list refuses the run.
 - `RM-062` (slice 1): post-merge watch. `job watch`, run each `factory run`, reads the base's CI on each factory merge commit; red opens a revert PR labelled `human-merge` (never merged by the factory) and logs a `post-merge-red` row in `events.jsonl`.
 - `RM-107`: a job's evidence trail on the dashboard.
-- `RM-094`: hash-bound `RETRY` and `STOP` for a job on localhost.
+- `RM-094`: hash-bound `RETRY`, `FEEDBACK` and `STOP` for a job on localhost.
 - `RM-094`: hash-bound `pause`, `resume` (the project's stop file) and roadmap `sync` POST actions on the localhost dashboard, one sync per project at a time; no buttons yet.
 - `RM-004`: atomic stage budget reservations, and a stopped gate is cancelled.
 - `RM-006`: one issue filed when `checks.sh` flakes repeatedly.
@@ -64,6 +64,9 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 - `factory loop`, a read-only dashboard Settings page, a PR policy report at the start of each run, and the main checkout brought up to the base branch at the start of every run.
 - Every feature has a permanent `RM-NNN` number; build rules for operator agents and shared review rules for CodeRabbit and Codex.
 - `RM-090` (first slice): an optional `mutation` command in a project's `config.json`; the gate runs it after `checks.sh` passes, records `MUTATION:` in `checks.md` and fails below `min_score`. Off by default; an invalid block fails closed.
+- `RM-079`: acceptance-verdict enforcement: every spec `AC-n` ID must carry a `PASS` verdict in `review-code.md` before `job` advances past review, and a `FAIL` or missing verdict holds the review as `CHANGES`.
+- `RM-083`: background cleanup of merged jobs' working copies (`factory/bin/cleanup.py`), deleting only folders strictly inside the project's worktrees area without following links and pruning git worktree records and branches in local mode.
+- `RM-075`: Kanban job view on the dashboard with a column per stage, cost and time-in-stage badges on each card, and a job drawer opening the evidence trail.
 
 ### Changed
 
