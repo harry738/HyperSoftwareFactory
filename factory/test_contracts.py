@@ -51,7 +51,8 @@ def problems(row, kinds, kind):
 
 def test_the_docs_parse_and_the_checker_refuses_bad_rows():
     events, usage = contract("events-v1.md"), contract("usage-v1.md")
-    assert set(events) == {"stage", "approval", "cleanup", "pr-policy", "mcp", "acceptance"}, events
+    assert set(events) == {"stage", "approval", "cleanup", "pr-policy", "mcp", "acceptance",
+                           "pr-max-open", "claim-reclaimed", "claim-recovered", "post-merge-red"}, events
     assert set(usage) == {"usage"} and all(TYPES.keys() >= set(t) for k in (*events.values(), *usage.values())
                                            for t, _ in k.values())
     good = {"at": "t", "approval": "retry", "target": "001-x", "hash": "ab", "ok": True, "hsf": "0.1.0+abc"}
@@ -60,6 +61,62 @@ def test_the_docs_parse_and_the_checker_refuses_bad_rows():
     assert problems({k: v for k, v in good.items() if k != "hsf"}, events, "approval") == ["missing hsf"]
     assert problems({**good, "ok": 1}, events, "approval") == ["ok is int, not boolean"]
     assert problems({"type": "new-kind"}, events, "new-kind") == ["undocumented kind new-kind"]
+
+
+def test_cleanup_and_new_event_kinds_match_contract():
+    import tempfile
+    import capacity
+    import claim
+    import cleanup
+
+    events = contract("events-v1.md")
+    with tempfile.TemporaryDirectory(prefix="factory-contracts-") as tmp:
+        jobs = Path(tmp) / "jobs"
+        jobs.mkdir()
+
+        # Real cleanup row (carries policy_id and hsf)
+        cleanup._event(jobs, {"id": "001-demo", "issue": 1}, "refused", Path(tmp) / "wt", "not inside worktrees")
+
+        # Real claim-reclaimed and claim-recovered rows
+        (jobs / "claims").mkdir()
+        (jobs / "claims" / "002-demo.json").write_text(
+            json.dumps({"job": "002-demo", "owner": "run-1", "at": 1.0, "expires_at": 2.0}) + "\n",
+            encoding="utf-8",
+        )
+        ok, reclaimed = claim.claim(jobs, "002-demo", "run-2", 60)
+        assert ok and reclaimed, (ok, reclaimed)
+        (jobs / "claims" / "003-demo.json").write_text(
+            json.dumps({"job": "003-demo", "owner": "run-1", "at": 1.0, "expires_at": 2.0}) + "\n",
+            encoding="utf-8",
+        )
+        recovered = claim.recover(jobs, "run-2", lambda j: "build")
+        assert len(recovered) == 1, recovered
+
+        # Real pr-max-open row via capacity.held() when gh fails closed
+        repo = Path(tmp) / "repo"
+        repo.mkdir()
+        old_gh = capacity.GH
+        capacity.GH = [sys.executable, "-c", "import sys; sys.exit(1)"]
+        try:
+            why = capacity.held({"pr": {"max_open": 2}}, repo, jobs, 42)
+            assert why, why
+        finally:
+            capacity.GH = old_gh
+
+        # Real post-merge-red row shape (as job.cmd_watch writes)
+        post_merge_row = {
+            "at": "2026-12-07T00:00:00Z", "job": "004-demo", "issue": 4, "pr": 10,
+            "type": "post-merge-red", "merge_sha": "abc1234", "red": ["test"],
+            "revert_pr": None, "policy_id": "p1", "hsf": "0.1.0+abc1234",
+        }
+
+        written = [json.loads(line) for line in (jobs / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+        written.append(post_merge_row)
+        assert {kind_of(r) for r in written} == {"cleanup", "claim-reclaimed", "claim-recovered", "pr-max-open", "post-merge-red"}
+        for r in written:
+            k = kind_of(r)
+            assert problems(r, events, k) == [], (k, r, problems(r, events, k))
+            assert problems({**r, "undocumented_extra": 1}, events, k) == ["undocumented key undocumented_extra"], k
 
 
 def demo_rows():

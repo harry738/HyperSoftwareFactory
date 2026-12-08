@@ -44,7 +44,7 @@ An operator approval was checked (`factory/bin/proc.py`, `approved`), whether or
 
 ## Kind `cleanup`
 
-A merged job's working copy was refused or failed to delete (`factory/bin/cleanup.py`). Carries no `hsf` or `policy_id`.
+A merged job's working copy was refused or failed to delete (`factory/bin/cleanup.py`).
 
 | Field | Type | Required | Meaning |
 |---|---|---|---|
@@ -55,6 +55,8 @@ A merged job's working copy was refused or failed to delete (`factory/bin/cleanu
 | `result` | string | yes | what happened |
 | `path` | string | yes | the path concerned |
 | `why` | string | yes | reason |
+| `policy_id` | string/null | yes | config snapshot id |
+| `hsf` | string | yes | build identity |
 
 ## Kind `pr-policy`
 
@@ -105,5 +107,66 @@ A reviewer's answers to the spec's acceptance criteria (`factory/bin/run`, `RM-0
 | `commit` | string | yes | commit the verdict is for |
 | `verdicts` | object | yes | verdict per AC ID |
 | `missing` | array | yes | AC IDs not answered |
+| `policy_id` | string | yes | config snapshot id |
+| `hsf` | string | yes | build identity |
+
+## Kind `pr-max-open`
+
+A new job was held because open factory PRs reached `pr.max_open` or GitHub could not be read (`factory/bin/capacity.py`, `RM-015`).
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `at` | string | yes | when it was written |
+| `job` | string/null | yes | job id (null before job creation) |
+| `issue` | integer/null | yes | issue number |
+| `type` | string | yes | `pr-max-open` |
+| `why` | string | yes | reason new job was held |
+| `policy_id` | string/null | yes | config snapshot id |
+| `hsf` | string | yes | build identity |
+
+## Kind `claim-reclaimed`
+
+An expired or dead-owner job claim was taken over by another run (`factory/bin/claim.py`, `RM-014`).
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `at` | string | yes | when it was reclaimed |
+| `job` | string | yes | job id |
+| `type` | string | yes | `claim-reclaimed` |
+| `expired_owner` | string | yes | previous claim owner |
+| `expired_at` | number | yes | previous claim expiry epoch seconds |
+| `owner` | string | yes | new claim owner |
+| `reason` | string | yes | `owner process gone` or `lease expired` |
+| `policy_id` | string/null | yes | config snapshot id |
+| `hsf` | string | yes | build identity |
+
+## Kind `claim-recovered`
+
+A run startup dropped an expired claim left by a dead run (`factory/bin/claim.py`, `RM-014`).
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `at` | string | yes | when it was recovered |
+| `job` | string | yes | job id |
+| `type` | string | yes | `claim-recovered` |
+| `stage` | string/null | yes | job stage at recovery |
+| `expired_owner` | string | yes | previous claim owner |
+| `expired_at` | number | yes | previous claim expiry epoch seconds |
+| `owner` | string | yes | recovering run owner |
+
+## Kind `post-merge-red`
+
+Base CI failed after a factory merge and a revert PR was opened or refused (`factory/bin/job`, `RM-062`).
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `at` | string | yes | when it was written |
+| `job` | string | yes | job id |
+| `issue` | integer/null | yes | issue number |
+| `pr` | integer | yes | merged PR number |
+| `type` | string | yes | `post-merge-red` |
+| `merge_sha` | string | yes | merge commit on base |
+| `red` | array | yes | failing check names |
+| `revert_pr` | string/null | yes | revert PR URL, or null if refused |
 | `policy_id` | string | yes | config snapshot id |
 | `hsf` | string | yes | build identity |
