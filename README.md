@@ -11,7 +11,7 @@
 Scripts own the workflow. Specialist agents do bounded work. Evidence and policy decide what merges.
 
 [![CI](https://github.com/harry738/HyperSoftwareFactory/actions/workflows/tests.yml/badge.svg)](https://github.com/harry738/HyperSoftwareFactory/actions/workflows/tests.yml)
-[![Version](https://img.shields.io/badge/version-0.1.0-55e6bc?style=flat-square&labelColor=091b23)](factory/VERSION)
+[![Version](https://img.shields.io/badge/version-0.2.0-55e6bc?style=flat-square&labelColor=091b23)](factory/VERSION)
 [![Pilot](https://img.shields.io/badge/status-supervised_pilot-e8bc70?style=flat-square&labelColor=091b23)](reference/build-plan.md#phase-1--zero-trust-kernel--first-live-proof)
 [![Claude Code](https://img.shields.io/badge/engine-Claude_Code-55e6bc?style=flat-square&labelColor=091b23)](INTEGRATIONS.md)
 [![Python](https://img.shields.io/badge/Python-3.x_stdlib-7bb7e4?style=flat-square&labelColor=091b23)](requirements.txt)
@@ -23,7 +23,7 @@ Scripts own the workflow. Specialist agents do bounded work. Evidence and policy
 </div>
 
 > [!IMPORTANT]
-> **Supervised pilot, version 0.1.0.** The engine is tested end to end with stand-ins for GitHub and Claude. Four of the ten supervised real-project jobs required to finish Phase 1 have run, all approved in one round. No autonomy level has been earned. Read [status](#status-at-a-glance) before relying on any capability.
+> **Supervised pilot, version 0.2.0.** The engine is tested end to end with stand-ins for GitHub and Claude. Four of the ten supervised real-project jobs required to finish Phase 1 have run, all approved in one round. No autonomy level has been earned. Read [status](#status-at-a-glance) before relying on any capability.
 
 ## 02 / What is HSF?
 
@@ -245,7 +245,7 @@ flowchart LR
 
 ### Evidence and audit trail
 
-Every stage transition appends a typed row to `jobs/events.jsonl`; every stage run appends cost, model, agent hash and policy id to `usage.jsonl`. Each row carries the build identity (`hsf 0.1.0+<commit>`) and the active policy revision. Each job keeps a hash-chained `evidence-bundle.json` binding the PR head commit to the spec's criteria, the gate, the reviews and its usage rows; `factory evidence verify <job>` checks it. Every PR body and comment the engine posts ends with `HSF <identity> · policy <id>`.
+Every stage transition appends a typed row to `jobs/events.jsonl`; every stage run appends cost, model, agent hash and policy id to `usage.jsonl`. Each row carries the build identity (`hsf 0.2.0+<commit>`) and the active policy revision. Each job keeps a hash-chained `evidence-bundle.json` binding the PR head commit to the spec's criteria, the gate, the reviews and its usage rows; `factory evidence verify <job>` checks it. Every PR body and comment the engine posts ends with `HSF <identity> · policy <id>`.
 
 ### Deployment
 
@@ -448,9 +448,9 @@ A real capture of `factory test-drive --demo` on 2026-12-06, with stand-ins for 
 
 The [build plan](reference/build-plan.md) (v7.1) is the single roadmap. It numbers every feature `RM-NNN` (`RM-001`–`RM-111`) and orders the work in five phases.
 
-**Delivered (baseline 0.1.0 + PR `#237` `sprint/weekend`):** central engine and factory home, onboarding wizard, deterministic loop and gate, independent reviewers, fail-closed merge, budgets and quota gate, container slices 1–9 with the zero-credential model proxy, policy revisions, hash-bound approvals, first slices of holdouts, mutation threshold, signed evidence bundles, durable claims, post-merge grading, Kaizen report and dashboard Kanban/roadmap/evidence views, and versioning. Details in [CHANGELOG.md](CHANGELOG.md).
+**Delivered (0.2.0, including PR `#237` `sprint/weekend`):** central engine and factory home, onboarding wizard, deterministic loop and gate, independent reviewers, fail-closed merge, budgets and quota gate, container slices 1–9 with the zero-credential model proxy, policy revisions, hash-bound approvals, first slices of holdouts, mutation threshold, signed evidence bundles, durable claims, post-merge grading, Kaizen report and dashboard Kanban/roadmap/evidence views, and versioning. Details in [CHANGELOG.md](CHANGELOG.md).
 
-**Active execution sequence (post-PR `#237`):** **Stage A** hardens self-hosting and CI speed (`changelog.d/` `#305`, 4-way CI sharding `#224`, self-hosting fixes `#307`/`#310`/`#311`/`#333` and `#318`–`#331`, cutting `v0.2.0`); **Stage B** completes Phase 1 live proof (10 supervised real-project jobs + 20 clean `factory roadmap sync` runs); **Stage C** completes `RM-088` multi-lab flat-rate CLI harnesses (`claude -p`, `codex exec`, `gemini -p`, `cursor-agent`) and read-only outside-view market watch (`RM-069`).
+**Active execution sequence (post-PR `#237`):** **Stage A** hardens self-hosting and CI speed (`changelog.d/` `#305`, 4-way CI sharding `#224`, self-hosting fixes `#307`/`#310`/`#311`/`#333` and `#318`–`#331`); **Stage B** completes Phase 1 live proof (10 supervised real-project jobs + 20 clean `factory roadmap sync` runs); **Stage C** completes `RM-088` multi-lab flat-rate CLI harnesses (`claude -p`, `codex exec`, `gemini -p`, `cursor-agent`) and read-only outside-view market watch (`RM-069`).
 
 | Horizon | Phase | Focus | Exit criterion |
 |---|---|---|---|
