@@ -8,7 +8,7 @@ Rules for changing this repo, for people and agents. What the product is and its
 |---|---|
 | `factory/bin/` | The engine: `factory` (command line), `run` (the loop), `job` (state machine), `gate`, `route`, `frontier`, `roadmap`, `launcher` (starts job containers), `proc.py`, `setup.py` (the onboarding wizard), `version.py` (the version and build identity) |
 | `factory/config.json`, `factory/checks.sh` | Templates that `factory onboard` copies into a project's config folder |
-| `.claude/agents/`, `.claude/skills/factory/`, `.claude/hooks/` | The stage agents, the `/factory` skill and the hook that blocks hand merges |
+| `.claude/agents/`, `.claude/hooks/` | The stage agents and the hook that blocks hand merges |
 | `scripts/` | The registry wizard, the multi-project dashboard, and `test.sh` |
 | `config/` | Examples only. `config/self.example/` is this repo's own project config |
 | `reference/` | The [build plan](reference/build-plan.md) (what exists, what is next) and the longer-term architecture |
@@ -49,7 +49,7 @@ The only page is the dashboard: `cd factory && python -m http.server`, then open
 - The agents are project-neutral: nothing in `.claude/agents/` names or assumes a project. A project's rules live in that project's own `AGENTS.md`.
 - A `# ponytail:` comment marks a deliberate simplification and names its limit. A `# Windows:` comment explains code that exists because the tests and local mode also run on Windows hosts; jobs run in Linux containers.
 - `factory/**`, `*.sh` and the agent definitions use LF line endings (`.gitattributes`).
-- `factory/`, `.claude/agents/` and `.claude/skills/factory/` are GPLv3; the rest is MIT. Vendored skills keep their own licences.
+- `factory/` and `.claude/agents/` are GPLv3; the rest is MIT. Vendored skills keep their own licences.
 - `README.md` and the build plan's status column describe what exists. A change in behaviour updates them.
 - Every feature has an RM-NNN number from the [Feature register](reference/build-plan.md#feature-register). A new feature takes the next free number in the same PR that adds it; numbers are never reused or renumbered. An issue for a feature cites its number in parentheses as the last parenthesis of its title, for example `Add the base-branch slice (RM-008, slice 2)`. That is how the roadmap sync maps issues to items, and it matches the cited ID exactly, with no aliases. This rule takes effect when the pilot `roadmap.json` moves to RM-NNN ids and the open issues citing old IDs are retitled, in one PR; until then, issues cite the ID the roadmap file uses.
 
