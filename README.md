@@ -11,7 +11,7 @@
 Scripts own the workflow. Specialist agents do bounded work. Evidence and policy decide what merges.
 
 [![CI](https://github.com/harry738/HyperSoftwareFactory/actions/workflows/tests.yml/badge.svg)](https://github.com/harry738/HyperSoftwareFactory/actions/workflows/tests.yml)
-[![Version](https://img.shields.io/badge/version-0.1.0-55e6bc?style=flat-square&labelColor=091b23)](factory/VERSION)
+[![Version](https://img.shields.io/badge/version-0.2.0-55e6bc?style=flat-square&labelColor=091b23)](factory/VERSION)
 [![Pilot](https://img.shields.io/badge/status-supervised_pilot-e8bc70?style=flat-square&labelColor=091b23)](reference/build-plan.md#phase-1--zero-trust-kernel--first-live-proof)
 [![Claude Code](https://img.shields.io/badge/engine-Claude_Code-55e6bc?style=flat-square&labelColor=091b23)](INTEGRATIONS.md)
 [![Python](https://img.shields.io/badge/Python-3.x_stdlib-7bb7e4?style=flat-square&labelColor=091b23)](requirements.txt)
@@ -23,7 +23,7 @@ Scripts own the workflow. Specialist agents do bounded work. Evidence and policy
 </div>
 
 > [!IMPORTANT]
-> **Supervised pilot, version 0.1.0.** The engine is tested end to end with stand-ins for GitHub and Claude. Four of the ten supervised real-project jobs required to finish Phase 1 have run, all approved in one round. No autonomy level has been earned. Read [status](#status-at-a-glance) before relying on any capability.
+> **Supervised pilot, version 0.2.0.** The engine is tested end to end with stand-ins for GitHub and Claude. Four of the ten supervised real-project jobs required to finish Phase 1 have run, all approved in one round. No autonomy level has been earned. Read [status](#status-at-a-glance) before relying on any capability.
 
 ## 02 / What is HSF?
 
@@ -245,7 +245,7 @@ flowchart LR
 
 ### Evidence and audit trail
 
-Every stage transition appends a typed row to `jobs/events.jsonl`; every stage run appends cost, model, agent hash and policy id to `usage.jsonl`. Each row carries the build identity (`hsf 0.1.0+<commit>`) and the active policy revision. Each job keeps a hash-chained `evidence-bundle.json` binding the PR head commit to the spec's criteria, the gate, the reviews and its usage rows; `factory evidence verify <job>` checks it. Every PR body and comment the engine posts ends with `HSF <identity> · policy <id>`.
+Every stage transition appends a typed row to `jobs/events.jsonl`; every stage run appends cost, model, agent hash and policy id to `usage.jsonl`. Each row carries the build identity (`hsf 0.2.0+<commit>`) and the active policy revision. Each job keeps a hash-chained `evidence-bundle.json` binding the PR head commit to the spec's criteria, the gate, the reviews and its usage rows; `factory evidence verify <job>` checks it. Every PR body and comment the engine posts ends with `HSF <identity> · policy <id>`.
 
 ### Deployment
 

@@ -4,6 +4,8 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-09
+
 ### Added
 
 - `RM-010` (slice 2): no silent narrowing. A spec that drops, merges or rewords an issue acceptance criterion passes the spec contract only with a line `NARROWED: AC-<n>: <why>`, and then `factory run` stops the job before the build for a person to decide. `job retry` on a job stopped in spec reads the issue again and puts the job back in intake, so the changed issue is triaged, rated and routed again before a spec writer sees it.
@@ -67,11 +69,15 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 - `RM-079`: acceptance-verdict enforcement: every spec `AC-n` ID must carry a `PASS` verdict in `review-code.md` before `job` advances past review, and a `FAIL` or missing verdict holds the review as `CHANGES`.
 - `RM-083`: background cleanup of merged jobs' working copies (`factory/bin/cleanup.py`), deleting only folders strictly inside the project's worktrees area without following links and pruning git worktree records and branches in local mode.
 - `RM-075`: Kanban job view on the dashboard with a column per stage, cost and time-in-stage badges on each card, and a job drawer opening the evidence trail.
+- `RM-108`: `changelog.d/` per-PR changelog fragments with fail-closed validation (`python factory/bin/version.py check`) and idempotent folding into `CHANGELOG.md` (`python factory/bin/version.py fold`), plus `.cursor/rules/factory.mdc` pointing Cursor sessions to `AGENTS.md` and `CONTEXT.md`.
+- `RM-068` / `RM-110` (`#310`): `factory kaizen <project> --day [YYYY-MM-DD] [--json]` deterministic daily engineering journal view reporting one UTC day (default yesterday) with metrics, **Worked** (merged jobs), **Didn't work** (escalations, rejections, failed stages, flaky check re-runs), and **Lesson candidates** (patterns seen 2+ times over the day and 7 preceding days).
+- `RM-109`: add `factory/bin/archive.py` (`archive_unmerged`) and hook it into `remove_worktree()` in `factory/bin/job` so unmerged commits and dirty worktree changes are atomically saved as a git bundle, patch, and `manifest.json` under `<job_dir>/archive/` before removal.
 
 ### Changed
 
 - The factory's command time limits win over project settings.
 - CI skips the suite on docs-only pull requests, cancels stale runs and gives the test jobs 90 minutes.
+- `RM-005` (slice 10): the factory's own repo now runs from the Docker `control` service, and the Windows loop's patches are retired. The `# binley:` tags are gone: fixes that apply everywhere are plain code, and the Windows code the tests and local mode still need is marked `# Windows:`. `factory/test_factory.py` is now `factory/test_engine_fixes.py` and runs on every system (only its child-process check is Windows only), so `scripts/test.sh` no longer skips it off Windows.
 
 ### Fixed
 
@@ -100,10 +106,23 @@ All notable changes to HSF are recorded here. The format is [Keep a Changelog](h
 - Hardened roadmap sync, roadmap check, stage waits and MCP quarantine; read-only tokens are caught.
 - `RM-070`: the gate writes the holdouts' output to the job's `holdouts/round-N-holdouts.log`, kept out of every stage's inputs, instead of the round folder later stages are given, and `checks.md` gives only the exit code, so a builder can no longer read a failing holdout check and fit its code to it.
 - `RM-094`: the dashboard test's timed-out-check orphan case no longer flakes on a slow runner; it stops the check only once its stand-in `gh` runs, and polls to a deadline instead of a fixed 2-second sleep.
+- `RM-100` (`#318`): updated `docs/contracts/events-v1.md` and `factory/test_contracts.py` so `cleanup` documents `policy_id` and `hsf`, and all engine event kinds (`pr-max-open`, `claim-reclaimed`, `claim-recovered`, `post-merge-red`) are documented and contract-checked.
+- `RM-073` (#319): reserve and settle alert intake's summariser cap under `jobs/budget.lock` and `jobs/reservations.json` so overlapping `factory run` stages and intake cannot exceed `daily_budget_usd`.
+- `RM-062`: serialize each pending watch in `cmd_watch()` under a per-job `watch.lock` and reload job state after acquiring the lock so overlapping runs open at most one revert PR.
+- `RM-060`: record `policy-none` when a review round starts with no `policy.md` and drop prior verdicts if a `policy.md` appears on resume, and catch `OSError`/`PermissionError` on unreadable `policy.md` in `review` and `factory check` (#321).
+- `RM-070`: require a completed `holdout` stage (`holdouts/ready`) before `holdouts.sh` counts as generated, so failed or quota-halted attempts do not leave a partial script for later builds or the gate (#322).
+- `RM-013`: evaluate `always_stop` rules in `merge_alone` before transitioning an approved job to `merging` and pushing its branch, while keeping the post-CI recheck.
+- `RM-063` (#324): `factory grade` uses GitHub `mergedAt` for eligibility, search bound, window, and `merged_at`; ignores cross-repo citations; requires `0 <= elapsed <= WINDOW` for fixes; and serializes read/query/append under `jobs/grade.lock`.
+- `RM-083`: log a `failed` cleanup event when `git worktree prune` or `git branch -D` fails in `cleanup.sweep()`, and retry remaining worktree/branch cleanup on subsequent sweeps after the working copy is gone.
+- `RM-014`: treat a claim with an overflowing integer `expires_at` as unreadable so the job stays held instead of crashing.
+- `RM-108` (#327): snapshot `checks.sh` once per gate run, record `CHECKS_SHA256` from those exact bytes, and verify and execute the snapshot across both attempts.
+- `RM-108`: record the running build's identity via `job start` before a resumed stage runs, keeping `stage_runs` accurate without adding duplicate transition events.
+- `RM-108` (#329): restrict `SEMVER` in `factory/bin/version.py` to ASCII digits, accept prerelease identities in `factory/test_version_stamp.py`, and document keeping a new empty `## [Unreleased]` section in `AGENTS.md` release steps.
+- `RM-001` (#330): attribute fixed `label()` calls inside helpers to every caller and refuse reassigned issue variables in `factory/test_issue_numbers.py`.
 
 ## [0.1.0]
 
-The baseline before versioning. It has no tag; the first tag comes with the next release PR.
+The baseline before versioning. It has no tag and no release date; the first tag is `v0.2.0`.
 
 ### Added
 
