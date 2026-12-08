@@ -61,7 +61,9 @@ With config.json `mutation` ({"command": [argv], "min_score": n}, RM-090; off wh
 command in the job's working copy once checks.sh has passed, under the same checks lock, takes the score from its
 last `MUTATION_SCORE: <n>` line, and fails when the command fails, prints no score, or scores below min_score, or
 when the copy is not clean at the checked commit before or after it ran (the changed files are named in checks.md,
-not reverted); checks.md gets a MUTATION line.
+not reverted); checks.md gets a MUTATION line. Before it runs, the gate writes the lines the job touched (the candidate
+side of `git diff --unified=0 origin/<base>...<commit>`) to round-N/checks-mutation-lines.json and gives the command
+FACTORY_MUTATION_LINES, its path; checks.md gets MUTATION_LINES and MUTATION_LINES_SHA256 lines after MUTATION.
 An invalid block stops the gate with exit 2, as does a block in docker mode, which does not run it yet.
 """
 
@@ -80,6 +82,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import mutate  # RM-090: touched_lines, factory/bin/mutate.py
 import proc  # helpers shared by the factory scripts, factory/bin/proc.py
 
 proc.setup()
@@ -393,9 +396,19 @@ def gate(job_id, merge):
     flaky = retry is not None and retry[0] == 0
     passed = code == 0 or (flaky and pass_flake)
     holdouts_ok = not proc.holdouts_on(CONFIG) or (holdout is not None and holdout[0] == 0)  # fail closed
-    mutated = None
+    mutated, lines_line = None, None
+    if mutation:  # RM-090: the lines the job touched, from the same repository protected_changes() read
+        diff = git(repo, "-c", "core.quotePath=false", "diff", "--unified=0", "--no-color", "--no-ext-diff",
+                   f"origin/{CONFIG['base_branch']}...{commit}")
+        touched = mutate.touched_lines(diff)
+        base = git(repo, "merge-base", f"origin/{CONFIG['base_branch']}", commit).strip()
+        lines_file = (round_dir / f"{name}-mutation-lines.json").resolve()  # job folder: outside the working copy
+        data = json.dumps({"version": 1, "base": base, "commit": commit, "lines": touched}).encode()
+        lines_file.write_bytes(data)
+        lines_line = (f"MUTATION_LINES: {sum(map(len, touched.values()))} lines in {len(touched)} files\n"
+                      f"MUTATION_LINES_SHA256: {hashlib.sha256(data).hexdigest()}")
     if mutation and passed and holdouts_ok and not protected and not setup_failed:  # local mode: checkout is the job's worktree
-        mutated = run_mutation(checkout, env, mutation["command"], commit)
+        mutated = run_mutation(checkout, {**env, "FACTORY_MUTATION_LINES": str(lines_file)}, mutation["command"], commit)
         (round_dir / f"{name}-mutation.log").write_text(mutated[1] + (f"\ngate: {mutated[3]}\n" if mutated[3] else ""))
     mutation_ok = not mutation or bool(mutated and mutated[2] is not None and mutated[2] >= mutation["min_score"])
     verdict = "PASS" if passed and not protected and not setup_failed and holdouts_ok and mutation_ok else "FAIL"
@@ -452,7 +465,7 @@ def gate(job_id, merge):
     again = f", then exit {retry[0]} in {retry[2]}s on the second attempt" if retry else ""
     (round_dir / f"{name}.md").write_text(
         f"GATE: {verdict}\n" + ("FLAKY: yes\n" if flaky else "") + f"COMMIT: {commit}\n"
-        f"CHECKS_SHA256: {checks_sha256}\n" + (f"{mutation_line}\n" if mutation_line else "") + "\n"
+        f"CHECKS_SHA256: {checks_sha256}\n" + (f"{mutation_line}\n{lines_line}\n" if mutation_line else "") + "\n"
         "## Summary\n" + "\n".join(f"- {s}" for s in summary) + "\n\n"
         "## Protected paths\n"
         + ("\n".join(f"- {p}" for p in protected) if protected else "None changed.")
