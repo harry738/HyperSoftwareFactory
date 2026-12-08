@@ -14,8 +14,13 @@ commit, inside the job's round budget. Both change CI or code, so they act only
 on a same-repo PR on a real job's branch whose author is the operator or in
 `trusted_logins`; nobody else is trusted. `stop-line` records the PRs it matches
 in stopped-checks.json, beside the checks that stopped the line, which holds a
-job's CI round until no rule matches its PR. Each rerun, round and stop-line,
-and each refusal, is a row in events.jsonl. Exits 2 when the policy is invalid,
+job's CI round until no rule matches its PR. `update` brings a BEHIND same-repo
+PR of a trusted author up to its base (`gh pr update-branch`) once per head
+commit; never a job's branch, which the engine syncs itself. `merge` runs `job
+merge <job-id>` for a factory PR whose job is in merging, and only when
+proc.unattended_merge holds (RM-002); job merge keeps all its own checks. Each
+rerun, round, stop-line, update and merge, and each refusal, is a row in
+events.jsonl. Exits 2 when the policy is invalid,
 so `factory run` refuses to start, and 0 otherwise, including when a gh call
 fails.
 """
@@ -38,6 +43,7 @@ REPO, JOBS = LAYOUT["repo"], LAYOUT["jobs"]
 GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))  # tests point this at a stand-in
 CI_LINK = re.compile(r"/actions/runs/(\d+)/job/(\d+)")  # as factory/bin/job: only GitHub Actions checks have one
 RERUNS = JOBS / "policy-reruns.json"  # open PR number -> the head commit `rerun` last re-ran CI on
+UPDATES = JOBS / "policy-updates.json"  # open PR number -> the head commit `update` last brought up to its base
 STOPPED = JOBS / "stopped-checks.json"  # factory/bin/job's stop-the-line record; the policy owns its POLICY_STOP keys
 
 
@@ -147,12 +153,12 @@ def main(argv):
         sys.exit(2)
     rules = (pr or {}).get("rules", [])
     res = gh("pr", "list", "--state", "open", "--limit", "500",
-             "--json", "number,headRefName,headRefOid,isDraft,isCrossRepository,labels,author,statusCheckRollup")
+             "--json", "number,headRefName,headRefOid,isDraft,isCrossRepository,labels,author,statusCheckRollup,mergeStateStatus")
     if res.returncode != 0:
         print(f"policy: could not list open PRs: {res.stderr.strip()}")
         return  # the stops recorded so far stay
     prs, branches, trusted = json.loads(res.stdout), job_branches(), None
-    reruns, stopped, stops = read(RERUNS), read(STOPPED), {}
+    reruns, updates, stopped, stops = read(RERUNS), read(UPDATES), read(STOPPED), {}
     for p in prs:
         n = p["number"]
         # A fork can name its branch factory/<job-id>: only a same-repo branch of a real job counts.
@@ -202,7 +208,48 @@ def main(argv):
                 print(f"policy: PR #{n} rule {k} (round): {out}")
                 if res.returncode != 0 or not out.endswith("nothing"):
                     log(n, k, then, "done" if res.returncode == 0 else "failed", out)
+        elif then == "update":  # changes code: only a trusted author's same-repo PR, never a job's branch
+            trusted = trusted_logins(config) if trusted is None else trusted
+            author = (p.get("author") or {}).get("login") or ""
+            refused = ("not a same-repo PR" if p["isCrossRepository"] else
+                       "the engine syncs a job's branch itself (job merge, job merge-main)" if p["headRefName"] in branches else
+                       None if author in trusted else f"author {author or '(unknown)'} is not the operator or in trusted_logins")
+            if refused:
+                print(f"policy: PR #{n} rule {k} (update) refused: {refused}")
+                log(n, k, then, "refused", refused)
+            elif p.get("mergeStateStatus") != "BEHIND":
+                print(f"policy: PR #{n} rule {k} (update): not behind its base")
+            elif updates.get(str(n)) == p["headRefOid"]:
+                print(f"policy: PR #{n} rule {k} (update): updated once on this commit")
+            else:
+                updates[str(n)] = p["headRefOid"]  # recorded first: an update that fails is not tried again on this head
+                res = gh("pr", "update-branch", str(n))
+                out = (res.stdout + res.stderr).strip() or "updated the branch from its base"
+                print(f"policy: PR #{n} rule {k} (update): {out}")
+                log(n, k, then, "done" if res.returncode == 0 else "failed", out)
+        elif then == "merge":  # RM-002: only through job merge, and only when unattended merge is on
+            job_id = branches.get(p["headRefName"]) if facts["factory"] else None
+            try:
+                job = json.loads((JOBS / job_id / "job.json").read_text()) if job_id else {}
+            except (OSError, ValueError):
+                job = {}  # fails closed: an unreadable job is in no stage
+            refused = ("not a factory PR (a same-repo PR on a real job's branch)" if not job_id else
+                       "unattended_merge is not the JSON true, or a merge block's mode is not unattended, or the run "
+                       "profile is invalid: a person merges" if not proc.unattended_merge(config) else
+                       f"job {job_id} is held for a person" if job.get("held") else
+                       f"job {job_id} is in {job.get('stage') or '(unreadable)'}, not merging" if job.get("stage") != "merging"
+                       else None)
+            if refused:
+                print(f"policy: PR #{n} rule {k} (merge) refused: {refused}")
+                log(n, k, then, "refused", refused)
+            else:
+                res = subprocess.run([sys.executable, str(Path(__file__).with_name("job")), "merge", job_id],
+                                     capture_output=True, text=True)
+                out = (res.stdout + res.stderr).strip()
+                print(f"policy: PR #{n} rule {k} (merge): {out}")
+                log(n, k, then, "done" if res.returncode == 0 else "failed", out or f"job merge {job_id}")
     write(RERUNS, {key: sha for key, sha in reruns.items() if int(key) in {p["number"] for p in prs}})
+    write(UPDATES, {key: sha for key, sha in updates.items() if int(key) in {p["number"] for p in prs}})
     write(STOPPED, {**{key: v for key, v in stopped.items() if not key.startswith(proc.POLICY_STOP)}, **stops})
 
 

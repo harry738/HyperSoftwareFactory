@@ -1111,15 +1111,15 @@ def test_an_invalid_pr_policy_refuses_the_run():
     label(56)
     jobs = {f: f.read_bytes() for f in JOBS.glob("*/job.json")}
     before = len(calls())
-    config(pr={"rules": [{"then": "merge", "why": "it passed"}]})
+    config(pr={"rules": [{"then": "deploy", "why": "it passed"}]})
     try:
         res = factory("run", "demo")
-        assert res.returncode != 0 and "pr rule 1: then: merge is not built yet" in res.stdout, res.stdout + res.stderr
+        assert res.returncode != 0 and "pr rule 1: then: unknown action deploy" in res.stdout, res.stdout + res.stderr
         made = [f for f in JOBS.glob("*/job.json") if json.loads(f.read_text())["issue"] == 56]
         assert not made and len(calls()) == before, "the run must not start"
         assert {f: f.read_bytes() for f in JOBS.glob("*/job.json")} == jobs, "no job changes"
         out = factory("onboard", (TMP / "origin.git").as_posix(), "--name", "demo").stdout
-        assert "NO   PR policy: pr rule 1: then: merge is not built yet" in out, out
+        assert "NO   PR policy: pr rule 1: then: unknown action deploy" in out, out
         for pr, message in [({"rules": [{"then": "bogus", "why": "x"}]}, "pr rule 1: then:"),
                             ({"rules": [{"if": {"ci": "green"}, "then": "notify", "why": "x"}]}, "pr rule 1: if:"),
                             ({"rules": [{"if": {"draft": "yes"}, "then": "notify", "why": "x"}]}, "pr rule 1: if:"),
