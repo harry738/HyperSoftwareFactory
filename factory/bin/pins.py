@@ -91,4 +91,4 @@ def build_args(worktree):
     for tool, value, _ in scan(worktree):
         m = EXACT.fullmatch(value.strip())
         seen.setdefault(tool, set()).add(m.group(1) if m else None)
-    return {ARGS[tool]: values.pop() for tool, values in seen.items() if len(values) == 1 and None not in values}
+    return {arg: seen[tool].pop() for tool, arg in ARGS.items() if len(seen.get(tool, ())) == 1 and None not in seen[tool]}
