@@ -75,7 +75,7 @@ def test_two_writers_racing_end_with_one_key_and_a_matching_allowed_signers_line
     assert all(p.wait() == 0 for p in procs)
     pub = keygen("-y", "-f", str(h / evidence.SIGNING_KEY)).decode().split()
     assert (h / evidence.ALLOWED).read_text(encoding="ascii").split()[2:4] == pub[:2]
-    assert sorted(p.name for p in h.iterdir()) == sorted(["work", evidence.SIGNING_KEY, evidence.ALLOWED])
+    assert sorted(p.name for p in h.iterdir()) == sorted(["work", evidence.SIGNING_KEY, evidence.SIGNING_KEY + ".pub", evidence.ALLOWED])
     _, bundle = write(h)
     assert evidence.verify(h, bundle) is None
 
@@ -86,6 +86,26 @@ def test_verify_needs_only_the_allowed_signers_file():
     (h / evidence.SIGNING_KEY).unlink()
     assert evidence.verify(h, bundle) is None, "verify never reads the private key"
     assert not (h / evidence.SIGNING_KEY).exists(), "verify never makes a key"
+
+
+def test_a_lost_key_is_remade_but_write_refuses_a_bundle_the_allowed_signers_reject():
+    h = home("lost")
+    _, bundle = write(h)
+    pub = (h / (evidence.SIGNING_KEY + ".pub")).read_text(encoding="ascii").split()
+    assert pub[2:] == ["hsf-evidence"] and pub[:2] == keygen("-y", "-f", str(h / evidence.SIGNING_KEY)).decode().split()[:2]
+    allowed = (h / evidence.ALLOWED).read_text(encoding="ascii")
+    (h / evidence.SIGNING_KEY).unlink()
+    (h / (evidence.SIGNING_KEY + ".pub")).unlink()
+    d = h / "work" / "demo" / "jobs" / "001-x"
+    old = (d / evidence.BUNDLE).read_bytes()
+    try:
+        write(h)
+        raise AssertionError("write must not succeed with a key the allowed signers file does not list")
+    except ValueError as e:
+        assert "would not verify" in str(e), e
+    assert (d / evidence.BUNDLE).read_bytes() == old, "no unverifiable bundle written"
+    assert (h / evidence.ALLOWED).read_text(encoding="ascii") == allowed, "the trusted line is never replaced"
+    assert evidence.verify(h, bundle) is None
 
 
 def test_an_unlisted_signer_a_changed_digest_and_an_hmac_signature_fail():

@@ -66,10 +66,11 @@ def ssh_keygen(*args, stdin=None):
 
 
 def signing_key(home):
-    """Path of the signing key, made on first use with its allowed-signers line. When two processes make it at
-    once, the first link wins and both write the allowed-signers line from the kept key."""
+    """Path of the signing key, made on first use with its .pub and allowed-signers line. When two processes make it
+    at once, the first link wins and both write the .pub and allowed-signers line from the kept key."""
     home = Path(home)
     path, allowed = home / SIGNING_KEY, home / ALLOWED
+    pub_path = path.with_name(SIGNING_KEY + ".pub")  # ssh-keygen 8.1 and 8.2 -Y sign load the public key from here
     if not path.exists():
         home.mkdir(parents=True, exist_ok=True)
         tmp = home / f".{SIGNING_KEY}.{os.getpid()}"
@@ -85,13 +86,23 @@ def signing_key(home):
         finally:
             for t in (tmp, tmp.with_name(tmp.name + ".pub")):
                 t.unlink(missing_ok=True)
-    if not allowed.exists():
+    if not allowed.exists() or not pub_path.exists():
         code, pub, err = ssh_keygen("-y", "-f", str(path))
         if code or len(pub.split()) < 2:
             raise ValueError(f"ssh-keygen could not read the public key of {path}: {err}")
-        tmp = allowed.with_name(f".{ALLOWED}.{os.getpid()}")
-        tmp.write_text(f'{NAMESPACE} namespaces="{NAMESPACE}" {" ".join(pub.split()[:2])}\n', encoding="ascii")
-        tmp.replace(allowed)
+        pub = " ".join(pub.split()[:2])
+        lines = [(pub_path, f"{pub} {NAMESPACE}\n")]
+        if not allowed.exists():  # ponytail: never rewritten, so a lost key cannot quietly replace the trusted one
+            lines.append((allowed, f'{NAMESPACE} namespaces="{NAMESPACE}" {pub}\n'))
+        for dest, text in lines:
+            tmp = dest.with_name(f".{dest.name}.{os.getpid()}")
+            tmp.write_text(text, encoding="ascii")
+            try:
+                tmp.replace(dest)
+            except PermissionError:  # Windows: another racer is replacing it with the same text from the kept key
+                tmp.unlink(missing_ok=True)
+                if not dest.exists():
+                    raise
     return path
 
 
@@ -103,7 +114,10 @@ def write(home, folder, entries):
         prev = entry_hash(chained[-1])
     code, sig, err = ssh_keygen("-Y", "sign", "-f", str(signing_key(home)), "-n", NAMESPACE, stdin=prev.encode())
     if code or "BEGIN SSH SIGNATURE" not in sig:
-        raise ValueError(f"ssh-keygen could not sign the evidence bundle: {err}")
+        raise ValueError(f"ssh-keygen could not sign the evidence bundle: {err} ({NEEDS})")
+    problem = ssh_problem(home, prev, sig)  # e.g. the key was lost and remade: its line is not the allowed one
+    if problem:
+        raise ValueError(f"the new evidence bundle would not verify, so it was not written: {problem}")
     bundle = {"version": VERSION, "entries": chained, "digest": prev, "signature": sig.strip()}
     path = Path(folder) / BUNDLE
     tmp = path.with_suffix(".tmp")
