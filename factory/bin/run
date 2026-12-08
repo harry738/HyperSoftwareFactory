@@ -911,6 +911,9 @@ def step(j):
     if not proc.schedule_open(CONFIG):  # RM-015: a window that closes mid-job stops it before its next stage
         raise Halt(f"schedule: outside the project's run windows before {j['id']}'s {stage} stage; "
                    "every job stays in its stage for the next window")
+    ok, out = job("start", j["id"])
+    if not ok:
+        return say(j, out)
     if stage == "intake":
         if not run_agent(j, "intake", ""):
             return False
