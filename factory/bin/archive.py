@@ -25,10 +25,29 @@ def _resolve_base(cwd, base):
     return None
 
 
+def _safe_untracked_src(wt, rel):
+    rel_path = Path(rel)
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        raise ValueError(f"unsafe untracked path: {rel!r}")
+    wt_abs = Path(os.path.abspath(wt))
+    cur = wt_abs
+    for part in rel_path.parts:
+        cur = cur / part
+        if _link(cur):
+            raise ValueError(f"symlink in untracked path: {cur}")
+    if os.path.normcase(str(wt_abs.resolve())) not in {
+        os.path.normcase(str(p)) for p in cur.resolve().parents
+    }:
+        raise ValueError(f"untracked path escapes worktree: {rel!r}")
+    if not cur.is_file():
+        raise ValueError(f"untracked path is not a regular file: {cur}")
+    return cur
+
+
 def archive_unmerged(job_dir, repo, worktree, branch, base=None):
-    """Atomically archive unmerged commits or dirty changes under `<job_dir>/archive/` before cleanup.
-    Returns the archive Path when anything was archived, or None when already clean and merged.
-    Fails closed (ValueError) if `<job_dir>` or `<job_dir>/archive` is a symlink or non-directory."""
+    """Atomically archive unmerged commits, dirty binary/text diffs, and untracked files under `<job_dir>/archive/`
+    before cleanup. Returns the archive Path when anything was archived, or None when already clean and merged.
+    Fails closed (raises ValueError/RuntimeError) on symlinked paths or any git/copy failure."""
     job_dir = Path(job_dir)
     if _link(job_dir):
         raise ValueError(f"{job_dir} is a symlink")
@@ -57,12 +76,24 @@ def archive_unmerged(job_dir, repo, worktree, branch, base=None):
     if head_sha:
         if base_ref:
             cnt = _git(cwd, "rev-list", "--count", f"{base_ref}..{target}")
-            unmerged = int(cnt.stdout.decode("utf-8", errors="replace").strip() or "0") if cnt.returncode == 0 else 1
+            if cnt.returncode != 0:
+                raise RuntimeError(f"git rev-list failed: {cnt.stderr.decode('utf-8', errors='replace').strip()}")
+            unmerged = int(cnt.stdout.decode("utf-8", errors="replace").strip() or "0")
         else:
             unmerged = 1
 
-    status_out = _git(wt, "status", "--porcelain").stdout.decode("utf-8", errors="replace").strip() if wt_git else ""
-    if unmerged == 0 and not status_out:
+    status_out, untracked = "", []
+    if wt_git:
+        st_res = _git(wt, "status", "--porcelain")
+        if st_res.returncode != 0:
+            raise RuntimeError(f"git status failed: {st_res.stderr.decode('utf-8', errors='replace').strip()}")
+        status_out = st_res.stdout.decode("utf-8", errors="replace").strip()
+        ls_res = _git(wt, "ls-files", "--others", "--exclude-standard", "-z")
+        if ls_res.returncode != 0:
+            raise RuntimeError(f"git ls-files failed: {ls_res.stderr.decode('utf-8', errors='replace').strip()}")
+        untracked = [p for p in ls_res.stdout.decode("utf-8", errors="surrogateescape").split("\0") if p]
+
+    if unmerged == 0 and not status_out and not untracked:
         return None
 
     job_dir.mkdir(parents=True, exist_ok=True)
@@ -71,21 +102,32 @@ def archive_unmerged(job_dir, repo, worktree, branch, base=None):
         bundle_name = None
         if head_sha:
             bundle_path = tmp_dir / "bundle.bundle"
-            if _git(cwd, "bundle", "create", str(bundle_path), target).returncode == 0 and bundle_path.is_file():
-                bundle_name = bundle_path.name
+            b_res = _git(cwd, "bundle", "create", str(bundle_path), target)
+            if b_res.returncode != 0 or not bundle_path.is_file():
+                raise RuntimeError(f"git bundle create failed: {b_res.stderr.decode('utf-8', errors='replace').strip()}")
+            bundle_name = bundle_path.name
 
         patch_name = None
         if wt_git and status_out:
-            diff_args = ("diff", "HEAD") if head_sha else ("diff",)
-            diff_bytes = _git(wt, *diff_args).stdout
+            diff_args = ("diff", "--binary", "HEAD") if head_sha else ("diff", "--binary")
+            d_res = _git(wt, *diff_args)
         elif head_sha and base_ref:
-            diff_bytes = _git(cwd, "diff", f"{base_ref}...{target}").stdout
+            d_res = _git(cwd, "diff", "--binary", f"{base_ref}...{target}")
         else:
-            diff_bytes = b""
-        if diff_bytes:
-            patch_path = tmp_dir / "changes.patch"
-            patch_path.write_bytes(diff_bytes)
-            patch_name = patch_path.name
+            d_res = None
+        if d_res is not None:
+            if d_res.returncode != 0:
+                raise RuntimeError(f"git diff failed: {d_res.stderr.decode('utf-8', errors='replace').strip()}")
+            if d_res.stdout:
+                patch_path = tmp_dir / "changes.patch"
+                patch_path.write_bytes(d_res.stdout)
+                patch_name = patch_path.name
+
+        for rel in untracked:
+            src = _safe_untracked_src(wt, rel)
+            dst = tmp_dir / "untracked" / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
 
         manifest = {
             "job": job_dir.name,
@@ -93,8 +135,9 @@ def archive_unmerged(job_dir, repo, worktree, branch, base=None):
             "head_sha": head_sha,
             "base": base_ref or "",
             "unmerged_commits": unmerged,
-            "dirty": bool(status_out),
+            "dirty": bool(status_out or untracked),
             "status": status_out.splitlines() if status_out else [],
+            "untracked": untracked,
             "bundle": bundle_name,
             "patch": patch_name,
             "archived_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -104,6 +147,8 @@ def archive_unmerged(job_dir, repo, worktree, branch, base=None):
         if not archive_dir.exists():
             os.replace(tmp_dir, archive_dir)
         else:
+            if (archive_dir / "untracked").exists():
+                shutil.rmtree(archive_dir / "untracked")
             for item in tmp_dir.iterdir():
                 if item.name != "manifest.json":
                     os.replace(item, archive_dir / item.name)
