@@ -117,6 +117,27 @@ def test_must_fail_once_rules():
     assert state(job, repo, a)["state"] == "unproven"
 
 
+def test_only_head_passes_count():
+    repo, job, a = setup("modes")
+    add(job, repo, a)
+    ledger.result(job, "AC-1", a, "fail", repo=repo)
+    ledger.result(job, "AC-1", a, "pass", repo=repo, mode="revert", against=a)
+    e = state(job, repo, a)
+    assert e["state"] == "failing" and e["passed_at"] is None, "a revert pass is not a head pass"
+    ledger.result(job, "AC-1", a, "pass", repo=repo, mode="prove-it", against=a)
+    assert state(job, repo, a)["state"] == "failing", "a prove-it pass is not a head pass"
+    ledger.result(job, "AC-1", a, "pass", repo=repo)
+    ledger.result(job, "AC-1", a, "fail", repo=repo, mode="invalid")
+    assert state(job, repo, a)["state"] == "failing", "an invalid fail keeps it failing"
+    repo, job, a = setup("revert-proof")
+    add(job, repo, a)
+    ledger.result(job, "AC-1", a, "pass", repo=repo)
+    assert state(job, repo, a)["state"] == "unproven"
+    ledger.result(job, "AC-1", a, "fail", repo=repo, mode="revert", against=a)
+    e = state(job, repo, a)
+    assert e["state"] == "fresh" and e["failed_once"] is True, "a revert-proof fail proves, it does not fail"
+
+
 def test_refusals():
     repo, job, a = setup("refuse")
     for bad in (["../outside.py"], ["src/../../x"], [str(repo / "src/app.py")], ["/etc/passwd"], ["C:/x"],
@@ -134,11 +155,18 @@ def test_refusals():
             pass
         else:
             raise AssertionError("bad tests accepted")
+    for id, check in (("AC-2\nAC-3", "true"), ("P", "true\nAC-2  fresh  pytest"), ("P", "true\x7f"), ("P\t", "true")):
+        try:
+            ledger.add(job, repo, a, id, check, ["tests/test_app.py"], ["tests/test_app.py"])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"accepted control characters in {id!r} {check!r}")
     assert not (job / ledger.FILE).exists(), "a refused add writes no row"
     add(job, repo, a)
-    for args in (("nope", a, "pass"), ("AC-1", a, "maybe")):
+    for args, kw in ((("nope", a, "pass"), {}), (("AC-1", a, "maybe"), {}), (("AC-1", a, "pass"), {"mode": "invalid"})):
         try:
-            ledger.result(job, *args, repo=repo)
+            ledger.result(job, *args, repo=repo, **kw)
         except ValueError:
             pass
         else:

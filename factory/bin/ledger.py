@@ -11,8 +11,9 @@ jobs/<job>/properties.jsonl is append-only, written under jobs/<job>/properties.
   status(job_dir, repo, commit, checks_sha256=None) -> list           one entry per property id
 
 State, first that applies: stale (the head differs from the latest pass in coverage hash, check or CHECKS_SHA256),
-unproven (no head or revert fail under the current check), failing (latest result is fail, or no result after the
-latest property row), fresh. Reads the repo with `git rev-parse` only: no checkout, no writes. Unparseable rows are
+unproven (no head or revert fail under the current check), failing (latest head or invalid result is fail, or none
+after the latest property row), fresh. Only a head pass is a pass: a revert, prove-it or invalid row never makes a
+property fresh. Reads the repo with `git rev-parse` only: no checkout, no writes. Unparseable rows are
 skipped, never fatal.
 
   python factory/bin/ledger.py add <job-dir> <repo> <commit> <id> <check> --covers P.. --tests P.. [--ac AC-n]
@@ -38,6 +39,7 @@ LOCK = "properties.lock"
 RESULTS = ("pass", "fail")
 MODES = ("head", "revert", "prove-it", "invalid")
 PROVING = ("head", "revert")  # only these fails count for must-fail-once; an invalid or prove-it fail does not
+LATEST = ("head", "invalid")  # only these decide failing/fresh; revert and prove-it rows never act as the latest result
 MISSING = "missing"
 DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
@@ -126,6 +128,8 @@ def add(job_dir, repo, commit, id, check, covers, tests, ac=None):
         raise ValueError("id must be a non-empty string")
     if not isinstance(check, str) or not check.strip():
         raise ValueError("check must be a non-empty command")
+    if any(ord(c) < 32 or ord(c) == 127 for c in id + check):
+        raise ValueError("id and check must not contain control characters")
     if ac is not None and not (isinstance(ac, str) and re.fullmatch(r"AC-[1-9][0-9]*", ac)):
         raise ValueError(f"ac must be an AC-<n> id or None: {ac!r}")
     covers = check_paths(repo, covers)
@@ -144,11 +148,13 @@ def add(job_dir, repo, commit, id, check, covers, tests, ac=None):
 def result(job_dir, id, commit, result, repo=None, mode="head", against=None, checks_sha256=None):
     """Append a result row for a known id. With repo, the row carries the covers' hash at commit; without it the
     hash is null, so a pass recorded that way is stale (fail closed). ValueError for an unknown id, a result other
-    than pass or fail, or an unknown mode."""
+    than pass or fail, an unknown mode, or an invalid pass (invalid rows are fails only)."""
     if result not in RESULTS:
         raise ValueError(f"result must be pass or fail: {result!r}")
     if mode not in MODES:
         raise ValueError(f"mode must be one of {', '.join(MODES)}: {mode!r}")
+    if mode == "invalid" and result == "pass":
+        raise ValueError("an invalid result can only be a fail")
     prop = _latest_property(job_dir, id)
     if prop is None:
         raise ValueError(f"unknown property id: {id!r}")
@@ -175,7 +181,8 @@ def status(job_dir, repo, commit, checks_sha256=None):
         last_prop = max(i for i, r in enumerate(all_rows) if r["type"] == "property" and r["id"] == id)
         prop = all_rows[last_prop]
         results = [(i, r) for i, r in enumerate(all_rows) if r["type"] == "result" and r["id"] == id]
-        passes = [r for _, r in results if r.get("result") == "pass"]
+        passes = [r for _, r in results if r.get("result") == "pass" and r.get("mode") == "head"]
+        latest = [(i, r) for i, r in results if r.get("mode") in LATEST]
         last_pass = passes[-1] if passes else None
         failed_once = any(r.get("result") == "fail" and r.get("mode") in PROVING and r.get("check") == prop.get("check")
                           for _, r in results)
@@ -190,7 +197,7 @@ def status(job_dir, repo, commit, checks_sha256=None):
             state = "stale"
         elif not failed_once:
             state = "unproven"
-        elif results[-1][1].get("result") == "fail" or results[-1][0] < last_prop:
+        elif not latest or latest[-1][1].get("result") != "pass" or latest[-1][0] < last_prop:
             state = "failing"
         else:
             state = "fresh"
