@@ -64,6 +64,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import acceptance  # RM-010 spec contract, factory/bin/acceptance.py
+import archive  # RM-109 zero-lost-work archival, factory/bin/archive.py
 import dag  # RM-092 split child lists, factory/bin/dag.py
 import evidence  # the signed evidence bundle, factory/bin/evidence.py
 import proc  # binley: Windows process helpers, factory/bin/proc.py
@@ -1101,6 +1102,8 @@ def remove_worktree(job, keep_copy=False):
     if not DOCKER:
         proc.stop_port(port(job, 0))  # a server still running there holds files open
     stop_dev_server(job)
+    if not keep_copy:
+        archive.archive_unmerged(job_dir(job["id"]), REPO, path, job.get("branch") or "", base=f"origin/{BASE}")
     if not DOCKER and not keep_copy:  # a clone is not the engine's worktree: it is only deleted
         run(["git", "worktree", "remove", "--force", str(path)], check=False)
     if not keep_copy:
