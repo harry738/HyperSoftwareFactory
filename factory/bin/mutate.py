@@ -33,7 +33,7 @@ def unquote(path):
 
 def touched_lines(diff_text):
     lines, path, header = {}, None, False
-    for row in diff_text.splitlines():
+    for row in diff_text.split("\n"):  # git's terminator only: \r, \f, \x85 ... stay inside a content row
         if row.startswith("diff --git "):
             path, header = None, True
         elif header and row.startswith("+++ "):

@@ -38,6 +38,9 @@ def test_touched_lines_on_fixed_diffs():
               '--- "a/q\\"x\\tz\\303\\251.py"\n+++ "b/q\\"x\\tz\\303\\251.py"\n@@ -3,0 +4,2 @@\n+x\n+y\n')
     assert touched_lines(quoted) == {'q"x\tzé.py': [4, 5]}
     assert touched_lines(new_file + deleted_file + space) == {"app.py": [1, 2, 3], "my file.py": [1]}
+    steer = ("diff --git a/m.py b/m.py\nindex 1..2 100644\n--- a/m.py\n+++ b/m.py\n@@ -1 +1,2 @@\n-x\n"
+             "+s = '\x0c@@ -1 +900,5 @@'\n+y = 1  #  diff --git a/z b/z\r\n@@ -5,0 +6,2 @@\n+p\n+q\n")
+    assert touched_lines(steer) == {"m.py": [1, 2, 6, 7]}, "only git's \\n ends a row: no fake header or hunk"
 
 
 def git(cwd, *args):
@@ -47,7 +50,7 @@ def git(cwd, *args):
     return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=env, check=True).stdout
 
 
-def gate_with(command, min_score, delete_only=False):
+def gate_with(command, min_score, delete_only=False, git_env=None):
     """Run the local-mode gate as test_mutation_gate.py does, on a one-commit branch. The command gets COPY_TO, a
     path outside the worktree. Returns (exit code, checks.md, the copied lines file or None, the round folder's file)."""
     with tempfile.TemporaryDirectory(prefix="mutation-lines-") as d:
@@ -76,7 +79,7 @@ def gate_with(command, min_score, delete_only=False):
         (conf / "checks.sh").write_text("exit 0\n", newline="\n")
         (jobs / "j1" / "job.json").write_text(json.dumps({"id": "j1", "worktree": str(clone), "round": 1, "branch": "job"}))
         env = {**os.environ, "FACTORY_HOME": str(home), "FACTORY_PROJECT": "demo", "PYTHONIOENCODING": "utf-8",
-               "COPY_TO": str(copy)}
+               "COPY_TO": str(copy), **(git_env or {})}
         env.pop("FACTORY_RUNNER", None)
         res = subprocess.run([sys.executable, str(BIN / "gate"), "j1"], env=env, capture_output=True, text=True)
         md = jobs / "j1" / "round-1" / "checks.md"
@@ -103,6 +106,15 @@ def test_the_command_gets_exactly_the_touched_lines():
     i = next(n for n, line in enumerate(header) if line.startswith("MUTATION: "))
     assert header[i + 1] == "MUTATION_LINES: 4 lines in 2 files", header
     assert header[i + 2] == f"MUTATION_LINES_SHA256: {hashlib.sha256(copied).hexdigest()}", header
+
+
+def test_ambient_diff_config_does_not_move_the_lines():
+    ambient = {"GIT_CONFIG_COUNT": "3", "GIT_CONFIG_KEY_0": "diff.noprefix", "GIT_CONFIG_VALUE_0": "true",
+               "GIT_CONFIG_KEY_1": "diff.interHunkContext", "GIT_CONFIG_VALUE_1": "10",
+               "GIT_CONFIG_KEY_2": "diff.dstPrefix", "GIT_CONFIG_VALUE_2": "x/"}
+    code, md, copied, _ = gate_with(copies("MUTATION_SCORE: 90"), 80, git_env=ambient)
+    assert code == 0 and copied is not None, md
+    assert json.loads(copied)["lines"] == {"app.py": [2, 5], "new file.py": [1, 2]}, copied
 
 
 def test_a_low_score_still_fails():
