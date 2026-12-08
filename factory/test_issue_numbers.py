@@ -62,9 +62,10 @@ def _single_int_names(node):
 
 
 def labellers(tree):
-    """Return (param_map, fixed_map) for all helpers reaching label() directly or transitively."""
+    """Return (param_map, fixed_map, unreadable) for all helpers reaching label() directly or transitively."""
     param_map = {"label": [(0, "n")]}
     fixed_map = {"label": set()}
+    unreadable = set()
     defs = [d for d in ast.walk(tree) if isinstance(d, ast.FunctionDef) and not d.name.startswith("test_")]
     local_names = {d.name: _single_int_names(d) for d in defs}
     while True:
@@ -73,11 +74,14 @@ def labellers(tree):
             params = [a.arg for a in d.args.args]
             p_set = param_map.setdefault(d.name, [])
             f_set = fixed_map.setdefault(d.name, set())
-            known = {k for k, ps in param_map.items() if ps or fixed_map.get(k)}
+            known = {k for k, ps in param_map.items() if ps or fixed_map.get(k) or k in unreadable}
             for call in _walk_scope(d):
                 if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id in known):
                     continue
                 callee = call.func.id
+                if callee in unreadable and d.name not in unreadable:
+                    unreadable.add(d.name)
+                    changed = True
                 for num in fixed_map.get(callee, ()):
                     if num not in f_set:
                         f_set.add(num)
@@ -99,8 +103,12 @@ def labellers(tree):
                         if num not in f_set:
                             f_set.add(num)
                             changed = True
+                    elif d.name not in unreadable:
+                        unreadable.add(d.name)
+                        changed = True
         if not changed:
-            return {k: v for k, v in param_map.items() if v or fixed_map.get(k)}, fixed_map
+            return ({k: v for k, v in param_map.items() if v or fixed_map.get(k) or k in unreadable},
+                    fixed_map, unreadable)
 
 
 def calls(node, param_map, skip=()):
@@ -122,13 +130,15 @@ def calls(node, param_map, skip=()):
 def numbers_per_test(source):
     """Test name -> set of issue numbers it labels; raises on an argument it cannot read or a reassigned variable."""
     tree = ast.parse(source)
-    param_map, fixed_map = labellers(tree)
+    param_map, fixed_map, unreadable = labellers(tree)
     out = {}
     for test in tree.body:
         if not (isinstance(test, ast.FunctionDef) and test.name.startswith("test_")):
             continue
         names = _single_int_names(test)
         for call, callee, has_param, arg in calls(test, param_map, skip=param_map):
+            if callee in unreadable:
+                raise AssertionError(f"{test.name} line {call.lineno}: helper {callee}() has an unreadable issue number")
             if fixed_map.get(callee):
                 out.setdefault(test.name, set()).update(fixed_map[callee])
             if not has_param:
@@ -221,6 +231,20 @@ def test_kwargs_splat_to_tracked_param_fails_closed():
         assert "test_a line 3" in str(e), e
     else:
         raise AssertionError("unreadable **kwargs call passed")
+
+
+def test_helper_with_unreadable_or_reassigned_label_fails_closed():
+    for body in (
+        "def helper():\n    n = 605\n    label(n)\n    n = 606\n    label(n)\n    label(607)\n",
+        "def helper():\n    label(600 + 5)\n    label(607)\n",
+    ):
+        source = f"def label(n): pass\n{body}def test_a():\n    helper()\n"
+        try:
+            numbers_per_test(source)
+        except AssertionError as e:
+            assert "test_a" in str(e) and "helper" in str(e), e
+        else:
+            raise AssertionError(f"helper with unreadable label passed:\n{body}")
 
 
 if __name__ == "__main__":
