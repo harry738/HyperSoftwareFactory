@@ -1,11 +1,14 @@
 """Signed evidence bundles (RM-091, first slice): a job's evidence-bundle.json is a hash chain of entries, each
-carrying the sha256 of the one before, signed with an HMAC key the factory home keeps outside work/, and
+carrying the sha256 of the one before, signed with an SSH key the factory home keeps outside work/, and
 `factory evidence verify <job>` finds an edit, a broken link, a wrong digest or signature, and a missing key.
+Version 2 (HMAC) bundles are hand-built here: nothing writes them any more, but they still verify (slice 3).
 
 Run from anywhere: python factory/test_evidence.py
-Needs no git, Docker, network or model.
+Needs ssh-keygen (OpenSSH 8.1 or later); no git, Docker, network or model.
 """
 
+import hashlib
+import hmac
 import json
 import os
 import subprocess
@@ -42,12 +45,24 @@ def job_folder(project, job):
     return d
 
 
+def v2_bundle(entries, k):
+    """A version 2 bundle as slices 1-2 wrote it: the same chain, HMAC-SHA256 of the digest with evidence.key."""
+    chained, prev = [], "0" * 64
+    for e in entries:
+        chained.append({**e, "prev": prev})
+        prev = evidence.entry_hash(chained[-1])
+    return {"version": 2, "entries": chained, "digest": prev,
+            "signature": hmac.new(k, prev.encode(), hashlib.sha256).hexdigest()}
+
+
 def test_the_key_is_made_once_owner_only_and_outside_what_job_containers_mount():
-    assert evidence.key(HOME) is None, "reading must not make a key"
-    k = evidence.key(HOME, create=True)
-    path = HOME / evidence.KEY
-    assert path.exists() and len(k) >= 32, path
-    assert evidence.key(HOME, create=True) == k == evidence.key(HOME), "the key is made once and kept"
+    path = HOME / evidence.SIGNING_KEY
+    assert not path.exists()
+    evidence.write(HOME, job_folder("demo", "000-k"), ENTRIES)
+    k = path.read_bytes()
+    evidence.write(HOME, job_folder("demo", "000-k"), ENTRIES)
+    assert path.read_bytes() == k, "the key is made once and kept"
+    assert not (HOME / evidence.KEY).exists(), "write never makes the version 2 HMAC key"
     if os.name == "posix":
         assert path.stat().st_mode & 0o077 == 0, oct(path.stat().st_mode)
     # Job containers mount only parts of <home>/work (factory/bin/launcher): the key is never among them.
@@ -59,7 +74,7 @@ def test_a_sealed_bundle_chains_each_entry_to_the_one_before_and_verifies():
     digest = evidence.write(HOME, d, ENTRIES)
     bundle = json.loads((d / evidence.BUNDLE).read_text(encoding="utf-8"))
     entries = bundle["entries"]
-    assert bundle["version"] == 2 and bundle["digest"] == digest == evidence.entry_hash(entries[-1]), bundle
+    assert bundle["version"] == 3 and bundle["digest"] == digest == evidence.entry_hash(entries[-1]), bundle
     assert entries[0]["prev"] == "0" * 64, entries[0]
     for before, entry in zip(entries, entries[1:]):
         assert entry["prev"] == evidence.entry_hash(before), entry
@@ -82,7 +97,7 @@ def test_verify_finds_an_edit_a_broken_link_a_wrong_digest_or_signature_and_a_mi
     assert "entry 3" in tampered(lambda b: b["entries"][2].update(result="FAIL")), "an edited entry breaks the next link"
     assert "entry 7" in tampered(lambda b: b["entries"][6].update(revisions=[9])), "an edited last entry breaks the digest"
     assert "entry 5" in tampered(lambda b: b["entries"][4]["map"]["AC-1"]["reviews"]["code"].update(verdict="FAIL"))
-    assert "criteria" in tampered(lambda b: b["entries"].pop(4)), "a version 2 bundle must map criteria to proof"
+    assert "criteria" in tampered(lambda b: b["entries"].pop(4)), "a bundle must map criteria to proof"
     assert tampered(lambda b: b["entries"].pop(3)), "a removed entry breaks the chain"
     assert "digest" in tampered(lambda b: b.update(digest="f" * 64))
     assert "signature" in tampered(lambda b: b.update(signature="0" * 64))
@@ -105,8 +120,14 @@ def test_verify_finds_an_edit_a_broken_link_a_wrong_digest_or_signature_and_a_mi
     assert code == 0, out
     code, out = factory("evidence", "verify", "003-none")
     assert code == 1 and "no evidence bundle" in out, out
+    # A version 2 bundle written before slice 3 still verifies with evidence.key, and fails without it.
+    k = b"e" * 64
+    (HOME / evidence.KEY).write_bytes(k + b"\n")
+    (job_folder("old", "004-v2") / evidence.BUNDLE).write_text(json.dumps(v2_bundle(ENTRIES, k)), encoding="utf-8")
+    code, out = factory("evidence", "verify", "004-v2")
+    assert code == 0 and "7 entries" in out, out
     (HOME / evidence.KEY).unlink()
-    code, out = factory("evidence", "verify", "other/002-y")
+    code, out = factory("evidence", "verify", "004-v2")
     assert code == 1 and "no evidence key" in out, out
     assert not (HOME / evidence.KEY).exists(), "verify must never make a key"
 

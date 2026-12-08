@@ -77,7 +77,7 @@ def signing_key(home):
             code, _, err = ssh_keygen("-q", "-t", "ed25519", "-N", "", "-C", NAMESPACE, "-f", str(tmp))
             if code:
                 raise ValueError(f"ssh-keygen could not make {path}: {err}")
-            os.chmod(tmp, 0o600)  # ssh-keygen already does; binley: on Windows it only clears read-only
+            os.chmod(tmp, 0o600)  # ssh-keygen already does. Windows: chmod only clears read-only; ssh-keygen sets the ACL
             try:
                 os.link(tmp, path)  # fails when another process made the key first: theirs is kept
             except FileExistsError:

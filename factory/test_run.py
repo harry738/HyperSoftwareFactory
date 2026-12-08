@@ -515,7 +515,7 @@ def test_the_pr_carries_the_digest_of_a_signed_evidence_bundle():
     usage = [e["row"] for e in entries if e["kind"] == "usage"]
     assert len(usage) == 4 and all("class" in r and r["policy_id"] for r in usage), usage  # the stages before the approver
     assert all(e["revisions"] for e in entries if e["kind"] == "policy"), entries[-1]
-    assert (HOME / "evidence.key").exists()
+    assert (HOME / "evidence-signing-key").exists()
     evidence = gh_state()["prs"][0]["comments"][-2]["body"]
     assert f"Evidence bundle: `{bundle['digest']}` for commit `{head}`" in evidence, evidence
     res = factory("evidence", "verify", j["id"])
