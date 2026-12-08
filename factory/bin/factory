@@ -72,6 +72,7 @@ import ast
 import hashlib
 import json
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -87,6 +88,7 @@ from urllib.parse import quote
 import acceptance  # factory/bin/acceptance.py: the issue's acceptance criteria, as the spec gate reads them
 import evidence  # factory/bin/evidence.py: the signed evidence bundle, written by job
 import kaizen  # factory/bin/kaizen.py: the weekly Kaizen report (RM-068)
+import pins  # factory/bin/pins.py: the python and node versions a project's CI pins (RM-080)
 import proc  # factory/bin/proc.py: the MCP grant check shared with run
 import setup  # factory/bin/setup.py: the onboarding wizard's rows and fixes
 import version  # factory/bin/version.py: factory/VERSION and the build identity
@@ -214,6 +216,36 @@ def create_labels(repo, config):
         except OSError:
             return
 
+def pins_row(repo, name, central, config):
+    """The `ci-pins` row (RM-080): whether the python and node the factory runs match the project's exact CI pins, on
+    the pin's own precision. Only the base image (the first central containers.images) is compared: control cannot
+    inspect another. Advice only; it never stops onboarding or a run."""
+    top = central.get("containers") if isinstance(central.get("containers"), dict) else {}
+    images = top.get("images") if isinstance(top.get("images"), list) and top.get("images") else [proc.BASE_IMAGE]
+    mine = config.get("containers") if isinstance(config.get("containers"), dict) else {}
+    image = mine.get("image", images[0])
+    row = {"id": "ci-pins", "ok": True, "what": "", "fix": "", "change": ""}
+    if image != images[0]:
+        return {**row, "what": f"image {image}: pins not compared"}
+    wanted = pins.build_args(repo)
+    if not wanted:
+        return {**row, "what": "CI pins: none"}
+    try:
+        node = subprocess.run([shutil.which("node") or "node", "--version"], capture_output=True, text=True, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        node = ""
+    running = {"PYTHON_VERSION": platform.python_version(), "NODE_VERSION": node.strip().lstrip("v")}
+    differ = [k for k, v in wanted.items() if running[k].split(".")[:len(v.split("."))] != v.split(".")]
+    listed = ", ".join(f"{k.split('_')[0].lower()} {v}" + (f" (jobs run {running[k] or 'none'})" if k in differ else "")
+                       for k, v in wanted.items())
+    if not differ:
+        return {**row, "what": f"CI pins match the job image: {listed}"}
+    args = " ".join(f"--build-arg {k}={v}" for k, v in wanted.items())
+    return {**row, "ok": False, "what": f"CI pins differ from the job image: {listed}",
+            "fix": f"run `docker build {args} -f deploy/Dockerfile -t software-factory:{name} .`, then add "
+                   f"software-factory:{name} to the central containers.images and set the project's containers.image to it"}
+
+
 def readiness_rows(repo, conf):
     """What the factory needs before the first job, as {"id", "ok", "what", "fix", "change"} rows. A checklist,
     not a score. change is what `factory setup` would do about the row, or "". It only reads: gh is asked GET
@@ -280,6 +312,7 @@ def readiness_rows(repo, conf):
         problem = proc.schema_problem(central, "central ") or proc.schema_problem(config)
     except ValueError as e:
         central, problem = {}, str(e)
+    rows.append(pins_row(repo, conf.name, central, config))
     files = [("project", config)] + ([("central", central)] if (HOME / "config.json").exists() else [])
     missing = [f"{w} config.json" for w, c in files if "schema_version" not in c]
     rows.append(row("schema-version", not problem and not missing, f"config.json schema_version {proc.CONFIG_SCHEMA}",
