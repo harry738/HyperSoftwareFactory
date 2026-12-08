@@ -2,7 +2,7 @@
 The child-process check is Windows only; the rest run everywhere.
 
 Run from the repo root: python factory/test_engine_fixes.py
-Needs `npm ci` done (for the dev server check) and no GitHub access. About a minute.
+Needs no GitHub access. About a minute.
 """
 
 import importlib.machinery
