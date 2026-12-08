@@ -50,7 +50,9 @@ def test_the_identity_is_worked_out_once_per_process():
         assert proc.hsf() == proc.hsf() == "9.9.9+abc1234" and len(calls) == 1, calls
     finally:
         version.identity, proc._hsf = real, None
-    assert proc.hsf() == IDENTITY and re.fullmatch(r"\d+\.\d+\.\d+\+\S+", IDENTITY), IDENTITY
+    identity_re = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?\+\S+")
+    assert proc.hsf() == IDENTITY and identity_re.fullmatch(IDENTITY), IDENTITY
+    assert identity_re.fullmatch("0.2.0-rc.1+abc"), "prerelease identities must be accepted"
 
 
 def test_the_footer_ends_the_text_and_comes_off_again():
