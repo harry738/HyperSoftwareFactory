@@ -41,6 +41,10 @@ reads during checks; the approval binds whether it exists. POST /<slug>/sync {["
 /<slug>/roadmap.json is a central project's roadmap.json items, each with the status, rank and readiness
 the last `factory roadmap <project> sync` wrote to roadmap.status.json, for the Roadmap view. Read-only.
 
+/<slug>/evidence.json maps each of a central project's jobs to its evidence bundle's state (RM-091): pass, fail
+with the problem, or missing (no bundle, or one from an earlier round), from `evidence.verify()` as `factory
+evidence verify` checks it. Read-only; verify needs only evidence.allowed_signers, never the signing key.
+
 config/projects.yaml is gitignored: this repo is public, and the registry names
 real projects and paths on your machine. config/projects.example.yaml shows its shape.
 
@@ -56,6 +60,7 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "factory" / "bin"))
 import proc  # noqa: E402  kill_tree, for a factory check that runs too long
+import evidence  # noqa: E402  verify, for the evidence badge
 
 FACTORY_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = Path(os.environ.get("FACTORY_REGISTRY") or FACTORY_ROOT / "config" / "projects.yaml")  # test-drive names none
@@ -77,6 +82,7 @@ WAITING = {"merged", "rejected", "needs-info", "needs-human"}  # as factory/bin/
 check_cache = {}  # project -> (fetched at, rows or {"error": ...})
 check_locks = {}  # project -> Lock: one factory check at a time, so requests during a slow one wait for it
 sync_locks = {}  # project -> Lock: refuses a second SYNC at once; roadmap.lock makes any other sync wait
+verified = {}  # bundle path -> ((st_mtime_ns, size), (problem, commit entry)): the page polls every 2s
 SECRET = re.compile(r"token|secret|password|passwd|api[_-]?key|authorization|credential|private[_-]?key|auth[_-]?config", re.I)
 HIDDEN = "[hidden]"
 
@@ -406,6 +412,45 @@ def settings(p):
             "quota": quota if isinstance(quota, dict) else None}
 
 
+def bundle_check(path):
+    """(problem or None, the commit entry) of an evidence bundle, verified once per (path, mtime, size)."""
+    st = path.stat()  # before the read: a file replaced in between is verified again on the next request
+    key = (st.st_mtime_ns, st.st_size)
+    hit = verified.get(str(path))
+    if hit and hit[0] == key:
+        return hit[1]
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        result = (f"the bundle is not valid JSON: {e}", {})
+    else:
+        problem = evidence.verify(HOME, data)
+        result = (problem, {} if problem else next((e for e in data["entries"] if e.get("kind") == "commit"), {}))
+    verified[str(path)] = (key, result)
+    return result
+
+
+def evidence_status(p):
+    """job id -> {"status": pass | fail | missing, "problem"} for a central project's jobs; {} for a per-repo one.
+    pass is current_evidence() in factory/bin/factory: the bundle verifies and was written for the job's round."""
+    out = {}
+    for job_file in sorted(p["jobs"].glob("*/job.json")) if p.get("project") and p["jobs"].is_dir() else ():
+        try:
+            job = json.loads(job_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            job = {}
+        try:
+            problem, commit = bundle_check(job_file.parent / evidence.BUNDLE)
+        except OSError:  # no bundle yet
+            out[job_file.parent.name] = {"status": "missing", "problem": None}
+            continue
+        current = (isinstance(job, dict) and commit.get("round") == job.get("round")
+                   and isinstance(commit.get("commit"), str))  # fresh each time: a new round makes it missing
+        out[job_file.parent.name] = ({"status": "fail", "problem": problem} if problem
+                                     else {"status": "pass" if current else "missing", "problem": None})
+    return out
+
+
 def roadmap(p):
     """What the Roadmap view shows for one project: roadmap.json's items, each with the status, rank and readiness
     the last `factory roadmap <project> sync` wrote to roadmap.status.json. Reads only and computes no status."""
@@ -463,6 +508,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(settings(self.projects[slug]))
         if leaf == "roadmap.json" and slug in self.projects:
             return self.send_json(roadmap(self.projects[slug]))
+        if leaf == "evidence.json":
+            return self.send_json(evidence_status(self.projects[slug])) if slug in self.projects else self.send_error(404)
         if self.mcp_file(path):
             return self.send_error(404)  # the stage's MCP servers, with their headers and env: secrets
         if path == "/":
