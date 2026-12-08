@@ -58,7 +58,11 @@ def archive_unmerged(job_dir, repo, worktree, branch, base=None):
         raise ValueError(f"invalid branch name: {branch!r}")
 
     wt = Path(worktree) if worktree else None
-    wt_git = bool(wt and wt.is_dir() and (wt / ".git").exists())
+    # None only after a full inspection (slice 2): an existing copy is a git checkout whose HEAD resolves, or this
+    # raises; it never falls back to `repo` and the branch, which would ignore the folder's own files.
+    wt_git = bool(wt and (wt.exists() or _link(wt)))
+    if wt_git and not (wt.is_dir() and (wt / ".git").exists()):
+        raise RuntimeError(f"{wt} is not a git checkout")
     repo_path = Path(repo) if repo else None
     repo_git = bool(repo_path and repo_path.is_dir() and (repo_path / ".git").exists())
     cwd = wt if wt_git else (repo_path if repo_git else None)
@@ -70,6 +74,8 @@ def archive_unmerged(job_dir, repo, worktree, branch, base=None):
         return None
     head_res = _git(cwd, "rev-parse", "--verify", target)
     head_sha = head_res.stdout.decode("utf-8", errors="replace").strip() if head_res.returncode == 0 else ""
+    if wt_git and not head_sha:
+        raise RuntimeError(f"git rev-parse HEAD failed in {wt}: {head_res.stderr.decode('utf-8', errors='replace').strip()}")
 
     base_ref = _resolve_base(cwd, base)
     unmerged = 0
@@ -129,8 +135,16 @@ def archive_unmerged(job_dir, repo, worktree, branch, base=None):
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
 
+        try:
+            record = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
+            record = record if isinstance(record, dict) else {}
+        except (OSError, ValueError):
+            record = {}
         manifest = {
             "job": job_dir.name,
+            "issue": record.get("issue"),
+            "pr": record.get("pr"),
+            "stage": record.get("stage"),
             "branch": branch or "",
             "head_sha": head_sha,
             "base": base_ref or "",

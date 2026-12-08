@@ -66,6 +66,7 @@ from pathlib import Path
 
 import acceptance  # RM-010 spec contract, factory/bin/acceptance.py
 import archive  # RM-109 zero-lost-work archival, factory/bin/archive.py
+import cleanup  # the sweep's path refusal and event row, factory/bin/cleanup.py
 import dag  # RM-092 split child lists, factory/bin/dag.py
 import evidence  # the signed evidence bundle, factory/bin/evidence.py
 import proc  # helpers shared by the factory scripts, factory/bin/proc.py
@@ -875,6 +876,8 @@ def advance(job, stage):
     d = job_dir(job["id"])
     decision = header(d / "intake.md").get("DECISION") if (d / "intake.md").exists() else None
     intake_body = lambda: "\n".join((d / "intake.md").read_text().split("\n\n", 1)[1:]).strip()
+    if stage == "rejected":  # before any GitHub call: a failed archive leaves the PR open and the branch there
+        archive_first(job)
 
     if stage == "merged":
         require(job["pr"] and pr_state(job) == "MERGED", "the PR isn't merged")
@@ -1098,25 +1101,55 @@ def trusted_setup(job, setup):
     shutil.rmtree(checkout, ignore_errors=True)
 
 
+def archive_first(job):
+    """Before a move to rejected: save the job's unmerged commits and uncommitted files under its archive/ folder, or
+    refuse the move with a cleanup/refused row (RM-109). Docker mode has no archive for a clone yet (slice 4), so it
+    refuses whenever there is something to lose: a file in the clone, or the engine's branch. Only os.scandir looks
+    at the clone, never git."""
+    path = Path(job["worktree"])
+    branch = job.get("branch") or ""
+    try:
+        if DOCKER:
+            try:
+                with os.scandir(path) as entries:
+                    holds = any(True for _ in entries)
+            except FileNotFoundError:
+                holds = False
+            if holds or (branch and run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
+                                        check=False).returncode == 0):
+                raise RuntimeError(f"archive failed: {cleanup.DOCKER_REFUSAL}")
+            return
+        why = (path.exists() or cleanup._link(path)) and cleanup.refusal(path, WORKTREES)
+        if why:
+            raise RuntimeError(why)
+        try:
+            archive.archive_unmerged(job_dir(job["id"]), REPO, path, branch, base=f"origin/{BASE}")
+        except Exception as e:
+            raise RuntimeError(f"archive failed: {e}") from e
+    except (OSError, RuntimeError) as e:
+        cleanup._event(JOBS, job, "refused", path, str(e))
+        raise Refused(f"{job['id']}: not rejected: {e}") from e
+
+
 def remove_worktree(job, keep_copy=False):
     """Delete a finished job's worktree and branch. Safe to repeat, and
     never fails the transition: on Windows a file another process still holds
     can stop the delete half-way, which left git's record gone and the folder
     there, and every later `job queue` failed on it. With keep_copy (a merged
-    job) the working copy itself stays, for cleanup.sweep to delete in the
-    background; in local mode its branch, still checked out there, stays until then."""
+    job) the working copy itself and its branch stay, for cleanup.sweep to
+    archive and delete in the background. A rejected job's copy was already
+    archived by archive_first, before the transition started."""
     path = Path(job["worktree"])
     if not DOCKER:
         proc.stop_port(port(job, 0))  # a server still running there holds files open
     stop_dev_server(job)
-    if not keep_copy:
-        archive.archive_unmerged(job_dir(job["id"]), REPO, path, job.get("branch") or "", base=f"origin/{BASE}")
     if not DOCKER and not keep_copy:  # a clone is not the engine's worktree: it is only deleted
         run(["git", "worktree", "remove", "--force", str(path)], check=False)
     if not keep_copy:
         proc.remove_tree(path)  # the clone is agent-written: never through a link in it
     run(["git", "worktree", "prune"], check=False)
-    run(["git", "branch", "-D", job["branch"]], check=False)
+    if not keep_copy:  # a merged job's branch stays until cleanup.sweep has archived it (RM-109)
+        run(["git", "branch", "-D", job["branch"]], check=False)
     shutil.rmtree(WORKTREES.parent / "caches" / "jobs" / job["id"], ignore_errors=True)  # docker mode's private cache
     proc.remove_tree(WORKTREES.parent / "runs" / job["id"] / "gate")  # the gate's clean checkout, if a gate was killed
     shutil.rmtree(WORKTREES.parent / "caches" / "gate" / job["id"], ignore_errors=True)
