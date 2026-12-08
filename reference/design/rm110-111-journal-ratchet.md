@@ -152,7 +152,7 @@ Each slice is one PR of about 5 files, runs `bash scripts/test.sh`, adds a `chan
 
 Later, outside these four:
 
-- **Slice 5, gate property runs (phase 1).** `ENGINE_RECORDS` entries, `job` writing property rows from the spec, the gate's head runs, revert proof (docker and local, 5.2), the `PROPERTIES` line and the `properties` evidence entry (5.3 phase 1, #367 AC6), then the gate verdict for phase 2. It touches `factory/bin/gate` and the evidence writer, so it will likely be two stacked PRs (local runs first, docker revert checkouts second). Its issue is filed after #388 merges.
+- **Slice 5, gate property runs (phase 1),** filed as two issues: #395 (5a: local mode, records, spec rows, `PROPERTIES` line, evidence entry) and #396 (5b: docker head runs and revert checkouts). `ENGINE_RECORDS` entries, `job` writing property rows from the spec, the gate's head runs, revert proof (docker and local, 5.2), the `PROPERTIES` line and the `properties` evidence entry (5.3 phase 1, #367 AC6), then the gate verdict for phase 2. It touches `factory/bin/gate` and the evidence writer, so it will likely be two stacked PRs (local runs first, docker revert checkouts second). Its issue is filed after #388 merges.
 - The prove-it runner (5.4), beside slice 5.
 - The `factory ratchet` incident and link commands, and the spec writer's `## Properties` section (a protected agent definition, human-merge PR).
 
