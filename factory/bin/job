@@ -1677,30 +1677,35 @@ def cmd_watch():
     finished with a passing outcome, ends the watch; unreadable, empty, unfinished or cancelled waits for a later run.
     Red opens a revert PR labelled human-merge, which the factory never merges, and logs a `post-merge-red` row in
     events.jsonl."""
-    for j in all_jobs():
-        if j.get("watch") != "pending":
+    for listed in all_jobs():
+        if listed.get("watch") != "pending":
             continue
-        got = json_or_none(run([*GH, "pr", "view", str(j["pr"]), "--json", "mergeCommit"], check=False).stdout)
-        sha = (got.get("mergeCommit") or {}).get("oid") if isinstance(got, dict) else None
-        checks = commit_checks(sha) if sha else None
-        if not checks:
-            continue
-        red = sorted({name for name, _, outcome in checks if outcome in RED})
-        if not red and any(status != "completed" or outcome not in PASSED for _, status, outcome in checks):
-            continue  # unfinished, or cancelled or never run (unproven): a rerun can still decide it
-        j["watch"] = "red" if red else "green"
-        if red:
-            try:
-                j["revert_pr"] = open_revert(j, sha, red)
-                print(f"{j['id']}: {BASE} is red on merge commit {sha[:7]} ({', '.join(red)}); "
-                      f"revert PR {j['revert_pr']} waits for the operator")
-            except Refused as e:  # fail closed: the watch ends red and says so; the operator reverts by hand
-                j["revert_pr"] = None
-                print(f"{j['id']}: {BASE} is red on merge commit {sha[:7]}, and no revert PR was opened: {e}")
-            append_event({"at": now(), "job": j["id"], "issue": j.get("issue"), "pr": j["pr"],
-                          "type": "post-merge-red", "merge_sha": sha, "red": red, "revert_pr": j["revert_pr"],
-                          "policy_id": current_policy(), "hsf": proc.hsf()})
-        save(j)
+        with (job_dir(listed["id"]) / "watch.lock").open("w") as held:
+            proc.lock(held)
+            j = load(listed["id"])
+            if j.get("watch") != "pending":
+                continue
+            got = json_or_none(run([*GH, "pr", "view", str(j["pr"]), "--json", "mergeCommit"], check=False).stdout)
+            sha = (got.get("mergeCommit") or {}).get("oid") if isinstance(got, dict) else None
+            checks = commit_checks(sha) if sha else None
+            if not checks:
+                continue
+            red = sorted({name for name, _, outcome in checks if outcome in RED})
+            if not red and any(status != "completed" or outcome not in PASSED for _, status, outcome in checks):
+                continue  # unfinished, or cancelled or never run (unproven): a rerun can still decide it
+            j["watch"] = "red" if red else "green"
+            if red:
+                try:
+                    j["revert_pr"] = open_revert(j, sha, red)
+                    print(f"{j['id']}: {BASE} is red on merge commit {sha[:7]} ({', '.join(red)}); "
+                          f"revert PR {j['revert_pr']} waits for the operator")
+                except Refused as e:  # fail closed: the watch ends red and says so; the operator reverts by hand
+                    j["revert_pr"] = None
+                    print(f"{j['id']}: {BASE} is red on merge commit {sha[:7]}, and no revert PR was opened: {e}")
+                append_event({"at": now(), "job": j["id"], "issue": j.get("issue"), "pr": j["pr"],
+                              "type": "post-merge-red", "merge_sha": sha, "red": red, "revert_pr": j["revert_pr"],
+                              "policy_id": current_policy(), "hsf": proc.hsf()})
+            save(j)
 
 
 def open_revert(job, sha, red):
