@@ -17,10 +17,15 @@ BIN = Path(__file__).resolve().parent / "bin"
 TMP = Path(tempfile.mkdtemp(prefix="factory-grade-test-"))
 HOME, JOBS = TMP / "home", TMP / "home" / "work" / "demo" / "jobs"
 STUB = TMP / "gh.py"
-STUB.write_text("import json, sys\nprs = json.load(open(sys.argv[0][:-5] + 'prs.json'))\n"
-                "q = sys.argv[sys.argv.index('--search') + 1]\nopen(sys.argv[0][:-5] + 'q.log', 'a').write(q + '\\n')\n"
+STUB.write_text("import json, sys\nargs = sys.argv[1:]\n"
+                "if args[:2] == ['pr', 'view']:\n"
+                "    view = json.load(open(sys.argv[0][:-5] + 'view.json'))\n"
+                "    print(json.dumps({'mergedAt': view[args[2]]}))\n"
+                "    sys.exit(0)\n"
+                "prs = json.load(open(sys.argv[0][:-5] + 'prs.json'))\n"
+                "q = args[args.index('--search') + 1]\nopen(sys.argv[0][:-5] + 'q.log', 'a').write(q + '\\n')\n"
                 "n = q.split()[0]\n"
-                "if n == '15': sys.exit('gh: rate limited')\nlimit = int(sys.argv[sys.argv.index('--limit') + 1])\n"
+                "if n == '15': sys.exit('gh: rate limited')\nlimit = int(args[args.index('--limit') + 1])\n"
                 "print(json.dumps(prs.get(n, []) if n != '16' else [{'number': 900 + i} for i in range(limit)]))\n")
 
 
@@ -44,12 +49,13 @@ def grade(project="demo"):
 
 def test_old_factory_merges_are_graded_once_and_nothing_else_is():
     (HOME / "projects" / "demo").mkdir(parents=True)
-    (HOME / "projects" / "demo" / "config.json").write_text("{}")
+    (HOME / "projects" / "demo" / "config.json").write_text(json.dumps({"repo": "your-org/project-alpha"}))
     JOBS.mkdir(parents=True)
     (JOBS.parent / "repo").mkdir()
     events = [merge(10, 20), merge(11, 20), merge(12, 20), merge(13, 3), merge(14, 20, "needs-human"), merge(15, 20),
               merge(16, 20)]
     (JOBS / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    (TMP / "view.json").write_text(json.dumps({str(e["pr"]): e["at"] for e in events}))
     (TMP / "prs.json").write_text(json.dumps({
         "10": [{"number": 20, "title": 'Revert "x"', "body": "Reverts your-org/project-alpha#10", "mergedAt": ago(19)}],
         "11": [{"number": 21, "title": "Fix the crash from #11", "body": "", "mergedAt": ago(18)},
