@@ -18,6 +18,7 @@ import cleanup  # noqa: E402
 import proc  # noqa: E402
 
 TMP = Path(tempfile.mkdtemp(prefix="factory-cleanup-test-"))
+os.environ["FACTORY_HOME"] = str(TMP / "home")  # no config.json there: proc.runner() says local
 
 
 def area_for(name):
@@ -40,9 +41,14 @@ def add_job(jobs, job_id, stage, worktree, branch=None):
 
 
 def copy(path):
+    """A git checkout with one commit: the archiver refuses a copy it cannot fully inspect (RM-109)."""
     path.mkdir(parents=True)
     (path / "src").mkdir()
     (path / "src" / "a.txt").write_text("x")
+    git = lambda *a: subprocess.run(["git", "-C", str(path), *a], capture_output=True, check=True)
+    git("init", "-q")
+    git("add", "-A")
+    git("-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "x")
     return path
 
 

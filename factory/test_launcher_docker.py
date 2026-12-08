@@ -359,10 +359,10 @@ def setup_and_checks(stand_in):
 
     res = subprocess.run([sys.executable, str(t.BIN / "job"), "reject", j["id"]], input="done with it",
                          capture_output=True, text=True, env=t.env(FACTORY_PROJECT="demo"))
-    assert res.returncode == 0, res.stdout + res.stderr
-    assert not private.exists(), "the private cache goes with the job"
+    assert res.returncode != 0 and "docker archive not built" in res.stdout + res.stderr, res.stdout + res.stderr
+    assert private.exists(), "a refused reject deletes nothing, the private cache included"
     assert sorted(p.name for p in (caches / "trusted").iterdir()) == ["trusted.txt"]
-    print("ok  rejecting the job deleted its private cache; the trusted cache is unchanged")
+    print("ok  rejecting the job is refused until docker mode can archive its clone (RM-109); nothing was deleted")
 
 
 def control():
