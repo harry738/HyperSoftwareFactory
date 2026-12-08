@@ -819,12 +819,23 @@ def review(j):
         for args in (["log", "--oneline", span.replace("...", "..")], ["diff", "--no-color", "--no-ext-diff", "--no-textconv", span])))
 
     if (rd / "policy-tampered").exists():  # verdicts written beside a changed policy.md never count: review again
-        for f in [rd / "policy.md", *rd.glob("review-*.md"), rd / "policy-tampered"]:
+        for f in [rd / "policy.md", *rd.glob("review-*.md"), rd / "policy-tampered", rd / "policy-none"]:
             f.unlink(missing_ok=True)
     try:  # RM-060: the project's policy.md, read-only, beside the diff; none is fine, an unreadable one is not
         policy = proc.round_policy(LAYOUT["config"].parent, rd)
-    except ValueError as e:
+    except (ValueError, OSError) as e:
         return stop(j, f"policy.md: {e}; the reviewers do not start")
+    none_marker = rd / "policy-none"
+    if policy:
+        if none_marker.exists():  # policy.md appeared mid-round: drop no-policy verdicts so all reviewers use it
+            for f in rd.glob("review-*.md"):
+                f.unlink(missing_ok=True)
+            none_marker.unlink(missing_ok=True)
+    else:
+        if not none_marker.exists():  # policy.md was removed mid-round, or this round starts without one
+            for f in rd.glob("review-*.md"):
+                f.unlink(missing_ok=True)
+            none_marker.write_text("none\n", encoding="utf-8")
     cite = (f" The project's policy is in round-{n}/policy.md: read it, do not change it, and cite each of its rules "
             "your verdict applies.") if policy else ""
 
