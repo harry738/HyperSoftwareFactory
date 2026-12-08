@@ -29,9 +29,14 @@ sys.path.insert(0, str(BIN))
 import proc  # noqa: E402
 
 (BIN / "job").write_text(f'''import json, sys
+from pathlib import Path
 with open({str(CALLS)!r}, "a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\\n")
-print("merged")
+rec = Path({str(JOBS)!r}) / sys.argv[2] / "job.json"
+job = json.loads(rec.read_text())
+stage = "needs-human" if job.get("escalate") else "merged"  # job merge's fail() escalates and still exits 0
+rec.write_text(json.dumps({{**job, "stage": stage}}))
+print("escalated to needs-human" if job.get("escalate") else "merged")
 ''')
 STUB.write_text('''import json, sys
 state = json.load(open(sys.argv[1]))
@@ -59,21 +64,21 @@ def job(job_id, **fields):
     (JOBS / job_id / "job.json").write_text(json.dumps({"id": job_id, "branch": f"factory/{job_id}", **fields}))
 
 
-def policy(config, prs, fresh=True):
+def policy(config, prs, fresh=True, central=None, env=None):
     if fresh:
         shutil.rmtree(HOME, ignore_errors=True)
         CALLS.unlink(missing_ok=True)
     project = HOME / "projects" / "demo"
     project.mkdir(parents=True, exist_ok=True)
     (project / "config.json").write_text(json.dumps(config))
-    (HOME / "config.json").write_text("{}")
+    (HOME / "config.json").write_text(json.dumps(central or {}))
     (HOME / "work" / "demo" / "repo").mkdir(parents=True, exist_ok=True)
     JOBS.mkdir(parents=True, exist_ok=True)
     state = json.loads(STATE.read_text()) if not fresh and STATE.exists() else {}
     STATE.write_text(json.dumps({**state, "prs": prs}))
     gh = f'"{Path(sys.executable).as_posix()}" "{STUB.as_posix()}" "{STATE.as_posix()}"'
     res = subprocess.run([sys.executable, str(BIN / "policy")], capture_output=True, text=True,
-                         env={**os.environ, "FACTORY_HOME": str(HOME), "FACTORY_PROJECT": "demo", "FACTORY_GH": gh})
+                         env={**os.environ, "FACTORY_HOME": str(HOME), "FACTORY_PROJECT": "demo", "FACTORY_GH": gh, **(env or {})})
     return res
 
 
@@ -129,6 +134,17 @@ def test_update_refuses_a_job_branch_a_fork_and_an_untrusted_author():
     assert whys[3][:2] == ("update", "refused") and "trusted_logins" in whys[3][2], whys
 
 
+def test_update_refuses_any_factory_branch_even_with_an_unreadable_job():
+    policy(UPDATE, [])
+    (JOBS / "j1").mkdir(parents=True)
+    (JOBS / "j1" / "job.json").write_text("{not json")
+    res = policy(UPDATE, [pr(1, "factory/j1"), pr(2, "factory/revert-j0")], fresh=False)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "updates" not in json.loads(STATE.read_text()), res.stdout
+    rows = {e["pr"]: (e["outcome"], e["why"]) for e in events()}
+    assert all(o == "refused" and "engine syncs" in w for o, w in rows.values()) and sorted(rows) == [1, 2], rows
+
+
 def test_merge_is_refused_unless_unattended_merge_is_json_true():
     for value in ("missing", False, "true", 1):
         config = {**MERGE} if value == "missing" else {**MERGE, "unattended_merge": value}
@@ -168,6 +184,41 @@ def test_merge_runs_job_merge_once_when_unattended_and_merging():
     assert job_calls() == [["merge", "j1"]], job_calls()
     [row] = events()
     assert (row["type"], row["action"], row["outcome"]) == ("pr-policy", "merge", "done"), row
+    assert not (JOBS / "claims" / "j1.json").exists(), "the claim is released after job merge"
+
+
+def test_merge_that_exits_0_without_merging_is_failed():
+    policy({}, [])
+    job("j1", stage="merging", escalate=True)
+    res = policy({**MERGE, "unattended_merge": True}, [pr(1, "factory/j1")], fresh=False)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert job_calls() == [["merge", "j1"]], job_calls()
+    [row] = events()
+    assert (row["action"], row["outcome"]) == ("merge", "failed") and "needs-human" in row["why"], row
+
+
+def test_merge_is_refused_outside_the_schedule_on_docker_and_when_claimed():
+    on = {**MERGE, "unattended_merge": True}
+    window = {"windows": [{"start_day": "sat", "start": "22:00", "end_day": "sun", "end": "05:00"}]}
+    cases = [({**on, "schedule": window}, None, {"FACTORY_NOW": "mon 12:00"}, "run windows"),
+             (on, {"runner": "docker"}, None, "docker"),
+             (on, None, None, "claimed by run-1-abc")]
+    for config, central, env, why in cases:
+        policy({}, [])
+        job("j1", stage="merging")
+        if why.startswith("claimed"):
+            (JOBS / "claims").mkdir(parents=True)
+            (JOBS / "claims" / "j1.json").write_text(json.dumps(
+                {"job": "j1", "owner": "run-1-abc", "at": 0, "expires_at": 4e9}))
+        res = policy(config, [pr(1, "factory/j1")], fresh=False, central=central, env=env)
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert job_calls() == [], (why, job_calls())
+        [row] = events()
+        assert (row["action"], row["outcome"]) == ("merge", "refused") and why in row["why"], (why, row)
+    policy({}, [])  # inside the window it merges
+    job("j1", stage="merging")
+    policy({**on, "schedule": window}, [pr(1, "factory/j1")], fresh=False, env={"FACTORY_NOW": "sat 23:00"})
+    assert job_calls() == [["merge", "j1"]] and events()[0]["outcome"] == "done", events()
 
 
 if __name__ == "__main__":

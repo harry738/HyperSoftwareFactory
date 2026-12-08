@@ -16,9 +16,13 @@ on a same-repo PR on a real job's branch whose author is the operator or in
 in stopped-checks.json, beside the checks that stopped the line, which holds a
 job's CI round until no rule matches its PR. `update` brings a BEHIND same-repo
 PR of a trusted author up to its base (`gh pr update-branch`) once per head
-commit; never a job's branch, which the engine syncs itself. `merge` runs `job
-merge <job-id>` for a factory PR whose job is in merging, and only when
-proc.unattended_merge holds (RM-002); job merge keeps all its own checks. Each
+commit; never a job's branch or any factory/ branch, which the engine syncs
+itself. `merge` runs `job merge <job-id>` for a factory PR whose job is in
+merging, and only when proc.unattended_merge holds (RM-002), inside the
+schedule's windows (RM-015), on a local runner (docker leaves it to run's
+merging stage and its isolation checks) and under the job's claim (RM-014); job
+merge keeps all its own checks, and the row says done only when the job reached
+merged. Each
 rerun, round, stop-line, update and merge, and each refusal, is a row in
 events.jsonl. Exits 2 when the policy is invalid,
 so `factory run` refuses to start, and 0 otherwise, including when a gh call
@@ -32,8 +36,10 @@ import shlex
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
+import claim  # RM-014 claims, factory/bin/claim.py
 import proc  # Windows process helpers, factory/bin/proc.py
 
 proc.setup()
@@ -45,6 +51,7 @@ CI_LINK = re.compile(r"/actions/runs/(\d+)/job/(\d+)")  # as factory/bin/job: on
 RERUNS = JOBS / "policy-reruns.json"  # open PR number -> the head commit `rerun` last re-ran CI on
 UPDATES = JOBS / "policy-updates.json"  # open PR number -> the head commit `update` last brought up to its base
 STOPPED = JOBS / "stopped-checks.json"  # factory/bin/job's stop-the-line record; the policy owns its POLICY_STOP keys
+OWNER, LEASE = f"policy-{os.getpid()}-{uuid.uuid4().hex[:8]}", 300  # this process's RM-014 claim, while it runs job merge
 
 
 def gh(*args):
@@ -212,7 +219,9 @@ def main(argv):
             trusted = trusted_logins(config) if trusted is None else trusted
             author = (p.get("author") or {}).get("login") or ""
             refused = ("not a same-repo PR" if p["isCrossRepository"] else
-                       "the engine syncs a job's branch itself (job merge, job merge-main)" if p["headRefName"] in branches else
+                       # ponytail: any factory/ branch, so an unreadable job.json or a revert PR fails closed too
+                       "the engine syncs a job's branch itself (job merge, job merge-main)"
+                       if p["headRefName"] in branches or p["headRefName"].startswith("factory/") else
                        None if author in trusted else f"author {author or '(unknown)'} is not the operator or in trusted_logins")
             if refused:
                 print(f"policy: PR #{n} rule {k} (update) refused: {refused}")
@@ -237,17 +246,30 @@ def main(argv):
                        "unattended_merge is not the JSON true, or a merge block's mode is not unattended, or the run "
                        "profile is invalid: a person merges" if not proc.unattended_merge(config) else
                        f"job {job_id} is held for a person" if job.get("held") else
-                       f"job {job_id} is in {job.get('stage') or '(unreadable)'}, not merging" if job.get("stage") != "merging"
-                       else None)
+                       f"job {job_id} is in {job.get('stage') or '(unreadable)'}, not merging" if job.get("stage") != "merging" else
+                       "outside the project's run windows (schedule)" if not proc.schedule_open(config) else
+                       "the docker runner merges in run's merging stage, after its isolation checks"
+                       if proc.runner() == "docker" else None)
+            took, other = (False, None) if refused else claim.claim(JOBS, job_id, OWNER, LEASE)
+            if not refused and not took:
+                refused = f"job {job_id} is claimed by {other['owner']}"
             if refused:
                 print(f"policy: PR #{n} rule {k} (merge) refused: {refused}")
                 log(n, k, then, "refused", refused)
             else:
-                res = subprocess.run([sys.executable, str(Path(__file__).with_name("job")), "merge", job_id],
-                                     capture_output=True, text=True)
-                out = (res.stdout + res.stderr).strip()
+                try:
+                    with claim.heartbeat(JOBS, job_id, OWNER, LEASE):
+                        res = subprocess.run([sys.executable, str(Path(__file__).with_name("job")), "merge", job_id],
+                                             capture_output=True, text=True)
+                finally:
+                    claim.release(JOBS, job_id, OWNER)
+                out = (res.stdout + res.stderr).strip() or f"job merge {job_id}"
+                try:  # job merge exits 0 when it escalates or holds too: done means the job reached merged
+                    merged = json.loads((JOBS / job_id / "job.json").read_text()).get("stage") == "merged"
+                except (OSError, ValueError):
+                    merged = False
                 print(f"policy: PR #{n} rule {k} (merge): {out}")
-                log(n, k, then, "done" if res.returncode == 0 else "failed", out or f"job merge {job_id}")
+                log(n, k, then, "done" if res.returncode == 0 and merged else "failed", out)
     write(RERUNS, {key: sha for key, sha in reruns.items() if int(key) in {p["number"] for p in prs}})
     write(UPDATES, {key: sha for key, sha in updates.items() if int(key) in {p["number"] for p in prs}})
     write(STOPPED, {**{key: v for key, v in stopped.items() if not key.startswith(proc.POLICY_STOP)}, **stops})
