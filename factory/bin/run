@@ -732,13 +732,27 @@ def build(j):
     message = f"Build round {n}. Port: {port(j, 0)}."
     # RM-070: the unseen holdout checks are written from spec.md before the first build, so there is no diff to see.
     # ponytail: only docker mode keeps holdouts.sh from the builder; in local mode it is a file on the same machine.
-    if proc.holdouts_on(CONFIG) and not (d / "holdouts.sh").exists():
+    ready = d / "holdouts" / "ready"
+    if proc.holdouts_on(CONFIG) and not ((d / "holdouts.sh").is_file() and ready.is_file()):
         if n > 1:  # the branch has commits now: writing the holdouts here would let the stage see the diff
+            if (d / "holdouts.sh").is_file():
+                return stop(j, "Holdouts are on, but this job's holdouts.sh has no holdouts/ready completion marker from before its first build.")
             return stop(j, "Holdouts are on, but this job has no holdouts.sh from before its first build.")
-        if not run_agent(j, "holdout", "Write holdouts.sh from spec.md only."):
+        ready.unlink(missing_ok=True)
+        try:
+            ok = run_agent(j, "holdout", "Write holdouts.sh from spec.md only.")
+        except Halt:
+            raise
+        except BaseException:
+            (d / "holdouts.sh").unlink(missing_ok=True)
+            raise
+        if not ok:
+            (d / "holdouts.sh").unlink(missing_ok=True)
             return False
         if not (d / "holdouts.sh").is_file():
             return stop(j, "Holdouts are on, but the holdout stage wrote no holdouts.sh. `job retry` runs it again.")
+        ready.parent.mkdir(parents=True, exist_ok=True)
+        ready.write_text("ok\n", encoding="utf-8")
     if n > 1:
         prev = d / f"round-{n - 1}"
         feedback = max(d.glob("feedback-*.md"), key=lambda f: int(f.stem[9:]), default=None)  # feedback-10 after feedback-9

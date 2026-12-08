@@ -100,6 +100,106 @@ def test_no_stage_input_carries_the_holdouts():
             assert (inputs / "spec.md").exists() and not (inputs / "holdouts.sh").exists(), role
 
 
+def test_failed_or_halted_holdout_does_not_skip_next_holdout():
+    code = r"""
+import importlib.machinery, importlib.util, json, sys
+from pathlib import Path
+
+spec = importlib.util.spec_from_loader("run", importlib.machinery.SourceFileLoader("run", sys.argv[1]))
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+run = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(run)
+run.advance = lambda *a, **k: True
+run.job = lambda *a, **k: (True, "ok")
+run.stop = lambda j, why: False
+job_dir = run.JOBS / "001-job"
+(job_dir / "spec.md").write_text("AC-1\n", encoding="utf-8")
+
+# Case 1: failed holdout leaves partial holdouts.sh -> cleaned up and next build runs holdout again
+calls = []
+def fail_then_ok(j, agent, message, **kw):
+    calls.append(agent)
+    if agent == "holdout" and len(calls) == 1:
+        (job_dir / "holdouts.sh").write_text("# partial\n", encoding="utf-8")
+        return False
+    if agent == "holdout":
+        (job_dir / "holdouts.sh").write_text("echo full\n", encoding="utf-8")
+    return True
+
+run.run_agent = fail_then_ok
+j = {"id": "001-job", "issue": 1, "round": 1, "worktree": str(run.REPO), "branch": "job"}
+assert run.build(j) is False
+assert not (job_dir / "holdouts.sh").exists()
+assert not (job_dir / "holdouts" / "ready").exists()
+assert run.build(j) is True
+assert calls == ["holdout", "holdout", "builder"], calls
+assert (job_dir / "holdouts" / "ready").is_file()
+assert "echo full" in (job_dir / "holdouts.sh").read_text(encoding="utf-8")
+
+# Case 2: quota-halted holdout leaves partial holdouts.sh -> next build still runs holdout again
+(job_dir / "holdouts.sh").unlink()
+(job_dir / "holdouts" / "ready").unlink()
+calls.clear()
+def halt_then_ok(j, agent, message, **kw):
+    calls.append(agent)
+    if agent == "holdout" and len(calls) == 1:
+        (job_dir / "holdouts.sh").write_text("# partial before quota\n", encoding="utf-8")
+        raise run.Halt("quota")
+    if agent == "holdout":
+        (job_dir / "holdouts.sh").write_text("echo resumed-full\n", encoding="utf-8")
+    return True
+
+run.run_agent = halt_then_ok
+try:
+    run.build(j)
+    raise AssertionError("expected Halt")
+except run.Halt:
+    pass
+assert not (job_dir / "holdouts" / "ready").exists()
+assert run.build(j) is True
+assert calls == ["holdout", "holdout", "builder"], calls
+assert (job_dir / "holdouts" / "ready").is_file()
+assert "echo resumed-full" in (job_dir / "holdouts.sh").read_text(encoding="utf-8")
+
+# Case 3: stale holdouts/ready when holdouts.sh is missing is unlinked before regeneration
+(job_dir / "holdouts.sh").unlink()
+assert (job_dir / "holdouts" / "ready").is_file()
+run.run_agent = lambda *a, **k: False
+assert run.build(j) is False
+assert not (job_dir / "holdouts" / "ready").exists()
+
+# Case 4: n > 1 with holdouts.sh but no holdouts/ready names the missing completion marker
+(job_dir / "holdouts.sh").write_text("echo partial\n", encoding="utf-8")
+stopped = []
+run.stop = lambda job_obj, why: stopped.append(why) or False
+assert run.build({**j, "round": 2}) is False
+assert stopped and "holdouts/ready" in stopped[-1] and "no holdouts.sh" not in stopped[-1], stopped
+"""
+    with tempfile.TemporaryDirectory(prefix="holdouts-run-") as d:
+        tmp = Path(d)
+        home = tmp / "home"
+        conf = home / "projects" / "demo"
+        repo = home / "work" / "demo" / "repo"
+        jobs = home / "work" / "demo" / "jobs" / "001-job"
+        conf.mkdir(parents=True)
+        repo.mkdir(parents=True)
+        jobs.mkdir(parents=True)
+        (jobs / "job.json").write_text(json.dumps({
+            "id": "001-job", "issue": 1, "round": 1, "stage": "build", "worktree": str(repo), "branch": "job",
+        }))
+        (conf / "config.json").write_text(json.dumps({
+            "base_branch": "main", "protected_paths": ["AGENTS.md"], "holdouts": True,
+            "ports": {"base": 3000, "step": 10},
+        }))
+        (conf / "checks.sh").write_text("exit 0\n", newline="\n")
+        env = {**os.environ, "FACTORY_HOME": str(home), "FACTORY_PROJECT": "demo", "PYTHONIOENCODING": "utf-8"}
+        for k in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN"):
+            env.pop(k, None)
+        res = subprocess.run([sys.executable, "-X", "utf8", "-c", code, str(BIN / "run")],
+                             env=env, capture_output=True, text=True)
+        assert res.returncode == 0, res.stdout + res.stderr
+
+
 if __name__ == "__main__":
     for name, test in list(globals().items()):
         if name.startswith("test_"):
