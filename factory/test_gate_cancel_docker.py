@@ -13,6 +13,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -182,7 +183,14 @@ def test_a_timed_out_docker_gate_kills_its_checks_container():
     gate.TIMEOUT = 2
     before = set(checks_containers())
     (WORK / "runs" / JOB / "gate" / "work").mkdir(parents=True, exist_ok=True)  # the launcher mounts it for checks
-    code, log, seconds, _ = gate.run_checks(TMP, values=gate.NO_CACHE, job_id=JOB, script=gate.CHECKS)
+    def too_long(*_):
+        raise AssertionError("run_checks still running after 60 s with a 2 s TIMEOUT: the timeout path is broken")
+    signal.signal(signal.SIGALRM, too_long)
+    signal.alarm(60)  # the stand-in container never exits: if the timeout breaks, fail here instead of hanging CI
+    try:
+        code, log, seconds, _ = gate.run_checks(TMP, values=gate.NO_CACHE, job_id=JOB, script=gate.CHECKS)
+    finally:
+        signal.alarm(0)
     assert code == gate.TIMED_OUT == 124, (code, log)
     assert "ran past" in log and seconds < 30, (log, seconds)
     names = [n for n in checks_containers() if n not in before]
