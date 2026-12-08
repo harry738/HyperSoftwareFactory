@@ -81,10 +81,10 @@ def test_two_overlapping_watch_runs_open_one_revert_and_keep_its_url():
             }),
             encoding="utf-8",
         )
-        env = dict(os.environ, FACTORY_HOME=str(home), FACTORY_PROJECT="test")
-        p1 = subprocess.Popen([sys.executable, "-c", WORKER, str(BIN), str(tmp), "p1"],
+        env = dict(os.environ, FACTORY_HOME=str(home), FACTORY_PROJECT="test", PYTHONUTF8="1")
+        p1 = subprocess.Popen([sys.executable, "-X", "utf8", "-c", WORKER, str(BIN), str(tmp), "p1"],
                               env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        p2 = subprocess.Popen([sys.executable, "-c", WORKER, str(BIN), str(tmp), "p2"],
+        p2 = subprocess.Popen([sys.executable, "-X", "utf8", "-c", WORKER, str(BIN), str(tmp), "p2"],
                               env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         out1, err1 = p1.communicate(timeout=30)
         out2, err2 = p2.communicate(timeout=30)
