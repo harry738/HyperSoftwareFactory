@@ -101,7 +101,8 @@ def write_evidence(name, config, checks_md, log=None):
     git(clone, "init", "-q")
     git(clone, "commit", "-q", "--allow-empty", "-m", "change")
     sha = git(clone, "rev-parse", "HEAD").strip()
-    (d / "round-1" / "checks.md").write_text(checks_md.replace("{sha}", sha))
+    if checks_md is not None:
+        (d / "round-1" / "checks.md").write_text(checks_md.replace("{sha}", sha))
     if log is not None:
         (d / "holdouts").mkdir()
         (d / "holdouts" / "round-1-holdouts.log").write_bytes(log)
@@ -142,6 +143,16 @@ def test_write_evidence_adds_the_proof_entries_in_order_and_lists_them_as_requir
     home, b, sha = write_evidence("off", {}, "GATE: PASS\nCOMMIT: {sha}\n\n")
     assert [e["kind"] for e in b["entries"] if e["kind"] in ("holdouts", "mutation")] == []
     assert next(e for e in b["entries"] if e["kind"] == "gate")["required"] == []
+    assert evidence.verify(home, b) is None
+
+
+def test_before_the_gate_runs_the_bundle_requires_no_proofs_and_verifies():
+    # The build->gate hand-over writes the bundle before this round's checks.md exists: the gate has claimed nothing.
+    config = {"holdouts": True, "mutation": {"command": ["x"], "min_score": 80}}
+    home, b, sha = write_evidence("pre-gate", config, None)
+    assert [e["kind"] for e in b["entries"] if e["kind"] in ("holdouts", "mutation")] == []
+    gate_entry = next(e for e in b["entries"] if e["kind"] == "gate")
+    assert (gate_entry["required"], gate_entry["result"], gate_entry["commit"]) == ([], None, None), gate_entry
     assert evidence.verify(home, b) is None
 
 

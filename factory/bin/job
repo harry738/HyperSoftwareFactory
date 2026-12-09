@@ -614,7 +614,9 @@ def rows(path):
 def write_evidence(job):
     """RM-091: evidence-bundle.json in the job folder, a signed hash chain binding the job's head commit to the spec's
     acceptance criteria, this round's gate and reviews, the code review's per-AC verdicts, every usage row and the policy revisions. Returns
-    (digest, commit), or (None, why) when it could not be written: the bundle is evidence, the job does not wait on it."""
+    (digest, commit), or (None, why) when it could not be written: the bundle is evidence, the job does not wait on it.
+    Before the round's gate has run (no checks.md, as at the build->gate hand-over) the gate has claimed nothing: no
+    holdouts or mutation entries and "required": [], so only a bundle written after a gate run carries required proofs."""
     d, rd = job_dir(job["id"]), round_dir(job)
     try:
         sha = git(job, "rev-parse", head(job)).stdout.strip()
@@ -623,7 +625,7 @@ def write_evidence(job):
         logged = [e.get("policy_id") for e in rows(JOBS / "events.jsonl") if e.get("job") == job["id"]]
         ids = dict.fromkeys([*(r.get("policy_id") for r in usage), *logged, current_policy()])
         spec = (d / "spec.md").read_text() if (d / "spec.md").exists() else ""
-        proofs = proof_entries(job, checks)
+        proofs = proof_entries(job, checks) if checks else []
         entries = [
             {"kind": "commit", "job": job["id"], "issue": job["issue"], "branch": job["branch"], "pr": job["pr"],
              "round": job["round"], "commit": sha},
