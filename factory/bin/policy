@@ -79,6 +79,7 @@ def read(path):
 def write(path, data):
     if not data:
         return path.unlink(missing_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)  # a project with no jobs yet has no jobs folder
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, indent=2) + "\n")
     tmp.replace(path)
