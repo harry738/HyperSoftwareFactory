@@ -5,7 +5,9 @@ so the merge does not wait on a large delete. `factory run` calls start() first,
 while the run goes on. Only a job whose job.json says `merged` is touched, and only a folder strictly inside the
 project's worktrees area: a path outside it, the area itself, or a path with a link (symlink or junction) on the
 way is refused, never followed. A refusal or a failed delete is a row in the jobs folder's events.jsonl and never
-fails the run. The job folder (job.json, logs, evidence) is never touched.
+fails the run. The job folder (job.json, logs, evidence) is never touched. Before a delete, archive.archive_unmerged
+saves the copy's unmerged commits and uncommitted files under jobs/<job>/archive/ (RM-109); if that fails, nothing is
+deleted. In docker mode no copy is deleted until that archive is built for a clone.
 """
 
 import json
@@ -15,7 +17,11 @@ import threading
 import time
 from pathlib import Path
 
+import archive
 import proc
+
+SWEPT = "archive.swept"  # in jobs/<job>/: the copy was archived and its delete began
+DOCKER_REFUSAL = "docker archive not built"  # ponytail: slice 4 of RM-109 archives a docker clone; until then, refuse
 
 
 def _link(p):
@@ -89,9 +95,28 @@ def _git_cleanup(jobs, job, path, repo):
             return
 
 
+def _docker():
+    """True in docker mode, or when the mode cannot be read: fail closed, delete nothing."""
+    try:
+        return proc.runner() == "docker"
+    except (Exception, SystemExit):  # proc.runner() exits on a bad config.json; sweep never raises
+        return True
+
+
+def _archived(jobs, job, job_dir, path, repo):
+    """Archive the job's unsaved work before anything is deleted (RM-109). False, with a refused row, if it failed."""
+    try:
+        archive.archive_unmerged(job_dir, repo, path, job.get("branch") or "")
+        return True
+    except Exception as e:  # fail closed: the copy and the branch stay
+        _event(jobs, job, "refused", path, f"archive failed: {e}")
+        return False
+
+
 def sweep(jobs, area, repo=None):
     """Delete the working copy of every merged job in `jobs` whose copy is still there. Returns the ids removed.
-    With `repo` (local mode), git's record of the worktree and the job's branch go too. Never raises."""
+    With `repo` (local mode), git's record of the worktree and the job's branch go too. Each copy (or, with the copy
+    gone, the branch) is archived first; a failed archive keeps both. Docker mode deletes no copy yet. Never raises."""
     jobs, removed = Path(jobs), []
     for f in sorted(jobs.glob("*/job.json")) if jobs.is_dir() else []:
         try:
@@ -99,13 +124,25 @@ def sweep(jobs, area, repo=None):
             if job.get("stage") != "merged" or not job.get("worktree"):
                 continue
             path = Path(job["worktree"])
-            if not (path.exists() or _link(path)):
-                _git_cleanup(jobs, job, path, repo)
+            gone = not (path.exists() or _link(path))
+            if not gone and _docker():  # no git in an agent-written clone until slice 4 (RM-109)
+                _event(jobs, job, "refused", path, f"archive failed: {DOCKER_REFUSAL}")
+                continue
+            if gone:
+                if _archived(jobs, job, f.parent, path, repo):  # the branch alone, from repo
+                    _git_cleanup(jobs, job, path, repo)
                 continue
             why = refusal(path, area)
             if why:
                 _event(jobs, job, "refused", path, why)
                 continue
+            swept = f.parent / SWEPT
+            # a delete cut short (a held file, or the run ending) can leave the copy without its .git: the marker,
+            # written only after a good archive, lets this sweep finish that delete instead of refusing it forever
+            resume = swept.is_file() and not _link(swept) and not (path / ".git").exists()
+            if not resume and not _archived(jobs, job, f.parent, path, repo):
+                continue
+            swept.write_text(str(path), encoding="utf-8")
             proc.remove_tree(path)
             if path.exists():
                 _event(jobs, job, "failed", path, "the folder is still there (a file may be held open)")

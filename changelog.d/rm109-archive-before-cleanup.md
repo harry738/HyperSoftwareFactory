@@ -1,0 +1,3 @@
+### Changed
+
+- `RM-109`: a job's unmerged commits and uncommitted files are archived before anything is deleted. A move to `rejected` archives first, before any GitHub call, and is refused (job kept in its stage, PR open, branch kept) when the archive fails. The merged-copy sweep archives each copy, or a leftover branch, before deleting it and keeps both on a failure. A merged job's branch now stays until the sweep. An existing copy that cannot be fully inspected is refused, not skipped. Docker mode refuses these deletes until its archive is built. The manifest records the job's issue, PR and stage, and stage inputs never hold an archive.

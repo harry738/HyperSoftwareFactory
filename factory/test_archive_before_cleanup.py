@@ -1,0 +1,271 @@
+"""RM-109 slice 2: a job's work is archived before the reject path or the merged-copy sweep deletes anything, and a
+failed archive deletes nothing.
+
+Run from anywhere: python factory/test_archive_before_cleanup.py
+Needs git. No network, token, gh or claude: a local bare origin and a gh stand-in that records its calls.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = ROOT / "factory" / "bin"
+sys.path.insert(0, str(BIN))
+import cleanup  # noqa: E402
+
+TMP = Path(tempfile.mkdtemp(prefix="factory-archive-first-"))
+HOME = TMP / "home"  # override any real home: the tests must not read or write it
+(HOME / "projects" / "p").mkdir(parents=True)
+(HOME / "projects" / "p" / "config.json").write_bytes((ROOT / "factory" / "config.json").read_bytes())
+WORK = HOME / "work" / "p"
+REPO, JOBS, AREA = WORK / "repo", WORK / "jobs", WORK / "worktrees"
+GH_CALLS = TMP / "gh-calls.jsonl"
+STUB = TMP / "gh_stub.py"
+STUB.write_text(f"""import json, sys
+a = sys.argv[1:]
+open({GH_CALLS.as_posix()!r}, "a").write(json.dumps(a) + chr(10))
+print("tester" if a[:2] == ["api", "user"] else json.dumps({{"comments": []}}) if "view" in a else "")
+""")
+os.environ.update(FACTORY_HOME=str(HOME), FACTORY_PROJECT="p",
+                  FACTORY_GH=f"{shlex.quote(Path(sys.executable).as_posix())} {shlex.quote(STUB.as_posix())}",
+                  GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.test",
+                  GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.test")
+
+
+def git(cwd, *args, check=True):
+    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=check)
+
+
+BARE = TMP / "origin.git"
+subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(BARE)], check=True)
+subprocess.run(["git", "clone", "-q", str(BARE), str(REPO)], check=True, capture_output=True)
+(REPO / "README.md").write_text("init\n")
+git(REPO, "add", "README.md")
+git(REPO, "commit", "-q", "-m", "init")
+git(REPO, "push", "-q", "origin", "HEAD:main")
+git(REPO, "fetch", "-q", "origin")
+JOBS.mkdir(parents=True)
+AREA.mkdir(parents=True)
+
+
+def load_job():
+    loader = importlib.machinery.SourceFileLoader("job", str(BIN / "job"))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("job", loader))
+    loader.exec_module(module)
+    return module
+
+
+job = load_job()  # local mode: no config.json in HOME yet
+
+
+def make_job(job_id, stage, pr=None, push=False):
+    """A job with a worktree on its own branch off origin/main, recorded in jobs/<id>/job.json."""
+    wt, branch = AREA / job_id, f"factory/{job_id}"
+    git(REPO, "worktree", "add", "-q", "-b", branch, str(wt), "origin/main")
+    if push:
+        git(wt, "push", "-q", "origin", branch)
+    d = JOBS / job_id
+    d.mkdir()
+    rec = {"id": job_id, "issue": 42, "title": "t", "pr": pr, "pr_url": None, "branch": branch,
+           "worktree": wt.as_posix(), "stage": stage, "round": 0, "round_limit": 3, "agents": None,
+           "intake": None, "reviews": {}, "gate": None}
+    (d / "job.json").write_text(json.dumps(rec))
+    (d / "usage.jsonl").write_text("")
+    return rec, wt, d
+
+
+def rows(job_id):
+    f = JOBS / "events.jsonl"
+    return [r for r in (json.loads(x) for x in f.read_text().splitlines()) if r["job"] == job_id] if f.exists() else []
+
+
+def has_branch(cwd, branch):
+    return git(cwd, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}", check=False).returncode == 0
+
+
+def test_a_reject_with_a_failed_archive_calls_no_github_and_deletes_nothing():
+    rec, wt, d = make_job("001-reject", "needs-human", pr=7, push=True)
+    (wt / "work.txt").write_text("unsaved\n")
+    (d / "archive").write_text("not a folder")  # archive_unmerged refuses this: a forced failure
+    GH_CALLS.write_text("")
+    res = subprocess.run([sys.executable, str(BIN / "job"), "reject", rec["id"]], input="no", capture_output=True,
+                         text=True)
+    assert res.returncode != 0 and "archive failed" in res.stderr, res.stdout + res.stderr
+    calls = [json.loads(x) for x in GH_CALLS.read_text().splitlines()]
+    assert not [c for c in calls if c[:2] in (["issue", "comment"], ["issue", "edit"], ["pr", "close"])], calls
+    assert has_branch(BARE, rec["branch"]), "the remote branch is still there"
+    assert wt.exists() and (wt / "work.txt").exists() and has_branch(REPO, rec["branch"])
+    assert json.loads((d / "job.json").read_text())["stage"] == "needs-human"
+    refused = [r for r in rows(rec["id"]) if r["type"] == "cleanup"]
+    assert len(refused) == 1 and refused[0]["result"] == "refused", refused
+    assert refused[0]["why"].startswith("archive failed:"), refused
+
+
+def test_a_sweep_with_a_failed_archive_keeps_the_copy_and_branch():
+    rec, wt, d = make_job("002-sweep-fail", "merged", pr=8)
+    (d / "archive").write_text("not a folder")
+    assert cleanup.sweep(JOBS, AREA, REPO) == []
+    assert wt.exists() and has_branch(REPO, rec["branch"])
+    r = rows(rec["id"])
+    assert len(r) == 1 and r[0]["result"] == "refused" and r[0]["why"].startswith("archive failed:"), r
+
+
+def test_a_sweep_archives_an_untracked_file_then_deletes_the_copy():
+    rec, wt, d = make_job("003-untracked", "merged", pr=9)
+    (wt / "notes.txt").write_text("research\n")
+    assert cleanup.sweep(JOBS, AREA, REPO) == ["003-untracked"]
+    assert (d / "archive" / "untracked" / "notes.txt").read_text() == "research\n"
+    manifest = json.loads((d / "archive" / "manifest.json").read_text())
+    assert (manifest["issue"], manifest["pr"], manifest["stage"]) == (42, 9, "merged"), manifest
+    assert not wt.exists() and not has_branch(REPO, rec["branch"])
+    assert (d / "job.json").exists(), "the job folder is never deleted"
+
+
+def test_a_clean_merged_copy_archives_nothing():
+    rec, wt, d = make_job("004-clean", "merged", pr=10)
+    assert cleanup.sweep(JOBS, AREA, REPO) == ["004-clean"]
+    assert not (d / "archive").exists() and not wt.exists()
+
+
+def test_a_copy_without_git_is_refused_and_kept():
+    rec, wt, d = make_job("005-nogit", "merged", pr=11)
+    (wt / "notes.txt").write_text("research\n")
+    (wt / ".git").unlink()  # a worktree's .git is a file
+    assert cleanup.sweep(JOBS, AREA, REPO) == []
+    assert (wt / "notes.txt").exists() and has_branch(REPO, rec["branch"])
+    r = rows(rec["id"])
+    assert len(r) == 1 and r[0]["result"] == "refused" and "not a git checkout" in r[0]["why"], r
+    shutil.rmtree(wt)  # so later sweeps in this file see only their own jobs
+
+
+def test_docker_mode_sweep_refuses():
+    rec, wt, d = make_job("006-docker", "merged", pr=12)
+    (HOME / "config.json").write_text('{"runner": "docker"}')
+    try:
+        assert cleanup.sweep(JOBS, AREA, REPO) == []
+    finally:
+        (HOME / "config.json").unlink()
+    assert wt.exists()
+    r = rows(rec["id"])
+    assert len(r) == 1 and r[0]["result"] == "refused" and "docker archive not built" in r[0]["why"], r
+    shutil.rmtree(wt)
+    git(REPO, "worktree", "prune")
+
+
+def docker_reject(job_id, rnd, ahead):
+    """`job reject` in docker mode on a needs-human job at round `rnd`, its branch `ahead` of origin/main or not."""
+    rec, wt, d = make_job(job_id, "needs-human")
+    rec["round"] = rnd
+    (d / "job.json").write_text(json.dumps(rec))
+    (wt / "setup-output.txt").write_text("the clone always holds files in docker mode\n")
+    if ahead:
+        (wt / "work.txt").write_text("built\n")
+        git(wt, "add", "work.txt")
+        git(wt, "commit", "-q", "-m", "built")
+    (HOME / "config.json").write_text('{"runner": "docker"}')
+    try:
+        res = subprocess.run([sys.executable, str(BIN / "job"), "reject", job_id], input="no", capture_output=True,
+                             text=True)
+    finally:
+        (HOME / "config.json").unlink()
+    return rec, wt, d, res
+
+
+def test_docker_round_0_with_the_branch_at_base_rejects():
+    rec, wt, d, res = docker_reject("011-docker-intake", 0, ahead=False)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert json.loads((d / "job.json").read_text())["stage"] == "rejected"
+    assert not wt.exists() and not has_branch(REPO, rec["branch"])
+    assert not [r for r in rows(rec["id"]) if r.get("result") == "refused"], rows(rec["id"])
+    git(REPO, "worktree", "prune")
+
+
+def test_docker_round_0_with_the_branch_ahead_is_refused():
+    rec, wt, d, res = docker_reject("012-docker-ahead", 0, ahead=True)
+    assert res.returncode != 0 and "docker archive not built" in res.stdout + res.stderr, res.stdout + res.stderr
+    assert json.loads((d / "job.json").read_text())["stage"] == "needs-human"
+    assert wt.exists() and has_branch(REPO, rec["branch"])
+
+
+def test_docker_after_a_build_round_is_refused():
+    rec, wt, d, res = docker_reject("013-docker-built", 1, ahead=False)
+    assert res.returncode != 0 and "docker archive not built" in res.stdout + res.stderr, res.stdout + res.stderr
+    assert json.loads((d / "job.json").read_text())["stage"] == "needs-human"
+    assert wt.exists() and has_branch(REPO, rec["branch"])
+
+
+def test_keep_copy_leaves_the_branch():
+    rec, wt, d = make_job("007-keep", "merged", pr=13)
+    job.remove_worktree(dict(rec), keep_copy=True)
+    assert wt.exists() and has_branch(REPO, rec["branch"]), "the branch stays for the sweep"
+
+
+def test_a_reject_records_the_stage_it_leaves_in_the_manifest():
+    rec, wt, d = make_job("008-manifest", "needs-human")
+    (wt / "draft.txt").write_text("draft\n")
+    GH_CALLS.write_text("")
+    res = subprocess.run([sys.executable, str(BIN / "job"), "reject", rec["id"]], input="no", capture_output=True,
+                         text=True)
+    assert res.returncode == 0, res.stdout + res.stderr
+    manifest = json.loads((d / "archive" / "manifest.json").read_text())
+    assert (manifest["issue"], manifest["pr"], manifest["stage"]) == (42, None, "needs-human"), manifest
+    assert (d / "archive" / "untracked" / "draft.txt").exists()
+    assert json.loads((d / "job.json").read_text())["stage"] == "rejected"
+    assert not wt.exists() and not has_branch(REPO, rec["branch"]), "after the archive, the reject deletes as before"
+
+
+
+def test_a_delete_cut_short_is_finished_by_the_next_sweep():
+    rec, wt, d = make_job("009-resume", "merged", pr=14)
+    (wt / "notes.txt").write_text("research\n")
+    real_remove = cleanup.proc.remove_tree
+    cut_short = lambda p: ((Path(p) / ".git").unlink(), (Path(p) / "README.md").unlink())
+    cleanup.proc.remove_tree = lambda p: cut_short(p) if Path(p) == wt else real_remove(p)
+    try:  # the first delete stops part-way: .git and one file gone, the rest still there
+        assert "009-resume" not in cleanup.sweep(JOBS, AREA, REPO)
+    finally:
+        cleanup.proc.remove_tree = real_remove
+    assert (d / "archive" / "untracked" / "notes.txt").exists() and (wt / "notes.txt").exists()
+    assert cleanup.sweep(JOBS, AREA, REPO) == ["009-resume"], rows(rec["id"])
+    assert not wt.exists() and not has_branch(REPO, rec["branch"])
+    assert not [r for r in rows(rec["id"]) if r["result"] == "refused"], rows(rec["id"])
+
+
+def test_an_empty_git_dir_inside_an_outer_repo_is_refused_and_kept():
+    outer = TMP / "outer"
+    subprocess.run(["git", "init", "-q", str(outer)], check=True)
+    (outer / ".gitignore").write_text("worktrees/\n")
+    git(outer, "add", ".gitignore")
+    git(outer, "commit", "-q", "-m", "outer")
+    area, jobs = outer / "worktrees", outer / "jobs"
+    wt = area / "010-emptygit"
+    (wt / ".git").mkdir(parents=True)
+    (wt / "work.txt").write_text("unsaved\n")
+    d = jobs / "010-emptygit"
+    d.mkdir(parents=True)
+    rec = {"id": "010-emptygit", "issue": 42, "pr": 15, "branch": "factory/010-emptygit", "worktree": wt.as_posix(),
+           "stage": "merged"}
+    (d / "job.json").write_text(json.dumps(rec))
+    assert cleanup.sweep(jobs, area, None) == []
+    assert (wt / "work.txt").exists(), "the copy and its file are kept"
+    r = [json.loads(x) for x in (jobs / "events.jsonl").read_text().splitlines()]
+    assert len(r) == 1 and r[0]["result"] == "refused" and "not a git checkout" in r[0]["why"], r
+
+
+if __name__ == "__main__":
+    try:
+        for name, fn in list(globals().items()):
+            if name.startswith("test_"):
+                fn()
+                print(f"ok  {name}")
+        print("all passed")
+    finally:
+        shutil.rmtree(TMP, ignore_errors=True)
