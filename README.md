@@ -99,7 +99,7 @@ A failed gate or a `CHANGES` verdict sends the job back to the builder with the 
 |---|---|---|
 | Orchestration and job state | `factory/bin/run`, `factory/bin/job`, `factory/bin/factory` | Implemented, stand-in tested |
 | Agent execution | Headless Claude Code; agents in [`.claude/agents/`](.claude/agents/) (intake, spec-writer, builder, holdout, four reviewers, approver) | Implemented |
-| Skills | [`.claude/skills/`](.claude/skills/): the `/factory` skill and vetted third-party skills | Implemented |
+| Skills | [`.claude/skills/`](.claude/skills/): vetted third-party skills | Implemented |
 | Specification and planning | Spec contract (`factory/bin/acceptance.py`), `NEEDS-SPLIT` child lists | Implemented in part (`RM-010`) |
 | Policy enforcement | `factory/bin/route`, `factory/bin/policy`, project and central `config.json` | Implemented |
 | Build and test execution | `factory/bin/gate`, project `checks.sh` and `setup.sh` | Implemented |
@@ -518,6 +518,6 @@ This repository is public: never name a private project, a private repository, a
 
 Synthesised from public work on agentic software development, including Factory.ai, Claude Code, Islo, Matt Pocock's skills, Lauren Tan's Poteto Mode and Dexter Horthy's software-factory talk.
 
-**Licence:** [MIT](LICENSE), except `factory/`, `.claude/agents/` and `.claude/skills/factory/`, which are GPLv3 (see [factory/LICENSE](factory/LICENSE); from zazencodes-season-3 `src/software-factory-claude-code-v2`, with local patches). Vendored skills keep their own MIT licences.
+**Licence:** [MIT](LICENSE), except `factory/` and `.claude/agents/`, which are GPLv3 (see [factory/LICENSE](factory/LICENSE); from zazencodes-season-3 `src/software-factory-claude-code-v2`, with local patches). Vendored skills keep their own MIT licences.
 
 <div align="center"><b>BUILD WITH AGENTS. VERIFY WITH EVIDENCE.</b></div>

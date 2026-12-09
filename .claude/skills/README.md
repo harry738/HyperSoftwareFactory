@@ -1,6 +1,6 @@
 # Skills in this repo
 
-27 skills. `factory` comes with the software factory (see AGENTS.md). 25 are copied from [mattpocock/skills](https://github.com/mattpocock/skills) (MIT, see `LICENSE-mattpocock-skills`).
+26 skills. 25 are copied from [mattpocock/skills](https://github.com/mattpocock/skills) (MIT, see `LICENSE-mattpocock-skills`).
 
 - **Pinned commit:** `abeeaf95660ba9e8b7c753eb38f441ca707a8823` (plugin v1.3.2), copied 19 Nov 2026.
 - **`triage` added 20 Nov 2026** from the same pinned commit, so `/setup-matt-pocock-skills` creates the issue labels that `to-spec` and `to-tickets` use.
@@ -27,7 +27,6 @@
 | `prototype` | Claude | Throwaway build to answer a design question |
 | `diagnosing-bugs` | Claude | Structured loop for hard bugs |
 | `deslop` | You or Claude | Strip AI padding from the branch diff before review |
-| `factory` | You | Run the software factory on `factory` issues (from the factory clone; GPLv3, see `factory/LICENSE`) |
 | `grill-with-docs` | You | Grill a plan and write the glossary and ADRs as decisions settle |
 | `domain-modeling` | Claude | Keep `GLOSSARY.md` and ADRs sharp, called by `grill-with-docs` |
 | `wayfinder` | You | Plan work too big for one session as decision tickets on the tracker |

@@ -5,7 +5,7 @@ description: Guide an operator through safe onboarding and a supervised first jo
 
 # Onboard with an agent
 
-Use this skill to guide the operator, not to give an agent independent control over merges. Read [AGENTS.md](AGENTS.md), [CONTEXT.md](CONTEXT.md), and the [build plan](reference/build-plan.md) first. This skill targets the central scripted CLI, not the legacy per-repo `/factory` skill.
+Use this skill to guide the operator, not to give an agent independent control over merges. Read [AGENTS.md](AGENTS.md), [CONTEXT.md](CONTEXT.md), and the [build plan](reference/build-plan.md) first.
 
 ## 1. Inspect readiness
 
