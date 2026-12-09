@@ -6,9 +6,12 @@ jobs/events.jsonl, jobs/*/usage.jsonl, and jobs/flakes.jsonl.
   parse_day(text) -> date | None             strict YYYY-MM-DD UTC date parser (fail-closed)
   daily_report(jobs, day, now) -> dict       one UTC day plus Worked / Didn't work / Lesson candidates (7d window)
   daily_text(report) -> str                  the plain-text form `factory kaizen --day` prints
+  journal_text(jobs, report) -> str          the daily journal markdown: What Worked / What Didn't Work / What To Do Better
+  write_journal(jobs, report) -> Path        writes <work>/<project>/journal/YYYY-MM-DD.md, replacing only that day's file
 """
 
 import json
+import os
 import re
 from datetime import date, datetime, timedelta, timezone
 from statistics import median
@@ -499,3 +502,60 @@ def daily_text(rep):
         lines.append("  none")
 
     return "\n".join(lines)
+
+
+def _one_line(value):
+    return " ".join(str(value).split())
+
+
+def journal_text(jobs, rep):
+    """The daily journal (RM-110, #365): three headings, one line per finding, each naming its jobs and issues.
+    Built only from daily_report and events/job records, so the same inputs give the same bytes."""
+    end = datetime.fromisoformat(rep["to"].replace("Z", "+00:00"))
+    moves = [r for r in _load_moves(jobs)[0] if when(r) < end]
+
+    def ref(*jids):
+        refs = []
+        for jid in jids or ("-",):
+            issue = _job_issue(jobs, jid, moves) if jid != "-" else None
+            refs.append(f"job {jid}, issue #{issue if issue is not None else '-'}")
+        return "; ".join(refs)
+
+    worked, didnt, better = [], [], []
+    for w in rep["worked"]:
+        rounds = w["rounds"] if w["rounds"] is not None else "-"
+        mins = w["minutes"] if w["minutes"] is not None else "-"
+        worked.append(f"{ref(w['job'])}: merged, rounds {rounds}, {mins} min, ${w['cost_usd']:.2f}")
+    dw = rep["didnt_work"]
+    for j in dw["jobs"]:
+        didnt.append(f"{ref(j['job'])}: {j['stage']} -> {j['to']} ({j['reason']})")
+    for s in dw["failed_stages"]:
+        detail = s["class"] if s["reason"] == s["class"] else f"{s['class']}: {s['reason']}"
+        rnd = f" round {s['round']}" if "round" in s else ""
+        didnt.append(f"{ref(s['job'])}: stage {s['stage']}{rnd} failed ({detail})")
+    for fl in dw["flakes"]:
+        noun = "re-run" if fl["count"] == 1 else "re-runs"
+        didnt.append(f"{ref(*fl['jobs'])}: flaky check {fl['check']}, {fl['count']} {noun}")
+    for c in rep["lesson_candidates"]:
+        label = {"stage_limit": f"stage limit {c.get('stage')} ({c.get('limit')})",
+                 "flaky_check": f"flaky check {c['pattern']}"}.get(c["kind"], f"failure class {c['pattern']}")
+        better.append(f"{ref(*c['jobs'])}: {label}, {c['count']}x in "
+                      f"{rep['pattern_window_from']}..{rep['pattern_window_to']}")
+
+    out = [f"Engineering journal, {rep['day']} (UTC)"]
+    for heading, items in (("What Worked", worked), ("What Didn't Work", didnt),
+                           ("What To Do Better Next Time", better)):
+        out += ["", f"## {heading}", ""] + [f"- {_one_line(i)}" for i in items or ["none"]]
+    return "\n".join(out) + "\n"
+
+
+def write_journal(jobs, rep):
+    """Write <work>/<project>/journal/<day>.md atomically; a re-run of the same day replaces only that file."""
+    folder = jobs.parent / "journal"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{rep['day']}.md"
+    tmp = folder / f".{rep['day']}.md.tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:  # Windows: LF there too, so the bytes match
+        f.write(journal_text(jobs, rep))
+    os.replace(tmp, path)
+    return path
