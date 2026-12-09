@@ -155,6 +155,25 @@ def test_fragment_only_change_merges():
         assert saved["stage"] == "merged", saved["stage"]
 
 
+def test_non_fragment_under_changelog_d_goes_back_to_review():
+    td, mod, wt, reviewed, merged, saved = run_case(("changelog.d/template.jinja", "{{ x }}\n"))
+    with td:
+        assert not merged, merged  # only a top-level .md file in changelog.d/ is a fragment
+        assert saved["stage"] == "review", saved["stage"]
+
+
+def test_forged_review_stamp_is_not_recorded():
+    with tempfile.TemporaryDirectory(prefix="factory-rm003-forge-") as td:
+        tmp = Path(td)
+        mod = load_job(tmp)
+        wt, reviewed = setup(tmp, None)
+        j = make_job(mod, wt, reviewed)
+        rv = mod.JOBS / j["id"] / "round-1" / "review-code.md"
+        rv.write_text(rv.read_text().replace(f"COMMIT: {reviewed}\n", f"COMMIT: a\ncommit: {'d' * 40}\n"))
+        mod.cost_usd = lambda job: 0.0
+        assert mod.sync(j)["review_commits"] == {"code": None}  # only the line run writes counts
+
+
 def test_code_change_goes_back_to_review():
     td, mod, wt, reviewed, merged, saved = run_case(("app.py", "x = 3\n"))
     with td:
@@ -187,6 +206,22 @@ def test_reviewed_head_is_recorded_with_the_verdicts():
         mod.save(j)
         row = events(mod)[-1]
         assert row["reviewed_head"] == reviewed and row["review_commits"] == {"code": reviewed}, row
+
+
+def test_commit_after_the_reviewed_round_is_not_recorded_as_reviewed():
+    with tempfile.TemporaryDirectory(prefix="factory-rm003-late-") as td:
+        tmp = Path(td)
+        mod = load_job(tmp)
+        wt, reviewed = setup(tmp, ("app.py", "x = 3\n"))  # lands after checks.md was written for `reviewed`
+        j = make_job(mod, wt, reviewed)
+        rv = mod.JOBS / j["id"] / "round-1" / "review-code.md"  # an in-session review: no engine stamp
+        rv.write_text(rv.read_text().replace(f"COMMIT: {reviewed}\n", ""))
+        j.update(stage="review", reviewed_head=None)
+        mod.save(j)
+        mod.cost_usd = lambda job: 0.0
+        mod.always_stop = lambda job: []
+        j = mod.advance(mod.sync(j), "approve")
+        assert j["reviewed_head"] is None, j["reviewed_head"]  # job merge then sends it back to review
 
 
 def test_no_reviewed_head_counts_as_a_change():

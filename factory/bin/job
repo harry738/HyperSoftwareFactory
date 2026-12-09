@@ -519,7 +519,10 @@ def sync(job):
                     verdict = "CHANGES"  # RM-079: a FAIL or a missing AC verdict never approves
                 job["reviews"][r] = verdict
                 # RM-003: the commit `run` stamped the verdict with; none for an in-session review
-                job["review_commits"][r] = header(rd / f"review-{r}.md").get("COMMIT") if line is not None else None
+                # line 2 exactly, the line run writes; header() would let a later agent COMMIT key win
+                stamp_line = (rd / f"review-{r}.md").read_text().splitlines()[1:2] if line is not None else []
+                m = re.fullmatch(r"COMMIT: ([0-9a-f]{40})", stamp_line[0]) if stamp_line else None
+                job["review_commits"][r] = m.group(1) if m else None
     job["cost_usd"] = cost_usd(job)
     return job
 
@@ -838,7 +841,7 @@ def merged_faithfully(reviewed, base, got):
 def reviewed_commit(job):
     """RM-003: the head the reviews passed, recorded at review -> approve; for a job approved before that, the commit
     its review files are stamped with, when they all agree."""
-    if job.get("reviewed_head"):
+    if "reviewed_head" in job:  # set at review -> approve; None there means unreadable, never the stamps
         return job["reviewed_head"]
     stamps = {(job.get("review_commits") or {}).get(r) for r in reviewers(job)}
     return stamps.pop() if len(stamps) == 1 else None
@@ -856,8 +859,13 @@ def unreviewed_files(job, sha):
     tree = git(job, "merge-tree", "--write-tree", reviewed, f"origin/{BASE}", check=False)  # exit 1: conflicts, still a tree
     if tree.returncode not in (0, 1) or not tree.stdout.split():
         return [f"(git merge-tree of {reviewed} and origin/{BASE} failed)"]
-    out = git(job, "diff", "-z", "--no-renames", "--name-only", tree.stdout.split()[0], sha).stdout
-    return [n for n in out.split("\0") if n and not n.startswith("changelog.d/")]
+    out = git(job, "diff", "-z", "--raw", "--no-renames", tree.stdout.split()[0], sha).stdout.split("\0")
+    changed = []
+    for meta, path in zip(out[0::2], out[1::2]):  # ":oldmode newmode oldsha newsha status", then the path
+        modes = set(meta.lstrip(":").split()[:2])
+        if not re.fullmatch(r"changelog\.d/[^/]+\.md", path) or modes & {"120000", "160000"}:
+            changed.append(path)  # only a top-level .md file in changelog.d/ is a fragment; a link or anything else is not
+    return changed
 
 
 def pr_state(job):
@@ -1041,9 +1049,12 @@ def advance(job, stage):
                 for r in blocked))
         elif stage == "approve":
             require(not changes, f"reviews want CHANGES: {', '.join(changes)}")
-            # RM-003: what the reviews passed. Unreadable: none, and job merge sends the job back to review
+            # RM-003: what the reviews passed: the commit the round's checks.md (and changes.diff) is for, and only
+            # while it is still the head. Anything else: none, and job merge sends the job back to review
             got = git(job, "rev-parse", "--verify", "-q", f"{head(job)}^{{commit}}", check=False)
-            job["reviewed_head"] = got.stdout.strip() if got.returncode == 0 else None
+            checks = round_dir(job) / "checks.md"
+            c = header(checks).get("COMMIT") if checks.exists() else None
+            job["reviewed_head"] = c if c and got.returncode == 0 and c == got.stdout.strip() else None
             job["always_stop"] = always_stop(job)
             if job["always_stop"]:
                 print(f"{job['id']}: always-stop: {'; '.join(job['always_stop'])}")
