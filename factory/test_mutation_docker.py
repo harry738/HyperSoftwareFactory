@@ -7,6 +7,7 @@ the script's text, the launcher request's env) and runs [bash, script] locally i
 Run from anywhere: python factory/test_mutation_docker.py
 """
 
+import hashlib
 import json
 import os
 import subprocess
@@ -111,6 +112,8 @@ def test_a_passing_score_runs_as_a_checks_run_with_checks_values():
     log = WORK / "jobs" / JOB / "round-1" / "checks-mutation.log"
     assert "MUTATION_SCORE: 90" in log.read_text(), log.read_text()
     assert (WORK / "jobs" / JOB / "round-1" / "checks-mutation-lines.json").exists()
+    sha = hashlib.sha256((TMP / "lines.json").read_bytes()).hexdigest()  # the command read what was recorded
+    assert f"\nMUTATION_LINES_SHA256: {sha}\n" in md, md
     assert not (WORK / "runs" / JOB / "gate").exists(), "the clean checkout goes, pass or fail"
 
 

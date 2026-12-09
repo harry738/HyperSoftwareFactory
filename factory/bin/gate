@@ -220,9 +220,12 @@ def run_mutation_docker(job_id, checkout, env, command, lines):
     Returns (exit code, log, score, None); no clean-tree check, as the checkout is thrown away."""
     with tempfile.TemporaryDirectory(prefix="factory-mutation-") as d:  # engine side, private to this run
         script = Path(d) / "mutation.sh"
-        # ponytail: json.dumps without indent is one line, so it can never be the heredoc's end marker
+        # ponytail: json.dumps without indent is one line, so it can never be the heredoc's end marker. $(...) drops
+        # the heredoc's newline, so the file is byte-identical to the recorded one (MUTATION_LINES_SHA256); printf is
+        # a builtin, so ARG_MAX does not apply
         script.write_text("set -eu\nlines=$(mktemp /tmp/factory-mutation-lines.XXXXXX)\n"
-                          f"cat > \"$lines\" <<'FACTORY_MUTATION_LINES_END'\n{lines}\nFACTORY_MUTATION_LINES_END\n"
+                          f"printf %s \"$(cat <<'FACTORY_MUTATION_LINES_END'\n{lines}\nFACTORY_MUTATION_LINES_END\n)\""
+                          ' > "$lines"\n'
                           'export FACTORY_MUTATION_LINES="$lines"\n'
                           f"exec {shlex.join(command)}\n", encoding="utf-8", newline="\n")
         try:
