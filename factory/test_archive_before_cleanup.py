@@ -160,6 +160,48 @@ def test_docker_mode_sweep_refuses():
     git(REPO, "worktree", "prune")
 
 
+def docker_reject(job_id, rnd, ahead):
+    """`job reject` in docker mode on a needs-human job at round `rnd`, its branch `ahead` of origin/main or not."""
+    rec, wt, d = make_job(job_id, "needs-human")
+    rec["round"] = rnd
+    (d / "job.json").write_text(json.dumps(rec))
+    (wt / "setup-output.txt").write_text("the clone always holds files in docker mode\n")
+    if ahead:
+        (wt / "work.txt").write_text("built\n")
+        git(wt, "add", "work.txt")
+        git(wt, "commit", "-q", "-m", "built")
+    (HOME / "config.json").write_text('{"runner": "docker"}')
+    try:
+        res = subprocess.run([sys.executable, str(BIN / "job"), "reject", job_id], input="no", capture_output=True,
+                             text=True)
+    finally:
+        (HOME / "config.json").unlink()
+    return rec, wt, d, res
+
+
+def test_docker_round_0_with_the_branch_at_base_rejects():
+    rec, wt, d, res = docker_reject("011-docker-intake", 0, ahead=False)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert json.loads((d / "job.json").read_text())["stage"] == "rejected"
+    assert not wt.exists() and not has_branch(REPO, rec["branch"])
+    assert not [r for r in rows(rec["id"]) if r.get("result") == "refused"], rows(rec["id"])
+    git(REPO, "worktree", "prune")
+
+
+def test_docker_round_0_with_the_branch_ahead_is_refused():
+    rec, wt, d, res = docker_reject("012-docker-ahead", 0, ahead=True)
+    assert res.returncode != 0 and "docker archive not built" in res.stdout + res.stderr, res.stdout + res.stderr
+    assert json.loads((d / "job.json").read_text())["stage"] == "needs-human"
+    assert wt.exists() and has_branch(REPO, rec["branch"])
+
+
+def test_docker_after_a_build_round_is_refused():
+    rec, wt, d, res = docker_reject("013-docker-built", 1, ahead=False)
+    assert res.returncode != 0 and "docker archive not built" in res.stdout + res.stderr, res.stdout + res.stderr
+    assert json.loads((d / "job.json").read_text())["stage"] == "needs-human"
+    assert wt.exists() and has_branch(REPO, rec["branch"])
+
+
 def test_keep_copy_leaves_the_branch():
     rec, wt, d = make_job("007-keep", "merged", pr=13)
     job.remove_worktree(dict(rec), keep_copy=True)

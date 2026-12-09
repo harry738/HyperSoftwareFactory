@@ -1105,10 +1105,15 @@ def archive_first(job):
     """Before a move to rejected: save the job's unmerged commits and uncommitted files under its archive/ folder, or
     refuse the move with a cleanup/refused row (RM-109). Docker mode has no archive for a clone yet (slice 4), so it
     refuses whenever there is something to lose: a file in the clone, or the engine's branch. Only os.scandir looks
-    at the clone, never git."""
+    at the clone, never git. Docker mode makes the clone and branch at create, so an intake or spec reject always
+    finds both; at round 0 with the engine's branch not ahead of origin/<base> nothing was built (only the builder
+    writes /work, from round 1: launcher WRITES_WORK; intake and spec mount it read-only), so the reject goes ahead."""
     path = Path(job["worktree"])
     branch = job.get("branch") or ""
     try:
+        if DOCKER and job.get("round") == 0 and not ahead_of_base(branch):
+            # ponytail: round 0 plus the engine's branch is the whole check; slice 4 (#393) archives the clone instead
+            return
         if DOCKER:
             try:
                 with os.scandir(path) as entries:
@@ -1129,6 +1134,15 @@ def archive_first(job):
     except (OSError, RuntimeError) as e:
         cleanup._event(JOBS, job, "refused", path, str(e))
         raise Refused(f"{job['id']}: not rejected: {e}") from e
+
+
+def ahead_of_base(branch):
+    """True unless the engine's branch is missing or has no commits past origin/<base>; an unreadable count counts
+    as ahead. Asks the engine's repo, never the clone."""
+    if not branch or run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], check=False).returncode:
+        return False
+    res = run(["git", "rev-list", "--count", f"origin/{BASE}..refs/heads/{branch}"], check=False)
+    return res.returncode != 0 or res.stdout.strip() != "0"
 
 
 def remove_worktree(job, keep_copy=False):
