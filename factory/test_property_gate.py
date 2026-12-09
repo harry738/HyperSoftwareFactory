@@ -170,7 +170,37 @@ def test_unreadable_ledger_stops():
 
 def test_missing_spec_stops():
     job, d, repo = make_job("nospec", spec=None)
-    assert ledger_reason(refused_merging(job)).startswith("property ledger: unreadable (")
+    reason = ledger_reason(refused_merging(job))
+    assert reason.startswith("property ledger: unreadable ("), reason
+    assert TMP.name not in reason and "spec.md" in reason, reason  # the path is cut down, even in repr form
+
+
+def test_non_string_ac_stops():
+    job, d, repo = make_job("listac")
+    prove(d, repo, "AC-1", "AC-1")
+    prove(d, repo, "AC-2", "AC-2", covers=("src/b.py",))
+    row = dict(ledger.rows(d)[0], ac=["AC-9"])  # ledger.add refuses it; a hand-written row need not
+    with open(d / "properties.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(row) + "\n")
+    assert ledger_reason(refused_merging(job)).startswith("property ledger: unreadable (TypeError: ")
+
+
+def test_re_added_property_uses_its_latest_ac():
+    job, d, repo = make_job("readded")
+    prove(d, repo, "p1", "AC-1")
+    prove(d, repo, "p2", "AC-2", covers=("src/b.py",))
+    prove(d, repo, "p1", "AC-2")  # p1 now proves AC-2: AC-1 has no property left
+    assert ledger_reason(refused_merging(job)) == "property ledger: AC-1 missing"
+
+
+def test_truncated_ledger_line_stops():
+    job, d, repo = make_job("truncated")
+    prove(d, repo, "AC-1", "AC-1")
+    prove(d, repo, "AC-2", "AC-2", covers=("src/b.py",))
+    assert job_mod.always_stop(job) == []
+    with open(d / "properties.jsonl", "a", encoding="utf-8") as f:
+        f.write('{"type":"result","id":"AC-1","result":"fa')  # a writer that died mid-row
+    assert ledger_reason(refused_merging(job)).startswith("property ledger: unreadable (ValueError: 1 unparsable")
 
 
 def test_status_that_raises_stops():
