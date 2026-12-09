@@ -57,7 +57,7 @@ The operator does these steps; nothing in the factory does them on its own. Run 
 
 `setup.sh` and `config.json` in the same folder are written the same way. Save them with LF line endings.
 
-Tokens are passed at run time, from the shell or `deploy/.env` (ignored by git): `CLAUDE_CODE_OAUTH_TOKEN` (used by `egress-model` in docker mode, and by `control` only in local mode) and the project's `GH_TOKEN` (`control` only). `CLAUDE_VERSION` pins Claude Code (the apt version, such as `2.1.323-1`); `PLAYWRIGHT_VERSION` adds Chromium for projects with pages.
+Tokens are passed at run time, from the shell or `deploy/.env` (ignored by git): `CLAUDE_CODE_OAUTH_TOKEN` (used by `egress-model` in docker mode, and by `control` only in local mode) and the project's `GH_TOKEN` (`control` only). `CLAUDE_VERSION` pins Claude Code (the apt version, such as `2.1.323-1`); `PLAYWRIGHT_VERSION` adds Chromium for projects with pages. `PYTHON_VERSION` (default `3.14`) and `NODE_VERSION` (default `24`) pick the python and node base images; with neither set the image is built as before. When a project's CI pins other versions, the `ci-pins` row of `factory check` names the build command, for example `docker build --build-arg PYTHON_VERSION=3.11 --build-arg NODE_VERSION=20 -f deploy/Dockerfile -t software-factory:<project> .`; add that image to the central `containers.images` and set it as the project's `containers.image`.
 
 To stamp the image with HSF's version and commit (`RM-108`), build with both set:
 

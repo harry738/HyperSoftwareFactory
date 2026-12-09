@@ -1,9 +1,12 @@
 # One image for every container: control, the launcher, egress, and the job container of each stage run.
 # Build context is the repo root; Dockerfile.dockerignore limits what goes in.
-FROM node:24-bookworm-slim AS node
+# PYTHON_VERSION and NODE_VERSION build a job image at a project's CI pins (`factory check` names the command).
+ARG PYTHON_VERSION=3.14
+ARG NODE_VERSION=24
+FROM node:${NODE_VERSION}-bookworm-slim AS node
 FROM docker:29-cli AS docker
 
-FROM python:3.14-slim-bookworm
+FROM python:${PYTHON_VERSION}-slim-bookworm
 
 # Node and npm for the projects the factory builds.
 COPY --from=node /usr/local/bin/node /usr/local/bin/node

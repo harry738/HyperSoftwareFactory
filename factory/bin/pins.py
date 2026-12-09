@@ -6,6 +6,7 @@ Sources: `python-version:` / `node-version:` in `.github/workflows/*.yml`, `.too
 
     pins.scan(worktree)  -> [("python", "3.11", ".github/workflows/ci.yml"), ...]
     pins.note(worktree)  -> one prompt sentence, or "" when nothing is pinned
+    pins.build_args(worktree) -> {"PYTHON_VERSION": "3.11", "NODE_VERSION": "20"}: the job image at the pins
 
 The worktree is the builder's: a file reached through a link, over the size cap, or unreadable is skipped, so a
 committed link cannot pull a host file into a prompt and a bad file cannot stop the stage. Pins are only advice.
@@ -76,3 +77,18 @@ def note(worktree):
     listed = "; ".join(f"{tool} {version} ({source})" for tool, version, source in found)
     return (f"CI runtime pins: {listed}. Compare them with `python --version` and `node --version` where you run, "
             "and record any difference (spec: Assumptions; build: build.md), since CI runs the pinned versions.")
+
+
+EXACT = re.compile(r"v?(\d+(?:\.\d+)?)(?:\.\d+)?")
+ARGS = {"python": "PYTHON_VERSION", "node": "NODE_VERSION"}  # deploy/Dockerfile's build args
+
+
+def build_args(worktree):
+    """deploy/Dockerfile's build args for the pins: {"PYTHON_VERSION": "3.11", "NODE_VERSION": "20"}. A tool gets an
+    entry only when every pin for it is the same exact N or N.M (a leading v and a patch level dropped); a range or
+    a disagreement gets none."""
+    seen = {}
+    for tool, value, _ in scan(worktree):
+        m = EXACT.fullmatch(value.strip())
+        seen.setdefault(tool, set()).add(m.group(1) if m else None)
+    return {arg: seen[tool].pop() for tool, arg in ARGS.items() if len(seen.get(tool, ())) == 1 and None not in seen[tool]}
