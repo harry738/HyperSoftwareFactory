@@ -49,6 +49,7 @@ REPO, JOBS = LAYOUT["repo"], LAYOUT["jobs"]
 GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))  # tests point this at a stand-in
 CI_LINK = re.compile(r"/actions/runs/(\d+)/job/(\d+)")  # as factory/bin/job: only GitHub Actions checks have one
 RERUNS = JOBS / "policy-reruns.json"  # open PR number -> the head commit `rerun` last re-ran CI on
+ORDER = JOBS / "policy-order.json"  # open PR number -> the number of the first rule it matched, or null (RM-009)
 UPDATES = JOBS / "policy-updates.json"  # open PR number -> the head commit `update` last brought up to its base
 STOPPED = JOBS / "stopped-checks.json"  # factory/bin/job's stop-the-line record; the policy owns its POLICY_STOP keys
 OWNER, LEASE = f"policy-{os.getpid()}-{uuid.uuid4().hex[:8]}", 300  # this process's RM-014 claim, while it runs job merge
@@ -165,7 +166,7 @@ def main(argv):
         print(f"policy: could not list open PRs: {res.stderr.strip()}")
         return  # the stops recorded so far stay
     prs, branches, trusted = json.loads(res.stdout), job_branches(), None
-    reruns, updates, stopped, stops = read(RERUNS), read(UPDATES), read(STOPPED), {}
+    reruns, updates, stopped, stops, order = read(RERUNS), read(UPDATES), read(STOPPED), {}, {}
     for p in prs:
         n = p["number"]
         # A fork can name its branch factory/<job-id>: only a same-repo branch of a real job counts.
@@ -179,6 +180,7 @@ def main(argv):
             if all(facts[key] == value for key, value in r.get("if", {}).items()):
                 match = k, r
                 break
+        order[str(n)] = match[0] if match else None  # job queue puts merging jobs in this order
         if match is None:
             print(f"policy: PR #{n} no rule matched (notify){why or ''}")
             continue
@@ -270,6 +272,7 @@ def main(argv):
                     merged = False
                 print(f"policy: PR #{n} rule {k} (merge): {out}")
                 log(n, k, then, "done" if res.returncode == 0 and merged else "failed", out)
+    write(ORDER, order)  # only the PRs open now
     write(RERUNS, {key: sha for key, sha in reruns.items() if int(key) in {p["number"] for p in prs}})
     write(UPDATES, {key: sha for key, sha in updates.items() if int(key) in {p["number"] for p in prs}})
     write(STOPPED, {**{key: v for key, v in stopped.items() if not key.startswith(proc.POLICY_STOP)}, **stops})
