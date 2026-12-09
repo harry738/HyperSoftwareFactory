@@ -1041,7 +1041,9 @@ def advance(job, stage):
                 for r in blocked))
         elif stage == "approve":
             require(not changes, f"reviews want CHANGES: {', '.join(changes)}")
-            job["reviewed_head"] = git(job, "rev-parse", head(job)).stdout.strip()  # RM-003: what the reviews passed
+            # RM-003: what the reviews passed. Unreadable: none, and job merge sends the job back to review
+            got = git(job, "rev-parse", "--verify", "-q", f"{head(job)}^{{commit}}", check=False)
+            job["reviewed_head"] = got.stdout.strip() if got.returncode == 0 else None
             job["always_stop"] = always_stop(job)
             if job["always_stop"]:
                 print(f"{job['id']}: always-stop: {'; '.join(job['always_stop'])}")
