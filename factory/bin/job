@@ -1106,8 +1106,9 @@ def archive_first(job):
     refuse the move with a cleanup/refused row (RM-109). Docker mode has no archive for a clone yet (slice 4), so it
     refuses whenever there is something to lose: a file in the clone, or the engine's branch. Only os.scandir looks
     at the clone, never git. Docker mode makes the clone and branch at create, so an intake or spec reject always
-    finds both; at round 0 with the engine's branch not ahead of origin/<base> nothing was built (only the builder
-    writes /work, from round 1: launcher WRITES_WORK; intake and spec mount it read-only), so the reject goes ahead."""
+    finds both; at round 0 with the engine's branch not ahead of origin/<base> nothing was built (no agent writes
+    /work before round 1: launcher WRITES_WORK; intake and spec mount it read-only; only the operator's setup.sh may
+    have written regenerable dependencies), so the reject goes ahead."""
     path = Path(job["worktree"])
     branch = job.get("branch") or ""
     try:
@@ -1139,9 +1140,12 @@ def archive_first(job):
 def ahead_of_base(branch):
     """True unless the engine's branch is missing or has no commits past origin/<base>; an unreadable count counts
     as ahead. Asks the engine's repo, never the clone."""
-    if not branch or run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], check=False).returncode:
+    if not branch:
         return False
-    res = run(["git", "rev-list", "--count", f"origin/{BASE}..refs/heads/{branch}"], check=False)
+    found = run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], check=False).returncode
+    if found == 1:  # only 1 means missing; any other error (a broken repo) counts as ahead
+        return False
+    res = run(["git", "rev-list", "--count", f"refs/remotes/origin/{BASE}..refs/heads/{branch}"], check=False)
     return res.returncode != 0 or res.stdout.strip() != "0"
 
 
