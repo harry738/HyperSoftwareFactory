@@ -64,7 +64,14 @@ when the copy is not clean at the checked commit before or after it ran (the cha
 not reverted); checks.md gets a MUTATION line. Before it runs, the gate writes the lines the job touched (the candidate
 side of `git diff --unified=0 origin/<base>...<commit>`) to round-N/checks-mutation-lines.json and gives the command
 FACTORY_MUTATION_LINES, its path; checks.md gets MUTATION_LINES and MUTATION_LINES_SHA256 lines after MUTATION.
-An invalid block stops the gate with exit 2, as does a block in docker mode, which does not run it yet.
+An invalid block stops the gate with exit 2.
+
+In docker mode the command runs on the gate's clean checkout, before it is deleted, under the same conditions, as a
+generated mutation.sh in a checks container: the same launcher role, values, limits, test services and empty
+environment as checks.sh. The script writes the touched-lines JSON (from the engine's clone, as protected_changes()
+reads it) to a mktemp file under /tmp in the container, exports FACTORY_MUTATION_LINES with its path and execs the
+command. The stop file and the time limit apply as to checks.sh, with no retry; the verdict and records are local
+mode's. The clean-tree check is not made: the checkout is thrown away.
 """
 
 import contextlib
@@ -73,6 +80,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -179,13 +187,12 @@ def run_mutation(worktree, env, command, commit):
     clean tree at `commit` (mutation tools rewrite sources in place). Returns (exit code, log, score, problem): the
     score is the number on the last `MUTATION_SCORE: <n>` line, or None when the command failed, printed none, or
     `problem` says the tree was not clean at `commit` before or after it ran; changed files are named, not reverted."""
-    # ponytail: the last score line wins, so the command's own summary must come last in its output.
     with open(git_dir(worktree) / "factory-checks.lock", "w") as f:
         proc.lock(f)
         if clean_head(worktree) != commit:
             return None, "", None, f"the working copy was not clean at {commit[:7]}, so it did not run"
         try:
-            # local mode only (gate() refuses it in docker mode), where run_command is subprocess.Popen unchanged
+            # local mode only (docker mode runs run_mutation_docker), where run_command is subprocess.Popen unchanged
             p = proc.run_command("checks", Path(worktree).name, command, worktree, env, stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT, text=True, start_new_session=not proc.WINDOWS)
         except OSError as e:
@@ -196,8 +203,36 @@ def run_mutation(worktree, env, command, commit):
             raise Stopped(f"{e}{left_behind(worktree, commit)}") from None
         if left := left_behind(worktree, commit):
             return code, log, None, f"the working copy is not clean at {commit[:7]} after it ran{left}"
+    return code, log, mutation_score(code, log), None
+
+
+def mutation_score(code, log):
+    """The number on the last `MUTATION_SCORE: <n>` line, or None when the command failed or printed none."""
+    # ponytail: the last score line wins, so the command's own summary must come last in its output.
     scores = re.findall(r"^MUTATION_SCORE: *([0-9]+(?:\.[0-9]+)?) *$", log, re.M)
-    return code, log, float(scores[-1]) if code == 0 and scores else None, None
+    return float(scores[-1]) if code == 0 and scores else None
+
+
+def run_mutation_docker(job_id, checkout, env, command, lines):
+    """docker mode (RM-090): the mutation command on the gate's clean checkout, as a generated mutation.sh in a checks
+    container, launched as the gate's checks.sh is (same role and values, so the same image, limits, services and
+    empty environment). `lines` is the touched-lines JSON, written to a mktemp file under the container's /tmp.
+    Returns (exit code, log, score, None); no clean-tree check, as the checkout is thrown away."""
+    with tempfile.TemporaryDirectory(prefix="factory-mutation-") as d:  # engine side, private to this run
+        script = Path(d) / "mutation.sh"
+        # ponytail: json.dumps without indent is one line, so it can never be the heredoc's end marker
+        script.write_text("set -eu\nlines=$(mktemp /tmp/factory-mutation-lines.XXXXXX)\n"
+                          f"cat > \"$lines\" <<'FACTORY_MUTATION_LINES_END'\n{lines}\nFACTORY_MUTATION_LINES_END\n"
+                          'export FACTORY_MUTATION_LINES="$lines"\n'
+                          f"exec {shlex.join(command)}\n", encoding="utf-8", newline="\n")
+        try:
+            p = proc.run_command("checks", job_id, [bash(), script.as_posix()], checkout, env, values=NO_CACHE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 start_new_session=not proc.WINDOWS)
+        except OSError as e:
+            return 127, f"gate: the mutation command could not start: {e}\n", None, None
+        code, log = finish(p, "the mutation command")  # Stopped propagates: no verdict, as for checks.sh
+    return code, log, mutation_score(code, log), None
 
 
 def left_behind(worktree, commit):
@@ -363,14 +398,26 @@ def gate(job_id, merge):
     mutation = CONFIG.get("mutation")
     if problem := proc.mutation_problem(mutation):
         die(f"config.json {problem}")
-    if mutation and DOCKER:  # ponytail: fail closed until the mutation command runs in a job container
-        die("config.json mutation: the gate runs it in local mode only, so far")
+    # RM-090: docker mode runs the mutation command in a checks container, inside the checks block below
     repo, ref = (REPO, job["branch"]) if DOCKER else (worktree, "HEAD")  # docker mode: the engine's clone
     commit = git(repo, "rev-parse", ref).strip()
     protected = protected_changes(repo, ref)
     name = "merge-checks" if merge else "checks"
     env, retry, setup, holdout = {**os.environ, **NO_CACHE}, None, None, None
     pass_flake = CONFIG.get("flaky_policy", "fail") == "pass"
+    mutated, lines_line = None, None
+    if mutation:  # RM-090: the lines the job touched, from the same repository protected_changes() read
+        # pinned format: ambient diff.noprefix, dstPrefix, interHunkContext or a textconv driver cannot move the lines
+        diff = git(repo, "-c", "core.quotePath=false", "diff", "--unified=0", "--inter-hunk-context=0", "--no-color",
+                   "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/",
+                   f"origin/{CONFIG['base_branch']}...{commit}", raw=True)
+        touched = mutate.touched_lines(diff)
+        base = git(repo, "merge-base", f"origin/{CONFIG['base_branch']}", commit).strip()
+        lines_file = (round_dir / f"{name}-mutation-lines.json").resolve()  # job folder: outside the working copy
+        data = json.dumps({"version": 1, "base": base, "commit": commit, "lines": touched}).encode()
+        lines_file.write_bytes(data)
+        lines_line = (f"MUTATION_LINES: {sum(map(len, touched.values()))} lines in {len(touched)} files\n"
+                      f"MUTATION_LINES_SHA256: {hashlib.sha256(data).hexdigest()}")
     with checks_snapshot() as (checks_snap, checks_sha256):  # RM-108: hash and run the same bytes
         try:
             checkout = clean_checkout(job, commit) if DOCKER else worktree
@@ -390,6 +437,10 @@ def gate(job_id, merge):
                 verify_snapshot(checks_snap, checks_sha256)
                 if proc.holdouts_on(CONFIG) and not protected and (code == 0 or (retry and retry[0] == 0 and pass_flake)):
                     holdout = run_holdouts(job_id, checkout, env)  # RM-070: only after checks.sh passed
+                ok = (code == 0 or (retry and retry[0] == 0 and pass_flake)) and (
+                    not proc.holdouts_on(CONFIG) or (holdout is not None and holdout[0] == 0))
+                if DOCKER and mutation and ok and not protected:  # before the finally deletes the checkout
+                    mutated = run_mutation_docker(job_id, checkout, env, mutation["command"], data.decode())
         finally:
             if DOCKER:  # pass or fail, the clean checkout and its setup's cache go
                 proc.remove_tree(WORK / "runs" / job_id / "gate")
@@ -398,21 +449,9 @@ def gate(job_id, merge):
     flaky = retry is not None and retry[0] == 0
     passed = code == 0 or (flaky and pass_flake)
     holdouts_ok = not proc.holdouts_on(CONFIG) or (holdout is not None and holdout[0] == 0)  # fail closed
-    mutated, lines_line = None, None
-    if mutation:  # RM-090: the lines the job touched, from the same repository protected_changes() read
-        # pinned format: ambient diff.noprefix, dstPrefix, interHunkContext or a textconv driver cannot move the lines
-        diff = git(repo, "-c", "core.quotePath=false", "diff", "--unified=0", "--inter-hunk-context=0", "--no-color",
-                   "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/",
-                   f"origin/{CONFIG['base_branch']}...{commit}", raw=True)
-        touched = mutate.touched_lines(diff)
-        base = git(repo, "merge-base", f"origin/{CONFIG['base_branch']}", commit).strip()
-        lines_file = (round_dir / f"{name}-mutation-lines.json").resolve()  # job folder: outside the working copy
-        data = json.dumps({"version": 1, "base": base, "commit": commit, "lines": touched}).encode()
-        lines_file.write_bytes(data)
-        lines_line = (f"MUTATION_LINES: {sum(map(len, touched.values()))} lines in {len(touched)} files\n"
-                      f"MUTATION_LINES_SHA256: {hashlib.sha256(data).hexdigest()}")
-    if mutation and passed and holdouts_ok and not protected and not setup_failed:  # local mode: checkout is the job's worktree
+    if mutation and not DOCKER and passed and holdouts_ok and not protected and not setup_failed:  # the job's worktree
         mutated = run_mutation(checkout, {**env, "FACTORY_MUTATION_LINES": str(lines_file)}, mutation["command"], commit)
+    if mutated:
         (round_dir / f"{name}-mutation.log").write_text(mutated[1] + (f"\ngate: {mutated[3]}\n" if mutated[3] else ""))
     mutation_ok = not mutation or bool(mutated and mutated[2] is not None and mutated[2] >= mutation["min_score"])
     verdict = "PASS" if passed and not protected and not setup_failed and holdouts_ok and mutation_ok else "FAIL"
