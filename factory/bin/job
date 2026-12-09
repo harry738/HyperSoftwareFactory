@@ -48,6 +48,7 @@ the same way; merge-main sends the base the same way, for the builder to merge.
 """
 
 import fnmatch
+import hashlib
 import io
 import json
 import os
@@ -622,11 +623,13 @@ def write_evidence(job):
         logged = [e.get("policy_id") for e in rows(JOBS / "events.jsonl") if e.get("job") == job["id"]]
         ids = dict.fromkeys([*(r.get("policy_id") for r in usage), *logged, current_policy()])
         spec = (d / "spec.md").read_text() if (d / "spec.md").exists() else ""
+        proofs = proof_entries(job, checks)
         entries = [
             {"kind": "commit", "job": job["id"], "issue": job["issue"], "branch": job["branch"], "pr": job["pr"],
              "round": job["round"], "commit": sha},
             {"kind": "spec", "acceptance_criteria": section(d / "spec.md", "Acceptance criteria") if (d / "spec.md").exists() else None},
-            {"kind": "gate", "round": job["round"], "result": checks.get("GATE"), "commit": checks.get("COMMIT")},
+            {"kind": "gate", "round": job["round"], "result": checks.get("GATE"), "commit": checks.get("COMMIT"),
+             "required": sorted(e["kind"] for e in proofs)},
             *({"kind": "review", "reviewer": r, "verdict": v,
                "commit": header(rd / f"review-{r}.md").get("COMMIT") if (rd / f"review-{r}.md").exists() else None}
               for r, v in (job.get("reviews") or {}).items()),
@@ -635,6 +638,7 @@ def write_evidence(job):
                                                                 if (rd / f"review-{r}.md").exists()})},
             acceptance.evidence_entry(*(p.read_text() if p.exists() else None
                                         for p in (d / "spec.md", rd / "review-code.md"))),
+            *proofs,
             *({"kind": "usage", "row": r} for r in usage),
             *policy_entries([i for i in ids if i]),
         ]
@@ -642,6 +646,25 @@ def write_evidence(job):
     except (Refused, OSError, ValueError) as e:
         print(f"{job['id']}: could not write the evidence bundle: {e}", file=sys.stderr)
         return None, str(e)
+
+
+def proof_entries(job, checks):
+    """RM-091: the holdouts and mutation entries of the bundle, one for each proof on for the project, read from the
+    round's checks.md header (and the holdouts log's hash): verify fails a bundle that leaves a required one out."""
+    out, n = [], job["round"]
+    if proc.holdouts_on(CONFIG):
+        log = job_dir(job["id"]) / "holdouts" / f"round-{n}-holdouts.log"
+        out.append({"kind": "holdouts", "round": n, "commit": checks.get("COMMIT"), "result": checks.get("HOLDOUTS"),
+                    "log_sha256": hashlib.sha256(log.read_bytes()).hexdigest() if log.exists() else None})
+    mutation = CONFIG.get("mutation")
+    if mutation is not None:  # ponytail: any value counts as set; the gate refuses an invalid one
+        result = checks.get("MUTATION")
+        score = re.match(r"[0-9]+(?:\.[0-9]+)?", result or "")
+        out.append({"kind": "mutation", "round": n, "commit": checks.get("COMMIT"), "result": result,
+                    "score": float(score[0]) if score else None,
+                    "min_score": mutation.get("min_score") if isinstance(mutation, dict) else None,
+                    "lines_sha256": checks.get("MUTATION_LINES_SHA256")})
+    return out
 
 
 def post_evidence(job):
