@@ -14,12 +14,12 @@ COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
  && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
 
-# git, lsof (proc.py), and gh and Claude Code from their signed apt repositories.
+# git, lsof (proc.py), openssh-client (ssh-keygen signs and verifies evidence bundles), and gh and Claude Code from their signed apt repositories.
 # Empty CLAUDE_VERSION takes the current stable release; to pin, give the apt version (e.g. 2.1.323-1).
 ARG CLAUDE_VERSION=
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates curl gnupg git lsof; \
+    apt-get install -y --no-install-recommends ca-certificates curl gnupg git lsof openssh-client; \
     install -d -m 0755 /etc/apt/keyrings; \
     curl -fsSL https://downloads.claude.ai/keys/claude-code.asc -o /etc/apt/keyrings/claude-code.asc; \
     gpg --show-keys --with-colons /etc/apt/keyrings/claude-code.asc \

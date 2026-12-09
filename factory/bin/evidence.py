@@ -1,29 +1,41 @@
-"""Signed evidence bundles (RM-091, first slice).
+"""Signed evidence bundles (RM-091).
 
 A job's evidence-bundle.json is {"version", "entries", "digest", "signature"}. Each entry is a JSON object with a
 "kind" and "prev": the sha256 of the entry before it (64 zeros for the first). An entry's hash is the sha256 of its
 canonical JSON (sorted keys, no spaces, UTF-8), prev included. The digest is the hash of the last entry, so it
-covers the whole chain, and the signature is HMAC-SHA256 of the digest with the factory's evidence key.
-Version 2 (RM-011) adds one "criteria" entry: a "map" from each AC-n id to its criterion and each reviewer's verdict
-and cited proof, so the bundle shows every criterion with its proof. Version 1 bundles no longer verify.
+covers the whole chain. It needs one "criteria" entry (RM-011): a "map" from each AC-n id to its criterion and each
+reviewer's verdict and cited proof. Version 1 bundles no longer verify.
 
-The key is $FACTORY_HOME/evidence.key, made on first use, readable by its owner only. It is outside
-$FACTORY_HOME/work, the only part of the home that job containers mount, so with runner=docker no agent can sign a
-bundle. With the local runner, agent stages are host processes and could read it.
-HMAC is a first step: whoever can verify can also sign. Asymmetric signing is the upgrade path.
+Version 3 (slice 3) signs the digest with OpenSSH: `ssh-keygen -Y sign` with $FACTORY_HOME/evidence-signing-key
+(ed25519, made on first write, owner-only), and verify checks it with `ssh-keygen -Y verify` against
+$FACTORY_HOME/evidence.allowed_signers. Verify never reads the private key, so a home that holds only the allowed
+signers file can verify but not sign. The key is outside $FACTORY_HOME/work, the only part of the home that job
+containers mount, so with runner=docker no agent can sign a bundle. With the local runner, agent stages are host
+processes and could read it. No Python dependency: ssh-keygen 8.1 or later must be on PATH, and there is no HMAC
+fallback.
+
+Version 2 bundles (HMAC-SHA256 of the digest with $FACTORY_HOME/evidence.key) still verify, read-only: nothing
+writes version 2 or makes evidence.key any more.
 """
 
 import hashlib
 import hmac
 import json
 import os
-import secrets
+import re
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 
-KEY = "evidence.key"
+KEY = "evidence.key"  # version 2 only: read, never made
+SIGNING_KEY = "evidence-signing-key"
+ALLOWED = "evidence.allowed_signers"
+NAMESPACE = "hsf-evidence"  # the -n namespace, the -I principal and the key comment
 BUNDLE = "evidence-bundle.json"
-VERSION = 2
+VERSION = 3
 START = "0" * 64
+NEEDS = "evidence signing needs OpenSSH ssh-keygen 8.1 or later (-Y sign/verify) on PATH"
 
 
 def entry_hash(entry):
@@ -31,29 +43,67 @@ def entry_hash(entry):
                           .encode("utf-8")).hexdigest()
 
 
-def key(home, create=False):
-    """The evidence key's bytes, or None when there is none and create is false."""
+def key(home):
+    """The version 2 HMAC key's bytes, or None when there is none. Read-only: nothing makes it any more."""
     path = Path(home) / KEY
+    return path.read_text(encoding="ascii").strip().encode() if path.exists() else None
+
+
+def hmac_sign(k, digest):
+    return hmac.new(k, digest.encode(), hashlib.sha256).hexdigest()
+
+
+def ssh_keygen(*args, stdin=None):
+    """Run ssh-keygen; raises ValueError naming the requirement when it is missing or has no -Y (before 8.1)."""
+    exe = shutil.which("ssh-keygen")
+    if not exe:
+        raise ValueError(f"{NEEDS}: ssh-keygen was not found")
+    res = subprocess.run([exe, *args], input=stdin, capture_output=True)
+    err = res.stderr.decode("utf-8", "replace").strip()
+    if res.returncode and re.search(r"(illegal|unknown|invalid) option", err):
+        raise ValueError(f"{NEEDS}: {err.splitlines()[0]}")
+    return res.returncode, res.stdout.decode("utf-8", "replace"), err
+
+
+def signing_key(home):
+    """Path of the signing key, made on first use with its .pub and allowed-signers line. When two processes make it
+    at once, the first link wins and both write the .pub and allowed-signers line from the kept key."""
+    home = Path(home)
+    path, allowed = home / SIGNING_KEY, home / ALLOWED
+    pub_path = path.with_name(SIGNING_KEY + ".pub")  # ssh-keygen 8.1 and 8.2 -Y sign load the public key from here
     if not path.exists():
-        if not create:
-            return None
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f".{KEY}.{os.getpid()}")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        home.mkdir(parents=True, exist_ok=True)
+        tmp = home / f".{SIGNING_KEY}.{os.getpid()}"
         try:
-            with os.fdopen(fd, "w") as f:
-                f.write(secrets.token_hex(32) + "\n")
+            code, _, err = ssh_keygen("-q", "-t", "ed25519", "-N", "", "-C", NAMESPACE, "-f", str(tmp))
+            if code:
+                raise ValueError(f"ssh-keygen could not make {path}: {err}")
+            os.chmod(tmp, 0o600)  # ssh-keygen already does. Windows: chmod only clears read-only; ssh-keygen sets the ACL
             try:
                 os.link(tmp, path)  # fails when another process made the key first: theirs is kept
             except FileExistsError:
                 pass
         finally:
-            tmp.unlink()
-    return path.read_text(encoding="ascii").strip().encode()
-
-
-def sign(k, digest):
-    return hmac.new(k, digest.encode(), hashlib.sha256).hexdigest()
+            for t in (tmp, tmp.with_name(tmp.name + ".pub")):
+                t.unlink(missing_ok=True)
+    if not allowed.exists() or not pub_path.exists():
+        code, pub, err = ssh_keygen("-y", "-f", str(path))
+        if code or len(pub.split()) < 2:
+            raise ValueError(f"ssh-keygen could not read the public key of {path}: {err}")
+        pub = " ".join(pub.split()[:2])
+        lines = [(pub_path, f"{pub} {NAMESPACE}\n")]
+        if not allowed.exists():  # ponytail: never rewritten, so a lost key cannot quietly replace the trusted one
+            lines.append((allowed, f'{NAMESPACE} namespaces="{NAMESPACE}" {pub}\n'))
+        for dest, text in lines:
+            tmp = dest.with_name(f".{dest.name}.{os.getpid()}")
+            tmp.write_text(text, encoding="ascii")
+            try:
+                tmp.replace(dest)
+            except PermissionError:  # Windows: another racer is replacing it with the same text from the kept key
+                tmp.unlink(missing_ok=True)
+                if not dest.exists():
+                    raise
+    return path
 
 
 def write(home, folder, entries):
@@ -62,7 +112,13 @@ def write(home, folder, entries):
     for e in entries:
         chained.append({**e, "prev": prev})
         prev = entry_hash(chained[-1])
-    bundle = {"version": VERSION, "entries": chained, "digest": prev, "signature": sign(key(home, create=True), prev)}
+    code, sig, err = ssh_keygen("-Y", "sign", "-f", str(signing_key(home)), "-n", NAMESPACE, stdin=prev.encode())
+    if code or "BEGIN SSH SIGNATURE" not in sig:
+        raise ValueError(f"ssh-keygen could not sign the evidence bundle: {err} ({NEEDS})")
+    problem = ssh_problem(home, prev, sig)  # e.g. the key was lost and remade: its line is not the allowed one
+    if problem:
+        raise ValueError(f"the new evidence bundle would not verify, so it was not written: {problem}")
+    bundle = {"version": VERSION, "entries": chained, "digest": prev, "signature": sig.strip()}
     path = Path(folder) / BUNDLE
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(bundle, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -70,10 +126,30 @@ def write(home, folder, entries):
     return prev
 
 
+def ssh_problem(home, digest, signature):
+    """What is wrong with a version 3 signature, or None when ssh-keygen -Y verify accepts it."""
+    allowed = Path(home) / ALLOWED
+    if not allowed.exists():
+        return f"no allowed signers at {allowed}: the signature cannot be checked"
+    if not isinstance(signature, str) or "BEGIN SSH SIGNATURE" not in signature:
+        return "the signature is not an SSH signature: the bundle was not signed with this factory's key"
+    fd, sig = tempfile.mkstemp(suffix=".sig")
+    try:
+        with os.fdopen(fd, "w", encoding="ascii", errors="replace") as f:
+            f.write(signature.strip() + "\n")
+        code, _, err = ssh_keygen("-Y", "verify", "-f", str(allowed), "-I", NAMESPACE, "-n", NAMESPACE, "-s", sig,
+                                  stdin=digest.encode())
+    except ValueError as e:
+        return f"cannot check the signature: {e}"
+    finally:
+        os.unlink(sig)
+    return None if code == 0 else f"the signature does not match: the bundle was not signed by a key in {allowed}"
+
+
 def verify(home, bundle):
     """What is wrong with the bundle, or None when its chain, digest and signature hold."""
-    if not isinstance(bundle, dict) or bundle.get("version") != VERSION:
-        return f"not a version {VERSION} evidence bundle"
+    if not isinstance(bundle, dict) or bundle.get("version") not in (2, VERSION):
+        return f"not a version {VERSION} evidence bundle (or a version 2 one, which still verifies)"
     entries = bundle.get("entries")
     if not isinstance(entries, list) or not entries or not all(isinstance(e, dict) for e in entries):
         return "the bundle has no entries"
@@ -87,9 +163,11 @@ def verify(home, bundle):
         prev = entry_hash(e)
     if bundle.get("digest") != prev:
         return f"entry {len(entries)} was changed, or the digest was: the digest does not match the chain"
-    k = key(home)
+    if bundle["version"] == VERSION:
+        return ssh_problem(home, prev, bundle.get("signature"))
+    k = key(home)  # version 2: read-only HMAC compatibility
     if k is None:
         return f"no evidence key at {Path(home) / KEY}"
-    if not isinstance(bundle.get("signature"), str) or not hmac.compare_digest(bundle["signature"], sign(k, prev)):
+    if not isinstance(bundle.get("signature"), str) or not hmac.compare_digest(bundle["signature"], hmac_sign(k, prev)):
         return "the signature does not match: the bundle was not signed with this factory's key"
     return None
