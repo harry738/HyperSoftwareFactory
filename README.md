@@ -304,7 +304,7 @@ Each gate below names where it lives. "Project-defined" means HSF runs it but th
 |---|---|---|---|
 | Project checks (lint, tests, build) | `checks.sh` per project, run by `factory/bin/gate` in a fresh container on a clean checkout, caches bypassed (`FACTORY_GATE=1`) | Job goes to review | Rework round with the log tail; a fail-then-pass is marked `FLAKY` and fails by default (`flaky_policy`) |
 | Holdout checks | `holdout` stage writes `holdouts.sh` from the spec before the build; kept out of every other stage ([config](reference/config.md#holdouts)) | Counted in the gate | Gate fails closed; a missing script fails too |
-| Mutation threshold | Optional gate `mutation` command and `min_score`, local mode only (`factory/test_mutation_gate.py`) | Counted in the gate | Gate fails below `min_score` or with no score |
+| Mutation threshold | Optional gate `mutation` command and `min_score`, in local mode and, in a checks container, in docker mode (`factory/test_mutation_gate.py`, `factory/test_mutation_docker.py`) | Counted in the gate | Gate fails below `min_score` or with no score |
 | Secret scan, dependency audit, complexity | Commented opt-in examples (gitleaks, osv-scanner, lizard) in the `checks.sh` template | Project-defined | Project-defined |
 | Protected and risk-tier paths | `protected_paths`, `sensitive_paths`, `risk_tiers` in `config.json` | Normal routing | Tier 1 or protected path fails the gate; tier 2 or sensitive path stops for a person |
 | Independent review | `reviewer-code`, `reviewer-security`, `reviewer-ui`, `reviewer-ux` agents with read-only tools; branch-unchanged check after review | `VERDICT: PASS` | `VERDICT: CHANGES` starts a round; a missing review file is retried once |

@@ -106,11 +106,6 @@ def test_off_by_default_and_an_invalid_block_fails_closed():
     assert code == 2 and "mutation: command: give it as a list of non-empty strings" in out, out
 
 
-def test_docker_mode_fails_closed():
-    code, out = gate_with({"command": prints("MUTATION_SCORE: 100"), "min_score": 0}, runner="docker")
-    assert code == 2 and "local mode only" in out, out
-
-
 def test_a_command_that_leaves_the_tree_dirty_fails_the_gate():
     edit = [sys.executable, "-c", "open('app.py', 'w').write('x = 2\\n'); print('MUTATION_SCORE: 100')"]
     code, md = gate_with({"command": edit, "min_score": 0})
