@@ -70,6 +70,7 @@ import archive  # RM-109 zero-lost-work archival, factory/bin/archive.py
 import cleanup  # the sweep's path refusal and event row, factory/bin/cleanup.py
 import dag  # RM-092 split child lists, factory/bin/dag.py
 import evidence  # the signed evidence bundle, factory/bin/evidence.py
+import ledger  # RM-111 property ledger, factory/bin/ledger.py
 import proc  # helpers shared by the factory scripts, factory/bin/proc.py
 
 proc.setup()
@@ -320,7 +321,8 @@ def route_labels(job):
 
 def always_stop(job):
     """Why this job must go to a person whatever the reviews, the approver or a council say: the human-merge
-    label, a sensitive path, or a config.json risk_tiers tier 2 path (RM-013). Checked here, by a script,
+    label, a sensitive path, a config.json risk_tiers tier 2 path (RM-013), or with property_ledger on a property that
+    is not fresh (RM-111). Checked here, by a script,
     so no model is asked first and none can be talked out of it."""
     label_name = LABELS.get("human_merge", "human-merge")
     labels = {l["name"] for l in gh_json("issue", "view", str(job["issue"]), "--json", "labels")["labels"]}
@@ -331,7 +333,33 @@ def always_stop(job):
     return ([f"the issue is labelled `{label_name}`"] if label_name in labels else []) + (
         ["it changes sensitive paths: " + ", ".join(touched)] if touched else []) + (
         [f"config.json {problem}"] if problem else []) + (
-        ["it changes risk tier 2 paths: " + ", ".join(tier_2)] if tier_2 else [])
+        ["it changes risk tier 2 paths: " + ", ".join(tier_2)] if tier_2 else []) + property_stop(job)
+
+
+def property_stop(job):
+    """RM-111: with config.json property_ledger on, one reason naming every ledger property that is stale, unproven or
+    failing at the job's newest commit, and every spec AC id with no property row (missing). Fails closed: an
+    unreadable ledger or spec, a ledger line that does not parse, or a ledger.status that raises, is itself the reason.
+    The reason is publishable(): it is posted to the PR."""
+    if not proc.property_ledger_on(CONFIG):
+        return []
+    try:
+        d = job_dir(job["id"])
+        ac_ids = acceptance.spec_entries((d / "spec.md").read_text(encoding="utf-8"))[0]
+        path = d / ledger.FILE
+        with open(d / ledger.LOCK, "a+") as lk:  # as ledger._append writes: no half-written row is read
+            proc.lock(lk)
+            lines = [l for l in path.read_text(encoding="utf-8").splitlines() if l.strip()] if path.exists() else []
+            if len(ledger.rows(d)) != len(lines):  # ledger.rows skips a bad line; a gate must not
+                raise ValueError(f"{len(lines) - len(ledger.rows(d))} unparsable line(s) in {ledger.FILE}")
+            entries = ledger.status(d, REPO if DOCKER else job["worktree"], head(job))
+        shown = {"unproven": "unproven (never failed)"}
+        bad = [f"{e['id']} {shown.get(e['state'], e['state'])}" for e in entries if e["state"] != "fresh"]
+        known = {e["id"] for e in entries} | {e["ac"] for e in entries}  # latest row per id; an unhashable ac raises
+        bad += [f"{ac} missing" for ac in ac_ids if ac not in known]
+    except Exception as e:  # noqa: BLE001 - anything at all stops the merge, never drops the check
+        return [publishable(job, f"property ledger: unreadable ({type(e).__name__}: {e})", 2000)]
+    return [publishable(job, "property ledger: " + ", ".join(bad), 2000)] if bad else []
 
 
 def decided_this_round(job):

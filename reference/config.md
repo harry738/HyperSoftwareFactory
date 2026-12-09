@@ -42,6 +42,10 @@ What the gate does with a flake: a `checks.sh` run that fails, then passes when 
 
 Unseen holdout checks (`RM-070`). When on, the `holdout` stage writes `holdouts.sh` into the job folder from `spec.md` alone, before the first build round, and the gate runs it after `checks.sh` passes, in the same checkout; its output goes to the job's `holdouts/round-N-holdouts.log`, outside the round folder, and `checks.md` gives only its exit code. A failing or missing `holdouts.sh` fails the gate. No builder or reviewer stage is given the file or its output, and in docker mode the holdout stage keeps its own session folder. Any value but a missing key, `null` or `false` turns it on. Default: off, and the template leaves it out. Read by `factory/bin/run` and `factory/bin/gate`. Limit: in local mode `holdouts.sh` is a file on the same machine as the builder, so only docker mode keeps it unseen.
 
+### `property_ledger`
+
+The property ledger gate (`RM-111`). When on, `always_stop` reads the job's `properties.jsonl` with `factory/bin/ledger.py` at the job's newest commit and adds one always-stop reason naming every property that is `stale`, `unproven` (never failed) or `failing`, and every `AC-<n>` id in the job's `spec.md` with no property row (`missing`). A ledger or spec that cannot be read is itself the reason. Like any always-stop reason, approve -> merging and `job merge` refuse the job, it goes to `needs-human`, and no review, approver or council verdict clears it. Until the gate writes result rows, turning it on stops every job whose spec has AC ids. Any value but a missing key, `null` or `false` turns it on. Default: off, and the template leaves it out. Read by `factory/bin/job`.
+
 ### `job_budget_usd`
 
 The cost cap in USD across all of a job's stages. A new job's `budget_usd` is set from it, and `job retry` on a job a limit stopped tops its budget up by this much over what it has spent; `factory/bin/run` stops the job when it reaches its budget. Default: `15`. Read by `factory/bin/job`.
