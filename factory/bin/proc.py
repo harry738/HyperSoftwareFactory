@@ -126,9 +126,7 @@ def pr_rules_problem(pr):
         for key in rule:
             if key not in {"if", "then", "why", "label"} or (key == "label" and then != "label"):
                 return f"pr rule {k}: {key}: unknown key"
-        if then in ("update", "merge"):
-            return f"pr rule {k}: then: {then} is not built yet"
-        if then not in ("notify", "label", "rerun", "round", "stop-line"):
+        if then not in ("notify", "label", "rerun", "round", "stop-line", "update", "merge"):
             return f"pr rule {k}: then: unknown action {then}"
         if not (isinstance(rule.get("why"), str) and rule["why"].strip()):
             return f"pr rule {k}: why: give it a reason"
