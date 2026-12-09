@@ -12,7 +12,7 @@
                                                                      work/<project>/stop exists; restarts between
                                                                      runs when factory/bin changes
   factory status [<project>]                                         jobs by stage, cost and time
-  factory kaizen <project> [--days N | --day [YYYY-MM-DD]] [--json]  the Kaizen report (RM-068 / RM-110) for the last N days
+  factory kaizen <project> [--days N | --day [YYYY-MM-DD] [--write]] [--json]  the Kaizen report (RM-068 / RM-110) for the last N days
                                                                      (default 7) or one UTC day (--day, default yesterday)
                                                                      from events.jsonl, usage.jsonl and flakes.jsonl:
                                                                      metrics plus daily worked, didn't work and 7-day
@@ -741,11 +741,15 @@ def demo_loop(tmp, env, demo):
 
 
 def kaizen_options(args):
-    """[--days N | --day [YYYY-MM-DD]] [--json] in any order, or None: N is 1-366; --day cannot combine with --days."""
-    opts, seen, args = {"--days": 7, "--day": None, "--json": False}, set(), list(args)
+    """[--days N | --day [YYYY-MM-DD] [--write]] [--json] in any order, or None: N is 1-366; --day cannot combine
+    with --days; --write (the journal file) needs --day and cannot combine with --json."""
+    opts, seen, args = {"--days": 7, "--day": None, "--json": False, "--write": False}, set(), list(args)
     while args:
         a = args.pop(0)
-        if a == "--json" and "--json" not in seen:
+        if a == "--write" and "--write" not in seen:
+            seen.add("--write")
+            opts["--write"] = True
+        elif a == "--json" and "--json" not in seen:
             seen.add("--json")
             opts["--json"] = True
         elif (a == "--days" and "--days" not in seen and "--day" not in seen and args
@@ -754,7 +758,7 @@ def kaizen_options(args):
             opts["--days"] = int(args.pop(0))
         elif a == "--day" and "--day" not in seen and "--days" not in seen:
             seen.add("--day")
-            if not args or args[0] == "--json":
+            if not args or args[0] in ("--json", "--write"):
                 opts["--day"] = ""
             elif kaizen.parse_day(args[0]) is not None:
                 opts["--day"] = args.pop(0)
@@ -762,6 +766,8 @@ def kaizen_options(args):
                 return None
         else:
             return None
+    if opts["--write"] and (opts["--day"] is None or opts["--json"]):
+        return None
     return opts
 
 
@@ -812,7 +818,10 @@ def main(argv):
         try:
             if opts["--day"] is not None:
                 rep = kaizen.daily_report(jobs, opts["--day"] or None)
-                print(json.dumps(rep, indent=2) if opts["--json"] else kaizen.daily_text(rep))
+                if opts["--write"]:
+                    print(f"wrote {kaizen.write_journal(jobs, rep)}")
+                else:
+                    print(json.dumps(rep, indent=2) if opts["--json"] else kaizen.daily_text(rep))
             else:
                 rep = kaizen.report(jobs, opts["--days"])
                 print(json.dumps(rep, indent=2) if opts["--json"] else kaizen.text(rep))
