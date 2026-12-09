@@ -22,7 +22,8 @@ and NX_SKIP_NX_CACHE, plus config.json `gate_env` for any other tool's switch;
 checks.sh can test FACTORY_GATE for a cache that has no environment switch.
 
 checks.md starts with GATE, FLAKY when it flaked, COMMIT and CHECKS_SHA256: the
-sha256 of the project's checks.sh snapshot the gate ran (RM-108).
+sha256 of the project's checks.sh snapshot the gate ran (RM-108). With holdouts on,
+a HOLDOUTS line follows it: PASS, FAIL (exit N) or not run (RM-091).
 
 With `runner` "docker", the gate never runs in the builder's working copy. The
 commit and the protected paths are read from the job's branch in the engine's
@@ -458,6 +459,10 @@ def gate(job_id, merge):
         (round_dir / f"{name}-mutation.log").write_text(mutated[1] + (f"\ngate: {mutated[3]}\n" if mutated[3] else ""))
     mutation_ok = not mutation or bool(mutated and mutated[2] is not None and mutated[2] >= mutation["min_score"])
     verdict = "PASS" if passed and not protected and not setup_failed and holdouts_ok and mutation_ok else "FAIL"
+    holdouts_line = None
+    if proc.holdouts_on(CONFIG):  # RM-091: the signed bundle reads this, not the summary's prose
+        holdouts_line = "HOLDOUTS: " + ("not run" if holdout is None else "PASS" if holdout[0] == 0
+                                        else f"FAIL (exit {holdout[0]})")
     mutation_line = None
     if mutation:
         mutation_line = (f"MUTATION: {'not run' if mutated is None else 'no score' if mutated[2] is None else mutated[2]}"
@@ -511,7 +516,8 @@ def gate(job_id, merge):
     again = f", then exit {retry[0]} in {retry[2]}s on the second attempt" if retry else ""
     (round_dir / f"{name}.md").write_text(
         f"GATE: {verdict}\n" + ("FLAKY: yes\n" if flaky else "") + f"COMMIT: {commit}\n"
-        f"CHECKS_SHA256: {checks_sha256}\n" + (f"{mutation_line}\n{lines_line}\n" if mutation_line else "") + "\n"
+        f"CHECKS_SHA256: {checks_sha256}\n" + (f"{holdouts_line}\n" if holdouts_line else "")
+        + (f"{mutation_line}\n{lines_line}\n" if mutation_line else "") + "\n"
         "## Summary\n" + "\n".join(f"- {s}" for s in summary) + "\n\n"
         "## Protected paths\n"
         + ("\n".join(f"- {p}" for p in protected) if protected else "None changed.")

@@ -14,6 +14,10 @@ containers mount, so with runner=docker no agent can sign a bundle. With the loc
 processes and could read it. No Python dependency: ssh-keygen 8.1 or later must be on PATH, and there is no HMAC
 fallback.
 
+A "gate" entry with a "required" list (slice 5) names the proof kinds that were on for the project: each needs exactly
+one entry of that kind bound to the "commit" entry's commit. Verify checks presence and binding, not pass or fail. A
+bundle whose gate entry has no "required" key (written before slice 5) verifies as before; the version is unchanged.
+
 Version 2 bundles (HMAC-SHA256 of the digest with $FACTORY_HOME/evidence.key) still verify, read-only: nothing
 writes version 2 or makes evidence.key any more.
 """
@@ -35,6 +39,7 @@ NAMESPACE = "hsf-evidence"  # the -n namespace, the -I principal and the key com
 BUNDLE = "evidence-bundle.json"
 VERSION = 3
 START = "0" * 64
+PROOFS = ("holdouts", "mutation")  # the kinds a gate entry's "required" may name
 NEEDS = "evidence signing needs OpenSSH ssh-keygen 8.1 or later (-Y sign/verify) on PATH"
 
 
@@ -164,10 +169,28 @@ def verify(home, bundle):
     if bundle.get("digest") != prev:
         return f"entry {len(entries)} was changed, or the digest was: the digest does not match the chain"
     if bundle["version"] == VERSION:
-        return ssh_problem(home, prev, bundle.get("signature"))
+        return ssh_problem(home, prev, bundle.get("signature")) or proofs_problem(entries)
     k = key(home)  # version 2: read-only HMAC compatibility
     if k is None:
         return f"no evidence key at {Path(home) / KEY}"
     if not isinstance(bundle.get("signature"), str) or not hmac.compare_digest(bundle["signature"], hmac_sign(k, prev)):
         return "the signature does not match: the bundle was not signed with this factory's key"
+    return proofs_problem(entries)
+
+
+def proofs_problem(entries):
+    """What is wrong with the proofs each gate entry's "required" list names, or None. No "required" key: nothing."""
+    commit = next((e.get("commit") for e in entries if e.get("kind") == "commit"), None)
+    for gate in (e for e in entries if e.get("kind") == "gate" and "required" in e):
+        required = gate["required"]
+        if not isinstance(required, list):
+            return f"the gate entry's required is not a list of proof kinds ({', '.join(PROOFS)})"
+        for kind in required:
+            if kind not in PROOFS:
+                return f"the gate entry requires an unknown proof kind: {kind!r}"
+            found = [e for e in entries if e.get("kind") == kind]
+            if len(found) != 1:
+                return f"the gate entry requires one {kind} entry, and the bundle has {len(found)}"
+            if found[0].get("commit") != commit:
+                return f"the {kind} entry is for commit {found[0].get('commit')}, not the bundle's commit {commit}"
     return None
