@@ -1,0 +1,3 @@
+### Added
+
+- `RM-111`: property runs at the gate, phase 1 (advisory), local mode. `job` writes property rows from spec.md's optional `## Properties` json block on spec -> build, at the merge-base, and refuses the move for an invalid block. In local mode the gate runs each property's check at the head once checks.sh passed, revert-proves a property that never failed, and records the results in the job's `properties.jsonl`. checks.md gets a `PROPERTIES:` line and the evidence bundle a `properties` entry; the verdict is unchanged. Docker-mode runs wait for slice 5b. `properties.jsonl` and `properties.lock` are engine records. `factory/test_gate_properties.py` proves it.

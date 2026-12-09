@@ -67,6 +67,15 @@ side of `git diff --unified=0 origin/<base>...<commit>`) to round-N/checks-mutat
 FACTORY_MUTATION_LINES, its path; checks.md gets MUTATION_LINES and MUTATION_LINES_SHA256 lines after MUTATION.
 An invalid block stops the gate with exit 2.
 
+When the job has a property ledger (RM-111, jobs/<job>/properties.jsonl, phase 1: advisory), checks.md gets a
+PROPERTIES line after CHECKS_SHA256 (and HOLDOUTS): the ledger's states at the commit, plus spec AC ids with no
+property row as missing, or `unreadable (<why>)`. In local mode, under the condition that lets holdouts run, the gate
+runs each property's check at the head as a one-line script in the worktree under the checks lock, on a clean tree
+only, and records a head result. A property that passed and never failed under its check gets one revert run (its
+covers minus tests checked out at the merge-base, then put back); a fail there is recorded before the head row. A
+covers path other than tests absent at the merge-base and the head records an invalid fail instead. A tree not clean
+before or after a run records nothing. Docker-mode runs wait for slice 5b. The verdict never changes.
+
 In docker mode the command runs on the gate's clean checkout, before it is deleted, under the same conditions, as a
 generated mutation.sh in a checks container: the same launcher role, values, limits, test services and empty
 environment as checks.sh. The script writes the touched-lines JSON (from the engine's clone, as protected_changes()
@@ -91,6 +100,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import acceptance  # RM-010 spec contract: the AC ids a PROPERTIES line counts as missing
+import ledger  # RM-111 property ledger, factory/bin/ledger.py
 import mutate  # RM-090: touched_lines, factory/bin/mutate.py
 import proc  # helpers shared by the factory scripts, factory/bin/proc.py
 
@@ -386,6 +397,117 @@ def run_holdouts(job_id, checkout, env):
     return code, log
 
 
+def at(worktree, commit, path):
+    """True when path exists at commit (a blob or a tree)."""
+    return subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{commit}:{path}"], cwd=worktree,
+                          capture_output=True).returncode == 0
+
+
+def put_back(worktree, commit, paths):
+    """Each path as it is at commit, or removed when commit lacks it. --no-overlay: a file under a covered folder that
+    commit lacks goes too; --literal-pathspecs: a path is never read as pathspec magic."""
+    for path in paths:
+        if at(worktree, commit, path):
+            git(worktree, "--literal-pathspecs", "checkout", "-q", "--no-overlay", commit, "--", path)
+        else:
+            git(worktree, "--literal-pathspecs", "rm", "-r", "-q", "--ignore-unmatch", "--", path)
+
+
+def run_property(worktree, env, check, commit, revert=None):
+    """RM-111, local mode: one property check as a one-line script, in the job's worktree under its checks lock, only
+    on a clean tree at `commit`. revert (merge-base, paths): those paths are put back to the merge-base for the run
+    and to `commit` after it. Returns (exit code, None), or (None, problem) when the tree was not clean before or
+    after: then no result counts."""
+    with open(git_dir(worktree) / "factory-checks.lock", "w") as f:
+        proc.lock(f)
+        if clean_head(worktree) != commit:
+            return None, f"the working copy was not clean at {commit[:7]} before it ran{left_behind(worktree, commit)}"
+        with tempfile.TemporaryDirectory(prefix="factory-property-") as d:  # private to this run
+            script = Path(d) / "property.sh"
+            script.write_text(check + "\n", encoding="utf-8", newline="\n")
+            try:
+                if revert:
+                    put_back(worktree, revert[0], revert[1])
+                try:
+                    p = proc.run_command("checks", Path(worktree).name, [bash(), script.as_posix()], worktree, env,
+                                         values=NO_CACHE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                         start_new_session=not proc.WINDOWS)
+                except OSError:
+                    code = 127
+                else:
+                    code, _ = finish(p, "a property check")
+            finally:
+                if revert:
+                    put_back(worktree, commit, revert[1])
+        if left := left_behind(worktree, commit):
+            return None, f"the working copy is not clean at {commit[:7]} after it ran{left}"
+    return code, None
+
+
+def run_properties(job_id, worktree, env, commit, checks_sha256):
+    """RM-111 phase 1, local mode: each property's current check at the head, and one revert run for a property that
+    passed and never failed under its check. Result rows go to the ledger, a revert fail before its head row.
+    Returns summary lines. Advisory: nothing here changes the verdict."""
+    d, notes = JOBS / job_id, []
+    props = {r["id"]: r for r in ledger.rows(d) if r["type"] == "property"}
+    failed_once = {e["id"]: e["failed_once"] for e in ledger.status(d, worktree, commit, checks_sha256)}
+    record = lambda id, result, mode, against=None: ledger.result(d, id, commit, result, repo=worktree, mode=mode,
+                                                                  against=against, checks_sha256=checks_sha256)
+    for id, prop in props.items():
+        base, code_paths = prop["commit"], [p for p in prop["covers"] if p not in prop["tests"]]
+        if absent := [p for p in code_paths if not at(worktree, base, p) and not at(worktree, commit, p)]:
+            record(id, "fail", "invalid")
+            notes.append(f"Property {id}: covers {', '.join(absent)}, absent at the merge-base and the head, so it "
+                         "did not run; recorded an invalid fail")
+            continue
+        code, problem = run_property(worktree, env, prop["check"], commit)
+        if problem:
+            notes.append(f"Property {id}: no result recorded: {problem}")
+            continue
+        note = f"Property {id}: {'passed' if code == 0 else f'failed with exit {code}'} at the head"
+        if code == 0 and not failed_once.get(id):
+            back, problem = run_property(worktree, env, prop["check"], commit, revert=(base, code_paths))
+            if problem:
+                note += f"; revert run: no result recorded: {problem}"
+            elif back == 0:
+                note += "; the revert run passed too: the check cannot see the change, so it stays unproven"
+            elif back in (TIMED_OUT, 126, 127):
+                note += f"; the revert run {'timed out' if back == TIMED_OUT else 'could not run'} (exit {back}), so it stays unproven"
+            else:
+                record(id, "fail", "revert", against=base)
+                note += f"; failed with exit {back} with its code reverted to {base[:7]}"
+        record(id, "pass" if code == 0 else "fail", "head")
+        notes.append(note)
+    return notes
+
+
+def properties_line(job, repo, commit, checks_sha256):
+    """RM-111: `PROPERTIES: 3 fresh, 1 stale (AC-2), 1 missing (AC-4)` from ledger.status and the spec's AC ids, None
+    for a job with no property rows, or `PROPERTIES: unreadable (<why>)`."""
+    d = JOBS / job["id"]
+    try:
+        with open(d / ledger.LOCK, "a+") as lk:  # as ledger._append writes: no half-written row is read
+            proc.lock(lk)
+            path = d / ledger.FILE
+            lines = [l for l in path.read_text(encoding="utf-8").splitlines() if l.strip()] if path.exists() else []
+            rows = ledger.rows(d)
+            if len(rows) != len(lines):  # ledger.rows skips a bad line; this line must not
+                raise ValueError(f"{len(lines) - len(rows)} unparsable line(s) in {ledger.FILE}")
+            if not any(r["type"] == "property" for r in rows):
+                return None
+            entries = ledger.status(d, repo, commit, checks_sha256)
+        acs = acceptance.spec_entries((d / "spec.md").read_text(encoding="utf-8"))[0]
+        rescoped = bool((job.get("intake") or {}).get("rescoped"))
+        known = {e["id"] for e in entries} | {e["ac"] for e in entries}
+        missing = [ac for ac, text in acs.items() if ac not in known and not (rescoped and "out of scope" in text)]
+    except Exception as e:  # noqa: BLE001 - an unreadable ledger or spec is shown, never dropped
+        return f"PROPERTIES: unreadable ({type(e).__name__}: {e})"
+    by = {s: sorted(e["id"] for e in entries if e["state"] == s) for s in ("fresh", "stale", "unproven", "failing")}
+    by["missing"] = sorted(missing)
+    parts = [f"{len(ids)} {s}" + ("" if s == "fresh" else f" ({' '.join(ids)})") for s, ids in by.items() if ids]
+    return "PROPERTIES: " + ", ".join(parts)
+
+
 def passed_on_head(worktree):
     """True when the last checks run in this worktree passed on the current, clean HEAD."""
     marker = git_dir(worktree) / "factory-checks-passed"
@@ -457,6 +579,18 @@ def gate(job_id, merge):
         mutated = run_mutation(checkout, {**env, "FACTORY_MUTATION_LINES": str(lines_file)}, mutation["command"], commit)
     if mutated:
         (round_dir / f"{name}-mutation.log").write_text(mutated[1] + (f"\ngate: {mutated[3]}\n" if mutated[3] else ""))
+    has_properties = (JOBS / job_id / ledger.FILE).exists()
+    if has_properties:  # RM-111 phase 1, advisory: as holdouts, only once checks.sh passed and no protected path changed
+        if DOCKER:
+            property_notes = ["Properties: property runs in docker mode wait for slice 5b"]
+        elif not (passed and not protected and not setup_failed):
+            property_notes = ["Properties: not run: the gate already failed"]
+        else:
+            try:
+                property_notes = run_properties(job_id, checkout, env, commit, checks_sha256)
+            except (OSError, ValueError) as e:
+                property_notes = [f"Properties: not run: {type(e).__name__}: {e}"]
+    properties = properties_line(job, repo, commit, checks_sha256) if has_properties else None
     mutation_ok = not mutation or bool(mutated and mutated[2] is not None and mutated[2] >= mutation["min_score"])
     verdict = "PASS" if passed and not protected and not setup_failed and holdouts_ok and mutation_ok else "FAIL"
     holdouts_line = None
@@ -498,6 +632,8 @@ def gate(job_id, merge):
     if proc.holdouts_on(CONFIG):
         summary.append("Holdouts: " + ("not run: the gate already failed" if holdout is None else "passed"
                        if holdout[0] == 0 else f"failed with exit {holdout[0]}"))
+    if properties:
+        summary += property_notes
     if mutation_line:
         summary.append(f"Mutation score, from {name}-mutation.log: {mutation_line.split(': ', 1)[1]}")
     summary += [
@@ -517,6 +653,7 @@ def gate(job_id, merge):
     (round_dir / f"{name}.md").write_text(
         f"GATE: {verdict}\n" + ("FLAKY: yes\n" if flaky else "") + f"COMMIT: {commit}\n"
         f"CHECKS_SHA256: {checks_sha256}\n" + (f"{holdouts_line}\n" if holdouts_line else "")
+        + (f"{properties}\n" if properties else "")
         + (f"{mutation_line}\n{lines_line}\n" if mutation_line else "") + "\n"
         "## Summary\n" + "\n".join(f"- {s}" for s in summary) + "\n\n"
         "## Protected paths\n"
