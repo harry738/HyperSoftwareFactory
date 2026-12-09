@@ -180,6 +180,7 @@
     padding: 2px 0; border: 1px dashed var(--connector); color: var(--muted);
   }
   .chip.gate { flex: 0 0 40px; }
+  .chip.evb { flex: 0 0 auto; padding: 1px 5px; }
   .chip.wait { animation: breathe 1.6s ease-in-out infinite; }
   .chip.PASS { border: 1px solid var(--verified); background: var(--verified); color: var(--mint); }
   .chip.CHANGES { border: 1px solid var(--peri); color: var(--peri); }
@@ -483,6 +484,8 @@ let query = ''
 const jobsDir = (p = current) => `${p.slug ? p.slug + '/' : ''}jobs/`
 const roundCache = new Map() // a finished round's directory -> its verdicts
 let openJobId = null
+let evid = {} // job id -> {status, problem}: scripts/factory-dashboard.py verifies, the page only shows it
+let evidSlug = null // the project whose bundles are in `evid`
 let openPath = null
 let openText = null
 
@@ -533,6 +536,14 @@ async function roundVerdicts(job, n, base, events = []) {
 function chip(label, v, waiting, title, extra = '') {
   const cls = ['PASS', 'CHANGES', 'FAIL'].includes(v) ? v : v === 'pending' ? (waiting ? 'wait' : '') : 'bad'
   return `<span class="chip ${extra} ${cls}" title="${esc(title)}: ${esc(v)}">${esc(label)}</span>`
+}
+
+// RM-091: the evidence bundle's state from <slug>/evidence.json; pass and fail take the gate chip's colours.
+const EVID = { pass: 'PASS', fail: 'FAIL', missing: 'pending' }
+const evidenceOf = (job) => evidSlug === current.slug ? evid[job.id] : null
+function evidenceChip(job) {
+  const e = evidenceOf(job)
+  return e && EVID[e.status] ? chip('evidence', EVID[e.status], false, 'evidence bundle', 'evb') : ''
 }
 
 function roundRow(job, n, v) {
@@ -586,6 +597,7 @@ function card(job, rounds, events = []) {
     risk ? `<span class="risk-${esc(risk)}">${esc(risk)}</span>` : '',
     `<span class="badge" data-badge="cost" title="${esc(API_EQUIVALENT)}">$${Number(job.cost_usd || 0).toFixed(2)}</span>`,
     inStage(job, events),
+    evidenceChip(job),
     `<span title="since the job started">${elapsed(job)}</span>`,
   ].join('')
   return `
@@ -702,6 +714,16 @@ async function poll() {
     jobsSlug = current.slug
     renderTabs(all)
     await render()
+    // after the render: verifying every bundle can take seconds. One slug, read once: a hashchange during the
+    // fetch must not file one project's badges under another. scripts/factory-dashboard.py only; a plain
+    // http.server has none, and then no job shows the badge.
+    const slug = current.slug
+    const got = slug ? await fetchText(`${slug}/evidence.json`).then(JSON.parse).catch(() => ({})) : {}
+    if (slug === current.slug && (evidSlug !== slug || JSON.stringify(got) !== JSON.stringify(evid))) {
+      evid = got
+      evidSlug = slug
+      await render()
+    }
     await loadRoadmap()
     if (openJobId) await refreshDrawer()
     status.className = 'status'
@@ -871,12 +893,14 @@ async function evidenceHtml(job, dir) {
   const holds = usage.filter((r) => r.class === 'quota')
   const quarantined = mcp.flatMap((e) => Array.isArray(e.quarantined) ? e.quarantined : [])
   const refused = approvals.filter((a) => !a.ok)
+  const bundle = evidenceOf(job) // computed by scripts/factory-dashboard.py, never here
   const rounds = []
   for (let n = 1; n <= job.round; n++) rounds.push(roundRow(job, n, await roundVerdicts(job, n, dir, events)))
   return `<div class="ev">
     <p class="note">Read-only: job.json, usage.jsonl and the jobs folder's events.jsonl.</p>
     <div class="facts">
       ${fact('PR', job.pr ? link(job.pr_url, `PR #${esc(job.pr)}`) : 'none yet')}
+      ${bundle ? fact('EVIDENCE', esc(bundle.status) + (bundle.status === 'fail' ? `<br>${esc(bundle.problem ?? '')}` : ''), bundle.status === 'fail') : ''}
       ${fact('POLICY', policies.length ? policies.map((p) => esc(p)).join('<br>') : 'none recorded', policies.length > 1)}
       ${fact('COST', `${money(usage.reduce((s, r) => s + Number(r.cost_usd || 0), 0))} API-equivalent`)}
       ${fact('ESTIMATED', estimated.length ? `${estimated.length} run${estimated.length > 1 ? 's' : ''}, ${money(estimated.reduce((s, r) => s + Number(r.cost_usd || 0), 0))}` : 'none', estimated.length)}
