@@ -295,6 +295,13 @@ def holdouts_on(config):
     return v is not None and v is not False  # identity, not ==: 0 == False would turn them off
 
 
+def property_ledger_on(config):
+    """RM-111: whether always_stop checks the job's property ledger. Like holdouts_on: any value but a missing key, null
+    or false turns it on, so a typo tightens. factory/bin/job asks this."""
+    v = config.get("property_ledger")
+    return v is not None and v is not False  # identity, not ==: 0 == False would turn it off
+
+
 def unattended_merge(config):
     """Whether an approved job may merge without a person: only when unattended_merge is the JSON boolean true and a
     merge block, if the project has one, sets mode "unattended" (a block without mode is supervised), and the run
