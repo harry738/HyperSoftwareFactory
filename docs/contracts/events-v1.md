@@ -22,6 +22,9 @@ A job moved stage or round (`factory/bin/job`, `log_event`).
 | `always_stop` | array/null | yes | reasons the job always stops for a person |
 | `gate` | string/null | yes | last gate result |
 | `reviews` | object/null | yes | verdict per reviewer |
+| `reviewed_head` | string/null | yes | head SHA the approval covers (`RM-003`); null when not approved or unreadable |
+| `review_commits` | object/null | yes | commit each reviewer's verdict was stamped on, per reviewer (`RM-003`) |
+| `why` | string/null | yes | reason for the move, such as the files changed since review |
 | `pr` | integer/null | yes | PR number |
 | `decision` | string/null | yes | first line of `decision.md` |
 | `stopped_in` | string/null | yes | stage a stopped job stopped in |

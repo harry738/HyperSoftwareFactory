@@ -57,6 +57,7 @@ def make_approved_job(mod, tmp, job_id="323-test"):
         "worktree": str(tmp),
         "intake": None,
         "gate": "PASS",
+        "reviewed_head": "abc123",  # RM-003: approve records the reviewed head (#364)
         "agents": {"reviewers": {"code": "haiku"}},
         "reviews": {"code": "PASS"},
         "always_stop": [],
