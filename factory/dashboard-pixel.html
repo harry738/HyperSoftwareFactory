@@ -712,11 +712,18 @@ async function poll() {
     const all = await Promise.all(projects.map((p) => p.installed ? loadJobs(jobsDir(p)) : []))
     jobs = all[projects.indexOf(current)]
     jobsSlug = current.slug
-    // scripts/factory-dashboard.py only; a plain http.server has none, and then no job shows the badge
-    evid = current.slug ? await fetchText(`${current.slug}/evidence.json`).then(JSON.parse).catch(() => ({})) : {}
-    evidSlug = current.slug
     renderTabs(all)
     await render()
+    // after the render: verifying every bundle can take seconds. One slug, read once: a hashchange during the
+    // fetch must not file one project's badges under another. scripts/factory-dashboard.py only; a plain
+    // http.server has none, and then no job shows the badge.
+    const slug = current.slug
+    const got = slug ? await fetchText(`${slug}/evidence.json`).then(JSON.parse).catch(() => ({})) : {}
+    if (slug === current.slug && (evidSlug !== slug || JSON.stringify(got) !== JSON.stringify(evid))) {
+      evid = got
+      evidSlug = slug
+      await render()
+    }
     await loadRoadmap()
     if (openJobId) await refreshDrawer()
     status.className = 'status'

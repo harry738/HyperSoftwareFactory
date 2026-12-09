@@ -110,7 +110,16 @@ def main():
     bad.write_text("{not json", encoding="utf-8")
     after = request("/gamma/evidence.json")[1]["002-tampered"]
     assert after["status"] == "fail" and "not valid JSON" in after["problem"], after
+    # A verifier that cannot run is a failure with its error, not missing, and is not cached.
+    fd.verified.clear()
+
+    def broken(home, b):
+        raise PermissionError("ssh-keygen cannot be started")
+    ev.verify = broken
+    after = request("/gamma/evidence.json")[1]["001-good"]
+    assert after["status"] == "fail" and "cannot verify the bundle" in after["problem"], after
     ev.verify = real
+    assert request("/gamma/evidence.json")[1]["001-good"] == {"status": "pass", "problem": None}
     server.shutdown()
 
     # The page script still parses (as scripts/test_dashboard_ac_chips.py checks it).

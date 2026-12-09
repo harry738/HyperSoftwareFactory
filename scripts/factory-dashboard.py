@@ -413,8 +413,14 @@ def settings(p):
 
 
 def bundle_check(path):
-    """(problem or None, the commit entry) of an evidence bundle, verified once per (path, mtime, size)."""
-    st = path.stat()  # before the read: a file replaced in between is verified again on the next request
+    """(problem or None, the commit entry) of an evidence bundle, verified once per (path, mtime, size); None when
+    there is no bundle. Only a missing file is missing: a verifier that cannot run is a failure, and not cached."""
+    try:
+        st = path.stat()  # before the read: a file replaced in between is verified again on the next request
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return (f"cannot verify the bundle: {e}", {})
     key = (st.st_mtime_ns, st.st_size)
     hit = verified.get(str(path))
     if hit and hit[0] == key:
@@ -424,7 +430,10 @@ def bundle_check(path):
     except (OSError, ValueError) as e:
         result = (f"the bundle is not valid JSON: {e}", {})
     else:
-        problem = evidence.verify(HOME, data)
+        try:
+            problem = evidence.verify(HOME, data)
+        except Exception as e:  # ssh-keygen that cannot start, mkstemp failing: retried on the next request
+            return (f"cannot verify the bundle: {e}", {})
         result = (problem, {} if problem else next((e for e in data["entries"] if e.get("kind") == "commit"), {}))
     verified[str(path)] = (key, result)
     return result
@@ -439,11 +448,11 @@ def evidence_status(p):
             job = json.loads(job_file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             job = {}
-        try:
-            problem, commit = bundle_check(job_file.parent / evidence.BUNDLE)
-        except OSError:  # no bundle yet
+        checked = bundle_check(job_file.parent / evidence.BUNDLE)
+        if checked is None:  # no bundle yet
             out[job_file.parent.name] = {"status": "missing", "problem": None}
             continue
+        problem, commit = checked
         current = (isinstance(job, dict) and commit.get("round") == job.get("round")
                    and isinstance(commit.get("commit"), str))  # fresh each time: a new round makes it missing
         out[job_file.parent.name] = ({"status": "fail", "problem": problem} if problem
