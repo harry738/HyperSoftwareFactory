@@ -405,12 +405,16 @@ def at(worktree, commit, path):
 
 def put_back(worktree, commit, paths):
     """Each path as it is at commit, or removed when commit lacks it. --no-overlay: a file under a covered folder that
-    commit lacks goes too; --literal-pathspecs: a path is never read as pathspec magic."""
+    commit lacks goes too; --literal-pathspecs: a path is never read as pathspec magic; rm -f: a path the revert staged
+    goes too. Returns None, or what git said when it failed (never die(): the caller turns it into a problem)."""
     for path in paths:
-        if at(worktree, commit, path):
-            git(worktree, "--literal-pathspecs", "checkout", "-q", "--no-overlay", commit, "--", path)
-        else:
-            git(worktree, "--literal-pathspecs", "rm", "-r", "-q", "--ignore-unmatch", "--", path)
+        args = (["checkout", "-q", "--no-overlay", commit] if at(worktree, commit, path)
+                else ["rm", "-r", "-q", "-f", "--ignore-unmatch"])
+        p = subprocess.run(["git", "--literal-pathspecs", *args, "--", path], cwd=worktree, capture_output=True,
+                           text=True)
+        if p.returncode:
+            return f"git {args[0]} {path} failed: {p.stderr.strip()}"
+    return None
 
 
 def run_property(worktree, env, check, commit, revert=None):
@@ -425,22 +429,26 @@ def run_property(worktree, env, check, commit, revert=None):
         with tempfile.TemporaryDirectory(prefix="factory-property-") as d:  # private to this run
             script = Path(d) / "property.sh"
             script.write_text(check + "\n", encoding="utf-8", newline="\n")
+            code, problem = None, None
             try:
                 if revert:
-                    put_back(worktree, revert[0], revert[1])
-                try:
-                    p = proc.run_command("checks", Path(worktree).name, [bash(), script.as_posix()], worktree, env,
-                                         values=NO_CACHE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                         start_new_session=not proc.WINDOWS)
-                except OSError:
-                    code = 127
-                else:
-                    code, _ = finish(p, "a property check")
+                    problem = put_back(worktree, revert[0], revert[1])
+                if not problem:
+                    try:
+                        p = proc.run_command("checks", Path(worktree).name, [bash(), script.as_posix()], worktree,
+                                             env, values=NO_CACHE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                             text=True, start_new_session=not proc.WINDOWS)
+                    except OSError:
+                        code = 127
+                    else:
+                        code, _ = finish(p, "a property check")
             finally:
                 if revert:
-                    put_back(worktree, commit, revert[1])
+                    problem = put_back(worktree, commit, revert[1]) or problem
         if left := left_behind(worktree, commit):
             return None, f"the working copy is not clean at {commit[:7]} after it ran{left}"
+        if problem:
+            return None, f"the revert could not be set up or undone: {problem}"
     return code, None
 
 
@@ -588,7 +596,9 @@ def gate(job_id, merge):
         else:
             try:
                 property_notes = run_properties(job_id, checkout, env, commit, checks_sha256)
-            except (OSError, ValueError) as e:
+            except Stopped:
+                raise
+            except Exception as e:  # noqa: BLE001 - advisory: a malformed property row never changes the verdict
                 property_notes = [f"Properties: not run: {type(e).__name__}: {e}"]
     properties = properties_line(job, repo, commit, checks_sha256) if has_properties else None
     mutation_ok = not mutation or bool(mutated and mutated[2] is not None and mutated[2] >= mutation["min_score"])

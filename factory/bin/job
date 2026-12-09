@@ -722,8 +722,13 @@ def property_entries(job, sha, checks):
     if not (d / ledger.FILE).exists():
         return []
     try:
-        entries = ledger.status(d, REPO if DOCKER else job["worktree"], sha, checks.get("CHECKS_SHA256"))
-    except (OSError, ValueError):
+        with open(d / ledger.LOCK, "a+") as lk:  # as ledger._append writes: no half-written row is read
+            proc.lock(lk)
+            lines = [l for l in (d / ledger.FILE).read_text(encoding="utf-8").splitlines() if l.strip()]
+            if len(ledger.rows(d)) != len(lines):  # ledger.rows skips a bad line; signed evidence must not
+                raise ValueError(f"unparsable line(s) in {ledger.FILE}")
+            entries = ledger.status(d, REPO if DOCKER else job["worktree"], sha, checks.get("CHECKS_SHA256"))
+    except Exception:  # noqa: BLE001 - fail closed: null, never a partial view
         entries = None
     return [{"kind": "properties", "commit": sha, "entries": entries}]
 

@@ -54,12 +54,15 @@ def git(cwd, *args):
     return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=env, check=True).stdout.strip()
 
 
-def make_repo(path, bare):
-    """origin/main with src/app.py at x = 1; the branch `job` sets x = 2 and adds tests/check.sh."""
+def make_repo(path, bare, deleted=None):
+    """origin/main with src/app.py at x = 1; the branch `job` sets x = 2 and adds tests/check.sh (and removes
+    `deleted`, a file at the merge-base, when given)."""
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
     subprocess.run(["git", "clone", "-q", str(bare), str(path)], check=True, capture_output=True)
     (path / "src").mkdir()
     (path / "src" / "app.py").write_text("x = 1\n", newline="\n")
+    if deleted:
+        (path / deleted).write_text("old\n", newline="\n")
     git(path, "add", "-A")
     git(path, "commit", "-q", "-m", "base")
     git(path, "push", "-q", "origin", "HEAD:main")
@@ -67,6 +70,8 @@ def make_repo(path, bare):
     (path / "src" / "app.py").write_text("x = 2\n", newline="\n")
     (path / "tests").mkdir()
     (path / CHECK).write_text("grep -q 'x = 2' src/app.py\n", newline="\n")
+    if deleted:
+        (path / deleted).unlink()
     git(path, "add", "-A")
     git(path, "commit", "-q", "-m", "change")
     return git(path, "merge-base", "origin/main", "HEAD")
@@ -167,6 +172,11 @@ def test_the_evidence_entry_comes_after_acceptance_and_proofs_and_before_usage()
         entry = seen[0][kinds.index("properties")]
         assert entry["commit"] == sha and [e["id"] for e in entry["entries"]] == ["AC-1"], entry
         assert entry["entries"] == ledger.status(d, repo, sha, "abc")
+        with open(d / ledger.FILE, "a", encoding="utf-8") as f:
+            f.write("not json\n")
+        seen.clear()  # an unparsable line: null, never the partial view ledger.status would give
+        job_mod.write_evidence(job)
+        assert [e for e in seen[0] if e["kind"] == "properties"][0]["entries"] is None
         (d / ledger.FILE).unlink()
         (d / ledger.FILE).mkdir()  # unreadable: entries null, the bundle still written
         seen.clear()
@@ -183,7 +193,7 @@ def test_the_evidence_entry_comes_after_acceptance_and_proofs_and_before_usage()
 # ---- gate: local head runs, revert proof, PROPERTIES line -------------------------------------------------------
 
 
-def gate_case(name, props, runner=None, dirty=False, checks="exit 0\n", spec=SPEC, hook=None):
+def gate_case(name, props, runner=None, dirty=False, checks="exit 0\n", spec=SPEC, hook=None, deleted=None):
     """Run the gate on the job branch with `props` added at the merge-base. (exit code, checks.md, job dir, repo)."""
     tmp = TMP / "gate" / name
     home = tmp / "home"
@@ -193,7 +203,7 @@ def gate_case(name, props, runner=None, dirty=False, checks="exit 0\n", spec=SPE
     (d / "round-1").mkdir(parents=True)
     conf.mkdir(parents=True)
     repo = work / "repo" if runner == "docker" else tmp / "clone"
-    base = make_repo(repo, tmp / "origin.git")
+    base = make_repo(repo, tmp / "origin.git", deleted)
     (conf / "config.json").write_text(json.dumps({"base_branch": "main", "protected_paths": ["AGENTS.md"]}))
     (conf / "checks.sh").write_text(checks, newline="\n")
     if runner:
@@ -249,6 +259,26 @@ def test_an_absent_code_path_records_an_invalid_fail_and_no_revert_run():
     code, md, d, _, _ = gate_case("absent", [absent])
     assert code == 0 and results(d) == [("AC-1", "invalid", "fail")], results(d)
     assert "src/gone.py" in md and "PROPERTIES: 1 unproven (AC-1), 1 missing (AC-2)" in md, md
+
+
+def test_a_covered_file_the_job_deleted_is_revert_proven_and_put_back():
+    gone = {**PROVEN, "check": "test ! -e src/old.py", "covers": ["src/old.py", CHECK]}
+    code, md, d, repo, _ = gate_case("deleted", [gone], deleted="src/old.py")
+    assert code == 0 and md.startswith("GATE: PASS"), md
+    assert results(d) == [("AC-1", "revert", "fail"), ("AC-1", "head", "pass")], results(d)
+    assert git(repo, "status", "--porcelain") == "", "the revert was undone"
+
+
+def test_a_malformed_property_row_leaves_the_verdict_alone():
+    code, md, d, _, _ = gate_case("malformed", [PROVEN])
+    row = {k: v for k, v in property_rows(d)[0].items() if k != "tests"}
+    with open(d / ledger.FILE, "a", encoding="utf-8") as f:
+        f.write(json.dumps({**row, "id": "AC-2", "ac": "AC-2"}) + "\n")
+    env = {**os.environ, "FACTORY_HOME": str(d.parents[3]), "FACTORY_PROJECT": "demo"}
+    env.pop("FACTORY_RUNNER", None)
+    res = subprocess.run([sys.executable, str(BIN / "gate"), "j1"], env=env, capture_output=True, text=True)
+    md = (d / "round-1" / "checks.md").read_text()
+    assert res.returncode == 0 and md.startswith("GATE: PASS") and "Properties: not run: KeyError" in md, md
 
 
 def test_a_failing_property_leaves_the_verdict_alone():
