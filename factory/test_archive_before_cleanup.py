@@ -180,6 +180,44 @@ def test_a_reject_records_the_stage_it_leaves_in_the_manifest():
     assert not wt.exists() and not has_branch(REPO, rec["branch"]), "after the archive, the reject deletes as before"
 
 
+
+def test_a_delete_cut_short_is_finished_by_the_next_sweep():
+    rec, wt, d = make_job("009-resume", "merged", pr=14)
+    (wt / "notes.txt").write_text("research\n")
+    real_remove = cleanup.proc.remove_tree
+    cut_short = lambda p: ((Path(p) / ".git").unlink(), (Path(p) / "README.md").unlink())
+    cleanup.proc.remove_tree = lambda p: cut_short(p) if Path(p) == wt else real_remove(p)
+    try:  # the first delete stops part-way: .git and one file gone, the rest still there
+        assert "009-resume" not in cleanup.sweep(JOBS, AREA, REPO)
+    finally:
+        cleanup.proc.remove_tree = real_remove
+    assert (d / "archive" / "untracked" / "notes.txt").exists() and (wt / "notes.txt").exists()
+    assert cleanup.sweep(JOBS, AREA, REPO) == ["009-resume"], rows(rec["id"])
+    assert not wt.exists() and not has_branch(REPO, rec["branch"])
+    assert not [r for r in rows(rec["id"]) if r["result"] == "refused"], rows(rec["id"])
+
+
+def test_an_empty_git_dir_inside_an_outer_repo_is_refused_and_kept():
+    outer = TMP / "outer"
+    subprocess.run(["git", "init", "-q", str(outer)], check=True)
+    (outer / ".gitignore").write_text("worktrees/\n")
+    git(outer, "add", ".gitignore")
+    git(outer, "commit", "-q", "-m", "outer")
+    area, jobs = outer / "worktrees", outer / "jobs"
+    wt = area / "010-emptygit"
+    (wt / ".git").mkdir(parents=True)
+    (wt / "work.txt").write_text("unsaved\n")
+    d = jobs / "010-emptygit"
+    d.mkdir(parents=True)
+    rec = {"id": "010-emptygit", "issue": 42, "pr": 15, "branch": "factory/010-emptygit", "worktree": wt.as_posix(),
+           "stage": "merged"}
+    (d / "job.json").write_text(json.dumps(rec))
+    assert cleanup.sweep(jobs, area, None) == []
+    assert (wt / "work.txt").exists(), "the copy and its file are kept"
+    r = [json.loads(x) for x in (jobs / "events.jsonl").read_text().splitlines()]
+    assert len(r) == 1 and r[0]["result"] == "refused" and "not a git checkout" in r[0]["why"], r
+
+
 if __name__ == "__main__":
     try:
         for name, fn in list(globals().items()):

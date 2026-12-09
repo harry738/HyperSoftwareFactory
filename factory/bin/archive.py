@@ -76,6 +76,11 @@ def archive_unmerged(job_dir, repo, worktree, branch, base=None):
     head_sha = head_res.stdout.decode("utf-8", errors="replace").strip() if head_res.returncode == 0 else ""
     if wt_git and not head_sha:
         raise RuntimeError(f"git rev-parse HEAD failed in {wt}: {head_res.stderr.decode('utf-8', errors='replace').strip()}")
+    if wt_git:  # an empty or broken .git sends git up to a parent repo: the copy must be its own top level
+        top = _git(wt, "rev-parse", "--show-toplevel")
+        real = lambda p: os.path.normcase(os.path.realpath(p))
+        if top.returncode != 0 or real(top.stdout.decode("utf-8", errors="replace").strip()) != real(wt):
+            raise RuntimeError(f"{wt} is not a git checkout")
 
     base_ref = _resolve_base(cwd, base)
     unmerged = 0

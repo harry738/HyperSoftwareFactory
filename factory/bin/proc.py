@@ -388,7 +388,7 @@ LOGIN_ROUTE = {
 # never copied into a stage's inputs; holdouts.sh and its holdouts/ logs (RM-070) so no builder or reviewer ever
 # sees the holdout checks or their output
 ENGINE_RECORDS = {"job.json", "usage.jsonl", "isolation.md", "evidence-bundle.json", "holdouts.sh", "holdouts"}
-ENGINE_RECORDS |= {"archive", "archive.lock"}  # RM-109: a job's archive of unmerged work never reaches a stage
+ENGINE_RECORDS |= {"archive", "archive.lock", "archive.swept"}  # RM-109: a job's archive of unmerged work never reaches a stage
 OUTPUT_LIMIT = 1_000_000  # bytes: a larger file in a stage's output folder is not copied in
 
 

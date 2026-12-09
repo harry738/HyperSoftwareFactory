@@ -20,6 +20,7 @@ from pathlib import Path
 import archive
 import proc
 
+SWEPT = "archive.swept"  # in jobs/<job>/: the copy was archived and its delete began
 DOCKER_REFUSAL = "docker archive not built"  # ponytail: slice 4 of RM-109 archives a docker clone; until then, refuse
 
 
@@ -135,8 +136,13 @@ def sweep(jobs, area, repo=None):
             if why:
                 _event(jobs, job, "refused", path, why)
                 continue
-            if not _archived(jobs, job, f.parent, path, repo):
+            swept = f.parent / SWEPT
+            # a delete cut short (a held file, or the run ending) can leave the copy without its .git: the marker,
+            # written only after a good archive, lets this sweep finish that delete instead of refusing it forever
+            resume = swept.is_file() and not _link(swept) and not (path / ".git").exists()
+            if not resume and not _archived(jobs, job, f.parent, path, repo):
                 continue
+            swept.write_text(str(path), encoding="utf-8")
             proc.remove_tree(path)
             if path.exists():
                 _event(jobs, job, "failed", path, "the folder is still there (a file may be held open)")
