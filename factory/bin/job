@@ -58,6 +58,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -670,6 +671,7 @@ def write_evidence(job):
             acceptance.evidence_entry(*(p.read_text() if p.exists() else None
                                         for p in (d / "spec.md", rd / "review-code.md"))),
             *proofs,
+            *property_entries(job, sha, checks),
             *({"kind": "usage", "row": r} for r in usage),
             *policy_entries([i for i in ids if i]),
         ]
@@ -677,6 +679,53 @@ def write_evidence(job):
     except (Refused, OSError, ValueError) as e:
         print(f"{job['id']}: could not write the evidence bundle: {e}", file=sys.stderr)
         return None, str(e)
+
+
+PROPERTY_KEYS = ("id", "ac", "check", "covers", "tests")
+
+
+def spec_properties(job):
+    """RM-111: property rows from spec.md's `## Properties` json block (read as dag.parse reads `## Children`), at the
+    merge-base. A row is added for an id with no row yet, or whose check or covers the spec changed. A block that is
+    not valid JSON, lacks a key, has an empty tests list, or that ledger.add refuses refuses the move and writes no row:
+    every entry is added to a scratch ledger first."""
+    d = job_dir(job["id"])
+    m = re.search(r"^## Properties\s*\n+```json\s*\n(.*?)\n```", (d / "spec.md").read_text(), re.M | re.S)
+    if not m:
+        return
+    repo, base = REPO if DOCKER else Path(job["worktree"]), git(job, "merge-base", f"origin/{BASE}", head(job)).stdout.strip()
+    try:
+        items = json.loads(m.group(1))
+        if not isinstance(items, list) or not all(isinstance(p, dict) for p in items):
+            raise ValueError("give it as a list of objects")
+        for p in items:
+            if missing := [k for k in PROPERTY_KEYS if k not in p]:
+                raise ValueError(f"{p.get('id')!r} has no {', '.join(missing)}")
+            if not p["tests"]:
+                raise ValueError(f"{p['id']!r} has an empty tests list")
+        latest = {r["id"]: r for r in ledger.rows(d) if r["type"] == "property"}
+        new = [p for p in items if p["id"] not in latest or p["check"] != latest[p["id"]].get("check")
+               or ledger.check_paths(repo, p["covers"]) != latest[p["id"]].get("covers")]
+        with tempfile.TemporaryDirectory(prefix="factory-properties-") as scratch:
+            for p in new:
+                ledger.add(scratch, repo, base, p["id"], p["check"], p["covers"], p["tests"], ac=p["ac"])
+    except (ValueError, TypeError, AttributeError) as e:  # JSONDecodeError is a ValueError
+        require(False, f"spec.md's ## Properties block is refused, so no property row was written: {e}")
+    for p in new:
+        ledger.add(d, repo, base, p["id"], p["check"], p["covers"], p["tests"], ac=p["ac"])
+
+
+def property_entries(job, sha, checks):
+    """RM-111: the bundle's properties entry, the ledger's status view at the head commit, when the job has a ledger.
+    entries is None when the ledger cannot be read; the bundle is still written."""
+    d = job_dir(job["id"])
+    if not (d / ledger.FILE).exists():
+        return []
+    try:
+        entries = ledger.status(d, REPO if DOCKER else job["worktree"], sha, checks.get("CHECKS_SHA256"))
+    except (OSError, ValueError):
+        entries = None
+    return [{"kind": "properties", "commit": sha, "entries": entries}]
 
 
 def proof_entries(job, checks):
@@ -988,6 +1037,7 @@ def advance(job, stage):
         require((d / "spec.md").exists(), "spec.md doesn't exist")
         require(not first_line(d / "spec.md").startswith("STATUS:"),
                 f"spec.md starts with {first_line(d / 'spec.md')!r}: the spec writer stopped, so go to a person")
+        spec_properties(job)
         next_round(job)
 
     elif old == "build" and stage == "gate":
