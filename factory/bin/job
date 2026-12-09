@@ -89,7 +89,7 @@ TRANSITIONS = {
     "gate": {"review", "build", "needs-human"},
     "review": {"approve", "build", "needs-human"},
     "approve": {"merging", "needs-human"},
-    "merging": {"needs-human"},
+    "merging": {"needs-human", "review"},  # RM-003: review, when the head moved past the reviewed one
     "needs-human": {"build", "rejected"},
     "council": {"needs-human"},  # the Dev council's slot; build plan F1 adds its merge and rewrite moves
 }
@@ -172,6 +172,7 @@ def load(job_id):
 
 def save(job):
     ci_class = job.pop("ci_class", None)  # why CI failed, logged on the stage change it caused and not kept
+    why = job.pop("why", None)  # RM-003: why the job went back to review, logged the same way
     stamp(job)
     path = job_dir(job["id"]) / "job.json"
     before = json.loads(path.read_text()) if path.exists() else {}
@@ -179,7 +180,7 @@ def save(job):
     tmp.write_text(json.dumps(job, indent=2) + "\n")
     tmp.replace(path)
     if (before.get("stage"), before.get("round")) != (job["stage"], job["round"]):
-        log_event(job, before.get("stage"), ci_class)
+        log_event(job, before.get("stage"), ci_class, why)
 
 
 def stamp(job):
@@ -206,14 +207,15 @@ def current_policy():
     return _policy
 
 
-def log_event(job, old, ci_class=None):
+def log_event(job, old, ci_class=None, why=None):
     """One row per stage change, appended and never rewritten: what the weekly report reads."""
     start = datetime.fromisoformat(job["started"].replace("Z", "+00:00")) if job.get("started") else None
     row = {"at": now(), "job": job["id"], "issue": job.get("issue"), "from": old, "to": job["stage"],
            "round": job["round"], "cost_usd": job.get("cost_usd"),
            "minutes": int((datetime.now(timezone.utc) - start).total_seconds() // 60) if start else None,
            "risk": job.get("risk") or (job.get("intake") or {}).get("risk"), "always_stop": job.get("always_stop"),
-           "gate": job.get("gate"), "reviews": job.get("reviews"),
+           "gate": job.get("gate"), "reviews": job.get("reviews"), "reviewed_head": job.get("reviewed_head"),
+           "review_commits": job.get("review_commits"), "why": why,
            "pr": job.get("pr"), "decision": first_line(job_dir(job["id"]) / "decision.md"),
            "stopped_in": job.get("stopped_in"), "ci_class": ci_class,
            "policy_id": current_policy(), "hsf": proc.hsf()}  # matches the central and project config snapshot this process decided with
@@ -506,7 +508,7 @@ def sync(job):
         gate = header(rd / "checks.md").get("GATE") if (rd / "checks.md").exists() else None
         job["gate"] = gate
         if job["agents"] and job["stage"] in {"review", "approve", "merging", "merged", "needs-human"}:
-            job["reviews"] = {}
+            job["reviews"], job["review_commits"] = {}, {}
             for r in reviewers(job):
                 line = first_line(rd / f"review-{r}.md")
                 m = re.fullmatch(r"VERDICT:\s*(PASS|CHANGES|BLOCKED)", line or "")
@@ -516,6 +518,8 @@ def sync(job):
                 if r == "code" and verdict == "PASS" and ac_problems(d, rd / "review-code.md"):
                     verdict = "CHANGES"  # RM-079: a FAIL or a missing AC verdict never approves
                 job["reviews"][r] = verdict
+                # RM-003: the commit `run` stamped the verdict with; none for an in-session review
+                job["review_commits"][r] = header(rd / f"review-{r}.md").get("COMMIT") if line is not None else None
     job["cost_usd"] = cost_usd(job)
     return job
 
@@ -831,6 +835,31 @@ def merged_faithfully(reviewed, base, got):
             and tree.stdout.split()[:1] == [run(["git", "rev-parse", f"{got}^{{tree}}"]).stdout.strip()])
 
 
+def reviewed_commit(job):
+    """RM-003: the head the reviews passed, recorded at review -> approve; for a job approved before that, the commit
+    its review files are stamped with, when they all agree."""
+    if job.get("reviewed_head"):
+        return job["reviewed_head"]
+    stamps = {(job.get("review_commits") or {}).get(r) for r in reviewers(job)}
+    return stamps.pop() if len(stamps) == 1 else None
+
+
+def unreviewed_files(job, sha):
+    """RM-003: the files commit `sha` changes beyond what the reviews passed. Its tree is compared with the reviewed head
+    merged with origin/<base> (git merge-tree, as merged_faithfully does), so a clean base merge changes nothing and a
+    resolved conflict does. changelog.d/ fragments don't count. Fails closed: no reviewed head or no tree is a change."""
+    reviewed = reviewed_commit(job)
+    if reviewed == sha:
+        return []
+    if not reviewed:
+        return ["(no reviewed head recorded)"]
+    tree = git(job, "merge-tree", "--write-tree", reviewed, f"origin/{BASE}", check=False)  # exit 1: conflicts, still a tree
+    if tree.returncode not in (0, 1) or not tree.stdout.split():
+        return [f"(git merge-tree of {reviewed} and origin/{BASE} failed)"]
+    out = git(job, "diff", "-z", "--no-renames", "--name-only", tree.stdout.split()[0], sha).stdout
+    return [n for n in out.split("\0") if n and not n.startswith("changelog.d/")]
+
+
 def pr_state(job):
     return gh_json("pr", "view", str(job["pr"]), "--json", "state")["state"]
 
@@ -866,6 +895,22 @@ def next_round(job):
     round_dir(job).mkdir(exist_ok=True)
     job["gate"] = None
     job["reviews"] = {}
+
+
+def route_reviewers(job):
+    """The risk tier comes from the changed paths; intake may have raised it, and cannot lower it."""
+    rated = (job.get("intake") or {}).get("risk")
+    rated = rated if rated in RISKS else "medium"
+    job["risk"] = max(rated, risk_floor(changed_files(job)), key=RISKS.index)
+    if job["risk"] != rated:
+        job["agents"]["reviewers"].update(CONFIG["routing"][job["risk"]])
+        print(f"{job['id']}: intake rated this {rated}; its changed paths make it {job['risk']}")
+    touched = sensitive_changes(job)
+    if touched:  # risk by path, whatever intake rated it
+        job["agents"]["reviewers"].update(CONFIG["sensitive_reviewers"])
+        print(f"{job['id']}: sensitive paths changed ({', '.join(touched)}): reviewers "
+              + ", ".join(f"{k} {v}" for k, v in job["agents"]["reviewers"].items()))
+    job["reviews"] = {r: "pending" for r in reviewers(job)}
 
 
 def advance(job, stage):
@@ -973,19 +1018,7 @@ def advance(job, stage):
                 "checks.md was written for another commit; run the gate again")
         if stage == "review":
             require(h.get("GATE") == "PASS", "the gate didn't pass")
-            # The risk tier comes from the changed paths; intake may have raised it, and cannot lower it.
-            rated = (job.get("intake") or {}).get("risk")
-            rated = rated if rated in RISKS else "medium"
-            job["risk"] = max(rated, risk_floor(changed_files(job)), key=RISKS.index)
-            if job["risk"] != rated:
-                job["agents"]["reviewers"].update(CONFIG["routing"][job["risk"]])
-                print(f"{job['id']}: intake rated this {rated}; its changed paths make it {job['risk']}")
-            touched = sensitive_changes(job)
-            if touched:  # risk by path, whatever intake rated it
-                job["agents"]["reviewers"].update(CONFIG["sensitive_reviewers"])
-                print(f"{job['id']}: sensitive paths changed ({', '.join(touched)}): reviewers "
-                      + ", ".join(f"{k} {v}" for k, v in job["agents"]["reviewers"].items()))
-            job["reviews"] = {r: "pending" for r in reviewers(job)}
+            route_reviewers(job)
         else:
             require(h.get("GATE") == "FAIL", "the gate passed")
             last = job["round"] >= job["round_limit"]
@@ -1008,6 +1041,7 @@ def advance(job, stage):
                 for r in blocked))
         elif stage == "approve":
             require(not changes, f"reviews want CHANGES: {', '.join(changes)}")
+            job["reviewed_head"] = git(job, "rev-parse", head(job)).stdout.strip()  # RM-003: what the reviews passed
             job["always_stop"] = always_stop(job)
             if job["always_stop"]:
                 print(f"{job['id']}: always-stop: {'; '.join(job['always_stop'])}")
@@ -1023,6 +1057,16 @@ def advance(job, stage):
         post_evidence(job)
         if stage == "build":
             next_round(job)
+
+    elif old == "merging" and stage == "review":  # RM-003: the head moved past the reviewed one
+        require(job.get("why"), "say why the job goes back to review")
+        gated, sha = round_dir(job) / "merge-checks.md", git(job, "rev-parse", head(job)).stdout.strip()
+        h = header(gated) if gated.exists() else {}
+        require(h.get("GATE") == "PASS" and h.get("COMMIT") == sha, "the merge gate has not passed the branch head")
+        next_round(job)
+        shutil.copyfile(gated, round_dir(job) / "checks.md")  # the merge gate passed this commit: the new round's gate
+        job["gate"], job["reviewed_head"] = "PASS", None
+        route_reviewers(job)
 
     elif old == "approve":
         line = first_line(d / "decision.md")
@@ -1382,6 +1426,13 @@ def merge_alone(job):
         if not gated or gated != tip:
             return fail(f"The merge gate passed commit {gated or '(none recorded)'}, but the branch head is {tip}, "
                         "so nothing was merged.")
+        changed = unreviewed_files(job, gated)
+        if changed:  # RM-003: a commit after the reviews passed, beyond a base merge and changelog fragments
+            job["why"] = (f"The branch head {gated} is not the reviewed head {reviewed_commit(job) or '(none)'} merged "
+                          f"with {BASE}: it also changes {', '.join(changed[:10])}{' and more' if changed[10:] else ''}, "
+                          "so it goes back to review and nothing was merged.")
+            print(f"{job['id']}: back to review: {job['why']}")
+            return save(advance(job, "review"))
         try:
             git(job, "push", "origin", job["branch"])
             if gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
