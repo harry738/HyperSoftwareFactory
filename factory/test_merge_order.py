@@ -199,6 +199,15 @@ def test_retargeted_pr_goes_to_needs_human_without_a_gate_run():
     assert asked.count("state,baseRefName,mergeable,headRefOid") == 1, asked
 
 
+def test_retargeted_conflicting_pr_starts_no_merge_main_round():
+    merge_case("release", ["MERGEABLE"])
+    gh_state(views={"10": {"base": "release", "mergeable": ["CONFLICTING"]}})
+    res = run("job", "merge-main", "j1")
+    saved = json.loads((JOBS / "j1" / "job.json").read_text())
+    assert res.stdout.strip() == "j1: nothing" and saved["stage"] == "needs-human", res.stdout + res.stderr
+    assert not list((JOBS / "j1").glob("feedback-*.md")), "a builder round was started against another base"
+
+
 def test_conflicting_pr_goes_to_needs_human_without_a_gate_run():
     res, saved, decision, asked = merge_case("main", ["CONFLICTING"])
     assert saved["stage"] == "needs-human", res.stdout + res.stderr

@@ -2164,9 +2164,9 @@ def cmd_merge_main(job, tries=3, pause=5):
     # A job a limit or a safety check stopped (`stopped_in`) is left for a person to look at.
     if job["stage"] not in {"review", "needs-human"} or not job["pr"] or job.get("stopped_in"):
         return print(f"{job['id']}: nothing")
-    pr = pr_view(job, "state,mergeable,headRefOid", tries, pause)
+    pr = pr_view(job, "state,mergeable,headRefOid,baseRefName", tries, pause)
     head = pr.get("headRefOid")
-    if (pr.get("state") != "OPEN" or pr.get("mergeable") != "CONFLICTING"
+    if (pr.get("state") != "OPEN" or pr.get("mergeable") != "CONFLICTING" or pr.get("baseRefName") != BASE
             or job.get("conflict_sha") == head or job["round"] >= job["round_limit"]):
         return print(f"{job['id']}: nothing")
     git(job, "fetch", "origin", BASE)  # the builder merges origin/<base> and has no token to fetch it with
