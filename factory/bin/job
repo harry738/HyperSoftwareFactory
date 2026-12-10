@@ -1498,7 +1498,7 @@ def cmd_queue(only=None):
     # Jobs already in a running stage hold a slot whether or not an agent is on them.
     busy = [j["id"] for j in running(jobs.values())]
     slots = CONCURRENCY - len(busy)
-    rows = list(running_rows)
+    rows = merge_order(running_rows, jobs)
     candidates = replied_rows + new_rows
     if only is not None:
         candidates = [r for r in candidates if r[1] == only] + [r for r in candidates if r[1] != only]
@@ -1513,6 +1513,28 @@ def cmd_queue(only=None):
             rows.append(("hold",) + row[1:4] + (why,))
     for row in rows + other_rows:
         print("\t".join(str(c) for c in row))
+
+
+def merge_order(rows, jobs):
+    """RM-009: running rows with merging jobs first, by (the pr.rules rule their PR first matched, PR number) from
+    factory/bin/policy's policy-order.json; merging jobs whose PR matched no rule or is not listed next; the rest after,
+    in issue order. Without a readable policy-order.json, the rows as they are."""
+    try:
+        order = json.loads((JOBS / "policy-order.json").read_text())
+    except (OSError, ValueError):
+        return list(rows)
+    if not isinstance(order, dict):
+        return list(rows)
+
+    def key(row):
+        if row[3] != "merging":
+            return (1,)
+        pr = jobs[row[1]].get("pr")
+        rule = order.get(str(pr))
+        if type(rule) is not int:  # null, missing, or not a rule number: after the matched ones
+            return (0, 1)
+        return (0, 0, rule, pr)
+    return sorted(rows, key=key)  # stable: equal keys keep issue order
 
 
 MERGE_CYCLES = 3  # ponytail: a base that moves during every CI wait goes to a person after 3 sync, gate and CI cycles
@@ -1565,6 +1587,13 @@ def merge_alone(job):
         return
 
     for cycle in range(1, MERGE_CYCLES + 1):
+        # RM-009: GitHub's view first, so a re-targeted or conflicting PR stops before a sync and a gate run
+        pr = pr_view(job, "state,baseRefName,mergeable,headRefOid")
+        if pr.get("baseRefName") != BASE:
+            return fail(f"PR #{job['pr']} targets {pr.get('baseRefName') or '(unknown)'}, not the base branch {BASE}, "
+                        "so nothing was merged.")
+        if pr.get("mergeable") == "CONFLICTING":  # still UNKNOWN after the retries: the local merge decides
+            return fail(f"The branch conflicts with {BASE}:\n\n```\nGitHub says PR #{job['pr']} is CONFLICTING\n```")
         git(job, "fetch", "origin", BASE)
         if DOCKER:  # merged in the job's clone, taken back like any other commit, and checked against the engine's
             reviewed = git(job, "rev-parse", head(job)).stdout.strip()
@@ -2174,6 +2203,15 @@ def cmd_policy_round(job, why):
                  who="the PR policy", keep_budget=True)
 
 
+def pr_view(job, fields, tries=3, pause=5):
+    """The PR's `fields` from GitHub, asked up to `tries` times while `mergeable` is UNKNOWN."""
+    for attempt in range(tries):
+        pr = gh_json("pr", "view", str(job["pr"]), "--json", fields)
+        if pr.get("mergeable") != "UNKNOWN" or attempt == tries - 1:  # GitHub works it out after the base moves
+            return pr
+        time.sleep(pause)
+
+
 def cmd_merge_main(job, tries=3, pause=5):
     """E5.4 and E5.5: a PR that conflicts with the base goes back to the builder to merge it, whether the
     job waits for a person or its reviews are still running. Once per pushed commit, inside the round
@@ -2181,14 +2219,9 @@ def cmd_merge_main(job, tries=3, pause=5):
     # A job a limit or a safety check stopped (`stopped_in`) is left for a person to look at.
     if job["stage"] not in {"review", "needs-human"} or not job["pr"] or job.get("stopped_in"):
         return print(f"{job['id']}: nothing")
-    for attempt in range(tries):
-        pr = gh_json("pr", "view", str(job["pr"]), "--json", "state,mergeable,headRefOid")
-        if pr.get("mergeable") != "UNKNOWN":  # GitHub works it out in the background after the base moves
-            break
-        if attempt < tries - 1:
-            time.sleep(pause)
+    pr = pr_view(job, "state,mergeable,headRefOid,baseRefName", tries, pause)
     head = pr.get("headRefOid")
-    if (pr.get("state") != "OPEN" or pr.get("mergeable") != "CONFLICTING"
+    if (pr.get("state") != "OPEN" or pr.get("mergeable") != "CONFLICTING" or pr.get("baseRefName") != BASE
             or job.get("conflict_sha") == head or job["round"] >= job["round_limit"]):
         return print(f"{job['id']}: nothing")
     git(job, "fetch", "origin", BASE)  # the builder merges origin/<base> and has no token to fetch it with

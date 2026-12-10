@@ -139,6 +139,7 @@ elif a[:2] == ["pr", "create"]:
 elif a[:2] == ["pr", "view"]:
     p = pr()
     out({"isDraft": p["isDraft"], "state": p["state"], "comments": p["comments"], "reviews": p.get("reviews", []),
+         "baseRefName": p.get("baseRefName", "main"),
          "mergeable": os.environ.get("FAKE_MERGEABLE") or p.get("mergeable", "MERGEABLE"),
          "headRefOid": None if os.environ.get("FAKE_NO_HEAD_SHA") else p.get("headRefOid", "sha0")})
 elif a[:2] == ["pr", "checks"]:

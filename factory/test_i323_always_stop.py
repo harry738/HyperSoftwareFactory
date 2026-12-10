@@ -137,7 +137,7 @@ def test_merge_alone_keeps_post_ci_always_stop_recheck():
 
         mod.git = fake_git
         mod.gh = lambda *args, **kwargs: ""
-        mod.gh_json = lambda *args, **kwargs: {"isDraft": False}
+        mod.gh_json = lambda *args, **kwargs: {"isDraft": False, "baseRefName": "main", "mergeable": "MERGEABLE"}
 
         mod.merge_alone(j)
 

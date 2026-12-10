@@ -113,7 +113,7 @@ def merge(mod, j):
     mod.file_flake_issue = lambda: None
     mod.wait_for_ci = lambda job: None
     mod.gh = lambda *a, **kw: ""
-    mod.gh_json = lambda *a, **kw: {"isDraft": False}
+    mod.gh_json = lambda *a, **kw: {"isDraft": False, "baseRefName": "main", "mergeable": "MERGEABLE"}
     mod.pr_state = lambda job: "MERGED" if merged else "OPEN"
     mod.merge_when_allowed = lambda job, sha: merged.append(sha)
     mod.remove_worktree = lambda job, keep_copy=False: None
