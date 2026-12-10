@@ -1301,7 +1301,8 @@ def record_disposition(job, given, archived, reason):
             f"({head or 'none: nothing was archived'}), not {sha}")
     job["disposition"] = {"kind": kind, "sha": full, "by": by}
     append_event({"type": "disposition", "at": now(), "job": job["id"], "issue": job.get("issue"),
-                  "pr": job.get("pr"), "disposition": kind, "sha": full, "by": by, "why": reason[:500],
+                  "pr": job.get("pr"), "disposition": kind, "sha": full, "by": by,
+                  "why": reason.split("\n\n", 1)[-1][:500],  # the operator's words, without the "By @" line
                   "policy_id": current_policy(), "hsf": proc.hsf()})
     save(job)
 
