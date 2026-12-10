@@ -361,10 +361,12 @@ def test_an_unattended_merge_merges_in_the_clone_and_pushes_from_the_engine_clon
     t.test_an_unattended_merge_pins_the_commit_the_gate_passed()
     j = t.job_for_issue(20)
     assert bundled(j) == t.gated_commit(j), "the gated and merged commit came from the clone"
-    # #371 AC6: a docker-mode sweep refuses until the docker archive exists; #393 (RM-109 slice 4) restores deletion here.
-    assert ref(j["branch"]) and Path(j["worktree"]).exists(), "a merged docker job's branch and clone are kept"
+    # RM-109 slice 4: the sweep archives the clone through the archive run, then deletes the clone and the branch
+    assert not ref(j["branch"]) and not Path(j["worktree"]).exists(), "a merged docker job's branch and clone go"
+    assert (t.JOBS / j["id"] / "archive" / "manifest.json").is_file()
+    assert not ref(f"refs/hsf-archive/{j['id']}"), "the temporary ref is deleted"
     refused = [e for e in t.events(20) if e.get("type") == "cleanup" and e.get("result") == "refused"]
-    assert refused and all("archive failed: docker archive not built" in e["why"] for e in refused), t.events(20)
+    assert not refused, refused
     checks = (t.CONF / "checks.sh").read_text()
     (t.CONF / "checks.sh").write_text('#!/usr/bin/env bash\necho "ran in $PWD: $(ls | tr \'\\n\' \' \')"\n'
                                       'test -f feature.txt\n', newline="\n")

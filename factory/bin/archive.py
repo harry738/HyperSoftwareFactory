@@ -2,12 +2,16 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import time
 from pathlib import Path
 
+import proc
+
+ARCHIVE_TIMEOUT = 600  # seconds: an agent-written fsmonitor or diff driver runs in the archive run and may hang it
 
 def _link(p):
     return os.path.islink(p) or getattr(os.path, "isjunction", lambda _: False)(p)
@@ -44,10 +48,11 @@ def _safe_untracked_src(wt, rel):
     return cur
 
 
-def archive_unmerged(job_dir, repo, worktree, branch, base=None):
+def archive_unmerged(job_dir, repo, worktree, branch, base=None, docker=False):
     """Atomically archive unmerged commits, dirty binary/text diffs, and untracked files under `<job_dir>/archive/`
     before cleanup. Returns the archive Path when anything was archived, or None when already clean and merged.
-    Fails closed (raises ValueError/RuntimeError) on symlinked paths or any git/copy failure."""
+    Fails closed (raises ValueError/RuntimeError) on symlinked paths or any git/copy failure. With `docker` and the
+    copy there, the copy is a job's clone: it is read only through the fixed archive run (_docker_archive)."""
     job_dir = Path(job_dir)
     if _link(job_dir):
         raise ValueError(f"{job_dir} is a symlink")
@@ -58,6 +63,8 @@ def archive_unmerged(job_dir, repo, worktree, branch, base=None):
         raise ValueError(f"invalid branch name: {branch!r}")
 
     wt = Path(worktree) if worktree else None
+    if docker and wt and (wt.exists() or _link(wt)):
+        return _docker_archive(job_dir, archive_dir, repo, wt, branch, base)
     # None only after a full inspection (slice 2): an existing copy is a git checkout whose HEAD resolves, or this
     # raises; it never falls back to `repo` and the branch, which would ignore the folder's own files.
     wt_git = bool(wt and (wt.exists() or _link(wt)))
@@ -162,18 +169,129 @@ def archive_unmerged(job_dir, repo, worktree, branch, base=None):
             "archived_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
         (tmp_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-
-        if not archive_dir.exists():
-            os.replace(tmp_dir, archive_dir)
-        else:
-            if (archive_dir / "untracked").exists():
-                shutil.rmtree(archive_dir / "untracked")
-            for item in tmp_dir.iterdir():
-                if item.name != "manifest.json":
-                    os.replace(item, archive_dir / item.name)
-            os.replace(tmp_dir / "manifest.json", archive_dir / "manifest.json")
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+        _publish(tmp_dir, archive_dir)
     except BaseException:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
     return archive_dir
+
+
+def _publish(tmp_dir, archive_dir):
+    """Move a finished temp folder into place as archive/, the manifest last."""
+    if not archive_dir.exists():
+        os.replace(tmp_dir, archive_dir)
+        return
+    if (archive_dir / "untracked").exists():
+        shutil.rmtree(archive_dir / "untracked")
+    for item in tmp_dir.iterdir():
+        if item.name != "manifest.json":
+            os.replace(item, archive_dir / item.name)
+    os.replace(tmp_dir / "manifest.json", archive_dir / "manifest.json")
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _docker_archive(job_dir, archive_dir, repo, wt, branch, base):
+    """docker mode (RM-109 slice 4): archive a job's clone without running git in it. The launcher's fixed archive
+    run (proc.git_command) writes five files to its /out; they are read with size limits and no links, the bundle is
+    checked (proc.check_bundle, which stores its objects in the engine's clone) and set as refs/hsf-archive/<job>
+    there, and "unmerged" is counted there, on control. Any failure raises RuntimeError; nothing is deleted here."""
+    job = job_dir.name
+    if wt.name != job:  # the launcher mounts worktrees/<job> as /work, whatever job.json says
+        raise RuntimeError(f"{wt} is not the clone of job {job}")
+    repo = Path(repo) if repo else None
+    if not (repo and (repo / ".git").exists()):
+        raise RuntimeError("no engine clone to check the archive in")
+    try:  # layout() and run_command exit on a bad setup: a failure here is an archive failure, never a crash
+        _, out = proc.git_run("archive", job)
+        p = proc.run_command("git", job, proc.git_command("archive", job), str(repo), stage="archive",
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    except SystemExit as e:
+        raise RuntimeError(f"the archive run could not start: {e}") from None
+    try:
+        try:  # agent-written git config in the clone can print without limit: only the output's tail is kept
+            said = proc.wait_tail(p, timeout=ARCHIVE_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"the archive run took over {ARCHIVE_TIMEOUT}s and was stopped") from None
+        if p.returncode != 0:
+            said = said.decode("utf-8", "replace").strip()[-2000:]
+            raise RuntimeError(f"the archive run failed with exit {p.returncode}: {said}")
+        def read(name, limit=proc.BUNDLE_LIMIT):  # one large file in memory at a time: each is read when it is used
+            data = proc.read_output(out, name, limit)
+            if data is None:
+                raise RuntimeError(f"the archive run wrote no {name}, a link, or one over its size limit")
+            return data
+        files = {"bundle.bundle": read("bundle.bundle"), "status": read("status", proc.OUTPUT_LIMIT),
+                 "head": read("head", proc.OUTPUT_LIMIT)}
+        head_sha = files["head"].decode("utf-8", "replace").strip()
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head_sha):
+            raise RuntimeError(f"the archive run's head is not a full SHA: {head_sha[:80]!r}")
+        try:
+            sha = proc.check_bundle(files["bundle.bundle"], f"refs/heads/factory/{job}", repo, name="bundle.bundle")
+        except ValueError as e:
+            raise RuntimeError(str(e)) from None
+        if sha != head_sha:
+            raise RuntimeError(f"bundle.bundle carries {sha}, not HEAD {head_sha}")
+        status_out = files["status"].decode("utf-8", "replace").strip()
+        lines = status_out.splitlines() if status_out else []
+        temp_ref = f"refs/hsf-archive/{job}"
+        if _git(repo, "update-ref", temp_ref, sha).returncode != 0:
+            raise RuntimeError(f"git update-ref {temp_ref} failed")
+        try:
+            # The engine's branch (set by import_commits) may hold commits the clone has since dropped (a reset or
+            # rewrite); the caller deletes that branch, so refuse unless the archived HEAD contains it.
+            if branch and _git(repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0:
+                if _git(repo, "merge-base", "--is-ancestor", f"refs/heads/{branch}", sha).returncode != 0:
+                    raise RuntimeError(f"the engine's branch {branch} has commits the clone does not")
+            base_ref = _resolve_base(repo, base)
+            unmerged = 1
+            if base_ref:
+                cnt = _git(repo, "rev-list", "--count", f"{base_ref}..{temp_ref}")
+                if cnt.returncode != 0:
+                    raise RuntimeError(f"git rev-list failed: {cnt.stderr.decode('utf-8', errors='replace').strip()}")
+                unmerged = int(cnt.stdout.decode("utf-8", errors="replace").strip() or "0")
+            if unmerged == 0 and not lines:
+                return None
+            patch = read("changes.patch") if lines else b""
+            if not lines:  # a clean copy: the commits' changes, from the engine's own clone
+                patch = b""
+                if base_ref:
+                    d_res = _git(repo, "diff", "--binary", f"{base_ref}...{sha}")
+                    if d_res.returncode != 0:
+                        raise RuntimeError(f"git diff failed: {d_res.stderr.decode('utf-8', errors='replace').strip()}")
+                    patch = d_res.stdout
+            job_dir.mkdir(parents=True, exist_ok=True)
+            tmp_dir = Path(tempfile.mkdtemp(prefix=".archive-", dir=str(job_dir)))
+            try:
+                (tmp_dir / "bundle.bundle").write_bytes(files.pop("bundle.bundle"))
+                if patch:
+                    (tmp_dir / "changes.patch").write_bytes(patch)
+                patch_name, patch = ("changes.patch" if patch else None), None
+                (tmp_dir / "untracked.tar").write_bytes(read("untracked.tar"))  # stored as read, never opened here
+                record = _record(job_dir)
+                manifest = {
+                    "job": job, "issue": record.get("issue"), "pr": record.get("pr"), "stage": record.get("stage"),
+                    "branch": branch or "", "head_sha": head_sha, "base": base_ref or "", "unmerged_commits": unmerged,
+                    "dirty": bool(lines), "status": lines,
+                    # ponytail: porcelain v1 C-quotes unusual names; slice 5's manifest v2 can normalise them
+                    "untracked": [line[3:] for line in lines if line.startswith("?? ")],
+                    "bundle": "bundle.bundle", "patch": patch_name,
+                    "archived_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                }
+                (tmp_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+                _publish(tmp_dir, archive_dir)
+            except BaseException:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                raise
+            return archive_dir
+        finally:
+            _git(repo, "update-ref", "-d", temp_ref)
+    finally:
+        proc.remove_tree(out.parent)  # up to 1.5 GB of what the run wrote, already copied or refused
+
+
+def _record(job_dir):
+    try:
+        record = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
+        return record if isinstance(record, dict) else {}
+    except (OSError, ValueError):
+        return {}

@@ -41,6 +41,7 @@ As a script: `python factory/bin/proc.py stop-port <port>`, for agents stopping 
 Hanging up, by killing this process, kills the container.
 """
 
+import collections
 import hashlib
 import json
 import os
@@ -51,6 +52,7 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -366,9 +368,10 @@ def layout():
 ROLES = ("agent", "checks", "setup", "git")
 # docker mode: the launcher roles a checks.sh, setup.sh or git run may take. setup-base is setup.sh on a clean copy of
 # a commit already on the base branch, the only run that writes the project's trusted package cache. setup-gate is the
-# gate's setup.sh on its clean checkout of the candidate commit. bundle, sync and head are the fixed git commands
-# (git_command) that run in a job's clone, so the engine never runs git there.
-SCRIPT_STAGES = {"checks": ("checks",), "setup": ("setup", "setup-base", "setup-gate"), "git": ("bundle", "sync", "head")}
+# gate's setup.sh on its clean checkout of the candidate commit. bundle, sync, head and archive are the fixed git
+# commands (git_command) that run in a job's clone, so the engine never runs git there.
+SCRIPT_STAGES = {"checks": ("checks",), "setup": ("setup", "setup-base", "setup-gate"),
+                 "git": ("bundle", "sync", "head", "archive")}
 RUNNERS = ("local", "docker")
 # The only environment names a job container gets, with the caller's values. Neither GitHub tokens nor the model
 # login ever enter a job container: egress-model injects the model login outside it.
@@ -804,6 +807,22 @@ def communicate(p, **kwargs):
         raise
 
 
+def wait_tail(p, timeout=None, keep=262144):
+    """Wait for a process run_command started with stdout=PIPE and return the last `keep` or so bytes it printed.
+    Unlike communicate, output that never ends costs at most `keep` bytes of memory. Stops the process on failure."""
+    tail = collections.deque(maxlen=max(1, keep // 65536))
+    reader = threading.Thread(target=lambda: tail.extend(iter(lambda: p.stdout.read(65536), b"")), daemon=True)
+    reader.start()
+    try:
+        p.wait(timeout=timeout)
+    except BaseException:
+        kill_tree(p.pid)
+        p.kill()
+        raise
+    reader.join(10)
+    return b"".join(tail)
+
+
 def launch_request(stage, job_id, cmd):
     """The launcher request for one run. An agent stage carries the JOB_ENV values that are set in this
     environment; a checks.sh, setup.sh or git run carries none, so project and branch code never gets the model login."""
@@ -880,9 +899,9 @@ def script_run(role, job_id, script, values=None):
 
 
 def git_run(role, job_id):
-    """docker mode: make a bundle, sync or head run's input and output folders fresh, <work>/runs/<job>/<role>/in and
-    /out, and return them. The engine puts sync's bundle in the input folder; bundle writes job.bundle and head writes
-    head to the output one."""
+    """docker mode: make a bundle, sync, head or archive run's input and output folders fresh,
+    <work>/runs/<job>/<role>/in and /out, and return them. The engine puts sync's bundle in the input folder; bundle
+    writes job.bundle, head writes head and archive its five files (git_command) to the output one."""
     run = layout()["jobs"].parent / "runs" / job_id / role
     for folder in (run / "in", run / "out"):
         shutil.rmtree(folder, ignore_errors=True)
@@ -892,6 +911,33 @@ def git_run(role, job_id):
 
 # The bundle run's exit code when the job's working copy has uncommitted changes.
 UNCOMMITTED = 3
+BUNDLE_LIMIT = 500_000_000  # ponytail: bytes; the bundle carries the branch's whole history and is read into memory
+
+
+def check_bundle(data, ref, repo, name="job.bundle"):
+    """The commit a bundle a job container wrote carries, after checking it as data: a version 2 bundle with no
+    prerequisites, of `ref` alone at a full SHA, whose objects pass git's checks (index-pack --strict, which also
+    stores them in `repo`, the engine's clone) and whose SHA is a commit there. Raises ValueError naming `name`."""
+    cut = data.find(b"\n\n")
+    top, pack = data[:max(cut, 0)], memoryview(data)[cut + 2:]  # a view, not a second copy of up to 500 MB
+    lines = top.decode("utf-8", "replace").split("\n")
+    if cut < 0 or lines[0] != "# v2 git bundle":
+        raise ValueError(f"{name} is not a version 2 git bundle")
+    if any(line.startswith("-") for line in lines[1:]):
+        raise ValueError(f"{name} needs commits it does not carry")
+    refs = [line.split(" ", 1) for line in lines[1:]]
+    if [r[-1] for r in refs] != [ref] or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", refs[0][0]):
+        raise ValueError(f"{name} carries {', '.join(r[-1] for r in refs) or 'no ref'}, not only {ref}")
+    # Object checks done here, not left to fetch.fsckObjects: before git 2.46, fetch from a bundle skipped them.
+    checked = subprocess.run(["git", "index-pack", "--stdin", "--strict"], cwd=repo, input=pack, capture_output=True)
+    if checked.returncode != 0:
+        raise ValueError(f"git's object checks refused {name}: "
+                         + checked.stderr.decode("utf-8", "replace").strip()[-2000:])
+    commit = refs[0][0]
+    kind = subprocess.run(["git", "cat-file", "-t", commit], cwd=repo, capture_output=True, text=True)
+    if kind.stdout.strip() != "commit":
+        raise ValueError(f"{name}'s {ref} is not a commit")
+    return commit
 
 
 def git_command(role, job_id, base="", merge=""):
@@ -899,7 +945,10 @@ def git_command(role, job_id, base="", merge=""):
     launcher refuses any other. bundle writes the job's branch, factory/<job>, with its whole history, to
     /out/job.bundle, and exits UNCOMMITTED when the working copy has uncommitted changes. sync fetches origin/<base>
     from /job/sync.bundle, which the engine wrote from its own clone, and with `merge` "yes" merges it into the job's
-    branch. head verifies HEAD matches factory/<job> and writes the commit SHA to /out/head. Values go to sh as
+    branch. head verifies HEAD matches factory/<job> and writes the commit SHA to /out/head. archive writes what the
+    engine archives before it deletes the clone (RM-109): bundle.bundle (factory/<job>, whole history), changes.patch
+    (the uncommitted changes), status, untracked.tar (the untracked files, links stored as links, a nested repository
+    refused) and head (HEAD's SHA), and fails if HEAD does not resolve or any step fails. Values go to sh as
     arguments, never into the script."""
     if role == "bundle":
         return ["sh", "-c", 'test -z "$(git --no-optional-locks status --porcelain)" || '
@@ -916,6 +965,17 @@ def git_command(role, job_id, base="", merge=""):
                 '[ "$h" = "$b" ] || { echo "HEAD ($h) does not match $1 ($b)"; exit 1; }; '
                 'printf "%s\\n" "$h" > "/out/head"',
                 "head", f"refs/heads/factory/{job_id}"]
+    if role == "archive":  # ponytail: dash has no pipefail, so the untracked list goes through a file
+        return ["sh", "-c",
+                'set -e; h=$(git --no-optional-locks rev-parse --verify -q HEAD) || exit 1; '
+                'git --no-optional-locks bundle create -q /out/bundle.bundle "$1"; '
+                'git --no-optional-locks diff --binary HEAD > /out/changes.patch; '
+                'git --no-optional-locks status --porcelain --untracked-files=all > /out/status; '
+                'l=$(mktemp); git --no-optional-locks ls-files -z --others --exclude-standard > "$l" || exit 1; '
+                'if tr "\\0" "\\n" < "$l" | grep -q "/$"; then echo "a nested repository is not archived"; exit 1; fi; '
+                'tar --null --no-recursion -T "$l" -cf - > /out/untracked.tar; rm -f "$l"; '
+                'printf "%s\\n" "$h" > /out/head',
+                "archive", f"refs/heads/factory/{job_id}"]
     sys.exit(f"factory: no git command for {role!r}")
 
 

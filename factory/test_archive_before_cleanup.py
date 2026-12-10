@@ -147,16 +147,23 @@ def test_a_copy_without_git_is_refused_and_kept():
     shutil.rmtree(wt)  # so later sweeps in this file see only their own jobs
 
 
-def test_docker_mode_sweep_refuses():
+def refused_without_a_launcher(rec, wt, d):
+    """Docker mode reads a clone only through the launcher's archive run (RM-109 slice 4). With no launcher here
+    that run fails: an archive failure, so a refused row and nothing deleted."""
+    assert wt.exists() and has_branch(REPO, rec["branch"]), "nothing is deleted"
+    assert not (d / "archive").exists()
+    r = [x for x in rows(rec["id"]) if x["type"] == "cleanup"]
+    assert len(r) == 1 and r[0]["result"] == "refused" and r[0]["why"].startswith("archive failed:"), r
+
+
+def test_docker_mode_sweep_without_a_launcher_is_refused():
     rec, wt, d = make_job("006-docker", "merged", pr=12)
     (HOME / "config.json").write_text('{"runner": "docker"}')
     try:
         assert cleanup.sweep(JOBS, AREA, REPO) == []
     finally:
         (HOME / "config.json").unlink()
-    assert wt.exists()
-    r = rows(rec["id"])
-    assert len(r) == 1 and r[0]["result"] == "refused" and "docker archive not built" in r[0]["why"], r
+    refused_without_a_launcher(rec, wt, d)
     shutil.rmtree(wt)
     git(REPO, "worktree", "prune")
 
@@ -177,30 +184,21 @@ def docker_reject(job_id, rnd, ahead):
                              text=True)
     finally:
         (HOME / "config.json").unlink()
-    return rec, wt, d, res
-
-
-def test_docker_round_0_with_the_branch_at_base_rejects():
-    rec, wt, d, res = docker_reject("011-docker-intake", 0, ahead=False)
-    assert res.returncode == 0, res.stdout + res.stderr
-    assert json.loads((d / "job.json").read_text())["stage"] == "rejected"
-    assert not wt.exists() and not has_branch(REPO, rec["branch"])
-    assert not [r for r in rows(rec["id"]) if r.get("result") == "refused"], rows(rec["id"])
-    git(REPO, "worktree", "prune")
-
-
-def test_docker_round_0_with_the_branch_ahead_is_refused():
-    rec, wt, d, res = docker_reject("012-docker-ahead", 0, ahead=True)
-    assert res.returncode != 0 and "docker archive not built" in res.stdout + res.stderr, res.stdout + res.stderr
+    assert res.returncode != 0 and "archive failed:" in res.stdout + res.stderr, res.stdout + res.stderr
     assert json.loads((d / "job.json").read_text())["stage"] == "needs-human"
-    assert wt.exists() and has_branch(REPO, rec["branch"])
+    refused_without_a_launcher(rec, wt, d)
 
 
-def test_docker_after_a_build_round_is_refused():
-    rec, wt, d, res = docker_reject("013-docker-built", 1, ahead=False)
-    assert res.returncode != 0 and "docker archive not built" in res.stdout + res.stderr, res.stdout + res.stderr
-    assert json.loads((d / "job.json").read_text())["stage"] == "needs-human"
-    assert wt.exists() and has_branch(REPO, rec["branch"])
+def test_docker_round_0_with_the_branch_at_base_goes_through_the_archive_run():
+    docker_reject("011-docker-intake", 0, ahead=False)  # no round-0 shortcut: every docker reject archives first
+
+
+def test_docker_round_0_with_the_branch_ahead_is_refused_without_a_launcher():
+    docker_reject("012-docker-ahead", 0, ahead=True)
+
+
+def test_docker_after_a_build_round_is_refused_without_a_launcher():
+    docker_reject("013-docker-built", 1, ahead=False)
 
 
 def test_keep_copy_leaves_the_branch():
@@ -259,6 +257,56 @@ def test_an_empty_git_dir_inside_an_outer_repo_is_refused_and_kept():
     assert (wt / "work.txt").exists(), "the copy and its file are kept"
     r = [json.loads(x) for x in (jobs / "events.jsonl").read_text().splitlines()]
     assert len(r) == 1 and r[0]["result"] == "refused" and "not a git checkout" in r[0]["why"], r
+
+
+def test_docker_archive_refuses_when_the_engine_branch_holds_commits_the_clone_dropped():
+    """An agent resets its clone after an import: the archive run's HEAD lacks the engine branch's commits. The archive
+    must refuse (the caller then deletes nothing), not report a clean copy."""
+    import types
+    import archive
+    proc = archive.proc
+    rec, wt, d = make_job("014-docker-dropped", "building", pr=None)
+    (wt / "built.txt").write_text("imported work\n")
+    git(wt, "add", "built.txt")
+    git(wt, "commit", "-q", "-m", "imported")  # the engine's refs/heads/factory/014-docker-dropped
+    scratch = TMP / "clone-014"  # the clone after `git reset --hard origin/main`
+    subprocess.run(["git", "clone", "-q", "-b", "main", str(BARE), str(scratch)], check=True, capture_output=True)
+    git(scratch, "branch", rec["branch"], "main")
+    run_dir = TMP / "run-014"
+
+    def fake_git_run(role, job_id):
+        (run_dir / "out").mkdir(parents=True, exist_ok=True)
+        out = run_dir / "out"
+        git(scratch, "bundle", "create", str(out / "bundle.bundle"), rec["branch"])
+        (out / "head").write_text(git(scratch, "rev-parse", "main").stdout)
+        for name in ("changes.patch", "untracked.tar", "status"):
+            (out / name).write_bytes(b"")
+        return run_dir / "in", out
+
+    saved = proc.git_run, proc.run_command, proc.wait_tail
+    proc.git_run = fake_git_run
+    proc.run_command = lambda *a, **k: types.SimpleNamespace(returncode=0)
+    proc.wait_tail = lambda p, timeout=None: b""
+    try:
+        try:
+            archive.archive_unmerged(d, REPO, wt, rec["branch"], base="origin/main", docker=True)
+            raise AssertionError("the archive did not refuse")
+        except RuntimeError as e:
+            assert "has commits the clone does not" in str(e), e
+        assert not (d / "archive").exists() and has_branch(REPO, rec["branch"])
+        git(wt, "reset", "-q", "--hard", "origin/main")  # control: branch now inside the clone's HEAD
+        assert archive.archive_unmerged(d, REPO, wt, rec["branch"], base="origin/main", docker=True) is None
+    finally:
+        proc.git_run, proc.run_command, proc.wait_tail = saved
+    git(REPO, "worktree", "remove", "--force", str(wt))
+
+
+def test_an_archive_run_that_prints_without_end_costs_only_its_tail():
+    import proc
+    script = "import sys; [sys.stdout.write('x' * 99 + chr(10)) for i in range(20000)]; sys.stdout.write('END')"
+    p = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    said = proc.wait_tail(p, timeout=60, keep=131072)
+    assert p.returncode == 0 and said.endswith(b"END") and len(said) <= 131072, len(said)  # 2 MB printed
 
 
 if __name__ == "__main__":
