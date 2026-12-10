@@ -184,9 +184,15 @@ def test_links_are_refused():
 def test_bad_job_names_are_refused():
     jobs = project("alpha")
     make_job(jobs, "011-kept", ["superseded"])
+    # A real archive where "../x" points, so only the allowlist can refuse it (not a missing archive).
+    make_job(jobs.parent, "x", ["superseded"])
     for job in [".", "", "../x", "-x", "a/b", "a\\b", "C:x", "x:stream", "x."]:
         res = factory("archive", "alpha", "rm", job)
-        assert res.returncode != 0 and res.stdout == "", (job, res.stdout, res.stderr)
+        refused = res.returncode != 0 and res.stdout == "" and "not a job name" in res.stderr
+        assert refused, (job, res.stdout, res.stderr)
+    res = factory("archive", "alpha", "rm", "../x", "0123456789abcdef", "--lost-work")
+    assert res.returncode != 0 and "not a job name" in res.stderr, res.stdout + res.stderr
+    assert (jobs.parent / "x" / "archive" / "manifest.json").exists()
     res = factory("archive", "alpha", "rm", "012-none")
     assert res.returncode != 0 and "no archive for 012-none" in res.stderr, res.stderr
     for args in [("archive", "nope", "rm", "011-kept"), ("archive", "alpha", "rm"), ("archive", "alpha", "ls", "x"),
