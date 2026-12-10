@@ -6,7 +6,7 @@
   runner()                how stages, checks and setup run: `runner` in <home>/config.json, "local" or "docker"
   containers(...)         a project's job container image, hosts, limits and test services, within the central block
   run_limits_problem(...) a project's budget, time or turn limit that is looser than the central one, named
-  labs_problem(...)       the central labs block, or a project's tightening of it, that cannot run, named (RM-088)
+  labs_problem(...)       the central labs block, lab modes or a project's tightening of them, that cannot run, named (RM-088)
   parse_model(ref)        a model ref as (lab, model); a bare name is claude's
   effective_labs(...)     the labs a project may use: the central block overlaid by the project's
   profile_problem(...)    a project's schedule, tests or merge block that is invalid, named (RM-015)
@@ -684,7 +684,7 @@ def _modes_problem(central, project):
         if not (isinstance(routing, dict) and routing):
             return "routing: separation required needs a code reviewer in every routing tier"
         for tier, kinds in routing.items():
-            if not (isinstance(kinds, dict) and "code" in kinds):
+            if not (isinstance(kinds, dict) and isinstance(kinds.get("code"), str) and kinds["code"]):
                 return f"routing.{tier}: separation required needs a code reviewer in every routing tier"
     if "council" in central:
         council = central["council"]

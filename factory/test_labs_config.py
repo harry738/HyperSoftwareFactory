@@ -359,6 +359,8 @@ def test_separation_required_needs_code_in_every_tier():
     refused({"separation": "required"}, project(routing={"low": {"code": "haiku"}, "high": "opus"}), "routing.high:")
     refused({}, project(separation="required", routing=tiers), "routing.high: separation required")  # project raised
     refused({"separation": "required"}, project(routing={}), "routing: separation required")
+    for empty in (None, "", 3):  # a tier must name its code reviewer, not just carry the key
+        refused({"separation": "required"}, project(routing={"low": {"code": empty}}), "routing.low: separation required")
     no_routing = project()
     no_routing.pop("routing")
     refused({"separation": "required"}, no_routing, "routing: separation required")
