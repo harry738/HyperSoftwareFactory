@@ -5,6 +5,7 @@
                  system_prompt_file=None, disallowed=(), allowed=None, grants=(), add_dirs=(), resume=None,
                  resolve=True)                              the `claude -p` argv, with factory/bin/run's flags
   read_stream(lines)                                        fold a stream-json event stream into its result event
+  test_environment(lab) -> [{"id", "status", "what"}]        read-only readiness rows, status pass, warn or fail
 
 claude_command is the only builder of a `claude -p` argv: factory/bin/run builds its stage argv through it.
 `prompt` goes right after -p, `system_prompt_file` as --append-system-prompt-file, `disallowed` as
@@ -18,6 +19,12 @@ a CLI flag; run still puts its prompt in argv. Isolated as in run: project setti
 mcp_config's, pinned env over the project's, no GitHub token in the environment, and a timeout kills the
 CLI's whole process tree. Fails closed: an unknown lab runs nothing and is "unsupported", missing limits raise
 ValueError, and a run with no result event is "failed". Only the claude adapter exists.
+
+test_environment (slice 3) reads only: no model call, no prompt, no file written. For claude it returns three
+rows in order: `claude` (the CLI is found on PATH, else fail), `claude-version` (`--version` printed something,
+else warn; warn without starting a process when the CLI is not found) and `claude-api-key` (fail when
+ANTHROPIC_API_KEY is set and not empty: the subscription login is mandatory; the value is never shown). Any
+other lab gets one fail row, `unsupported`, and nothing is looked up or run. `factory check` shows these rows.
 """
 
 import json
@@ -88,3 +95,23 @@ def execute(lab, prompt, cwd, tools, model, limits, cli=None):
     return {**out, "ok": cls == "ok", "exit_class": cls, "text": str(result.get("result") or ""),
             "cost_usd": result.get("total_cost_usd"), "usage": result.get("usage") or {},
             "session": result.get("session_id"), "returncode": p.returncode}
+
+
+def test_environment(lab):
+    if lab != "claude":
+        return [{"id": "unsupported", "status": "fail", "what": f"no harness adapter for lab {lab!r}"}]
+    cli = shlex.split(os.environ.get("FACTORY_CLAUDE", "claude"))
+    exe = shutil.which(cli[0])
+    version = ""
+    if exe:
+        try:
+            version = subprocess.run([exe, *cli[1:], "--version"], capture_output=True, text=True,
+                                     timeout=60).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return [{"id": "claude", "status": "pass" if exe else "fail", "what": "Claude Code installed"},
+            {"id": "claude-version", "status": "pass" if version else "warn",
+             "what": f"Claude Code version {version}" if version else "Claude Code version"},
+            {"id": "claude-api-key", "status": "fail" if os.environ.get("ANTHROPIC_API_KEY") else "pass",
+             "what": "ANTHROPIC_API_KEY is set; the subscription login is mandatory"
+             if os.environ.get("ANTHROPIC_API_KEY") else "no ANTHROPIC_API_KEY in the environment"}]
