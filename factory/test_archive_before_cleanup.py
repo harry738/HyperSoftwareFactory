@@ -96,8 +96,9 @@ def test_a_reject_with_a_failed_archive_calls_no_github_and_deletes_nothing():
     (wt / "work.txt").write_text("unsaved\n")
     (d / "archive").write_text("not a folder")  # archive_unmerged refuses this: a forced failure
     GH_CALLS.write_text("")
-    res = subprocess.run([sys.executable, str(BIN / "job"), "reject", rec["id"]], input="no", capture_output=True,
-                         text=True)
+    head = git(wt, "rev-parse", "HEAD").stdout.strip()  # a job with a PR needs a disposition (RM-109 slice 3)
+    res = subprocess.run([sys.executable, str(BIN / "job"), "reject", rec["id"], "--disposition", "harvested",
+                          "--sha", head], input="no", capture_output=True, text=True)
     assert res.returncode != 0 and "archive failed" in res.stderr, res.stdout + res.stderr
     calls = [json.loads(x) for x in GH_CALLS.read_text().splitlines()]
     assert not [c for c in calls if c[:2] in (["issue", "comment"], ["issue", "edit"], ["pr", "close"])], calls
