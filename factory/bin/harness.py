@@ -6,6 +6,7 @@
                  resolve=True)                              the `claude -p` argv, with factory/bin/run's flags
   read_stream(lines)                                        fold a stream-json event stream into its result event
   retry_not_before(event) -> str|None                       the usage-limit reset time a CLI result event reports
+  reset_at(text) -> datetime|None                           a stored reset, checked again on read (format, 7-day bound)
   test_environment(lab) -> [{"id", "status", "what"}]        read-only readiness rows, status pass, warn or fail
 
 claude_command is the only builder of a `claude -p` argv: factory/bin/run builds its stage argv through it.
@@ -104,6 +105,15 @@ def retry_not_before(event):
     except (ValueError, OverflowError, OSError):
         return None
     return None if at - datetime.now(timezone.utc) > RESET_AHEAD else at.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def reset_at(text):
+    """A stored retry_not_before as a datetime, or None when it is malformed or past the 7-day bound."""
+    try:
+        at = datetime.strptime(str(text), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    return None if at - datetime.now(timezone.utc) > RESET_AHEAD else at
 
 
 def execute(lab, prompt, cwd, tools, model, limits, cli=None):

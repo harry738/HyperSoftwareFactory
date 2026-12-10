@@ -75,10 +75,10 @@ lost, limit, config or failed); lost: this run's claim on the job was lost, so t
 the run ends the same way, the job stays in its stage, and the next run resumes the stage's session.
 Unless a reading taken since the stage started shows both windows below their thresholds: the 429 is then the
 model's own limit or a passing one, and the stage is retried or falls down the ladder as before.
-Every row has `retry_not_before`: the reset time the CLI's result reported for a quota stop
+Every row has `retry_not_before`: the reset time the CLI's result reported for a usage-limit stop
 (harness.retry_not_before), else null. A reset more than 480 seconds ahead keeps the row quota even with a clear
 reading; a closer one makes the retry wait until it. A later run does not restart a stage whose last row is quota
-with a reset still ahead: it ends at once, naming the time, and writes no row. A past or null time resumes as before. A stage held in 3
+with a reset still ahead: it ends at once, naming the time, and writes no row. A past, null or malformed time (checked again on read) resumes as before. A stage held in 3
 runs without finishing is not held again: it fails, without trying a lower model, and its usage row says why.
 
 Before every stage the quota gate reads the subscription's window readings, which egress-model writes from the
@@ -624,7 +624,8 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools, policy=No
         pinned.update(proc.login_route(proc.run_hosts(agent, CONTAINERS, CONFIG)))
     before = [r for r in usage(j) if r["agent"] == agent and r["round"] == j["round"]]
     if before and (before[-1].get("class") == "quota" or "why" in before[-1]):  # cut by the usage limit (or its cap)
-        if before[-1].get("class") == "quota" and str(before[-1].get("retry_not_before") or "") > now_utc():
+        # Checked again on read: a malformed or far-off value (a hand-edited row) holds nothing.
+        if before[-1].get("class") == "quota" and (at := harness.reset_at(before[-1].get("retry_not_before"))) \n                and at > datetime.now(timezone.utc):
             # Before the gate and the reservation: no row, so the 3-hold count is unchanged.
             raise Halt(f"{j['id']}'s {agent} stage is held for the subscription's usage limit until "
                        f"{before[-1]['retry_not_before']}, the reset the CLI reported. The job stays in its stage.")

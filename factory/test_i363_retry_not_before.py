@@ -126,6 +126,17 @@ def test_a_reset_already_past_resumes_at_once():
     assert last["retry_not_before"] == iso(past), last
     resumes(93)
 
+def test_a_hand_edited_far_or_malformed_reset_holds_nothing():
+    assert harness.reset_at("zzz") is None and harness.reset_at(None) is None
+    assert harness.reset_at("9999-12-31T00:00:00Z") is None  # past the 7-day bound
+    assert harness.reset_at(iso(time.time() + 60)) is not None
+    _, last = cut(95, f"|{int(time.time()) + 3600}")
+    kept = rows(95)
+    kept[-1]["retry_not_before"] = "9999-12-31T00:00:00Z"  # a hand edit run itself never writes
+    (e2e.JOBS / e2e.job_for_issue(95)["id"] / "usage.jsonl").write_text("".join(json.dumps(r) + chr(10) for r in kept))
+    resumes(95)
+
+
 def clear():
     """A fresh reading with both windows under their thresholds: the 429 is then not the subscription's."""
     return e2e.quota_file(0.5, 3600, iso(time.time() + 3600))
