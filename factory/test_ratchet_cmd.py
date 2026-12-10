@@ -112,8 +112,8 @@ def test_incident_refusals_write_nothing():
         (incident("E-1", text="   "), "text is empty"),
         (incident("E-1", text="x" * 201), "longer than 200"),
         (incident("E-1", text="two\nlines"), "line-separator"),
-        (incident("E-1", text="evil ‮ txt"), "line-separator"),
-        (incident("E-1", text="para graph"), "line-separator"),
+        (incident("E-1", text="evil \u202e txt"), "line-separator"),
+        (incident("E-1", text="para\u2028graph"), "line-separator"),
         (incident("E-1", text="tab\there"), "line-separator"),
         (factory("ratchet", "demo", "incident", "--kind", "escape", "--ref", "E-1", "--at", AT), "usage"),
         (factory("ratchet", "demo", "incident", "--kind", "escape", "--ref", "E-1", "--ref", "E-2", "--at", AT,
@@ -139,11 +139,11 @@ def test_link_refusals_write_nothing():
         (link("E-1", guard="g" * 201), "longer than 200"),
         (link("E-1", test="t" * 201), "longer than 200"),
         (link("E-1", guard="a\nb"), "line-separator"),
-        (link("E-1", guard="a‮b"), "line-separator"),
-        (link("E-1", guard="a b"), "line-separator"),
+        (link("E-1", guard="a\u202eb"), "line-separator"),
+        (link("E-1", guard="a\u2028b"), "line-separator"),
         (link("E-1", test="a\nb"), "line-separator"),
-        (link("E-1", test="a‮b"), "line-separator"),
-        (link("E-1", test="a b"), "line-separator"),
+        (link("E-1", test="a\u202eb"), "line-separator"),
+        (link("E-1", test="a\u2028b"), "line-separator"),
         (link("E-1", commit="abc"), "commit must match"),
         (link("E-1", commit="ABC1234"), "commit must match"),
         (link("E-1", commit="g" * 8), "commit must match"),
@@ -161,7 +161,8 @@ def test_ambiguous_ref_is_refused():
     assert incident("dup-1", kind="escape", text="shipped twice").returncode == 0
     with open(JOBS / "grading.jsonl", "a", encoding="utf-8") as f:  # graded after the incident was recorded
         f.write(json.dumps({"at": AT, "job": "dup-1", "pr": 9, "grade": "reverted", "by": [10]}) + "\n")
-    refused(link("dup-1"), snapshot(), "ref dup-1 is ambiguous")
+    before = snapshot()
+    refused(link("dup-1"), before, "ref dup-1 is ambiguous")
 
 
 def test_links_clear_grading_and_operator_gaps():
@@ -181,7 +182,8 @@ def test_links_clear_grading_and_operator_gaps():
 
 
 def test_second_complete_link_is_refused():
-    refused(link("E-1", guard="another guard"), snapshot(), "ref E-1 is already linked")
+    before = snapshot()
+    refused(link("E-1", guard="another guard"), before, "ref E-1 is already linked")
 
 
 def test_record_link_creates_jobs_folder_and_uses_now():
