@@ -1,10 +1,13 @@
 """Zero-Lost-Work archival for unmerged job branches and dirty worktrees (RM-109)."""
 
+import hashlib
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import time
 from pathlib import Path
@@ -12,6 +15,17 @@ from pathlib import Path
 import proc
 
 ARCHIVE_TIMEOUT = 600  # seconds: an agent-written fsmonitor or diff driver runs in the archive run and may hang it
+# One copy of the token pattern: factory/bin/job binds both names to these for publishable() (RM-109 slice 5).
+SECRET_ENV = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY")
+SECRET = re.compile(r"(gh[pousr]_|github_pat_|sk-ant-)[A-Za-z0-9_-]{8,}")
+SECRET_BYTES = re.compile(SECRET.pattern.encode())
+CHUNK = 1 << 20
+
+
+def _stamp():
+    """The previous/<stamp> name: UTC, no colons. A seam so a test can force two archives into one second."""
+    return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+
 
 def _link(p):
     return os.path.islink(p) or getattr(os.path, "isjunction", lambda _: False)(p)
@@ -50,17 +64,30 @@ def _safe_untracked_src(wt, rel):
 
 def archive_unmerged(job_dir, repo, worktree, branch, base=None, docker=False):
     """Atomically archive unmerged commits, dirty binary/text diffs, and untracked files under `<job_dir>/archive/`
-    before cleanup. Returns the archive Path when anything was archived, or None when already clean and merged.
-    Fails closed (raises ValueError/RuntimeError) on symlinked paths or any git/copy failure. With `docker` and the
-    copy there, the copy is a job's clone: it is read only through the fixed archive run (_docker_archive)."""
+    before cleanup. Returns the archive Path when one is there after the call (just written, or an identical one left
+    alone), or None when the copy is clean and its commits landed. Fails closed (raises ValueError/RuntimeError) on
+    symlinked paths, a likely secret or any git/copy failure. With `docker` and the copy there, the copy is a job's
+    clone: it is read only through the fixed archive run (_docker_archive). The whole call holds jobs/<job>/archive.lock.
+    An earlier archive is never overwritten: a different one moves it to archive/previous/<stamp>/ (manifest v2, 4.2)."""
     job_dir = Path(job_dir)
     if _link(job_dir):
         raise ValueError(f"{job_dir} is a symlink")
+    if branch and str(branch).startswith("-"):
+        raise ValueError(f"invalid branch name: {branch!r}")
+    job_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = job_dir / "archive.lock"
+    if _link(lock_path) or (os.path.lexists(lock_path) and not lock_path.is_file()):
+        raise ValueError(f"{lock_path} is a link or not a regular file")
+    fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0))  # never truncates
+    with os.fdopen(fd, "w") as held:
+        proc.lock(held)
+        return _archive(job_dir, repo, worktree, branch, base, docker)
+
+
+def _archive(job_dir, repo, worktree, branch, base, docker):
     archive_dir = job_dir / "archive"
     if _link(archive_dir) or (archive_dir.exists() and not archive_dir.is_dir()):
         raise ValueError(f"{archive_dir} is a link or not a directory")
-    if branch and str(branch).startswith("-"):
-        raise ValueError(f"invalid branch name: {branch!r}")
 
     wt = Path(worktree) if worktree else None
     if docker and wt and (wt.exists() or _link(wt)):
@@ -90,15 +117,7 @@ def archive_unmerged(job_dir, repo, worktree, branch, base=None, docker=False):
             raise RuntimeError(f"{wt} is not a git checkout")
 
     base_ref = _resolve_base(cwd, base)
-    unmerged = 0
-    if head_sha:
-        if base_ref:
-            cnt = _git(cwd, "rev-list", "--count", f"{base_ref}..{target}")
-            if cnt.returncode != 0:
-                raise RuntimeError(f"git rev-list failed: {cnt.stderr.decode('utf-8', errors='replace').strip()}")
-            unmerged = int(cnt.stdout.decode("utf-8", errors="replace").strip() or "0")
-        else:
-            unmerged = 1
+    unmerged, landed = _landed(cwd, base_ref, target) if head_sha else (0, True)
 
     status_out, untracked = "", []
     if wt_git:
@@ -111,10 +130,11 @@ def archive_unmerged(job_dir, repo, worktree, branch, base=None, docker=False):
             raise RuntimeError(f"git ls-files failed: {ls_res.stderr.decode('utf-8', errors='replace').strip()}")
         untracked = [p for p in ls_res.stdout.decode("utf-8", errors="surrogateescape").split("\0") if p]
 
-    if unmerged == 0 and not status_out and not untracked:
+    dirty = bool(status_out or untracked)
+    if landed and not dirty:
         return None
 
-    job_dir.mkdir(parents=True, exist_ok=True)
+    job_bytes, record = _job_json(job_dir)
     tmp_dir = Path(tempfile.mkdtemp(prefix=".archive-", dir=str(job_dir)))
     try:
         bundle_name = None
@@ -147,11 +167,6 @@ def archive_unmerged(job_dir, repo, worktree, branch, base=None, docker=False):
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
 
-        try:
-            record = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
-            record = record if isinstance(record, dict) else {}
-        except (OSError, ValueError):
-            record = {}
         manifest = {
             "job": job_dir.name,
             "issue": record.get("issue"),
@@ -161,33 +176,199 @@ def archive_unmerged(job_dir, repo, worktree, branch, base=None, docker=False):
             "head_sha": head_sha,
             "base": base_ref or "",
             "unmerged_commits": unmerged,
-            "dirty": bool(status_out or untracked),
+            "verdict": _verdict(dirty, record),
+            "dirty": dirty,
             "status": status_out.splitlines() if status_out else [],
             "untracked": untracked,
             "bundle": bundle_name,
             "patch": patch_name,
             "archived_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
-        (tmp_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-        _publish(tmp_dir, archive_dir)
-    except BaseException:
+        return _store(archive_dir, tmp_dir, manifest, job_bytes, cwd)
+    finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise
+
+
+def _landed(cwd, base_ref, target):
+    """(commits past base, whether they landed). Landed: none past base, or `git cherry` finds each one's patch on base
+    (a rebase merge). No base: not landed (slice 1's rule). A failed rev-list or cherry raises."""
+    if not base_ref:
+        return 1, False
+    cnt = _git(cwd, "rev-list", "--count", f"{base_ref}..{target}")
+    if cnt.returncode != 0:
+        raise RuntimeError(f"git rev-list failed: {cnt.stderr.decode('utf-8', errors='replace').strip()}")
+    unmerged = int(cnt.stdout.decode("utf-8", errors="replace").strip() or "0")
+    if unmerged == 0:
+        return 0, True
+    ch = _git(cwd, "cherry", base_ref, target)
+    if ch.returncode != 0:
+        raise RuntimeError(f"git cherry failed: {ch.stderr.decode('utf-8', errors='replace').strip()}")
+    return unmerged, not any(line.startswith(b"+") for line in ch.stdout.splitlines())
+
+
+def _verdict(dirty, record):
+    if dirty:
+        return "dirty"
+    return "superseded" if record.get("stage") == "merged" and record.get("pr") else "unmerged"
+
+
+def _job_json(job_dir):
+    """(job.json's bytes or None, its record or {}): one read, so the archive's copy and the manifest agree."""
+    path = job_dir / "job.json"
+    try:
+        data = None if _link(path) else path.read_bytes()
+    except OSError:
+        data = None
+    try:
+        record = json.loads(data.decode("utf-8")) if data is not None else {}
+    except ValueError:
+        record = {}
+    return data, record if isinstance(record, dict) else {}
+
+
+def _store(archive_dir, tmp_dir, manifest, job_bytes, verify_cwd):
+    """Finish the temp folder and move it into place, or leave an identical archive alone. In order: the job.json copy,
+    `git bundle verify` (in verify_cwd, never a job's clone), the secret check, the compare, the move. The caller
+    removes tmp_dir on every exit."""
+    if job_bytes is not None:
+        (tmp_dir / "job.json").write_bytes(job_bytes)
+    bundle = tmp_dir / "bundle.bundle"
+    if bundle.is_file():
+        v = _git(verify_cwd, "bundle", "verify", "-q", str(bundle))
+        if v.returncode != 0:
+            raise RuntimeError(f"git bundle verify failed: {v.stderr.decode('utf-8', errors='replace').strip()}")
+    if _holds_secret(tmp_dir, manifest):
+        raise RuntimeError("archive holds a likely secret")  # never the value: it would land in events.jsonl
+    files = _hashes(tmp_dir)
+    if _same(archive_dir, manifest["head_sha"], files, bundle):
+        return archive_dir
+    manifest = {"version": 2, **manifest, "files": files}
+    (tmp_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    _publish(tmp_dir, archive_dir)
     return archive_dir
 
 
+def _holds_secret(tmp_dir, manifest):
+    """True if changes.patch, a file under untracked/, a member of untracked.tar (read with tarfile, never extracted)
+    or a stored name matches SECRET or holds a non-empty SECRET_ENV value. Bytes throughout; a bad tar raises."""
+    needles = [v.encode("utf-8", "surrogateescape") for v in (os.environ.get(n) for n in SECRET_ENV) if v]
+    overlap = max([64, *map(len, needles)])
+
+    def hit(stream):
+        tail = b""
+        while chunk := stream.read(CHUNK):
+            window = tail + chunk
+            if SECRET_BYTES.search(window) or any(n in window for n in needles):
+                return True
+            tail = window[-overlap:]
+        return False
+
+    names = json.dumps([manifest.get("status"), manifest.get("untracked")], ensure_ascii=False)
+    if hit(io.BytesIO(names.encode("utf-8", "surrogateescape"))):
+        return True
+    for path in [tmp_dir / "changes.patch", *sorted((tmp_dir / "untracked").rglob("*"))]:
+        if path.is_file() and not _link(path):
+            with path.open("rb") as f:
+                if hit(f):
+                    return True
+    tar = tmp_dir / "untracked.tar"
+    if tar.is_file() and tar.stat().st_size:  # zero bytes holds nothing; anything else must parse as a tar
+        with tarfile.open(tar, "r:") as tf:
+            for m in tf:
+                if hit(io.BytesIO(f"{m.name}\0{m.linkname}".encode("utf-8", "surrogateescape"))):
+                    return True
+                f = tf.extractfile(m) if m.isfile() else None
+                if f and hit(f):
+                    return True
+    return False
+
+
+def _hashes(folder):
+    """{POSIX path inside the folder: sha256 hex} for every file, without manifest.json and previous/. A link is
+    recorded as "link", never followed, so it never matches a stored file."""
+    out = {}
+    for root, dirs, names in os.walk(folder, followlinks=False):
+        rel_root = Path(root).relative_to(folder)
+        if rel_root == Path("."):
+            dirs[:] = [d for d in dirs if d != "previous"]
+            names = [n for n in names if n != "manifest.json"]
+        for d in dirs:
+            if _link(Path(root) / d):
+                out[(rel_root / d).as_posix()] = "link"
+        for n in names:
+            p = Path(root) / n
+            if _link(p):
+                out[(rel_root / n).as_posix()] = "link"
+                continue
+            h = hashlib.sha256()
+            with p.open("rb") as f:
+                while chunk := f.read(CHUNK):
+                    h.update(chunk)
+            out[(rel_root / n).as_posix()] = h.hexdigest()
+    return out
+
+
+def _bundle_refs(path):
+    """A bundle's header (version, prerequisites, refs) up to the blank line. `git bundle create` is not byte-for-byte
+    repeatable, so two bundles of one head compare by this and head_sha, not their bytes."""
+    with path.open("rb") as f:
+        head = []
+        for line in iter(lambda: f.readline(65536), b""):
+            if line in (b"\n", b"\r\n") or len(head) > 100000:
+                break
+            head.append(line)
+    return head
+
+
+def _same(archive_dir, head_sha, files, bundle):
+    """True if archive/ holds a readable manifest with this head_sha and the same stored files: the bundle by its
+    header, the rest by sha256 (old ones hashed from disk, so a version 1 archive compares too). job.json is ignored."""
+    try:
+        old = json.loads((archive_dir / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(old, dict) or old.get("head_sha") != head_sha:
+        return False
+    new = {k: v for k, v in files.items() if k != "job.json"}
+    had = {k: v for k, v in _hashes(archive_dir).items() if k != "job.json"}
+    if new.keys() != had.keys():
+        return False
+    for key in new:
+        if key == "bundle.bundle":
+            if had[key] == "link" or _bundle_refs(archive_dir / key) != _bundle_refs(bundle):
+                return False
+        elif new[key] != had[key]:
+            return False
+    return True
+
+
 def _publish(tmp_dir, archive_dir):
-    """Move a finished temp folder into place as archive/, the manifest last."""
-    if not archive_dir.exists():
+    """Move a finished temp folder into place as archive/. Every entry already there except previous/ first moves to
+    previous/<stamp>[-n]/ (the old manifest first, so a crash leaves leftovers with no manifest: the next run counts
+    them as different and moves them too). The new manifest goes in last. Nothing is deleted or overwritten."""
+    if not os.path.lexists(archive_dir):
         os.replace(tmp_dir, archive_dir)
         return
-    if (archive_dir / "untracked").exists():
-        shutil.rmtree(archive_dir / "untracked")
+    entries = sorted((e for e in archive_dir.iterdir() if e.name != "previous"), key=lambda e: e.name != "manifest.json")
+    if entries:
+        previous = archive_dir / "previous"
+        if _link(previous) or (os.path.lexists(previous) and not previous.is_dir()):
+            raise ValueError(f"{previous} is a link or not a directory")
+        previous.mkdir(exist_ok=True)
+        stamp = _stamp()
+        target, n = previous / stamp, 0
+        while os.path.lexists(target):
+            n += 1
+            target = previous / f"{stamp}-{n}"
+        target.mkdir()
+        if _link(target) or not target.is_dir():
+            raise ValueError(f"{target} is a link or not a directory")
+        for e in entries:
+            os.replace(e, target / e.name)
     for item in tmp_dir.iterdir():
         if item.name != "manifest.json":
             os.replace(item, archive_dir / item.name)
     os.replace(tmp_dir / "manifest.json", archive_dir / "manifest.json")
-    shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def _docker_archive(job_dir, archive_dir, repo, wt, branch, base):
@@ -243,13 +424,8 @@ def _docker_archive(job_dir, archive_dir, repo, wt, branch, base):
                 if _git(repo, "merge-base", "--is-ancestor", f"refs/heads/{branch}", sha).returncode != 0:
                     raise RuntimeError(f"the engine's branch {branch} has commits the clone does not")
             base_ref = _resolve_base(repo, base)
-            unmerged = 1
-            if base_ref:
-                cnt = _git(repo, "rev-list", "--count", f"{base_ref}..{temp_ref}")
-                if cnt.returncode != 0:
-                    raise RuntimeError(f"git rev-list failed: {cnt.stderr.decode('utf-8', errors='replace').strip()}")
-                unmerged = int(cnt.stdout.decode("utf-8", errors="replace").strip() or "0")
-            if unmerged == 0 and not lines:
+            unmerged, landed = _landed(repo, base_ref, temp_ref)
+            if landed and not lines:
                 return None
             patch = read("changes.patch") if lines else b""
             if not lines:  # a clean copy: the commits' changes, from the engine's own clone
@@ -259,7 +435,7 @@ def _docker_archive(job_dir, archive_dir, repo, wt, branch, base):
                     if d_res.returncode != 0:
                         raise RuntimeError(f"git diff failed: {d_res.stderr.decode('utf-8', errors='replace').strip()}")
                     patch = d_res.stdout
-            job_dir.mkdir(parents=True, exist_ok=True)
+            job_bytes, record = _job_json(job_dir)
             tmp_dir = Path(tempfile.mkdtemp(prefix=".archive-", dir=str(job_dir)))
             try:
                 (tmp_dir / "bundle.bundle").write_bytes(files.pop("bundle.bundle"))
@@ -267,31 +443,54 @@ def _docker_archive(job_dir, archive_dir, repo, wt, branch, base):
                     (tmp_dir / "changes.patch").write_bytes(patch)
                 patch_name, patch = ("changes.patch" if patch else None), None
                 (tmp_dir / "untracked.tar").write_bytes(read("untracked.tar"))  # stored as read, never opened here
-                record = _record(job_dir)
                 manifest = {
                     "job": job, "issue": record.get("issue"), "pr": record.get("pr"), "stage": record.get("stage"),
                     "branch": branch or "", "head_sha": head_sha, "base": base_ref or "", "unmerged_commits": unmerged,
-                    "dirty": bool(lines), "status": lines,
+                    "verdict": _verdict(bool(lines), record), "dirty": bool(lines), "status": lines,
                     # ponytail: porcelain v1 C-quotes unusual names; slice 5's manifest v2 can normalise them
                     "untracked": [line[3:] for line in lines if line.startswith("?? ")],
                     "bundle": "bundle.bundle", "patch": patch_name,
                     "archived_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 }
-                (tmp_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-                _publish(tmp_dir, archive_dir)
-            except BaseException:
+                return _store(archive_dir, tmp_dir, manifest, job_bytes, repo)  # verify in the engine's clone
+            finally:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
-                raise
-            return archive_dir
         finally:
             _git(repo, "update-ref", "-d", temp_ref)
     finally:
         proc.remove_tree(out.parent)  # up to 1.5 GB of what the run wrote, already copied or refused
 
 
-def _record(job_dir):
+def status_lines(jobs_dir, jobs):
+    """The two lines `job summary` prints under its table (4.4): `cleanup refused: <job> <why>` for each of `jobs`
+    whose latest cleanup row in events.jsonl is refused and whose copy is still there, then `archives: <n> jobs,
+    <size> MB` for the whole project. Reads files only (no lock, gh or network); a bad row is skipped."""
+    jobs_dir, latest, out = Path(jobs_dir), {}, []
+    events = jobs_dir / "events.jsonl"
     try:
-        record = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
-        return record if isinstance(record, dict) else {}
-    except (OSError, ValueError):
-        return {}
+        text = events.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    for line in text.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("type") == "cleanup" and isinstance(row.get("job"), str):
+            latest[row["job"]] = row
+    for j in jobs:
+        row, copy = latest.get(j.get("id")), j.get("worktree")
+        if row and row.get("result") == "refused" and copy and (os.path.lexists(copy)):
+            out.append(f"cleanup refused: {j['id']} {' '.join(str(row.get('why') or '').split())}")
+    count = size = 0
+    for d in sorted(jobs_dir.iterdir()) if jobs_dir.is_dir() else []:
+        a = d / "archive"
+        if _link(d) or _link(a) or not a.is_dir():  # a planted link is never followed or counted
+            continue
+        count += 1
+        for root, _, names in os.walk(a, followlinks=False):
+            for n in names:
+                st = os.lstat(os.path.join(root, n))
+                size += 0 if _link(os.path.join(root, n)) else st.st_size
+    out.append(f"archives: {count} jobs, {size / 1048576:.1f} MB")
+    return out
