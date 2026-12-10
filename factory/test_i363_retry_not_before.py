@@ -126,6 +126,39 @@ def test_a_reset_already_past_resumes_at_once():
     assert last["retry_not_before"] == iso(past), last
     resumes(93)
 
+def clear():
+    """A fresh reading with both windows under their thresholds: the 429 is then not the subscription's."""
+    return e2e.quota_file(0.5, 3600, iso(time.time() + 3600))
+
+
+def builder_starts(n):
+    """When each of issue n's builder calls started, in seconds since the epoch (the call log is named by time_ns)."""
+    return [int(f.name.split("-")[0]) / 1e9 for f in sorted((e2e.TMP / "claude-calls").glob("*.json"))
+            if (c := json.loads(f.read_text()))["agent"] == "builder" and f"Issue: #{n}." in c["args"][c["args"].index("-p") + 1]]
+
+
+def test_a_clear_reading_with_a_far_reset_still_holds_and_a_near_one_waits_for_it():
+    far = int(time.time()) + 3600
+    e2e.label(94)
+    res = e2e.factory("run", "demo", FAKE_RESULT="builder=" + LIMIT % f"|{far}", QUOTA_FILE=clear())
+    assert res.returncode == 0 and f"at {iso(far)}" in res.stdout, res.stdout + res.stderr
+    last = rows(94)[-1]  # more than 480 s ahead: a hold, not a transient retry, even with room in both windows
+    assert (last["agent"], last["class"], last["retry_not_before"]) == ("builder", "quota", iso(far)), last
+    assert e2e.job_for_issue(94)["stage"] == "build", e2e.job_for_issue(94)
+    kept = rows(94)  # that reset passes; the next cut reports one a few seconds ahead
+    kept[-1]["retry_not_before"] = iso(time.time() - 60)
+    (e2e.JOBS / e2e.job_for_issue(94)["id"] / "usage.jsonl").write_text("".join(json.dumps(r) + "\n" for r in kept))
+    n_rows, n_calls = len(kept), len(builder_starts(94))
+    near = int(time.time()) + 5
+    res = e2e.factory("run", "demo", FAKE_RESULT="builder=" + LIMIT % f"|{near}", QUOTA_FILE=clear())
+    assert "passing reason" in res.stdout and "trying again" in res.stdout, res.stdout + res.stderr  # retried, not held
+    first, second = rows(94)[n_rows:n_rows + 2]
+    assert (first["class"], first["retry_not_before"]) == ("transient", iso(near)), first  # a passing wait
+    assert second["agent"] == "builder", second  # the retry, in the same run
+    starts = builder_starts(94)[n_calls:]
+    assert len(starts) >= 2 and starts[0] < near, starts  # the cut came before the reset, so the wait is real
+    assert starts[1] >= near - 0.1, (starts, near)  # binley: a little slack for the Windows clock
+
 
 if __name__ == "__main__":
     e2e.set_up()
