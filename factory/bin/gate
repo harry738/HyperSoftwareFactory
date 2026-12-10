@@ -480,6 +480,8 @@ def revert_run_docker(job, env, check, commit, base, paths):
             checkout = clean_checkout(job, commit)
         except SystemExit:  # git() die()s; advisory: a checkout that cannot be built only records nothing
             return None, "the fresh checkout could not be built"
+        if subprocess.run(["git", "cat-file", "-e", f"{base}^{{commit}}"], cwd=checkout, capture_output=True).returncode:
+            return None, f"the merge-base {base[:7]} is not in the fresh checkout"  # else put_back rm's every path: a false revert fail
         if problem := put_back(checkout, base, paths):
             return None, f"the revert could not be set up: {problem}"
         return run_property_docker(job["id"], checkout, env, check)

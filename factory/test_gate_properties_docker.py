@@ -68,7 +68,7 @@ def git(cwd, *args):
     return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=env, check=True).stdout.strip()
 
 
-def gate_case(name, props, checks="exit 0\n", mutation=None):
+def gate_case(name, props, checks="exit 0\n", mutation=None, side_base=False):
     """The docker-mode gate on branch `job` (x = 2, plus tests/check.sh) of the engine's clone, with `props` added at
     the merge-base (x = 1). Returns (exit code, checks.md, job dir, events, gate checkout path)."""
     tmp = TMP / name
@@ -87,6 +87,12 @@ def gate_case(name, props, checks="exit 0\n", mutation=None):
     git(repo, "push", "-q", "origin", "HEAD:main")
     git(repo, "fetch", "-q", "origin")
     base = git(repo, "rev-parse", "HEAD")
+    if side_base:  # props recorded at a commit on neither the job branch nor origin/main
+        git(repo, "checkout", "-q", "-b", "side")
+        (repo / "src" / "app.py").write_text("x = 0\n", newline="\n")
+        git(repo, "commit", "-q", "-am", "side")
+        base = git(repo, "rev-parse", "HEAD")
+        git(repo, "checkout", "-q", "main")
     git(repo, "checkout", "-q", "-b", "job")
     (repo / "src" / "app.py").write_text("x = 2\n", newline="\n")
     (repo / "tests").mkdir()
@@ -188,6 +194,13 @@ def test_no_head_run_after_a_mutation_run_that_did_not_finish_cleanly():
         assert [e["name"] for e in log if e["kind"] == "container"] == ["checks.sh", "mutation.sh"], log
         assert results(d) == [], results(d)
         assert "Properties: not run: the mutation run may have left the checkout changed" in md, md
+
+
+def test_no_revert_result_when_the_merge_base_is_not_in_the_fresh_checkout():
+    code, md, d, log, _ = gate_case("side-base", [PROVEN], side_base=True)
+    assert code == 0 and md.startswith("GATE: PASS"), md
+    assert results(d) == [("AC-1", "head", "pass")], results(d)  # no false revert fail from a checkout that lacks it
+    assert "is not in the fresh checkout" in md, md
 
 
 if __name__ == "__main__":
