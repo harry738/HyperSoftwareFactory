@@ -10,11 +10,14 @@ jobs/events.jsonl, jobs/*/usage.jsonl, and jobs/flakes.jsonl.
   write_journal(jobs, report) -> Path        writes <work>/<project>/journal/YYYY-MM-DD.md, replacing only that day's file
   job_journal_rows(jobs, job_id) -> list     one closed job's Worked / Didn't work / Do better rows; append_journal_rows writes them
   ratchet_gaps(jobs) -> list                 escapes / WORK-LOSS rows with no guard+test row in jobs/ratchet.jsonl (RM-111)
+  record_incident(jobs, kind, ref, at, text) an operator work-loss / escape journal row via append_journal_rows (RM-111)
+  record_link(jobs, ref, guard, test, commit, now=None)  appends an incident's guard+test row to jobs/ratchet.jsonl (RM-111)
 """
 
 import json
 import os
 import re
+import unicodedata
 from datetime import date, datetime, timedelta, timezone
 from statistics import median
 
@@ -671,6 +674,8 @@ def job_journal_rows(jobs, job_id):
 
 
 def _journal_key(r):
+    if r.get("source") == "operator":  # one row per incident ref, checked under rows.lock (RM-111)
+        return ("operator", r.get("ref"))
     if r.get("heading") == "do_better":  # its count grows between closes, so it is written once (design 5.1)
         return (r.get("job"), "do_better", r.get("kind"), (r.get("detail") or {}).get("class"))
     return (r.get("job"), r.get("heading"), r.get("text"))
@@ -708,18 +713,24 @@ def _filled(row, field):
     return isinstance(value, str) and bool(value.strip())
 
 
-def ratchet_gaps(jobs):
-    """Escapes and WORK-LOSS rows with no ratchet.jsonl row holding both a guard and a test (RM-111, design 5.5).
-
-    No date filter: a gap stays listed until it is linked, whatever the report window.
-    """
-    incidents = {}  # (source, ref) -> (kind, at); the first row in the file wins
+def _incidents(jobs):
+    """(source, ref) -> (kind, at) for every incident (design 5.5); the first row in each file wins."""
+    incidents = {}
     for row in _jsonl(jobs / "grading.jsonl"):
         if isinstance(row.get("job"), str) and row["job"] and row.get("grade") in INCIDENT_GRADES:
             incidents.setdefault(("grading", row["job"]), (row["grade"], row.get("at")))
     for row in _jsonl(jobs.parent / "journal" / "rows.jsonl"):
         if isinstance(row.get("ref"), str) and row["ref"] and row.get("kind") in INCIDENT_KINDS:
             incidents.setdefault(("journal", row["ref"]), (row["kind"], row.get("at")))
+    return incidents
+
+
+def ratchet_gaps(jobs):
+    """Escapes and WORK-LOSS rows with no ratchet.jsonl row holding both a guard and a test (RM-111, design 5.5).
+
+    No date filter: a gap stays listed until it is linked, whatever the report window.
+    """
+    incidents = _incidents(jobs)
     links = {}  # ref -> [missing fields per link row, file order]
     for row in _jsonl(jobs / "ratchet.jsonl"):
         if isinstance(row.get("ref"), str) and row["ref"]:
@@ -750,3 +761,79 @@ def _jsonl(path):
 def _gap_lines(gaps):
     return ["", "Ratchet gaps", *([f"  {g['ref']}  {g['kind']}  missing {', '.join(g['missing'])}" for g in gaps]
                                  or ["  none"])]
+
+
+# ---- Ratchet commands (RM-111, #422) ---------------------------------------
+
+REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+JOB_ID_RE = re.compile(r"[0-9]{3,}-.*")  # job ids are NNN-slug
+AT_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+COMMIT_RE = re.compile(r"[0-9a-f]{7,40}")
+
+
+def _line(name, value):
+    """Refuse an empty, over-long or unsafe text: any C* category (newline, U+202E, ...) or Zl / Zp (U+2028)."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} is empty")
+    if len(value) > TEXT_MAX:
+        raise ValueError(f"{name} is longer than {TEXT_MAX} characters")
+    if any((c := unicodedata.category(ch)).startswith("C") or c in ("Zl", "Zp") for ch in value):
+        raise ValueError(f"{name} has a control, format or line-separator character")
+    return value
+
+
+def record_incident(jobs, kind, ref, at, text):
+    """One operator work-loss / escape row in journal/rows.jsonl (design 5.1, 5.5). Every field comes from the
+    arguments; the clock is read only to refuse a future `at`. Raises ValueError and writes nothing on a refusal."""
+    if kind not in INCIDENT_KINDS:
+        raise ValueError(f"kind must be one of {', '.join(INCIDENT_KINDS)}")
+    if not isinstance(ref, str) or not REF_RE.fullmatch(ref):
+        raise ValueError("ref must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+    if JOB_ID_RE.fullmatch(ref) or (jobs / ref).exists():
+        raise ValueError(f"ref {ref} is a job id; grade the job instead")
+    if any(r.get("job") == ref and r.get("grade") in INCIDENT_GRADES for r in _jsonl(jobs / "grading.jsonl")):
+        raise ValueError(f"ref {ref} is already a graded incident")
+    if not isinstance(at, str) or not AT_RE.fullmatch(at):
+        raise ValueError("at must be YYYY-MM-DDTHH:MM:SSZ")
+    try:
+        when_ = datetime.strptime(at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        raise ValueError("at is not a real date and time") from None
+    if when_ > datetime.now(timezone.utc):  # the clock only refuses; it is never stored
+        raise ValueError("at is in the future")
+    _line("text", text)
+    row = {"v": 1, "at": at, "day": at[:10], "job": None, "issue": None, "closed_to": None,
+           "heading": "didnt_work", "kind": kind, "text": text, "detail": {}, "source": "operator",
+           "source_key": {"ref": ref}, "ref": ref}
+    if append_journal_rows(jobs, [row]) == 0:
+        raise ValueError(f"ref {ref} already recorded")
+    return row
+
+
+def record_link(jobs, ref, guard, test, commit, now=None):
+    """Append {ref, kind, guard, test, commit, at} to jobs/ratchet.jsonl under jobs/ratchet.lock (design 5.5).
+    `kind` is the incident's own; `at` is the time of writing. The incident and already-linked checks and the
+    append all happen under the lock. Raises ValueError and writes nothing on a refusal."""
+    import proc  # ponytail: as append_journal_rows, only the writer needs the lock helper
+    _line("guard", guard)
+    _line("test", test)
+    if not isinstance(commit, str) or not COMMIT_RE.fullmatch(commit):
+        raise ValueError("commit must match [0-9a-f]{7,40}")
+    jobs.mkdir(parents=True, exist_ok=True)
+    with (jobs / "ratchet.lock").open("w") as held:
+        proc.lock(held)
+        kinds = [kind for (_, r), (kind, _) in _incidents(jobs).items() if r == ref]
+        if not kinds:
+            raise ValueError(f"ref {ref} is not an incident")
+        if len(kinds) > 1:
+            raise ValueError(f"ref {ref} is ambiguous")
+        path = jobs / "ratchet.jsonl"
+        if any(r.get("ref") == ref and _filled(r, "guard") and _filled(r, "test") for r in _jsonl(path)):
+            raise ValueError(f"ref {ref} is already linked")
+        at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        row = {"ref": ref, "kind": kinds[0], "guard": guard, "test": test, "commit": commit, "at": at}
+        with open(path, "a", encoding="utf-8", newline="
+") as f:
+            f.write(json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "
+")
+    return row
