@@ -580,14 +580,14 @@ def ratchet_gaps(jobs):
     No date filter: a gap stays listed until it is linked, whatever the report window.
     """
     incidents = {}  # (source, ref) -> (kind, at); the first row in the file wins
-    for row in rows(jobs / "grading.jsonl"):
+    for row in _jsonl(jobs / "grading.jsonl"):
         if isinstance(row.get("job"), str) and row["job"] and row.get("grade") in INCIDENT_GRADES:
             incidents.setdefault(("grading", row["job"]), (row["grade"], row.get("at")))
-    for row in rows(jobs.parent / "journal" / "rows.jsonl"):
+    for row in _jsonl(jobs.parent / "journal" / "rows.jsonl"):
         if isinstance(row.get("ref"), str) and row["ref"] and row.get("kind") in INCIDENT_KINDS:
             incidents.setdefault(("journal", row["ref"]), (row["kind"], row.get("at")))
     links = {}  # ref -> [missing fields per link row, file order]
-    for row in rows(jobs / "ratchet.jsonl"):
+    for row in _jsonl(jobs / "ratchet.jsonl"):
         if isinstance(row.get("ref"), str) and row["ref"]:
             links.setdefault(row["ref"], []).append([f for f in ("guard", "test") if not _filled(row, f)])
     gaps = []
@@ -597,6 +597,20 @@ def ratchet_gaps(jobs):
         if missing:
             gaps.append({"ref": ref, "kind": kind, "at": at if isinstance(at, str) else None, "missing": missing})
     return sorted(gaps, key=lambda g: (g["at"] or "", g["ref"], g["kind"]))
+
+
+def _jsonl(path):
+    # ponytail: split on LF only and decode per line, so a U+2028 / U+0085 inside a string or one bad byte
+    # drops at most that line, never the incident or the report; only an unreadable file (OSError) is fatal
+    out = []
+    for line in path.read_bytes().split(b"\n") if path.exists() else []:
+        try:
+            row = json.loads(line.decode("utf-8"))
+        except ValueError:  # UnicodeDecodeError is a ValueError
+            continue
+        if isinstance(row, dict):
+            out.append(row)
+    return out
 
 
 def _gap_lines(gaps):

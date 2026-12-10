@@ -24,8 +24,8 @@ EXPECTED = [
 ]
 
 
-def lines(*rows):
-    return "".join(json.dumps(r) + "\n" for r in rows) + "not json\n[1, 2]\n"  # garbage is skipped
+def lines(*rows):  # garbage, including a line that is not UTF-8, is skipped
+    return "".join(json.dumps(r) + "\n" for r in rows).encode() + b"not json\n[1, 2]\n\xff\xfe garbage\n"
 
 
 def setup():
@@ -33,13 +33,16 @@ def setup():
         (HOME / "projects" / p).mkdir(parents=True)
         (HOME / "projects" / p / "config.json").write_text(json.dumps({"repo": "your-org/project-alpha"}))
     JOBS.mkdir(parents=True)
-    (JOBS / "grading.jsonl").write_text(lines(
+    (JOBS / "events.jsonl").write_text(json.dumps({  # one merged job, so --day 2026-06-10 has activity
+        "at": "2026-06-10T12:00:00Z", "job": "j-day", "issue": 7, "from": "merging", "to": "merged", "round": 1,
+    }) + "\n", encoding="utf-8")
+    (JOBS / "grading.jsonl").write_bytes(lines(
         {"at": "2026-01-02T00:00:00Z", "job": "j-rev", "pr": 1, "grade": "reverted", "by": [2]},  # older than any window
         {"at": "2026-01-03T00:00:00Z", "job": "j-hot", "pr": 3, "grade": "hot-fixed", "by": [4]},
         {"at": "2026-01-04T00:00:00Z", "job": "j-clean", "pr": 5, "grade": "clean", "by": []},
     ))
     (JOBS.parent / "journal").mkdir()
-    (JOBS.parent / "journal" / "rows.jsonl").write_text(lines(
+    (JOBS.parent / "journal" / "rows.jsonl").write_bytes(lines(
         {"v": 1, "day": "2026-03-01", "at": "2026-03-01T09:00:00Z", "heading": "didnt_work", "kind": "work-loss",
          "ref": "WL-1", "source": "operator", "text": "lost a worktree"},
         {"v": 1, "day": "2026-03-02", "at": "2026-03-02T09:00:00Z", "heading": "worked", "kind": "merged",
@@ -47,7 +50,7 @@ def setup():
         {"v": 1, "day": "2026-04-01", "at": "2026-04-01T09:00:00Z", "heading": "didnt_work", "kind": "escape",
          "ref": "E-2", "source": "operator", "text": "bug shipped"},
     ))
-    (JOBS / "ratchet.jsonl").write_text(lines(
+    (JOBS / "ratchet.jsonl").write_bytes(lines(
         {"ref": "j-hot", "kind": "hot-fixed", "guard": "checks.sh: lint", "test": "test_x.py", "commit": "abc"},
         {"ref": "WL-1", "kind": "work-loss", "guard": "hooks/guard.py", "test": "  "},  # whitespace is empty
         {"ref": "E-2", "kind": "escape", "guard": "gate rule", "test": ""},
@@ -74,17 +77,30 @@ def test_gaps_in_weekly_and_daily_json_cover_old_incidents():
     assert files() == before, "kaizen must not write any files"
 
 
-def test_gaps_in_text_even_on_a_day_with_no_activity():
+def test_gaps_in_text_on_days_with_and_without_activity():
     week = factory("kaizen", "demo")
     day = factory("kaizen", "demo", "--day", "2026-06-10")
+    quiet = factory("kaizen", "demo", "--day", "2026-06-11")
     want = ["", "Ratchet gaps", "  j-rev  reverted  missing guard, test", "  WL-1  work-loss  missing test",
             "  E-2  escape  missing guard"]
-    for res in (week, day):
+    for res in (week, day, quiet):
         assert res.returncode == 0 and res.stderr == "", res.stdout + res.stderr
         assert res.stdout.splitlines()[-5:] == want, res.stdout
-    assert "no activity" in day.stdout.splitlines()[0], day.stdout
+    assert "no activity" not in day.stdout and "  j-day  #7  rounds 1" in day.stdout, day.stdout
+    assert "no activity" in quiet.stdout.splitlines()[0], quiet.stdout
     for never in ("j-hot", "j-clean", "W-1"):
-        assert never not in week.stdout + day.stdout, never
+        assert never not in week.stdout + day.stdout + quiet.stdout, never
+
+
+def test_line_separators_inside_a_row_do_not_hide_it():
+    jobs = Path(tempfile.mkdtemp(prefix="factory-ratchet-sep-")) / "p" / "jobs"
+    (jobs.parent / "journal").mkdir(parents=True)
+    (jobs.parent / "journal" / "rows.jsonl").write_bytes("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in (
+        {"at": "2026-05-01T00:00:00Z", "kind": "work-loss", "ref": "WL-9", "text": "pasted line"},
+        {"at": "2026-05-02T00:00:00Z", "kind": "escape", "ref": "E-9", "text": "nel\x85and para"},
+    )).encode("utf-8"))
+    assert [(g["ref"], g["missing"]) for g in kaizen.ratchet_gaps(jobs)] == \
+        [("WL-9", ["guard", "test"]), ("E-9", ["guard", "test"])]
 
 
 def test_no_input_files_prints_none():
