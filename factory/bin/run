@@ -625,7 +625,8 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools, policy=No
     before = [r for r in usage(j) if r["agent"] == agent and r["round"] == j["round"]]
     if before and (before[-1].get("class") == "quota" or "why" in before[-1]):  # cut by the usage limit (or its cap)
         # Checked again on read: a malformed or far-off value (a hand-edited row) holds nothing.
-        if before[-1].get("class") == "quota" and (at := harness.reset_at(before[-1].get("retry_not_before"))) \n                and at > datetime.now(timezone.utc):
+        if before[-1].get("class") == "quota" and (at := harness.reset_at(before[-1].get("retry_not_before"))) \
+                and at > datetime.now(timezone.utc):
             # Before the gate and the reservation: no row, so the 3-hold count is unchanged.
             raise Halt(f"{j['id']}'s {agent} stage is held for the subscription's usage limit until "
                        f"{before[-1]['retry_not_before']}, the reset the CLI reported. The job stays in its stage.")
