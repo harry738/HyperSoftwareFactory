@@ -236,7 +236,8 @@ def test_ref_to_unknown_lab_or_model():
 def test_ref_to_unlisted_role():
     refused(VALID, project(sensitive_reviewers={"security": "codex:gpt-x"}), "does not list the role reviewer-security")
     narrowed = central(claude=lab(CLAUDE, roles=["builder", "reviewer-code"]))
-    refused(narrowed, project(surface_reviewers={}, sensitive_reviewers={"ux": "sonnet"}), "sensitive_reviewers.ux: unknown model ref sonnet")
+    refused(narrowed, project(surface_reviewers={}, sensitive_reviewers={"ux": "sonnet"}),
+            "sensitive_reviewers.ux: unknown model ref sonnet")
 
 
 def test_ref_needs_project_opt_in():
