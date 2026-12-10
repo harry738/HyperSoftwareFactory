@@ -259,6 +259,48 @@ def test_an_empty_git_dir_inside_an_outer_repo_is_refused_and_kept():
     assert len(r) == 1 and r[0]["result"] == "refused" and "not a git checkout" in r[0]["why"], r
 
 
+def test_docker_archive_refuses_when_the_engine_branch_holds_commits_the_clone_dropped():
+    """An agent resets its clone after an import: the archive run's HEAD lacks the engine branch's commits. The archive
+    must refuse (the caller then deletes nothing), not report a clean copy."""
+    import types
+    import archive
+    proc = archive.proc
+    rec, wt, d = make_job("014-docker-dropped", "building", pr=None)
+    (wt / "built.txt").write_text("imported work\n")
+    git(wt, "add", "built.txt")
+    git(wt, "commit", "-q", "-m", "imported")  # the engine's refs/heads/factory/014-docker-dropped
+    scratch = TMP / "clone-014"  # the clone after `git reset --hard origin/main`
+    subprocess.run(["git", "clone", "-q", "-b", "main", str(BARE), str(scratch)], check=True, capture_output=True)
+    git(scratch, "branch", rec["branch"], "main")
+    run_dir = TMP / "run-014"
+
+    def fake_git_run(role, job_id):
+        (run_dir / "out").mkdir(parents=True, exist_ok=True)
+        out = run_dir / "out"
+        git(scratch, "bundle", "create", str(out / "bundle.bundle"), rec["branch"])
+        (out / "head").write_text(git(scratch, "rev-parse", "main").stdout)
+        for name in ("changes.patch", "untracked.tar", "status"):
+            (out / name).write_bytes(b"")
+        return run_dir / "in", out
+
+    saved = proc.git_run, proc.run_command, proc.communicate
+    proc.git_run = fake_git_run
+    proc.run_command = lambda *a, **k: types.SimpleNamespace(returncode=0)
+    proc.communicate = lambda p, timeout=None: (b"",)
+    try:
+        try:
+            archive.archive_unmerged(d, REPO, wt, rec["branch"], base="origin/main", docker=True)
+            raise AssertionError("the archive did not refuse")
+        except RuntimeError as e:
+            assert "has commits the clone does not" in str(e), e
+        assert not (d / "archive").exists() and has_branch(REPO, rec["branch"])
+        git(wt, "reset", "-q", "--hard", "origin/main")  # control: branch now inside the clone's HEAD
+        assert archive.archive_unmerged(d, REPO, wt, rec["branch"], base="origin/main", docker=True) is None
+    finally:
+        proc.git_run, proc.run_command, proc.communicate = saved
+    git(REPO, "worktree", "remove", "--force", str(wt))
+
+
 if __name__ == "__main__":
     try:
         for name, fn in list(globals().items()):

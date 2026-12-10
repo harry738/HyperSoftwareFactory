@@ -235,6 +235,11 @@ def _docker_archive(job_dir, archive_dir, repo, wt, branch, base):
         if _git(repo, "update-ref", temp_ref, sha).returncode != 0:
             raise RuntimeError(f"git update-ref {temp_ref} failed")
         try:
+            # The engine's branch (set by import_commits) may hold commits the clone has since dropped (a reset or
+            # rewrite); the caller deletes that branch, so refuse unless the archived HEAD contains it.
+            if branch and _git(repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0:
+                if _git(repo, "merge-base", "--is-ancestor", f"refs/heads/{branch}", sha).returncode != 0:
+                    raise RuntimeError(f"the engine's branch {branch} has commits the clone does not")
             base_ref = _resolve_base(repo, base)
             unmerged = 1
             if base_ref:
