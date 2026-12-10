@@ -136,6 +136,19 @@ def test_two_stops_in_one_round_and_a_later_merge_dedupe_right():
         rs[0], sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
+def test_long_multiline_parts_stay_one_capped_line():
+    jobs = jobs_dir("long")
+    long = "y" * 300 + "\nX"
+    write(jobs, [ev("2026-12-06T09:00:00Z", "001-a", "needs-human", 1, stopped_in=long, decision="ESCALATE")],
+          [{"day": "2026-12-06", "agent": "builder", "round": 1, "ok": False, "class": long},
+           {"day": "2026-12-06", "agent": long, "round": 1, "run": long, "ok": False, "class": long, "why": long}])
+    rs = kaizen.job_journal_rows(jobs, "001-a")
+    assert sorted(r["kind"] for r in rs) == ["needs-human", "repeat-class", "stage-failed", "stage-failed"], rs
+    for r in rs:
+        assert len(r["text"]) <= kaizen.TEXT_MAX and "\n" not in r["text"], r["text"]
+    assert rs[0]["text"].split(", at ")[1].startswith("2026-12-06T09:00:00Z")  # the `at` part is never cut
+
+
 # ---- `job reject` drives save() ---------------------------------------------
 
 HOME = TMP / "home"

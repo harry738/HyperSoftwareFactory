@@ -566,15 +566,24 @@ def write_journal(jobs, rep):
 
 CLOSES = ("merged", "rejected", "needs-human")
 TEXT_MAX = 200
+PART_MAX = 40  # each model-influenced key part (stage, class, run); capped so the key itself stays short
+
+
+def _part(value):
+    """One key part on one line, at most PART_MAX characters. Parts are capped, not the whole key,
+    so the trailing `at` that tells two stops apart is never cut off."""
+    value = _one_line(value)
+    return value if len(value) <= PART_MAX else value[:PART_MAX - 3] + "..."
 
 
 def _cut(key, reason):
-    """key + reason in at most TEXT_MAX characters; only the reason is cut, the key never is."""
+    """key + reason in at most TEXT_MAX characters, one line. The reason is cut first; the key is built
+    from _part-capped pieces, and the final slice is only a backstop."""
     reason = _one_line(reason)
     room = TEXT_MAX - len(key)
     if len(reason) > room:
         reason = reason[:max(room - 3, 0)] + "..."
-    return key + reason
+    return _one_line(key + reason)[:TEXT_MAX]
 
 
 def _event_day(row):
@@ -627,7 +636,7 @@ def job_journal_rows(jobs, job_id):
             continue
         stage = str(r.get("stopped_in") or r.get("from") or r["to"]).strip()
         rnd = _int(r.get("round"))
-        key = f"{stage} -> {r['to']}, round {rnd if rnd is not None else '-'}, at {r['at']}: "
+        key = f"{_part(stage)} -> {r['to']}, round {rnd if rnd is not None else '-'}, at {r['at']}: "
         out.append(row("didnt_work", r["to"], _cut(key, _event_reason(r)),
                        {"stage": stage, "round": rnd, "class": _event_failure_class(r)},
                        "events", {"at": r["at"], "to": r["to"]}, r["at"], _event_day(r), r.get("issue")))
@@ -638,17 +647,17 @@ def job_journal_rows(jobs, job_id):
             continue
         stage, cls, rnd, run = _usage_stage(r), _usage_class(r), _int(r.get("round")), r.get("run")
         classes.setdefault(cls, []).append(_usage_day(r))
-        key = (f"stage {stage} round {rnd if rnd is not None else '-'}"
-               + (f" run {run}" if run is not None else "") + f" failed, usage line {n}: {cls}")
+        key = (f"stage {_part(stage)} round {rnd if rnd is not None else '-'}"
+               + (f" run {_part(run)}" if run is not None else "") + f" failed, usage line {n}: {_part(cls)}")
         reason = _usage_reason(r)
-        text_ = _cut(key + ": ", reason) if reason != cls else key
+        text_ = _cut(key + ": ", reason) if reason != cls else _cut(key, "")
         out.append(row("didnt_work", "stage-failed", text_, {"stage": stage, "round": rnd, "class": cls},
                        "usage", {"agent": r.get("agent"), "round": r.get("round"), "run": run, "line": n},
                        None, _usage_day(r)))
 
     for cls, days in classes.items():
         if len(days) >= 2:
-            out.append(row("do_better", "repeat-class", f"failure class {cls}, {len(days)}x in failed stage runs",
+            out.append(row("do_better", "repeat-class", _cut(f"failure class {_part(cls)}, {len(days)}x in failed stage runs", ""),
                            {"class": cls, "count": len(days)}, "usage", {"class": cls}, None, days[-1]))
     rounds = max((_int(m.get("round")) or 0 for m in mine), default=0)
     if rounds > 1:
