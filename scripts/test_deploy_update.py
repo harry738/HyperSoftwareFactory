@@ -28,7 +28,7 @@ import proc  # noqa: E402
 TMP = Path(tempfile.mkdtemp(prefix="deploy-update-"))
 FAKE = TMP / "fake_docker.py"
 FAKE.write_text(r'''
-import json, os, subprocess, sys
+import json, os, subprocess, sys, time
 from pathlib import Path
 argv, state = sys.argv[1:], Path(os.environ["FAKE_STATE"])
 cfg = json.loads(state.read_text())
@@ -38,7 +38,11 @@ with open(os.environ["FAKE_RECORD"], "a") as f:
                         "env": {k: v for k, v in os.environ.items() if k.startswith("HSF_")}}) + "\n")
 rest = argv[argv.index("compose") + 3:]  # after compose -f deploy/compose.yaml
 if rest[:4] == ["exec", "-T", "control", "python"]:
-    code, deadline = rest[5], rest[7]
+    code, deadline = rest[5], str(cfg.get("holder_deadline", rest[7]))
+    if "holder_rc" in cfg:  # a holder that cannot even start (no python, a failed import)
+        sys.exit(cfg["holder_rc"])
+    if cfg.get("dirty_while_waiting"):
+        Path("late.txt").write_text("x")
     env = {k: v for k, v in os.environ.items() if k != "FACTORY_HOME"}
     env.update(HOME=os.environ["FAKE_HOME"], USERPROFILE=os.environ["FAKE_HOME"])
     sys.exit(subprocess.call([sys.executable, "-c", code, os.environ["FAKE_BIN"], deadline], env=env))
@@ -48,6 +52,7 @@ if rest[:5] == ["exec", "-T", "control", "factory", "--version"]:
     print(cfg["identity"])
     sys.exit(0)
 if rest[:1] == ["build"]:
+    time.sleep(cfg.get("build_sleep", 0))
     sys.exit(cfg.get("build_rc", 0))
 if rest[:1] == ["up"]:
     cfg["identity"] = cfg["after"]
@@ -218,6 +223,45 @@ def test_a_failed_build_releases_the_locks_and_restarts_nothing():
     res = case.update()
     assert res.returncode == 1 and f"build failed; control still runs {old}" in res.stderr, (res.stdout, res.stderr)
     assert "up" not in case.verbs(), case.verbs()
+    assert all(lockable(case.lock(p)) for p in ("alpha", "beta"))
+
+
+def test_a_holder_that_ends_without_the_locks_is_named_not_a_run():
+    case = Case()
+    head = case.short()
+    case.advance()
+    case.configure(holder_rc=3)
+    started = time.monotonic()
+    res = case.update()
+    assert res.returncode == 1, (res.stdout, res.stderr)
+    assert "the lock holder in control ended without taking the locks (exit 3)" in res.stderr, res.stderr
+    assert "in progress" not in res.stderr and time.monotonic() - started < 60
+    assert case.verbs() == ["version", "holder"], case.verbs()
+    assert case.short() == head
+
+
+def test_a_checkout_changed_while_waiting_builds_nothing():
+    case = Case()
+    head = case.short()
+    case.advance()
+    case.configure(dirty_while_waiting=True)
+    res = case.update()
+    assert res.returncode == 1, (res.stdout, res.stderr)
+    assert "the checkout changed while waiting; nothing was built or restarted" in res.stderr, res.stderr
+    assert not {"build", "up"} & set(case.verbs()), case.verbs()
+    assert case.short() == head
+    assert all(lockable(case.lock(p)) for p in ("alpha", "beta"))
+
+
+def test_a_holder_gone_before_the_restart_restarts_nothing():
+    case = Case()
+    old = f"hsf 0.2.0+{case.short()}"
+    new = case.advance()
+    case.configure(after=f"hsf 0.2.0+{new}", holder_deadline=2, build_sleep=6)
+    res = case.update()
+    assert res.returncode == 1, (res.stdout, res.stderr)
+    assert f"holder ended); image built but nothing restarted, control still runs {old}" in res.stderr, res.stderr
+    assert case.verbs() == ["version", "holder", "build"], case.verbs()
     assert all(lockable(case.lock(p)) for p in ("alpha", "beta"))
 
 

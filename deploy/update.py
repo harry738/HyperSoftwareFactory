@@ -76,6 +76,15 @@ def refuse(msg):
     sys.exit(1)
 
 
+def tree_moved():
+    """Why the checkout cannot be built as is (dirty, or not on main), or None."""
+    if git("status", "--porcelain").stdout.strip():
+        return "the checkout has uncommitted or untracked files; commit or remove them first"
+    if git("symbolic-ref", "--short", "-q", "HEAD").stdout.strip() != "main":
+        return "the checkout is not on branch main; check out main first"
+    return None
+
+
 def control_version():
     """What `factory --version` prints in control, or None when control does not answer."""
     res = subprocess.run([*COMPOSE, "exec", "-T", "control", "factory", "--version"], capture_output=True, text=True,
@@ -104,10 +113,8 @@ def main(argv=None):
     ap.add_argument("--wait", type=int, default=3600, help="seconds to wait for runs in progress (default 3600)")
     wait = ap.parse_args(argv).wait
 
-    if git("status", "--porcelain").stdout.strip():
-        refuse("the checkout has uncommitted or untracked files; commit or remove them first")
-    if git("symbolic-ref", "--short", "-q", "HEAD").stdout.strip() != "main":
-        refuse("the checkout is not on branch main; check out main first")
+    if tree_moved():
+        refuse(tree_moved())
     if git("fetch", "origin", "main").returncode != 0:
         refuse("git fetch origin main failed")
     if git("merge-base", "--is-ancestor", "HEAD", "origin/main").returncode != 0:
@@ -133,8 +140,10 @@ def main(argv=None):
             line = lines.get(timeout=max(0.0, end - time.monotonic()))
         except queue.Empty:
             break
-        if line is None:
-            break
+        if line is None:  # the holder ended without taking the locks: not a run in progress
+            release(holder)
+            refuse(f"the lock holder in control ended without taking the locks (exit {holder.returncode}); "
+                   "nothing was built or restarted")
         if line.startswith("waiting "):
             busy = line.split()[1]
         ok = line == "held"
@@ -142,14 +151,25 @@ def main(argv=None):
         release(holder)
         refuse(f"a run is still in progress for {busy} after {wait}s; nothing was built or restarted")
 
+    # The wait can be long: the tree that is built must still be the clean main the RM-108 stamp claims.
+    if tree_moved():
+        release(holder)
+        refuse("the checkout changed while waiting; nothing was built or restarted")
     if git("merge", "--ff-only", "origin/main").returncode != 0:
         release(holder)
         refuse("git merge --ff-only origin/main failed; nothing was built or restarted")
+    if tree_moved():
+        release(holder)
+        refuse("the checkout changed while waiting; nothing was built or restarted")
     version, head = expected()
     env = {**os.environ, "HSF_VERSION": version, "HSF_REVISION": head}
     if subprocess.run([*COMPOSE, "build"], env=env, stdin=subprocess.DEVNULL).returncode != 0:
         release(holder)
         refuse(f"build failed; control still runs {old}")
+    if holder.poll() is not None:  # past its deadline, or control restarted: a run may have started since
+        release(holder)
+        refuse(f"the run locks were released before the restart (holder ended); image built but nothing "
+               f"restarted, control still runs {old}")
     # Recreating control ends the holder with the old container, and with it every lock it held.
     up = subprocess.run([*COMPOSE, "up", "-d", "--no-build", "--force-recreate"], stdin=subprocess.DEVNULL)
     release(holder)
