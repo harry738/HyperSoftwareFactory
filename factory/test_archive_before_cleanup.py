@@ -283,10 +283,10 @@ def test_docker_archive_refuses_when_the_engine_branch_holds_commits_the_clone_d
             (out / name).write_bytes(b"")
         return run_dir / "in", out
 
-    saved = proc.git_run, proc.run_command, proc.communicate
+    saved = proc.git_run, proc.run_command, proc.wait_tail
     proc.git_run = fake_git_run
     proc.run_command = lambda *a, **k: types.SimpleNamespace(returncode=0)
-    proc.communicate = lambda p, timeout=None: (b"",)
+    proc.wait_tail = lambda p, timeout=None: b""
     try:
         try:
             archive.archive_unmerged(d, REPO, wt, rec["branch"], base="origin/main", docker=True)
@@ -297,8 +297,16 @@ def test_docker_archive_refuses_when_the_engine_branch_holds_commits_the_clone_d
         git(wt, "reset", "-q", "--hard", "origin/main")  # control: branch now inside the clone's HEAD
         assert archive.archive_unmerged(d, REPO, wt, rec["branch"], base="origin/main", docker=True) is None
     finally:
-        proc.git_run, proc.run_command, proc.communicate = saved
+        proc.git_run, proc.run_command, proc.wait_tail = saved
     git(REPO, "worktree", "remove", "--force", str(wt))
+
+
+def test_an_archive_run_that_prints_without_end_costs_only_its_tail():
+    import proc
+    script = "import sys; [sys.stdout.write('x' * 99 + chr(10)) for i in range(20000)]; sys.stdout.write('END')"
+    p = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    said = proc.wait_tail(p, timeout=60, keep=131072)
+    assert p.returncode == 0 and said.endswith(b"END") and len(said) <= 131072, len(said)  # 2 MB printed
 
 
 if __name__ == "__main__":

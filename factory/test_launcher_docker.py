@@ -386,7 +386,7 @@ def setup_and_checks(stand_in):
     assert res.returncode != 0, res.stdout + res.stderr
     mine = [r for r in map(json.loads, (t.JOBS / "events.jsonl").read_text().splitlines()) if r.get("job") == j4["id"]]
     assert [r for r in mine if r.get("type") == "cleanup" and r["result"] == "refused"
-            and r["why"].startswith("archive failed:")], mine
+            and r["why"].startswith("archive failed:") and "status" in r["why"] and "size limit" in r["why"]], mine
     assert t.job_for_issue(4)["stage"] == "needs-human"
     clone4 = Path(j4["worktree"])
     assert clone4.exists() and len(list(clone4.iterdir())) > 6000 and t.rev("rev-parse", j4["branch"]), "all kept"

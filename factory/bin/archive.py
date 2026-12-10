@@ -208,18 +208,20 @@ def _docker_archive(job_dir, archive_dir, repo, wt, branch, base):
     except SystemExit as e:
         raise RuntimeError(f"the archive run could not start: {e}") from None
     try:
-        try:
-            said = proc.communicate(p, timeout=ARCHIVE_TIMEOUT)[0] or b""
+        try:  # agent-written git config in the clone can print without limit: only the output's tail is kept
+            said = proc.wait_tail(p, timeout=ARCHIVE_TIMEOUT)
         except subprocess.TimeoutExpired:
             raise RuntimeError(f"the archive run took over {ARCHIVE_TIMEOUT}s and was stopped") from None
         if p.returncode != 0:
-            tail = said.decode("utf-8", "replace").strip()[-2000:]
-            raise RuntimeError(f"the archive run failed with exit {p.returncode}: {tail}")
-        limits = {"bundle.bundle": proc.BUNDLE_LIMIT, "changes.patch": proc.BUNDLE_LIMIT,
-                  "untracked.tar": proc.BUNDLE_LIMIT, "status": proc.OUTPUT_LIMIT, "head": proc.OUTPUT_LIMIT}
-        files = {name: proc.read_output(out, name, limit) for name, limit in limits.items()}
-        if missing := [name for name, data in files.items() if data is None]:
-            raise RuntimeError(f"the archive run wrote no {', '.join(missing)}, a link, or one over its size limit")
+            said = said.decode("utf-8", "replace").strip()[-2000:]
+            raise RuntimeError(f"the archive run failed with exit {p.returncode}: {said}")
+        def read(name, limit=proc.BUNDLE_LIMIT):  # one large file in memory at a time: each is read when it is used
+            data = proc.read_output(out, name, limit)
+            if data is None:
+                raise RuntimeError(f"the archive run wrote no {name}, a link, or one over its size limit")
+            return data
+        files = {"bundle.bundle": read("bundle.bundle"), "status": read("status", proc.OUTPUT_LIMIT),
+                 "head": read("head", proc.OUTPUT_LIMIT)}
         head_sha = files["head"].decode("utf-8", "replace").strip()
         if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head_sha):
             raise RuntimeError(f"the archive run's head is not a full SHA: {head_sha[:80]!r}")
@@ -249,7 +251,7 @@ def _docker_archive(job_dir, archive_dir, repo, wt, branch, base):
                 unmerged = int(cnt.stdout.decode("utf-8", errors="replace").strip() or "0")
             if unmerged == 0 and not lines:
                 return None
-            patch = files["changes.patch"]
+            patch = read("changes.patch") if lines else b""
             if not lines:  # a clean copy: the commits' changes, from the engine's own clone
                 patch = b""
                 if base_ref:
@@ -260,10 +262,11 @@ def _docker_archive(job_dir, archive_dir, repo, wt, branch, base):
             job_dir.mkdir(parents=True, exist_ok=True)
             tmp_dir = Path(tempfile.mkdtemp(prefix=".archive-", dir=str(job_dir)))
             try:
-                (tmp_dir / "bundle.bundle").write_bytes(files["bundle.bundle"])
-                (tmp_dir / "untracked.tar").write_bytes(files["untracked.tar"])  # stored as read, never opened here
+                (tmp_dir / "bundle.bundle").write_bytes(files.pop("bundle.bundle"))
                 if patch:
                     (tmp_dir / "changes.patch").write_bytes(patch)
+                patch_name, patch = ("changes.patch" if patch else None), None
+                (tmp_dir / "untracked.tar").write_bytes(read("untracked.tar"))  # stored as read, never opened here
                 record = _record(job_dir)
                 manifest = {
                     "job": job, "issue": record.get("issue"), "pr": record.get("pr"), "stage": record.get("stage"),
@@ -271,7 +274,7 @@ def _docker_archive(job_dir, archive_dir, repo, wt, branch, base):
                     "dirty": bool(lines), "status": lines,
                     # ponytail: porcelain v1 C-quotes unusual names; slice 5's manifest v2 can normalise them
                     "untracked": [line[3:] for line in lines if line.startswith("?? ")],
-                    "bundle": "bundle.bundle", "patch": "changes.patch" if patch else None,
+                    "bundle": "bundle.bundle", "patch": patch_name,
                     "archived_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 }
                 (tmp_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

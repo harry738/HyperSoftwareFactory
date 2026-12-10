@@ -237,6 +237,12 @@ def test_the_git_runs_get_the_clone_their_folders_and_no_cache_or_session():
         "/out": ("project-alpha/runs/007-add-a-page/head/out", False),
         "/job": ("project-alpha/runs/007-add-a-page/head/in", True),
     }
+    archive = request(role="archive", command=proc.git_command("archive", "007-add-a-page"), env={})
+    assert mounts(launcher.docker_args(archive)[0]) == {
+        "/work": ("project-alpha/worktrees/007-add-a-page", True),  # read-only: archive stays out of WRITES_WORK
+        "/out": ("project-alpha/runs/007-add-a-page/archive/out", False),
+        "/job": ("project-alpha/runs/007-add-a-page/archive/in", True),
+    }
     assert proc.git_command("bundle", "007-add-a-page")[-1] == "refs/heads/factory/007-add-a-page"
     assert proc.git_command("head", "007-add-a-page")[-1] == "refs/heads/factory/007-add-a-page"
 

@@ -41,6 +41,7 @@ As a script: `python factory/bin/proc.py stop-port <port>`, for agents stopping 
 Hanging up, by killing this process, kills the container.
 """
 
+import collections
 import hashlib
 import json
 import os
@@ -51,6 +52,7 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -805,6 +807,22 @@ def communicate(p, **kwargs):
         raise
 
 
+def wait_tail(p, timeout=None, keep=262144):
+    """Wait for a process run_command started with stdout=PIPE and return the last `keep` or so bytes it printed.
+    Unlike communicate, output that never ends costs at most `keep` bytes of memory. Stops the process on failure."""
+    tail = collections.deque(maxlen=max(1, keep // 65536))
+    reader = threading.Thread(target=lambda: tail.extend(iter(lambda: p.stdout.read(65536), b"")), daemon=True)
+    reader.start()
+    try:
+        p.wait(timeout=timeout)
+    except BaseException:
+        kill_tree(p.pid)
+        p.kill()
+        raise
+    reader.join(10)
+    return b"".join(tail)
+
+
 def launch_request(stage, job_id, cmd):
     """The launcher request for one run. An agent stage carries the JOB_ENV values that are set in this
     environment; a checks.sh, setup.sh or git run carries none, so project and branch code never gets the model login."""
@@ -900,9 +918,10 @@ def check_bundle(data, ref, repo, name="job.bundle"):
     """The commit a bundle a job container wrote carries, after checking it as data: a version 2 bundle with no
     prerequisites, of `ref` alone at a full SHA, whose objects pass git's checks (index-pack --strict, which also
     stores them in `repo`, the engine's clone) and whose SHA is a commit there. Raises ValueError naming `name`."""
-    top, blank, pack = data.partition(b"\n\n")
+    cut = data.find(b"\n\n")
+    top, pack = data[:max(cut, 0)], memoryview(data)[cut + 2:]  # a view, not a second copy of up to 500 MB
     lines = top.decode("utf-8", "replace").split("\n")
-    if not blank or lines[0] != "# v2 git bundle":
+    if cut < 0 or lines[0] != "# v2 git bundle":
         raise ValueError(f"{name} is not a version 2 git bundle")
     if any(line.startswith("-") for line in lines[1:]):
         raise ValueError(f"{name} needs commits it does not carry")
