@@ -144,7 +144,7 @@ def test_each_revert_run_gets_a_fresh_reverted_checkout_removed_after_with_no_ho
     heads, reverts = calls[1:3], calls[3:]
     assert all(log[i]["app"] == "x = 2\n" for i in heads), [log[i] for i in heads]
     gate_dir = str(Path(checkout).parent)
-    first_removal = next(i for i, e in enumerate(log) if e["kind"] == "remove")
+    first_removal = next(i for i, e in enumerate(log) if e["kind"] == "remove" and i > heads[-1])  # the finally
     assert heads[-1] < first_removal < reverts[0], "head runs on the gate's checkout, reverts after it is removed"
     for i in reverts:
         call = log[i]

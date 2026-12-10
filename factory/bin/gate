@@ -492,7 +492,8 @@ def property_plan(job_id, repo, commit):
     malformed row stops the runs where 5a's loop stopped them."""
     for id, prop in {r["id"]: r for r in ledger.rows(JOBS / job_id) if r["type"] == "property"}.items():
         code_paths = [p for p in prop["covers"] if p not in prop["tests"]]
-        yield id, prop, code_paths, [p for p in code_paths if not at(repo, prop["commit"], p) and not at(repo, commit, p)]
+        absent = [p for p in code_paths if not at(repo, prop["commit"], p) and not at(repo, commit, p)]
+        yield id, prop, code_paths, absent
 
 
 def run_properties(job_id, repo, commit, checks_sha256, plan, head, revert):
@@ -627,7 +628,7 @@ def gate(job_id, merge):
                                  for id, prop, _, absent in plan if not absent}
                     except Stopped:
                         raise
-                    except Exception as e:  # noqa: BLE001 - advisory: a malformed property row never changes the verdict
+                    except Exception as e:  # noqa: BLE001 - advisory: a malformed row never changes the verdict
                         plan_error = e
         finally:
             if DOCKER:  # pass or fail, the clean checkout and its setup's cache go
