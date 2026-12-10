@@ -27,7 +27,9 @@
                                                                      config folder; clones and writes nothing. --json
                                                                      prints [{"id", "ok", "what", "fix", "change"}],
                                                                      plus "payload" (a digest of what the fix writes)
-                                                                     on a row with a change
+                                                                     on a row with a change, and "status" (pass, warn
+                                                                     or fail) on the claude, claude-version and
+                                                                     claude-api-key rows from harness.test_environment
   factory setup <project> [--fix <id> [--approve <hash>]]            the onboarding wizard: for each row the checklist
                                                                      can fix, explain it, show the change and ask y/N.
                                                                      --fix makes one row's change without asking;
@@ -87,6 +89,7 @@ from urllib.parse import quote
 
 import acceptance  # factory/bin/acceptance.py: the issue's acceptance criteria, as the spec gate reads them
 import evidence  # factory/bin/evidence.py: the signed evidence bundle, written by job
+import harness  # factory/bin/harness.py: the lab's readiness rows (RM-088)
 import kaizen  # factory/bin/kaizen.py: the weekly Kaizen report (RM-068)
 import pins  # factory/bin/pins.py: the python and node versions a project's CI pins (RM-080)
 import proc  # factory/bin/proc.py: the MCP grant check shared with run
@@ -248,8 +251,10 @@ def pins_row(repo, name, central, config):
 
 def readiness_rows(repo, conf):
     """What the factory needs before the first job, as {"id", "ok", "what", "fix", "change"} rows. A checklist,
-    not a score. change is what `factory setup` would do about the row, or "". It only reads: gh is asked GET
-    requests, but for the one no-op write in setup.write_row, which sends an empty-body PATCH to a label."""
+    not a score. change is what `factory setup` would do about the row, or "". The claude, claude-version and
+    claude-api-key rows come from harness.test_environment and also carry its "status" (pass, warn or fail). It
+    only reads: gh is asked GET requests, but for the one no-op write in setup.write_row, which sends an
+    empty-body PATCH to a label."""
     config = json.loads((conf / "config.json").read_text(encoding="utf-8"))
 
     def works(cmd):
@@ -269,22 +274,26 @@ def readiness_rows(repo, conf):
         auth = json.loads(output([*claude, "auth", "status"]) or "{}")
     except ValueError:
         auth = {}
-    version = output([*claude, "--version"])
     package = json.loads((repo / "package.json").read_text()) if (repo / "package.json").exists() else {}
     tests = ("test" in package.get("scripts", {}) or any((repo / p).exists() for p in ("tests", "test", "pytest.ini", "go.mod", "Cargo.toml"))
              or setup.python_tests(repo))
     wanted = set(config.get("labels", {}).values())
     have = repo_labels(repo, wanted)
     row = lambda id, ok, what, fix: {"id": id, "ok": bool(ok), "what": what, "fix": fix, "change": ""}
+    fixes = {"claude": "install it and sign in (claude setup-token for a container)",
+             "claude-version": "claude --version gave nothing; a CLI too old for a model fails every stage",
+             "claude-api-key": "unset ANTHROPIC_API_KEY where the factory runs, so the CLI uses the subscription login"}
+    lab = {r["id"]: {**row(r["id"], r["status"] == "pass", r["what"], fixes[r["id"]]), "status": r["status"]}
+           for r in harness.test_environment("claude")}
     rows = [
         row("gh", works([*GH, "api", "user"]), "GitHub CLI signed in", "set GH_TOKEN to the project's fine-grained token"),
         row("ci-runs", works([*GH, "api", "repos/{owner}/{repo}/actions/runs?per_page=1"]), "token can read CI runs",
             "give the token Actions: read and write, so CI that never started is seen and re-run"),
-        row("claude", shutil.which(CLAUDE[0]), "Claude Code installed", "install it and sign in (claude setup-token for a container)"),
+        lab["claude"],
         row("claude-auth", isinstance(auth, dict) and auth.get("loggedIn") is True, "Claude Code signed in",
             "run claude auth login (claude setup-token for a container); a signed-in desktop app does not sign in the CLI"),
-        row("claude-version", version, f"Claude Code version {version}".strip(),
-            "claude --version gave nothing; a CLI too old for a model fails every stage"),
+        lab["claude-version"],
+        lab["claude-api-key"],
         row("tests", tests, "tests in the repo", "the gate is only as good as the project's own tests"),
         *setup.rows(repo, conf, config, sorted(wanted - have) if have is not None else None),
     ]
@@ -325,7 +334,8 @@ def readiness(repo, conf):
     print("Readiness")
     rows = readiness_rows(repo, conf)
     for r in rows:
-        print(f"  {'yes' if r['ok'] else 'NO '}  {r['what']}" + ("" if r["ok"] else f": {r['fix']}"))
+        mark = "yes  " if r["ok"] else "warn " if r.get("status") == "warn" else "NO   "
+        print(f"  {mark}{r['what']}" + ("" if r["ok"] else f": {r['fix']}"))
     print(f"\nAlso set protected_paths, risk_tiers, sensitive_paths and dev_server in {conf / 'config.json'}.")
     if any(r["change"] for r in rows):
         print(f"`factory setup {conf.name}` offers to fix the rows it can, asking before each.")

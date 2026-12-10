@@ -1738,7 +1738,7 @@ def test_check_prints_the_readiness_checklist_and_changes_nothing():
         res = factory("check", "demo", "--json")
         assert res.returncode == 0, res.stdout + res.stderr
         rows = json.loads(res.stdout)
-        assert rows and all(set(r) == {"id", "ok", "what", "fix", "change", *(["payload"] if r["change"] else [])} and isinstance(r["ok"], bool)
+        assert rows and all(set(r) == {"id", "ok", "what", "fix", "change", *(["payload"] if r["change"] else []), *(["status"] if "status" in r else [])} and isinstance(r["ok"], bool)
                             and all(isinstance(r[k], str) for k in ("id", "what", "fix", "change")) for r in rows), rows
         assert len({r["id"] for r in rows}) == len(rows), "every row has its own id"
         assert {"id": "agents", "ok": True, "what": "AGENTS.md or CLAUDE.md", "fix": "the agents read the project's rules from it",
