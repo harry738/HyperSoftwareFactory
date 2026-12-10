@@ -135,6 +135,8 @@ def test_roles():
     refused(central(codex=lab(CODEX, roles=["reviewer-redteam"])), PROJECT_CONFIG, "unknown agent reviewer-redteam")
     refused(central(codex=lab(CODEX, roles="*")), PROJECT_CONFIG, "only claude may use \"*\"")
     refused(central(claude=lab(CLAUDE, roles=["builder", "council-seat"])), PROJECT_CONFIG, "unknown agent council-seat")
+    for odd in ("../../CLAUDE", "BUILDER", "../agents/builder"):
+        refused(central(codex=lab(CODEX, roles=[odd])), PROJECT_CONFIG, f"unknown agent {odd}")
 
 
 # Criterion 6: a non-Claude lab's limits, projects and credential; limit types for every lab.
@@ -189,7 +191,8 @@ def test_ladder_crosses_labs():
 
 
 def test_ladder_unlisted_or_other_family():
-    refused(central(codex=lab(CODEX, ladder=["gpt-z"])), PROJECT_CONFIG, "ladder crosses families")
+    refused(central(codex=lab(CODEX, ladder=["gpt-z"])), PROJECT_CONFIG,
+            "gpt-z is not a model codex lists; ladder crosses labs")
     mixed = lab(CODEX, models={"gpt-x": "openai", "claude-via-codex": "anthropic"}, ladder=["gpt-x", "claude-via-codex"])
     refused(central(codex=mixed), PROJECT_CONFIG, "ladder crosses families")
     refused(central(codex=lab(CODEX, ladder="gpt-x")), PROJECT_CONFIG, "central labs.codex.ladder")

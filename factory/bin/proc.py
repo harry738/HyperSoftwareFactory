@@ -659,7 +659,9 @@ def _roles_problem(where, roles, star):
         return None if star else f"{where}.roles: list the roles; only claude may use \"*\""
     if not (isinstance(roles, list) and all(isinstance(r, str) for r in roles)):
         return f"{where}.roles: give it as \"*\" or a list of agent names"
-    unknown = [r for r in roles if not (AGENTS / f"{r}.md").exists()]
+    # Exact stems, not a file lookup: "../x" or "BUILDER" must not pass on a case-insensitive Windows disk.
+    names = {p.stem for p in AGENTS.glob("*.md")}
+    unknown = [r for r in roles if r not in names]
     return f"{where}.roles: unknown agent {', '.join(unknown)}" if unknown else None
 
 
@@ -708,7 +710,9 @@ def labs_problem(central, project, project_name):
             for m in ladder:
                 if ":" in m:
                     return f"{where}.ladder: {m} is another lab's model; ladder crosses labs"
-                if models.get(m) != family:
+                if m not in models:
+                    return f"{where}.ladder: {m} is not a model {name} lists; ladder crosses labs"
+                if models[m] != family:
                     return f"{where}.ladder: {m} is not a {family} model {name} lists; ladder crosses families"
         if missing := [k for k in LAB_STAGES if k not in lab]:
             return f"{where}.{missing[0]}: a non-Claude lab must set it, as a positive whole number"
