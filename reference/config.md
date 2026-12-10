@@ -178,7 +178,7 @@ The source the project was onboarded from: a GitHub `owner/name` or a git URL or
 
 ### `council`
 
-The template has no such key. When it is present, a job that reaches needs-human through `advance` in `factory/bin/job` passes through the `council` stage first. A job that is stopped instead, by `job stop` or by the engine stopping it directly, goes straight to needs-human. `factory/bin/run` currently passes that stage straight through to needs-human.
+The template has no such key. When it is present, a job that reaches needs-human through `advance` in `factory/bin/job` passes through the `council` stage first. A job that is stopped instead, by `job stop` or by the engine stopping it directly, goes straight to needs-human. `factory/bin/run` currently passes that stage straight through to needs-human. A project `council` with a `mode` other than `off` refuses every run (`proc.labs_problem`); a `council` without `mode` keeps the behaviour above.
 
 ## Run profiles
 
@@ -237,6 +237,16 @@ The proxy's job allowlist still comes from the files in `deploy/allow`: `hosts` 
 ## Central run limits
 
 The central `config.json` may also cap a project's numeric run limits, at its top level: `job_budget_usd`, `daily_budget_usd`, `stage_budget_usd`, `stage_max_turns`, `stage_timeout_minutes`, `stage_command_timeout_minutes`, `stage_stall_minutes`, `quota_5h_pct` and `quota_7d_pct`. Lower is tighter. A project must then set that key to a positive number (for the two quota keys, a number from 1 to 100) at or below the central value; a higher, missing or non-numeric value refuses onboarding and every run, naming the setting (`proc.run_limits_problem`, the same check as the container limits). A central `job_budget_usd` ceiling also caps already-created jobs when `factory/bin/run` checks their budget, even if `job.json` still holds an earlier higher `budget_usd`. A key the centre leaves out is the project's own choice.
+
+### Central lab modes
+
+The central `config.json` may also set three lab modes (`RM-088`, design `reference/design/multi-lab.md` 5.3), checked at the start of every run by `proc.labs_problem`, even without a `labs` block. Nothing reads them yet, so a loose value is refused now rather than waiting for its first reader.
+
+- `separation`: `off`, `shadow` or `required`; missing means `off`. A project may only raise it (`off` < `shadow` < `required`). When the higher of the two is `required`, every `routing` tier must name a `code` reviewer.
+- `council.mode`: `off` or `shadow`, so config can never switch on a deciding council. A project may only set `off`.
+- `overflow.mode`: `off` only, in both files, until `RM-092`.
+
+A missing, unknown or looser value refuses the run, naming the setting; a central one starts with `central `.
 
 ## Policy revisions
 

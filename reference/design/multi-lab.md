@@ -123,7 +123,7 @@ Rules, each checked by a new `proc.labs_problem(central, project, project_name)`
 - `separation` is `off`, `shadow` or `required`. With `required`, every `routing` tier must name a `code` reviewer, and some enabled lab of a different family from every `grades` builder must list `reviewer-code` and `reviewer-redteam` (and `holdout` when holdouts are on); otherwise the run is refused with the missing piece named.
 - `council.mode` is `off` or `shadow`; any other value refuses the run, so `council` cannot be switched to a deciding mode by config.
 - A non-Claude lab must give `max_stages_5h`, `max_stages_7d` and `max_stages_per_job` (its measurable limit, 5.6 Headroom); a lab without them refuses the run.
-- A project's `config.json` may only tighten: drop a lab, drop roles from a lab, lower `max_stages_*`, `max_wait_hours` or `quota_*_pct`, raise `separation` (`off` < `shadow` < `required`), or set `council.mode` / `overflow.mode` to `off`. A looser project value refuses the run and names the setting. A project's `council` key is read only for `mode: off`; any other content in it is ignored, never switches the council on (5.6, Council).
+- A project's `config.json` may only tighten: drop a lab, drop roles from a lab, lower `max_stages_*`, `max_wait_hours` or `quota_*_pct`, raise `separation` (`off` < `shadow` < `required`), or set `council.mode` / `overflow.mode` to `off`. A looser project value refuses the run and names the setting. A project `council.mode` other than `off` refuses the run; any other content in a project's `council` is ignored, never switches the council on (5.6, Council).
 - A non-Claude lab with `runner` not `docker` refuses the run (6.4).
 - A non-Claude lab must declare `"credential": "static"` (6.1); any other value refuses the run in Phase 2.
 
@@ -289,7 +289,7 @@ It prints per-seat and tally agreement over the last N decided jobs, and the und
 | A lab returns a session id for another lab | Never passed as `resume`; resume keys are `(lab, role)` | No cross-lab session confusion |
 | Council seat fails, times out, is unparsable or hits a full quota | Seat `INVALID`; tally `ESCALATE`; job goes to `needs-human` as it would anyway | Shadow output cannot move or hold a job |
 | Council config set to a deciding mode | Run refused at start | Promotion needs a code change and review |
-| A project config adds a `council` key | Ignored unless it says `mode: off` | A project cannot switch a behaviour on |
+| A project config adds a `council` key | A `council.mode` other than `off` refuses the run; other council content is ignored | A project cannot switch a behaviour on |
 | Overflow on before `RM-092` | Run refused at start | No unabsorbed burst |
 | A project config loosens any of these | Run refused, setting named | Tighten-only, as `containers` and `quota_*_pct` today |
 | Launcher gets an unknown `lab`, a lab not enabled for the role, or a lab the project has not opted into or has dropped | Request refused (exit 2), as an unknown role is today | The launcher, not the caller, decides networks and env |
