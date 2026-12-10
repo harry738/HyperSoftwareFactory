@@ -1,11 +1,13 @@
 """Zero-Lost-Work archival for unmerged job branches and dirty worktrees (RM-109)."""
 
+import contextlib
 import hashlib
 import io
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -75,13 +77,21 @@ def archive_unmerged(job_dir, repo, worktree, branch, base=None, docker=False):
     if branch and str(branch).startswith("-"):
         raise ValueError(f"invalid branch name: {branch!r}")
     job_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = job_dir / "archive.lock"
+    with _locked(job_dir):
+        return _archive(job_dir, repo, worktree, branch, base, docker)
+
+
+@contextlib.contextmanager
+def _locked(job_dir):
+    """Hold jobs/<job>/archive.lock (one rule for archive_unmerged and remove): refused if it is a link or not a
+    regular file, opened with O_NOFOLLOW where there is one, never truncated, closed on every exit."""
+    lock_path = Path(job_dir) / "archive.lock"
     if _link(lock_path) or (os.path.lexists(lock_path) and not lock_path.is_file()):
         raise ValueError(f"{lock_path} is a link or not a regular file")
     fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0))  # never truncates
     with os.fdopen(fd, "w") as held:
         proc.lock(held)
-        return _archive(job_dir, repo, worktree, branch, base, docker)
+        yield
 
 
 def _archive(job_dir, repo, worktree, branch, base, docker):
@@ -310,12 +320,16 @@ def _hashes(folder):
             if _link(p):
                 out[(rel_root / n).as_posix()] = "link"
                 continue
-            h = hashlib.sha256()
-            with p.open("rb") as f:
-                while chunk := f.read(CHUNK):
-                    h.update(chunk)
-            out[(rel_root / n).as_posix()] = h.hexdigest()
+            out[(rel_root / n).as_posix()] = _sha256(p)
     return out
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(CHUNK):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _bundle_refs(path):
@@ -517,3 +531,88 @@ def status_lines(jobs_dir, jobs):
                 size += 0 if _link(os.path.join(root, n)) else st.st_size
     out.append(f"archives: {count} jobs, {size / 1048576:.1f} MB")
     return out
+
+
+def _no_link(p):
+    if _link(p):
+        raise ValueError(f"archive holds a link at {p}; inspect it and remove the archive by hand")
+
+
+def _archive_dir(job_dir):
+    """jobs/<job>/archive after the folder checks: neither it nor the job folder is a link, and it is a folder."""
+    archive_dir = job_dir / "archive"
+    _no_link(job_dir)
+    _no_link(archive_dir)
+    if not archive_dir.is_dir():
+        raise ValueError(f"no archive for {job_dir.name}")
+    return archive_dir
+
+
+def _verdict_of(copy):
+    try:
+        m = json.loads((copy / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return m.get("verdict") if isinstance(m, dict) else None
+
+
+def removal(job_dir):
+    """What `factory archive <project> rm <job>` shows and its approval hashes (RM-109, 4.6): {"project", "job",
+    "files": {POSIX path under archive/: sha256}, "bytes", "verdicts": {"." or "previous/<stamp>": verdict or None}}.
+    The project is the name of the folder above jobs/. Raises ValueError on any link (never followed or hashed) or a
+    file that is not a regular one."""
+    job_dir = Path(job_dir)
+    archive_dir = _archive_dir(job_dir)
+    _no_link(archive_dir / "previous")
+    files, total = {}, 0
+    for root, dirs, names in os.walk(archive_dir, followlinks=False):
+        for n in dirs + names:
+            _no_link(Path(root) / n)  # before os.walk could step into a junction
+        for n in names:
+            p = Path(root) / n
+            st = os.lstat(p)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"{p} is not a regular file; inspect it and remove the archive by hand")
+            files[p.relative_to(archive_dir).as_posix()] = _sha256(p)
+            total += st.st_size
+    verdicts = {".": _verdict_of(archive_dir)}
+    previous = archive_dir / "previous"
+    for copy in sorted(previous.iterdir()) if previous.is_dir() else []:
+        if copy.is_dir():
+            verdicts[f"previous/{copy.name}"] = _verdict_of(copy)
+    return {"project": job_dir.parent.parent.name, "job": job_dir.name, "files": files, "bytes": total,
+            "verdicts": verdicts}
+
+
+def lost_work(shown):
+    """True unless every copy's verdict is exactly the string "superseded" (an allowlist)."""
+    return any(v != "superseded" for v in shown["verdicts"].values())
+
+
+def remove(jobs_dir, project, job, given, lost_work_ok):
+    """Delete jobs/<job>/archive/ on the operator's approval (RM-109, 4.6), holding archive.lock throughout: recompute
+    removal(), refuse lost work without lost_work_ok, check `given` with proc.approved, then proc.remove_tree. Raises
+    ValueError on a refusal (nothing deleted, no archive-rm row). Returns the archive-rm row it wrote to events.jsonl;
+    archive.lock and the rest of the job folder stay."""
+    jobs_dir = Path(jobs_dir)
+    job_dir = jobs_dir / job
+    archive_dir = _archive_dir(job_dir)  # before the lock: never create archive.lock through a link
+    with _locked(job_dir):
+        shown = removal(job_dir)
+        if lost_work(shown) and not lost_work_ok:
+            raise ValueError("holds lost work: add --lost-work to remove it")
+        if not proc.approved(jobs_dir, "archive-rm", f"{project}/{job}", shown, given):
+            raise ValueError(f"{job} is not what approval {given} was for; run factory archive {project} rm {job} again")
+        proc.remove_tree(archive_dir)
+        issue = _job_json(job_dir)[1].get("issue")
+        row = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "job": job,
+               "issue": issue if isinstance(issue, int) and not isinstance(issue, bool) else None,
+               "type": "archive-rm", "result": "failed" if os.path.lexists(archive_dir) else "removed",
+               "path": str(archive_dir), "bytes": shown["bytes"], "verdicts": shown["verdicts"], "hash": given,
+               "policy_id": os.environ.get("FACTORY_POLICY"), "hsf": proc.hsf()}
+        with (jobs_dir / "events.lock").open("w") as held:  # the lock cleanup._event and factory/bin/job take
+            proc.lock(held)
+            with (jobs_dir / "events.jsonl").open("a") as f:
+                f.write(json.dumps(row) + "
+")
+        return row
