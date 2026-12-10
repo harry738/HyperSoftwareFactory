@@ -130,6 +130,8 @@ CONTAINERS = proc.containers(CENTRAL, CONFIG)[0]  # valid: checked just above
 if CONTAINERS["services"] and not DOCKER:  # a local run would reach whatever already listens on this machine
     sys.exit(f"factory: containers.services: test services run only with runner \"docker\" ({LAYOUT['config']}); "
              "this run does not start")
+if LABS := proc.labs_problem(CENTRAL, CONFIG, os.environ["FACTORY_PROJECT"]):  # RM-088: before anything reads labs
+    sys.exit(f"factory: {LABS} ({LAYOUT['config']}); this run does not start")
 QUOTA_PCT = {}  # window -> the share of it, in percent, at which no stage starts
 for window in ("5h", "7d"):
     key = f"quota_{window}_pct"

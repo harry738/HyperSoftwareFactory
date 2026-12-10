@@ -6,6 +6,9 @@
   runner()                how stages, checks and setup run: `runner` in <home>/config.json, "local" or "docker"
   containers(...)         a project's job container image, hosts, limits and test services, within the central block
   run_limits_problem(...) a project's budget, time or turn limit that is looser than the central one, named
+  labs_problem(...)       the central labs block, or a project's tightening of it, that cannot run, named (RM-088)
+  parse_model(ref)        a model ref as (lab, model); a bare name is claude's
+  effective_labs(...)     the labs a project may use: the central block overlaid by the project's
   profile_problem(...)    a project's schedule, tests or merge block that is invalid, named (RM-015)
   schedule_open(...)      whether a run may start or resume a job now, under the project's schedule windows (RM-015)
   schema_problem(...)     a config.json schema_version this engine cannot read, named (RM-108)
@@ -601,6 +604,192 @@ def run_limits_problem(central, project):
             return f"{key}: give it as {kind}, at or below the central limit of {most}"
         if mine > most:
             return f"{key}: {mine} is above the central limit of {most}"
+    return None
+
+
+# RM-088 (multi-lab design slice 3): the central `labs` block, which CLIs a run may use, checked before anything uses
+# it. A lab name never starts with a digit, so it cannot collide with a job id, and stays a valid network/service name.
+LAB_NAME = re.compile(r"[a-z][a-z0-9-]{0,30}")
+LAB_ADAPTERS = {"claude"}  # the labs this HSF version can run a stage on; a ref to any other lab is refused
+LAB_STAGES = ("max_stages_5h", "max_stages_7d", "max_stages_per_job")  # a non-Claude lab's measurable limits
+LAB_DEFAULTS = {"max_wait_hours": 24, "quota_5h_pct": 95, "quota_7d_pct": 95}  # what an unset limit means, as run reads it
+LAB_PROJECT_KEYS = {"roles", *LAB_STAGES, *LAB_DEFAULTS}  # all a project's labs.<lab> may set: it only tightens
+LAB_KEYS = {"family", "models", "roles", "ladder", "projects", "credential", *LAB_PROJECT_KEYS}
+
+
+def parse_model(ref):
+    """A model ref as (lab, model): "lab:model", split on the first ":", or a bare name, which is ("claude", name).
+    Raises ValueError for a ref that is not a string, a lab part that is not a lab name, or an empty model."""
+    if not isinstance(ref, str):
+        raise ValueError(f"model ref {json.dumps(ref)} is not a string")
+    lab, colon, model = ref.partition(":")
+    if not colon:
+        lab, model = "claude", ref
+    if not (LAB_NAME.fullmatch(lab) and model):
+        raise ValueError(f"model ref {json.dumps(ref)} is not \"<lab>:<model>\" or a bare model name")
+    return lab, model
+
+
+def effective_labs(central, project):
+    """The labs a project may use: the central `labs` block, overlaid by the project's. A lab the project does not
+    name is inherited, `"<lab>": false` drops it, and an object replaces only the keys it sets. Valid only for
+    configs labs_problem() accepts."""
+    labs = {name: dict(lab) for name, lab in central.get("labs", {}).items()}
+    for name, mine in project.get("labs", {}).items():
+        if mine is False:
+            labs.pop(name, None)
+        else:
+            labs[name] = {**labs[name], **mine}
+    return labs
+
+
+def _lab_value(key, value):
+    """Why value is not valid for a lab's limit key, or None: max_stages_* and max_wait_hours are positive whole
+    numbers, quota_*_pct a percentage from 1 to 100."""
+    if key.startswith("quota_"):
+        ok = isinstance(value, (int, float)) and not isinstance(value, bool) and 1 <= value <= 100
+        return None if ok else "give it as a percentage from 1 to 100"
+    ok = isinstance(value, int) and not isinstance(value, bool) and value > 0
+    return None if ok else "give it as a positive whole number"
+
+
+def _roles_problem(where, roles, star):
+    """Why a lab's roles is not "*" (when star allows it) or a list of agent names, naming where, or None."""
+    if roles == "*":
+        return None if star else f"{where}.roles: list the roles; only claude may use \"*\""
+    if not (isinstance(roles, list) and all(isinstance(r, str) for r in roles)):
+        return f"{where}.roles: give it as \"*\" or a list of agent names"
+    unknown = [r for r in roles if not (AGENTS / f"{r}.md").exists()]
+    return f"{where}.roles: unknown agent {', '.join(unknown)}" if unknown else None
+
+
+def labs_problem(central, project, project_name):
+    """Why the central `labs` block, or a project's tightening of it, cannot be run, naming the setting, or None.
+    No `labs` in either file is today's single lab, claude, and returns None. Fail closed: a shape it cannot read
+    is a reason, never an exception. Does not call runner(), which exits; run checks the runner first."""
+    if "labs" not in central:
+        return "labs: the central config has no labs to tighten; remove it" if "labs" in project else None
+    labs = central["labs"]
+    if not isinstance(labs, dict):
+        return "central labs: give it as an object"
+    if "claude" not in labs:
+        return "central labs: add claude; the Claude subscription is mandatory"
+    for name, lab in labs.items():
+        where = f"central labs.{name}"
+        if not LAB_NAME.fullmatch(name):
+            return f"{where}: a lab name is a lowercase letter, then up to 30 lowercase letters, digits or -"
+        if not isinstance(lab, dict):
+            return f"{where}: give it as an object"
+        if unknown := sorted(set(lab) - LAB_KEYS):
+            return f"{where}.{unknown[0]}: unknown setting"
+        family, models = lab.get("family"), lab.get("models")
+        if not (isinstance(family, str) and family.strip()):
+            return f"{where}.family: give it as a non-empty string"
+        if name == "claude" and family != "anthropic":
+            return f"{where}.family: claude's family is anthropic"
+        if not (isinstance(models, dict) and models
+                and all(isinstance(m, str) and m and isinstance(f, str) and f.strip() for m, f in models.items())):
+            return f"{where}.models: give it as a non-empty object mapping each model name to its family"
+        if why := _roles_problem(where, lab.get("roles"), name == "claude"):
+            return why
+        for key in sorted(set(lab) & {*LAB_STAGES, *LAB_DEFAULTS}):
+            if why := _lab_value(key, lab[key]):
+                return f"{where}.{key}: {why}"
+        if name == "claude":
+            for key, why in (("ladder", "claude's ladder is model_ladder"), ("projects", "claude serves every project"),
+                             ("credential", "claude signs in with the subscription")):
+                if key in lab:
+                    return f"{where}.{key}: remove it; {why}"
+            continue
+        if "ladder" in lab:
+            ladder = lab["ladder"]
+            if not (isinstance(ladder, list) and all(isinstance(m, str) for m in ladder)):
+                return f"{where}.ladder: give it as a list of model names"
+            for m in ladder:
+                if ":" in m:
+                    return f"{where}.ladder: {m} is another lab's model; ladder crosses labs"
+                if models.get(m) != family:
+                    return f"{where}.ladder: {m} is not a {family} model {name} lists; ladder crosses families"
+        if missing := [k for k in LAB_STAGES if k not in lab]:
+            return f"{where}.{missing[0]}: a non-Claude lab must set it, as a positive whole number"
+        projects = lab.get("projects")
+        if not (isinstance(projects, list)
+                and all(isinstance(p, str) and re.fullmatch(PROJECT_NAME, p) for p in projects)):
+            return f"{where}.projects: give it as a list of project names"
+        if lab.get("credential") != "static":
+            return f"{where}.credential: a non-Claude lab must set \"static\""
+        if central.get("runner", "local") != "docker":
+            return f"{where}: a non-Claude lab needs runner \"docker\"; local mode is Claude-only"
+
+    mine = project.get("labs", {})
+    if not isinstance(mine, dict):
+        return "labs: give it as an object; a project may only tighten the central labs"
+    for name, lab in mine.items():
+        where = f"labs.{name}"
+        if name not in labs:
+            return f"{where}: the central config has no lab {name}; a project may only tighten"
+        if lab is False:
+            if name == "claude":
+                return f"{where}: claude cannot be dropped; the Claude subscription is mandatory"
+            continue
+        if not isinstance(lab, dict):
+            return f"{where}: give it as an object, or false to drop the lab"
+        if unknown := sorted(set(lab) - LAB_PROJECT_KEYS):
+            return f"{where}.{unknown[0]}: a project may not set it; a project may only tighten"
+        most = labs[name]
+        if "roles" in lab:
+            if lab["roles"] == "*" and most["roles"] != "*":
+                return f"{where}.roles: \"*\" is more than the central roles; list a subset"
+            if why := _roles_problem(where, lab["roles"], True):
+                return why
+            if most["roles"] != "*" and (extra := [r for r in lab["roles"] if r not in most["roles"]]):
+                return f"{where}.roles: {', '.join(extra)} is not a role the central lab lists"
+        for key in sorted(set(lab) & {*LAB_STAGES, *LAB_DEFAULTS}):
+            if why := _lab_value(key, lab[key]):
+                return f"{where}.{key}: {why}"
+            top = most.get(key, LAB_DEFAULTS.get(key))
+            if top is not None and lab[key] > top:
+                return f"{where}.{key}: {lab[key]} is above the central {top}; a project may only set a lower value"
+
+    eff = effective_labs(central, project)
+    claude = eff["claude"]
+    ladder = project.get("model_ladder", [])
+    if not isinstance(ladder, list):
+        return "model_ladder: give it as a list of model names"
+    for m in ladder:
+        if not isinstance(m, str) or ":" in m:
+            return f"model_ladder: write bare model names for claude ({json.dumps(m)})"
+        if m not in claude["models"]:
+            return f"model_ladder: {m} is not a model claude lists"
+    refs = []  # (setting, reviewer kind, ref)
+    for key, nested in (("routing", True), ("surface_reviewers", True), ("sensitive_reviewers", False)):
+        block = project.get(key, {})
+        if not isinstance(block, dict):
+            return f"{key}: give it as an object"
+        groups = block.items() if nested else [(None, block)]
+        for group, kinds in groups:
+            setting = key if group is None else f"{key}.{group}"
+            if not isinstance(kinds, dict):
+                return f"{setting}: give it as an object mapping each reviewer to a model"
+            refs += [(f"{setting}.{kind}", kind, ref) for kind, ref in kinds.items()]
+    for setting, kind, ref in refs:
+        try:
+            lab, model = parse_model(ref)
+        except ValueError as e:
+            return f"{setting}: unknown model ref; {e}"
+        if lab not in eff:
+            return f"{setting}: unknown model ref {ref}; lab {lab} is not enabled"
+        if model not in eff[lab]["models"]:
+            return f"{setting}: unknown model ref {ref}; lab {lab} does not list {model}"
+        roles = eff[lab]["roles"]
+        if roles != "*" and f"reviewer-{kind}" not in roles:
+            return f"{setting}: unknown model ref {ref}; lab {lab} does not list the role reviewer-{kind}"
+        if lab != "claude" and project_name not in eff[lab]["projects"]:
+            return f"{setting}: unknown model ref {ref}; lab {lab} does not list the project {project_name}"
+        if lab == "claude" and ":" in ref:
+            return f"{setting}: write bare model names for claude ({ref})"
+        if lab not in LAB_ADAPTERS:
+            return f"{setting}: no adapter for lab {lab} in this HSF version ({ref})"
     return None
 
 
