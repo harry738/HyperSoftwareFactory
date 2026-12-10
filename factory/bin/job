@@ -110,7 +110,6 @@ try:
 except ValueError as e:
     sys.exit(f"factory: {e}")
 DOCKER = proc.runner(CENTRAL) == "docker"
-BUNDLE_LIMIT = 500_000_000  # ponytail: bytes; the bundle carries the branch's whole history and is read into memory
 
 
 class Refused(Exception):
@@ -879,27 +878,14 @@ def import_commits(job):
     require(p.returncode != proc.UNCOMMITTED, "the worktree has uncommitted changes")
     if p.returncode != 0:
         raise BundleRefused(f"the bundle step failed with exit {p.returncode}: {said[-2000:]}")
-    data = proc.read_output(out, "job.bundle", BUNDLE_LIMIT)
+    data = proc.read_output(out, "job.bundle", proc.BUNDLE_LIMIT)
     if data is None:
         raise BundleRefused("the bundle step wrote no job.bundle, a link, or one over the size limit")
     ref = f"refs/heads/{job['branch']}"
-    top, blank, pack = data.partition(b"\n\n")
-    lines = top.decode("utf-8", "replace").split("\n")
-    if not blank or lines[0] != "# v2 git bundle":
-        raise BundleRefused("job.bundle is not a version 2 git bundle")
-    if any(line.startswith("-") for line in lines[1:]):
-        raise BundleRefused("job.bundle needs commits it does not carry")
-    refs = [line.split(" ", 1) for line in lines[1:]]
-    if [r[-1] for r in refs] != [ref] or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", refs[0][0]):
-        raise BundleRefused(f"job.bundle carries {', '.join(r[-1] for r in refs) or 'no ref'}, not only {ref}")
-    # Object checks done here, not left to fetch.fsckObjects: before git 2.46, fetch from a bundle skipped them.
-    checked = subprocess.run(["git", "index-pack", "--stdin", "--strict"], cwd=REPO, input=pack, capture_output=True)
-    if checked.returncode != 0:
-        raise BundleRefused("git's object checks refused job.bundle: "
-                            + checked.stderr.decode("utf-8", "replace").strip()[-2000:])
-    commit = refs[0][0]
-    if run(["git", "cat-file", "-t", commit], check=False).stdout.strip() != "commit":
-        raise BundleRefused(f"job.bundle's {ref} is not a commit")
+    try:
+        commit = proc.check_bundle(data, ref, REPO)
+    except ValueError as e:
+        raise BundleRefused(str(e)) from None
     run(["git", "update-ref", ref, commit])
     return commit
 
@@ -1309,50 +1295,24 @@ def record_disposition(job, given, archived, reason):
 
 def archive_first(job):
     """Before a move to rejected: save the job's unmerged commits and uncommitted files under its archive/ folder, or
-    refuse the move with a cleanup/refused row (RM-109). Returns the archive folder when it wrote one, else None. Docker mode has no archive for a clone yet (slice 4), so it
-    refuses whenever there is something to lose: a file in the clone, or the engine's branch. Only os.scandir looks
-    at the clone, never git. Docker mode makes the clone and branch at create, so an intake or spec reject always
-    finds both; at round 0 with the engine's branch not ahead of origin/<base> nothing was built (no agent writes
-    /work before round 1: launcher WRITES_WORK; intake and spec mount it read-only; only the operator's setup.sh may
-    have written regenerable dependencies), so the reject goes ahead."""
+    refuse the move with a cleanup/refused row (RM-109). Returns the archive folder when it wrote one, else None
+    (nothing to lose: a clean copy with no commits past origin/<base>). The copy's path is checked first, in both
+    modes. In docker mode the clone is read only through the fixed archive run (archive.archive_unmerged), so every
+    reject, an intake reject on a clean clone too, goes through it; the engine never runs git in the clone."""
     path = Path(job["worktree"])
     branch = job.get("branch") or ""
     try:
-        if DOCKER and job.get("round") == 0 and not ahead_of_base(branch):
-            # ponytail: round 0 plus the engine's branch is the whole check; slice 4 (#393) archives the clone instead
-            return None
-        if DOCKER:
-            try:
-                with os.scandir(path) as entries:
-                    holds = any(True for _ in entries)
-            except FileNotFoundError:
-                holds = False
-            if holds or (branch and run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
-                                        check=False).returncode == 0):
-                raise RuntimeError(f"archive failed: {cleanup.DOCKER_REFUSAL}")
-            return None
         why = (path.exists() or cleanup._link(path)) and cleanup.refusal(path, WORKTREES)
         if why:
             raise RuntimeError(why)
         try:
-            return archive.archive_unmerged(job_dir(job["id"]), REPO, path, branch, base=f"origin/{BASE}")
+            return archive.archive_unmerged(job_dir(job["id"]), REPO, path, branch, base=f"origin/{BASE}",
+                                            docker=DOCKER)
         except Exception as e:
             raise RuntimeError(f"archive failed: {e}") from e
     except (OSError, RuntimeError) as e:
         cleanup._event(JOBS, job, "refused", path, str(e))
         raise Refused(f"{job['id']}: not rejected: {e}") from e
-
-
-def ahead_of_base(branch):
-    """True unless the engine's branch is missing or has no commits past origin/<base>; an unreadable count counts
-    as ahead. Asks the engine's repo, never the clone."""
-    if not branch:
-        return False
-    found = run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], check=False).returncode
-    if found == 1:  # only 1 means missing; any other error (a broken repo) counts as ahead
-        return False
-    res = run(["git", "rev-list", "--count", f"refs/remotes/origin/{BASE}..refs/heads/{branch}"], check=False)
-    return res.returncode != 0 or res.stdout.strip() != "0"
 
 
 def remove_worktree(job, keep_copy=False):

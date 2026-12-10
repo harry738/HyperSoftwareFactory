@@ -7,7 +7,7 @@ project's worktrees area: a path outside it, the area itself, or a path with a l
 way is refused, never followed. A refusal or a failed delete is a row in the jobs folder's events.jsonl and never
 fails the run. The job folder (job.json, logs, evidence) is never touched. Before a delete, archive.archive_unmerged
 saves the copy's unmerged commits and uncommitted files under jobs/<job>/archive/ (RM-109); if that fails, nothing is
-deleted. In docker mode no copy is deleted until that archive is built for a clone.
+deleted. In docker mode the clone is read only through the launcher's fixed archive run, never by git on control.
 """
 
 import json
@@ -21,7 +21,6 @@ import archive
 import proc
 
 SWEPT = "archive.swept"  # in jobs/<job>/: the copy was archived and its delete began
-DOCKER_REFUSAL = "docker archive not built"  # ponytail: slice 4 of RM-109 archives a docker clone; until then, refuse
 
 
 def _link(p):
@@ -106,7 +105,7 @@ def _docker():
 def _archived(jobs, job, job_dir, path, repo):
     """Archive the job's unsaved work before anything is deleted (RM-109). False, with a refused row, if it failed."""
     try:
-        archive.archive_unmerged(job_dir, repo, path, job.get("branch") or "")
+        archive.archive_unmerged(job_dir, repo, path, job.get("branch") or "", docker=_docker())
         return True
     except Exception as e:  # fail closed: the copy and the branch stay
         _event(jobs, job, "refused", path, f"archive failed: {e}")
@@ -115,8 +114,8 @@ def _archived(jobs, job, job_dir, path, repo):
 
 def sweep(jobs, area, repo=None):
     """Delete the working copy of every merged job in `jobs` whose copy is still there. Returns the ids removed.
-    With `repo` (local mode), git's record of the worktree and the job's branch go too. Each copy (or, with the copy
-    gone, the branch) is archived first; a failed archive keeps both. Docker mode deletes no copy yet. Never raises."""
+    With `repo`, the engine's clone, git's record of the worktree (local mode) and the job's branch go too. Each copy
+    (or, with the copy gone, the branch) is archived first; a failed archive keeps both. Never raises."""
     jobs, removed = Path(jobs), []
     for f in sorted(jobs.glob("*/job.json")) if jobs.is_dir() else []:
         try:
@@ -125,9 +124,6 @@ def sweep(jobs, area, repo=None):
                 continue
             path = Path(job["worktree"])
             gone = not (path.exists() or _link(path))
-            if not gone and _docker():  # no git in an agent-written clone until slice 4 (RM-109)
-                _event(jobs, job, "refused", path, f"archive failed: {DOCKER_REFUSAL}")
-                continue
             if gone:
                 if _archived(jobs, job, f.parent, path, repo):  # the branch alone, from repo
                     _git_cleanup(jobs, job, path, repo)

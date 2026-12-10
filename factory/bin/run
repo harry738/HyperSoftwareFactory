@@ -1142,7 +1142,7 @@ def work(job_id, failed, held):
 
 def main(argv):
     update_checkout()
-    sweep = (JOBS, LAYOUT["worktrees"], None if DOCKER else REPO)
+    sweep = (JOBS, LAYOUT["worktrees"], REPO)
     sweeping = cleanup.start(*sweep)  # merged jobs' working copies, deleted beside the run (RM-083)
     roadmap_sync()
     only = int(argv[0]) if argv else None

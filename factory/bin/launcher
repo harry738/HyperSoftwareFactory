@@ -9,12 +9,12 @@ line with exactly these fields and no others:
   project, job   plain folder names
   role           the stage's agent name, such as builder or reviewer-code; or setup (the job's setup.sh), setup-base
                  (setup.sh on a clean copy of a commit already on the base branch), setup-gate (the gate's setup.sh)
-                 or checks (the gate's checks.sh); or bundle, sync or head, the fixed git commands that run in the
-                 job's clone
-  command        the command to run in the container, a list of strings; for bundle, sync and head, exactly
+                 or checks (the gate's checks.sh); or bundle, sync, head or archive, the fixed git commands that
+                 run in the job's clone
+  command        the command to run in the container, a list of strings; for bundle, sync, head and archive, exactly
                  proc.git_command's for that role and job (sync: with a plain base branch name), and nothing else
   env            values for names on proc.JOB_ENV only, for agent stages; empty for setup, setup-base, setup-gate,
-                 checks, bundle, sync and head
+                 checks, bundle, sync, head and archive
 
 The launcher, not the caller, decides everything else: the image and the CPU, memory and process limits, the
 unprivileged user, no capabilities, no-new-privileges, a read-only root filesystem, a tmpfs for /tmp, removal on exit,
@@ -58,8 +58,9 @@ Caches are one per project, in that project's part of the work volume, never sha
 trusted cache; a job's private cache starts as a copy of it (proc.private_cache) and is deleted when the job ends.
 Nothing relies on a package manager checking a cached file: what a job's setup or builder wrote never reaches the
 trusted cache. The engine makes the folders (proc.stage_folders, proc.script_run, proc.git_run) and copies in only the
-files the role may write (proc.collect). A job's commits leave its clone only as bundle's /out/job.bundle, which the
-engine checks before it takes them (factory/bin/job), so the engine never runs git in a clone an agent could write.
+files the role may write (proc.collect). A job's commits leave its clone only as bundle's /out/job.bundle or
+archive's /out/bundle.bundle, which the engine checks before it takes them (proc.check_bundle), so the engine never
+runs git in a clone an agent could write.
 The reply is the container's output in frames (4-byte length, then the bytes), then a zero length and the 4-byte
 exit code. A refused request gets one frame saying why and exit code 2. When the caller hangs up first, the
 container is killed, and removed because it runs with --rm: that is how stage time limits and stall kills work.
@@ -103,7 +104,7 @@ AGENT_PROXY_ENV = {**PROXY_ENV,
 MODEL_ENV = {"ANTHROPIC_BASE_URL": proc.MODEL_PROXY, "CLAUDE_CODE_OAUTH_TOKEN": proc.MODEL_PLACEHOLDER}
 DOCKER = shlex.split(os.environ.get("FACTORY_DOCKER", "docker"))
 FIELDS = {"project", "job", "role", "command", "env"}
-GIT = {"bundle", "sync", "head"}  # the fixed git commands in a job's clone (proc.git_command)
+GIT = {"bundle", "sync", "head", "archive"}  # the fixed git commands in a job's clone (proc.git_command)
 SCRIPTS = {"setup", "setup-base", "setup-gate", "checks", *GIT}  # no agent, no model access; every other role is an agent stage
 ROLES = sorted([*(p.stem for p in proc.AGENTS.glob("*.md")), *SCRIPTS])
 WRITES_WORK = {"builder", "setup", "setup-base", "setup-gate", "checks", "sync"}  # every other role's is read-only
