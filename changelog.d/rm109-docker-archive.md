@@ -1,0 +1,4 @@
+### Changed
+
+- `RM-109`: docker-mode sweeps and rejects archive a job's clone before deleting it, through a new fixed launcher git run, `archive`, which writes the bundle, the uncommitted changes, `status`, a tar of the untracked files and `HEAD` to `/out`. The engine reads them with size limits, checks the bundle in its own clone under a temporary `refs/hsf-archive/<job>` ref and counts unmerged commits there; it never runs git in the clone. A failed or timed-out run (600 s) is an archive failure: a `cleanup`/`refused` row, and nothing is deleted. Slice 2's docker refusal and the round-0 reject shortcut are gone. In docker mode the manifest's `untracked` names come from `status` and may be C-quoted.
+- `RM-109`: `import_commits`'s bundle checks and `BUNDLE_LIMIT` move to `proc.check_bundle` and `proc.BUNDLE_LIMIT`, shared with the archiver; `factory run` passes the engine clone to the sweep in docker mode too, so the job branch is deleted after a good archive.

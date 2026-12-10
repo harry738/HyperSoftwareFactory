@@ -357,17 +357,40 @@ def setup_and_checks(stand_in):
     assert res.returncode == 0 and "cache holds: []" in res.stdout, res.stdout + res.stderr
     print("ok  a job in another project sees an empty cache")
 
-    res = subprocess.run([sys.executable, str(t.BIN / "job"), "reject", j["id"]], input="done with it",
-                         capture_output=True, text=True, env=t.env(FACTORY_PROJECT="demo"))
-    assert res.returncode != 0 and "docker archive not built" in res.stdout + res.stderr, res.stdout + res.stderr
-    assert private.exists(), "a refused reject deletes nothing, the private cache included"
+    branch_head = t.rev("rev-parse", j["branch"])
+    res = subprocess.run([sys.executable, str(t.BIN / "job"), "reject", j["id"], "--disposition", "archived",
+                          "--sha", branch_head], input="done with it",
+                         capture_output=True, text=True, env=t.env(FACTORY_PROJECT="demo"), timeout=900)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert t.job_for_issue(3)["stage"] == "rejected"
+    kept = d / "archive"
+    assert {"bundle.bundle", "untracked.tar", "changes.patch", "manifest.json"} <= {p.name for p in kept.iterdir()}
+    assert (kept / "changes.patch").stat().st_size > 0
+    assert json.loads((kept / "manifest.json").read_text())["head_sha"] == branch_head
     mine = [r for r in map(json.loads, (t.JOBS / "events.jsonl").read_text().splitlines()) if r.get("job") == j["id"]]
-    assert "archive failed: docker archive not built" in [r["why"] for r in mine if r.get("type") == "cleanup"
-                                                         and r["result"] == "refused"], mine
-    assert not [r for r in mine if r.get("type") == "disposition"], "a refused reject records no disposition"
-    assert t.job_for_issue(3)["stage"] == "needs-human"
+    assert [r["sha"] for r in mine if r.get("type") == "disposition"] == [branch_head], mine
+    assert not [r for r in mine if r.get("type") == "cleanup" and r["result"] == "refused"], mine
+    assert not Path(j["worktree"]).exists(), "the clone is deleted after the archive"
+    found = subprocess.run(["git", "show-ref", "--verify", "--quiet", f"refs/hsf-archive/{j['id']}"], cwd=t.REPO)
+    assert found.returncode != 0, "the temporary ref is deleted"
     assert sorted(p.name for p in (caches / "trusted").iterdir()) == ["trusted.txt"]
-    print("ok  rejecting the job is refused until docker mode can archive its clone (RM-109); nothing was deleted")
+    print("ok  rejecting the job archived its clone through the fixed archive run (RM-109), then deleted it")
+
+    # An over-limit output is an archive failure: a builder's container fills issue 4's clone with untracked files
+    # whose names make `status` larger than proc.OUTPUT_LIMIT.
+    d4 = t.JOBS / j4["id"]
+    res = launch(d4, ["sh", "-c", 'n=0; while [ $n -lt 6000 ]; do : > "$(printf "%0200d" $n)"; n=$((n+1)); done'])
+    assert res.returncode == 0, res.stdout + res.stderr
+    res = subprocess.run([sys.executable, str(t.BIN / "job"), "reject", j4["id"]], input="too big",
+                         capture_output=True, text=True, env=t.env(FACTORY_PROJECT="demo"), timeout=900)
+    assert res.returncode != 0, res.stdout + res.stderr
+    mine = [r for r in map(json.loads, (t.JOBS / "events.jsonl").read_text().splitlines()) if r.get("job") == j4["id"]]
+    assert [r for r in mine if r.get("type") == "cleanup" and r["result"] == "refused"
+            and r["why"].startswith("archive failed:")], mine
+    assert t.job_for_issue(4)["stage"] == "needs-human"
+    clone4 = Path(j4["worktree"])
+    assert clone4.exists() and len(list(clone4.iterdir())) > 6000 and t.rev("rev-parse", j4["branch"]), "all kept"
+    print("ok  an archive run whose output is over its size limit is refused, and nothing is deleted")
 
 
 def control():
