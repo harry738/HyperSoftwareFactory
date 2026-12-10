@@ -147,16 +147,23 @@ def test_a_copy_without_git_is_refused_and_kept():
     shutil.rmtree(wt)  # so later sweeps in this file see only their own jobs
 
 
-def test_docker_mode_sweep_refuses():
+def refused_without_a_launcher(rec, wt, d):
+    """Docker mode reads a clone only through the launcher's archive run (RM-109 slice 4). With no launcher here
+    that run fails: an archive failure, so a refused row and nothing deleted."""
+    assert wt.exists() and has_branch(REPO, rec["branch"]), "nothing is deleted"
+    assert not (d / "archive").exists()
+    r = [x for x in rows(rec["id"]) if x["type"] == "cleanup"]
+    assert len(r) == 1 and r[0]["result"] == "refused" and r[0]["why"].startswith("archive failed:"), r
+
+
+def test_docker_mode_sweep_without_a_launcher_is_refused():
     rec, wt, d = make_job("006-docker", "merged", pr=12)
     (HOME / "config.json").write_text('{"runner": "docker"}')
     try:
         assert cleanup.sweep(JOBS, AREA, REPO) == []
     finally:
         (HOME / "config.json").unlink()
-    assert wt.exists()
-    r = rows(rec["id"])
-    assert len(r) == 1 and r[0]["result"] == "refused" and "docker archive not built" in r[0]["why"], r
+    refused_without_a_launcher(rec, wt, d)
     shutil.rmtree(wt)
     git(REPO, "worktree", "prune")
 
@@ -177,30 +184,21 @@ def docker_reject(job_id, rnd, ahead):
                              text=True)
     finally:
         (HOME / "config.json").unlink()
-    return rec, wt, d, res
-
-
-def test_docker_round_0_with_the_branch_at_base_rejects():
-    rec, wt, d, res = docker_reject("011-docker-intake", 0, ahead=False)
-    assert res.returncode == 0, res.stdout + res.stderr
-    assert json.loads((d / "job.json").read_text())["stage"] == "rejected"
-    assert not wt.exists() and not has_branch(REPO, rec["branch"])
-    assert not [r for r in rows(rec["id"]) if r.get("result") == "refused"], rows(rec["id"])
-    git(REPO, "worktree", "prune")
-
-
-def test_docker_round_0_with_the_branch_ahead_is_refused():
-    rec, wt, d, res = docker_reject("012-docker-ahead", 0, ahead=True)
-    assert res.returncode != 0 and "docker archive not built" in res.stdout + res.stderr, res.stdout + res.stderr
+    assert res.returncode != 0 and "archive failed:" in res.stdout + res.stderr, res.stdout + res.stderr
     assert json.loads((d / "job.json").read_text())["stage"] == "needs-human"
-    assert wt.exists() and has_branch(REPO, rec["branch"])
+    refused_without_a_launcher(rec, wt, d)
 
 
-def test_docker_after_a_build_round_is_refused():
-    rec, wt, d, res = docker_reject("013-docker-built", 1, ahead=False)
-    assert res.returncode != 0 and "docker archive not built" in res.stdout + res.stderr, res.stdout + res.stderr
-    assert json.loads((d / "job.json").read_text())["stage"] == "needs-human"
-    assert wt.exists() and has_branch(REPO, rec["branch"])
+def test_docker_round_0_with_the_branch_at_base_goes_through_the_archive_run():
+    docker_reject("011-docker-intake", 0, ahead=False)  # no round-0 shortcut: every docker reject archives first
+
+
+def test_docker_round_0_with_the_branch_ahead_is_refused_without_a_launcher():
+    docker_reject("012-docker-ahead", 0, ahead=True)
+
+
+def test_docker_after_a_build_round_is_refused_without_a_launcher():
+    docker_reject("013-docker-built", 1, ahead=False)
 
 
 def test_keep_copy_leaves_the_branch():
