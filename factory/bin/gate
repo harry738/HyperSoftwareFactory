@@ -74,7 +74,10 @@ runs each property's check at the head as a one-line script in the worktree unde
 only, and records a head result. A property that passed and never failed under its check gets one revert run (its
 covers minus tests checked out at the merge-base, then put back); a fail there is recorded before the head row. A
 covers path other than tests absent at the merge-base and the head records an invalid fail instead. A tree not clean
-before or after a run records nothing. Docker-mode runs wait for slice 5b. The verdict never changes.
+before or after a run records nothing. In docker mode (slice 5b) the head runs go in checks containers on the
+gate's clean checkout, before it is deleted; each revert run then gets its own fresh checkout at runs/<job>/gate/work,
+built as the gate's is, with the revert applied by host git before its checks container starts, and deleted after it,
+with no host git run in it again. The verdict never changes.
 
 In docker mode the command runs on the gate's clean checkout, before it is deleted, under the same conditions, as a
 generated mutation.sh in a checks container: the same launcher role, values, limits, test services and empty
@@ -452,29 +455,69 @@ def run_property(worktree, env, check, commit, revert=None):
     return code, None
 
 
-def run_properties(job_id, worktree, env, commit, checks_sha256):
-    """RM-111 phase 1, local mode: each property's current check at the head, and one revert run for a property that
-    passed and never failed under its check. Result rows go to the ledger, a revert fail before its head row.
-    Returns summary lines. Advisory: nothing here changes the verdict."""
+def run_property_docker(job_id, checkout, env, check):
+    """RM-111, docker mode: one property check as a one-line script in a new checks container on `checkout`, launched
+    as the gate's checks.sh is. Returns (exit code, None); no clean-tree check, as the checkout is thrown away."""
+    with tempfile.TemporaryDirectory(prefix="factory-property-") as d:  # engine side, private to this run
+        script = Path(d) / "property.sh"
+        script.write_text(check + "\n", encoding="utf-8", newline="\n")
+        try:
+            p = proc.run_command("checks", job_id, [bash(), script.as_posix()], checkout, env, values=NO_CACHE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 start_new_session=not proc.WINDOWS)
+        except OSError:
+            return 127, None
+        code, _ = finish(p, "a property check")  # Stopped propagates, as for checks.sh
+    return code, None
+
+
+def revert_run_docker(job, env, check, commit, base, paths):
+    """RM-111, docker mode (note 5.2, section 6): a revert run in its own fresh checkout at runs/<job>/gate/work, the
+    path the launcher mounts for checks. Host git applies the revert before any container sees it; after the
+    container has run, the checkout is only deleted, never touched by host git again."""
+    try:
+        try:
+            checkout = clean_checkout(job, commit)
+        except SystemExit:  # git() die()s; advisory: a checkout that cannot be built only records nothing
+            return None, "the fresh checkout could not be built"
+        if problem := put_back(checkout, base, paths):
+            return None, f"the revert could not be set up: {problem}"
+        return run_property_docker(job["id"], checkout, env, check)
+    finally:
+        proc.remove_tree(WORK / "runs" / job["id"] / "gate")
+
+
+def property_plan(job_id, repo, commit):
+    """Yields (id, property row, its covers minus tests, those absent at the merge-base and the head), lazily, so a
+    malformed row stops the runs where 5a's loop stopped them."""
+    for id, prop in {r["id"]: r for r in ledger.rows(JOBS / job_id) if r["type"] == "property"}.items():
+        code_paths = [p for p in prop["covers"] if p not in prop["tests"]]
+        yield id, prop, code_paths, [p for p in code_paths if not at(repo, prop["commit"], p) and not at(repo, commit, p)]
+
+
+def run_properties(job_id, repo, commit, checks_sha256, plan, head, revert):
+    """RM-111 phase 1: each property's current check at the head (head(prop) -> (exit code, problem)), and one revert
+    run (revert(prop, merge-base, paths)) for a property that passed and never failed under its check. Result rows go
+    to the ledger, a revert fail before its head row. Returns summary lines. Advisory: nothing here changes the
+    verdict."""
     d, notes = JOBS / job_id, []
-    props = {r["id"]: r for r in ledger.rows(d) if r["type"] == "property"}
-    failed_once = {e["id"]: e["failed_once"] for e in ledger.status(d, worktree, commit, checks_sha256)}
-    record = lambda id, result, mode, against=None: ledger.result(d, id, commit, result, repo=worktree, mode=mode,
+    failed_once = {e["id"]: e["failed_once"] for e in ledger.status(d, repo, commit, checks_sha256)}
+    record = lambda id, result, mode, against=None: ledger.result(d, id, commit, result, repo=repo, mode=mode,
                                                                   against=against, checks_sha256=checks_sha256)
-    for id, prop in props.items():
-        base, code_paths = prop["commit"], [p for p in prop["covers"] if p not in prop["tests"]]
-        if absent := [p for p in code_paths if not at(worktree, base, p) and not at(worktree, commit, p)]:
+    for id, prop, code_paths, absent in plan:
+        base = prop["commit"]
+        if absent:
             record(id, "fail", "invalid")
             notes.append(f"Property {id}: covers {', '.join(absent)}, absent at the merge-base and the head, so it "
                          "did not run; recorded an invalid fail")
             continue
-        code, problem = run_property(worktree, env, prop["check"], commit)
+        code, problem = head(prop)
         if problem:
             notes.append(f"Property {id}: no result recorded: {problem}")
             continue
         note = f"Property {id}: {'passed' if code == 0 else f'failed with exit {code}'} at the head"
         if code == 0 and not failed_once.get(id):
-            back, problem = run_property(worktree, env, prop["check"], commit, revert=(base, code_paths))
+            back, problem = revert(prop, base, code_paths)
             if problem:
                 note += f"; revert run: no result recorded: {problem}"
             elif back == 0:
@@ -540,6 +583,7 @@ def gate(job_id, merge):
     env, retry, setup, holdout = {**os.environ, **NO_CACHE}, None, None, None
     pass_flake = CONFIG.get("flaky_policy", "fail") == "pass"
     mutated, lines_line = None, None
+    plan, heads, plan_error = None, None, None  # RM-111 docker mode: the head runs made on the gate's checkout
     if mutation:  # RM-090: the lines the job touched, from the same repository protected_changes() read
         # pinned format: ambient diff.noprefix, dstPrefix, interHunkContext or a textconv driver cannot move the lines
         diff = git(repo, "-c", "core.quotePath=false", "diff", "--unified=0", "--inter-hunk-context=0", "--no-color",
@@ -575,6 +619,16 @@ def gate(job_id, merge):
                     not proc.holdouts_on(CONFIG) or (holdout is not None and holdout[0] == 0))
                 if DOCKER and mutation and ok and not protected:  # before the finally deletes the checkout
                     mutated = run_mutation_docker(job_id, checkout, env, mutation["command"], data.decode())
+                checks_ok = code == 0 or (retry and retry[0] == 0 and pass_flake)
+                if DOCKER and checks_ok and not protected and (JOBS / job_id / ledger.FILE).exists():
+                    try:  # RM-111 slice 5b: head runs on the gate's checkout, before the finally deletes it
+                        plan = list(property_plan(job_id, repo, commit))
+                        heads = {id: run_property_docker(job_id, checkout, env, prop["check"])
+                                 for id, prop, _, absent in plan if not absent}
+                    except Stopped:
+                        raise
+                    except Exception as e:  # noqa: BLE001 - advisory: a malformed property row never changes the verdict
+                        plan_error = e
         finally:
             if DOCKER:  # pass or fail, the clean checkout and its setup's cache go
                 proc.remove_tree(WORK / "runs" / job_id / "gate")
@@ -589,13 +643,22 @@ def gate(job_id, merge):
         (round_dir / f"{name}-mutation.log").write_text(mutated[1] + (f"\ngate: {mutated[3]}\n" if mutated[3] else ""))
     has_properties = (JOBS / job_id / ledger.FILE).exists()
     if has_properties:  # RM-111 phase 1, advisory: as holdouts, only once checks.sh passed and no protected path changed
-        if DOCKER:
-            property_notes = ["Properties: property runs in docker mode wait for slice 5b"]
-        elif not (passed and not protected and not setup_failed):
+        if not (passed and not protected and not setup_failed):
             property_notes = ["Properties: not run: the gate already failed"]
+        elif plan_error:
+            property_notes = [f"Properties: not run: {type(plan_error).__name__}: {plan_error}"]
         else:
             try:
-                property_notes = run_properties(job_id, checkout, env, commit, checks_sha256)
+                if DOCKER:  # revert runs only now: each builds its own checkout where the gate's was
+                    property_notes = run_properties(
+                        job_id, repo, commit, checks_sha256, plan, lambda prop: heads[prop["id"]],
+                        lambda prop, base, paths: revert_run_docker(job, env, prop["check"], commit, base, paths))
+                else:
+                    property_notes = run_properties(
+                        job_id, checkout, commit, checks_sha256, property_plan(job_id, checkout, commit),
+                        lambda prop: run_property(checkout, env, prop["check"], commit),
+                        lambda prop, base, paths: run_property(checkout, env, prop["check"], commit,
+                                                               revert=(base, paths)))
             except Stopped:
                 raise
             except Exception as e:  # noqa: BLE001 - advisory: a malformed property row never changes the verdict
