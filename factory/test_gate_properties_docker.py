@@ -68,7 +68,7 @@ def git(cwd, *args):
     return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=env, check=True).stdout.strip()
 
 
-def gate_case(name, props, checks="exit 0\n"):
+def gate_case(name, props, checks="exit 0\n", mutation=None):
     """The docker-mode gate on branch `job` (x = 2, plus tests/check.sh) of the engine's clone, with `props` added at
     the merge-base (x = 1). Returns (exit code, checks.md, job dir, events, gate checkout path)."""
     tmp = TMP / name
@@ -94,7 +94,8 @@ def gate_case(name, props, checks="exit 0\n"):
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", "change")
     (home / "config.json").write_text(json.dumps({"runner": "docker"}))
-    (conf / "config.json").write_text(json.dumps({"base_branch": "main", "protected_paths": ["AGENTS.md"]}))
+    (conf / "config.json").write_text(json.dumps({"base_branch": "main", "protected_paths": ["AGENTS.md"],
+                                                  **({"mutation": mutation} if mutation else {})}))
     (conf / "checks.sh").write_text(checks, newline="\n")
     (d / "spec.md").write_text(SPEC, encoding="utf-8")
     (d / "job.json").write_text(json.dumps({"id": "j1", "worktree": str(repo), "round": 1, "branch": "job"}))
@@ -177,6 +178,16 @@ def test_the_verdict_and_exit_code_are_those_without_properties():
         else:
             assert results(d) == [("AC-1", "head", "pass"), ("AC-2", "head", "fail")], results(d)
             assert "the revert run passed too" in md, md
+
+
+def test_no_head_run_after_a_mutation_run_that_did_not_finish_cleanly():
+    for exit_code in (124, 1):  # a timeout or a crash can leave a mutant in the gate's checkout
+        mutation = {"command": ["bash", "-c", f"echo 'x = 9' > src/app.py; exit {exit_code}"], "min_score": 0}
+        code, md, d, log, _ = gate_case(f"mutant-{exit_code}", [PROVEN], mutation=mutation)
+        assert code == 1 and md.startswith("GATE: FAIL"), md
+        assert [e["name"] for e in log if e["kind"] == "container"] == ["checks.sh", "mutation.sh"], log
+        assert results(d) == [], results(d)
+        assert "Properties: not run: the mutation run may have left the checkout changed" in md, md
 
 
 if __name__ == "__main__":

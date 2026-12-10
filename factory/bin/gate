@@ -585,6 +585,7 @@ def gate(job_id, merge):
     pass_flake = CONFIG.get("flaky_policy", "fail") == "pass"
     mutated, lines_line = None, None
     plan, heads, plan_error = None, None, None  # RM-111 docker mode: the head runs made on the gate's checkout
+    mutation_dirty = False  # docker mode: the mutation run did not finish cleanly, so the checkout may hold a mutant
     if mutation:  # RM-090: the lines the job touched, from the same repository protected_changes() read
         # pinned format: ambient diff.noprefix, dstPrefix, interHunkContext or a textconv driver cannot move the lines
         diff = git(repo, "-c", "core.quotePath=false", "diff", "--unified=0", "--inter-hunk-context=0", "--no-color",
@@ -621,7 +622,11 @@ def gate(job_id, merge):
                 if DOCKER and mutation and ok and not protected:  # before the finally deletes the checkout
                     mutated = run_mutation_docker(job_id, checkout, env, mutation["command"], data.decode())
                 checks_ok = code == 0 or (retry and retry[0] == 0 and pass_flake)
-                if DOCKER and checks_ok and not protected and (JOBS / job_id / ledger.FILE).exists():
+                # a mutation run that did not finish cleanly may have left a mutant in the checkout (no clean-tree
+                # check in docker mode): no head run on it, so no head result for code that is not the head commit
+                mutation_dirty = mutated is not None and mutated[0] != 0
+                if (DOCKER and checks_ok and not protected and not mutation_dirty
+                        and (JOBS / job_id / ledger.FILE).exists()):
                     try:  # RM-111 slice 5b: head runs on the gate's checkout, before the finally deletes it
                         plan = list(property_plan(job_id, repo, commit))
                         heads = {id: run_property_docker(job_id, checkout, env, prop["check"])
@@ -646,6 +651,8 @@ def gate(job_id, merge):
     if has_properties:  # RM-111 phase 1, advisory: as holdouts, only once checks.sh passed and no protected path changed
         if not (passed and not protected and not setup_failed):
             property_notes = ["Properties: not run: the gate already failed"]
+        elif DOCKER and mutation_dirty:
+            property_notes = ["Properties: not run: the mutation run may have left the checkout changed"]
         elif plan_error:
             property_notes = [f"Properties: not run: {type(plan_error).__name__}: {plan_error}"]
         else:
