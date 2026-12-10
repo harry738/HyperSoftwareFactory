@@ -565,7 +565,9 @@ def removal(job_dir):
     archive_dir = _archive_dir(job_dir)
     _no_link(archive_dir / "previous")
     files, total = {}, 0
-    for root, dirs, names in os.walk(archive_dir, followlinks=False):
+    def unreadable(e):  # a folder os.walk cannot list would be left out of the approval: refuse instead
+        raise ValueError(f"{e.filename} cannot be read; inspect it and remove the archive by hand")
+    for root, dirs, names in os.walk(archive_dir, onerror=unreadable, followlinks=False):
         for n in dirs + names:
             _no_link(Path(root) / n)  # before os.walk could step into a junction
         for n in names:

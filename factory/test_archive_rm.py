@@ -65,8 +65,11 @@ def test_preview_shows_the_approval_and_deletes_nothing():
     jd = make_job(jobs, "001-preview", ["superseded", "superseded"])
     res = factory("archive", "alpha", "rm", "001-preview")
     approval_of(res)
-    assert "job 001-preview" in res.stdout and "previous/20261201T000001Z  superseded" in res.stdout, res.stdout
+    assert "job 001-preview" in res.stdout and '"previous/20261201T000001Z"  "superseded"' in res.stdout, res.stdout
     assert "MB" in res.stdout and "lost work" not in res.stdout, res.stdout
+    make_job(jobs, "002-escape", [chr(27) + "[2Jsuperseded"])  # archive text must not reach the terminal raw
+    res = factory("archive", "alpha", "rm", "002-escape")
+    assert chr(27) not in res.stdout and r'"\u001b[2Jsuperseded"' in res.stdout, res.stdout
     assert (jd / "archive" / "manifest.json").exists() and not any(r.get("type") == "archive-rm" for r in rows(jobs))
 
 

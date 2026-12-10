@@ -798,7 +798,7 @@ def archive_rm(project, job, given, lost_work):
             shown = archive.removal(jobs / job)
             print(f"job {job}")
             for copy, verdict in shown["verdicts"].items():
-                print(f"  {copy}  {verdict if isinstance(verdict, str) else json.dumps(verdict)}")
+                print(f"  {json.dumps(copy)}  {json.dumps(verdict)}")  # quoted: archive text cannot steer the terminal
             print(f"size {shown['bytes'] / 1048576:.1f} MB")
             if archive.lost_work(shown):
                 print("holds lost work: add --lost-work to remove it")
