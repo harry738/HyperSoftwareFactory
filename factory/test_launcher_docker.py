@@ -361,6 +361,11 @@ def setup_and_checks(stand_in):
                          capture_output=True, text=True, env=t.env(FACTORY_PROJECT="demo"))
     assert res.returncode != 0 and "docker archive not built" in res.stdout + res.stderr, res.stdout + res.stderr
     assert private.exists(), "a refused reject deletes nothing, the private cache included"
+    mine = [r for r in map(json.loads, (t.JOBS / "events.jsonl").read_text().splitlines()) if r.get("job") == j["id"]]
+    assert "archive failed: docker archive not built" in [r["why"] for r in mine if r.get("type") == "cleanup"
+                                                         and r["result"] == "refused"], mine
+    assert not [r for r in mine if r.get("type") == "disposition"], "a refused reject records no disposition"
+    assert t.job_for_issue(3)["stage"] == "needs-human"
     assert sorted(p.name for p in (caches / "trusted").iterdir()) == ["trusted.txt"]
     print("ok  rejecting the job is refused until docker mode can archive its clone (RM-109); nothing was deleted")
 

@@ -1,0 +1,3 @@
+### Changed
+
+- `RM-109`: rejecting a job with a PR now needs a recorded disposition: `job reject <job> --disposition ported|harvested|archived --sha <sha>`. `job reject` checks the flags' form and `job advance <job> rejected` refuses without one. After the archive and before any GitHub call, the sha must be a commit in the engine's repo (for `archived`, the new archive's `head_sha`); the disposition is then written once to `job.json` and as a `disposition` row in `events.jsonl`, and the rejection comment names it. A job with no PR whose archive step saved work gets an automatic `archived` row by `factory`.
