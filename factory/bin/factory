@@ -11,6 +11,11 @@
   factory loop <project> --every <seconds>                           run the queue every <seconds> until
                                                                      work/<project>/stop exists; restarts between
                                                                      runs when factory/bin changes
+  factory supervise                                                  one `factory loop` per project in
+                                                                     FACTORY_LOOP_PROJECTS (spaces or commas), every
+                                                                     FACTORY_LOOP_EVERY seconds (default 600); restarts
+                                                                     a loop that exits non-zero, up to 5 times in a row;
+                                                                     idles with none listed; control's command
   factory status [<project>]                                         jobs by stage, cost and time
   factory kaizen <project> [--days N | --day [YYYY-MM-DD] [--write]] [--json]  the Kaizen report (RM-068 / RM-110) for the last N days
                                                                      (default 7) or one UTC day (--day, default yesterday)
@@ -78,6 +83,7 @@ import platform
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -476,6 +482,86 @@ def loop(name, every):
     say("stop file found, stopping")
 
 
+SUPERVISE_GIVE_UP = 5  # unclean exits in a row before a project's loop is left down
+SUPERVISE_MAX_WAIT = 900
+
+
+def next_wait(failures, every):
+    """Seconds before restarting a loop after its `failures`-th unclean exit in a row: `every`, doubling, capped."""
+    return min(every * 2 ** (failures - 1), SUPERVISE_MAX_WAIT)
+
+
+def supervise():
+    """control's command: one `factory loop` child per project in FACTORY_LOOP_PROJECTS, each child's output appended
+    to work/<project>/loop.log. A clean exit (the stop file) is final; an unclean one is restarted after next_wait,
+    until SUPERVISE_GIVE_UP in a row. Stays up, idle or not, until SIGTERM or SIGINT, then terminates the children."""
+    raw = os.environ.get("FACTORY_LOOP_EVERY", "").strip() or "600"
+    if not re.fullmatch(r"[0-9]+", raw) or int(raw) <= 0:
+        die(f"FACTORY_LOOP_EVERY must be a positive whole number of seconds, not {raw!r}")
+    every = int(raw)
+    names = [n for n in re.split(r"[\s,]+", os.environ.get("FACTORY_LOOP_PROJECTS", "")) if n]
+
+    def say(line):
+        print(f"supervise: {line}", flush=True)
+
+    stopping = []
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stopping.append(1))
+
+    known, loops = projects(), {}  # loops: name -> {"child": Popen or None, "failures": n, "at": restart time}
+    for name in dict.fromkeys(names):
+        if not re.fullmatch(proc.PROJECT_NAME, name):
+            say(f"{name!r}: not a project name; skipped")
+        elif name not in known:
+            say(f"{name}: no project in {HOME / 'projects'}; skipped")
+        elif (HOME / "work" / name / "stop").exists():
+            say(f"{name}: work/{name}/stop exists; not started")
+        else:
+            loops[name] = {"child": None, "failures": 0, "at": 0}
+    if not names:
+        say("no projects in FACTORY_LOOP_PROJECTS; idling")
+
+    def start(name):
+        folder = HOME / "work" / name
+        folder.mkdir(parents=True, exist_ok=True)
+        with (folder / "loop.log").open("ab") as log:
+            loops[name]["child"] = subprocess.Popen(
+                [sys.executable, str(BIN / "factory"), "loop", name, "--every", str(every)],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+        say(f"{name}: loop started (every {every}s), output in work/{name}/loop.log")
+
+    while not stopping:
+        for name, s in list(loops.items()):
+            child = s["child"]
+            if child is None:
+                if time.monotonic() >= s["at"]:
+                    start(name)
+                continue
+            code = child.poll()
+            if code is None:
+                continue
+            s["child"] = None
+            if code == 0 or (HOME / "work" / name / "stop").exists():
+                say(f"{name}: loop exited {code} (stop file); not restarted")
+                del loops[name]
+                continue
+            s["failures"] += 1
+            if s["failures"] >= SUPERVISE_GIVE_UP:
+                say(f"{name}: loop exited {code}; giving up after {SUPERVISE_GIVE_UP} unclean exits")
+                del loops[name]
+                continue
+            wait = next_wait(s["failures"], every)
+            say(f"{name}: loop exited {code}; restarting in {wait}s")
+            s["at"] = time.monotonic() + wait
+        time.sleep(0.5)
+    children = [s["child"] for s in loops.values() if s["child"] is not None]
+    for child in children:
+        child.terminate()
+    for child in children:
+        child.wait()
+    say(f"stopping; {len(children)} loop(s) terminated")
+
+
 TASK_KEYS = {"title", "acceptance_criteria", "body"}
 
 
@@ -793,6 +879,8 @@ def main(argv):
         sys.exit(run(argv[1], *argv[2:]))
     elif argv[:1] == ["loop"] and len(argv) == 4 and argv[2] == "--every" and re.fullmatch(r"[0-9]+", argv[3]) and int(argv[3]) > 0:
         loop(argv[1], int(argv[3]))
+    elif argv == ["supervise"]:
+        supervise()
     elif argv[:1] == ["job"] and len(argv) >= 3:
         sys.exit(in_project(argv[1], "job", *argv[2:]))  # stdin is inherited, so feedback and reasons pass through
     elif argv[:1] == ["setup"] and (len(argv) == 2 or (len(argv) in {4, 6} and argv[2] == "--fix"
