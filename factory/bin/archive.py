@@ -613,6 +613,5 @@ def remove(jobs_dir, project, job, given, lost_work_ok):
         with (jobs_dir / "events.lock").open("w") as held:  # the lock cleanup._event and factory/bin/job take
             proc.lock(held)
             with (jobs_dir / "events.jsonl").open("a") as f:
-                f.write(json.dumps(row) + "
-")
+                f.write(json.dumps(row) + "\n")
         return row
