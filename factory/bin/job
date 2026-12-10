@@ -74,6 +74,7 @@ import archive  # RM-109 zero-lost-work archival, factory/bin/archive.py
 import cleanup  # the sweep's path refusal and event row, factory/bin/cleanup.py
 import dag  # RM-092 split child lists, factory/bin/dag.py
 import evidence  # the signed evidence bundle, factory/bin/evidence.py
+import kaizen  # RM-110 per-job journal rows, factory/bin/kaizen.py
 import ledger  # RM-111 property ledger, factory/bin/ledger.py
 import proc  # helpers shared by the factory scripts, factory/bin/proc.py
 
@@ -188,6 +189,11 @@ def save(job):
     tmp.replace(path)
     if (before.get("stage"), before.get("round")) != (job["stage"], job["round"]):
         log_event(job, before.get("stage"), ci_class, why)
+    if before.get("stage") != job["stage"] and job["stage"] in kaizen.CLOSES:  # RM-110: after the event, never instead
+        try:
+            kaizen.append_journal_rows(JOBS, kaizen.job_journal_rows(JOBS, job["id"]))
+        except Exception as e:  # the stage change stands: events.jsonl and job.json are already written
+            print(f"job: warning: journal not written: {e}", file=sys.stderr)
 
 
 def stamp(job):

@@ -8,6 +8,7 @@ jobs/events.jsonl, jobs/*/usage.jsonl, and jobs/flakes.jsonl.
   daily_text(report) -> str                  the plain-text form `factory kaizen --day` prints
   journal_text(jobs, report) -> str          the daily journal markdown: What Worked / What Didn't Work / What To Do Better
   write_journal(jobs, report) -> Path        writes <work>/<project>/journal/YYYY-MM-DD.md, replacing only that day's file
+  job_journal_rows(jobs, job_id) -> list     one closed job's Worked / Didn't work / Do better rows; append_journal_rows writes them
 """
 
 import json
@@ -559,3 +560,125 @@ def write_journal(jobs, rep):
         f.write(journal_text(jobs, rep))
     os.replace(tmp, path)
     return path
+
+
+# ---- Per-job journal rows (RM-110, #386) -----------------------------------
+
+CLOSES = ("merged", "rejected", "needs-human")
+TEXT_MAX = 200
+
+
+def _cut(key, reason):
+    """key + reason in at most TEXT_MAX characters; only the reason is cut, the key never is."""
+    reason = _one_line(reason)
+    room = TEXT_MAX - len(key)
+    if len(reason) > room:
+        reason = reason[:max(room - 3, 0)] + "..."
+    return key + reason
+
+
+def _event_day(row):
+    return when(row).astimezone(timezone.utc).strftime("%Y-%m-%d")
+
+
+def job_journal_rows(jobs, job_id):
+    """The journal rows for one job, from its stage-change rows in events.jsonl and its usage.jsonl only.
+    Empty unless the job's latest move is to merged, rejected or needs-human. Same inputs, same rows."""
+    moves, first = _load_moves(jobs)
+    mine = [r for r in moves if r["job"] == job_id]
+    if not mine or mine[-1].get("to") not in CLOSES:
+        return []
+    last = mine[-1]
+    closed_to = last["to"]
+    issue = next((r["issue"] for r in reversed(mine) if _int(r.get("issue")) is not None), None)
+    usage = []  # (1-based line number, row): the number keys the row, since agent, round and run repeat
+    path = jobs / job_id / "usage.jsonl"
+    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines() if path.exists() else [], 1):
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(r, dict):
+            usage.append((n, r))
+
+    def row(heading, kind, text, detail, source, source_key, at=None, day=None, iss=issue):
+        return {"v": 1, "day": day, "at": at, "job": job_id, "issue": iss, "closed_to": closed_to,
+                "heading": heading, "kind": kind, "text": text, "detail": detail, "source": source,
+                "source_key": source_key}
+
+    out = []
+    if closed_to == "merged":  # the same numbers daily_report shows for the job on its merge day
+        day = _event_day(last)
+        end = datetime.fromisoformat(day + "T00:00:00+00:00") + timedelta(days=1)
+        explicit_min = _num(last.get("minutes"))
+        minutes = int(explicit_min) if explicit_min is not None else int((when(last) - first[job_id]).total_seconds() // 60)
+        spent = [_num(r.get("cost_usd")) or 0.0 for _, r in usage if (d := _usage_day(r)) is not None and d <= day]
+        cost = round(sum(spent), 2) if spent else round(_num(last.get("cost_usd")) or 0.0, 2)
+        rounds = _int(last.get("round"))
+        if rounds is None:
+            rounds = max((_int(m.get("round")) or 0 for m in mine if when(m) < end), default=0) or None
+        text_ = (f"merged, rounds {rounds if rounds is not None else '-'}, "
+                 f"{minutes} min, ${cost:.2f}")
+        out.append(row("worked", "merged", text_, {"rounds": rounds, "minutes": minutes, "cost_usd": cost},
+                       "events", {"at": last["at"], "to": "merged"}, last["at"], day, last.get("issue")))
+
+    for r in mine:
+        if r.get("to") not in ("rejected", "needs-human") or _is_approve_handoff(r):
+            continue
+        stage = str(r.get("stopped_in") or r.get("from") or r["to"]).strip()
+        rnd = _int(r.get("round"))
+        key = f"{stage} -> {r['to']}, round {rnd if rnd is not None else '-'}, at {r['at']}: "
+        out.append(row("didnt_work", r["to"], _cut(key, _event_reason(r)),
+                       {"stage": stage, "round": rnd, "class": _event_failure_class(r)},
+                       "events", {"at": r["at"], "to": r["to"]}, r["at"], _event_day(r), r.get("issue")))
+
+    classes = {}
+    for n, r in usage:
+        if r.get("ok"):  # as daily_report counts a failed stage run
+            continue
+        stage, cls, rnd, run = _usage_stage(r), _usage_class(r), _int(r.get("round")), r.get("run")
+        classes.setdefault(cls, []).append(_usage_day(r))
+        key = (f"stage {stage} round {rnd if rnd is not None else '-'}"
+               + (f" run {run}" if run is not None else "") + f" failed, usage line {n}: {cls}")
+        reason = _usage_reason(r)
+        text_ = _cut(key + ": ", reason) if reason != cls else key
+        out.append(row("didnt_work", "stage-failed", text_, {"stage": stage, "round": rnd, "class": cls},
+                       "usage", {"agent": r.get("agent"), "round": r.get("round"), "run": run, "line": n},
+                       None, _usage_day(r)))
+
+    for cls, days in classes.items():
+        if len(days) >= 2:
+            out.append(row("do_better", "repeat-class", f"failure class {cls}, {len(days)}x in failed stage runs",
+                           {"class": cls, "count": len(days)}, "usage", {"class": cls}, None, days[-1]))
+    rounds = max((_int(m.get("round")) or 0 for m in mine), default=0)
+    if rounds > 1:
+        out.append(row("do_better", "multi-round", f"took {rounds} rounds", {"rounds": rounds}, "events",
+                       {"at": last["at"], "to": closed_to}, last["at"], _event_day(last)))
+    return out
+
+
+def _journal_key(r):
+    if r.get("heading") == "do_better":  # its count grows between closes, so it is written once (design 5.1)
+        return (r.get("job"), "do_better", r.get("kind"), (r.get("detail") or {}).get("class"))
+    return (r.get("job"), r.get("heading"), r.get("text"))
+
+
+def append_journal_rows(jobs, new_rows):
+    """Append rows to <work>/<project>/journal/rows.jsonl under rows.lock, skipping any already there.
+    Returns how many were written. The read, dedupe and append all happen under the lock."""
+    import proc  # ponytail: only the writer needs the lock helper; the report readers stay import-free
+    folder = jobs.parent / "journal"
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / "rows.lock").open("w") as held:
+        proc.lock(held)
+        path = folder / "rows.jsonl"
+        seen = {_journal_key(r) for r in rows(path)}
+        lines = []
+        for r in new_rows:
+            if (k := _journal_key(r)) not in seen:
+                seen.add(k)
+                lines.append(json.dumps(r, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n")
+        if lines:
+            with open(path, "a", encoding="utf-8", newline="\n") as f:
+                f.write("".join(lines))
+    return len(lines)
