@@ -149,13 +149,14 @@ def test_a_clear_reading_with_a_far_reset_still_holds_and_a_near_one_waits_for_i
     kept[-1]["retry_not_before"] = iso(time.time() - 60)
     (e2e.JOBS / e2e.job_for_issue(94)["id"] / "usage.jsonl").write_text("".join(json.dumps(r) + "\n" for r in kept))
     n_rows, n_calls = len(kept), len(builder_starts(94))
-    near = int(time.time()) + 5
+    near = int(time.time()) + 30  # the run starts up first (checkout, policy, frontier)
     res = e2e.factory("run", "demo", FAKE_RESULT="builder=" + LIMIT % f"|{near}", QUOTA_FILE=clear())
     assert "passing reason" in res.stdout and "trying again" in res.stdout, res.stdout + res.stderr  # retried, not held
     first, second = rows(94)[n_rows:n_rows + 2]
     assert (first["class"], first["retry_not_before"]) == ("transient", iso(near)), first  # a passing wait
     assert second["agent"] == "builder", second  # the retry, in the same run
     starts = builder_starts(94)[n_calls:]
+    print(f"   cut {near - starts[0]:.1f} s before the reset", flush=True)
     assert len(starts) >= 2 and starts[0] < near, starts  # the cut came before the reset, so the wait is real
     assert starts[1] >= near - 0.1, (starts, near)  # binley: a little slack for the Windows clock
 
