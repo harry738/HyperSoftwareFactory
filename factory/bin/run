@@ -89,7 +89,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import threading
@@ -105,6 +104,7 @@ import capacity
 import claim
 import cleanup
 import disjoint
+import harness
 import pins
 import proc
 
@@ -600,7 +600,6 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools, policy=No
                 logged[name] = state
                 mcp_event(j, {"stage": agent, "mcp": name, "allowed": allow_mcp, "quarantined": held})
         return grants, denied
-    exe = CLAUDE[0] if DOCKER else shutil.which(CLAUDE[0]) or CLAUDE[0]
     env = {k: v for k, v in os.environ.items() if k not in TOKENS}  # agents hold no GitHub token
     # The command limit goes in both ways: the environment overrides an inherited value, and --settings
     # outranks the env block of the project's settings, which the branch under build could edit.
@@ -628,29 +627,25 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools, policy=No
                 narrowed = tuple(f"mcp__{name}__" for name in servers if f"mcp__{name}" not in grants)
                 return [t for t in offered if narrowed and t.startswith(narrowed) and t not in grants and t not in denied]
 
-            base = [exe, *CLAUDE[1:], "-p", f"{header} {message}".strip(),
-                    "--append-system-prompt-file", f"{jd}/{instructions.name}", "--model", m,
-                    "--output-format", "stream-json", "--verbose",
-                    *(["--setting-sources="] if allow else ["--setting-sources", "project"]), "--strict-mcp-config",
-                    "--settings", json.dumps({"env": pinned}),
-                    *(["--mcp-config", f"{jd}/{mcp.name}"] if servers else []),
-                    *(["--disallowedTools", *denied] if denied else []),
-                    "--max-turns", str(MAX_TURNS), "--max-budget-usd", str(cap),
-                    "--permission-mode", "dontAsk", "--tools", *(tools or definition["tools"]),
-                    "--allowedTools", *(allow or definition["tools"]), *grants,
-                    "--add-dir", *(["/job", "/out"] if DOCKER else [d.as_posix(), REPO.as_posix()])]
+            def argv():
+                return harness.claude_command(
+                    CLAUDE, tools or definition["tools"], m, {"max_turns": MAX_TURNS, "max_budget_usd": cap},
+                    narrowed=bool(allow), mcp_config=f"{jd}/{mcp.name}" if servers else None, pinned=pinned,
+                    prompt=f"{header} {message}".strip(), system_prompt_file=f"{jd}/{instructions.name}",
+                    disallowed=denied, allowed=allow or definition["tools"], grants=grants,
+                    add_dirs=["/job", "/out"] if DOCKER else [d.as_posix(), REPO.as_posix()], resume=resume,
+                    resolve=not DOCKER)
+
             start, started = time.monotonic(), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             if DOCKER:
                 _, out = proc.stage_folders(d, agent, LAYOUT["checks"])
-            how, result, tail, spoke = watch(j["id"], base + (["--resume", resume] if resume else []),
+            how, result, tail, spoke = watch(j["id"], argv(),
                                              worktree if worktree.exists() else REPO, env, agent, unruled=unruled)
             if how == "restart":  # stopped before any model turn: deny the new tools by name and start it again, once
                 record_mcp_tools(j, agent, servers, result["offered"], result.get("mcp_servers"))
                 denied += unruled(result["offered"])
-                k = base.index("--max-turns")
-                base[base.index("--disallowedTools") if "--disallowedTools" in base else k:k] = ["--disallowedTools", *denied]
                 say(j, f"{agent}: restarting with the new MCP tools denied")
-                how, result, tail, spoke = watch(j["id"], base + (["--resume", resume] if resume else []),
+                how, result, tail, spoke = watch(j["id"], argv(),
                                                  worktree if worktree.exists() else REPO, env, agent, unruled=unruled)
                 if how == "restart":  # the inventory changed again: record the new tools and stop instead of running unchecked
                     record_mcp_tools(j, agent, servers, result["offered"], result.get("mcp_servers"))

@@ -89,6 +89,38 @@ def test_unknown_lab_and_missing_limits_run_nothing():
     assert set(harness.EXIT_CLASSES) >= {"ok", "limit", "timeout", "failed", "unsupported"}
 
 
+def stage_argv(denied):  # one stage as factory/bin/run builds it: narrowed, MCP config and grants, Docker mode
+    return harness.claude_command(
+        ["claude"], ["Read", "Bash", "Edit"], "opus", {"max_turns": 300, "max_budget_usd": 2.5}, narrowed=True,
+        mcp_config="/job/mcp.json", pinned={"BASH_MAX_TIMEOUT_MS": "600000"}, prompt="Job: 7. Build it.",
+        system_prompt_file="/job/agent-builder.md", disallowed=denied, allowed=["Read", "Bash"],
+        grants=["mcp__docs__search"], add_dirs=["/job", "/out"], resume="s-9", resolve=False)
+
+
+def test_run_stage_argv_is_pinned():
+    # Element for element what factory/bin/run's own list built before the move, with --resume appended.
+    expected = ["claude", "-p", "Job: 7. Build it.", "--append-system-prompt-file", "/job/agent-builder.md",
+                "--model", "opus", "--output-format", "stream-json", "--verbose", "--setting-sources=",
+                "--strict-mcp-config", "--settings", '{"env": {"BASH_MAX_TIMEOUT_MS": "600000"}}',
+                "--mcp-config", "/job/mcp.json", "--disallowedTools", "mcp__docs__write", "--max-turns", "300",
+                "--max-budget-usd", "2.5", "--permission-mode", "dontAsk", "--tools", "Read", "Bash", "Edit",
+                "--allowedTools", "Read", "Bash", "mcp__docs__search", "--add-dir", "/job", "/out",
+                "--resume", "s-9"]
+    assert stage_argv(["mcp__docs__write"]) == expected, stage_argv(["mcp__docs__write"])
+    # The restart after new MCP tools: only the --disallowedTools block grows, still right before --max-turns.
+    k = expected.index("--max-turns")
+    longer = expected[:k] + ["mcp__docs__new"] + expected[k:]
+    assert stage_argv(["mcp__docs__write", "mcp__docs__new"]) == longer
+    none = stage_argv([])
+    assert "--disallowedTools" not in none and none == expected[:k - 2] + expected[k:], none
+
+
+def test_run_builds_its_argv_only_through_the_harness():
+    text = (BIN / "run").read_text(encoding="utf-8")
+    assert '"-p"' not in text and "'-p'" not in text, "factory/bin/run builds a claude argv of its own"
+    assert "harness.claude_command" in text
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
