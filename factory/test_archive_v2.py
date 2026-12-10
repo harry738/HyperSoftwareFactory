@@ -279,7 +279,8 @@ def test_a_merge_commit_with_its_own_edits_is_not_landed():
     git(side_wt, "add", "side.txt")
     git(side_wt, "commit", "-q", "-m", "side")
     git(wt, "push", "-q", "origin", rec["branch"], side)
-    land([("cherry-pick", f"origin/{rec['branch']}", f"origin/{side}")])  # both plain commits land by rebase
+    land([("commit", "-q", "--allow-empty", "-m", "base moved on"),  # else a same-second pick is the same sha
+          ("cherry-pick", f"origin/{rec['branch']}", f"origin/{side}")])  # both plain commits land by rebase
     git(wt, "merge", "-q", "--no-ff", "--no-commit", side)
     (wt / "only-in-merge.txt").write_text("work\n")  # this work exists only in the merge commit
     git(wt, "add", "only-in-merge.txt")
