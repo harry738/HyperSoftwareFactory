@@ -52,7 +52,7 @@ def problems(row, kinds, kind):
 def test_the_docs_parse_and_the_checker_refuses_bad_rows():
     events, usage = contract("events-v1.md"), contract("usage-v1.md")
     assert set(events) == {"stage", "approval", "cleanup", "pr-policy", "mcp", "acceptance",
-                           "pr-max-open", "claim-reclaimed", "claim-recovered", "post-merge-red"}, events
+                           "pr-max-open", "claim-reclaimed", "claim-recovered", "post-merge-red", "disposition"}, events
     assert set(usage) == {"usage"} and all(TYPES.keys() >= set(t) for k in (*events.values(), *usage.values())
                                            for t, _ in k.values())
     good = {"at": "t", "approval": "retry", "target": "001-x", "hash": "ab", "ok": True, "hsf": "0.1.0+abc"}

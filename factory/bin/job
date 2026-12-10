@@ -14,7 +14,10 @@ Usage:
   job merge <job>                APPROVE → sync with the base branch, gate, re-check it after CI, merge the PR.
                                  One merge at a time per project: a second one waits for the merge lock
   job feedback <job>             needs-human → build, with your feedback (stdin) as feedback-<k>.md
-  job reject <job>               needs-info or needs-human → rejected, with your reason (stdin) as rejection.md
+  job reject <job> [--disposition ported|harvested|archived --sha <sha>]
+                                 needs-info or needs-human → rejected, with your reason (stdin) as rejection.md.
+                                 A job with a PR needs both flags: where its work went, and the commit that carries
+                                 it (for archived, the archive's head_sha). Recorded in job.json and events.jsonl
   job stop <job>                 a limit was hit: any running stage → needs-human, with the reason (stdin)
   job retry <job> [<approval>]   put a stopped job back in the stage it stopped in, with a fresh budget. Without
                                  <approval> it only shows what it would retry, and the approval for exactly that
@@ -1029,15 +1032,22 @@ def route_reviewers(job):
     job["reviews"] = {r: "pending" for r in reviewers(job)}
 
 
-def advance(job, stage):
+def advance(job, stage, disposition=None):
+    """disposition: (kind, sha) from `job reject`, for a move to rejected (RM-109)."""
     old = job["stage"]
     require(stage in TRANSITIONS.get(old, set()) or (stage == "merged" and old not in TERMINAL),
             f"{job['id']}: {old} → {stage} is not a legal transition")
     d = job_dir(job["id"])
     decision = header(d / "intake.md").get("DECISION") if (d / "intake.md").exists() else None
     intake_body = lambda: "\n".join((d / "intake.md").read_text().split("\n\n", 1)[1:]).strip()
+    archived = None
+    if stage == "rejected" and old in WAITING:
+        require((d / "rejection.md").exists(), "use `job reject` to reject a waiting job")
+        require(not job["pr"] or disposition or job.get("disposition"),
+                f"{job['id']} has PR #{job['pr']}: say where its work went, with `job reject {job['id']} "
+                "--disposition ported|harvested|archived --sha <sha>`")
     if stage == "rejected":  # before any GitHub call: a failed archive leaves the PR open and the branch there
-        archive_first(job)
+        archived = archive_first(job)
 
     if stage == "merged":
         require(job["pr"] and pr_state(job) == "MERGED", "the PR isn't merged")
@@ -1045,9 +1055,11 @@ def advance(job, stage):
             label("issue", job["issue"], remove=LABELS["needs_human"])
 
     elif stage == "rejected" and old in WAITING:
-        require((d / "rejection.md").exists(), "use `job reject` to reject a waiting job")
         reason = (d / "rejection.md").read_text().split("\n", 1)[1].strip()
-        comment("issue", job["issue"], f"### Factory: rejected\n\n{reason}")
+        record_disposition(job, disposition, archived, reason)
+        done = job.get("disposition")
+        where = f"\n\nDisposition: {done['kind']} at {done['sha'][:7]}" if done else ""
+        comment("issue", job["issue"], f"### Factory: rejected\n\n{reason}{where}")
         waiting = LABELS["needs_info"] if old == "needs-info" else LABELS["needs_human"]
         # also ready-for-agent, or frontier labels the issue factory again
         label("issue", job["issue"], remove=f"{LABELS['queue']},{waiting},{LABELS['ready']}")
@@ -1266,9 +1278,38 @@ def trusted_setup(job, setup):
     shutil.rmtree(checkout, ignore_errors=True)
 
 
+def record_disposition(job, given, archived, reason):
+    """RM-109 note 4.5: after the archive and before any GitHub call, record where a rejected job's work went: one
+    disposition row in events.jsonl and a copy in job.json, saved with the stage unchanged, so a retry after a later
+    failure writes no second row. `given` is (kind, sha) from `job reject`; with none, a job with no PR whose archive
+    step wrote an archive gets an automatic `archived` row by "factory", and anything else gets no row."""
+    if job.get("disposition"):
+        return
+    head = json.loads((archived / "manifest.json").read_text())["head_sha"] if archived else None
+    if given:
+        (kind, sha), by = given, operator()
+    elif archived and not job["pr"]:
+        kind, sha, by = "archived", head, "factory"
+    else:
+        return
+    res = run(["git", "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}"], check=False)
+    full = res.stdout.strip()
+    require(res.returncode == 0 and full.startswith(sha.lower()),
+            f"{job['id']}: not rejected: {sha} is not a commit in the engine's repo")
+    require(kind != "archived" or full == head,
+            f"{job['id']}: not rejected: an archived disposition needs the new archive's head_sha "
+            f"({head or 'none: nothing was archived'}), not {sha}")
+    job["disposition"] = {"kind": kind, "sha": full, "by": by}
+    append_event({"type": "disposition", "at": now(), "job": job["id"], "issue": job.get("issue"),
+                  "pr": job.get("pr"), "disposition": kind, "sha": full, "by": by,
+                  "why": reason.split("\n\n", 1)[-1][:500],  # the operator's words, without the "By @" line
+                  "policy_id": current_policy(), "hsf": proc.hsf()})
+    save(job)
+
+
 def archive_first(job):
     """Before a move to rejected: save the job's unmerged commits and uncommitted files under its archive/ folder, or
-    refuse the move with a cleanup/refused row (RM-109). Docker mode has no archive for a clone yet (slice 4), so it
+    refuse the move with a cleanup/refused row (RM-109). Returns the archive folder when it wrote one, else None. Docker mode has no archive for a clone yet (slice 4), so it
     refuses whenever there is something to lose: a file in the clone, or the engine's branch. Only os.scandir looks
     at the clone, never git. Docker mode makes the clone and branch at create, so an intake or spec reject always
     finds both; at round 0 with the engine's branch not ahead of origin/<base> nothing was built (no agent writes
@@ -1279,7 +1320,7 @@ def archive_first(job):
     try:
         if DOCKER and job.get("round") == 0 and not ahead_of_base(branch):
             # ponytail: round 0 plus the engine's branch is the whole check; slice 4 (#393) archives the clone instead
-            return
+            return None
         if DOCKER:
             try:
                 with os.scandir(path) as entries:
@@ -1289,12 +1330,12 @@ def archive_first(job):
             if holds or (branch and run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
                                         check=False).returncode == 0):
                 raise RuntimeError(f"archive failed: {cleanup.DOCKER_REFUSAL}")
-            return
+            return None
         why = (path.exists() or cleanup._link(path)) and cleanup.refusal(path, WORKTREES)
         if why:
             raise RuntimeError(why)
         try:
-            archive.archive_unmerged(job_dir(job["id"]), REPO, path, branch, base=f"origin/{BASE}")
+            return archive.archive_unmerged(job_dir(job["id"]), REPO, path, branch, base=f"origin/{BASE}")
         except Exception as e:
             raise RuntimeError(f"archive failed: {e}") from e
     except (OSError, RuntimeError) as e:
@@ -2247,13 +2288,24 @@ def cmd_merge_main(job, tries=3, pause=5):
     print(f"{job['id']}: merge-main round {job['round']}: PR #{job['pr']} conflicts with {BASE}")
 
 
-def cmd_reject(job, text):
+DISPOSITIONS = ("ported", "harvested", "archived")
+
+
+def cmd_reject(job, text, disposition=None, sha=None):
     if job["stage"] not in WAITING:
         die(f"{job['id']} is in {job['stage']}, not needs-info or needs-human")
     if not text.strip():
         die("no reason on stdin")
+    given = None
+    if job["pr"] or disposition or sha:  # only the flags' form here: the sha is checked after the archive (RM-109)
+        if disposition not in DISPOSITIONS:
+            die(f"{job['id']}: --disposition must be one of {', '.join(DISPOSITIONS)}, not {disposition or 'missing'}"
+                + (f" (PR #{job['pr']} is open: say where its work went)" if job["pr"] else ""))
+        if not re.fullmatch(r"[0-9a-fA-F]{7,40}", sha or ""):
+            die(f"{job['id']}: --sha must be 7 to 40 hex characters, not {sha or 'missing'}")
+        given = (disposition, sha)
     (job_dir(job["id"]) / "rejection.md").write_text(f"REJECTED\n\nBy @{operator()} while the job was {job['stage']}.\n\n{text.strip()}\n")
-    save(advance(sync(job), "rejected"))
+    save(advance(sync(job), "rejected", given))
     print(f"{job['id']}: rejected")
 
 
@@ -2338,8 +2390,11 @@ def main(argv):
             cmd_merge(resolve(args[0]))
         elif cmd == "feedback" and len(args) == 1:
             cmd_feedback(resolve(args[0]), sys.stdin.read())
-        elif cmd == "reject" and len(args) == 1:
-            cmd_reject(resolve(args[0]), sys.stdin.read())
+        elif cmd == "reject" and len(args) in {1, 3, 5}:
+            flags = dict(zip(args[1::2], args[2::2]))
+            if not set(flags) <= {"--disposition", "--sha"} or len(flags) != len(args) // 2:
+                die(f"bad arguments: {' '.join(argv)}\n\n{__doc__.strip()}")
+            cmd_reject(resolve(args[0]), sys.stdin.read(), flags.get("--disposition"), flags.get("--sha"))
         elif cmd == "stop" and len(args) == 1:
             cmd_stop(sync(resolve(args[0])), sys.stdin.read())
         elif cmd == "retry" and len(args) in {1, 2}:

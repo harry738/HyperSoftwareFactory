@@ -61,6 +61,24 @@ A merged job's working copy was refused or failed to delete (`factory/bin/cleanu
 | `policy_id` | string/null | yes | config snapshot id |
 | `hsf` | string | yes | build identity |
 
+## Kind `disposition`
+
+Where a rejected job's work went, written after its archive and before any GitHub call (`factory/bin/job`, `RM-109`).
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `at` | string | yes | when it was written |
+| `job` | string | yes | job id |
+| `issue` | integer/null | yes | issue number |
+| `pr` | integer/null | yes | PR number, null for a job with no PR |
+| `type` | string | yes | `disposition` |
+| `disposition` | string | yes | `ported`, `harvested` or `archived` |
+| `sha` | string | yes | full commit that carries the work; the archive's `head_sha` for `archived` |
+| `by` | string | yes | operator's login, or `factory` for the automatic row of a job with no PR |
+| `why` | string | yes | first 500 characters of the rejection reason |
+| `policy_id` | string | yes | config snapshot id |
+| `hsf` | string | yes | build identity |
+
 ## Kind `pr-policy`
 
 A PR policy rule acted or was refused (`factory/bin/policy`).
