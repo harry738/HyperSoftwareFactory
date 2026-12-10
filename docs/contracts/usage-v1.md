@@ -18,6 +18,7 @@ Contract: usage v1 (`RM-100`). Checked by `factory/test_contracts.py`, which rea
 | `cost_usd` | number | yes | API-equivalent cost; the stage's cap when it reported none |
 | `estimated` | boolean | no | present and true when `cost_usd` is the cap |
 | `why` | string | no | why a quota hold became `failed` |
+| `retry_not_before` | string/null | no | UTC time, `YYYY-MM-DDTHH:MM:SSZ`, the CLI reported for the usage limit's reset on a `quota` stop, else null; older rows lack it (`RM-088`) |
 | `session` | string/null | yes | model session id, used to resume |
 | `seconds` | integer | yes | wall time |
 | `day` | string | yes | UTC day it ran, `YYYY-MM-DD` |

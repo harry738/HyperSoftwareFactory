@@ -50,7 +50,8 @@ def test_ok_result_and_command():
     assert argv[-1] == "GH_TOKEN=None", argv  # agents hold no GitHub token
     assert json.loads(argv[argv.index("--settings") + 1]) == {"env": {}} and "--mcp-config" not in argv, argv
     assert r == {"contract": "1", "lab": "claude", "ok": True, "exit_class": "ok", "text": "done", "cost_usd": 0.25,
-                 "usage": {"output_tokens": 7}, "session": "s-1", "returncode": 0}, r
+                 "usage": {"output_tokens": 7}, "session": "s-1", "returncode": 0,
+                 "retry_not_before": None}, r
     for flag in (["--model", "opus"], ["--output-format", "stream-json"], ["--max-turns", "3"],
                  ["--max-budget-usd", "1.5"], ["--permission-mode", "dontAsk"], ["--tools", "Read", "Bash"],
                  ["--setting-sources", "project", "--strict-mcp-config"]):

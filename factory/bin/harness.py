@@ -5,6 +5,7 @@
                  system_prompt_file=None, disallowed=(), allowed=None, grants=(), add_dirs=(), resume=None,
                  resolve=True)                              the `claude -p` argv, with factory/bin/run's flags
   read_stream(lines)                                        fold a stream-json event stream into its result event
+  retry_not_before(event) -> str|None                       the usage-limit reset time a CLI result event reports
   test_environment(lab) -> [{"id", "status", "what"}]        read-only readiness rows, status pass, warn or fail
 
 claude_command is the only builder of a `claude -p` argv: factory/bin/run builds its stage argv through it.
@@ -13,9 +14,18 @@ claude_command is the only builder of a `claude -p` argv: factory/bin/run builds
 `add_dirs` as --add-dir, `resume` as the last pair, and resolve=False skips the `which` lookup of cli[0].
 
 The result: contract (CONTRACT), lab, ok, exit_class (EXIT_CLASSES), text, cost_usd (None when the CLI
-reported none), usage, session, returncode. `limits` needs max_turns and max_budget_usd, and may set
-timeout (seconds). execute puts the prompt on stdin, never in argv, so no prompt text can be parsed as
-a CLI flag; run still puts its prompt in argv. Isolated as in run: project settings only (none when narrowed), no MCP server but
+reported none), usage, session, returncode, retry_not_before. exit_class "limit" is the CLI's own turn or cost cap;
+"quota" is the subscription's usage limit (an error result whose text matches QUOTA), and only a quota result
+carries a retry_not_before, else None.
+
+retry_not_before (slice 5) reads only the result event's `result` text, never other output (the output carries text
+from the code under build), and only when is_error is true and QUOTA matches. It takes a 10-digit Unix epoch after
+`|` or an explicit ISO-8601 UTC time, and returns it as %Y-%m-%dT%H:%M:%SZ; a past time is returned as reported.
+Anything else (no time, local-time text with no date, a time that will not parse, or one more than 7 days ahead,
+the longest window) is None: a bogus far-future reset must not hold every job.
+
+`limits` needs max_turns and max_budget_usd, and may set timeout (seconds). execute puts the prompt on stdin,
+never in argv, so no prompt text can be parsed as a CLI flag; run still puts its prompt in argv. Isolated as in run: project settings only (none when narrowed), no MCP server but
 mcp_config's, pinned env over the project's, no GitHub token in the environment, and a timeout kills the
 CLI's whole process tree. Fails closed: an unknown lab runs nothing and is "unsupported", missing limits raise
 ValueError, and a run with no result event is "failed". Only the claude adapter exists.
@@ -29,17 +39,25 @@ other lab gets one fail row, `unsupported`, and nothing is looked up or run. `fa
 
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import proc  # noqa: E402
 
 CONTRACT = "1"
-EXIT_CLASSES = ("ok", "limit", "timeout", "failed", "unsupported")
+EXIT_CLASSES = ("ok", "limit", "quota", "timeout", "failed", "unsupported")
 TOKENS = {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN"}  # as in factory/bin/run: agents hold no GitHub token
+# The subscription's 5-hour or 7-day window is full: the CLI's own API error, a 429 that names the usage limit, not a
+# passing rate limit. Matched on the CLI's result only: the output tail carries text from the code under build.
+QUOTA = re.compile(r"API Error: 429\b.{0,300}?(usage limit|hit your .{0,40}limit)", re.I | re.S)
+RESET_EPOCH = re.compile(r"\|(\d{10})(?!\d)")
+RESET_ISO = re.compile(r"\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:Z|\+00:00)")
+RESET_AHEAD = timedelta(days=7)  # the longest window: a reset further out than this is not believed
 
 
 def claude_command(cli, tools, model, limits, narrowed=False, mcp_config=None, pinned=None, prompt=None,
@@ -72,9 +90,26 @@ def read_stream(lines):
     return result
 
 
+def retry_not_before(event):
+    text = str(event.get("result") or "") if isinstance(event, dict) else ""
+    if not (isinstance(event, dict) and event.get("is_error") is True and QUOTA.search(text)):
+        return None
+    try:
+        if m := RESET_EPOCH.search(text):
+            at = datetime.fromtimestamp(int(m.group(1)), timezone.utc)
+        elif m := RESET_ISO.search(text):
+            at = datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+        else:
+            return None
+    except (ValueError, OverflowError, OSError):
+        return None
+    return None if at - datetime.now(timezone.utc) > RESET_AHEAD else at.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def execute(lab, prompt, cwd, tools, model, limits, cli=None):
     out = {"contract": CONTRACT, "lab": lab, "ok": False, "exit_class": "unsupported", "text": "",
-           "cost_usd": None, "usage": {}, "session": None, "returncode": None}
+           "cost_usd": None, "usage": {}, "session": None, "returncode": None,
+           "retry_not_before": None}
     if lab != "claude":
         return out
     cli = cli or shlex.split(os.environ.get("FACTORY_CLAUDE", "claude"))
@@ -91,10 +126,13 @@ def execute(lab, prompt, cwd, tools, model, limits, cli=None):
         return {**out, "exit_class": "timeout"}
     result = read_stream(stdout.splitlines())
     cls = ("failed" if not result else "limit" if "max_" in str(result.get("subtype"))
-           else "ok" if p.returncode == 0 and not result.get("is_error") else "failed")
+           else "ok" if p.returncode == 0 and not result.get("is_error")
+           else "quota" if result.get("is_error") is True and QUOTA.search(str(result.get("result") or ""))
+           else "failed")
     return {**out, "ok": cls == "ok", "exit_class": cls, "text": str(result.get("result") or ""),
             "cost_usd": result.get("total_cost_usd"), "usage": result.get("usage") or {},
-            "session": result.get("session_id"), "returncode": p.returncode}
+            "session": result.get("session_id"), "returncode": p.returncode,
+            "retry_not_before": retry_not_before(result) if cls == "quota" else None}
 
 
 def test_environment(lab):
