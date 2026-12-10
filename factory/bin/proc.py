@@ -698,6 +698,13 @@ def labs_problem(central, project, project_name):
             if why := _lab_value(key, lab[key]):
                 return f"{where}.{key}: {why}"
         if name == "claude":
+            # a ladder step never crosses families (design 5.3); model_ladder can only name claude's models
+            if other := [m for m, f in models.items() if f != "anthropic"]:
+                return f"{where}.models: {other[0]} is not anthropic; claude's models are all anthropic"
+            # run enforces the top-level quota_*_pct for claude: its lab entry may not sit above it
+            for key in sorted(set(lab) & set(LAB_DEFAULTS) & set(central)):
+                if isinstance(central[key], (int, float)) and lab[key] > central[key]:
+                    return f"{where}.{key}: {lab[key]} is above the central top-level {key} of {central[key]}"
             for key, why in (("ladder", "claude's ladder is model_ladder"), ("projects", "claude serves every project"),
                              ("credential", "claude signs in with the subscription")):
                 if key in lab:
@@ -752,6 +759,8 @@ def labs_problem(central, project, project_name):
             if why := _lab_value(key, lab[key]):
                 return f"{where}.{key}: {why}"
             top = most.get(key, LAB_DEFAULTS.get(key))
+            if name == "claude" and key in LAB_DEFAULTS and key not in most and isinstance(central.get(key), (int, float)):
+                top = central[key]  # what run actually enforces for claude, not the lab default
             if top is not None and lab[key] > top:
                 return f"{where}.{key}: {lab[key]} is above the central {top}; a project may only set a lower value"
 

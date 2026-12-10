@@ -297,6 +297,16 @@ def test_project_higher_limit():
     assert proc.labs_problem(no_wait, project(labs={"codex": {"max_wait_hours": 12}}), PROJECT) is None
 
 
+def test_claude_limits_follow_the_central_top_level_and_its_models_stay_anthropic():
+    top = {**central(claude=lab(CLAUDE)), "quota_5h_pct": 80}
+    refused(top, project(labs={"claude": {"quota_5h_pct": 90}}), "labs.claude.quota_5h_pct: 90 is above the central 80")
+    assert proc.labs_problem(top, project(labs={"claude": {"quota_5h_pct": 70}}), PROJECT) is None
+    refused({**central(claude=lab(CLAUDE, quota_5h_pct=90)), "quota_5h_pct": 80}, PROJECT_CONFIG,
+            "central labs.claude.quota_5h_pct: 90 is above the central top-level quota_5h_pct of 80")
+    mixed = lab(CLAUDE, models={**CLAUDE["models"], "gpt-x": "openai"})
+    refused(central(claude=mixed), project(model_ladder=["opus", "gpt-x"]), "gpt-x is not anthropic")
+
+
 def test_project_projects_or_unknown_key():
     refused(VALID, project(labs={"codex": {"projects": [PROJECT, "project-beta"]}}),
             "labs.codex.projects: a project may not set it")
