@@ -148,6 +148,10 @@ def test_an_unknown_sha_is_refused_in_advance_after_the_archive():
     res = reject(rec["id"], "--disposition", "harvested", "--sha", "deadbeef1234")
     assert_unchanged(res, d, archive=True)
     assert "not a commit in the engine's repo" in res.stderr, res.stderr
+    # a well-formed made-up 40-hex sha: plain rev-parse --verify accepts it, the ^{commit} peel does not
+    res = reject(rec["id"], "--disposition", "harvested", "--sha", "deadbeef" * 5)
+    assert_unchanged(res, d, archive=True)
+    assert "not a commit in the engine's repo" in res.stderr, res.stderr
 
 
 def test_an_archived_sha_other_than_the_manifest_head_is_refused():
