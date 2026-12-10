@@ -191,7 +191,8 @@ def _archive(job_dir, repo, worktree, branch, base, docker):
 
 def _landed(cwd, base_ref, target):
     """(commits past base, whether they landed). Landed: none past base, or `git cherry` finds each one's patch on base
-    (a rebase merge). No base: not landed (slice 1's rule). A failed rev-list or cherry raises."""
+    (a rebase merge). No base: not landed (slice 1's rule). A failed rev-list or cherry raises. `git cherry` skips merge
+    commits, so a branch with one (an evil merge can carry its own edits) never counts as landed."""
     if not base_ref:
         return 1, False
     cnt = _git(cwd, "rev-list", "--count", f"{base_ref}..{target}")
@@ -203,7 +204,8 @@ def _landed(cwd, base_ref, target):
     ch = _git(cwd, "cherry", base_ref, target)
     if ch.returncode != 0:
         raise RuntimeError(f"git cherry failed: {ch.stderr.decode('utf-8', errors='replace').strip()}")
-    return unmerged, not any(line.startswith(b"+") for line in ch.stdout.splitlines())
+    lines = ch.stdout.splitlines()
+    return unmerged, len(lines) == unmerged and not any(line.startswith(b"+") for line in lines)
 
 
 def _verdict(dirty, record):
@@ -240,7 +242,7 @@ def _store(archive_dir, tmp_dir, manifest, job_bytes, verify_cwd):
     if _holds_secret(tmp_dir, manifest):
         raise RuntimeError("archive holds a likely secret")  # never the value: it would land in events.jsonl
     files = _hashes(tmp_dir)
-    if _same(archive_dir, manifest["head_sha"], files, bundle):
+    if _same(archive_dir, manifest["head_sha"], files, bundle, verify_cwd):
         return archive_dir
     manifest = {"version": 2, **manifest, "files": files}
     (tmp_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -250,7 +252,9 @@ def _store(archive_dir, tmp_dir, manifest, job_bytes, verify_cwd):
 
 def _holds_secret(tmp_dir, manifest):
     """True if changes.patch, a file under untracked/, a member of untracked.tar (read with tarfile, never extracted)
-    or a stored name matches SECRET or holds a non-empty SECRET_ENV value. Bytes throughout; a bad tar raises."""
+    or a stored name matches SECRET or holds a non-empty SECRET_ENV value. Bytes throughout; a bad tar raises, and so
+    does a sparse member or members that claim more bytes than the tar holds (a docker run writes the tar: unbounded
+    reads would hold archive.lock for days)."""
     needles = [v.encode("utf-8", "surrogateescape") for v in (os.environ.get(n) for n in SECRET_ENV) if v]
     overlap = max([64, *map(len, needles)])
 
@@ -273,8 +277,14 @@ def _holds_secret(tmp_dir, manifest):
                     return True
     tar = tmp_dir / "untracked.tar"
     if tar.is_file() and tar.stat().st_size:  # zero bytes holds nothing; anything else must parse as a tar
+        limit, total = tar.stat().st_size, 0
         with tarfile.open(tar, "r:") as tf:
             for m in tf:
+                total += max(m.size, 0)
+                if m.issparse():
+                    raise RuntimeError("untracked.tar holds a sparse member")
+                if total > limit:
+                    raise RuntimeError("untracked.tar members claim more bytes than the tar holds")
                 if hit(io.BytesIO(f"{m.name}\0{m.linkname}".encode("utf-8", "surrogateescape"))):
                     return True
                 f = tf.extractfile(m) if m.isfile() else None
@@ -320,24 +330,34 @@ def _bundle_refs(path):
     return head
 
 
-def _same(archive_dir, head_sha, files, bundle):
-    """True if archive/ holds a readable manifest with this head_sha and the same stored files: the bundle by its
-    header, the rest by sha256 (old ones hashed from disk, so a version 1 archive compares too). job.json is ignored."""
+def _same(archive_dir, head_sha, files, bundle, verify_cwd):
+    """True if archive/ holds a readable manifest with this head_sha and the same stored files, by sha256 (old ones
+    hashed from disk, so a version 1 archive compares too; a version 2 one must also match its own `files`). Only in a
+    version 2 archive may the bundle match by header instead (`git bundle create` is not byte-for-byte repeatable), and
+    only if it also passes `git bundle verify` in verify_cwd. verify reads the header, not the pack, so a version 1
+    bundle with no recorded digest must match by sha256: a corrupt old bundle never stands in for a good new one.
+    job.json is ignored in the compare with the new files."""
     try:
         old = json.loads((archive_dir / "manifest.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
     if not isinstance(old, dict) or old.get("head_sha") != head_sha:
         return False
+    on_disk = _hashes(archive_dir)
+    if "files" in old and old["files"] != on_disk:
+        return False
     new = {k: v for k, v in files.items() if k != "job.json"}
-    had = {k: v for k, v in _hashes(archive_dir).items() if k != "job.json"}
+    had = {k: v for k, v in on_disk.items() if k != "job.json"}
     if new.keys() != had.keys():
         return False
     for key in new:
-        if key == "bundle.bundle":
-            if had[key] == "link" or _bundle_refs(archive_dir / key) != _bundle_refs(bundle):
-                return False
-        elif new[key] != had[key]:
+        if new[key] == had[key]:
+            continue
+        if key != "bundle.bundle" or "files" not in old or had[key] == "link":
+            return False
+        if _bundle_refs(archive_dir / key) != _bundle_refs(bundle):
+            return False
+        if _git(verify_cwd, "bundle", "verify", "-q", str(archive_dir / key)).returncode != 0:
             return False
     return True
 
@@ -442,7 +462,7 @@ def _docker_archive(job_dir, archive_dir, repo, wt, branch, base):
                 if patch:
                     (tmp_dir / "changes.patch").write_bytes(patch)
                 patch_name, patch = ("changes.patch" if patch else None), None
-                (tmp_dir / "untracked.tar").write_bytes(read("untracked.tar"))  # stored as read, never opened here
+                (tmp_dir / "untracked.tar").write_bytes(read("untracked.tar"))  # stored as read, never extracted here
                 manifest = {
                     "job": job, "issue": record.get("issue"), "pr": record.get("pr"), "stage": record.get("stage"),
                     "branch": branch or "", "head_sha": head_sha, "base": base_ref or "", "unmerged_commits": unmerged,
@@ -490,7 +510,10 @@ def status_lines(jobs_dir, jobs):
         count += 1
         for root, _, names in os.walk(a, followlinks=False):
             for n in names:
-                st = os.lstat(os.path.join(root, n))
+                try:  # an archive being written can move a file to previous/ between the walk and the lstat
+                    st = os.lstat(os.path.join(root, n))
+                except OSError:
+                    continue
                 size += 0 if _link(os.path.join(root, n)) else st.st_size
     out.append(f"archives: {count} jobs, {size / 1048576:.1f} MB")
     return out

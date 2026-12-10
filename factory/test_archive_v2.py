@@ -269,6 +269,69 @@ def test_summary_prints_refused_cleanups_and_archive_use():
     assert GH_CALLS.read_text() == "", GH_CALLS.read_text()  # no gh call
 
 
+def test_a_merge_commit_with_its_own_edits_is_not_landed():
+    rec, wt, d = make_job("013-evil-merge", commits=1)
+    side = f"{rec['branch']}-side"
+    git(wt, "branch", side, "HEAD~1")
+    side_wt = AREA / "013-side"
+    git(REPO, "worktree", "add", "-q", str(side_wt), side)
+    (side_wt / "side.txt").write_text("side\n")
+    git(side_wt, "add", "side.txt")
+    git(side_wt, "commit", "-q", "-m", "side")
+    git(wt, "push", "-q", "origin", rec["branch"], side)
+    land([("cherry-pick", f"origin/{rec['branch']}", f"origin/{side}")])  # both plain commits land by rebase
+    git(wt, "merge", "-q", "--no-ff", "--no-commit", side)
+    (wt / "only-in-merge.txt").write_text("work\n")  # this work exists only in the merge commit
+    git(wt, "add", "only-in-merge.txt")
+    git(wt, "commit", "-q", "-m", "merge side with extra work")
+    assert len(git(REPO, "cherry", "origin/main", rec["branch"]).stdout.splitlines()) == 2
+    out = run(d, wt, rec)
+    assert out is not None, "the merge commit's work was counted as landed"
+    m = json.loads((out / "manifest.json").read_text())
+    assert m["verdict"] == "unmerged" and m["unmerged_commits"] == 3, m
+
+
+def test_a_corrupt_old_bundle_with_a_good_header_is_replaced():
+    rec, wt, d = make_job("014-corrupt")
+    out = run(d, wt, rec)
+    m = json.loads((out / "manifest.json").read_text())
+    for k in ("version", "files"):  # a version 1 manifest: no digests to catch it, only `git bundle verify`
+        del m[k]
+    (out / "manifest.json").write_text(json.dumps(m))
+    data = (out / "bundle.bundle").read_bytes()
+    cut = data.index(b"\n\n") + 2 + 12  # header kept, pack truncated
+    (out / "bundle.bundle").write_bytes(data[:cut])
+    assert run(d, wt, rec) == out
+    (prev,) = (out / "previous").iterdir()
+    assert (prev / "bundle.bundle").read_bytes() == data[:cut]
+    assert git(REPO, "bundle", "verify", "-q", str(out / "bundle.bundle"), check=False).returncode == 0
+    good = (out / "bundle.bundle").read_bytes()
+    (out / "bundle.bundle").write_bytes(good[:good.index(b"\n\n") + 14])  # version 2: its digest no longer matches
+    run(d, wt, rec)
+    assert len(list((out / "previous").iterdir())) == 2
+    assert git(REPO, "bundle", "verify", "-q", str(out / "bundle.bundle"), check=False).returncode == 0
+
+
+def test_a_sparse_tar_member_is_refused_quickly():
+    import io
+    import tarfile
+    import time
+    d = JOBS / "015-sparse"
+    d.mkdir()
+    tmp = Path(tempfile.mkdtemp(dir=d))
+    with tarfile.open(tmp / "untracked.tar", "w", format=tarfile.PAX_FORMAT) as tf:
+        ti = tarfile.TarInfo("big.bin")
+        ti.pax_headers = {"GNU.sparse.map": "0,0", "GNU.sparse.size": str(10**15)}
+        tf.addfile(ti, io.BytesIO(b""))
+    t0 = time.monotonic()
+    try:
+        archive._store(d / "archive", tmp, {"head_sha": "", "status": [], "untracked": []}, None, REPO)
+        raise AssertionError("a sparse member was scanned")
+    except RuntimeError as e:
+        assert "sparse" in str(e), e
+    assert time.monotonic() - t0 < 10 and not (d / "archive").exists()
+
+
 if __name__ == "__main__":
     try:
         for name, fn in list(globals().items()):
