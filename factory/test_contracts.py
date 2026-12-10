@@ -1,7 +1,9 @@
 """RM-100: every events.jsonl and usage.jsonl row the demo writes matches docs/contracts/{events,usage}-v1.md.
+RM-110: journal rows.jsonl rows written by kaizen match docs/contracts/journal-v1.md.
 
 Run from anywhere: python factory/test_contracts.py
-Needs git and bash. No GitHub access and no model calls (`factory test-drive --demo`, stand-ins only, throwaway home).
+The demo test needs git and bash. No GitHub access and no model calls (`factory test-drive --demo`, stand-ins only,
+throwaway home). The journal test needs no git, bash or demo.
 """
 
 import json
@@ -159,6 +161,43 @@ def test_every_demo_row_matches_its_contract():
     bad = [(r, p) for r in rows["events.jsonl"] if (p := problems(r, events, kind_of(r)))]
     bad += [(r, p) for r in rows["usage.jsonl"] if (p := problems(r, usage, "usage"))]
     assert not bad, bad[:5]
+
+
+MEANING = re.compile(r"^\| `(\w+)` \| [a-z/]+ \| (?:yes|no) \| (.*) \|$", re.M)
+
+
+def test_journal_rows_match_contract():
+    import tempfile
+    import kaizen
+
+    kinds = contract("journal-v1.md")
+    assert set(kinds) == {"journal-row"}, kinds
+    assert all(TYPES.keys() >= set(t) for t, _ in kinds["journal-row"].values())
+    meaning = dict(MEANING.findall((ROOT / "docs" / "contracts" / "journal-v1.md").read_text(encoding="utf-8")))
+    job = "007-demo"
+    with tempfile.TemporaryDirectory(prefix="factory-contracts-") as tmp:
+        jobs = Path(tmp) / "jobs"
+        (jobs / job).mkdir(parents=True)
+        moves = [{"at": "2026-12-01T10:00:00+00:00", "job": job, "to": "building", "round": 1, "issue": 7},
+                 {"at": "2026-12-01T11:00:00+00:00", "job": job, "to": "needs-human", "round": 1, "issue": 7,
+                  "stopped_in": "gate"},  # no decision key: not an APPROVE hand-off
+                 {"at": "2026-12-02T09:00:00+00:00", "job": job, "to": "merged", "round": 2, "issue": 7}]
+        (jobs / "events.jsonl").write_text("".join(json.dumps(m) + "\n" for m in moves), encoding="utf-8")
+        usage = [{"agent": "builder", "round": r, "ok": False, "class": "timeout", "day": "2026-12-01",
+                  "run": f"run-{r}", "cost_usd": 1.0} for r in (1, 2)]
+        (jobs / job / "usage.jsonl").write_text("".join(json.dumps(u) + "\n" for u in usage), encoding="utf-8")
+        kaizen.append_journal_rows(jobs, kaizen.job_journal_rows(jobs, job))
+        rows = [json.loads(line) for line in
+                (Path(tmp) / "journal" / "rows.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert {r["kind"] for r in rows} >= {"merged", "needs-human", "stage-failed", "repeat-class", "multi-round"}, rows
+    for r in rows:
+        assert problems(r, kinds, "journal-row") == [], (r, problems(r, kinds, "journal-row"))
+        assert len(r["text"]) <= 200 and "\n" not in r["text"], r
+        for f in ("closed_to", "heading", "kind", "source"):
+            assert f"`{r[f]}`" in meaning[f], (f, r[f])
+    good = rows[0]
+    assert problems({**good, "extra": 1}, kinds, "journal-row") == ["undocumented key extra"]
+    assert problems({**good, "issue": "7"}, kinds, "journal-row") == ["issue is str, not integer/null"]
 
 
 if __name__ == "__main__":
