@@ -547,7 +547,8 @@ def supervise():
                 continue
             s["failures"] += 1
             if s["failures"] >= SUPERVISE_GIVE_UP:
-                say(f"{name}: loop exited {code}; giving up after {SUPERVISE_GIVE_UP} unclean exits")
+                say(f"{name}: loop exited {code}")
+                say(f"{name}: giving up after {SUPERVISE_GIVE_UP} unclean exits")
                 del loops[name]
                 continue
             wait = next_wait(s["failures"], every)

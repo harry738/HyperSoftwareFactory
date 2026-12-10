@@ -168,13 +168,39 @@ def test_unclean_loop_is_restarted_then_given_up_after_five():
         assert wait_for(lambda: "giving up" in output(tmp), 90), output(tmp)
         time.sleep(2)
         out = output(tmp)
-        assert "supervise: demo: loop exited 1; giving up after 5 unclean exits" in out, out
+        assert "supervise: demo: loop exited 1\n" in out, out
+        assert "supervise: demo: giving up after 5 unclean exits" in out, out
         assert out.count("demo: loop started") == 5, out
         waits = [line.rsplit(" ", 1)[1] for line in out.splitlines() if "restarting in" in line]
         assert waits == ["1s", "2s", "4s", "8s"], out
         assert runs(tmp) == 1, runs(tmp)
         assert child.poll() is None, "giving up on one project does not stop the supervisor"
         stop(child)
+    finally:
+        if child and child.poll() is None:
+            child.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_sigterm_stops_a_running_loop_and_exits_0():
+    if proc.WINDOWS:  # Windows: terminate() is TerminateProcess, no signal reaches the handler
+        return
+    # The stub run is a child of the loop, so its parent pid is the loop's.
+    tmp, copy_bin, _, env = sandbox("(tmp / 'loop.pid').write_text(str(os.getppid()), encoding='utf-8')")
+    child = None
+    try:
+        child = start(tmp, copy_bin, env, "demo", every="600")
+        assert wait_for(lambda: runs(tmp) == 1 and (tmp / "loop.pid").exists(), 60), output(tmp)
+        pid = int((tmp / "loop.pid").read_text())
+        os.kill(pid, 0)  # the loop is alive, waiting before run 2
+        child.terminate()
+        assert child.wait(timeout=30) == 0, output(tmp)
+        assert "supervise: stopping; 1 loop(s) terminated" in output(tmp), output(tmp)
+        try:
+            os.kill(pid, 0)
+            raise AssertionError(f"loop {pid} still running after the supervisor exited")
+        except ProcessLookupError:
+            pass
     finally:
         if child and child.poll() is None:
             child.kill()
