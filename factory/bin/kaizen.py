@@ -9,6 +9,7 @@ jobs/events.jsonl, jobs/*/usage.jsonl, and jobs/flakes.jsonl.
   journal_text(jobs, report) -> str          the daily journal markdown: What Worked / What Didn't Work / What To Do Better
   write_journal(jobs, report) -> Path        writes <work>/<project>/journal/YYYY-MM-DD.md, replacing only that day's file
   job_journal_rows(jobs, job_id) -> list     one closed job's Worked / Didn't work / Do better rows; append_journal_rows writes them
+  ratchet_gaps(jobs) -> list                 escapes / WORK-LOSS rows with no guard+test row in jobs/ratchet.jsonl (RM-111)
 """
 
 import json
@@ -124,7 +125,7 @@ def report(jobs, days=7, now=None):
     since = now - timedelta(days=days)
     moves, first = _load_moves(jobs)
     metrics, _ = _window_metrics(moves, first, _load_usage(jobs), since)
-    return {"days": days, "since": since.strftime("%Y-%m-%dT%H:%M:%SZ"), **metrics}
+    return {"days": days, "since": since.strftime("%Y-%m-%dT%H:%M:%SZ"), **metrics, "ratchet_gaps": ratchet_gaps(jobs)}
 
 
 def _metric_lines(metrics):
@@ -143,7 +144,8 @@ def _metric_lines(metrics):
 
 
 def text(rep):
-    return "\n".join([f"Kaizen, last {rep['days']} days (since {rep['since']})", *_metric_lines(rep)])
+    return "\n".join([f"Kaizen, last {rep['days']} days (since {rep['since']})", *_metric_lines(rep),
+                      *_gap_lines(rep["ratchet_gaps"])])
 
 
 def _flake_day(row):
@@ -456,12 +458,13 @@ def daily_report(jobs, day=None, now=None):
             "flakes": flake_summary,
         },
         "lesson_candidates": candidates,
+        "ratchet_gaps": ratchet_gaps(jobs),
     }
 
 
 def daily_text(rep):
     if not rep["has_activity"]:
-        return f"Kaizen daily, {rep['day']} (UTC): no activity"
+        return "\n".join([f"Kaizen daily, {rep['day']} (UTC): no activity", *_gap_lines(rep["ratchet_gaps"])])
 
     lines = [f"Kaizen daily, {rep['day']} (UTC)", *_metric_lines(rep["metrics"]), "", "Worked"]
     if rep["worked"]:
@@ -502,6 +505,7 @@ def daily_text(rep):
     else:
         lines.append("  none")
 
+    lines.extend(_gap_lines(rep["ratchet_gaps"]))
     return "\n".join(lines)
 
 
@@ -691,3 +695,58 @@ def append_journal_rows(jobs, new_rows):
             with open(path, "a", encoding="utf-8", newline="\n") as f:
                 f.write("".join(lines))
     return len(lines)
+
+
+# ---- Ratchet gaps (RM-111, #389) -------------------------------------------
+
+INCIDENT_GRADES = ("reverted", "hot-fixed")
+INCIDENT_KINDS = ("work-loss", "escape")
+
+
+def _filled(row, field):
+    value = row.get(field)
+    return isinstance(value, str) and bool(value.strip())
+
+
+def ratchet_gaps(jobs):
+    """Escapes and WORK-LOSS rows with no ratchet.jsonl row holding both a guard and a test (RM-111, design 5.5).
+
+    No date filter: a gap stays listed until it is linked, whatever the report window.
+    """
+    incidents = {}  # (source, ref) -> (kind, at); the first row in the file wins
+    for row in _jsonl(jobs / "grading.jsonl"):
+        if isinstance(row.get("job"), str) and row["job"] and row.get("grade") in INCIDENT_GRADES:
+            incidents.setdefault(("grading", row["job"]), (row["grade"], row.get("at")))
+    for row in _jsonl(jobs.parent / "journal" / "rows.jsonl"):
+        if isinstance(row.get("ref"), str) and row["ref"] and row.get("kind") in INCIDENT_KINDS:
+            incidents.setdefault(("journal", row["ref"]), (row["kind"], row.get("at")))
+    links = {}  # ref -> [missing fields per link row, file order]
+    for row in _jsonl(jobs / "ratchet.jsonl"):
+        if isinstance(row.get("ref"), str) and row["ref"]:
+            links.setdefault(row["ref"], []).append([f for f in ("guard", "test") if not _filled(row, f)])
+    gaps = []
+    for (_, ref), (kind, at) in incidents.items():
+        # the most complete link row decides; ties go to the last row; [] means linked
+        missing = min(reversed(links.get(ref, [["guard", "test"]])), key=len)
+        if missing:
+            gaps.append({"ref": ref, "kind": kind, "at": at if isinstance(at, str) else None, "missing": missing})
+    return sorted(gaps, key=lambda g: (g["at"] or "", g["ref"], g["kind"]))
+
+
+def _jsonl(path):
+    # ponytail: split on LF only and decode per line, so a U+2028 / U+0085 inside a string or one bad byte
+    # drops at most that line, never the incident or the report; only an unreadable file (OSError) is fatal
+    out = []
+    for line in path.read_bytes().split(b"\n") if path.exists() else []:
+        try:
+            row = json.loads(line.decode("utf-8"))
+        except ValueError:  # UnicodeDecodeError is a ValueError
+            continue
+        if isinstance(row, dict):
+            out.append(row)
+    return out
+
+
+def _gap_lines(gaps):
+    return ["", "Ratchet gaps", *([f"  {g['ref']}  {g['kind']}  missing {', '.join(g['missing'])}" for g in gaps]
+                                 or ["  none"])]
