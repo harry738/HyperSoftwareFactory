@@ -832,8 +832,6 @@ def record_link(jobs, ref, guard, test, commit, now=None):
             raise ValueError(f"ref {ref} is already linked")
         at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         row = {"ref": ref, "kind": kinds[0], "guard": guard, "test": test, "commit": commit, "at": at}
-        with open(path, "a", encoding="utf-8", newline="
-") as f:
-            f.write(json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "
-")
+        with open(path, "a", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n")
     return row
