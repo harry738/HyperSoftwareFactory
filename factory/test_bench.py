@@ -567,6 +567,87 @@ def test_smoke_compares_only_finished_comparable_runs_of_one_suite():
         bench.run_suite, bench.version.identity = real_run, real_identity
 
 
+def test_split_change_reads_non_ascii_and_renamed_test_paths():
+    test = "def test_cafe():\n    assert True\n".encode("utf-8")
+    repo, base, fix = change_repo("cafe", {"a.txt": b"a\n"}, {"a.txt": b"b\n", "tests/test_café.py": test},
+                                  config=[("core.quotePath", "true")])
+    assert bench.patch_files(bench.split_change(repo, base, fix, bench.TEST_GLOBS)) == ["tests/test_café.py"]
+    body = b"def test_r():\n    assert True\n" * 5
+    repo, base, fix = change_repo("renamed", {"a.txt": b"a\n", "tests/test_old_name.py": body},
+                                  {"a.txt": b"b\n", "tests/test_old_name.py": None, "tests/test_new_name.py": body},
+                                  config=[("diff.renames", "copies")])
+    patch = bench.split_change(repo, base, fix, bench.TEST_GLOBS)
+    assert sorted(bench.patch_files(patch)) == ["tests/test_new_name.py", "tests/test_old_name.py"], patch
+
+
+HOME_RUNNER = r"""
+import os, sys
+for k in sys.argv[1:]:
+    print("FAILED home::%s" % k if os.environ.get(k) == os.environ.get("BENCH_TEST_OPERATOR_" + k) else "PASSED home::%s" % k)
+"""
+
+
+def test_host_scoring_runs_with_a_fresh_home():
+    (TMP / "home_runner.py").write_text(HOME_RUNNER)
+    keys = ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA"]
+    saved = {k: os.environ.get(k) for k in keys}
+    for k in keys:
+        os.environ[k] = os.environ["BENCH_TEST_OPERATOR_" + k] = str(TMP / ("operator-" + k.lower()))
+    try:
+        (TMP / "home-co").mkdir()
+        suite = {"test_cmd": f"{shlex.quote(PY)} {shlex.quote((TMP / 'home_runner.py').as_posix())} " + " ".join(keys)}
+        results = bench.run_tests(TMP / "home-co", suite, [])
+    finally:
+        for k, v in saved.items():
+            os.environ.pop("BENCH_TEST_OPERATOR_" + k)
+            os.environ.pop(k) if v is None else os.environ.update({k: v})
+    assert results == {f"home::{k}": "PASSED" for k in keys}, results
+
+
+def test_setup_takes_the_bench_lock():
+    lock = bench.bench_dir("bench-demo") / "run.lock"
+    lock.write_text("held\n")
+    try:
+        bench.setup_project("bench-demo", "demo-v1")
+    except bench.BenchBusy as e:
+        assert "run.lock" in str(e), e
+    else:
+        raise AssertionError("setup ran while a bench run held the project")
+    finally:
+        lock.unlink()
+
+
+def test_compare_refuses_a_malformed_run_cleanly():
+    runs = bench.bench_dir("bench-demo") / "runs"
+    for name, text in (("bad-json", "{not json"), ("bad-shape", "[1, 2]")):
+        (runs / name).mkdir(parents=True, exist_ok=True)
+        (runs / name / "run.json").write_text(text)
+        try:
+            bench.compare_runs("bench-demo", name, "sel-full")
+        except bench.BenchError as e:
+            assert name in str(e), e
+        else:
+            raise AssertionError(f"{name} was compared")
+
+
+def test_smoke_ignores_a_marker_run_that_is_not_a_plain_name():
+    conf = HOME / "projects" / "smokey"
+    marker = conf / "bench" / "smoke-last.json"
+    (conf / "config.json").write_text(json.dumps({"bench": {"smoke_after_engine_change": True, "suite": "s-v1"}}))
+    real_run, real_identity = bench.run_suite, bench.version.identity
+    bench.run_suite = lambda project, s, smoke=False, out=print, **kw: smoke_run(conf, "fresh", s, [row(i, "resolved") for i in range(3)])
+    try:
+        for n, bad in enumerate(["../runs/fresh", ["x"], 7]):
+            marker.write_text(json.dumps({"engine_build": "old", "run": bad}))
+            bench.version.identity = lambda n=n: f"0.1.0+marker{n}"
+            lines = []
+            bench.smoke_after_engine_change(lines.append)
+            assert lines == ["bench smoke smokey: fresh"], lines
+            assert json.loads(marker.read_text()) == {"engine_build": f"0.1.0+marker{n}", "run": "fresh"}
+    finally:
+        bench.run_suite, bench.version.identity = real_run, real_identity
+
+
 if __name__ == "__main__":
     setup()
     for name, fn in list(globals().items()):

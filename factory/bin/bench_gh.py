@@ -141,7 +141,7 @@ def answer(s, a):
 def main(a):
     if not os.environ.get("BENCH_TASK") or not os.environ.get("BENCH_GH_STATE"):
         sys.exit("bench_gh: BENCH_TASK and BENCH_GH_STATE must be set")
-    for stream in (sys.stdout, sys.stderr):  # binley: the console code page can't print every brief
+    for stream in (sys.stdout, sys.stderr):  # Windows: the console code page can't print every brief
         stream.reconfigure(encoding="utf-8")
     path = Path(os.environ["BENCH_GH_STATE"])
     held = hold(path.with_name(path.name + ".lock"))

@@ -41,6 +41,8 @@ USAGE = ("usage: factory bench import <project> --from <owner/repo> --suite <nam
          "       factory bench setup <project> <suite>\n"
          "       factory bench run <project> <suite> [--tasks id,...] [--smoke] [--draft] [--resume <run-id>]"
          "\n       factory bench compare <project> <run-a> <run-b>")
+# What a host scoring run sees as its home: an empty temp folder, not the operator's (HOME, USERPROFILE always).
+HOME_ENV = ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA")
 TOKENS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN")
 # What a job leaves under work/<project>/ besides jobs/: docker mode's clones and the stage folders, by job id.
 JOB_STATE = ("worktrees", "runs", "sessions", "holdout-sessions", "caches/jobs")
@@ -154,18 +156,22 @@ def parse_results(output):
 
 def run_tests(checkout, suite, files):
     """The suite's test command on `files` in `checkout`, in the suite's image when it names one. {} on a timeout.
-    The code under test may be agent-written, so the run never sees the operator's tokens."""
+    The code under test may be agent-written, so the run never sees the operator's tokens. Without an image it runs
+    on this host with its home folders pointed at an empty temp folder; that is all the isolation it gets."""
     cmd = (suite.get("test_cmd") or DEFAULT_CMD).replace("{files}", shlex.join(files))
-    argv = [proc.bash(), "-c", cmd]
-    if suite.get("image"):
-        argv = ["docker", "run", "--rm", "--network", "none", "-v", f"{Path(checkout).resolve()}:/w", "-w", "/w",
-                suite["image"], "bash", "-c", cmd]
-    try:
-        r = subprocess.run(argv, cwd=checkout, capture_output=True, encoding="utf-8", errors="replace",
-                           env={k: v for k, v in os.environ.items() if k not in archive.SECRET_ENV},
-                           timeout=suite.get("test_timeout_seconds", 1800))
-    except subprocess.TimeoutExpired:
-        return {}
+    env = {k: v for k, v in os.environ.items() if k not in archive.SECRET_ENV}
+    with tempfile.TemporaryDirectory(prefix="bench-home-", ignore_cleanup_errors=True) as fresh:
+        if suite.get("image"):
+            argv = ["docker", "run", "--rm", "--network", "none", "-v", f"{Path(checkout).resolve()}:/w", "-w", "/w",
+                    suite["image"], "bash", "-c", cmd]
+        else:
+            argv = [proc.bash(), "-c", cmd]
+            env.update({k: fresh for k in HOME_ENV if k in ("HOME", "USERPROFILE") or k in env})
+        try:
+            r = subprocess.run(argv, cwd=checkout, capture_output=True, encoding="utf-8", errors="replace", env=env,
+                               timeout=suite.get("test_timeout_seconds", 1800))
+        except subprocess.TimeoutExpired:
+            return {}
     return parse_results(r.stdout + "\n" + r.stderr)
 
 
@@ -191,7 +197,10 @@ def put_hidden_tests(dest, base, test_patch):
 
 def split_change(mirror, base, fix, globs):
     """The test half of the change base..fix as a patch. Drop when the change is not both tests and code."""
-    names = git("diff", "--name-only", base, fix, cwd=mirror).splitlines()
+    # Unquoted, NUL-separated and without renames: a non-ASCII test path matches the globs, and a renamed test's
+    # old path is listed too, so its deletion lands in the patch.
+    names = [n for n in git("-c", "core.quotePath=false", "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff",
+                            base, fix, cwd=mirror).split("\0") if n]
     tests = [n for n in names if is_test(n, globs)]
     if not tests or len(tests) == len(names):
         raise Drop("needs both test and non-test changes")
@@ -321,7 +330,13 @@ def shim_env(folder, task, origin):
 
 
 def setup_project(project, name):
-    """The bench project: bench/origin.git from the mirror, onboarded with the offline gh, merge off, budgets capped."""
+    """The bench project: bench/origin.git from the mirror, onboarded with the offline gh, merge off, budgets capped.
+    Holds the project's bench lock: it resets the same origin a bench run uses."""
+    with bench_lock(project):
+        _setup_project(project, name)
+
+
+def _setup_project(project, name):
     _, tasks = load_suite(project, name)
     if not tasks:
         raise BenchError(f"suite {name} has no tasks")
@@ -653,7 +668,13 @@ def load_run(project, run_id):
     folder = bench_dir(project) / "runs" / run_id
     if not NAME.fullmatch(run_id) or not (folder / "run.json").exists():
         raise BenchError(f"no run {run_id}")
-    return json.loads((folder / "run.json").read_text(encoding="utf-8")), read_rows(folder / "results.jsonl")
+    try:
+        head = json.loads((folder / "run.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise BenchError(f"run {run_id}: unreadable run.json: {e}") from None
+    if not isinstance(head, dict) or not isinstance(head.get("suite"), str):
+        raise BenchError(f"run {run_id}: run.json is not a run header")
+    return head, read_rows(folder / "results.jsonl")
 
 
 def run_problem(project, run_id, head, rows):
@@ -728,6 +749,9 @@ def smoke_after_engine_change(say):
             with bench_lock(project):
                 marker = bench_dir(project) / "smoke-last.json"
                 last = json.loads(marker.read_text(encoding="utf-8")) if marker.exists() else {}
+                last = last if isinstance(last, dict) else {}
+                if not (isinstance(last.get("run"), str) and NAME.fullmatch(last["run"])):
+                    last["run"] = None  # only a plain run name becomes a path under runs/
                 if last.get("engine_build") == build:
                     continue
                 # ponytail: claim the build before running; a crash mid-run means this build gets no smoke run

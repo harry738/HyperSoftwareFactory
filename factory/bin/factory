@@ -22,7 +22,7 @@
                                                                      from events.jsonl, usage.jsonl and flakes.jsonl:
                                                                      metrics plus daily worked, didn't work and 7-day
                                                                      lesson candidates; reads only
-  factory bench import|setup|run|compare <project> ...              the replay benchmark (RM-099); see factory/bin/bench.py
+  factory bench import|setup|run|compare <project> ...               the replay benchmark (RM-099); see factory/bin/bench.py
   factory ratchet <project> incident --kind <work-loss|escape> --ref <id> --at <YYYY-MM-DDTHH:MM:SSZ> --text <line>
                                                                      RM-111: record an operator incident as one journal
                                                                      row; --at is when it happened, stored as given
