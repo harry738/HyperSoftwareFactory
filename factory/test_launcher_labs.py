@@ -95,7 +95,7 @@ def test_a_malformed_lab_is_refused():
     configure()
     for lab in (None, 7, "", "Codex", "1codex", "codex lab", "a" * 32, ["codex"], "../codex"):
         why = refused(request(lab=lab))
-        assert why and "lab" in why, (lab, why)
+        assert why and why.startswith("lab must be a lab name"), (lab, why)
 
 
 def test_a_lab_the_configs_do_not_allow_is_refused():
@@ -144,7 +144,7 @@ def test_a_script_or_git_run_with_another_lab_is_refused():
             command = (proc.git_command(role, "007-add-a-page", *(("main", "") if role == "sync" else ()))
                        if role in launcher.GIT else ["bash", "/job/x.sh"])
             why = refused(request(role=role, command=command, env={}, lab="codex"))
-            assert why and "lab" in why, (role, why)
+            assert why == f"a {role} run has no model and takes no lab, not codex", (role, why)
             args = launcher.plan(request(role=role, command=command, env={}, lab="claude"))[0]
             assert networks(args) == ["factory-jobs-test"], (role, networks(args))
     finally:
