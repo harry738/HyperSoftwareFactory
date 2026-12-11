@@ -10,6 +10,7 @@ Usage (through factory/bin/factory):
 Everything lives in $FACTORY_HOME/projects/<project>/bench/. Design: docs/specs/2026-12-11-replay-benchmark-design.md
 """
 
+import contextlib
 import fnmatch
 import json
 import math
@@ -47,6 +48,10 @@ JOB_STATE = ("worktrees", "runs", "sessions", "holdout-sessions", "caches/jobs")
 
 class BenchError(Exception):
     """A bench command cannot go on; the message says why."""
+
+
+class BenchBusy(BenchError):
+    """Another bench run holds the project."""
 
 
 class Drop(BenchError):
@@ -516,8 +521,30 @@ def daily_cap(project):
         return 0.0  # fails closed: without a readable budget no task starts
 
 
-def run_suite(project, name, only=None, smoke=False, draft=False, resume=None, out=print):
-    """Run a suite's tasks one at a time, appending a results row after each. Returns the run folder."""
+@contextlib.contextmanager
+def bench_lock(project):
+    """One bench run per project at a time: each task resets the project's origin, clone and jobs folder."""
+    path = bench_dir(project) / "run.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        # ponytail: a killed run leaves the lock behind; every run then refuses until the operator deletes it
+        raise BenchBusy(f"another bench run holds {path}; if none is running, delete it") from None
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(f"{os.getpid()} {now()}\n")
+    try:
+        yield
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def run_suite(project, name, only=None, smoke=False, draft=False, resume=None, out=print, locked=False):
+    """Run a suite's tasks one at a time, appending a results row after each. Returns the run folder.
+    Takes the project's bench lock, unless the caller already holds it (locked=True)."""
+    if not locked:
+        with bench_lock(project):
+            return run_suite(project, name, only, smoke, draft, resume, out, locked=True)
     meta, tasks = load_suite(project, name)
     if not meta.get("frozen") and not draft:
         raise BenchError(f"suite {name} is not frozen: read its tasks and set frozen, or pass --draft")
@@ -621,34 +648,67 @@ def write_summary(run_dir):
                                         encoding="utf-8", newline="\n")
 
 
+def load_run(project, run_id):
+    """(run.json, results rows) for a run."""
+    folder = bench_dir(project) / "runs" / run_id
+    if not NAME.fullmatch(run_id) or not (folder / "run.json").exists():
+        raise BenchError(f"no run {run_id}")
+    return json.loads((folder / "run.json").read_text(encoding="utf-8")), read_rows(folder / "results.jsonl")
+
+
+def run_problem(project, run_id, head, rows):
+    """Why a run cannot take a side in a verdict (a draft, unfinished, mostly errors), or None."""
+    if head.get("draft"):
+        return "a draft run is not compared"
+    meta, tasks = load_suite(project, head["suite"])
+    want = set(meta.get("smoke") or []) if head.get("smoke") else set(head.get("tasks") or [t["instance_id"] for t in tasks])
+    if not want <= {x["instance_id"] for x in rows}:
+        return f"run {run_id} did not finish its tasks; finish it with --resume {run_id} first"
+    s = summary(rows)
+    if not s["comparable"]:
+        return f"results not comparable: {s['errors']} of run {run_id}'s {s['tasks']} tasks are errors (over a quarter)"
+    return None
+
+
+def pair_problem(heads):
+    """Why two runs are not compared with each other (other suites or task selections), or None."""
+    if heads[0]["suite"] != heads[1]["suite"]:
+        return f"runs of different suites ({heads[0]['suite']}, {heads[1]['suite']}) are not compared"
+    if len({(bool(h.get("smoke")), tuple(sorted(h.get("tasks") or []))) for h in heads}) != 1:
+        return "runs of different task selections (--smoke, --tasks) are not compared"
+    return None
+
+
 def compare_runs(project, a, b):
     """Both scorecards and the verdict of b against a. Refuses drafts, different suites or task selections,
     unfinished runs and runs not comparable."""
-    runs = bench_dir(project) / "runs"
-    heads, rows = [], []
-    for run_id in (a, b):
-        if not NAME.fullmatch(run_id) or not (runs / run_id / "run.json").exists():
-            raise BenchError(f"no run {run_id}")
-        heads.append(json.loads((runs / run_id / "run.json").read_text(encoding="utf-8")))
-        rows.append(read_rows(runs / run_id / "results.jsonl"))
-    if heads[0]["suite"] != heads[1]["suite"]:
-        raise BenchError(f"runs of different suites ({heads[0]['suite']}, {heads[1]['suite']}) are not compared")
-    if any(h.get("draft") for h in heads):
-        raise BenchError("a draft run is not compared")
-    if [(bool(h.get("smoke")), sorted(h.get("tasks") or [])) for h in heads].count(
-            (bool(heads[0].get("smoke")), sorted(heads[0].get("tasks") or []))) != 2:
-        raise BenchError("runs of different task selections (--smoke, --tasks) are not compared")
-    meta, tasks = load_suite(project, heads[0]["suite"])
-    for run_id, h, r in zip((a, b), heads, rows):
-        want = set(meta.get("smoke") or []) if h.get("smoke") else set(h.get("tasks") or [t["instance_id"] for t in tasks])
-        if not want <= {x["instance_id"] for x in r}:
-            raise BenchError(f"run {run_id} did not finish its tasks; finish it with --resume {run_id} first")
-    sums = [summary(r) for r in rows]
-    if not all(s["comparable"] for s in sums):
-        raise BenchError("results not comparable: more than a quarter of a run's tasks are errors")
+    (ha, ra), (hb, rb) = load_run(project, a), load_run(project, b)
+    problem = pair_problem([ha, hb]) or run_problem(project, a, ha, ra) or run_problem(project, b, hb, rb)
+    if problem:
+        raise BenchError(problem)
+    sums = [summary(ra), summary(rb)]
     lines = [f"{'metric':<20}{a:>22}{b:>22}"] + [f"{k:<20}{str(sums[0][k]):>22}{str(sums[1][k]):>22}"
                                                   for k in sums[0] if k != "comparable"]
-    return "\n".join(lines + [f"verdict: {verdict(rows[0], rows[1], heads[0].get('smoke') and heads[1].get('smoke'))}"])
+    return "\n".join(lines + [f"verdict: {verdict(ra, rb, ha.get('smoke') and hb.get('smoke'))}"])
+
+
+def smoke_verdict(project, old_id, run_dir):
+    """(the text after the run id, the run to keep as the next baseline) for a finished smoke run. A run that cannot
+    be compared says why and keeps the old baseline; a good run on a new suite replaces it."""
+    head, rows = load_run(project, run_dir.name)
+    problem = run_problem(project, run_dir.name, head, rows)
+    if problem:
+        return f"not compared: {problem}", old_id
+    if not old_id:
+        return None, run_dir.name
+    try:
+        old_head, old_rows = load_run(project, old_id)
+        problem = pair_problem([old_head, head]) or run_problem(project, old_id, old_head, old_rows)
+    except (BenchError, OSError, ValueError) as e:
+        problem = str(e)
+    if problem:
+        return f"not compared: {problem}", run_dir.name
+    return verdict(old_rows, rows, smoke=True), run_dir.name
 
 
 def smoke_after_engine_change(say):
@@ -663,21 +723,21 @@ def smoke_after_engine_change(say):
             if c.get("smoke_after_engine_change") is not True or not c.get("suite"):
                 continue
             build = build or version.identity()
-            marker = bench_dir(project) / "smoke-last.json"
-            last = json.loads(marker.read_text(encoding="utf-8")) if marker.exists() else {}
-            if last.get("engine_build") == build:
-                continue
-            # ponytail: claim the build before running, so a second project loop restarting at the same time skips
-            # it; a crash mid-run means this build gets no smoke run
-            marker.parent.mkdir(parents=True, exist_ok=True)
-            marker.write_text(json.dumps({"engine_build": build, "run": last.get("run")}), encoding="utf-8")
-            run_dir = run_suite(project, c["suite"], smoke=True, out=say)
-            line = f"bench smoke {project}: {run_dir.name}"
-            if last.get("run"):
-                old = read_rows(bench_dir(project) / "runs" / last["run"] / "results.jsonl")
-                line += f": {verdict(old, read_rows(run_dir / 'results.jsonl'), smoke=True)}"
-            marker.write_text(json.dumps({"engine_build": build, "run": run_dir.name}), encoding="utf-8")
-            say(line)
+            # The bench lock covers the marker too: a manual bench run or another loop's smoke run on this project
+            # makes this one skip, unclaimed, so the next restart tries again.
+            with bench_lock(project):
+                marker = bench_dir(project) / "smoke-last.json"
+                last = json.loads(marker.read_text(encoding="utf-8")) if marker.exists() else {}
+                if last.get("engine_build") == build:
+                    continue
+                # ponytail: claim the build before running; a crash mid-run means this build gets no smoke run
+                marker.write_text(json.dumps({"engine_build": build, "run": last.get("run")}), encoding="utf-8")
+                run_dir = run_suite(project, c["suite"], smoke=True, out=say, locked=True)
+                text, keep = smoke_verdict(project, last.get("run"), run_dir)
+                marker.write_text(json.dumps({"engine_build": build, "run": keep}), encoding="utf-8")
+            say(f"bench smoke {project}: {run_dir.name}" + (f": {text}" if text else ""))
+        except BenchBusy as e:
+            say(f"bench smoke {project} busy: {e}")
         except Exception as e:  # noqa: BLE001  live work comes first; the reason goes to the loop log
             say(f"bench smoke {project} skipped: {e}")
 
