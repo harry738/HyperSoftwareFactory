@@ -32,9 +32,10 @@ BUILD_SECONDS = 1800  # the holder's deadline is --wait plus this, so it can nev
 # keeps each one it has while it waits for the rest, prints `held` once it has all of them, and ends, dropping every
 # lock, when its stdin closes or the deadline passes. ponytail: stdin EOF is the release; docker exec passes no signals.
 HOLDER = r'''
-import os, sys, threading, time
+import sys
+sys.path[0] = sys.argv[1]  # before any other import: -c puts the cwd (the writable home) first
+import os, threading, time
 from pathlib import Path
-sys.path.insert(0, sys.argv[1])
 import proc
 end = time.monotonic() + float(sys.argv[2])
 def lifeline():
@@ -112,6 +113,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="deploy/update.py")
     ap.add_argument("--wait", type=int, default=3600, help="seconds to wait for runs in progress (default 3600)")
     wait = ap.parse_args(argv).wait
+    if not Path("deploy/compose.yaml").is_file():  # compose, VERSION and git all act on the cwd
+        refuse("run it from the repo root (deploy/compose.yaml not found here)")
 
     if tree_moved():
         refuse(tree_moved())

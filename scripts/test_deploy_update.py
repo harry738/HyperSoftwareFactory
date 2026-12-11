@@ -85,6 +85,8 @@ class Case:
         git(self.seed, "checkout", "-q", "-b", "main")
         (self.seed / "factory").mkdir()
         commit(self.seed, "factory/VERSION", "0.2.0\n")
+        (self.seed / "deploy").mkdir()
+        commit(self.seed, "deploy/compose.yaml", "services: {}\n")  # update.py refuses outside a repo root
         git(self.seed, "push", "-q", "origin", "main")
         subprocess.run(["git", "clone", "-q", str(self.origin), str(self.clone)], check=True, capture_output=True)
         for p in projects:
@@ -309,8 +311,9 @@ def test_the_holder_alone_ends_at_its_deadline_and_needs_no_work_folder():
     env = {k: v for k, v in os.environ.items() if k != "FACTORY_HOME"}
     env.update(HOME=str(home), USERPROFILE=str(home))
     started = time.monotonic()
+    (home / "threading.py").write_text("raise SystemExit('planted module ran')")  # the cwd is control's home
     p = subprocess.Popen([sys.executable, "-c", update.HOLDER, str(BIN), "2"], stdin=subprocess.PIPE,
-                         stdout=subprocess.PIPE, text=True, env=env)
+                         stdout=subprocess.PIPE, text=True, env=env, cwd=home)
     try:
         assert p.stdout.readline().strip() == "held"
         assert not lockable(home / "factory-home" / "work" / "alpha" / "run.lock")
@@ -320,6 +323,13 @@ def test_the_holder_alone_ends_at_its_deadline_and_needs_no_work_folder():
     assert time.monotonic() - started < 20
     assert all(lockable(home / "factory-home" / "work" / n / "run.lock") for n in ("alpha", "beta"))
     assert not (home / "factory-home" / "work" / "notes").exists()
+
+
+def test_run_outside_the_repo_root_is_refused_by_name():
+    case = Case()
+    res = subprocess.run([sys.executable, str(UPDATE)], cwd=case.clone / "factory", env=case.env(),
+                         capture_output=True, text=True, timeout=120)
+    assert res.returncode == 1 and "run it from the repo root" in res.stderr and not case.calls(), res.stderr
 
 
 def test_update_stays_out_of_the_image():
