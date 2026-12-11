@@ -307,6 +307,13 @@ def property_ledger_on(config):
     return v is not None and v is not False  # identity, not ==: 0 == False would turn it off
 
 
+def evidence_gate_on(config):
+    """RM-012: whether always_stop requires a verified evidence bundle for the reviewed head. Like property_ledger_on:
+    any value but a missing key, null or false turns it on, so a typo tightens. factory/bin/job asks this."""
+    v = config.get("evidence_gate")
+    return v is not None and v is not False  # identity, not ==: 0 == False would turn it off
+
+
 def unattended_merge(config):
     """Whether an approved job may merge without a person: only when unattended_merge is the JSON boolean true and a
     merge block, if the project has one, sets mode "unattended" (a block without mode is supervised), and the run

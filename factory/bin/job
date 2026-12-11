@@ -344,7 +344,36 @@ def always_stop(job):
     return ([f"the issue is labelled `{label_name}`"] if label_name in labels else []) + (
         ["it changes sensitive paths: " + ", ".join(touched)] if touched else []) + (
         [f"config.json {problem}"] if problem else []) + (
-        ["it changes risk tier 2 paths: " + ", ".join(tier_2)] if tier_2 else []) + property_stop(job)
+        ["it changes risk tier 2 paths: " + ", ".join(tier_2)] if tier_2 else []) + property_stop(job) + evidence_stop(job)
+
+
+def evidence_stop(job):
+    """RM-012: with config.json evidence_gate on, one reason when the job folder's evidence bundle does not verify, or
+    is not this round's bundle for the reviewed head with a gate that passed that head. Fails closed: a missing or
+    unreadable bundle, or anything that raises, is itself the reason. The reason is publishable(): it is posted to the PR."""
+    if not proc.evidence_gate_on(CONFIG):
+        return []
+    try:
+        bundle = json.loads((job_dir(job["id"]) / evidence.BUNDLE).read_text(encoding="utf-8"))
+        problem = evidence.verify(os.environ["FACTORY_HOME"], bundle)
+        if not problem:
+            found = {k: [e for e in bundle["entries"] if e.get("kind") == k] for k in ("commit", "gate")}
+            bad = [k for k, v in found.items() if len(v) != 1]
+            commit, gate = (None, None) if bad else (found["commit"][0], found["gate"][0])
+            reviewed = reviewed_commit(job)
+            problem = (f"it needs one {bad[0]} entry" if bad
+                       else "no reviewed head is recorded" if not reviewed
+                       else f"it is for commit {commit.get('commit')}, not the reviewed head {reviewed}"
+                       if commit.get("commit") != reviewed
+                       else f"it is for round {commit.get('round')}, not round {job['round']}"
+                       if commit.get("round") != job["round"]
+                       else f"it is for job {commit.get('job')}, not {job['id']}" if commit.get("job") != job["id"]
+                       else f"its gate result is {gate.get('result')}, not PASS" if gate.get("result") != "PASS"
+                       else f"its gate passed commit {gate.get('commit')}, not the reviewed head {reviewed}"
+                       if gate.get("commit") != reviewed else None)
+    except Exception as e:  # noqa: BLE001 - anything at all stops the merge, never drops the check
+        problem = f"unreadable ({type(e).__name__}: {e})"
+    return [publishable(job, f"evidence bundle: {problem}", 2000)] if problem else []
 
 
 def property_stop(job):
@@ -1169,6 +1198,7 @@ def advance(job, stage, disposition=None):
             checks = round_dir(job) / "checks.md"
             c = header(checks).get("COMMIT") if checks.exists() else None
             job["reviewed_head"] = c if c and got.returncode == 0 and c == got.stdout.strip() else None
+            post_evidence(job)  # RM-012: this round's bundle, before evidence_stop reads it
             job["always_stop"] = always_stop(job)
             if job["always_stop"]:
                 print(f"{job['id']}: always-stop: {'; '.join(job['always_stop'])}")
@@ -1181,7 +1211,8 @@ def advance(job, stage, disposition=None):
                 escalate(job, f"Review rounds exhausted. Outstanding CHANGES in round-{job['round']}/ "
                               f"from: {', '.join(changes)}.")
 
-        post_evidence(job)
+        if stage != "approve":  # approve posted it before always_stop
+            post_evidence(job)
         if stage == "build":
             next_round(job)
 
