@@ -18,6 +18,9 @@ A "gate" entry with a "required" list (slice 5) names the proof kinds that were 
 one entry of that kind bound to the "commit" entry's commit. Verify checks presence and binding, not pass or fail. A
 bundle whose gate entry has no "required" key (written before slice 5) verifies as before; the version is unchanged.
 
+With a folder, verify also re-hashes the files a proof entry's hash names (FILES) and fails when one changed or is
+missing; an entry whose hash is null names no file. Without a folder nothing is re-hashed.
+
 Version 2 bundles (HMAC-SHA256 of the digest with $FACTORY_HOME/evidence.key) still verify, read-only: nothing
 writes version 2 or makes evidence.key any more.
 """
@@ -40,6 +43,12 @@ BUNDLE = "evidence-bundle.json"
 VERSION = 3
 START = "0" * 64
 PROOFS = ("holdouts", "mutation")  # the kinds a gate entry's "required" may name
+# The file each proof entry's hash names, relative to the job folder that holds the bundle. The writers: the gate
+# writes holdouts/round-N-holdouts.log and round-N/checks-mutation-lines.json (factory/bin/gate, near lines 585 and
+# 598), and job proof_entries() records their hashes from checks.md. The merge gate's merge-checks-* files are not
+# checked on purpose: the entries come from checks.md, never merge-checks.md.
+FILES = {"holdouts": ("log_sha256", "the holdouts log", "holdouts/round-{}-holdouts.log"),
+         "mutation": ("lines_sha256", "the mutation lines", "round-{}/checks-mutation-lines.json")}
 NEEDS = "evidence signing needs OpenSSH ssh-keygen 8.1 or later (-Y sign/verify) on PATH"
 
 
@@ -151,8 +160,9 @@ def ssh_problem(home, digest, signature):
     return None if code == 0 else f"the signature does not match: the bundle was not signed by a key in {allowed}"
 
 
-def verify(home, bundle):
-    """What is wrong with the bundle, or None when its chain, digest and signature hold."""
+def verify(home, bundle, folder=None):
+    """What is wrong with the bundle, or None when its chain, digest and signature hold. With folder (the job folder
+    that holds the bundle), the files its proof entries hash must be on disk with those hashes."""
     if not isinstance(bundle, dict) or bundle.get("version") not in (2, VERSION):
         return f"not a version {VERSION} evidence bundle (or a version 2 one, which still verifies)"
     entries = bundle.get("entries")
@@ -169,13 +179,48 @@ def verify(home, bundle):
     if bundle.get("digest") != prev:
         return f"entry {len(entries)} was changed, or the digest was: the digest does not match the chain"
     if bundle["version"] == VERSION:
-        return ssh_problem(home, prev, bundle.get("signature")) or proofs_problem(entries)
+        return ssh_problem(home, prev, bundle.get("signature")) or proofs_problem(entries) or files_problem(folder, entries)
     k = key(home)  # version 2: read-only HMAC compatibility
     if k is None:
         return f"no evidence key at {Path(home) / KEY}"
     if not isinstance(bundle.get("signature"), str) or not hmac.compare_digest(bundle["signature"], hmac_sign(k, prev)):
         return "the signature does not match: the bundle was not signed with this factory's key"
-    return proofs_problem(entries)
+    return proofs_problem(entries) or files_problem(folder, entries)
+
+
+def named_files(entries):
+    """[(what, relative path, recorded sha256)] of the files the proof entries hash. Raises ValueError for an entry
+    whose round is not a positive int: paths are built only from that int, so none can leave the folder."""
+    out = []
+    for e in entries:
+        field, what, pattern = FILES.get(e.get("kind"), (None, None, None))
+        if field is None or e.get(field) is None:
+            continue
+        r = e.get("round")
+        if type(r) is not int or r <= 0:
+            raise ValueError(f"the {e['kind']} entry's round {r!r} is not a positive whole number")
+        out.append((what, pattern.format(r), e[field]))
+    return out
+
+
+def files_problem(folder, entries):
+    """What is wrong with the files the proof entries hash, or None. No folder: nothing is checked."""
+    if folder is None:
+        return None
+    try:
+        files = named_files(entries)
+    except ValueError as e:
+        return str(e)
+    for what, rel, sha in files:
+        try:
+            data = (Path(folder) / rel).read_bytes()
+        except FileNotFoundError:
+            return f"{what} {rel} is missing"
+        except OSError as e:
+            return f"{what} {rel} cannot be read: {e}"
+        if hashlib.sha256(data).hexdigest() != sha:
+            return f"{what} {rel} changed since the bundle was signed"
+    return None
 
 
 def proofs_problem(entries):
