@@ -74,7 +74,11 @@ Each row in a job's usage.jsonl has a `class`: why the stage ended (ok, quota, t
 lost, limit, config or failed); lost: this run's claim on the job was lost, so the stage was stopped. A stage that hits the subscription's usage limit (quota) is not the job's fault:
 the run ends the same way, the job stays in its stage, and the next run resumes the stage's session.
 Unless a reading taken since the stage started shows both windows below their thresholds: the 429 is then the
-model's own limit or a passing one, and the stage is retried or falls down the ladder as before. A stage held in 3
+model's own limit or a passing one, and the stage is retried or falls down the ladder as before.
+Every row has `retry_not_before`: the reset time the CLI's result reported for a usage-limit stop
+(harness.retry_not_before), else null. A reset more than 480 seconds ahead keeps the row quota even with a clear
+reading; a closer one makes the retry wait until it. A later run does not restart a stage whose last row is quota
+with a reset still ahead: it ends at once, naming the time, and writes no row. A past, null or malformed time (checked again on read) resumes as before. A stage held in 3
 runs without finishing is not held again: it fails, without trying a lower model, and its usage row says why.
 
 Before every stage the quota gate reads the subscription's window readings, which egress-model writes from the
@@ -152,9 +156,8 @@ MAX_TURNS = CONFIG.get("stage_max_turns", 300)
 STAGE_BUDGET = CONFIG.get("stage_budget_usd", 5)
 RETRY_WAITS = CONFIG.get("retry_waits_seconds", [30, 120, 480])
 TRANSIENT = re.compile(r"rate.?limit|overloaded|\b(429|500|502|503|529)\b|ECONNRESET|ETIMEDOUT|temporarily unavailable", re.I)
-# The subscription's 5-hour or 7-day window is full: the CLI's own API error, a 429 that names the usage limit, not a
-# passing rate limit. Matched on the CLI's result only: the output tail carries text from the code under build.
-QUOTA = re.compile(r"API Error: 429\b.{0,300}?(usage limit|hit your .{0,40}limit)", re.I | re.S)
+QUOTA = harness.QUOTA  # the subscription's usage limit: one pattern, shared with harness.execute
+NOT_BEFORE_SHORT = 480  # seconds: a reported reset this close is a passing wait (transient), further out a hold (multi-lab.md 5.4)
 # The model login is refused, or the CLI is not there to run.
 LOGIN = re.compile(r"\b(401|403)\b|authentication_error|permission_error|executable file not found|command not found", re.I)
 # The CLI cannot use this model now: its usage limit is spent, the login has no access, or the CLI is too old.
@@ -247,6 +250,18 @@ def today():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
+def now_utc():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def seconds_until(at):
+    """Seconds from now to a %Y-%m-%dT%H:%M:%SZ time; 0 when it is None or past."""
+    if not at:
+        return 0
+    return max(0, (datetime.strptime(at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                   - datetime.now(timezone.utc)).total_seconds())
+
+
 def spent_today():
     """The project's spend today, across every job. Rows from before E5.2 have no day and don't count."""
     with USAGE_LOCK:
@@ -256,7 +271,7 @@ def spent_today():
 
 class Halt(Exception):
     """End the run and leave every job where it is: a schedule window closed, today's spend reached
-    daily_budget_usd, a stage hit the subscription's usage limit, or CI is not running on GitHub, so nothing else may merge."""
+    daily_budget_usd, a stage hit the subscription's usage limit (or is held until the reset it reported), or CI is not running on GitHub, so nothing else may merge."""
 
 
 class Wait(Exception):
@@ -609,12 +624,19 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools, policy=No
         pinned.update(proc.login_route(proc.run_hosts(agent, CONTAINERS, CONFIG)))
     before = [r for r in usage(j) if r["agent"] == agent and r["round"] == j["round"]]
     if before and (before[-1].get("class") == "quota" or "why" in before[-1]):  # cut by the usage limit (or its cap)
+        # Checked again on read: a malformed or far-off value (a hand-edited row) holds nothing.
+        if before[-1].get("class") == "quota" and (at := harness.reset_at(before[-1].get("retry_not_before"))) \
+                and at > datetime.now(timezone.utc):
+            # Before the gate and the reservation: no row, so the 3-hold count is unchanged.
+            raise Halt(f"{j['id']}'s {agent} stage is held for the subscription's usage limit until "
+                       f"{before[-1]['retry_not_before']}, the reset the CLI reported. The job stays in its stage.")
         resume = before[-1].get("session") or resume
     tried = models_to_try(model or definition["model"])
+    not_before = None  # a near reset the CLI reported: a transient retry waits for it
     for m in tried:
         definition["model"] = m
         for wait in [0, *RETRY_WAITS]:
-            time.sleep(wait)
+            time.sleep(max(wait, seconds_until(not_before)))
             # Every attempt, not only the first: a retry or a model further down the ladder spends too.
             over_quota(j, agent)
             rid, cap = reserve(j, agent)
@@ -668,12 +690,18 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools, policy=No
                    "session": result.get("session_id"), "seconds": int(time.monotonic() - start), "day": today(),
                    "policy_id": POLICY, "hsf": HSF, "run": RUN,
                    "context_sha256": pack_sha, "agent_sha256": definition["sha256"]}
+            # From the CLI's result event only, and only for a quota stop: never the tail (RM-088).
+            row["retry_not_before"] = harness.retry_not_before(result) if row["class"] == "quota" else None
             if cost is None:
                 row["estimated"] = True
             if policy:  # RM-060: the rules it was handed, hashed before it ran, not the file as it left it
                 row["policy_md_sha256"] = policy
             if row["class"] == "quota" and quota_clear(started):  # the windows have room: retry, or the ladder, as before
-                row["class"] = "failed" if UNAVAILABLE.search(str(result.get("result") or "")) else "transient"
+                if UNAVAILABLE.search(str(result.get("result") or "")):
+                    row["class"] = "failed"
+                elif seconds_until(row["retry_not_before"]) <= NOT_BEFORE_SHORT:  # a far reset stays a hold
+                    row["class"] = "transient"
+                    not_before = row["retry_not_before"]
             with budget_lock() as running:  # parallel reviewers each count their own holds, not each other's
                 path = d / "usage.jsonl"
                 held = set()  # the runs that held this stage for the usage limit since it last finished
@@ -690,7 +718,8 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools, policy=No
             quota_seen(j, agent, started, (bool(result.get("session_id")) and row["class"] != "config") or spoke)
             if row["class"] == "quota":  # not the job's fault: it stays in its stage, its round unused, until the reset
                 raise Halt(f"{j['id']}'s {agent} stage hit the subscription's usage limit ({said}). The job stays in "
-                           "its stage and resumes from its session after the reset.")
+                           "its stage and resumes from its session after the reset"
+                           + (f" at {row['retry_not_before']}." if row["retry_not_before"] else "."))
             resume = result.get("session_id") or resume
             if row["class"] != "transient":
                 break
