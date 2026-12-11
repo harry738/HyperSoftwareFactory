@@ -82,7 +82,7 @@ WAITING = {"merged", "rejected", "needs-info", "needs-human"}  # as factory/bin/
 check_cache = {}  # project -> (fetched at, rows or {"error": ...})
 check_locks = {}  # project -> Lock: one factory check at a time, so requests during a slow one wait for it
 sync_locks = {}  # project -> Lock: refuses a second SYNC at once; roadmap.lock makes any other sync wait
-verified = {}  # bundle path -> ((st_mtime_ns, size), (problem, commit entry)): the page polls every 2s
+verified = {}  # bundle path -> (named files, stats key, (problem, commit entry)): the page polls every 2s
 SECRET = re.compile(r"token|secret|password|passwd|api[_-]?key|authorization|credential|private[_-]?key|auth[_-]?config", re.I)
 HIDDEN = "[hidden]"
 
@@ -412,31 +412,53 @@ def settings(p):
             "quota": quota if isinstance(quota, dict) else None}
 
 
+def stat_key(path):
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
 def bundle_check(path):
-    """(problem or None, the commit entry) of an evidence bundle, verified once per (path, mtime, size); None when
-    there is no bundle. Only a missing file is missing: a verifier that cannot run is a failure, and not cached."""
+    """(problem or None, the commit entry) of an evidence bundle, verified with its folder (the holdouts log and
+    mutation lines it hashes) once per unchanged (mtime, size) of the bundle and of those files; None when there is no
+    bundle. Only a missing bundle is missing: a verifier that cannot run is a failure, and not cached."""
     try:
         st = path.stat()  # before the read: a file replaced in between is verified again on the next request
     except FileNotFoundError:
         return None
     except OSError as e:
         return (f"cannot verify the bundle: {e}", {})
-    key = (st.st_mtime_ns, st.st_size)
     hit = verified.get(str(path))
-    if hit and hit[0] == key:
-        return hit[1]
+    try:
+        if hit and hit[1] == ((st.st_mtime_ns, st.st_size), [stat_key(path.parent / rel) for rel in hit[0]]):
+            return hit[2]
+    except OSError as e:
+        return (f"cannot verify the bundle: {e}", {})
+    named, files = [], []
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         result = (f"the bundle is not valid JSON: {e}", {})
     else:
         try:
-            problem = evidence.verify(HOME, data)
+            named = bundle_files(data)
+            files = [stat_key(path.parent / rel) for rel in named]  # before verify reads them: an edit in between re-verifies
+            problem = evidence.verify(HOME, data, path.parent)
         except Exception as e:  # ssh-keygen that cannot start, mkstemp failing: retried on the next request
             return (f"cannot verify the bundle: {e}", {})
         result = (problem, {} if problem else next((e for e in data["entries"] if e.get("kind") == "commit"), {}))
-    verified[str(path)] = (key, result)
+    verified[str(path)] = (named, ((st.st_mtime_ns, st.st_size), files), result)
     return result
+
+
+def bundle_files(data):
+    """The relative paths of the files a bundle's proof entries hash, for the cache key; [] when there are none."""
+    try:
+        return [rel for _, rel, _ in evidence.named_files(data["entries"])]
+    except (ValueError, KeyError, TypeError, AttributeError):  # verify reports it; nothing to watch
+        return []
 
 
 def evidence_status(p):
