@@ -42,8 +42,10 @@ reads during checks; the approval binds whether it exists. POST /<slug>/sync {["
 the last `factory roadmap <project> sync` wrote to roadmap.status.json, for the Roadmap view. Read-only.
 
 /<slug>/evidence.json maps each of a central project's jobs to its evidence bundle's state (RM-091): pass, fail
-with the problem, or missing (no bundle, or one from an earlier round), from `evidence.verify()` as `factory
-evidence verify` checks it. Read-only; verify needs only evidence.allowed_signers, never the signing key.
+with the problem, or missing (no bundle, or one from an earlier round), from `evidence.verify()`. Unlike `factory
+evidence verify` and `factory issue-status` (which do not re-hash yet; that follows after #429), the badge also re-hashes
+the holdouts log and mutation lines the bundle names. Read-only; verify needs only evidence.allowed_signers, never the
+signing key.
 
 config/projects.yaml is gitignored: this repo is public, and the registry names
 real projects and paths on your machine. config/projects.example.yaml shows its shape.
@@ -82,7 +84,7 @@ WAITING = {"merged", "rejected", "needs-info", "needs-human"}  # as factory/bin/
 check_cache = {}  # project -> (fetched at, rows or {"error": ...})
 check_locks = {}  # project -> Lock: one factory check at a time, so requests during a slow one wait for it
 sync_locks = {}  # project -> Lock: refuses a second SYNC at once; roadmap.lock makes any other sync wait
-verified = {}  # bundle path -> ((st_mtime_ns, size), (problem, commit entry)): the page polls every 2s
+verified = {}  # bundle path -> (bundle stat, (problem, commit entry, entries to re-hash)): the page polls every 2s
 SECRET = re.compile(r"token|secret|password|passwd|api[_-]?key|authorization|credential|private[_-]?key|auth[_-]?config", re.I)
 HIDDEN = "[hidden]"
 
@@ -413,35 +415,42 @@ def settings(p):
 
 
 def bundle_check(path):
-    """(problem or None, the commit entry) of an evidence bundle, verified once per (path, mtime, size); None when
-    there is no bundle. Only a missing file is missing: a verifier that cannot run is a failure, and not cached."""
+    """(problem or None, the commit entry) of an evidence bundle; None when there is no bundle. The signed chain is
+    verified once per unchanged (mtime, size) of the bundle; the files its proof entries hash (the holdouts log and
+    mutation lines, RM-091) are re-hashed on every request, since they are unsigned and a stat can be put back. Only a
+    missing bundle is missing: a verifier that cannot run is a failure, and not cached."""
     try:
         st = path.stat()  # before the read: a file replaced in between is verified again on the next request
     except FileNotFoundError:
         return None
     except OSError as e:
         return (f"cannot verify the bundle: {e}", {})
-    key = (st.st_mtime_ns, st.st_size)
     hit = verified.get(str(path))
-    if hit and hit[0] == key:
-        return hit[1]
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
-        result = (f"the bundle is not valid JSON: {e}", {})
+    if hit and hit[0] == (st.st_mtime_ns, st.st_size):
+        result = hit[1]
     else:
         try:
-            problem = evidence.verify(HOME, data)
-        except Exception as e:  # ssh-keygen that cannot start, mkstemp failing: retried on the next request
-            return (f"cannot verify the bundle: {e}", {})
-        result = (problem, {} if problem else next((e for e in data["entries"] if e.get("kind") == "commit"), {}))
-    verified[str(path)] = (key, result)
-    return result
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            result = (f"the bundle is not valid JSON: {e}", {}, None)
+        else:
+            try:
+                problem = evidence.verify(HOME, data)
+            except Exception as e:  # ssh-keygen that cannot start, mkstemp failing: retried on the next request
+                return (f"cannot verify the bundle: {e}", {})
+            result = (problem, {} if problem else next((e for e in data["entries"] if e.get("kind") == "commit"), {}),
+                      None if problem else data["entries"])
+        verified[str(path)] = ((st.st_mtime_ns, st.st_size), result)
+    problem, commit, entries = result
+    if entries is not None and (problem := evidence.files_problem(path.parent, entries)):
+        return (problem, {})
+    return (problem, commit)
 
 
 def evidence_status(p):
     """job id -> {"status": pass | fail | missing, "problem"} for a central project's jobs; {} for a per-repo one.
-    pass is current_evidence() in factory/bin/factory: the bundle verifies and was written for the job's round."""
+    pass: the bundle verifies, the files it names re-hash to its hashes, and it was written for the job's round. That is
+    current_evidence() in factory/bin/factory plus the re-hash, which that one does not do yet (after #429)."""
     out = {}
     for job_file in sorted(p["jobs"].glob("*/job.json")) if p.get("project") and p["jobs"].is_dir() else ():
         try:
