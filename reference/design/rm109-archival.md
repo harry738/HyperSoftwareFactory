@@ -107,7 +107,7 @@ If archiving raises, nothing is deleted: no folder removal, no `git worktree pru
 
 ### 4.6 Retention
 
-Archives are kept until the operator removes them with an explicit command. **Automatic expiry is excluded.** The removal command (`factory archive <project> rm <job>`, approval-bound) is a later slice. Until it lands the operator deletes an archive folder by hand, and nothing in the factory does. Disk use is reported by the `archives:` line in `factory status` (4.4).
+Archives are kept until the operator removes them with an explicit command. **Automatic expiry is excluded.** The removal command is `factory archive <project> rm <job> [<approval>] [--lost-work]` (#423): without an approval it previews the archive (each copy's verdict, its size) and prints the RM-103 approval hash over every file's sha256 and every verdict; with it, it removes `archive/` under `archive.lock` if nothing changed, and writes an `archive-rm` row. A copy whose verdict is not `superseded` also needs `--lost-work`. An archive holding a link is refused and removed by hand. Nothing in the factory removes an archive on its own. Disk use is reported by the `archives:` line in `factory status` (4.4).
 
 ## 5. Security and trust boundaries
 
@@ -149,4 +149,4 @@ All slices are `human-merge` (slice 4 touches the launcher). Each maps to one is
 
 1. **Squash proof.** Drop `superseded` copies by recording the PR's `headRefOid` at merge (`gh pr view`) and comparing it with the branch head? This saves disk at the cost of one gh call per merge.
 2. **Expiry later.** Once the removal command exists, allow auto-expiry for `ported`/`harvested` archives whose SHA is reachable from the base? This note says no for now.
-3. **Removal approval.** Should `factory archive rm` need a hash-bound approval (RM-103), or is a typed confirmation enough?
+3. **Removal approval.** Decided (#423): a hash-bound approval (RM-103) for every removal, plus `--lost-work` unless every copy is `superseded`.

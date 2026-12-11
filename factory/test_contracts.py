@@ -53,7 +53,7 @@ def problems(row, kinds, kind):
 
 def test_the_docs_parse_and_the_checker_refuses_bad_rows():
     events, usage = contract("events-v1.md"), contract("usage-v1.md")
-    assert set(events) == {"stage", "approval", "cleanup", "pr-policy", "mcp", "acceptance",
+    assert set(events) == {"stage", "approval", "cleanup", "archive-rm", "pr-policy", "mcp", "acceptance",
                            "pr-max-open", "claim-reclaimed", "claim-recovered", "post-merge-red", "disposition"}, events
     assert set(usage) == {"usage"} and all(TYPES.keys() >= set(t) for k in (*events.values(), *usage.values())
                                            for t, _ in k.values())
@@ -112,9 +112,25 @@ def test_cleanup_and_new_event_kinds_match_contract():
             "revert_pr": None, "policy_id": "p1", "hsf": "0.1.0+abc1234",
         }
 
+        # Real approval and archive-rm rows from archive.remove (FACTORY_POLICY unset, as under factory/bin/factory)
+        import archive
+        a = jobs / "005-demo" / "archive"
+        a.mkdir(parents=True)
+        (a / "manifest.json").write_text(json.dumps({"version": 2, "verdict": "superseded"}), encoding="utf-8")
+        (jobs / "005-demo" / "job.json").write_text(json.dumps({"issue": 5}), encoding="utf-8")
+        policy = os.environ.pop("FACTORY_POLICY", None)
+        try:
+            shown = archive.removal(jobs / "005-demo")
+            row = archive.remove(jobs, "demo", "005-demo", proc.approval("archive-rm", "demo/005-demo", shown), False)
+        finally:
+            if policy is not None:
+                os.environ["FACTORY_POLICY"] = policy
+        assert row["result"] == "removed" and row["policy_id"] is None, row
+
         written = [json.loads(line) for line in (jobs / "events.jsonl").read_text(encoding="utf-8").splitlines()]
         written.append(post_merge_row)
-        assert {kind_of(r) for r in written} == {"cleanup", "claim-reclaimed", "claim-recovered", "pr-max-open", "post-merge-red"}
+        assert {kind_of(r) for r in written} == {"cleanup", "claim-reclaimed", "claim-recovered", "pr-max-open",
+                                                 "post-merge-red", "approval", "archive-rm"}
         for r in written:
             k = kind_of(r)
             assert problems(r, events, k) == [], (k, r, problems(r, events, k))
