@@ -100,13 +100,21 @@ def test_valid_bundle_passes_and_each_fault_is_one_reason():
         for kw in ({"commit": OTHER}, {"round_": 1}, {"result": "FAIL"}, {"result": None}, {"gate_commit": OTHER}):
             bundle(mod, j, **kw)  # result None: the stale build -> gate bundle
             one_reason(mod.evidence_stop(j))
+        bundle(mod, j)  # a valid version 2 (HMAC) bundle: verify accepts it, the gate does not (no downgrade)
+        home = Path(os.environ["FACTORY_HOME"])
+        (home / evidence.KEY).write_text("k" * 64, encoding="ascii")
+        b = json.loads(path.read_text(encoding="utf-8"))
+        b.update(version=2, signature=evidence.hmac_sign(evidence.key(home), b["digest"]))
+        assert evidence.verify(home, b) is None
+        path.write_text(json.dumps(b), encoding="utf-8")
+        assert "version 3" in one_reason(mod.evidence_stop(j))
         bundle(mod, j)
         j["reviewed_head"] = None
         assert "reviewed head" in one_reason(mod.evidence_stop(j))
         assert one_reason(mod.always_stop(j))
 
 
-def drive_review_to_approve(mod, j, sha):
+def drive_review_to_approve(mod, j, sha, post=None):
     """advance(review -> approve) with git, the reviews check and GitHub stood in for; write_evidence is the real one."""
     rd = mod.round_dir(j)
     (rd / "checks.md").write_text(f"GATE: PASS\nCOMMIT: {sha}\n", encoding="utf-8")
@@ -114,7 +122,8 @@ def drive_review_to_approve(mod, j, sha):
     j.update(stage="review", reviews={"code": "PASS"})
     mod.check_reviews_done = lambda job: None
     mod.git = lambda job, *a, **kw: SimpleNamespace(returncode=0, stdout=sha + "\n", stderr="")
-    mod.comment = mod.file_follow_ups = mod.stop_dev_server = lambda *a, **kw: None
+    mod.file_follow_ups = mod.stop_dev_server = lambda *a, **kw: None
+    mod.comment = lambda *a, **kw: post and post(a)
     return mod.advance(j, "approve")
 
 
@@ -132,6 +141,24 @@ def test_review_to_approve_writes_the_bundle_before_always_stop():
         one_reason(mod.evidence_stop(j))
         j = drive_review_to_approve(mod, j, OTHER)
         assert j["round"] == 2 and j["always_stop"] == [] and mod.evidence_stop(j) == [], j
+
+
+def test_a_raise_in_always_stop_posts_no_comment_and_approve_writes_once():
+    with tempfile.TemporaryDirectory(prefix="factory-rm012-") as td:
+        mod = load_job(Path(td))
+        j = make_job(mod, Path(td))
+        posted, writes, real_write, real_always = [], [], mod.write_evidence, mod.always_stop
+        mod.write_evidence = lambda job: writes.append(job["round"]) or real_write(job)
+        mod.always_stop = lambda job: (_ for _ in ()).throw(OSError("gh is down"))
+        try:
+            drive_review_to_approve(mod, j, SHA, posted.append)
+            raise AssertionError("always_stop's raise was swallowed")
+        except OSError:
+            pass
+        assert not posted, posted  # the retry will not post a second evidence comment
+        mod.always_stop, writes[:] = real_always, []
+        j = drive_review_to_approve(mod, j, SHA, posted.append)  # the retry
+        assert writes == [1] and j["always_stop"] == [] and len(posted) == 1, (writes, j["always_stop"], posted)
 
 
 def test_merge_alone_goes_to_needs_human_without_merging():

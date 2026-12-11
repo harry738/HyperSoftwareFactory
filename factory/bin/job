@@ -355,7 +355,10 @@ def evidence_stop(job):
         return []
     try:
         bundle = json.loads((job_dir(job["id"]) / evidence.BUNDLE).read_text(encoding="utf-8"))
-        problem = evidence.verify(os.environ["FACTORY_HOME"], bundle)
+        # only version 3 (SSH-signed): approve writes nothing else, and the v2 HMAC key would let its reader forge one
+        problem = (f"it is not a version {evidence.VERSION} (SSH-signed) bundle"
+                   if not isinstance(bundle, dict) or bundle.get("version") != evidence.VERSION
+                   else evidence.verify(os.environ["FACTORY_HOME"], bundle))
         if not problem:
             found = {k: [e for e in bundle["entries"] if e.get("kind") == k] for k in ("commit", "gate")}
             bad = [k for k, v in found.items() if len(v) != 1]
@@ -795,12 +798,13 @@ def proof_entries(job, checks):
     return out
 
 
-def post_evidence(job):
-    """E4.3: what the reviewers saw and what the checks printed, on the PR, once per round."""
+def post_evidence(job, written=None):
+    """E4.3: what the reviewers saw and what the checks printed, on the PR, once per round. written: the (digest, sha)
+    of a write_evidence(job) already done this round, so the bundle is not written twice."""
     if not job["pr"]:
         return
     rd = round_dir(job)
-    digest, sha = write_evidence(job)
+    digest, sha = written or write_evidence(job)
     try:  # the evidence is for the operator to read; the job doesn't depend on it
         names = reviewers(job)
         parts = [f"### Factory: round {job['round']} evidence",
@@ -1198,7 +1202,7 @@ def advance(job, stage, disposition=None):
             checks = round_dir(job) / "checks.md"
             c = header(checks).get("COMMIT") if checks.exists() else None
             job["reviewed_head"] = c if c and got.returncode == 0 and c == got.stdout.strip() else None
-            post_evidence(job)  # RM-012: this round's bundle, before evidence_stop reads it
+            written = write_evidence(job)  # RM-012: this round's bundle, before evidence_stop reads it
             job["always_stop"] = always_stop(job)
             if job["always_stop"]:
                 print(f"{job['id']}: always-stop: {'; '.join(job['always_stop'])}")
@@ -1211,8 +1215,7 @@ def advance(job, stage, disposition=None):
                 escalate(job, f"Review rounds exhausted. Outstanding CHANGES in round-{job['round']}/ "
                               f"from: {', '.join(changes)}.")
 
-        if stage != "approve":  # approve posted it before always_stop
-            post_evidence(job)
+        post_evidence(job, written if stage == "approve" else None)  # after always_stop: a raise there posts nothing
         if stage == "build":
             next_round(job)
 
