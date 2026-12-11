@@ -471,6 +471,8 @@ def loop(name, every):
     started = engine_digest()
     raw = os.environ.pop("FACTORY_LOOP_RUN", None)
     n = int(raw) if raw and re.fullmatch(r"[1-9][0-9]*", raw) else 1
+    if raw:  # this process is a restart onto a new engine (restart_loop set FACTORY_LOOP_RUN)
+        bench.smoke_after_engine_change(say)
     while not stop.exists():
         say(f"run {n} started {utc()}")
         code = run(name)

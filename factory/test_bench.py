@@ -458,6 +458,34 @@ def test_compare_refuses_other_selections_and_partial_runs():
     assert "verdict: no clear change" in bench.compare_runs("bench-demo", "sel-full", "sel-full2")
 
 
+def test_smoke_runs_once_per_build_and_logs_a_verdict():
+    conf = HOME / "projects" / "smokey"
+    (conf / "bench" / "runs" / "old").mkdir(parents=True)
+    (conf / "config.json").write_text(json.dumps({"bench": {"smoke_after_engine_change": True, "suite": "s-v1"}}))
+    bench.write_rows(conf / "bench" / "runs" / "old" / "results.jsonl", [row(i, "resolved") for i in range(3)])
+    (conf / "bench" / "smoke-last.json").write_text(json.dumps({"engine_build": "0.1.0+old", "run": "old"}))
+    calls = []
+
+    def fake_run(project, name, smoke=False, out=print):
+        calls.append((project, name, smoke))
+        new = conf / "bench" / "runs" / "new"
+        new.mkdir(exist_ok=True)
+        bench.write_rows(new / "results.jsonl", [row(0, "resolved"), row(1, "unresolved"), row(2, "unresolved")])
+        return new
+
+    real_run, real_identity = bench.run_suite, bench.version.identity
+    bench.run_suite, bench.version.identity = fake_run, lambda: "0.1.0+new"
+    try:
+        lines = []
+        bench.smoke_after_engine_change(lines.append)
+        assert calls == [("smokey", "s-v1", True)] and lines == ["bench smoke smokey: new: worse"], (calls, lines)
+        bench.smoke_after_engine_change(lines.append)  # same build: no second run
+        assert len(calls) == 1, calls
+        assert json.loads((conf / "bench" / "smoke-last.json").read_text()) == {"engine_build": "0.1.0+new", "run": "new"}
+    finally:
+        bench.run_suite, bench.version.identity = real_run, real_identity
+
+
 if __name__ == "__main__":
     setup()
     for name, fn in list(globals().items()):

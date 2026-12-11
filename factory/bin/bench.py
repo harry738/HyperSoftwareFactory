@@ -651,6 +651,36 @@ def compare_runs(project, a, b):
     return "\n".join(lines + [f"verdict: {verdict(rows[0], rows[1], heads[0].get('smoke') and heads[1].get('smoke'))}"])
 
 
+def smoke_after_engine_change(say):
+    """For each project whose config sets bench.smoke_after_engine_change to true: one smoke run on this build and
+    its verdict against the last smoke run on an earlier build, as one line through say. Never raises and never
+    stops the caller: the verdict is information, not a control."""
+    build = version.identity()
+    for conf in sorted((home() / "projects").glob("*/config.json")):
+        project = conf.parent.name
+        try:
+            c = json.loads(conf.read_text(encoding="utf-8")).get("bench") or {}
+            if c.get("smoke_after_engine_change") is not True or not c.get("suite"):
+                continue
+            marker = bench_dir(project) / "smoke-last.json"
+            last = json.loads(marker.read_text(encoding="utf-8")) if marker.exists() else {}
+            if last.get("engine_build") == build:
+                continue
+            # ponytail: claim the build before running, so a second project loop restarting at the same time skips
+            # it; a crash mid-run means this build gets no smoke run
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(json.dumps({"engine_build": build, "run": last.get("run")}), encoding="utf-8")
+            run_dir = run_suite(project, c["suite"], smoke=True, out=say)
+            line = f"bench smoke {project}: {run_dir.name}"
+            if last.get("run"):
+                old = read_rows(bench_dir(project) / "runs" / last["run"] / "results.jsonl")
+                line += f": {verdict(old, read_rows(run_dir / 'results.jsonl'), smoke=True)}"
+            marker.write_text(json.dumps({"engine_build": build, "run": run_dir.name}), encoding="utf-8")
+            say(line)
+        except Exception as e:  # noqa: BLE001  live work comes first; the reason goes to the loop log
+            say(f"bench smoke {project} skipped: {e}")
+
+
 def options(args, names, flags=()):
     """{name: value} for `--name value` pairs and bare flags; BenchError on anything else."""
     out, i = {}, 0
