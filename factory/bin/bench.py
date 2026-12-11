@@ -46,6 +46,13 @@ HOME_ENV = ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA")
 TOKENS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN")
 # What a job leaves under work/<project>/ besides jobs/: docker mode's clones and the stage folders, by job id.
 JOB_STATE = ("worktrees", "runs", "sessions", "holdout-sessions", "caches/jobs")
+# The engine's run script, which bench starts itself while it holds the project's run lock; tests point it elsewhere.
+RUN = [sys.executable, str(BIN / "run")]
+# Files the code under test can use to change how the tests run or report. Scoring puts back the fix's own copies.
+HARNESS = ("conftest.py", "pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml", "sitecustomize.py",
+           "usercustomize.py", "*.pth")
+# The scoring container's limits, as the job launcher's defaults.
+SCORE_LIMITS = {"cpus": 2, "memory_mb": 4096, "pids": 512}
 
 
 class BenchError(Exception):
@@ -154,6 +161,17 @@ def parse_results(output):
     return {m.group(2): m.group(1) for m in RESULT.finditer(output)}
 
 
+def docker_argv(checkout, suite, cmd):
+    """The scoring container, locked down as the launcher's job containers: no network, no root, no capabilities, a
+    read-only root and capped CPU, memory and processes. The checkout is its only writable path besides /tmp."""
+    lim = {**SCORE_LIMITS, **(suite.get("limits") or {})}
+    return ["docker", "run", "--rm", "--network", "none", "--user", "10001:10001", "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges:true", "--read-only", "--tmpfs", "/tmp:exec,mode=1777", "--init",
+            "--cpus", str(lim["cpus"]), "--memory", f"{lim['memory_mb']}m", "--memory-swap", f"{lim['memory_mb']}m",
+            "--pids-limit", str(lim["pids"]), "-e", "HOME=/tmp", "-v", f"{Path(checkout).resolve()}:/w", "-w", "/w",
+            suite["image"], "bash", "-c", cmd]
+
+
 def run_tests(checkout, suite, files):
     """The suite's test command on `files` in `checkout`, in the suite's image when it names one. {} on a timeout.
     The code under test may be agent-written, so the run never sees the operator's tokens. Without an image it runs
@@ -162,8 +180,7 @@ def run_tests(checkout, suite, files):
     env = {k: v for k, v in os.environ.items() if k not in archive.SECRET_ENV}
     with tempfile.TemporaryDirectory(prefix="bench-home-", ignore_cleanup_errors=True) as fresh:
         if suite.get("image"):
-            argv = ["docker", "run", "--rm", "--network", "none", "-v", f"{Path(checkout).resolve()}:/w", "-w", "/w",
-                    suite["image"], "bash", "-c", cmd]
+            argv = docker_argv(checkout, suite, cmd)
         else:
             argv = [proc.bash(), "-c", cmd]
             env.update({k: fresh for k in HOME_ENV if k in ("HOME", "USERPROFILE") or k in env})
@@ -308,13 +325,25 @@ def config_path(project):
     return home() / "projects" / project / "config.json"
 
 
-def reset_refs(origin, base):
-    """Every ref of the bare origin gone except refs/bench/*, and main at base."""
-    for ref in git("for-each-ref", "--format=%(refname)", cwd=origin).splitlines():
-        if not ref.startswith("refs/bench/"):
-            git("update-ref", "-d", ref, cwd=origin)
-    git("update-ref", "refs/heads/main", base, cwd=origin)
+def remove(path):
+    """A folder gone, git's read-only objects included; BenchError when it is still there."""
+    proc.remove_tree(path)
+    if Path(path).exists():
+        raise BenchError(f"could not remove {path}")
+
+
+def fresh_origin(project, task):
+    """bench/origin.git made anew with only main, at the task's base. A fetch sends only the objects reachable from
+    base, so no later commit (no task's fix, no hidden test) is in it. The pin refs/bench/<id> stays in the mirror,
+    which the job never sees, so gc there keeps the base."""
+    root = bench_dir(project)
+    origin, mirror, pin = root / "origin.git", root / "mirror.git", f"refs/bench/{task['instance_id']}"
+    git("update-ref", pin, task["base_commit"], cwd=mirror)
+    remove(origin)
+    git("init", "-q", "--bare", str(origin))
+    git("fetch", "-q", "--no-tags", mirror.as_posix(), f"{pin}:refs/heads/main", cwd=origin)
     git("symbolic-ref", "HEAD", "refs/heads/main", cwd=origin)
+    return origin
 
 
 def shim_env(folder, task, origin):
@@ -341,12 +370,9 @@ def _setup_project(project, name):
     if not tasks:
         raise BenchError(f"suite {name} has no tasks")
     root = bench_dir(project)
-    origin = root / "origin.git"
-    if not origin.exists():
-        git("clone", "-q", "--bare", str(root / "mirror.git"), str(origin))
-    for t in tasks:  # keeps every base commit reachable after the branch refs are deleted
-        git("update-ref", f"refs/bench/{t['instance_id']}", t["base_commit"], cwd=origin)
-    reset_refs(origin, tasks[0]["base_commit"])
+    for t in tasks:  # keeps every base commit in the mirror, whatever its branches do
+        git("update-ref", f"refs/bench/{t['instance_id']}", t["base_commit"], cwd=root / "mirror.git")
+    origin = fresh_origin(project, tasks[0])  # each task makes it anew; onboard needs one now
     (root / "setup" / "gh.json").unlink(missing_ok=True)  # the offline gh starts from the task, not a rerun's state
     if subprocess.call([sys.executable, str(BIN / "factory"), "onboard", origin.as_posix(), "--name", project],
                        env=shim_env(root / "setup", tasks[0], origin), stdin=subprocess.DEVNULL):
@@ -381,26 +407,22 @@ def move_job_state(project, dest):
 
 
 def reset_project(project, task, folder):
-    """origin.git's main at the task's base, no job folders, and the engine's clone on the new main. What an
-    interrupted or failed task left (unbundled branches, job folders) is kept in <folder>/stale/."""
+    """origin.git made anew at the task's base, no job folders, and the engine's clone made anew from it, so neither
+    holds an object from after the base: job clones copy the engine clone's objects and local-mode worktrees share
+    them. What an interrupted or failed task left (unbundled branches, job folders) is kept in <folder>/stale/.
+    The caller holds the engine's run lock."""
     work, origin = home() / "work" / project, bench_dir(project) / "origin.git"
     repo, stale = work / "repo", folder / "stale"
-    keep_branches(origin, stale / "origin.bundle", ["--glob=refs/bench/*"])
+    keep_branches(origin, stale / "origin.bundle", ["refs/heads/main"])
     keep_branches(repo, stale / "clone.bundle", ["--remotes"])
-    reset_refs(origin, task["base_commit"])
     for line in git("worktree", "list", "--porcelain", cwd=repo).splitlines()[1:]:
         path = line[len("worktree "):]
         if line.startswith("worktree ") and Path(path).exists():  # local mode's job worktrees; branches are bundled
             git_ok("worktree", "remove", "--force", path, cwd=repo)  # one git refuses is moved aside below
     move_job_state(project, stale)
-    git("worktree", "prune", cwd=repo)
-    git("fetch", "-q", "--prune", "origin", cwd=repo)
-    git("checkout", "-q", "-B", "main", "origin/main", cwd=repo)
-    git("reset", "-q", "--hard", "origin/main", cwd=repo)
-    git("clean", "-qfdx", cwd=repo)
-    for branch in git("for-each-ref", "--format=%(refname:short)", "refs/heads/", cwd=repo).split():
-        if branch != "main":  # the last task's job branch; its work is in a bundle
-            git("branch", "-q", "-D", branch, cwd=repo)
+    fresh_origin(project, task)
+    remove(repo)
+    git("clone", "-q", "--no-local", origin.as_posix(), str(repo))  # as onboard did, but objects by fetch only
 
 
 def set_aside(folder):
@@ -442,35 +464,69 @@ def blank_row(task):
             "engine_build": version.identity(), "models": []}
 
 
+def put_harness(dest, mirror, fix):
+    """Every HARNESS file in `dest` as it is at `fix` in `mirror`, and gone where the fix has none, so code on the
+    branch cannot change how the hidden tests run or what they report."""
+    def harness(paths):
+        return {p for p in paths if any(fnmatch.fnmatch(Path(p).name, g) for g in HARNESS)}
+    ls = ("-c", "core.quotePath=false", "ls-files", "-z")
+    here = harness(git(*ls, "--cached", "--others", cwd=dest).split("\0"))
+    theirs = harness(git("-c", "core.quotePath=false", "ls-tree", "-r", "-z", "--name-only", fix, cwd=mirror).split("\0"))
+    for f in sorted(here | theirs):
+        path = Path(dest) / f
+        if f in theirs:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(subprocess.run(["git", "cat-file", "blob", f"{fix}:{f}"], cwd=mirror, capture_output=True,
+                                            check=True).stdout)
+        else:
+            path.unlink(missing_ok=True)
+
+
 def score(suite, task, origin, branch, folder):
     """The hidden tests' results on `branch`, or None when the test patch does not apply."""
     dest = folder / "score"
-    shutil.rmtree(dest, ignore_errors=True)
+    remove(dest)
     checkout(origin, f"origin/{branch}", dest)
+    put_harness(dest, task["repo"], task["fix_sha"])
     if not put_hidden_tests(dest, task["base_commit"], task["test_patch"]):
         return None
     return run_tests(dest, suite, test_files(task["test_patch"]))  # the files the task's ground truth came from
 
 
+@contextlib.contextmanager
+def engine_lock(project):
+    """The engine's own run lock, work/<project>/run.lock, as `factory run` takes it: a factory run or loop on the
+    bench project is never reset under. Yields the open lock file. BenchBusy when another process holds it."""
+    folder = home() / "work" / project
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / "run.lock").open("w") as held:
+        if not proc.try_lock(held):
+            raise BenchBusy(f"a factory run for {project} is in progress ({folder / 'run.lock'}); not resetting it")
+        yield held
+
+
 def run_task(project, suite, task, folder):
-    """One task: reset, `factory run` with the offline gh, then the hidden tests on the PR branch. Its results row.
-    Once the job has run, an error still gives the row with the job's cost, as status error."""
+    """One task: reset, the engine's run with the offline gh, then the hidden tests on the PR branch. Its results
+    row. Once the job has run, an error still gives the row with the job's cost, as status error. Holds the engine's
+    run lock throughout, and starts the run script itself (as `factory run` does) so the lock covers the run too."""
     row = blank_row(task)
     set_aside(folder)
     folder.mkdir(parents=True, exist_ok=True)
-    reset_project(project, task, folder)
-    origin = bench_dir(project) / "origin.git"
-    started = time.monotonic()
-    subprocess.call([sys.executable, str(BIN / "factory"), "run", project], env=shim_env(folder, task, origin),
-                    stdin=subprocess.DEVNULL)
-    row["wall_min"] = round((time.monotonic() - started) / 60, 1)
-    try:
-        keep_branches(origin, folder / "branch.bundle", ["--glob=refs/bench/*"])  # paid-for work is kept
-        move_job_state(project, folder)
-    except (BenchError, OSError) as e:
-        failed = e
-    else:
-        failed = None
+    with engine_lock(project) as held:
+        reset_project(project, task, folder)
+        origin = bench_dir(project) / "origin.git"
+        started = time.monotonic()
+        env = {**shim_env(folder, task, origin), "FACTORY_HOME": str(home()), "FACTORY_PROJECT": project}
+        # Windows: msvcrt locks are not inherited; this process holds the lock until the run ends
+        code = subprocess.call(RUN, env=env, stdin=subprocess.DEVNULL, pass_fds=() if proc.WINDOWS else (held.fileno(),))
+        row["wall_min"] = round((time.monotonic() - started) / 60, 1)
+        try:
+            keep_branches(origin, folder / "branch.bundle", ["refs/heads/main"])  # paid-for work is kept
+            move_job_state(project, folder)
+        except (BenchError, OSError) as e:
+            failed = e
+        else:
+            failed = None
     jobs = folder / "jobs" if (folder / "jobs").exists() else home() / "work" / project / "jobs"
     events = read_rows(jobs / "events.jsonl")
     usage = [r for f in sorted(jobs.glob("*/usage.jsonl")) for r in read_rows(f)]
@@ -480,6 +536,9 @@ def run_task(project, suite, task, folder):
                cost_usd=round(sum(r.get("cost_usd") or 0 for r in usage), 2),
                cost_status="estimated" if any(r.get("estimated") for r in usage) else "reported",
                models=sorted({r["model"] for r in usage if r.get("model")}))
+    if code and not stages(events):  # the engine stopped before any job (config, isolation, checkout): not scored
+        row.update(status="error", reason=f"environment: factory run exited {code}")
+        return row
     try:
         if failed:
             raise failed
@@ -532,7 +591,7 @@ def spent_today(project):
 def daily_cap(project):
     try:
         return float(json.loads(config_path(project).read_text(encoding="utf-8")).get("daily_budget_usd", 100))
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, AttributeError):
         return 0.0  # fails closed: without a readable budget no task starts
 
 
@@ -596,6 +655,8 @@ def run_suite(project, name, only=None, smoke=False, draft=False, resume=None, o
             break
         try:
             row = run_task(project, meta, task, run_dir / task["instance_id"])
+        except BenchBusy:
+            raise  # no row: the task did not start, and --resume runs it later
         except (BenchError, OSError) as e:
             row = {**blank_row(task), "reason": f"setup: {e}"}
         with (run_dir / "results.jsonl").open("a", encoding="utf-8", newline="\n") as f:

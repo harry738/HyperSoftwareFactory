@@ -61,7 +61,7 @@ Run by the operator, once per suite. It reads the source repo and never writes t
 
 ### `factory bench setup <project> <suite>`
 
-Creates the bench project once: a bare `bench/origin.git` cloned from the mirror, with a `refs/bench/<instance_id>` ref on each task's base commit so no base is ever garbage-collected, then `factory onboard <origin.git> --name <project>` with the offline `gh`. It sets `unattended_merge` to `false`, and lowers `job_budget_usd` to at most 15 and `daily_budget_usd` to at most 100. The operator puts the project's `checks.sh` (and `setup.sh`, if needed) in `projects/<project>/` first, as for any project.
+Creates the bench project once: a `refs/bench/<instance_id>` ref in the mirror on each task's base commit so no base is ever garbage-collected, a bare `bench/origin.git` that holds only the first task's base (see Reset), then `factory onboard <origin.git> --name <project>` with the offline `gh`. It sets `unattended_merge` to `false`, and lowers `job_budget_usd` to at most 15 and `daily_budget_usd` to at most 100. The operator puts the project's `checks.sh` (and `setup.sh`, if needed) in `projects/<project>/` first, as for any project.
 
 ### `factory bench run <project> <suite> [--tasks id,…] [--smoke] [--resume <run-id>]`
 
@@ -69,10 +69,10 @@ Tasks run one at a time, because the bench project's run lock allows one run.
 
 For each task:
 
-1. **Reset.** In `bench/origin.git`, delete every ref except `refs/bench/*` and point `main` at `base_commit`. Move any leftover `work/<project>/jobs` into the task folder, prune worktrees, and reset the engine's clone to the new `origin/main`. Each task starts with an empty queue.
-2. **Factory run.** Start the normal `factory run <bench project>` with `FACTORY_GH` set to `bench_gh.py`, `GH_TOKEN` and the other GitHub tokens removed, and `BENCH_TASK` pointing at a brief file that holds only `instance_id` and `problem_statement`. Every stage is real: intake, spec, holdouts, build, the gate in Docker, review. The bench project's own `config.json` sets its budgets, and the central quota gate applies as usual.
+1. **Reset.** Under the engine's own run lock (`work/<project>/run.lock`; a factory run or loop holding it stops the bench run, no row, `--resume` later), bundle leftover branches and move any leftover `work/<project>/jobs` into the task folder. Then make `bench/origin.git` anew with `git init --bare` and a fetch of only `base_commit` from the mirror as `main`, and make the engine's clone anew with `git clone --no-local`. A fetch sends only objects reachable from the base, so no later commit, fix or hidden test is in the origin, the engine's clone, or the job clones and worktrees made from it. Each task starts with an empty queue.
+2. **Factory run.** Start the engine's run script for the bench project, as `factory run` does but under the lock bench already holds, with `FACTORY_GH` set to `bench_gh.py`, `GH_TOKEN` and the other GitHub tokens removed, and `BENCH_TASK` pointing at a brief file that holds only `instance_id` and `problem_statement`. Every stage is real: intake, spec, holdouts, build, the gate in Docker, review. The bench project's own `config.json` sets its budgets, and the central quota gate applies as usual.
 3. **Stop point.** The job ends at PR-ready (the shim recorded `pr create` and review approved), needs-human, rejected or failed. Merging is never attempted: the bench project has `unattended_merge` unset, so policy stops at PR-ready.
-4. **Score.** In a fresh container from the suite's scoring image, check out the job branch from the task's origin, apply `test_patch`, and run `FAIL_TO_PASS` then `PASS_TO_PASS`. If the patch does not apply (the job edited the same test lines), the task counts as unresolved with reason `test_patch_conflict`.
+4. **Score.** In a fresh container from the suite's scoring image (no network, user 10001, no capabilities, read-only root, CPU, memory and process caps), check out the job branch from the task's origin, put back the fix's own test-harness files (`conftest.py` anywhere, `pytest.ini`, `tox.ini`, `setup.cfg`, `pyproject.toml`, `sitecustomize.py`, `usercustomize.py`, `*.pth`; deleted where the fix has none), apply `test_patch`, and run `FAIL_TO_PASS` then `PASS_TO_PASS`. If the patch does not apply (the job edited the same test lines), the task counts as unresolved with reason `test_patch_conflict`.
 5. **Record.** Move the job folder into the task folder (`bench/runs/<run-id>/<instance_id>/jobs/`), then append one row to `bench/runs/<run-id>/results.jsonl` before starting the next task. A stopped run continues with `--resume <run-id>`, which skips tasks that already have a row.
 
 `--smoke` runs the suite's `smoke` list (three tasks in `suite.json`, chosen by the operator as the cheapest that validate).
@@ -129,6 +129,7 @@ The bench project has its own `config.json` budgets (`bench setup` lowers them t
 | Failure | Result |
 |---|---|
 | Mirror clone or origin setup fails | `status: error`, `reason: setup`, next task |
+| The engine's run exits non-zero before any job stage (config, isolation, checkout) | `status: error`, `reason: environment: factory run exited <code>` |
 | The bench project's `setup.sh` or the scoring image fails | `status: error`, `reason: environment` |
 | `bench_gh` unsupported call | `status: error`, the call in `reason` |
 | Daily cap reached | No row; the run stops starting tasks and prints the `--resume` command |

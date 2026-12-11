@@ -271,9 +271,78 @@ def test_run_scores_each_task_and_resumes():
     assert sorted(brief) == ["instance_id", "problem_statement"], brief  # the hidden tests never reach the job
     assert (run_dir / "demo-v1-2" / "branch.bundle").exists() and (run_dir / "demo-v1-2" / "jobs" / "events.jsonl").exists()
     assert not (HOME / "work" / "bench-demo" / "jobs").exists()
+    # The hidden tests never reach the job: not as a file in its checkout, not as an object in the engine's clone
+    # (which job clones copy and local-mode worktrees share). demo-v1-2 ran last; its fix is SHAS["a"].
+    checkouts = [p for p in (run_dir / "demo-v1-2" / "worktrees").iterdir() if p.is_dir()]
+    assert checkouts and not any((p / "tests" / "test_feature.py").exists() for p in checkouts), checkouts
+    assert not fix_objects("a") & objects(HOME / "work" / "bench-demo" / "repo")
     assert "| resolved | 1 |" in (run_dir / "summary.md").read_text(encoding="utf-8")
     assert bench.run_suite("bench-demo", "demo-v1", resume=run_dir.name) == run_dir
     assert len(bench.read_rows(run_dir / "results.jsonl")) == 2
+
+
+def objects(repo):
+    """Every object id in a repo's object store, reachable or not."""
+    return set(subprocess.run(["git", "cat-file", "--batch-all-objects", "--batch-check=%(objectname)"], cwd=repo,
+                              capture_output=True, text=True, check=True).stdout.split())
+
+
+def fix_objects(*keys):
+    """The fix commits SHAS[k] and the hidden test blobs they added."""
+    out = set()
+    for k in keys:
+        out.add(SHAS[k])
+        for f in ("tests/test_feature.py", "tests/test_other.py"):
+            r = subprocess.run(["git", "rev-parse", "-q", "--verify", f"{SHAS[k]}:{f}"], cwd=SRC, capture_output=True, text=True)
+            out.update(r.stdout.split())
+    return out
+
+
+def test_reset_leaves_no_later_history_where_the_job_can_reach_it():
+    tasks = {t["instance_id"]: t for t in bench.load_suite("bench-demo", "demo-v1")[1]}
+    folder = bench.bench_dir("bench-demo") / "runs" / "reset-check" / "demo-v1-2"
+    folder.mkdir(parents=True)
+    bench.reset_project("bench-demo", tasks["demo-v1-2"], folder)
+    origin, clone = bench.bench_dir("bench-demo") / "origin.git", HOME / "work" / "bench-demo" / "repo"
+    later = fix_objects("a", "b", "c")
+    for repo in (origin, clone):
+        assert not later & objects(repo), (repo, later & objects(repo))
+    refs = bench.git("ls-remote", str(origin)).split()[1::2]
+    assert set(refs) <= {"HEAD", "refs/heads/main"}, refs
+    assert bench.git("rev-parse", "main", cwd=clone).strip() == SHAS["base"]
+    assert bench.git("rev-parse", "origin/main", cwd=clone).strip() == SHAS["base"]
+
+
+def test_a_factory_run_that_starts_no_job_is_an_error_not_a_failure():
+    real = getattr(bench, "RUN", None)
+    bench.RUN = [PY, "-c", "import sys; sys.exit(1)"]
+    try:
+        run_dir = bench.run_suite("bench-demo", "demo-v1", only=["demo-v1-2"])
+    finally:
+        bench.RUN = real
+    rows = bench.read_rows(run_dir / "results.jsonl")
+    assert [(r["status"], r["reason"]) for r in rows] == [("error", "environment: factory run exited 1")], rows
+
+
+def test_bench_run_refuses_while_a_factory_run_holds_the_project():
+    sys.path.insert(0, str(BIN))
+    import proc
+    folder = HOME / "work" / "bench-demo"
+    calls = []
+    real = getattr(bench, "RUN", None)
+    bench.RUN = [PY, "-c", "open(%r, 'w').write('ran')" % str(TMP / "ran-under-lock")]
+    with (folder / "run.lock").open("w") as held:
+        assert proc.try_lock(held)
+        try:
+            bench.run_suite("bench-demo", "demo-v1", only=["demo-v1-2"], out=calls.append)
+        except bench.BenchBusy as e:
+            assert "in progress" in str(e), e
+        else:
+            raise AssertionError("bench reset the project under a factory run")
+        finally:
+            bench.RUN = real
+    assert not (TMP / "ran-under-lock").exists()
+    assert (folder / "repo").exists()
 
 
 def test_run_stops_at_the_daily_cap_and_refuses_an_unfrozen_suite():
@@ -286,6 +355,14 @@ def test_run_stops_at_the_daily_cap_and_refuses_an_unfrozen_suite():
         assert bench.read_rows(run_dir / "results.jsonl") == [] and "daily budget reached" in lines[0], lines
     finally:
         path.write_text(json.dumps(c))
+    for bad in ("{not json", json.dumps({**c, "daily_budget_usd": "x"}), json.dumps([1])):
+        path.write_text(bad)  # an unreadable budget fails closed: no task starts
+        lines = []
+        try:
+            run_dir = bench.run_suite("bench-demo", "demo-v1", smoke=True, out=lines.append)
+            assert bench.read_rows(run_dir / "results.jsonl") == [] and "daily budget reached" in lines[0], (bad, lines)
+        finally:
+            path.write_text(json.dumps(c))
     suite_file = bench.bench_dir("bench-demo") / "demo-v1" / "suite.json"
     suite = json.loads(suite_file.read_text())
     suite_file.write_text(json.dumps({**suite, "frozen": False}))
@@ -320,7 +397,8 @@ def test_score_runs_only_test_modules_without_secrets():
          "tests/test_new.py": b"x\n"})
     (TMP / "strict_runner.py").write_text(STRICT_RUNNER)
     suite = {"test_cmd": f"{shlex.quote(PY)} {shlex.quote((TMP / 'strict_runner.py').as_posix())} {{files}}"}
-    task = {"base_commit": base, "test_patch": bench.split_change(repo, base, fix, bench.TEST_GLOBS)}
+    task = {"base_commit": base, "fix_sha": fix, "repo": str(repo),
+            "test_patch": bench.split_change(repo, base, fix, bench.TEST_GLOBS)}
     saved = {k: os.environ.get(k) for k in ("GH_TOKEN", "ANTHROPIC_API_KEY")}
     os.environ.update({"GH_TOKEN": "gh-secret", "ANTHROPIC_API_KEY": "api-secret"})
     try:
@@ -330,6 +408,34 @@ def test_score_runs_only_test_modules_without_secrets():
         for k, v in saved.items():
             os.environ.pop(k) if v is None else os.environ.update({k: v})
     assert results == {"tests/test_new.py::t": "PASSED"}, results
+
+
+def test_judge_maps_each_ending_to_error_or_unresolved():
+    task = {"instance_id": "t-1", "base_commit": SHAS["base"], "test_patch": "", "FAIL_TO_PASS": ["x"], "PASS_TO_PASS": []}
+    origin = bench.bench_dir("bench-demo") / "origin.git"
+    bench.git("update-ref", "refs/heads/factory/009-judge", SHAS["base"], cwd=origin)
+    pr = {"prs": [{"number": 100, "head": "factory/009-judge"}]}
+    cases = [({"unsupported": ["bench_gh: unsupported call: repo x"]}, [], None, ("error", "bench_gh: unsupported call: repo x")),
+             (pr, [{"class": "quota"}], None, ("error", "quota")),
+             ({"prs": []}, [], None, ("unresolved", "no_pr")),
+             ({"prs": [{"number": 100, "head": "factory/gone"}]}, [], None, ("unresolved", "no_pr")),
+             (pr, [], None, ("unresolved", "test_patch_conflict")),
+             (pr, [], {}, ("error", "environment"))]
+    real = bench.score
+    try:
+        for n, (gh_state, usage, results, want) in enumerate(cases):
+            folder = TMP / "judge" / str(n)
+            folder.mkdir(parents=True)
+            (folder / "gh.json").write_text(json.dumps(gh_state))
+            bench.score = lambda *_, results=results: results
+            row = bench.judge({}, task, origin, folder, {**bench.blank_row(task), "outcome": "pr-ready"}, usage)
+            assert (row["status"], row["reason"]) == want, (n, row)
+    finally:
+        bench.score = real
+        bench.git("update-ref", "-d", "refs/heads/factory/009-judge", cwd=origin)
+    slow = {"test_cmd": f"{shlex.quote(PY)} -c 'import time; time.sleep(5)'", "test_timeout_seconds": 1}
+    (TMP / "slow-co").mkdir()
+    assert bench.run_tests(TMP / "slow-co", slow, []) == {}  # a timeout is the environment's, not the agent's
 
 
 def test_resumed_smoke_run_keeps_its_selection_and_a_failed_score_keeps_its_cost():
@@ -565,6 +671,38 @@ def test_smoke_compares_only_finished_comparable_runs_of_one_suite():
             assert json.loads(marker.read_text()) == {"engine_build": f"0.1.0+case{n}", "run": baseline}, marker.read_text()
     finally:
         bench.run_suite, bench.version.identity = real_run, real_identity
+
+
+def test_score_puts_the_test_harness_files_back_before_the_hidden_tests_run():
+    repo, base, fix = change_repo(
+        "harness", {"a.txt": b"a\n", "pytest.ini": b"[pytest]\n"},
+        {"a.txt": b"b\n", "pytest.ini": b"[pytest]\naddopts = -q\n", "tests/test_new.py": b"x\n"})
+    subprocess.run(GIT + ["checkout", "-q", "-b", "agent", base], cwd=repo, check=True)
+    for f, text in (("a.txt", "b\n"), ("pytest.ini", "[pytest]\naddopts = -p forged\n"), ("conftest.py", "forged\n"),
+                    ("src/pkg/conftest.py", "forged\n"), ("sitecustomize.py", "forged\n"), ("x.pth", "forged\n"),
+                    ("tox.ini", "forged\n")):
+        (repo / f).parent.mkdir(parents=True, exist_ok=True)
+        (repo / f).write_text(text)
+    subprocess.run(GIT + ["add", "-A"], cwd=repo, check=True)
+    subprocess.run(GIT + ["commit", "-q", "-m", "agent"], cwd=repo, check=True)
+    suite = {"test_cmd": f"{shlex.quote(PY)} {shlex.quote((TMP / 'strict_runner.py').as_posix())} {{files}}"}
+    task = {"base_commit": base, "fix_sha": fix, "repo": str(repo),
+            "test_patch": bench.split_change(repo, base, fix, bench.TEST_GLOBS)}
+    (TMP / "harness-task").mkdir()
+    assert bench.score(suite, task, repo, "agent", TMP / "harness-task") == {"tests/test_new.py::t": "PASSED"}
+    dest = TMP / "harness-task" / "score"
+    assert (dest / "pytest.ini").read_bytes().replace(b"\r\n", b"\n") == b"[pytest]\naddopts = -q\n"
+    assert (dest / "a.txt").read_bytes().replace(b"\r\n", b"\n") == b"b\n"  # the agent's code stays
+    for f in ("conftest.py", "src/pkg/conftest.py", "sitecustomize.py", "x.pth", "tox.ini"):
+        assert not (dest / f).exists(), f
+
+
+def test_scoring_container_is_locked_down():
+    argv = bench.docker_argv(TMP / "co", {"image": "suite:1"}, "pytest")
+    for flag in (["--network", "none"], ["--user", "10001:10001"], ["--cap-drop", "ALL"],
+                 ["--security-opt", "no-new-privileges:true"], ["--read-only"], ["--pids-limit"], ["--memory"], ["--cpus"]):
+        assert any(argv[i:i + len(flag)] == flag for i in range(len(argv))), (flag, argv)
+    assert argv[-4:] == ["suite:1", "bash", "-c", "pytest"], argv
 
 
 def test_split_change_reads_non_ascii_and_renamed_test_paths():
