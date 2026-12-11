@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import importlib.util
 import json
+import os
 import pathlib
 import shutil
 import sys
@@ -117,6 +118,15 @@ def test_the_dashboard_badge_turns_red_after_a_cached_pass():
         f.write(b"x")
     problem, _ = fd.bundle_check(bundle)
     assert problem and "holdouts" in problem and "changed" in problem, problem
+    # Same length, mtime put back: the stat does not change, the re-hash still catches it.
+    folder2, _ = job("dash2")
+    assert fd.bundle_check(folder2 / evidence.BUNDLE)[0] is None
+    log2 = folder2 / "holdouts" / "round-1-holdouts.log"
+    st, data = log2.stat(), log2.read_bytes()
+    log2.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+    os.utime(log2, ns=(st.st_atime_ns, st.st_mtime_ns))
+    problem, _ = fd.bundle_check(folder2 / evidence.BUNDLE)
+    assert problem and "changed" in problem, problem
     (folder / "holdouts" / "round-1-holdouts.log").unlink()
     problem, _ = fd.bundle_check(bundle)
     assert problem and "missing" in problem, problem
