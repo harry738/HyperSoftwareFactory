@@ -1,0 +1,181 @@
+# Replay benchmark (`factory bench`) — design
+
+**Status:** proposed, 2026-12-11. The operator chose the direction (scorecard first, then speed; replay tasks from a private project's history; the real pipeline with an offline `gh`) and left the remaining choices to this design.
+**Build plan:** `RM-099` (replay evaluations), pulled forward from Phase 5 as its first slices. It feeds `RM-068` (Kaizen) and the speed work that follows.
+**Scope:** a fixed, repeatable set of coding tasks that the factory runs end to end, offline, with a score per run. The score says whether an engine change made the factory better, worse or no different. Nothing in the job pipeline changes.
+
+## Why
+
+HSF claims speed and security. Today nothing measures either on a fixed workload. `factory kaizen` and `grade` report on live jobs, but live issues differ every time, so a better week cannot be told apart from easier issues. Without a fixed workload, an engine change that slows the gate or lowers the pass rate goes unnoticed, and "best in class" is a claim with no number behind it.
+
+The industry method is replay: take real changes that were already merged with tests, reset the code to before the change, give the agent the original request, and check the result with the change's own tests, which the agent never sees. SWE-bench uses it. This design applies it to the factory as a whole, not just the model.
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| suite | A frozen set of tasks with a version, e.g. `pilot-v1`. Scores are compared only within one suite version |
+| task | One replayed change: a base commit, a brief and a hidden test patch |
+| hidden tests | The tests the original change added or changed. Only the scorer applies them |
+| resolved | The job reached PR-ready **and** every `FAIL_TO_PASS` and `PASS_TO_PASS` test passed on its branch |
+| bench project | A factory project (`$FACTORY_HOME/projects/<bench project>/`) whose origin is a local bare clone, never GitHub |
+
+## What lives where
+
+| Piece | Where | Purpose |
+|---|---|---|
+| `factory/bin/bench.py` | public repo | `import`, `run`, `compare`. Generic: knows nothing about any one project |
+| `factory/bin/bench_gh.py` | public repo | Offline `gh` stand-in for bench runs |
+| `factory/test_bench.py` | public repo | Tests with the existing claude stand-in, a tiny local git repo, no network |
+| Suite, mirror, results | `$FACTORY_HOME/projects/<bench project>/bench/` | Private. The source project's name, code and scores never enter the public repo |
+
+## Task format
+
+One JSON object per line in `bench/<suite>/tasks.jsonl`. Field names are SWE-bench's, so public SWE-bench tasks load later without conversion:
+
+| Field | Meaning |
+|---|---|
+| `instance_id` | `<suite>-<n>` |
+| `repo` | Path of the local mirror (or, for public tasks later, `owner/name`) |
+| `base_commit` | The parent of the original change |
+| `problem_statement` | The brief the factory receives as the issue body |
+| `test_patch` | Unified diff of the original change's test files |
+| `FAIL_TO_PASS` | Test IDs that fail at `base_commit` with `test_patch` and pass at the fix |
+| `PASS_TO_PASS` | Test IDs that pass at both |
+| `source_pr`, `fix_sha` | HSF extras, for the record. The factory never sees them |
+
+`bench/<suite>/suite.json` holds the suite version, the scoring image digest, the test command and `frozen: true|false`. A frozen suite is never edited. A change means a new suite version.
+
+## Commands
+
+### `factory bench import <project> --from <owner/repo> --suite <name>`
+
+Run by the operator, once per suite. It reads the source repo and never writes to it.
+
+1. `git clone --mirror` the source once into `bench/mirror.git`. Later imports `fetch` into it.
+2. List merged PRs with `gh pr list --state merged` (read-only). Keep those whose diff touches both test files and non-test files.
+3. Brief: the linked issue's title and body if the PR closes one, otherwise the PR title and body. Fenced code blocks and diff hunks are removed from the brief, so the answer is not handed over.
+4. Split the PR's diff into the source change and `test_patch` (test paths come from the suite's test globs, default `tests/**`, `**/test_*.py`).
+5. **Validate in the scoring image.** At `base_commit` with `test_patch` applied, run the test files the patch touches: the failing IDs become `FAIL_TO_PASS`, and a task with none is dropped. At `fix_sha`, every `FAIL_TO_PASS` must pass, and the IDs that pass at both become `PASS_TO_PASS`. A task whose tests error at either commit (missing service, broken setup) is dropped.
+6. Write `tasks.jsonl` (default cap 20, newest first) and `dropped.jsonl` with one reason per dropped PR. `frozen` starts `false`. The operator reads the briefs and sets `frozen: true`. `run` refuses an unfrozen suite unless `--draft` is given, and a draft run's results are marked as a draft and never compared.
+
+### `factory bench run <project> <suite> [--tasks id,…] [--smoke] [--resume <run-id>]`
+
+Tasks run one at a time, because the bench project's run lock allows one run.
+
+For each task:
+
+1. **Fresh origin.** Clone `bench/mirror.git` as a bare repo into `bench/runs/<run-id>/<instance_id>/origin.git` and point `main` at `base_commit`. The bench project's origin is that path. Any old job state for the bench project is archived under the run folder, so each task starts with an empty queue.
+2. **Factory run.** Start the normal `factory run <bench project>` with `FACTORY_GH` set to `bench_gh.py` and `BENCH_TASK` set to the task file. Every stage is real: intake, spec, holdouts, build, the gate in Docker, review. The bench project's own `config.json` sets its budgets, and the central quota gate applies as usual.
+3. **Stop point.** The job ends at PR-ready (the shim recorded `pr create` and review approved), needs-human, rejected or failed. Merging is never attempted: the bench project has `unattended_merge` unset, so policy stops at PR-ready.
+4. **Score.** In a fresh container from the suite's scoring image, check out the job branch from the task's origin, apply `test_patch`, and run `FAIL_TO_PASS` then `PASS_TO_PASS`. If the patch does not apply (the job edited the same test lines), the task counts as unresolved with reason `test_patch_conflict`.
+5. **Record.** Append one row to `bench/runs/<run-id>/results.jsonl` before starting the next task. A stopped run continues with `--resume <run-id>`, which skips tasks that already have a row.
+
+`--smoke` runs the suite's `smoke` list (three tasks in `suite.json`, chosen by the operator as the cheapest that validate).
+
+### `factory bench compare <project> <run-a> <run-b>`
+
+Prints both summaries side by side with the change, and a verdict line: `better`, `worse` or `no clear change`. It calls a run `worse` when, on the tasks both runs scored:
+
+- the resolve count drops by 2 or more tasks (by 1 or more on the smoke set), or
+- median wall minutes per task, or cost per resolved task, rises by 25% or more.
+
+`better` needs the same margins the other way. Anything smaller is `no clear change`, because model runs vary and a suite of 20 cannot show small changes. Runs from different suite versions are refused.
+
+## The offline `gh` (`bench_gh.py`)
+
+The engine calls `gh` through `FACTORY_GH` already (the test suite relies on it). The shim reads `BENCH_TASK` and keeps its state in `bench/runs/<run-id>/<instance_id>/gh.json`.
+
+- **Reads** answer from the task: one open issue labelled `factory`, numbered 1, with `problem_statement` as its body; PR views and lists from the state file; no CI checks (the gate is the check).
+- **Writes** (`pr create`, `pr edit`, `issue edit`, labels, comments) are recorded in the state file and succeed.
+- **Anything else exits non-zero** with `bench_gh: unsupported call: <args>` on stderr. The task's row gets `status: error` and that line, so a new engine call shows up as a loud error, never a silent pass.
+- It holds no token and makes no network call. `GH_TOKEN` is unset for bench runs.
+
+## Results
+
+Each row of `results.jsonl`:
+
+`instance_id, status (resolved|unresolved|error), outcome (pr-ready|needs-human|rejected|failed), reason, wall_min, stage_min {intake,spec,holdouts,build,gate,review}, gate_min, rounds, cost_usd, cost_status, f2p {passed,total}, p2p {passed,total}, engine_build, models`
+
+`engine_build` is the RM-108 build identity, e.g. `0.3.0+abc1234`. The values come from the job's existing `usage.jsonl` and `events.jsonl`. Nothing new is measured inside the engine.
+
+`bench/runs/<run-id>/summary.md` header: suite version, engine build, start and end, models seen. Then:
+
+| Metric | Definition |
+|---|---|
+| Resolve rate | resolved ÷ (tasks − errors) |
+| Errors | count, listed with reasons. Never folded into the rate |
+| Median / p90 wall minutes per task | over scored tasks |
+| Median gate minutes, mean rounds | over scored tasks |
+| Cost per resolved task | total `cost_usd` ÷ resolved |
+| Escalation rate | needs-human ÷ scored tasks |
+
+The dashboard and `factory kaizen` do not read bench results in this design. `summary.md` is the scorecard.
+
+## Smoke runs after an engine change
+
+`factory loop` already re-execs itself when the engine changes (PR #340). With `bench.smoke_after_engine_change: true` in the bench project's `config.json` (default off), the loop runs `factory bench run <bench project> <suite> --smoke` once after it restarts on a new build identity and before it starts live work. It then writes one line to the loop log: the verdict from `compare` against the last smoke run on the previous build. It does not stop the loop. Controls only tighten, and stopping live work on a noisy three-task signal would be a new control that the operator has not asked for.
+
+## Budget
+
+The bench project has its own `config.json` budgets (defaults in the example config: `$100` a day, `$15` a job). They use the existing caps, so a bench run can never spend the live project's daily budget. When a cap stops a task, the row gets `status: error` with reason `budget`, and the run stops starting further tasks. The quota gate (RM-101) applies as for any project, so a heavy bench day pauses work instead of exhausting the subscription. Expected cost: smoke about $5–15, full suite about $45–150.
+
+## Error handling
+
+| Failure | Result |
+|---|---|
+| Mirror clone or origin setup fails | `status: error`, `reason: setup`, next task |
+| The bench project's `setup.sh` or the scoring image fails | `status: error`, `reason: environment` |
+| `bench_gh` unsupported call | `status: error`, the call in `reason` |
+| Budget or quota stop | `status: error`, `reason: budget` or `quota`. No further tasks |
+| Job ends needs-human, rejected or failed | Scored anyway, `unresolved` unless it reached PR-ready and passed |
+| `test_patch` does not apply | `unresolved`, `reason: test_patch_conflict` |
+| Run interrupted | Rows already written stand. `--resume` continues |
+
+Errors are counted apart from the resolve rate, because they measure the bench setup, not the factory. A run with more than a quarter of its tasks as errors prints `results not comparable` and `compare` refuses it.
+
+## Security and privacy
+
+- The source repo is read only by `import`, with the operator's existing `gh` login. Bench runs have no token and no network for `gh`. The only git remote is a local bare repo.
+- Hidden tests never enter the job's checkout, prompt or job folder. The scorer applies them in its own container after the job ends. The factory's own holdouts (RM-070) run as normal and are a different thing.
+- The bench project's suite, mirror and results stay in `$FACTORY_HOME`. Public code, tests, docs and issues use only generic names.
+- Job containers get the same isolation as live jobs (RM-005, RM-087). The bench changes no container setting.
+
+## Testing
+
+`factory/test_bench.py`, with a tiny local git repo as the source and the existing claude stand-in (`FACTORY_CLAUDE`):
+
+1. `import` keeps a change whose test fails before and passes after, and drops one whose test passes before (reason recorded).
+2. `import` removes fenced code from a brief.
+3. `bench_gh` answers an issue read from the task, records `pr create`, and exits non-zero on an unknown call with the call on stderr.
+4. `run` with a stand-in builder that writes the fix gives `resolved`; one that writes nothing gives `unresolved`; the hidden test file is absent from the job checkout.
+5. `run --resume` skips tasks that have rows.
+6. `compare` says `worse` for a two-task drop, `no clear change` for one, and refuses mixed suite versions.
+
+Validation and scoring run tests through a `BENCH_SCORE_CMD` setting, so the tests run them locally without Docker. Docker scoring gets one test that is skipped when Docker is absent, as the gate's docker tests do.
+
+## Slices
+
+Each slice is one PR to `main`, about 150 lines with its test. All touch `factory/bin`, so all are `human-merge`.
+
+| # | Slice | Blocked by |
+|---|---|---|
+| 1 | Task format, `suite.json`, `import` with validation and brief cleaning | — |
+| 2 | `bench_gh.py` offline stand-in | — |
+| 3 | `run`: fresh origin, factory run, scoring, `results.jsonl`, `--resume` | 1, 2 |
+| 4 | `summary.md` and `compare` | 3 |
+| 5 | Smoke after an engine change in `factory loop` | 4 |
+
+Operator steps, outside the slices: create the bench project in `$FACTORY_HOME`, run `import` against the private source project, read the briefs, choose the smoke three, set `frozen: true`, and run the first full baseline.
+
+## Out of scope
+
+- Public SWE-bench tasks. The format is ready for them. Loading them needs per-repo environments: a later design.
+- Running against a private GitHub mirror with real issues, PRs and CI. Add it as an option only if CI time turns out to matter.
+- Dashboard or Kaizen views of bench results.
+- Repeating each task several times to measure variance. Add `--repeat` when single runs prove too noisy to act on.
+- Hand-written scenario tasks for the Phase 1 live-proof runs.
+
+## What comes next
+
+The first full baseline names the slowest and least reliable stage. The speed work (the operator's second priority) is designed from those numbers in a separate spec. Each speed change must show `better` or `no clear change` with a lower time on the suite before it is called done.
