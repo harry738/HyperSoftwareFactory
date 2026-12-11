@@ -22,6 +22,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import archive  # factory/bin/archive.py: SECRET_ENV, the secrets a scoring run must not see
 import proc  # factory/bin/proc.py: proc.bash() is Git Bash on Windows, where "bash" on PATH can be WSL
 import version  # factory/bin/version.py: the build identity (RM-108)
 
@@ -36,6 +37,8 @@ USAGE = ("usage: factory bench import <project> --from <owner/repo> --suite <nam
          "       factory bench setup <project> <suite>\n"
          "       factory bench run <project> <suite> [--tasks id,...] [--smoke] [--draft] [--resume <run-id>]")
 TOKENS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN")
+# What a job leaves under work/<project>/ besides jobs/: docker mode's clones and the stage folders, by job id.
+JOB_STATE = ("worktrees", "runs", "sessions", "holdout-sessions", "caches/jobs")
 
 
 class BenchError(Exception):
@@ -141,7 +144,8 @@ def parse_results(output):
 
 
 def run_tests(checkout, suite, files):
-    """The suite's test command on `files` in `checkout`, in the suite's image when it names one. {} on a timeout."""
+    """The suite's test command on `files` in `checkout`, in the suite's image when it names one. {} on a timeout.
+    The code under test may be agent-written, so the run never sees the operator's tokens."""
     cmd = (suite.get("test_cmd") or DEFAULT_CMD).replace("{files}", shlex.join(files))
     argv = [proc.bash(), "-c", cmd]
     if suite.get("image"):
@@ -149,6 +153,7 @@ def run_tests(checkout, suite, files):
                 suite["image"], "bash", "-c", cmd]
     try:
         r = subprocess.run(argv, cwd=checkout, capture_output=True, encoding="utf-8", errors="replace",
+                           env={k: v for k, v in os.environ.items() if k not in archive.SECRET_ENV},
                            timeout=suite.get("test_timeout_seconds", 1800))
     except subprocess.TimeoutExpired:
         return {}
@@ -318,6 +323,7 @@ def setup_project(project, name):
     for t in tasks:  # keeps every base commit reachable after the branch refs are deleted
         git("update-ref", f"refs/bench/{t['instance_id']}", t["base_commit"], cwd=origin)
     reset_refs(origin, tasks[0]["base_commit"])
+    (root / "setup" / "gh.json").unlink(missing_ok=True)  # the offline gh starts from the task, not a rerun's state
     if subprocess.call([sys.executable, str(BIN / "factory"), "onboard", origin.as_posix(), "--name", project],
                        env=shim_env(root / "setup", tasks[0], origin), stdin=subprocess.DEVNULL):
         raise BenchError("factory onboard failed; see its output above")
@@ -328,24 +334,59 @@ def setup_project(project, name):
     config_path(project).write_text(json.dumps(conf, indent=2) + "\n", encoding="utf-8")
 
 
-def reset_project(project, task, folder):
-    """origin.git's main at the task's base, no job folders, and the engine's clone on the new main."""
+def keep_branches(repo, bundle, exclude):
+    """Every branch of `repo` but main, past `exclude` (rev-list args), in `bundle`; nothing when there is none."""
+    heads = [h for h in git("for-each-ref", "--format=%(refname)", "refs/heads/", cwd=repo).split()
+             if h != "refs/heads/main"]
+    if not heads:
+        return
+    Path(bundle).parent.mkdir(parents=True, exist_ok=True)
+    r = subprocess.run(["git", "bundle", "create", str(bundle), *heads, "--not", *exclude], cwd=repo,
+                       capture_output=True, encoding="utf-8", errors="replace")
+    if r.returncode and "empty bundle" not in r.stderr:
+        raise BenchError(f"git bundle: {r.stderr.strip()[:300]}")
+
+
+def move_job_state(project, dest):
+    """work/<project>/jobs and the job folders in JOB_STATE moved into `dest`, so the next job starts clean."""
     work = home() / "work" / project
-    reset_refs(bench_dir(project) / "origin.git", task["base_commit"])
-    if (work / "jobs").exists():  # left by an interrupted task: kept with this one
-        shutil.move(str(work / "jobs"), str(folder / "stale-jobs"))
-    repo = work / "repo"
+    for name in ("jobs", *JOB_STATE):
+        if (work / name).exists():
+            Path(dest).mkdir(parents=True, exist_ok=True)
+            shutil.move(str(work / name), str(Path(dest) / name.replace("/", "-")))
+
+
+def reset_project(project, task, folder):
+    """origin.git's main at the task's base, no job folders, and the engine's clone on the new main. What an
+    interrupted or failed task left (unbundled branches, job folders) is kept in <folder>/stale/."""
+    work, origin = home() / "work" / project, bench_dir(project) / "origin.git"
+    repo, stale = work / "repo", folder / "stale"
+    keep_branches(origin, stale / "origin.bundle", ["--glob=refs/bench/*"])
+    keep_branches(repo, stale / "clone.bundle", ["--remotes"])
+    reset_refs(origin, task["base_commit"])
     for line in git("worktree", "list", "--porcelain", cwd=repo).splitlines()[1:]:
-        if line.startswith("worktree "):  # the last task's job worktrees; its PR branch is in its branch.bundle
-            git("worktree", "remove", "--force", line[len("worktree "):], cwd=repo)
+        path = line[len("worktree "):]
+        if line.startswith("worktree ") and Path(path).exists():  # local mode's job worktrees; branches are bundled
+            git_ok("worktree", "remove", "--force", path, cwd=repo)  # one git refuses is moved aside below
+    move_job_state(project, stale)
     git("worktree", "prune", cwd=repo)
     git("fetch", "-q", "--prune", "origin", cwd=repo)
     git("checkout", "-q", "-B", "main", "origin/main", cwd=repo)
     git("reset", "-q", "--hard", "origin/main", cwd=repo)
     git("clean", "-qfdx", cwd=repo)
     for branch in git("for-each-ref", "--format=%(refname:short)", "refs/heads/", cwd=repo).split():
-        if branch != "main":  # the last task's job branch; its work is in that task's branch.bundle
+        if branch != "main":  # the last task's job branch; its work is in a bundle
             git("branch", "-q", "-D", branch, cwd=repo)
+
+
+def set_aside(folder):
+    """A rerun's task folder emptied into attempt-N/, so the offline gh and the row start fresh."""
+    old = [p for p in folder.iterdir() if not p.name.startswith("attempt-")] if folder.exists() else []
+    if old:
+        dest = folder / f"attempt-{len(list(folder.glob('attempt-*'))) + 1}"
+        dest.mkdir()
+        for p in old:
+            shutil.move(str(p), str(dest / p.name))
 
 
 def stages(events):
@@ -384,12 +425,14 @@ def score(suite, task, origin, branch, folder):
     checkout(origin, f"origin/{branch}", dest)
     if not put_hidden_tests(dest, task["base_commit"], task["test_patch"]):
         return None
-    return run_tests(dest, suite, patch_files(task["test_patch"]))
+    return run_tests(dest, suite, test_files(task["test_patch"]))  # the files the task's ground truth came from
 
 
 def run_task(project, suite, task, folder):
-    """One task: reset, `factory run` with the offline gh, then the hidden tests on the PR branch. Its results row."""
+    """One task: reset, `factory run` with the offline gh, then the hidden tests on the PR branch. Its results row.
+    Once the job has run, an error still gives the row with the job's cost, as status error."""
     row = blank_row(task)
+    set_aside(folder)
     folder.mkdir(parents=True, exist_ok=True)
     reset_project(project, task, folder)
     origin = bench_dir(project) / "origin.git"
@@ -397,17 +440,33 @@ def run_task(project, suite, task, folder):
     subprocess.call([sys.executable, str(BIN / "factory"), "run", project], env=shim_env(folder, task, origin),
                     stdin=subprocess.DEVNULL)
     row["wall_min"] = round((time.monotonic() - started) / 60, 1)
-    jobs = home() / "work" / project / "jobs"
-    if jobs.exists():
-        shutil.move(str(jobs), str(folder / "jobs"))
-    events = read_rows(folder / "jobs" / "events.jsonl")
-    usage = [r for f in sorted((folder / "jobs").glob("*/usage.jsonl")) for r in read_rows(f)]
+    try:
+        keep_branches(origin, folder / "branch.bundle", ["--glob=refs/bench/*"])  # paid-for work is kept
+        move_job_state(project, folder)
+    except (BenchError, OSError) as e:
+        failed = e
+    else:
+        failed = None
+    jobs = folder / "jobs" if (folder / "jobs").exists() else home() / "work" / project / "jobs"
+    events = read_rows(jobs / "events.jsonl")
+    usage = [r for f in sorted(jobs.glob("*/usage.jsonl")) for r in read_rows(f)]
     minutes = stage_minutes(events)
     row.update(outcome=outcome(events), stage_min=minutes, gate_min=minutes.get("gate", 0),
                rounds=max([e.get("round") or 0 for e in stages(events)] or [0]),
                cost_usd=round(sum(r.get("cost_usd") or 0 for r in usage), 2),
                cost_status="estimated" if any(r.get("estimated") for r in usage) else "reported",
                models=sorted({r["model"] for r in usage if r.get("model")}))
+    try:
+        if failed:
+            raise failed
+        return judge(suite, task, origin, folder, row, usage)
+    except (BenchError, OSError) as e:
+        row.update(status="error", reason=f"setup: {e}")
+        return row
+
+
+def judge(suite, task, origin, folder, row, usage):
+    """The row's status and reason from the offline gh's state and the hidden tests on the PR branch."""
     gh = json.loads((folder / "gh.json").read_text(encoding="utf-8")) if (folder / "gh.json").exists() else {}
     if gh.get("unsupported"):
         row["reason"] = gh["unsupported"][0]
@@ -420,7 +479,6 @@ def run_task(project, suite, task, folder):
     if not branch or not git_ok("rev-parse", "--verify", "-q", f"refs/heads/{branch}", cwd=origin):
         row["reason"] = "no_pr"
         return row
-    git("bundle", "create", str(folder / "branch.bundle"), f"refs/heads/{branch}", cwd=origin)  # paid-for work is kept
     results = score(suite, task, origin, branch, folder)
     if results is None:
         row["reason"] = "test_patch_conflict"
@@ -439,10 +497,12 @@ def run_task(project, suite, task, folder):
 
 
 def spent_today(project):
-    """Today's bench spend over every run of the project: the engine sees one task's jobs at a time."""
+    """Today's bench spend: every usage row the factory wrote today, in any run folder (an errored, interrupted or
+    set-aside task's too) or still in the engine's jobs folder. The engine sees one task's jobs at a time."""
     today = now()[:10]
-    return sum(r.get("cost_usd") or 0 for f in (bench_dir(project) / "runs").glob("*/results.jsonl")
-               for r in read_rows(f) if r.get("day") == today)
+    files = [f for f in (bench_dir(project) / "runs").rglob("usage.jsonl") if f.parent.parent.name == "jobs"]
+    files += (home() / "work" / project / "jobs").glob("*/usage.jsonl")
+    return round(sum(r.get("cost_usd") or 0 for f in files for r in read_rows(f) if r.get("day") == today), 2)
 
 
 def daily_cap(project):
@@ -457,9 +517,6 @@ def run_suite(project, name, only=None, smoke=False, draft=False, resume=None, o
     meta, tasks = load_suite(project, name)
     if not meta.get("frozen") and not draft:
         raise BenchError(f"suite {name} is not frozen: read its tasks and set frozen, or pass --draft")
-    pick = set(meta.get("smoke") or []) if smoke else set(only or [])
-    if smoke and not pick:
-        raise BenchError(f"suite {name} has no smoke list")
     if resume and not NAME.fullmatch(resume):
         raise BenchError(f"bad run id {resume!r}")
     run_id = resume or time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + ("-smoke" if smoke else "")
@@ -468,18 +525,28 @@ def run_suite(project, name, only=None, smoke=False, draft=False, resume=None, o
         raise BenchError(f"no run {resume}")
     run_dir.mkdir(parents=True, exist_ok=True)
     head = run_dir / "run.json"
+    if head.exists():  # a resume keeps the run's own task selection
+        info = json.loads(head.read_text(encoding="utf-8"))
+        if info["suite"] != name:
+            raise BenchError(f"run {run_id} belongs to another suite")
+        if (smoke or only) and (bool(smoke), sorted(only or [])) != (bool(info.get("smoke")), sorted(info.get("tasks") or [])):
+            raise BenchError(f"run {run_id} has another task selection; resume it without --smoke or --tasks")
+        smoke, only = bool(info.get("smoke")), info.get("tasks")
+    pick = set(meta.get("smoke") or []) if smoke else set(only or [])
+    if smoke and not pick:
+        raise BenchError(f"suite {name} has no smoke list")
     if not head.exists():
-        head.write_text(json.dumps({"suite": name, "smoke": smoke, "draft": not meta.get("frozen"),
-                                    "engine_build": version.identity(), "started": now()}) + "\n", encoding="utf-8")
-    elif json.loads(head.read_text(encoding="utf-8"))["suite"] != name:
-        raise BenchError(f"run {run_id} belongs to another suite")
+        head.write_text(json.dumps({"suite": name, "smoke": smoke, "tasks": sorted(only) if only else None,
+                                    "draft": not meta.get("frozen"), "engine_build": version.identity(),
+                                    "started": now()}) + "\n", encoding="utf-8")
     done = {r["instance_id"] for r in read_rows(run_dir / "results.jsonl")}
     for task in tasks:
         if (pick and task["instance_id"] not in pick) or task["instance_id"] in done:
             continue
         # ponytail: checked between tasks, so the last task can overshoot the cap by up to one job budget
         if spent_today(project) >= daily_cap(project):
-            out(f"bench: daily budget reached; stopping. Continue with: factory bench run {project} {name} --resume {run_id}")
+            out(f"bench: daily budget reached; stopping. Continue with: factory bench run {project} {name} "
+                f"--resume {run_id}{' --smoke' if smoke else ''}")
             break
         try:
             row = run_task(project, meta, task, run_dir / task["instance_id"])

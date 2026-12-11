@@ -298,6 +298,100 @@ def test_run_stops_at_the_daily_cap_and_refuses_an_unfrozen_suite():
         suite_file.write_text(json.dumps(suite))
 
 
+# A runner that stops on a missing path, as pytest does, and fails a test when a secret reaches it.
+STRICT_RUNNER = r"""
+import os, sys
+from pathlib import Path
+if not all(Path(f).is_file() for f in sys.argv[1:]):
+    sys.exit("missing path")
+for f in sys.argv[1:]:
+    print("PASSED %s::t" % f)
+for k in ("GH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
+    if os.environ.get(k):
+        print("FAILED secret::%s" % k)
+"""
+
+
+def test_score_runs_only_test_modules_without_secrets():
+    repo, base, fix = change_repo(
+        "score", {"a.txt": b"a\n", "tests/test_old.py": b"x\n"},
+        {"a.txt": b"b\n", "tests/test_old.py": None, "tests/data/x.json": b"{}\n", "tests/conftest.py": b"\n",
+         "tests/test_new.py": b"x\n"})
+    (TMP / "strict_runner.py").write_text(STRICT_RUNNER)
+    suite = {"test_cmd": f"{shlex.quote(PY)} {shlex.quote((TMP / 'strict_runner.py').as_posix())} {{files}}"}
+    task = {"base_commit": base, "test_patch": bench.split_change(repo, base, fix, bench.TEST_GLOBS)}
+    saved = {k: os.environ.get(k) for k in ("GH_TOKEN", "ANTHROPIC_API_KEY")}
+    os.environ.update({"GH_TOKEN": "gh-secret", "ANTHROPIC_API_KEY": "api-secret"})
+    try:
+        (TMP / "score-task").mkdir()
+        results = bench.score(suite, task, repo, "main", TMP / "score-task")
+    finally:
+        for k, v in saved.items():
+            os.environ.pop(k) if v is None else os.environ.update({k: v})
+    assert results == {"tests/test_new.py::t": "PASSED"}, results
+
+
+def test_resumed_smoke_run_keeps_its_selection_and_a_failed_score_keeps_its_cost():
+    path = bench.config_path("bench-demo")
+    c = json.loads(path.read_text())
+    path.write_text(json.dumps({**c, "daily_budget_usd": 0}))
+    lines = []
+    try:
+        run_dir = bench.run_suite("bench-demo", "demo-v1", smoke=True, out=lines.append)
+    finally:
+        path.write_text(json.dumps(c))
+    assert f"--resume {run_dir.name} --smoke" in lines[0], lines
+    try:
+        bench.run_suite("bench-demo", "demo-v1", only=["demo-v1-1"], resume=run_dir.name)
+    except bench.BenchError as e:
+        assert "selection" in str(e), e
+    else:
+        raise AssertionError("a resume widened the run's task selection")
+    before, real = bench.spent_today("bench-demo"), bench.score
+
+    def broken(*_):
+        raise bench.BenchError("checkout failed")
+    bench.score = broken
+    try:
+        bench.run_suite("bench-demo", "demo-v1", resume=run_dir.name)
+    finally:
+        bench.score = real
+    rows = bench.read_rows(run_dir / "results.jsonl")
+    assert [r["instance_id"] for r in rows] == ["demo-v1-2"], rows  # the smoke list only
+    row = rows[0]
+    assert row["status"] == "error" and row["reason"] == "setup: checkout failed", row
+    assert row["outcome"] == "pr-ready" and row["cost_usd"] > 0 and row["models"], row
+    assert round(bench.spent_today("bench-demo") - before, 2) == row["cost_usd"], (before, row)
+    assert (run_dir / "demo-v1-2" / "branch.bundle").exists()
+
+
+def test_resume_after_an_interrupt_starts_the_task_fresh_and_keeps_the_leftovers():
+    root = bench.bench_dir("bench-demo")
+    run_dir = root / "runs" / "interrupted"
+    folder = run_dir / "demo-v1-2"
+    (folder / "jobs").mkdir(parents=True)
+    (folder / "jobs" / "events.jsonl").write_text("")
+    (folder / "gh.json").write_text(json.dumps({"issues": [], "prs": [{"number": 100, "head": "factory/001-old"}]}))
+    (run_dir / "run.json").write_text(json.dumps({"suite": "demo-v1", "smoke": False, "tasks": ["demo-v1-2"],
+                                                  "draft": False, "engine_build": "x", "started": bench.now()}))
+    origin = root / "origin.git"
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.test",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.test"}
+    old = subprocess.run(["git", "commit-tree", "main^{tree}", "-p", "main", "-m", "old attempt"], cwd=origin,
+                         env=env, check=True, capture_output=True, text=True).stdout.strip()
+    bench.git("update-ref", "refs/heads/factory/001-old", old, cwd=origin)
+    stale = HOME / "work" / "bench-demo" / "worktrees" / "001-add-feature-txt"
+    stale.mkdir(parents=True)
+    (stale / "old.txt").write_text("old attempt\n")
+    bench.run_suite("bench-demo", "demo-v1", resume="interrupted")
+    rows = bench.read_rows(run_dir / "results.jsonl")
+    assert [(r["instance_id"], r["status"]) for r in rows] == [("demo-v1-2", "resolved")], rows
+    assert json.loads((folder / "attempt-1" / "gh.json").read_text())["prs"][0]["head"] == "factory/001-old"
+    assert (folder / "attempt-1" / "jobs" / "events.jsonl").exists()
+    assert (folder / "stale" / "worktrees" / "001-add-feature-txt" / "old.txt").exists()
+    assert "refs/heads/factory/001-old" in bench.git("bundle", "list-heads", str(folder / "stale" / "origin.bundle"))
+
+
 if __name__ == "__main__":
     setup()
     for name, fn in list(globals().items()):
