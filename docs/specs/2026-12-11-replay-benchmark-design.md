@@ -157,7 +157,7 @@ Errors are counted apart from the resolve rate, because they measure the bench s
 5. `run --resume` skips tasks that have rows.
 6. `compare` says `worse` for a two-task drop, `no clear change` for one, and refuses mixed suite versions.
 
-Validation and scoring run tests through a `BENCH_SCORE_CMD` setting, so the tests run them locally without Docker. Docker scoring gets one test that is skipped when Docker is absent, as the gate's docker tests do.
+Validation and scoring run the suite's `test_cmd` (in `suite.json`); the fixture's is a tiny runner script, so the tests need neither pytest nor Docker. The Docker path (a suite with `image` set) has no automated test, because it would pull an image over the network; the operator's first baseline run exercises it.
 
 ## Slices
 
