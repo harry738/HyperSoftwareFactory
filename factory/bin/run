@@ -451,7 +451,7 @@ def budget_room(j, agent, held):
 @contextmanager
 def budget_lock():
     """Hold the project's budget lock, against this run's other threads and any other process, and yield the open
-    reservations (id -> job, agent, usd, at) without those past RESERVATION_LIFE. save() writes them back."""
+    reservations (id -> job, agent, usd, at, lab) without those past RESERVATION_LIFE. save() writes them back."""
     JOBS.mkdir(parents=True, exist_ok=True)
     with USAGE_LOCK, (JOBS / "budget.lock").open("w") as f:
         proc.lock(f)
