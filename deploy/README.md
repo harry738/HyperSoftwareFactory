@@ -45,12 +45,37 @@ The operator does these steps; nothing in the factory does them on its own. Run 
    dc exec control factory status <project>
    ```
 
-7. To keep working the queue, start the loop inside `control`, and stop it with its stop file. The stop file is read between runs, so a run in progress finishes first. The loop does not delete the file; remove it before starting the loop again. A loop started with `dc exec -d` ends when `control` restarts (`dc up`, `dc restart` or a reboot), so start it again after one.
+7. To keep working the queue, list the projects in `deploy/.env` and start `control` again. Its command, `factory supervise`, starts one `factory loop <project> --every <FACTORY_LOOP_EVERY>` for each project in `FACTORY_LOOP_PROJECTS` (names separated by spaces or commas; `FACTORY_LOOP_EVERY` is in seconds, default `600`). With no project listed it starts nothing and idles, as before.
+
+   ```sh
+   # deploy/.env
+   GH_TOKEN=<token>
+   FACTORY_LOOP_PROJECTS=<project>
+   FACTORY_LOOP_EVERY=600
+   ```
+
+   ```sh
+   dc up -d
+   dc logs control
+   dc exec control tail factory-home/work/<project>/loop.log
+   ```
+
+   Before you list a project, stop any loop for it outside `control`, such as a scheduled task on the host. The run lock does not work across factory homes, so two loops would build the same queue.
+
+   Listed projects start again whenever `control` starts (`dc up`, `dc restart` or a reboot). A loop that exits non-zero is restarted after `FACTORY_LOOP_EVERY` seconds, then twice as long each time up to 15 minutes; after 5 such exits in a row it is left down until `control` restarts. A name that is not an onboarded project is skipped. `dc logs control` shows each start, skip, exit and restart; each loop's output goes to `work/<project>/loop.log`.
+
+   The stop file still stops a listed project. It is read between runs, so a run in progress finishes first. The loop does not delete the file, and `control` does not start a project whose stop file exists, so the project stays stopped until you remove the file and restart `control`.
+
+   ```sh
+   dc exec control touch factory-home/work/<project>/stop
+   dc exec control rm factory-home/work/<project>/stop
+   dc restart control
+   ```
+
+   For a project that is not listed, you can still start a loop by hand. A loop started with `dc exec -d` does not start again when `control` restarts. Do not start one for a listed project: its runs are only refused by the run lock.
 
    ```sh
    dc exec -d -e GH_TOKEN control sh -c 'factory loop <project> --every 600 >> factory-home/work/<project>/loop.log 2>&1'
-   dc exec control touch factory-home/work/<project>/stop
-   dc exec control rm factory-home/work/<project>/stop
    ```
 
 `factory run` and each run of the loop hold `work/<project>/run.lock`. A second run for the same project, from another `factory run` or a second loop, is refused while one is in progress and exits 1 with `a run for <project> is already in progress`. The lock is held by the run's `factory` process and by the run it starts, so it goes when both have ended, however they end, and a crashed run leaves nothing to clean up. On Windows only the `factory` process holds it: if you end that process alone, end its `run` process too. Only `control` should run a project: a loop on the host and one in `control` use different factory homes, so they do not see each other's lock.

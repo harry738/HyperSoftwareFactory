@@ -86,6 +86,13 @@ def test_control_does_not_get_the_job_containers_managed_settings():
         assert not [t for t in SERVICES[name].get("tmpfs", []) if t.startswith("/etc/claude-code")], name
 
 
+def test_control_supervises_the_listed_loops():
+    # RM-005: control starts and restarts the loops of the projects listed in deploy/.env; with none it idles.
+    assert SERVICES["control"]["command"] == ["factory", "supervise"], SERVICES["control"]["command"]
+    assert {"FACTORY_LOOP_PROJECTS", "FACTORY_LOOP_EVERY"} <= env_names("control"), env_names("control")
+    assert not {"FACTORY_LOOP_PROJECTS", "FACTORY_LOOP_EVERY"} & set(environment("control")), "pass-through names only"
+
+
 def test_job_containers_mount_the_work_volume_by_its_fixed_name():
     env = environment("launcher")
     assert COMPOSE["volumes"]["work"]["name"] == env["FACTORY_WORK_VOLUME"], (COMPOSE["volumes"], env)
