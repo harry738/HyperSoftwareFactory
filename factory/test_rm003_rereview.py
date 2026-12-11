@@ -197,7 +197,7 @@ def test_reviewed_head_is_recorded_with_the_verdicts():
         j.update(stage="review", reviewed_head=None)
         mod.save(j)
         mod.cost_usd = lambda job: 0.0
-        mod.post_evidence = lambda job: None
+        mod.post_evidence = lambda job, written=None: None
         mod.file_follow_ups = lambda job: None
         mod.always_stop = lambda job: []
         j = mod.advance(mod.sync(j), "approve")
