@@ -472,7 +472,7 @@ def tiers_row(config):
 MANIFESTS = ("requirements*.txt", "pyproject.toml", "Pipfile", "Pipfile.lock", "poetry.lock", "uv.lock",
              "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "go.mod", "go.sum",
              "Cargo.toml", "Cargo.lock", "Gemfile", "Gemfile.lock", "composer.json", "composer.lock")
-PRUNE = {".git", "node_modules", ".worktrees", ".venv", "venv", "vendor"}
+PRUNE = {".git", "node_modules", ".venv", "venv", "vendor"}
 
 
 def deps_row(repo, config):
