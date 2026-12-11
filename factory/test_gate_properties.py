@@ -311,7 +311,7 @@ def test_an_unreadable_ledger_is_named():
     assert res.returncode == 0 and "\nPROPERTIES: unreadable (ValueError: 1 unparsable line(s)" in md, md
 
 
-def test_docker_mode_makes_no_property_run():
+def test_docker_mode_runs_properties_in_checks_containers():  # slice 5b: test_gate_properties_docker.py
     hook, records = TMP / "hook", TMP / "records"
     hook.mkdir()
     (hook / "sitecustomize.py").write_text(r'''
@@ -330,9 +330,10 @@ sys.modules["proc"] = proc
 ''' % ((BIN / "proc.py").as_posix(), records.as_posix()))
     code, md, d, _, _ = gate_case("docker", [PROVEN], runner="docker", hook=hook)
     assert code == 0 and md.startswith("GATE: PASS"), md
-    assert [json.loads(p.read_text())["name"] for p in sorted(records.glob("*.json"))] == ["checks.sh"]
-    assert results(d) == [] and "property runs in docker mode wait for slice 5b" in md, md
-    assert "\nPROPERTIES: 1 unproven (AC-1), 1 missing (AC-2)\n" in md, md
+    names = [json.loads(p.read_text())["name"] for p in sorted(records.glob("*.json"))]
+    assert names == ["checks.sh", "property.sh", "property.sh"], names
+    assert results(d) == [("AC-1", "revert", "fail"), ("AC-1", "head", "pass")] and "slice 5b" not in md, md
+    assert "\nPROPERTIES: 1 fresh, 1 missing (AC-2)\n" in md, md
 
 
 if __name__ == "__main__":
