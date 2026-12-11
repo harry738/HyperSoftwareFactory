@@ -320,6 +320,77 @@ def test_refs_resolve_against_the_effective_labs():
     refused(VALID, dropped, "routing.low.code: unknown model ref haiku; lab claude does not list the role reviewer-code")
 
 
+# Issue #425: separation, council.mode and overflow.mode, tighten-only, checked even with no labs block.
+
+MODES = {"separation": "shadow", "council": {"mode": "shadow"}, "overflow": {"mode": "off"}}
+
+
+def test_modes_absent_or_valid_pass():
+    assert proc.labs_problem(VALID, project(council={}), PROJECT) is None  # a council without mode is today's slot
+    assert proc.labs_problem({}, project(council={}), PROJECT) is None
+    assert proc.labs_problem({}, project(council="yes"), PROJECT) is None  # a non-object project council: as today
+    raised = project(separation="required", council={"mode": "off"}, overflow={"mode": "off"})
+    assert proc.labs_problem({**VALID, **MODES}, raised, PROJECT) is None
+    assert proc.labs_problem(MODES, project(council={}), PROJECT) is None
+
+
+def test_modes_checked_without_labs_block():
+    refused({"council": {"mode": "decide"}}, PROJECT_CONFIG, "central council.mode")
+
+
+def test_central_separation():
+    for bad in ("on", "Required", True, None, ["shadow"]):
+        refused({"separation": bad}, PROJECT_CONFIG, "central separation: give it as off, shadow or required")
+
+
+def test_project_separation_only_rises():
+    refused({"separation": "shadow"}, project(separation="off"), "separation: give it as off, shadow or required, "
+            "at or above the central shadow")
+    refused({"separation": "required"}, project(separation="shadow"), "at or above the central required")
+    refused({}, project(separation="strict"), "separation: give it as off, shadow or required, at or above the "
+            "central off")
+    assert proc.labs_problem({"separation": "shadow"}, project(separation="shadow"), PROJECT) is None
+
+
+def test_separation_required_needs_code_in_every_tier():
+    tiers = {"low": {"code": "haiku"}, "high": {"security": "opus"}}
+    refused({"separation": "required"}, project(routing=tiers),
+            "routing.high: separation required needs a code reviewer in every routing tier")
+    refused({"separation": "required"}, project(routing={"low": {"code": "haiku"}, "high": "opus"}), "routing.high:")
+    refused({}, project(separation="required", routing=tiers), "routing.high: separation required")  # project raised
+    refused({"separation": "required"}, project(routing={}), "routing: separation required")
+    for empty in (None, "", 3):  # a tier must name its code reviewer, not just carry the key
+        refused({"separation": "required"}, project(routing={"low": {"code": empty}}), "routing.low: separation required")
+    no_routing = project()
+    no_routing.pop("routing")
+    refused({"separation": "required"}, no_routing, "routing: separation required")
+
+
+def test_central_council_mode():
+    for bad in ({}, {"mode": "decide"}, {"mode": "on"}, {"mode": None}, "shadow", ["shadow"], None):
+        refused({"council": bad}, PROJECT_CONFIG, "central council.mode: give it as off or shadow")
+    assert proc.labs_problem({"council": {"mode": "off", "seats": 3}}, PROJECT_CONFIG, PROJECT) is None
+
+
+def test_project_council_mode_only_off():
+    refused({"council": {"mode": "shadow"}}, project(council={"mode": "shadow"}),
+            "council.mode: a project may only set off")
+    for bad in ("decide", None, "on"):
+        refused({}, project(council={"mode": bad}), "council.mode: a project may only set off")
+
+
+def test_overflow_mode():
+    for bad in ({}, {"mode": "on"}, {"mode": "shadow"}, "off", None):
+        refused({"overflow": bad}, PROJECT_CONFIG, "central overflow.mode: give it as off; overflow waits for RM-092")
+        refused({}, project(overflow=bad), "overflow.mode: give it as off; overflow waits for RM-092")
+        assert not proc.labs_problem({}, project(overflow=bad), PROJECT).startswith("central ")
+
+
+def test_central_mode_reasons_name_the_file():
+    for c in ({"separation": "x"}, {"council": {"mode": "x"}}, {"overflow": {"mode": "x"}}):
+        assert proc.labs_problem(c, PROJECT_CONFIG, PROJECT).startswith("central ")
+
+
 if __name__ == "__main__":
     for name, test in list(globals().items()):
         if name.startswith("test_"):

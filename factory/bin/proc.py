@@ -6,7 +6,7 @@
   runner()                how stages, checks and setup run: `runner` in <home>/config.json, "local" or "docker"
   containers(...)         a project's job container image, hosts, limits and test services, within the central block
   run_limits_problem(...) a project's budget, time or turn limit that is looser than the central one, named
-  labs_problem(...)       the central labs block, or a project's tightening of it, that cannot run, named (RM-088)
+  labs_problem(...)       the central labs block, lab modes or a project's tightening of them, that cannot run, named (RM-088)
   parse_model(ref)        a model ref as (lab, model); a bare name is claude's
   effective_labs(...)     the labs a project may use: the central block overlaid by the project's
   profile_problem(...)    a project's schedule, tests or merge block that is invalid, named (RM-015)
@@ -668,10 +668,51 @@ def _roles_problem(where, roles, star):
     return f"{where}.roles: unknown agent {', '.join(unknown)}" if unknown else None
 
 
+SEPARATION = ("off", "shadow", "required")  # ranked: a project may only raise it
+
+
+def _modes_problem(central, project):
+    """Why the lab modes `separation`, `council.mode` or `overflow.mode` in either file cannot be run, naming the
+    setting, or None (design 5.3). Tighten-only: nothing reads these keys yet, so a loose mode is refused at load,
+    never left to wait for its first reader. The rest of separation `required` (grades, reviewer-redteam) is a later
+    slice's check."""
+    top = central.get("separation", "off")
+    if not (isinstance(top, str) and top in SEPARATION):
+        return "central separation: give it as off, shadow or required"
+    mine = project.get("separation", top)
+    if not (isinstance(mine, str) and mine in SEPARATION) or SEPARATION.index(mine) < SEPARATION.index(top):
+        return f"separation: give it as off, shadow or required, at or above the central {top}"
+    if mine == "required":
+        routing = project.get("routing")
+        if not (isinstance(routing, dict) and routing):
+            return "routing: separation required needs a code reviewer in every routing tier"
+        for tier, kinds in routing.items():
+            if not (isinstance(kinds, dict) and isinstance(kinds.get("code"), str) and kinds["code"]):
+                return f"routing.{tier}: separation required needs a code reviewer in every routing tier"
+    if "council" in central:
+        council = central["council"]
+        if not (isinstance(council, dict) and council.get("mode") in ("off", "shadow")):
+            return "central council.mode: give it as off or shadow; config cannot switch on a deciding council"
+    council = project.get("council")
+    # ponytail: a project council without mode is today's slot switch (job advance); only a mode is checked
+    if isinstance(council, dict) and "mode" in council and council["mode"] != "off":
+        return "council.mode: a project may only set off"
+    for where, cfg in (("central ", central), ("", project)):
+        if "overflow" in cfg:
+            overflow = cfg["overflow"]
+            if not (isinstance(overflow, dict) and overflow.get("mode") == "off"):
+                return f"{where}overflow.mode: give it as off; overflow waits for RM-092"
+    return None
+
+
 def labs_problem(central, project, project_name):
     """Why the central `labs` block, or a project's tightening of it, cannot be run, naming the setting, or None.
-    No `labs` in either file is today's single lab, claude, and returns None. Fail closed: a shape it cannot read
-    is a reason, never an exception. Does not call runner(), which exits; run checks the runner first."""
+    Also checks `separation`, `council.mode` and `overflow.mode` in both files (_modes_problem), even with no `labs`
+    block. With those fine, no `labs` in either file is today's single lab, claude, and returns None. Fail closed: a
+    shape it cannot read is a reason, never an exception. Does not call runner(), which exits; run checks the runner
+    first."""
+    if why := _modes_problem(central, project):
+        return why
     if "labs" not in central:
         return "labs: the central config has no labs to tighten; remove it" if "labs" in project else None
     labs = central["labs"]
