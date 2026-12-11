@@ -4,7 +4,7 @@
 Usage: launcher [<socket>]        default /run/launcher/launcher.sock; deploy/compose.yaml runs it as a service
 
 It listens on a Unix socket that only the control container shares. Each connection carries one request, a JSON
-line with exactly these fields and no others:
+line with exactly these fields, optionally lab, and no others:
 
   project, job   plain folder names
   role           the stage's agent name, such as builder or reviewer-code; or setup (the job's setup.sh), setup-base
@@ -15,6 +15,11 @@ line with exactly these fields and no others:
                  proc.git_command's for that role and job (sync: with a plain base branch name), and nothing else
   env            values for names on proc.JOB_ENV only, for agent stages; empty for setup, setup-base, setup-gate,
                  checks, bundle, sync, head and archive
+  lab            optional, a lab name (proc.LAB_NAME); without it the run is claude's. Any other lab is refused for a
+                 script or git role, and for an agent stage unless the central and project configs, read here,
+                 let it serve the role and project (proc.lab_serves) and this version has its route (proc.LAB_ROUTES).
+                 Such a stage joins <FACTORY_MODEL_NETWORK>-<lab> instead of the model network, gets only that lab's
+                 route environment and placeholder, never Claude's, and no session folder.
 
 The launcher, not the caller, decides everything else: the image and the CPU, memory and process limits, the
 unprivileged user, no capabilities, no-new-privileges, a read-only root filesystem, a tmpfs for /tmp, removal on exit,
@@ -101,7 +106,7 @@ AGENT_PROXY_ENV = {**PROXY_ENV,
                    "no_proxy": proc.no_proxy([proc.MODEL_HOST])}
 # Agent stages hold zero real credentials: Claude Code sends MODEL_PLACEHOLDER to egress-model, which strips it
 # and injects the real CLAUDE_CODE_OAUTH_TOKEN outside the job container before forwarding over TLS.
-MODEL_ENV = {"ANTHROPIC_BASE_URL": proc.MODEL_PROXY, "CLAUDE_CODE_OAUTH_TOKEN": proc.MODEL_PLACEHOLDER}
+MODEL_ENV = proc.LAB_ROUTES["claude"]["env"]
 DOCKER = shlex.split(os.environ.get("FACTORY_DOCKER", "docker"))
 FIELDS = {"project", "job", "role", "command", "env"}
 GIT = {"bundle", "sync", "head", "archive"}  # the fixed git commands in a job's clone (proc.git_command)
@@ -137,16 +142,26 @@ def plan(req):
     Raises Refused for anything but a valid request."""
     if not isinstance(req, dict):
         raise Refused("a request is a JSON object")
-    if set(req) != FIELDS:
-        extra, missing = sorted(set(req) - FIELDS), sorted(FIELDS - set(req))
+    lab = req.get("lab", "claude")  # RM-088: a request without lab is claude's, as before the field
+    if set(req) - {"lab"} != FIELDS:
+        extra, missing = sorted(set(req) - FIELDS - {"lab"}), sorted(FIELDS - set(req))
         raise Refused("; ".join([*(f"unknown field {f}" for f in extra), *(f"missing field {f}" for f in missing)]))
     project, job, role, command, env = (req[f] for f in ("project", "job", "role", "command", "env"))
     for field, value in (("project", project), ("job", job)):
         if not plain(value):
             raise Refused(f"{field} must be a plain folder name, not {value!r}")
-    limits, config = settings(project)
+    if not (isinstance(lab, str) and proc.LAB_NAME.fullmatch(lab)):
+        raise Refused(f"lab must be a lab name, not {lab!r}")
+    limits, config, central = settings(project)
     if role not in ROLES:
         raise Refused(f"unknown role {role!r}; the roles are {', '.join(ROLES)}")
+    if lab != "claude":  # decided from the configs read here, never from the caller
+        if role in SCRIPTS:
+            raise Refused(f"a {role} run has no model and takes no lab, not {lab}")
+        if why := proc.lab_serves(central, config, project, lab, role):
+            raise Refused(why)
+        if lab not in proc.LAB_ROUTES:
+            raise Refused(f"no container route for lab {lab} in this HSF version")
     if not (isinstance(command, list) and command and all(isinstance(a, str) for a in command)):
         raise Refused("command must be a non-empty list of strings")
     if not (isinstance(env, dict) and all(isinstance(v, str) for v in env.values())):
@@ -200,7 +215,9 @@ def plan(req):
         companions.insert(0, [*DOCKER, "network", "create", "--internal", "-o",
                               "com.docker.network.bridge.gateway_mode_ipv4=isolated", *labels, net])
     agent = role not in SCRIPTS
-    no_proxy = proc.no_proxy([proc.MODEL_HOST, *hosts] if agent else hosts)
+    route = proc.LAB_ROUTES[lab]
+    model_net = MODEL_NETWORK if lab == "claude" else f"{MODEL_NETWORK}-{lab}"
+    no_proxy = proc.no_proxy([route["host"], *hosts] if agent else hosts)
     proxy_env = {**PROXY_ENV, "NO_PROXY": no_proxy, "no_proxy": no_proxy}
     run = f"runs/{job}/{role}"
     work = f"{run}/work" if role == "setup-base" else f"runs/{job}/gate/work" if role in GATE else f"worktrees/{job}"
@@ -208,18 +225,18 @@ def plan(req):
              "setup-base": ("caches/trusted", False), "setup-gate": (f"caches/gate/{job}", False),
              "checks": ("caches/trusted", True)}.get(role)
     args = [*DOCKER, "run", "--rm", "--name", name, *labels,
-            "--network", NETWORK, *(["--network", MODEL_NETWORK] if agent else []),
+            "--network", NETWORK, *(["--network", model_net] if agent else []),
             *(["--network", net] if hosts else []), *locked, *caps,
             *mount("/work", work, role not in WRITES_WORK),
             *mount("/out", f"{run}/out", False),
             *mount("/job", f"{run}/in", True),
             # RM-070: the holdout stage's session is its own, so no later stage of the job reads what it wrote
             *(mount("/home/factory/.claude", ("holdout-" if role == "holdout" else "") + f"sessions/{job}", False)
-              if agent else []),
+              if agent and lab == "claude" else []),  # per-lab session folders: design slice 4b
             *(mount("/checks", f"{run}/checks", True) if role == "builder" else []),
             *(mount("/cache", *cache) if cache else []),
             "--workdir", "/work", *(a for k, v in proxy_env.items() for a in ("-e", f"{k}={v}")),
-            *(a for k, v in (MODEL_ENV.items() if agent else ()) for a in ("-e", f"{k}={v}")),
+            *(a for k, v in (route["env"].items() if agent else ()) for a in ("-e", f"{k}={v}")),
             *(a for k, v in (CACHE_ENV.items() if cache else ()) for a in ("-e", f"{k}={v}")),
             *(a for k in sorted(env) for a in ("-e", k)),
             limits["image"], *command]
@@ -229,17 +246,18 @@ def plan(req):
 def settings(project):
     """The image and limits for a project's job containers: proc.containers of the central configuration and the
     project's config.json, both read from the factory home (FACTORY_HOME), read-only here, at every request. Never from
-    the request. Returns them and the project's config.json. Raises Refused, naming the setting, for a project
+    the request. Returns them, the project's config.json and the central one. Raises Refused, naming the setting, for a project
     outside a central limit."""
     home = Path(os.environ.get("FACTORY_HOME", "/home/factory/factory-home"))
     try:
         config = proc.json_object(home / "projects" / project / "config.json")
-        found, why = proc.containers(proc.central_config(home), config)
+        central = proc.central_config(home)
+        found, why = proc.containers(central, config)
     except ValueError as e:
         raise Refused(str(e))
     if why:
         raise Refused(why)
-    return found, config
+    return found, config, central
 
 
 def start(req):

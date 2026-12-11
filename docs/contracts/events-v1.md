@@ -45,6 +45,24 @@ An operator approval was checked (`factory/bin/proc.py`, `approved`), whether or
 | `ok` | boolean | yes | whether it matched what is shown now |
 | `hsf` | string | yes | build identity |
 
+## Kind `archive-rm`
+
+The operator removed a job's archive with `factory archive <project> rm <job> <approval>` (`factory/bin/archive.py`, `RM-109`). Written after the delete, under `events.lock`; a refusal writes none.
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `at` | string | yes | when it was written |
+| `job` | string | yes | job id |
+| `issue` | integer/null | yes | issue number from `job.json`, null when unreadable |
+| `type` | string | yes | `archive-rm` |
+| `result` | string | yes | `removed`, or `failed` when `archive/` is still there |
+| `path` | string | yes | the `archive/` folder |
+| `bytes` | integer | yes | total size of the files shown and approved |
+| `verdicts` | object | yes | each copy (`.` or `previous/<stamp>`) to its manifest's verdict, null when missing |
+| `hash` | string | yes | the approval hash given |
+| `policy_id` | string/null | yes | config snapshot id |
+| `hsf` | string | yes | build identity |
+
 ## Kind `cleanup`
 
 A merged job's working copy was refused or failed to delete (`factory/bin/cleanup.py`).

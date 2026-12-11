@@ -95,7 +95,7 @@ def main():
     # The verify is cached per unchanged bundle; the round comparison is made fresh on every request.
     calls = []
     real = ev.verify
-    ev.verify = lambda home, b: calls.append(1) or real(home, b)
+    ev.verify = lambda home, b, folder=None: calls.append(1) or real(home, b, folder)
     fd.verified.clear()
     assert request("/gamma/evidence.json") == (200, got)
     assert len(calls) == 2, calls  # two bundles

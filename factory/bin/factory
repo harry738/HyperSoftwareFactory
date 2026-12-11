@@ -23,6 +23,11 @@
                                                                      metrics plus daily worked, didn't work and 7-day
                                                                      lesson candidates; reads only
   factory bench import|setup|run|compare <project> ...               the replay benchmark (RM-099); see factory/bin/bench.py
+  factory archive <project> rm <job> [<approval>] [--lost-work]      RM-109: without <approval>, show the job's archive/
+                                                                     (each copy's verdict, its size) and the approval;
+                                                                     with it, delete archive/ under archive.lock if it is
+                                                                     unchanged. --lost-work is needed unless every copy is
+                                                                     superseded; an archive holding a link is refused
   factory ratchet <project> incident --kind <work-loss|escape> --ref <id> --at <YYYY-MM-DDTHH:MM:SSZ> --text <line>
                                                                      RM-111: record an operator incident as one journal
                                                                      row; --at is when it happened, stored as given
@@ -101,6 +106,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
+import archive  # factory/bin/archive.py: RM-109 archives, and their removal
 import acceptance  # factory/bin/acceptance.py: the issue's acceptance criteria, as the spec gate reads them
 import bench  # factory/bin/bench.py: the replay benchmark (RM-099)
 import evidence  # factory/bin/evidence.py: the signed evidence bundle, written by job
@@ -879,6 +885,40 @@ def kaizen_options(args):
     return opts
 
 
+def archive_rm_options(args):
+    """<job> [<approval>] [--lost-work] as (job, approval or None, lost_work), or None for any other shape."""
+    lost = args.count("--lost-work")
+    rest = [a for a in args if a != "--lost-work"]
+    return (rest[0], rest[1] if len(rest) == 2 else None, lost == 1) if lost <= 1 and len(rest) in {1, 2} else None
+
+
+def archive_rm(project, job, given, lost_work):
+    """factory archive <project> rm <job> [<approval>] [--lost-work] (RM-109, 4.6): preview, or remove on approval."""
+    if project not in projects():
+        die(f"no project {project!r} in {HOME / 'projects'}; onboard it first")
+    jobs = HOME / "work" / project / "jobs"
+    # Job ids are NNN-slug: an allowlist, checked lexically (resolve() would follow links).
+    if not (re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", job) and ".." not in job and not job.endswith(".")
+            and (jobs / job).parent == jobs):
+        die(f"not a job name: {job!r}")
+    try:
+        if given is None:
+            shown = archive.removal(jobs / job)
+            print(f"job {job}")
+            for copy, verdict in shown["verdicts"].items():
+                print(f"  {json.dumps(copy)}  {json.dumps(verdict)}")  # quoted: archive text cannot steer the terminal
+            print(f"size {shown['bytes'] / 1048576:.1f} MB")
+            if archive.lost_work(shown):
+                print("holds lost work: add --lost-work to remove it")
+            print(f"factory archive {project} rm {job} "
+                  f"{proc.approval('archive-rm', f'{project}/{job}', shown)}")
+            return
+        row = archive.remove(jobs, project, job, given, lost_work)
+    except (OSError, ValueError) as e:
+        die(str(e))
+    if row["result"] != "removed":
+        die(f"{row['path']} is still there after the removal; delete it by hand")
+    print(f"removed {row['path']} ({row['bytes'] / 1048576:.1f} MB)")
 RATCHET = {"incident": ("--kind", "--ref", "--at", "--text"), "link": ("--ref", "--guard", "--test", "--commit")}
 
 
@@ -953,6 +993,8 @@ def main(argv):
                 print(json.dumps(rep, indent=2) if opts["--json"] else kaizen.text(rep))
         except (OSError, ValueError) as e:
             die(str(e))
+    elif argv[:1] == ["archive"] and argv[2:3] == ["rm"] and (opts := archive_rm_options(argv[3:])) is not None:
+        archive_rm(argv[1], *opts)
     elif argv[:1] == ["ratchet"] and len(argv) >= 3 and argv[2] in RATCHET:
         if argv[1] not in projects():
             die(f"no project {argv[1]!r} in {HOME / 'projects'}; onboard it first")

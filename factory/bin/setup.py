@@ -450,6 +450,7 @@ def rows(repo, conf, config, labels_missing):
         "docs/adr/ records why the hard-to-undo choices were made" + waiting(ADR),
         f"add a starter {ADR} to the onboarding PR" if not pending(ADR) else "", adr_md())
     out.append({**tiers_row(config), "change": ""})
+    out.append({**deps_row(repo, config), "change": ""})
     out.append({**token_row(repo), "change": ""})
     return out
 
@@ -466,6 +467,30 @@ def tiers_row(config):
     return {"id": "risk-tiers", "ok": mapped, "what": f"risk tiers (patterns per tier {counts})",
             "fix": "" if mapped else 'map paths to tiers in config.json risk_tiers, as {"1": [...], '
             '"2": [...], "3": [...]}; a branch that changes a tier 1 path fails the gate, as a protected path does'}
+
+
+MANIFESTS = ("requirements*.txt", "pyproject.toml", "Pipfile", "Pipfile.lock", "poetry.lock", "uv.lock",
+             "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "go.mod", "go.sum",
+             "Cargo.toml", "Cargo.lock", "Gemfile", "Gemfile.lock", "composer.json", "composer.lock")
+PRUNE = {".git", "node_modules", ".venv", "venv", "vendor"}
+
+
+def deps_row(repo, config):
+    """Dependency manifests and lockfiles that config.json sensitive_paths does not cover (RM-013). No fix:
+    the operator decides. Matching is job.matches' with fnmatchcase, so `*` crosses `/`."""
+    patterns, found = config.get("sensitive_paths") or [], []
+    for top, dirs, files in os.walk(repo):
+        dirs[:] = [d for d in dirs if d not in PRUNE]
+        found += [Path(top, f).relative_to(repo).as_posix() for f in files
+                  if any(fnmatchcase(f, m) for m in MANIFESTS)]
+    missing = sorted(f for f in found if not any(fnmatchcase(f, p) for p in patterns))
+    suggest = sorted({"*" + next(m for m in MANIFESTS if fnmatchcase(f.rsplit("/", 1)[-1], m)) for f in missing})
+    return {"id": "deps", "ok": not missing,
+            "what": f"dependency manifests in sensitive_paths ({len(found)} found)" if found
+            else "dependency manifests in sensitive_paths (none found)",
+            "fix": "" if not missing else f"not in config.json sensitive_paths: {', '.join(missing)}; add "
+            f"{', '.join(suggest)}, so a job that changes one is high risk, an always-stop, and brings in the "
+            "security reviewer"}
 
 
 # ---- fixes ------------------------------------------------------------------------------------------------

@@ -10,18 +10,25 @@ RM-079: the code review must give PASS for every AC ID in the spec. A FAIL, an I
 or review that cannot be read turns its PASS into CHANGES (`verdict_problems`, applied by `job sync`).
 
 No silent narrowing: a spec that drops, merges or rewords an issue criterion is refused, unless it says so on a
-line `NARROWED: AC-<n>: <why>`. Then the job stops for a person (`narrowings`): no model narrows the scope."""
+line `NARROWED: AC-<n>: <why>`. Then the job stops for a person (`narrowings`): no model narrows the scope.
+
+Explicit scope constraints: the list items under the issue's `Out of scope` heading get IDs OOS-1, OOS-2, ... the
+same way. The spec carries each as `OOS-N: <the issue's words>` under `## Out of scope`, and the code review gives
+`OOS-N: RESPECTED` or `VIOLATED` under `## Scope`; a VIOLATED or missing verdict counts like a FAIL."""
 
 import re
 
 ISSUE_HEADING = re.compile(r"#{1,6}\s*acceptance(?:\s+criteria)?\s*:?|(\*\*|__)acceptance(?:\s+criteria)?[.:]?\1:?"
                            r"|acceptance(?: criteria)?:", re.I)
 OTHER_HEADING = re.compile(r"#{1,6}\s|(\*\*|__)[^*_].*\1:?$")
+SCOPE_HEADING = re.compile(r"#{1,6}\s*out of scope\s*:?|(\*\*|__)out of scope[.:]?\1:?|out of scope:", re.I)
 LABEL = re.compile(r"[A-Za-z][^:]{0,60}:")  # `Out of scope:` on a line of its own, not indented
 ITEM = re.compile(r"(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.*)")
-SPEC_ENTRY = re.compile(r"(\s*)((?:[-*+]|\d+[.)])?)\s*[*_`]*(AC-\d+)\b[*_`]*[:.)]?\s*(.*)")
+SPEC_ENTRY, SCOPE_ENTRY = (re.compile(rf"(\s*)((?:[-*+]|\d+[.)])?)\s*[*_`]*({p}-\d+)\b[*_`]*[:.)]?\s*(.*)")
+                           for p in ("AC", "OOS"))
 NARROWED = re.compile(r"\s*(?:[-*+]\s+)?[*_`]*NARROWED:[*_`]*\s*[*_`]*(AC-\d+)\b[*_`]*\W*(.*)")
 VERDICT = re.compile(r"\b(AC-\d+)\b\W*(PASS|FAIL)\b")
+SCOPE_VERDICT = re.compile(r"\b(OOS-\d+)\b\W*(RESPECTED|VIOLATED)\b")
 
 
 def norm(text):
@@ -34,12 +41,12 @@ def issue_body(issue_md):
     return [re.sub(r"^> ?", "", line) for line in body.splitlines()]
 
 
-def issue_criteria(issue_md):
-    """The issue's acceptance criteria, in order: criterion N is AC-N."""
+def issue_criteria(issue_md, heading=ISSUE_HEADING):
+    """The issue's acceptance criteria, in order: criterion N is AC-N. With SCOPE_HEADING, item N is OOS-N."""
     criteria, inside = [], False
     for line in issue_body(issue_md):
         bare = line.strip()
-        if ISSUE_HEADING.fullmatch(bare):
+        if heading.fullmatch(bare):
             inside = True
             continue
         if not inside:
@@ -60,11 +67,11 @@ def section(text, heading):
     return m.group(1).splitlines() if m else []
 
 
-def spec_entries(spec_md):
+def spec_entries(spec_md, heading="Acceptance", entry=SPEC_ENTRY):
     """{AC-N: its text} from the spec's `## Acceptance criteria`, and any ID given twice."""
     entries, twice, last = {}, [], None
-    for line in section(spec_md, "Acceptance"):
-        m = SPEC_ENTRY.fullmatch(line)
+    for line in section(spec_md, heading):
+        m = entry.fullmatch(line)
         if m and (m.group(2) or not m.group(1)):  # an indented line with no bullet goes on the entry before it
             last = m.group(3)
             if last in entries:
@@ -110,7 +117,25 @@ def problems(issue_md, spec_md, rescoped=False):
                        f" (or say why on a line `NARROWED: AC-{n}: <why>`, and a person decides).")
         elif not rescoped and "out of scope" in entries[f"AC-{n}"].replace(criterion, ""):
             why.append(f"AC-{n} is marked out of scope, but intake did not rescope the issue.")
+    scope, twice = scope_entries(spec_md)
+    why += [f"{i} is given twice." for i in dict.fromkeys(twice)]
+    why += [f"OOS-{n} must carry the issue's out-of-scope item {n} word for word under `## Out of scope`: \"{item}\"."
+            for n, item in enumerate(issue_criteria(issue_md, SCOPE_HEADING), 1) if item not in scope.get(f"OOS-{n}", "")]
     return " ".join(why)
+
+
+def scope_entries(spec_md):
+    """{OOS-N: its text} from the spec's `## Out of scope`, and any ID given twice."""
+    return spec_entries(spec_md, "Out of scope", SCOPE_ENTRY)
+
+
+def scope_verdicts(review_md):
+    """{OOS-N: RESPECTED or VIOLATED} from a review's `## Scope` section. A VIOLATED anywhere stands."""
+    found = {}
+    for m in SCOPE_VERDICT.finditer("\n".join(section(review_md, "Scope"))):
+        if found.get(m.group(1)) != "VIOLATED":
+            found[m.group(1)] = m.group(2)
+    return found
 
 
 def proofs(review_md):
@@ -149,6 +174,10 @@ def verdict_problems(spec_md, review_md):
     failed = [i for i in ids if found.get(i) == "FAIL"]
     missing = [i for i in ids if i not in found]
     why = ([f"review-code.md gives FAIL for {', '.join(failed)}."] if failed else []) +           ([f"review-code.md gives no PASS or FAIL for {', '.join(missing)} under `## Acceptance`."] if missing else [])
+    oos, seen = scope_entries(spec_md)[0], scope_verdicts(review_md)
+    violated, unsaid = [i for i in oos if seen.get(i) == "VIOLATED"], [i for i in oos if i not in seen]
+    why += ([f"review-code.md gives VIOLATED for {', '.join(violated)}."] if violated else []) + \
+           ([f"review-code.md gives no RESPECTED or VIOLATED for {', '.join(unsaid)} under `## Scope`."] if unsaid else [])
     return " ".join(why)
 
 

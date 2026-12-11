@@ -109,7 +109,7 @@ def test_the_agent_definition_sha256_is_what_the_stage_runs_with():
     assert found == {"prompt": "Build it.", "model": "sonnet", "tools": ["Read", "Bash"],
                      "sha256": hashlib.sha256(raw).hexdigest()}, found
     # and every stage run's usage row records it
-    assert '"agent_sha256": definition["sha256"]}' in source
+    assert '"agent_sha256": definition["sha256"]' in source
 
 
 def test_the_gate_records_the_sha256_of_checks_sh():

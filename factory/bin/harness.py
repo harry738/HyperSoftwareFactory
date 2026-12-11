@@ -5,6 +5,8 @@
                  system_prompt_file=None, disallowed=(), allowed=None, grants=(), add_dirs=(), resume=None,
                  resolve=True)                              the `claude -p` argv, with factory/bin/run's flags
   read_stream(lines)                                        fold a stream-json event stream into its result event
+  parse_event(line) -> {"kind": init|turn|tool|result|other} one stream line, for run's watch(); never raises
+  result(lab, model, how, event) -> dict                    one attempt's usage-row fields (slice 2b)
   retry_not_before(event) -> str|None                       the usage-limit reset time a CLI result event reports
   reset_at(text) -> datetime|None                           a stored reset, checked again on read (format, 7-day bound)
   test_environment(lab) -> [{"id", "status", "what"}]        read-only readiness rows, status pass, warn or fail
@@ -31,6 +33,12 @@ mcp_config's, pinned env over the project's, no GitHub token in the environment,
 CLI's whole process tree. Fails closed: an unknown lab runs nothing and is "unsupported", missing limits raise
 ValueError, and a run with no result event is "failed". Only the claude adapter exists.
 
+parse_event: `init` carries tools, mcp_servers and cli_version (the event's claude_code_version, or None), `turn` is
+an assistant event, `tool` a user (tool result) event, `result` carries the result event as `event`; a line that is
+not a JSON object is `other`. result() gives lab, family (FAMILIES), model, contract, cli_version, cost_usd,
+cost_status ("reported" when the event has total_cost_usd, else "estimated"), session and retry_not_before (only
+for an error the CLI itself ended, as execute() sets it). `how` is how watch() saw the stage end.
+
 test_environment (slice 3) reads only: no model call, no prompt, no file written. For claude it returns three
 rows in order: `claude` (the CLI is found on PATH, else fail), `claude-version` (`--version` printed something,
 else warn; warn without starting a process when the CLI is not found) and `claude-api-key` (fail when
@@ -52,6 +60,7 @@ import proc  # noqa: E402
 
 CONTRACT = "1"
 EXIT_CLASSES = ("ok", "limit", "quota", "timeout", "failed", "unsupported")
+FAMILIES = {"claude": "anthropic"}
 TOKENS = {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN"}  # as in factory/bin/run: agents hold no GitHub token
 # The subscription's 5-hour or 7-day window is full: the CLI's own API error, a 429 that names the usage limit, not a
 # passing rate limit. Matched on the CLI's result only: the output tail carries text from the code under build.
@@ -89,6 +98,32 @@ def read_stream(lines):
         if isinstance(event, dict) and event.get("type") == "result":
             result = event
     return result
+
+
+def parse_event(line):
+    try:
+        event = json.loads(line)
+    except (ValueError, TypeError, RecursionError):
+        return {"kind": "other"}
+    if not isinstance(event, dict):
+        return {"kind": "other"}
+    if event.get("type") == "result":
+        return {"kind": "result", "event": event}
+    if event.get("type") == "assistant":
+        return {"kind": "turn", "event": event}
+    if event.get("subtype") == "init":
+        return {"kind": "init", "tools": event.get("tools") or [], "mcp_servers": event.get("mcp_servers") or [],
+                "cli_version": event.get("claude_code_version")}
+    return {"kind": "tool", "event": event} if event.get("type") == "user" else {"kind": "other"}
+
+
+def result(lab, model, how, event):
+    cost = event.get("total_cost_usd")
+    cut = how not in ("ok", "timeout", "stall", "lost", "restart") and "max_" not in str(event.get("subtype"))
+    return {"lab": lab, "family": FAMILIES.get(lab), "model": model, "contract": CONTRACT,
+            "cli_version": event.get("cli_version"), "cost_usd": cost,
+            "cost_status": "estimated" if cost is None else "reported", "session": event.get("session_id"),
+            "retry_not_before": retry_not_before(event) if cut else None}
 
 
 def retry_not_before(event):
