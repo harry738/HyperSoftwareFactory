@@ -8,11 +8,16 @@ jobs/events.jsonl, jobs/*/usage.jsonl, and jobs/flakes.jsonl.
   daily_text(report) -> str                  the plain-text form `factory kaizen --day` prints
   journal_text(jobs, report) -> str          the daily journal markdown: What Worked / What Didn't Work / What To Do Better
   write_journal(jobs, report) -> Path        writes <work>/<project>/journal/YYYY-MM-DD.md, replacing only that day's file
+  job_journal_rows(jobs, job_id) -> list     one closed job's Worked / Didn't work / Do better rows; append_journal_rows writes them
+  ratchet_gaps(jobs) -> list                 escapes / WORK-LOSS rows with no guard+test row in jobs/ratchet.jsonl (RM-111)
+  record_incident(jobs, kind, ref, at, text) an operator work-loss / escape journal row via append_journal_rows (RM-111)
+  record_link(jobs, ref, guard, test, commit, now=None)  appends an incident's guard+test row to jobs/ratchet.jsonl (RM-111)
 """
 
 import json
 import os
 import re
+import unicodedata
 from datetime import date, datetime, timedelta, timezone
 from statistics import median
 
@@ -123,7 +128,7 @@ def report(jobs, days=7, now=None):
     since = now - timedelta(days=days)
     moves, first = _load_moves(jobs)
     metrics, _ = _window_metrics(moves, first, _load_usage(jobs), since)
-    return {"days": days, "since": since.strftime("%Y-%m-%dT%H:%M:%SZ"), **metrics}
+    return {"days": days, "since": since.strftime("%Y-%m-%dT%H:%M:%SZ"), **metrics, "ratchet_gaps": ratchet_gaps(jobs)}
 
 
 def _metric_lines(metrics):
@@ -142,7 +147,8 @@ def _metric_lines(metrics):
 
 
 def text(rep):
-    return "\n".join([f"Kaizen, last {rep['days']} days (since {rep['since']})", *_metric_lines(rep)])
+    return "\n".join([f"Kaizen, last {rep['days']} days (since {rep['since']})", *_metric_lines(rep),
+                      *_gap_lines(rep["ratchet_gaps"])])
 
 
 def _flake_day(row):
@@ -455,12 +461,13 @@ def daily_report(jobs, day=None, now=None):
             "flakes": flake_summary,
         },
         "lesson_candidates": candidates,
+        "ratchet_gaps": ratchet_gaps(jobs),
     }
 
 
 def daily_text(rep):
     if not rep["has_activity"]:
-        return f"Kaizen daily, {rep['day']} (UTC): no activity"
+        return "\n".join([f"Kaizen daily, {rep['day']} (UTC): no activity", *_gap_lines(rep["ratchet_gaps"])])
 
     lines = [f"Kaizen daily, {rep['day']} (UTC)", *_metric_lines(rep["metrics"]), "", "Worked"]
     if rep["worked"]:
@@ -501,6 +508,7 @@ def daily_text(rep):
     else:
         lines.append("  none")
 
+    lines.extend(_gap_lines(rep["ratchet_gaps"]))
     return "\n".join(lines)
 
 
@@ -559,3 +567,271 @@ def write_journal(jobs, rep):
         f.write(journal_text(jobs, rep))
     os.replace(tmp, path)
     return path
+
+
+# ---- Per-job journal rows (RM-110, #386) -----------------------------------
+
+CLOSES = ("merged", "rejected", "needs-human")
+TEXT_MAX = 200
+PART_MAX = 40  # each model-influenced key part (stage, class, run); capped so the key itself stays short
+
+
+def _part(value):
+    """One key part on one line, at most PART_MAX characters. Parts are capped, not the whole key,
+    so the trailing `at` that tells two stops apart is never cut off."""
+    value = _one_line(value)
+    return value if len(value) <= PART_MAX else value[:PART_MAX - 3] + "..."
+
+
+def _cut(key, reason):
+    """key + reason in at most TEXT_MAX characters, one line. The reason is cut first; the key is built
+    from _part-capped pieces, and the final slice is only a backstop."""
+    reason = _one_line(reason)
+    room = TEXT_MAX - len(key)
+    if len(reason) > room:
+        reason = reason[:max(room - 3, 0)] + "..."
+    return _one_line(key + reason)[:TEXT_MAX]
+
+
+def _event_day(row):
+    return when(row).astimezone(timezone.utc).strftime("%Y-%m-%d")
+
+
+def job_journal_rows(jobs, job_id):
+    """The journal rows for one job, from its stage-change rows in events.jsonl and its usage.jsonl only.
+    Empty unless the job's latest move is to merged, rejected or needs-human. Same inputs, same rows."""
+    moves, first = _load_moves(jobs)
+    mine = [r for r in moves if r["job"] == job_id]
+    if not mine or mine[-1].get("to") not in CLOSES:
+        return []
+    last = mine[-1]
+    closed_to = last["to"]
+    issue = next((r["issue"] for r in reversed(mine) if _int(r.get("issue")) is not None), None)
+    usage = []  # (1-based line number, row): the number keys the row, since agent, round and run repeat
+    path = jobs / job_id / "usage.jsonl"
+    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines() if path.exists() else [], 1):
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(r, dict):
+            usage.append((n, r))
+
+    def row(heading, kind, text, detail, source, source_key, at=None, day=None, iss=issue):
+        return {"v": 1, "day": day, "at": at, "job": job_id, "issue": iss, "closed_to": closed_to,
+                "heading": heading, "kind": kind, "text": text, "detail": detail, "source": source,
+                "source_key": source_key}
+
+    out = []
+    if closed_to == "merged":  # the same numbers daily_report shows for the job on its merge day
+        day = _event_day(last)
+        end = datetime.fromisoformat(day + "T00:00:00+00:00") + timedelta(days=1)
+        explicit_min = _num(last.get("minutes"))
+        minutes = int(explicit_min) if explicit_min is not None else int((when(last) - first[job_id]).total_seconds() // 60)
+        spent = [_num(r.get("cost_usd")) or 0.0 for _, r in usage if (d := _usage_day(r)) is not None and d <= day]
+        cost = round(sum(spent), 2) if spent else round(_num(last.get("cost_usd")) or 0.0, 2)
+        rounds = _int(last.get("round"))
+        if rounds is None:
+            rounds = max((_int(m.get("round")) or 0 for m in mine if when(m) < end), default=0) or None
+        text_ = (f"merged, rounds {rounds if rounds is not None else '-'}, "
+                 f"{minutes} min, ${cost:.2f}")
+        out.append(row("worked", "merged", text_, {"rounds": rounds, "minutes": minutes, "cost_usd": cost},
+                       "events", {"at": last["at"], "to": "merged"}, last["at"], day, last.get("issue")))
+
+    for r in mine:
+        if r.get("to") not in ("rejected", "needs-human") or _is_approve_handoff(r):
+            continue
+        stage = str(r.get("stopped_in") or r.get("from") or r["to"]).strip()
+        rnd = _int(r.get("round"))
+        key = f"{_part(stage)} -> {r['to']}, round {rnd if rnd is not None else '-'}, at {r['at']}: "
+        out.append(row("didnt_work", r["to"], _cut(key, _event_reason(r)),
+                       {"stage": stage, "round": rnd, "class": _event_failure_class(r)},
+                       "events", {"at": r["at"], "to": r["to"]}, r["at"], _event_day(r), r.get("issue")))
+
+    classes = {}
+    for n, r in usage:
+        if r.get("ok"):  # as daily_report counts a failed stage run
+            continue
+        stage, cls, rnd, run = _usage_stage(r), _usage_class(r), _int(r.get("round")), r.get("run")
+        classes.setdefault(cls, []).append(_usage_day(r))
+        key = (f"stage {_part(stage)} round {rnd if rnd is not None else '-'}"
+               + (f" run {_part(run)}" if run is not None else "") + f" failed, usage line {n}: {_part(cls)}")
+        reason = _usage_reason(r)
+        text_ = _cut(key + ": ", reason) if reason != cls else _cut(key, "")
+        out.append(row("didnt_work", "stage-failed", text_, {"stage": stage, "round": rnd, "class": cls},
+                       "usage", {"agent": r.get("agent"), "round": r.get("round"), "run": run, "line": n},
+                       None, _usage_day(r)))
+
+    for cls, days in classes.items():
+        if len(days) >= 2:
+            out.append(row("do_better", "repeat-class", _cut(f"failure class {_part(cls)}, {len(days)}x in failed stage runs", ""),
+                           {"class": cls, "count": len(days)}, "usage", {"class": cls}, None, days[-1]))
+    rounds = max((_int(m.get("round")) or 0 for m in mine), default=0)
+    if rounds > 1:
+        out.append(row("do_better", "multi-round", f"took {rounds} rounds", {"rounds": rounds}, "events",
+                       {"at": last["at"], "to": closed_to}, last["at"], _event_day(last)))
+    return out
+
+
+def _journal_key(r):
+    if r.get("source") == "operator":  # one row per incident ref, checked under rows.lock (RM-111)
+        return ("operator", r.get("ref"))
+    if r.get("heading") == "do_better":  # its count grows between closes, so it is written once (design 5.1)
+        return (r.get("job"), "do_better", r.get("kind"), (r.get("detail") or {}).get("class"))
+    return (r.get("job"), r.get("heading"), r.get("text"))
+
+
+def append_journal_rows(jobs, new_rows):
+    """Append rows to <work>/<project>/journal/rows.jsonl under rows.lock, skipping any already there.
+    Returns how many were written. The read, dedupe and append all happen under the lock."""
+    import proc  # ponytail: only the writer needs the lock helper; the report readers stay import-free
+    folder = jobs.parent / "journal"
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / "rows.lock").open("w") as held:
+        proc.lock(held)
+        path = folder / "rows.jsonl"
+        seen = {_journal_key(r) for r in rows(path)}
+        lines = []
+        for r in new_rows:
+            if (k := _journal_key(r)) not in seen:
+                seen.add(k)
+                lines.append(json.dumps(r, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n")
+        if lines:
+            with open(path, "a", encoding="utf-8", newline="\n") as f:
+                f.write("".join(lines))
+    return len(lines)
+
+
+# ---- Ratchet gaps (RM-111, #389) -------------------------------------------
+
+INCIDENT_GRADES = ("reverted", "hot-fixed")
+INCIDENT_KINDS = ("work-loss", "escape")
+
+
+def _filled(row, field):
+    value = row.get(field)
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _incidents(jobs):
+    """(source, ref) -> (kind, at) for every incident (design 5.5); the first row in each file wins."""
+    incidents = {}
+    for row in _jsonl(jobs / "grading.jsonl"):
+        if isinstance(row.get("job"), str) and row["job"] and row.get("grade") in INCIDENT_GRADES:
+            incidents.setdefault(("grading", row["job"]), (row["grade"], row.get("at")))
+    for row in _jsonl(jobs.parent / "journal" / "rows.jsonl"):
+        if isinstance(row.get("ref"), str) and row["ref"] and row.get("kind") in INCIDENT_KINDS:
+            incidents.setdefault(("journal", row["ref"]), (row["kind"], row.get("at")))
+    return incidents
+
+
+def ratchet_gaps(jobs):
+    """Escapes and WORK-LOSS rows with no ratchet.jsonl row holding both a guard and a test (RM-111, design 5.5).
+
+    No date filter: a gap stays listed until it is linked, whatever the report window.
+    """
+    incidents = _incidents(jobs)
+    links = {}  # ref -> [missing fields per link row, file order]
+    for row in _jsonl(jobs / "ratchet.jsonl"):
+        if isinstance(row.get("ref"), str) and row["ref"]:
+            links.setdefault(row["ref"], []).append([f for f in ("guard", "test") if not _filled(row, f)])
+    gaps = []
+    for (_, ref), (kind, at) in incidents.items():
+        # the most complete link row decides; ties go to the last row; [] means linked
+        missing = min(reversed(links.get(ref, [["guard", "test"]])), key=len)
+        if missing:
+            gaps.append({"ref": ref, "kind": kind, "at": at if isinstance(at, str) else None, "missing": missing})
+    return sorted(gaps, key=lambda g: (g["at"] or "", g["ref"], g["kind"]))
+
+
+def _jsonl(path):
+    # ponytail: split on LF only and decode per line, so a U+2028 / U+0085 inside a string or one bad byte
+    # drops at most that line, never the incident or the report; only an unreadable file (OSError) is fatal
+    out = []
+    for line in path.read_bytes().split(b"\n") if path.exists() else []:
+        try:
+            row = json.loads(line.decode("utf-8"))
+        except ValueError:  # UnicodeDecodeError is a ValueError
+            continue
+        if isinstance(row, dict):
+            out.append(row)
+    return out
+
+
+def _gap_lines(gaps):
+    return ["", "Ratchet gaps", *([f"  {g['ref']}  {g['kind']}  missing {', '.join(g['missing'])}" for g in gaps]
+                                 or ["  none"])]
+
+
+# ---- Ratchet commands (RM-111, #422) ---------------------------------------
+
+REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+JOB_ID_RE = re.compile(r"[0-9]{3,}-.*")  # job ids are NNN-slug
+AT_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+COMMIT_RE = re.compile(r"[0-9a-f]{7,40}")
+
+
+def _line(name, value):
+    """Refuse an empty, over-long or unsafe text: any C* category (newline, U+202E, ...) or Zl / Zp (U+2028)."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} is empty")
+    if len(value) > TEXT_MAX:
+        raise ValueError(f"{name} is longer than {TEXT_MAX} characters")
+    if any((c := unicodedata.category(ch)).startswith("C") or c in ("Zl", "Zp") for ch in value):
+        raise ValueError(f"{name} has a control, format or line-separator character")
+    return value
+
+
+def record_incident(jobs, kind, ref, at, text):
+    """One operator work-loss / escape row in journal/rows.jsonl (design 5.1, 5.5). Every field comes from the
+    arguments; the clock is read only to refuse a future `at`. Raises ValueError and writes nothing on a refusal."""
+    if kind not in INCIDENT_KINDS:
+        raise ValueError(f"kind must be one of {', '.join(INCIDENT_KINDS)}")
+    if not isinstance(ref, str) or not REF_RE.fullmatch(ref):
+        raise ValueError("ref must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+    if JOB_ID_RE.fullmatch(ref) or (jobs / ref).exists():
+        raise ValueError(f"ref {ref} is a job id; grade the job instead")
+    if any(r.get("job") == ref and r.get("grade") in INCIDENT_GRADES for r in _jsonl(jobs / "grading.jsonl")):
+        raise ValueError(f"ref {ref} is already a graded incident")
+    if not isinstance(at, str) or not AT_RE.fullmatch(at):
+        raise ValueError("at must be YYYY-MM-DDTHH:MM:SSZ")
+    try:
+        when_ = datetime.strptime(at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        raise ValueError("at is not a real date and time") from None
+    if when_ > datetime.now(timezone.utc):  # the clock only refuses; it is never stored
+        raise ValueError("at is in the future")
+    _line("text", text)
+    row = {"v": 1, "at": at, "day": at[:10], "job": None, "issue": None, "closed_to": None,
+           "heading": "didnt_work", "kind": kind, "text": text, "detail": {}, "source": "operator",
+           "source_key": {"ref": ref}, "ref": ref}
+    if append_journal_rows(jobs, [row]) == 0:
+        raise ValueError(f"ref {ref} already recorded")
+    return row
+
+
+def record_link(jobs, ref, guard, test, commit, now=None):
+    """Append {ref, kind, guard, test, commit, at} to jobs/ratchet.jsonl under jobs/ratchet.lock (design 5.5).
+    `kind` is the incident's own; `at` is the time of writing. The incident and already-linked checks and the
+    append all happen under the lock. Raises ValueError and writes nothing on a refusal."""
+    import proc  # ponytail: as append_journal_rows, only the writer needs the lock helper
+    _line("guard", guard)
+    _line("test", test)
+    if not isinstance(commit, str) or not COMMIT_RE.fullmatch(commit):
+        raise ValueError("commit must match [0-9a-f]{7,40}")
+    jobs.mkdir(parents=True, exist_ok=True)
+    with (jobs / "ratchet.lock").open("w") as held:
+        proc.lock(held)
+        kinds = [kind for (_, r), (kind, _) in _incidents(jobs).items() if r == ref]
+        if not kinds:
+            raise ValueError(f"ref {ref} is not an incident")
+        if len(kinds) > 1:
+            raise ValueError(f"ref {ref} is ambiguous")
+        path = jobs / "ratchet.jsonl"
+        if any(r.get("ref") == ref and _filled(r, "guard") and _filled(r, "test") for r in _jsonl(path)):
+            raise ValueError(f"ref {ref} is already linked")
+        at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        row = {"ref": ref, "kind": kinds[0], "guard": guard, "test": test, "commit": commit, "at": at}
+        with open(path, "a", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n")
+    return row

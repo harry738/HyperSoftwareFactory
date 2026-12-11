@@ -2,6 +2,8 @@
 
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -48,7 +50,8 @@ def test_ok_result_and_command():
     assert argv[-1] == "GH_TOKEN=None", argv  # agents hold no GitHub token
     assert json.loads(argv[argv.index("--settings") + 1]) == {"env": {}} and "--mcp-config" not in argv, argv
     assert r == {"contract": "1", "lab": "claude", "ok": True, "exit_class": "ok", "text": "done", "cost_usd": 0.25,
-                 "usage": {"output_tokens": 7}, "session": "s-1", "returncode": 0}, r
+                 "usage": {"output_tokens": 7}, "session": "s-1", "returncode": 0,
+                 "retry_not_before": None}, r
     for flag in (["--model", "opus"], ["--output-format", "stream-json"], ["--max-turns", "3"],
                  ["--max-budget-usd", "1.5"], ["--permission-mode", "dontAsk"], ["--tools", "Read", "Bash"],
                  ["--setting-sources", "project", "--strict-mcp-config"]):
@@ -119,6 +122,110 @@ def test_run_builds_its_argv_only_through_the_harness():
     text = (BIN / "run").read_text(encoding="utf-8")
     assert '"-p"' not in text and "'-p'" not in text, "factory/bin/run builds a claude argv of its own"
     assert "harness.claude_command" in text
+
+
+ENV_STAND_IN = r"""import sys
+mode, marker = sys.argv[1], sys.argv[2]
+open(marker, "w").write(" ".join(sys.argv[3:]))
+if sys.argv[3:] == ["--version"] and mode == "version":
+    print("9.9.9 (Claude Code)")
+"""
+KEY = "sk-ant-not-a-real-key-123"
+
+
+def env_stand_in(mode):
+    tmp = Path(tempfile.mkdtemp())
+    (tmp / "claude.py").write_text(ENV_STAND_IN, encoding="utf-8")
+    marker = tmp / "ran"
+    return f"{Path(sys.executable).as_posix()} {(tmp / 'claude.py').as_posix()} {mode} {marker.as_posix()}", marker
+
+
+def lab_rows(lab, cli, key=None):
+    saved = {k: os.environ.get(k) for k in ("FACTORY_CLAUDE", "ANTHROPIC_API_KEY")}
+    os.environ["FACTORY_CLAUDE"] = cli
+    os.environ.pop("ANTHROPIC_API_KEY", None)
+    if key is not None:
+        os.environ["ANTHROPIC_API_KEY"] = key
+    try:
+        rows = harness.test_environment(lab)
+    finally:
+        for k, v in saved.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+    assert all(set(r) == {"id", "status", "what"} and r["status"] in ("pass", "warn", "fail")
+               and isinstance(r["id"], str) and isinstance(r["what"], str) for r in rows), rows
+    return rows
+
+
+def test_environment_claude_found_with_a_version():
+    rows = lab_rows("claude", env_stand_in("version")[0])
+    assert [r["id"] for r in rows] == ["claude", "claude-version", "claude-api-key"], rows
+    assert rows[0] == {"id": "claude", "status": "pass", "what": "Claude Code installed"}, rows
+    assert rows[1] == {"id": "claude-version", "status": "pass", "what": "Claude Code version 9.9.9 (Claude Code)"}, rows
+    assert rows[2] == {"id": "claude-api-key", "status": "pass", "what": "no ANTHROPIC_API_KEY in the environment"}, rows
+    assert lab_rows("claude", env_stand_in("version")[0], key="")[2]["status"] == "pass"  # empty is not set
+
+
+def test_environment_claude_missing_or_silent():
+    cli, marker = env_stand_in("version")
+    rows = lab_rows("claude", "no-such-claude-cli-xyz " + cli)
+    assert rows[0]["status"] == "fail" and rows[1] == {"id": "claude-version", "status": "warn", "what": "Claude Code version"}, rows
+    rows = lab_rows("claude", env_stand_in("silent")[0])
+    assert rows[0]["status"] == "pass" and rows[1]["status"] == "warn", rows
+
+
+def test_environment_api_key_fails_without_showing_it():
+    rows = lab_rows("claude", env_stand_in("version")[0], key=KEY)
+    key = rows[2]
+    assert key["id"] == "claude-api-key" and key["status"] == "fail", rows
+    assert "ANTHROPIC_API_KEY" in key["what"] and "subscription login" in key["what"], key
+    assert KEY not in json.dumps(rows), rows
+
+
+def test_environment_unknown_lab_runs_nothing():
+    cli, marker = env_stand_in("version")
+    rows = lab_rows("codex", cli)
+    assert len(rows) == 1 and rows[0]["id"] == "unsupported" and rows[0]["status"] == "fail" and "codex" in rows[0]["what"], rows
+    assert not marker.exists(), "an unknown lab started the CLI"
+    lab_rows("claude", cli)
+    assert marker.exists(), "the stand-in writes its marker when run"
+
+
+def test_factory_check_shows_the_lab_rows():
+    home = Path(tempfile.mkdtemp(prefix="factory-harness-check-"))
+    conf = home / "projects" / "alpha"
+    conf.mkdir(parents=True)
+    shutil.copy(BIN.parent / "config.json", conf / "config.json")
+    (conf / "checks.sh").write_text("exit 0\n", encoding="utf-8")
+    (home / "work" / "alpha" / "repo").mkdir(parents=True)
+    fail = f"{Path(sys.executable).as_posix()} -c \"import sys; sys.exit(1)\""
+
+    def check(mode, *extra, key=None):
+        env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
+        env.update({"FACTORY_HOME": str(home), "FACTORY_GH": fail, "FACTORY_CLAUDE": env_stand_in(mode)[0]})
+        if key:
+            env["ANTHROPIC_API_KEY"] = key
+        res = subprocess.run([sys.executable, "-X", "utf8", str(BIN / "factory"), "check", "alpha", *extra],
+                             capture_output=True, text=True, env=env)
+        assert res.returncode == 0, res.stdout + res.stderr
+        return res.stdout
+
+    rows = json.loads(check("version", "--json"))
+    ids = [r["id"] for r in rows]
+    lab = {r["id"]: r for r in rows if r["id"] in ("claude", "claude-version", "claude-api-key")}
+    assert all(ids.count(i) == 1 for i in ("claude", "claude-version", "claude-api-key", "claude-auth")), ids
+    assert all(set(r) == {"id", "ok", "what", "fix", "change", "status"} and r["ok"] is (r["status"] == "pass")
+               and r["change"] == "" and r["fix"] for r in lab.values()), lab
+    assert lab["claude-version"]["what"] == "Claude Code version 9.9.9 (Claude Code)" and lab["claude-api-key"]["ok"], lab
+    assert not any("status" in r for r in rows if r["id"] not in lab), rows
+
+    keyed = {r["id"]: r for r in json.loads(check("version", "--json", key=KEY))}["claude-api-key"]
+    assert keyed["ok"] is False and keyed["status"] == "fail", keyed
+    out = check("version", key=KEY)
+    assert KEY not in out, out
+    assert any(l.startswith("  NO   ") and "ANTHROPIC_API_KEY" in l for l in out.splitlines()), out
+    assert "  yes  Claude Code installed" in out and "  yes  Claude Code version 9.9.9 (Claude Code)" in out, out
+    out = check("silent")
+    assert any(l.startswith("  warn Claude Code version: ") for l in out.splitlines()), out
 
 
 if __name__ == "__main__":

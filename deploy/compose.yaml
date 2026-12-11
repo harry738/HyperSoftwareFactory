@@ -30,7 +30,7 @@ services:
         HSF_REVISION: ${HSF_REVISION:-}
       # A version tag beside software-factory:local, which every service and job container runs.
       tags: ["software-factory:${HSF_VERSION:-dev}"]
-    command: ["sleep", "infinity"]
+    command: ["factory", "supervise"]
     networks: [inside]
     # egress-model first: its read-write mount of the quota volume fills a new volume from the image, owner and all.
     depends_on: [egress, egress-model]
@@ -56,6 +56,8 @@ services:
       # In docker mode, job containers never receive CLAUDE_CODE_OAUTH_TOKEN; egress-model holds it instead.
       - CLAUDE_CODE_OAUTH_TOKEN
       - GH_TOKEN
+      - FACTORY_LOOP_PROJECTS
+      - FACTORY_LOOP_EVERY
 
   launcher:
     <<: *locked

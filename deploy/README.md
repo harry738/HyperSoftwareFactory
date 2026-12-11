@@ -45,12 +45,37 @@ The operator does these steps; nothing in the factory does them on its own. Run 
    dc exec control factory status <project>
    ```
 
-7. To keep working the queue, start the loop inside `control`, and stop it with its stop file. The stop file is read between runs, so a run in progress finishes first. The loop does not delete the file; remove it before starting the loop again. A loop started with `dc exec -d` ends when `control` restarts (`dc up`, `dc restart` or a reboot), so start it again after one.
+7. To keep working the queue, list the projects in `deploy/.env` and start `control` again. Its command, `factory supervise`, starts one `factory loop <project> --every <FACTORY_LOOP_EVERY>` for each project in `FACTORY_LOOP_PROJECTS` (names separated by spaces or commas; `FACTORY_LOOP_EVERY` is in seconds, default `600`). With no project listed it starts nothing and idles, as before.
+
+   ```sh
+   # deploy/.env
+   GH_TOKEN=<token>
+   FACTORY_LOOP_PROJECTS=<project>
+   FACTORY_LOOP_EVERY=600
+   ```
+
+   ```sh
+   dc up -d
+   dc logs control
+   dc exec control tail factory-home/work/<project>/loop.log
+   ```
+
+   Before you list a project, stop any loop for it outside `control`, such as a scheduled task on the host. The run lock does not work across factory homes, so two loops would build the same queue.
+
+   Listed projects start again whenever `control` starts (`dc up`, `dc restart` or a reboot). A loop that exits non-zero is restarted after `FACTORY_LOOP_EVERY` seconds, then twice as long each time up to 15 minutes; after 5 such exits in a row it is left down until `control` restarts. A name that is not an onboarded project is skipped. `dc logs control` shows each start, skip, exit and restart; each loop's output goes to `work/<project>/loop.log`.
+
+   The stop file still stops a listed project. It is read between runs, so a run in progress finishes first. The loop does not delete the file, and `control` does not start a project whose stop file exists, so the project stays stopped until you remove the file and restart `control`.
+
+   ```sh
+   dc exec control touch factory-home/work/<project>/stop
+   dc exec control rm factory-home/work/<project>/stop
+   dc restart control
+   ```
+
+   For a project that is not listed, you can still start a loop by hand. A loop started with `dc exec -d` does not start again when `control` restarts. Do not start one for a listed project: its runs are only refused by the run lock.
 
    ```sh
    dc exec -d -e GH_TOKEN control sh -c 'factory loop <project> --every 600 >> factory-home/work/<project>/loop.log 2>&1'
-   dc exec control touch factory-home/work/<project>/stop
-   dc exec control rm factory-home/work/<project>/stop
    ```
 
 `factory run` and each run of the loop hold `work/<project>/run.lock`. A second run for the same project, from another `factory run` or a second loop, is refused while one is in progress and exits 1 with `a run for <project> is already in progress`. The lock is held by the run's `factory` process and by the run it starts, so it goes when both have ended, however they end, and a crashed run leaves nothing to clean up. On Windows only the `factory` process holds it: if you end that process alone, end its `run` process too. Only `control` should run a project: a loop on the host and one in `control` use different factory homes, so they do not see each other's lock.
@@ -68,6 +93,18 @@ HSF_VERSION=$(cat factory/VERSION) HSF_REVISION=$(git rev-parse --short HEAD) do
 The image is then also tagged `software-factory:<version>` beside `software-factory:local`, which every service and job container runs, and carries the OCI labels `org.opencontainers.image.version` and `org.opencontainers.image.revision` (`docker inspect software-factory:local`). `HSF_REVISION` is set in the image, so `factory --version` in a container, which has no `.git`, prints `hsf <version>+<commit>`. A `HSF_VERSION` other than `factory/VERSION` fails the build. Built without them, the extra tag is `software-factory:dev`, the labels are empty and `factory --version` prints `+unknown`.
 
 Clones, worktrees and job records are in the `software-factory-work` volume, mounted at `factory-home/work` in `control`. An install from before the launcher kept them in the `home` volume, where the new mount hides them: copy that folder into the new volume before upgrading, or let running jobs finish first.
+
+## Updating the engine
+
+To move the engine to the newest `main`, run from the repo root on the host:
+
+```sh
+python deploy/update.py [--wait <seconds>]   # --wait defaults to 3600
+```
+
+It refuses, exits 1 and changes nothing when the checkout has uncommitted or untracked files, is not on branch `main`, cannot fast-forward to `origin/main`, or `control` is not running. When `control` already runs `origin/main`, it prints `already at <identity>` and stops. Otherwise it takes every project's `run.lock` inside `control`, so a `factory run` or loop run in progress finishes and no new one starts; it never stops a run. If a run is still going after `--wait` seconds, it gives up with nothing built or restarted. It also gives up without a restart if the checkout changed while it waited, or if the lock holder in `control` ended before the restart (past its deadline, or `control` restarted). Once it holds every lock it fast-forwards the checkout, builds the image with `HSF_VERSION` and `HSF_REVISION`, recreates the services with `up -d --no-build --force-recreate`, and checks that `factory --version` in `control` reports the new commit.
+
+Recreating `control` ends anything else running in it: do not run an update while a manual `factory job`, `grade` or `roadmap sync` is running. The opt-in `console` is not recreated: run `dc --profile console up -d --force-recreate console` after an update. Loops listed in `FACTORY_LOOP_PROJECTS` start again with the new `control` (step 7); a loop started by hand with `dc exec -d` has ended and has to be started again.
 
 ## Job containers
 
