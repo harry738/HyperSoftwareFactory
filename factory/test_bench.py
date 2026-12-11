@@ -147,6 +147,63 @@ def test_cli_refuses_an_incomplete_import():
                        capture_output=True, text=True, env={**os.environ, "FACTORY_HOME": str(HOME)})
     assert r.returncode == 1 and r.stderr.startswith("factory: bench: import needs --from and --suite"), (r.returncode, r.stderr)
 
+def change_repo(name, before, after, config=()):
+    """(repo, base, fix): a repo whose one change turns the bytes files `before` into `after` (None deletes)."""
+    repo = TMP / name
+    repo.mkdir()
+    subprocess.run(GIT + ["init", "-q", "-b", "main"], cwd=repo, check=True)
+    for key, value in config:
+        subprocess.run(["git", "config", key, value], cwd=repo, check=True)
+    shas = []
+    for files in (before, after):
+        for f, data in files.items():
+            path = repo / f
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.unlink(missing_ok=True) if data is None else path.write_bytes(data)
+        subprocess.run(GIT + ["add", "-A"], cwd=repo, check=True, capture_output=True)
+        subprocess.run(GIT + ["commit", "-q", "-m", "c"], cwd=repo, check=True, capture_output=True)
+        shas.append(subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True,
+                                   text=True).stdout.strip())
+    return repo, shas[0], shas[1]
+
+
+def hidden_tests_at_base(repo, base, fix):
+    patch = bench.split_change(repo, base, fix, bench.TEST_GLOBS)
+    dest = TMP / (repo.name + "-co")
+    bench.checkout(repo, base, dest)
+    assert bench.put_hidden_tests(dest, base, patch), patch
+    return patch, dest
+
+
+def test_hidden_tests_keep_utf8_bytes():
+    test = "def test_cafe():\n    assert 'caf\u00e9'\n".encode("utf-8")
+    repo, base, fix = change_repo("utf8", {"a.txt": b"a\n"}, {"a.txt": b"b\n", "tests/test_cafe.py": test})
+    _, dest = hidden_tests_at_base(repo, base, fix)
+    got = (dest / "tests/test_cafe.py").read_bytes().replace(b"\r\n", b"\n")  # Windows: core.autocrlf
+    assert got == test, got
+
+
+def test_hidden_tests_carry_binary_fixtures_and_ignore_diff_config():
+    png = bytes(range(256)) * 4
+    repo, base, fix = change_repo(
+        "binary", {"a.txt": b"a\n"},
+        {"a.txt": b"b\n", "tests/img.png": png, "tests/test a.py": b"def test_a():\n    assert True\n"},
+        config=[("diff.noprefix", "true"), ("diff.mnemonicPrefix", "true"), ("core.quotePath", "true")])
+    patch, dest = hidden_tests_at_base(repo, base, fix)
+    assert (dest / "tests/img.png").read_bytes() == png
+    assert sorted(bench.patch_files(patch)) == ["tests/img.png", "tests/test a.py"], patch
+
+
+def test_runner_gets_only_test_modules_that_exist_after_the_change():
+    repo, base, fix = change_repo(
+        "fixtures", {"a.txt": b"a\n", "tests/test_old.py": b"def test_o():\n    pass\n"},
+        {"a.txt": b"b\n", "tests/test_old.py": None, "tests/data/x.json": b"{}\n", "tests/conftest.py": b"\n",
+         "tests/check_test.py": b"def test_c():\n    pass\n", "tests/test_new.py": b"def test_n():\n    pass\n"})
+    patch = bench.split_change(repo, base, fix, bench.TEST_GLOBS)
+    assert sorted(bench.patch_files(patch)) == ["tests/check_test.py", "tests/conftest.py", "tests/data/x.json",
+                                                "tests/test_new.py", "tests/test_old.py"], patch
+    assert sorted(bench.test_files(patch)) == ["tests/check_test.py", "tests/test_new.py"], patch
+
 
 if __name__ == "__main__":
     setup()

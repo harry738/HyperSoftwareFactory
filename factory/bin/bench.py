@@ -48,18 +48,19 @@ def bench_dir(project):
 
 
 def git(*args, cwd=None):
-    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    """git's stdout as text. UTF-8 with surrogateescape, so a patch written back the same way keeps its bytes."""
+    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, encoding="utf-8", errors="surrogateescape")
     if r.returncode:
         raise BenchError(f"git {args[0]}: {(r.stderr or r.stdout).strip()[:300]}")
     return r.stdout
 
 
 def git_ok(*args, cwd=None):
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True).returncode == 0
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True).returncode == 0
 
 
 def gh_json(*args):
-    r = subprocess.run([*GH, *args], capture_output=True, text=True)
+    r = subprocess.run([*GH, *args], capture_output=True, encoding="utf-8", errors="replace")
     if r.returncode:
         raise BenchError(f"gh {' '.join(args[:2])}: {(r.stderr or r.stdout).strip()[:300]}")
     return json.loads(r.stdout)
@@ -88,9 +89,34 @@ def is_test(path, globs):
     return any(fnmatch.fnmatch(path, g) for g in globs)
 
 
+def patch_entries(patch):
+    """[(path, deleted)] for a diff from split_change. Without renames both sides of `diff --git a/X b/X` are the
+    same path, so X is the first half; that holds for paths with spaces too."""
+    # ponytail: a path git still quotes (tab, newline, double quote) is not read; such test files are rare.
+    out = []
+    for line in patch.splitlines():
+        if line.startswith("diff --git a/"):
+            rest = line[len("diff --git "):]
+            n = (len(rest) - 5) // 2
+            if rest[2 + n:] == " b/" + rest[2:2 + n]:
+                out.append([rest[2:2 + n], False])
+        elif line.startswith("deleted file mode") and out:
+            out[-1][1] = True
+    return [tuple(e) for e in out]
+
+
 def patch_files(patch):
-    """The paths a unified diff writes."""
-    return re.findall(r"^diff --git a/\S+ b/(\S+)$", patch, re.M)
+    """The paths a diff from split_change writes or deletes."""
+    return [path for path, _ in patch_entries(patch)]
+
+
+def test_files(patch):
+    """The test modules the patch leaves in place: what the test runner is given. Fixtures, conftest.py and deleted
+    files stay out, since pytest stops on a missing or uncollectable path."""
+    # ponytail: pytest's default module names only; a suite whose test files are named otherwise needs a test_cmd
+    # that ignores {files} until this reads the suite's own pattern.
+    return [path for path, deleted in patch_entries(patch)
+            if not deleted and any(fnmatch.fnmatch(Path(path).name, g) for g in ("test_*.py", "*_test.py"))]
 
 
 def clean_brief(text):
@@ -113,7 +139,7 @@ def run_tests(checkout, suite, files):
         argv = ["docker", "run", "--rm", "--network", "none", "-v", f"{Path(checkout).resolve()}:/w", "-w", "/w",
                 suite["image"], "bash", "-c", cmd]
     try:
-        r = subprocess.run(argv, cwd=checkout, capture_output=True, text=True,
+        r = subprocess.run(argv, cwd=checkout, capture_output=True, encoding="utf-8", errors="replace",
                            timeout=suite.get("test_timeout_seconds", 1800))
     except subprocess.TimeoutExpired:
         return {}
@@ -134,7 +160,7 @@ def put_hidden_tests(dest, base, test_patch):
         else:
             (Path(dest) / f).unlink(missing_ok=True)
     patch = Path(dest) / ".bench-test.patch"
-    patch.write_text(test_patch, encoding="utf-8", newline="\n")
+    patch.write_text(test_patch, encoding="utf-8", errors="surrogateescape", newline="\n")
     ok = git_ok("apply", "--whitespace=nowarn", patch.name, cwd=dest)
     patch.unlink()
     return ok
@@ -146,14 +172,19 @@ def split_change(mirror, base, fix, globs):
     tests = [n for n in names if is_test(n, globs)]
     if not tests or len(tests) == len(names):
         raise Drop("needs both test and non-test changes")
-    return git("diff", "--no-color", base, fix, "--", *tests, cwd=mirror)
+    # One fixed format whatever the user's git config says: binary hunks, no external diff or textconv, a/ b/
+    # prefixes, unquoted paths, no renames (so patch_entries can read each path).
+    return git("-c", "core.quotePath=false", "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color",
+               "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", base, fix, "--", *tests, cwd=mirror)
 
 
 def validate(mirror, suite, base, fix, test_patch, work):
     """(FAIL_TO_PASS, PASS_TO_PASS) for the change, or Drop with the reason."""
     # ponytail: only the test files the change touched run, so PASS_TO_PASS is narrow; widen it to the whole
     # suite if bench runs miss regressions outside those files.
-    files = patch_files(test_patch)
+    files = test_files(test_patch)
+    if not files:
+        raise Drop("no test module to run")
     before, after = Path(work) / "before", Path(work) / "after"
     checkout(mirror, base, before)
     if not put_hidden_tests(before, base, test_patch):
