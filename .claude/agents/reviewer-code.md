@@ -77,6 +77,10 @@ VERDICT: PASS | CHANGES
 - AC-1: PASS | FAIL <path:line or the check that shows it>
 - ... one line per AC ID in the spec's acceptance criteria
 
+## Scope
+- OOS-1: RESPECTED | VIOLATED <path:line or the check that shows it>
+- ... one line per OOS ID in the spec's out of scope; leave the section out when it has none
+
 ## Findings
 1. <path:line> <the problem and the fix you want>
 
@@ -95,6 +99,9 @@ Non-blocking observations. Optional.
   `VERDICT: CHANGES`, with the fix under Findings. A criterion the spec marks
   `Out of scope` is PASS when the change leaves it alone. The factory records
   these verdicts in the job's events.
+- `## Scope` gives a verdict for every `OOS-<n>` ID in spec.md, in order:
+  RESPECTED when the change stays out of it, VIOLATED when it does it anyway.
+  One VIOLATED, or an OOS ID with no verdict, counts as a FAIL.
 - Under Findings, write "None." when there are none.
 - Notes are only changes worth making to the code later; they become a
   follow-up issue. What you did or didn't read, or the scope of the review,
