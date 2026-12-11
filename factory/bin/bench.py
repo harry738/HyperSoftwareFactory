@@ -5,16 +5,19 @@ Usage (through factory/bin/factory):
                        [--test-cmd <cmd>] [--image <image>]
   factory bench setup <project> <suite>
   factory bench run <project> <suite> [--tasks id,...] [--smoke] [--draft] [--resume <run-id>]
+  factory bench compare <project> <run-a> <run-b>
 
 Everything lives in $FACTORY_HOME/projects/<project>/bench/. Design: docs/specs/2026-12-11-replay-benchmark-design.md
 """
 
 import fnmatch
 import json
+import math
 import os
 import re
 import shlex
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -35,7 +38,8 @@ NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 USAGE = ("usage: factory bench import <project> --from <owner/repo> --suite <name> [--limit N] [--clone-from <path>] "
          "[--test-cmd <cmd>] [--image <image>]\n"
          "       factory bench setup <project> <suite>\n"
-         "       factory bench run <project> <suite> [--tasks id,...] [--smoke] [--draft] [--resume <run-id>]")
+         "       factory bench run <project> <suite> [--tasks id,...] [--smoke] [--draft] [--resume <run-id>]"
+         "\n       factory bench compare <project> <run-a> <run-b>")
 TOKENS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN")
 # What a job leaves under work/<project>/ besides jobs/: docker mode's clones and the stage folders, by job id.
 JOB_STATE = ("worktrees", "runs", "sessions", "holdout-sessions", "caches/jobs")
@@ -555,7 +559,87 @@ def run_suite(project, name, only=None, smoke=False, draft=False, resume=None, o
         with (run_dir / "results.jsonl").open("a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(row) + "\n")
         out(f"bench: {task['instance_id']} {row['status']} {row.get('reason') or ''}".rstrip())
+    write_summary(run_dir)
     return run_dir
+
+
+def cost_per_resolved(rows):
+    resolved = sum(r["status"] == "resolved" for r in rows)
+    return round(sum(r.get("cost_usd") or 0 for r in rows) / resolved, 2) if resolved else None
+
+
+def summary(rows):
+    """The scorecard numbers for a run's rows. Errors measure the bench setup, so they stay out of the rates."""
+    scored = [r for r in rows if r["status"] != "error"]
+    walls = sorted(r["wall_min"] for r in scored)
+    share = (lambda n: round(n / len(scored), 3)) if scored else (lambda n: None)
+    return {"tasks": len(rows), "errors": len(rows) - len(scored),
+            "resolved": sum(r["status"] == "resolved" for r in scored),
+            "resolve_rate": share(sum(r["status"] == "resolved" for r in scored)),
+            "median_wall_min": statistics.median(walls) if walls else None,
+            "p90_wall_min": walls[math.ceil(0.9 * len(walls)) - 1] if walls else None,
+            "median_gate_min": statistics.median(r["gate_min"] for r in scored) if scored else None,
+            "mean_rounds": round(statistics.mean(r["rounds"] for r in scored), 2) if scored else None,
+            "cost_per_resolved": cost_per_resolved(rows),
+            "escalation_rate": share(sum(r.get("outcome") == "needs-human" for r in scored)),
+            "comparable": bool(rows) and (len(rows) - len(scored)) * 4 <= len(rows)}
+
+
+def verdict(a, b, smoke=False):
+    """better | worse | no clear change, for run b against run a, on the tasks both scored."""
+    sa = {r["instance_id"]: r for r in a if r["status"] != "error"}
+    sb = {r["instance_id"]: r for r in b if r["status"] != "error"}
+    common = sorted(set(sa) & set(sb))
+    if not common:
+        return "no clear change"
+    ra, rb = [sa[i] for i in common], [sb[i] for i in common]
+    drop = sum(r["status"] == "resolved" for r in ra) - sum(r["status"] == "resolved" for r in rb)
+    margin = 1 if smoke else 2
+
+    def rise(x, y):
+        return None if not x or y is None else (y - x) / x
+
+    changes = [c for c in (rise(statistics.median(r["wall_min"] for r in ra), statistics.median(r["wall_min"] for r in rb)),
+                           rise(cost_per_resolved(ra), cost_per_resolved(rb))) if c is not None]
+    if drop >= margin or any(c >= 0.25 for c in changes):  # any worse sign wins: controls only tighten
+        return "worse"
+    if drop <= -margin or any(c <= -0.25 for c in changes):
+        return "better"
+    return "no clear change"
+
+
+def summary_text(head, s):
+    title = (f"suite {head['suite']}  build {head.get('engine_build')}  started {head.get('started')}"
+             + ("  (draft)" if head.get("draft") else "") + ("" if s["comparable"] else "  RESULTS NOT COMPARABLE"))
+    rows = [f"| {k} | {v} |" for k, v in s.items() if k != "comparable"]
+    return "\n".join([title, "", "| Metric | Value |", "|---|---|", *rows]) + "\n"
+
+
+def write_summary(run_dir):
+    head = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+    (run_dir / "summary.md").write_text(summary_text(head, summary(read_rows(run_dir / "results.jsonl"))),
+                                        encoding="utf-8", newline="\n")
+
+
+def compare_runs(project, a, b):
+    """Both scorecards and the verdict of b against a. Refuses drafts, different suites and runs not comparable."""
+    runs = bench_dir(project) / "runs"
+    heads, rows = [], []
+    for run_id in (a, b):
+        if not NAME.fullmatch(run_id) or not (runs / run_id / "run.json").exists():
+            raise BenchError(f"no run {run_id}")
+        heads.append(json.loads((runs / run_id / "run.json").read_text(encoding="utf-8")))
+        rows.append(read_rows(runs / run_id / "results.jsonl"))
+    if heads[0]["suite"] != heads[1]["suite"]:
+        raise BenchError(f"runs of different suites ({heads[0]['suite']}, {heads[1]['suite']}) are not compared")
+    if any(h.get("draft") for h in heads):
+        raise BenchError("a draft run is not compared")
+    sums = [summary(r) for r in rows]
+    if not all(s["comparable"] for s in sums):
+        raise BenchError("results not comparable: more than a quarter of a run's tasks are errors")
+    lines = [f"{'metric':<20}{a:>22}{b:>22}"] + [f"{k:<20}{str(sums[0][k]):>22}{str(sums[1][k]):>22}"
+                                                  for k in sums[0] if k != "comparable"]
+    return "\n".join(lines + [f"verdict: {verdict(rows[0], rows[1], heads[0].get('smoke') and heads[1].get('smoke'))}"])
 
 
 def options(args, names, flags=()):
@@ -593,6 +677,9 @@ def main(argv):
             run_dir = run_suite(argv[1], argv[2], o["--tasks"].split(",") if "--tasks" in o else None,
                                 bool(o.get("--smoke")), bool(o.get("--draft")), o.get("--resume"))
             print(f"bench: results in {run_dir / 'results.jsonl'}")
+            return 0
+        if argv[:1] == ["compare"] and len(argv) == 4:
+            print(compare_runs(argv[1], argv[2], argv[3]))
             return 0
         raise BenchError(USAGE)
     except (BenchError, ValueError) as e:

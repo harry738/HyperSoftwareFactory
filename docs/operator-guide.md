@@ -41,6 +41,7 @@ Replace 42 with your issue number. Every run first fast-forwards the project's c
 3. Read every brief in `tasks.jsonl`. In `suite.json`, list three cheap tasks under `smoke` and set `frozen` to `true`. A frozen suite is never edited: a change is a new suite version.
 4. `factory bench setup <bench project> <suite>` creates the project's local origin and onboards it with the offline `gh`.
 5. `factory bench run <bench project> <suite>` runs every task; `--smoke` runs the smoke list; `--resume <run-id>` continues a stopped run with that run's own task selection. Results are in `bench/runs/<run-id>/results.jsonl`; a rerun task's earlier files are in its `attempt-N/` folder, and what an interrupted task left (job folders, unbundled branches) is in the next task's `stale/` folder.
+6. Each run also writes `bench/runs/<run-id>/summary.md`, its scorecard. `factory bench compare <bench project> <run-a> <run-b>` prints both scorecards and a `better`, `worse` or `no clear change` verdict for run b; it refuses draft runs, runs of different suites, and runs where more than a quarter of the tasks are errors.
 
 Use the docker runner for a bench project: in local mode a stage agent runs on this machine, where `tasks.jsonl` holds the hidden tests. Bench runs never push to GitHub and hold no GitHub token; the hidden-test run on a PR branch sees none of the operator's tokens either.
 

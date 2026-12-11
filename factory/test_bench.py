@@ -271,6 +271,7 @@ def test_run_scores_each_task_and_resumes():
     assert sorted(brief) == ["instance_id", "problem_statement"], brief  # the hidden tests never reach the job
     assert (run_dir / "demo-v1-2" / "branch.bundle").exists() and (run_dir / "demo-v1-2" / "jobs" / "events.jsonl").exists()
     assert not (HOME / "work" / "bench-demo" / "jobs").exists()
+    assert "| resolved | 1 |" in (run_dir / "summary.md").read_text(encoding="utf-8")
     assert bench.run_suite("bench-demo", "demo-v1", resume=run_dir.name) == run_dir
     assert len(bench.read_rows(run_dir / "results.jsonl")) == 2
 
@@ -390,6 +391,41 @@ def test_resume_after_an_interrupt_starts_the_task_fresh_and_keeps_the_leftovers
     assert (folder / "attempt-1" / "jobs" / "events.jsonl").exists()
     assert (folder / "stale" / "worktrees" / "001-add-feature-txt" / "old.txt").exists()
     assert "refs/heads/factory/001-old" in bench.git("bundle", "list-heads", str(folder / "stale" / "origin.bundle"))
+
+
+def row(i, status, wall=10.0, cost=2.0, outcome_="pr-ready"):
+    return {"instance_id": f"t-{i}", "status": status, "outcome": outcome_, "wall_min": wall, "gate_min": 3.0,
+            "rounds": 1, "cost_usd": cost}
+
+
+def test_summary_counts_errors_apart():
+    rows = [row(1, "resolved"), row(2, "resolved", wall=20.0), row(3, "unresolved", outcome_="needs-human"),
+            {**row(4, "error"), "reason": "environment"}]
+    s = bench.summary(rows)
+    assert (s["tasks"], s["errors"], s["resolved"], s["resolve_rate"]) == (4, 1, 2, 0.667), s
+    assert s["median_wall_min"] == 10.0 and s["p90_wall_min"] == 20.0 and s["escalation_rate"] == 0.333, s
+    assert s["cost_per_resolved"] == 4.0 and s["comparable"] is True, s
+    assert bench.summary([row(1, "error"), row(2, "error"), row(3, "resolved")])["comparable"] is False
+
+
+def test_verdict_needs_a_clear_margin():
+    base = [row(i, "resolved") for i in range(10)]
+    assert bench.verdict(base, base[:8] + [row(8, "unresolved"), row(9, "unresolved")]) == "worse"
+    assert bench.verdict(base, base[:9] + [row(9, "unresolved")]) == "no clear change"
+    assert bench.verdict(base, base[:9] + [row(9, "unresolved")], smoke=True) == "worse"
+    assert bench.verdict(base, [row(i, "resolved", wall=13.0) for i in range(10)]) == "worse"
+    assert bench.verdict(base, [row(i, "resolved", wall=7.0) for i in range(10)]) == "better"
+    runs = bench.bench_dir("bench-demo") / "runs"
+    for name, suite in (("cmp-a", "demo-v1"), ("cmp-b", "demo-v2")):
+        (runs / name).mkdir(parents=True, exist_ok=True)
+        (runs / name / "run.json").write_text(json.dumps({"suite": suite, "smoke": False, "draft": False}))
+        bench.write_rows(runs / name / "results.jsonl", base)
+    try:
+        bench.compare_runs("bench-demo", "cmp-a", "cmp-b")
+    except bench.BenchError as e:
+        assert "different suites" in str(e), e
+    else:
+        raise AssertionError("runs of different suites were compared")
 
 
 if __name__ == "__main__":
