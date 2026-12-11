@@ -18,6 +18,7 @@ sys.path.insert(0, str(BIN))
 TMP = Path(tempfile.mkdtemp(prefix="factory-bench-test-"))
 HOME = TMP / "home"
 os.environ["FACTORY_HOME"] = str(HOME)
+os.environ["BENCH_ALLOW_LOCAL"] = "1"  # these tests run jobs in local mode; bench refuses that without it
 import bench  # noqa: E402  factory/bin/bench.py, after FACTORY_HOME is set
 
 PY = Path(sys.executable).as_posix()
@@ -420,14 +421,20 @@ def test_judge_maps_each_ending_to_error_or_unresolved():
              ({"prs": []}, [], None, ("unresolved", "no_pr")),
              ({"prs": [{"number": 100, "head": "factory/gone"}]}, [], None, ("unresolved", "no_pr")),
              (pr, [], None, ("unresolved", "test_patch_conflict")),
-             (pr, [], {}, ("error", "environment"))]
+             (pr, [], {}, ("unresolved", "tests did not run")),  # import saw them run at fix_sha: the branch's
+             (pr, [], bench.Unsafe("harness path x is a link"),
+              ("unresolved", "harness path x is a link"))]
     real = bench.score
     try:
         for n, (gh_state, usage, results, want) in enumerate(cases):
             folder = TMP / "judge" / str(n)
             folder.mkdir(parents=True)
             (folder / "gh.json").write_text(json.dumps(gh_state))
-            bench.score = lambda *_, results=results: results
+            def fake(*_, results=results):
+                if isinstance(results, Exception):
+                    raise results
+                return results
+            bench.score = fake
             row = bench.judge({}, task, origin, folder, {**bench.blank_row(task), "outcome": "pr-ready"}, usage)
             assert (row["status"], row["reason"]) == want, (n, row)
     finally:
@@ -675,12 +682,13 @@ def test_smoke_compares_only_finished_comparable_runs_of_one_suite():
 
 def test_score_puts_the_test_harness_files_back_before_the_hidden_tests_run():
     repo, base, fix = change_repo(
-        "harness", {"a.txt": b"a\n", "pytest.ini": b"[pytest]\n"},
-        {"a.txt": b"b\n", "pytest.ini": b"[pytest]\naddopts = -q\n", "tests/test_new.py": b"x\n"})
+        "harness", {"a.txt": b"a\n", "pytest.ini": b"[pytest]\naddopts = -q\n"},
+        {"a.txt": b"b\n", "tests/test_new.py": b"x\n"})
     subprocess.run(GIT + ["checkout", "-q", "-b", "agent", base], cwd=repo, check=True)
-    for f, text in (("a.txt", "b\n"), ("pytest.ini", "[pytest]\naddopts = -p forged\n"), ("conftest.py", "forged\n"),
-                    ("src/pkg/conftest.py", "forged\n"), ("sitecustomize.py", "forged\n"), ("x.pth", "forged\n"),
-                    ("tox.ini", "forged\n")):
+    forged = ("conftest.py", "src/pkg/conftest.py", "sitecustomize.py", "x.pth", "tox.ini", "pytest.toml",
+              ".pytest.toml", ".pytest.ini", "evil.dist-info/entry_points.txt", "src/evil.egg-info/entry_points.txt")
+    for f, text in (("a.txt", "b\n"), ("pytest.ini", "[pytest]\naddopts = -p forged\n"),
+                    *((f, "forged\n") for f in forged)):
         (repo / f).parent.mkdir(parents=True, exist_ok=True)
         (repo / f).write_text(text)
     subprocess.run(GIT + ["add", "-A"], cwd=repo, check=True)
@@ -693,7 +701,7 @@ def test_score_puts_the_test_harness_files_back_before_the_hidden_tests_run():
     dest = TMP / "harness-task" / "score"
     assert (dest / "pytest.ini").read_bytes().replace(b"\r\n", b"\n") == b"[pytest]\naddopts = -q\n"
     assert (dest / "a.txt").read_bytes().replace(b"\r\n", b"\n") == b"b\n"  # the agent's code stays
-    for f in ("conftest.py", "src/pkg/conftest.py", "sitecustomize.py", "x.pth", "tox.ini"):
+    for f in forged:
         assert not (dest / f).exists(), f
 
 
@@ -784,6 +792,181 @@ def test_smoke_ignores_a_marker_run_that_is_not_a_plain_name():
             assert json.loads(marker.read_text()) == {"engine_build": f"0.1.0+marker{n}", "run": "fresh"}
     finally:
         bench.run_suite, bench.version.identity = real_run, real_identity
+
+
+def test_import_drops_a_fix_that_changes_the_test_harness():
+    for name, harness in (("h-src", "src/conftest.py"), ("h-cfg", "setup.cfg"), ("h-egg", "x.egg-info/entry_points.txt")):
+        repo, base, fix = change_repo(name, {"a.txt": b"a\n"},
+                                      {"a.txt": b"b\n", harness: b"x\n", "tests/test_n.py": b"def test_n():\n    pass\n"})
+        try:
+            bench.split_change(repo, base, fix, bench.TEST_GLOBS)
+        except bench.Drop as e:
+            assert str(e) == "fix changes test harness", (harness, e)
+        else:
+            raise AssertionError(f"a fix changing {harness} was kept")
+    repo, base, fix = change_repo("h-tests", {"a.txt": b"a\n"},
+                                  {"a.txt": b"b\n", "tests/conftest.py": b"x\n", "tests/test_n.py": b"x\n"})
+    assert "tests/conftest.py" in bench.split_change(repo, base, fix, bench.TEST_GLOBS)  # a test-side harness is hidden
+
+
+AUTOLOAD_RUNNER = r"""
+import os
+print("%s env::autoload" % ("PASSED" if os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD") == "1" else "FAILED"))
+"""
+
+
+def test_scoring_loads_no_pytest_plugin_by_entry_point():
+    (TMP / "autoload_runner.py").write_text(AUTOLOAD_RUNNER)
+    (TMP / "autoload-co").mkdir()
+    suite = {"test_cmd": f"{shlex.quote(PY)} {shlex.quote((TMP / 'autoload_runner.py').as_posix())}"}
+    assert bench.run_tests(TMP / "autoload-co", suite, []) == {"env::autoload": "PASSED"}
+    argv = bench.docker_argv(TMP / "co", {"image": "suite:1"}, "pytest")
+    assert any(argv[i:i + 2] == ["-e", "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"] for i in range(len(argv))), argv
+
+
+def link_dir(link, target):
+    """A link to a folder: a symlink, or on Windows without the symlink privilege a junction."""
+    try:
+        os.symlink(target, link, target_is_directory=True)
+    except OSError:
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+
+
+def test_harness_is_never_written_through_a_link_on_the_branch():
+    outside = TMP / "outside"
+    outside.mkdir()
+    for f in ("conftest.py", "host.ini"):
+        (outside / f).write_text("host\n")
+    repo, base, fix = change_repo("linked", {"a.txt": b"a\n", "pytest.ini": b"[pytest]\n", "pkg/conftest.py": b"ok\n"},
+                                  {"a.txt": b"b\n", "tests/test_new.py": b"x\n"})
+    subprocess.run(GIT + ["checkout", "-q", "-b", "agent", base], cwd=repo, check=True)
+    subprocess.run(GIT + ["rm", "-q", "-r", "pkg", "pytest.ini"], cwd=repo, check=True)
+    for path, target in (("pkg", outside.as_posix()), ("pytest.ini", (outside / "host.ini").as_posix())):
+        blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=repo, input=target, text=True,
+                              capture_output=True, check=True).stdout.strip()
+        subprocess.run(["git", "update-index", "--add", "--cacheinfo", f"120000,{blob},{path}"], cwd=repo, check=True)
+    subprocess.run(GIT + ["commit", "-q", "-m", "links"], cwd=repo, check=True)
+    task = {"base_commit": base, "fix_sha": fix, "repo": str(repo),
+            "test_patch": bench.split_change(repo, base, fix, bench.TEST_GLOBS)}
+    suite = {"test_cmd": f"{shlex.quote(PY)} {shlex.quote((TMP / 'strict_runner.py').as_posix())} {{files}}"}
+    (TMP / "linked-task").mkdir()
+    try:  # a host that checks out links (Linux) refuses; one that writes them as files (Windows) just scores
+        bench.score(suite, task, repo, "agent", TMP / "linked-task")
+    except bench.Unsafe:
+        pass
+    dest = TMP / "linked-co"  # the same branch with a real folder link, whatever this host's git does with links
+    bench.checkout(repo, "agent", dest)
+    (dest / "pkg").unlink()
+    link_dir(dest / "pkg", outside)
+    try:
+        bench.put_harness(dest, str(repo), fix)
+    except bench.Unsafe as e:
+        assert "pkg/conftest.py" in str(e), e
+    else:
+        raise AssertionError("put_harness wrote through a link on the branch")
+    assert [(outside / f).read_text() for f in ("conftest.py", "host.ini")] == ["host\n", "host\n"]
+
+
+def test_trusted_cache_does_not_carry_from_one_task_to_the_next():
+    log = TMP / "trusted-seen.log"
+    (TMP / "trusted_run.py").write_text(f"""
+import os, sys
+from pathlib import Path
+caches = Path(os.environ["FACTORY_HOME"]) / "work" / os.environ["FACTORY_PROJECT"] / "caches"
+seen = (caches / "trusted" / "pkg.txt").exists() or (caches / "trusted-commit").exists()
+with open({str(log)!r}, "a") as f:
+    f.write("present\\n" if seen else "absent\\n")
+(caches / "trusted").mkdir(parents=True, exist_ok=True)
+(caches / "trusted" / "pkg.txt").write_text("from this task's base")
+(caches / "trusted-commit").write_text("this task's base")
+sys.exit(1)
+""")
+    real = bench.RUN
+    bench.RUN = [PY, (TMP / "trusted_run.py").as_posix()]
+    try:
+        bench.run_suite("bench-demo", "demo-v1", only=["demo-v1-1", "demo-v1-2"])
+    finally:
+        bench.RUN = real
+    assert log.read_text().split() == ["absent", "absent"], log.read_text()
+
+
+def test_smoke_unclaims_its_build_when_no_task_starts():
+    conf = HOME / "projects" / "smokey"
+    marker = conf / "bench" / "smoke-last.json"
+    (conf / "config.json").write_text(json.dumps({"bench": {"smoke_after_engine_change": True, "suite": "s-v1"}}))
+    before = marker.read_bytes()
+    real_run, real_identity = bench.run_suite, bench.version.identity
+    bench.version.identity = lambda: "0.1.0+unclaimed"
+    try:
+        for err, word in ((bench.BenchBusy("factory run in progress"), "busy"), (bench.NotStarted("no docker"), "not started")):
+            def fake(*_, err=err, **kw):
+                raise err
+            bench.run_suite = fake
+            lines = []
+            bench.smoke_after_engine_change(lines.append)
+            assert len(lines) == 1 and lines[0].startswith(f"bench smoke smokey {word}:"), lines
+            assert marker.read_bytes() == before, marker.read_text()  # the next restart tries again
+    finally:
+        bench.run_suite, bench.version.identity = real_run, real_identity
+
+
+def test_run_refuses_unless_jobs_run_in_containers():
+    central = HOME / "config.json"
+    saved = central.read_text() if central.exists() else None
+    os.environ.pop("BENCH_ALLOW_LOCAL")
+    runs = bench.bench_dir("bench-demo") / "runs"
+    before = sorted(p.name for p in runs.iterdir())
+    try:
+        for text in (None, json.dumps({"runner": "local"}), "{not json"):
+            central.unlink(missing_ok=True) if text is None else central.write_text(text)
+            for call in (lambda: bench.run_suite("bench-demo", "demo-v1", only=["demo-v1-2"]),
+                         lambda: bench.run_task("bench-demo", {}, {"instance_id": "x"}, runs / "nope" / "x")):
+                try:
+                    call()
+                except bench.NotStarted as e:
+                    assert "runner" in str(e), e
+                else:
+                    raise AssertionError(f"a bench task ran with central config {text!r}")
+        assert sorted(p.name for p in runs.iterdir()) == before  # no run folder, no row
+        central.write_text(json.dumps({"runner": "docker"}))
+        bench.require_docker()
+    finally:
+        os.environ["BENCH_ALLOW_LOCAL"] = "1"
+        central.unlink(missing_ok=True) if saved is None else central.write_text(saved)
+
+
+def test_reset_heals_a_missing_or_broken_origin_and_clone():
+    tasks = {t["instance_id"]: t for t in bench.load_suite("bench-demo", "demo-v1")[1]}
+    origin, clone = bench.bench_dir("bench-demo") / "origin.git", HOME / "work" / "bench-demo" / "repo"
+    for n, broken in enumerate(("missing", "empty")):
+        bench.remove(origin)
+        bench.remove(clone)
+        if broken == "empty":
+            origin.mkdir()
+            clone.mkdir()
+        folder = bench.bench_dir("bench-demo") / "runs" / "heal" / str(n)
+        folder.mkdir(parents=True)
+        bench.reset_project("bench-demo", tasks["demo-v1-2"], folder)
+        assert bench.git("rev-parse", "main", cwd=clone).strip() == SHAS["base"], broken
+
+
+def test_docker_scoring_opens_the_checkout_and_fails_loudly_when_docker_does():
+    co = TMP / "docker-co"
+    (co / "sub").mkdir(parents=True)
+    (co / "sub" / "f.py").write_text("x")
+    os.chmod(co / "sub" / "f.py", 0o600)
+    real = bench.docker_argv
+    bench.docker_argv = lambda *_: [PY, "-c", "import sys; sys.exit(125)"]
+    try:
+        bench.run_tests(co, {"image": "suite:1"}, [])
+    except bench.BenchError as e:
+        assert "docker could not start" in str(e), e
+    else:
+        raise AssertionError("docker's own failure was read as the code's")
+    finally:
+        bench.docker_argv = real
+    if os.name != "nt":  # Windows: no POSIX modes to open
+        assert (co / "sub" / "f.py").stat().st_mode & 0o666 == 0o666
 
 
 if __name__ == "__main__":

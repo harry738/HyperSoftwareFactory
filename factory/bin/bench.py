@@ -45,12 +45,14 @@ USAGE = ("usage: factory bench import <project> --from <owner/repo> --suite <nam
 HOME_ENV = ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA")
 TOKENS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN")
 # What a job leaves under work/<project>/ besides jobs/: docker mode's clones and the stage folders, by job id.
-JOB_STATE = ("worktrees", "runs", "sessions", "holdout-sessions", "caches/jobs")
+JOB_STATE = ("worktrees", "runs", "sessions", "holdout-sessions", "caches/jobs", "caches/gate")
 # The engine's run script, which bench starts itself while it holds the project's run lock; tests point it elsewhere.
 RUN = [sys.executable, str(BIN / "run")]
 # Files the code under test can use to change how the tests run or report. Scoring puts back the fix's own copies.
-HARNESS = ("conftest.py", "pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml", "sitecustomize.py",
-           "usercustomize.py", "*.pth")
+HARNESS = ("conftest.py", "pytest.ini", "pytest.toml", ".pytest.toml", ".pytest.ini", "tox.ini", "setup.cfg",
+           "pyproject.toml", "sitecustomize.py", "usercustomize.py", "*.pth")
+# Folders whose files register plugins (entry points) for whatever imports from beside them: every file in one counts.
+HARNESS_DIRS = ("*.dist-info", "*.egg-info")
 # The scoring container's limits, as the job launcher's defaults.
 SCORE_LIMITS = {"cpus": 2, "memory_mb": 4096, "pids": 512}
 
@@ -59,8 +61,16 @@ class BenchError(Exception):
     """A bench command cannot go on; the message says why."""
 
 
-class BenchBusy(BenchError):
+class NotStarted(BenchError):
+    """A task did not start: no row, and --resume runs it later."""
+
+
+class BenchBusy(NotStarted):
     """Another bench run holds the project."""
+
+
+class Unsafe(BenchError):
+    """The branch under test points a harness path outside its checkout: the branch's doing, so unresolved."""
 
 
 class Drop(BenchError):
@@ -119,6 +129,13 @@ def is_test(path, globs):
     return any(fnmatch.fnmatch(path, g) for g in globs)
 
 
+def is_harness(path):
+    """Whether a repo path is a HARNESS file, or a file in a HARNESS_DIRS folder."""
+    parts = Path(path).parts
+    return bool(parts) and (any(fnmatch.fnmatch(parts[-1], g) for g in HARNESS)
+                            or any(fnmatch.fnmatch(d, g) for d in parts[:-1] for g in HARNESS_DIRS))
+
+
 def patch_entries(patch):
     """[(path, deleted)] for a diff from split_change. Without renames both sides of `diff --git a/X b/X` are the
     same path, so X is the first half; that holds for paths with spaces too."""
@@ -163,23 +180,42 @@ def parse_results(output):
 
 def docker_argv(checkout, suite, cmd):
     """The scoring container, locked down as the launcher's job containers: no network, no root, no capabilities, a
-    read-only root and capped CPU, memory and processes. The checkout is its only writable path besides /tmp."""
+    read-only root and capped CPU, memory and processes. The checkout is its only writable path besides /tmp. The
+    image must run the test command as uid 10001 with only /tmp and /w writable (run_tests opens /w to that uid)."""
     lim = {**SCORE_LIMITS, **(suite.get("limits") or {})}
     return ["docker", "run", "--rm", "--network", "none", "--user", "10001:10001", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges:true", "--read-only", "--tmpfs", "/tmp:exec,mode=1777", "--init",
             "--cpus", str(lim["cpus"]), "--memory", f"{lim['memory_mb']}m", "--memory-swap", f"{lim['memory_mb']}m",
-            "--pids-limit", str(lim["pids"]), "-e", "HOME=/tmp", "-v", f"{Path(checkout).resolve()}:/w", "-w", "/w",
+            "--pids-limit", str(lim["pids"]), "-e", "HOME=/tmp", "-e", "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1", "-v", f"{Path(checkout).resolve()}:/w", "-w", "/w",
             suite["image"], "bash", "-c", cmd]
+
+
+def open_to_container(folder):
+    """Linux: every file and folder in `folder` readable and writable by any user (chmod -R a+rwX), so the scoring
+    container's uid 10001 can write in the mounted checkout. Links are skipped, never followed."""
+    if proc.WINDOWS:  # Windows: Docker Desktop's mounts take no POSIX modes
+        return
+    for top, dirs, names in os.walk(folder):
+        for name in [*dirs, *names]:
+            path = os.path.join(top, name)
+            if not os.path.islink(path):
+                mode = os.lstat(path).st_mode
+                os.chmod(path, mode | 0o666 | (0o111 if mode & 0o111 or name in dirs else 0))
+    os.chmod(folder, os.stat(folder).st_mode | 0o777)
 
 
 def run_tests(checkout, suite, files):
     """The suite's test command on `files` in `checkout`, in the suite's image when it names one. {} on a timeout.
-    The code under test may be agent-written, so the run never sees the operator's tokens. Without an image it runs
-    on this host with its home folders pointed at an empty temp folder; that is all the isolation it gets."""
+    BenchError when docker itself cannot start the container (exit 125): that is the bench's fault, not the code's.
+    The code under test may be agent-written, so the run never sees the operator's tokens, and pytest loads no
+    plugin it was not named (-p) on. Without an image it runs on this host with its home folders pointed at an
+    empty temp folder; that is all the isolation it gets."""
     cmd = (suite.get("test_cmd") or DEFAULT_CMD).replace("{files}", shlex.join(files))
     env = {k: v for k, v in os.environ.items() if k not in archive.SECRET_ENV}
+    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     with tempfile.TemporaryDirectory(prefix="bench-home-", ignore_cleanup_errors=True) as fresh:
         if suite.get("image"):
+            open_to_container(checkout)
             argv = docker_argv(checkout, suite, cmd)
         else:
             argv = [proc.bash(), "-c", cmd]
@@ -189,6 +225,8 @@ def run_tests(checkout, suite, files):
                                timeout=suite.get("test_timeout_seconds", 1800))
         except subprocess.TimeoutExpired:
             return {}
+    if suite.get("image") and r.returncode == 125:
+        raise BenchError(f"docker could not start the scoring container: {r.stderr.strip()[:300]}")
     return parse_results(r.stdout + "\n" + r.stderr)
 
 
@@ -221,6 +259,8 @@ def split_change(mirror, base, fix, globs):
     tests = [n for n in names if is_test(n, globs)]
     if not tests or len(tests) == len(names):
         raise Drop("needs both test and non-test changes")
+    if any(is_harness(n) for n in names if n not in tests):  # scoring restores the fix's copies: part of the answer
+        raise Drop("fix changes test harness")
     # One fixed format whatever the user's git config says: binary hunks, no external diff or textconv, a/ b/
     # prefixes, unquoted paths, no renames (so patch_entries can read each path).
     return git("-c", "core.quotePath=false", "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color",
@@ -397,6 +437,12 @@ def keep_branches(repo, bundle, exclude):
         raise BenchError(f"git bundle: {r.stderr.strip()[:300]}")
 
 
+def is_repo(path, bare=False):
+    """Whether `path` is itself a git repository (bare: a bare one), not a folder inside some other repository."""
+    path = Path(path)
+    return (path / "HEAD").is_file() and (path / "objects").is_dir() if bare else (path / ".git").exists()
+
+
 def move_job_state(project, dest):
     """work/<project>/jobs and the job folders in JOB_STATE moved into `dest`, so the next job starts clean."""
     work = home() / "work" / project
@@ -413,13 +459,16 @@ def reset_project(project, task, folder):
     The caller holds the engine's run lock."""
     work, origin = home() / "work" / project, bench_dir(project) / "origin.git"
     repo, stale = work / "repo", folder / "stale"
-    keep_branches(origin, stale / "origin.bundle", ["refs/heads/main"])
-    keep_branches(repo, stale / "clone.bundle", ["--remotes"])
-    for line in git("worktree", "list", "--porcelain", cwd=repo).splitlines()[1:]:
-        path = line[len("worktree "):]
-        if line.startswith("worktree ") and Path(path).exists():  # local mode's job worktrees; branches are bundled
-            git_ok("worktree", "remove", "--force", path, cwd=repo)  # one git refuses is moved aside below
+    if is_repo(origin, bare=True):  # a missing or broken one is made anew below
+        keep_branches(origin, stale / "origin.bundle", ["refs/heads/main"])
+    if is_repo(repo):
+        keep_branches(repo, stale / "clone.bundle", ["--remotes"])
+        for line in git("worktree", "list", "--porcelain", cwd=repo).splitlines()[1:]:
+            path = line[len("worktree "):]
+            if line.startswith("worktree ") and Path(path).exists():  # local mode's job worktrees; branches bundled
+                git_ok("worktree", "remove", "--force", path, cwd=repo)  # one git refuses is moved aside below
     move_job_state(project, stale)
+    remove(work / "caches")  # the trusted package cache and its stamp: setup-base refills it from this task's base
     fresh_origin(project, task)
     remove(repo)
     git("clone", "-q", "--no-local", origin.as_posix(), str(repo))  # as onboard did, but objects by fetch only
@@ -465,15 +514,33 @@ def blank_row(task):
 
 
 def put_harness(dest, mirror, fix):
-    """Every HARNESS file in `dest` as it is at `fix` in `mirror`, and gone where the fix has none, so code on the
-    branch cannot change how the hidden tests run or what they report."""
+    """Every harness file (is_harness) in `dest` as it is at `fix` in `mirror`, and gone where the fix has none, so
+    the branch's own conftest.py, pytest config or plugin registrations do not load. Unsafe, before any write through
+    it, when a harness path is or sits under a link, or resolves outside `dest`. This limits accidental and casual
+    interference only: code on the branch still runs inside the test process and can rewrite what it reports."""
     def harness(paths):
-        return {p for p in paths if any(fnmatch.fnmatch(Path(p).name, g) for g in HARNESS)}
+        return {p for p in paths if p and is_harness(p)}
     ls = ("-c", "core.quotePath=false", "ls-files", "-z")
     here = harness(git(*ls, "--cached", "--others", cwd=dest).split("\0"))
     theirs = harness(git("-c", "core.quotePath=false", "ls-tree", "-r", "-z", "--name-only", fix, cwd=mirror).split("\0"))
+    root = os.path.realpath(dest)
+
+    def inside(path):
+        try:
+            return os.path.commonpath([root, os.path.realpath(path)]) == root
+        except ValueError:  # Windows: another drive
+            return False
+
+    def blocked(path):  # a parent folder that is a link, or a file where the fix has a folder
+        link = path.is_symlink() or getattr(os.path, "isjunction", lambda _: False)(path)
+        return link or (path.exists() and not path.is_dir())
+
     for f in sorted(here | theirs):
         path = Path(dest) / f
+        parts = Path(f).parts
+        if any(blocked(Path(dest, *parts[:i])) for i in range(1, len(parts))) or not inside(path):
+            raise Unsafe(f"harness path {f} is a link or under one, or leaves the checkout")
+        path.unlink(missing_ok=True)  # a link the branch committed goes, not the file it points at
         if f in theirs:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(subprocess.run(["git", "cat-file", "blob", f"{fix}:{f}"], cwd=mirror, capture_output=True,
@@ -505,10 +572,26 @@ def engine_lock(project):
         yield held
 
 
+def require_docker():
+    """NotStarted unless the factory runs jobs in containers: in local mode a stage agent runs on this host, sees
+    BENCH_TASK and BENCH_ORIGIN and can read the bench folder, hidden tests included. BENCH_ALLOW_LOCAL=1 lifts this
+    for the bench's own tests only."""
+    if os.environ.get("BENCH_ALLOW_LOCAL") == "1":
+        return
+    try:
+        mode = proc.central_config(home()).get("runner", "local")
+    except ValueError as e:
+        raise NotStarted(f"cannot read the runner: {e}") from None
+    if mode != "docker":
+        raise NotStarted(f"bench runs need runner \"docker\" in {home() / 'config.json'}, not {mode!r}: in local mode "
+                         "the job's agent runs on this host, beside the hidden tests")
+
+
 def run_task(project, suite, task, folder):
     """One task: reset, the engine's run with the offline gh, then the hidden tests on the PR branch. Its results
     row. Once the job has run, an error still gives the row with the job's cost, as status error. Holds the engine's
     run lock throughout, and starts the run script itself (as `factory run` does) so the lock covers the run too."""
+    require_docker()
     row = blank_row(task)
     set_aside(folder)
     folder.mkdir(parents=True, exist_ok=True)
@@ -562,12 +645,16 @@ def judge(suite, task, origin, folder, row, usage):
     if not branch or not git_ok("rev-parse", "--verify", "-q", f"refs/heads/{branch}", cwd=origin):
         row["reason"] = "no_pr"
         return row
-    results = score(suite, task, origin, branch, folder)
+    try:
+        results = score(suite, task, origin, branch, folder)
+    except Unsafe as e:
+        row["reason"] = str(e)
+        return row
     if results is None:
         row["reason"] = "test_patch_conflict"
         return row
-    if not results:
-        row.update(status="error", reason="environment")
+    if not results:  # import saw these tests run at fix_sha: a crash, hang or silence now is the branch's
+        row["reason"] = "tests did not run"
         return row
     row["f2p"]["passed"] = sum(results.get(t) == "PASSED" for t in task["FAIL_TO_PASS"])
     row["p2p"]["passed"] = sum(results.get(t) == "PASSED" for t in task["PASS_TO_PASS"])
@@ -619,6 +706,7 @@ def run_suite(project, name, only=None, smoke=False, draft=False, resume=None, o
     if not locked:
         with bench_lock(project):
             return run_suite(project, name, only, smoke, draft, resume, out, locked=True)
+    require_docker()
     meta, tasks = load_suite(project, name)
     if not meta.get("frozen") and not draft:
         raise BenchError(f"suite {name} is not frozen: read its tasks and set frozen, or pass --draft")
@@ -655,7 +743,7 @@ def run_suite(project, name, only=None, smoke=False, draft=False, resume=None, o
             break
         try:
             row = run_task(project, meta, task, run_dir / task["instance_id"])
-        except BenchBusy:
+        except NotStarted:
             raise  # no row: the task did not start, and --resume runs it later
         except (BenchError, OSError) as e:
             row = {**blank_row(task), "reason": f"setup: {e}"}
@@ -816,13 +904,20 @@ def smoke_after_engine_change(say):
                 if last.get("engine_build") == build:
                     continue
                 # ponytail: claim the build before running; a crash mid-run means this build gets no smoke run
+                before = marker.read_bytes() if marker.exists() else None
                 marker.write_text(json.dumps({"engine_build": build, "run": last.get("run")}), encoding="utf-8")
-                run_dir = run_suite(project, c["suite"], smoke=True, out=say, locked=True)
+                try:
+                    run_dir = run_suite(project, c["suite"], smoke=True, out=say, locked=True)
+                except NotStarted:  # no task started (engine busy, not docker): unclaimed, the next restart retries
+                    marker.unlink() if before is None else marker.write_bytes(before)
+                    raise
                 text, keep = smoke_verdict(project, last.get("run"), run_dir)
                 marker.write_text(json.dumps({"engine_build": build, "run": keep}), encoding="utf-8")
             say(f"bench smoke {project}: {run_dir.name}" + (f": {text}" if text else ""))
         except BenchBusy as e:
             say(f"bench smoke {project} busy: {e}")
+        except NotStarted as e:
+            say(f"bench smoke {project} not started: {e}")
         except Exception as e:  # noqa: BLE001  live work comes first; the reason goes to the loop log
             say(f"bench smoke {project} skipped: {e}")
 
