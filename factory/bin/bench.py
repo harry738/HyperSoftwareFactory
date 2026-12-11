@@ -57,6 +57,10 @@ HARNESS = ("conftest.py", "pytest.ini", "pytest.toml", ".pytest.toml", ".pytest.
 HARNESS_DIRS = ("*.dist-info", "*.egg-info")
 # docker mode: the job id scoring runs under, as the gate's checks.sh: its checkout is work/<project>/runs/<it>/gate/work
 SCORE_JOB = "bench-score"
+# docker mode: the first line every scoring script prints, before any code under test can run (contained)
+STARTED = "bench: script started"
+PIPES = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
+             start_new_session=os.name != "nt")
 
 
 class BenchError(Exception):
@@ -72,7 +76,8 @@ class BenchBusy(NotStarted):
 
 
 class Unsafe(BenchError):
-    """The branch under test points a harness path outside its checkout: the branch's doing, so unresolved."""
+    """The branch under test made scoring impossible (a harness path that is a link or a folder, setup.sh failing
+    on it): the branch's doing, so unresolved with this reason."""
 
 
 class Drop(BenchError):
@@ -182,42 +187,66 @@ def parse_results(output):
 
 def run_tests(checkout, suite, files, project=None):
     """The suite's test command on `files` in `checkout`; {} on a timeout, which stops the run and all it started.
-    With `project` (docker mode scoring) it runs as the gate's checks.sh does: through the launcher, in a new job
-    container of the project's image and limits that mounts only the checkout, which must be
-    work/<project>/runs/<SCORE_JOB>/gate/work, the script and the project's trusted cache, read-only. The code under
-    test never sees the factory home, the bench folder or another task's hidden tests. BenchError when the launcher
-    cannot be reached: that is the bench's fault, not the code's. Without `project` it runs on this host with its
-    home folders pointed at an empty temp folder and the operator's tokens dropped; that is all the isolation it
-    gets. Either way pytest loads no plugin it was not named (-p) on."""
+    With `project` (docker mode scoring) it runs in launcher job containers (in_containers). Without it, it runs on
+    this host with its home folders pointed at an empty temp folder and the operator's tokens dropped; that is all
+    the isolation it gets. Either way pytest loads no plugin it was not named (-p) on."""
     cmd = (suite.get("test_cmd") or DEFAULT_CMD).replace("{files}", shlex.join(files))
-    pipes = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
-                 start_new_session=not proc.WINDOWS)
-    was = os.environ.get("FACTORY_PROJECT")
+    timeout = suite.get("test_timeout_seconds", 1800)
+    if project:
+        return in_containers(checkout, cmd, project, timeout)
+    env = {k: v for k, v in os.environ.items() if k not in archive.SECRET_ENV}
+    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     with tempfile.TemporaryDirectory(prefix="bench-home-", ignore_cleanup_errors=True) as fresh:
+        env.update({k: fresh for k in HOME_ENV if k in ("HOME", "USERPROFILE") or k in env})
+        p = subprocess.Popen([proc.bash(), "-c", cmd], cwd=checkout, env=env, **PIPES)
         try:
-            if project:  # proc reads the project from the environment; a smoke run's loop gets its own back below
-                os.environ["FACTORY_PROJECT"] = project
-            env = {k: v for k, v in os.environ.items() if k not in archive.SECRET_ENV}
-            env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
-            if project:
-                script = Path(fresh) / "score.sh"
-                script.write_text(cmd + "\n", encoding="utf-8", newline="\n")
-                p = proc.run_command("checks", SCORE_JOB, [proc.bash(), str(script)], checkout, env,
-                                     values={"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}, **pipes)
-            else:
-                env.update({k: fresh for k in HOME_ENV if k in ("HOME", "USERPROFILE") or k in env})
-                p = subprocess.Popen([proc.bash(), "-c", cmd], cwd=checkout, env=env, **pipes)
-            out, err = proc.communicate(p, timeout=suite.get("test_timeout_seconds", 1800))
+            out, err = proc.communicate(p, timeout=timeout)
         except subprocess.TimeoutExpired:
             return {}
-        finally:
-            if project and was is None:
-                os.environ.pop("FACTORY_PROJECT", None)
-            elif project:
-                os.environ["FACTORY_PROJECT"] = was
-    if project and "factory: the launcher" in err:  # the launch client's own stderr; the container's output is stdout
-        raise BenchError(f"the launcher did not run the tests: {err.strip()[:300]}")
     return parse_results(out + "\n" + err)
+
+
+def in_containers(checkout, cmd, project, timeout):
+    """docker mode: score as the gate checks a commit. The project's setup.sh, then the test command, each in a new
+    launcher job container of the project's image and limits (setup-gate, then checks) that mounts the checkout,
+    which must be work/<project>/runs/<SCORE_JOB>/gate/work, the script and a package cache: never the factory home,
+    the bench folder or another task's hidden tests. Unsafe (unresolved) when setup.sh fails or times out on the
+    branch; BenchError when a container never ran its script."""
+    was = os.environ.get("FACTORY_PROJECT")
+    os.environ["FACTORY_PROJECT"] = project  # proc reads the project from here; a smoke run's loop gets its own back
+    try:
+        env = {k: v for k, v in os.environ.items() if k not in archive.SECRET_ENV}
+        setup = home() / "projects" / project / "setup.sh"  # as proc.layout()'s, without its exit
+        if setup.is_file():
+            ran = contained("setup", "setup-gate", setup.read_text(encoding="utf-8"), checkout, env, None, timeout)
+            if not ran or ran[0]:
+                raise Unsafe(f"setup.sh {'timed out' if not ran else f'failed (exit {ran[0]})'} on the branch")
+        ran = contained("checks", "checks", cmd, checkout, env, {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}, timeout)
+        return parse_results(ran[1]) if ran else {}
+    finally:
+        if was is None:
+            os.environ.pop("FACTORY_PROJECT", None)
+        else:
+            os.environ["FACTORY_PROJECT"] = was
+
+
+def contained(role, stage, body, checkout, env, values, timeout):
+    """docker mode: `body` as a script in a launcher job container for SCORE_JOB. (exit code, output), or None on a
+    timeout, which stops the container. The script prints STARTED first, before any code under test runs, so output
+    without it means the container never ran the script (a launcher refusal, docker failing to start it, no
+    launcher): BenchError, the bench's fault, never the branch's, which cannot run before that line."""
+    with tempfile.TemporaryDirectory(prefix="bench-script-", ignore_cleanup_errors=True) as tmp:
+        script = Path(tmp) / f"{stage}.sh"
+        script.write_text(f"echo {STARTED}\n{body}\n", encoding="utf-8", newline="\n")
+        p = proc.run_command(role, SCORE_JOB, [proc.bash(), str(script)], checkout, env, stage=stage, values=values,
+                             **PIPES)
+        try:
+            out, err = proc.communicate(p, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return None
+    if STARTED not in out.splitlines():
+        raise BenchError(f"the launcher did not run the {stage} script: {(out + err).strip()[:300]}")
+    return p.returncode, out + "\n" + err
 
 
 def checkout(repo, rev, dest):
@@ -558,14 +587,18 @@ def score(suite, task, origin, branch, folder, project=None):
     remove(dest)
     try:
         checkout(origin, f"origin/{branch}", dest)
+        if project:  # the container sees only the checkout: its own objects, not ones borrowed from origin.git
+            git("repack", "-a", "-d", "-q", cwd=dest)
+            (dest / ".git" / "objects" / "info" / "alternates").unlink()
         put_harness(dest, task["repo"], task["fix_sha"])
         drop_bytecode(dest)
         if not put_hidden_tests(dest, task["base_commit"], task["test_patch"]):
             return None
         return run_tests(dest, suite, test_files(task["test_patch"]), project)  # the files the ground truth came from
     finally:
-        if project:
-            remove(dest.parent.parent)
+        if project:  # ponytail: best effort; a killed container may still be writing, and the next score removes it
+            proc.remove_tree(dest.parent.parent)
+            proc.remove_tree(home() / "work" / project / "caches" / "gate" / SCORE_JOB)
 
 
 @contextlib.contextmanager

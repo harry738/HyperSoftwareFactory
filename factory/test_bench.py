@@ -940,33 +940,55 @@ def test_reset_heals_a_missing_or_broken_origin_and_clone():
         assert bench.git("rev-parse", "main", cwd=clone).strip() == SHAS["base"], broken
 
 
-def test_docker_scoring_runs_in_a_launcher_checks_container():
+def test_docker_scoring_runs_setup_then_tests_in_launcher_containers():
     co = TMP / "launch-co"
     co.mkdir()
-    seen = []
+    started = f"print({bench.STARTED!r})"
+    seen, says = [], []
 
-    def fake(role, job, cmd, cwd, env=None, values=None, **kw):
-        seen.append((role, job, Path(cmd[-1]).read_text(encoding="utf-8"), values, env.get("FACTORY_PROJECT"),
+    def fake(role, job, cmd, cwd, env=None, stage=None, values=None, **kw):
+        seen.append((role, stage, job, Path(cmd[-1]).read_text(encoding="utf-8"), values, env.get("FACTORY_PROJECT"),
                      "GH_TOKEN" in env))
-        say = seen_say.pop(0)
-        return subprocess.Popen([PY, "-c", say], **kw)
+        return subprocess.Popen([PY, "-c", says.pop(0)], **kw)
+
+    def score(project, *code):
+        says[:] = code
+        return bench.run_tests(co, {"test_cmd": "run {files}"}, ["t.py"], project=project)
     real, was = bench.proc.run_command, os.environ.get("FACTORY_PROJECT")
-    seen_say = ["print('PASSED t.py::a')",
-                "import sys; sys.stderr.write('factory: the launcher at /x: refused\n'); sys.exit(1)"]
     bench.proc.run_command = fake
     os.environ["GH_TOKEN"] = "secret"
+    (HOME / "projects" / "setupy").mkdir(parents=True)
+    (HOME / "projects" / "setupy" / "setup.sh").write_text("pip install -e .\n")
     try:
-        assert bench.run_tests(co, {"test_cmd": "run {files}"}, ["t.py"], project="p") == {"t.py::a": "PASSED"}
+        assert score("p", f"{started}; print('PASSED t.py::a')") == {"t.py::a": "PASSED"}
+        assert seen == [("checks", "checks", bench.SCORE_JOB, f"echo {bench.STARTED}\nrun t.py\n",
+                         {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}, "p", False)], seen
+        assert score("p", f"{started}; import sys; sys.exit(1)") == {}  # it ran and said nothing: the branch's
+        # never ran: a launcher refusal (its reason on stdout, exit 2) or no launcher at all is the bench's fault
+        for never in ("import sys; print('launcher: refused: image not permitted'); sys.exit(2)",
+                      "import sys; sys.stderr.write('factory: the launcher at /x: refused'); sys.exit(1)"):
+            try:
+                score("p", never)
+            except bench.Unsafe:
+                raise AssertionError("an infrastructure fault was scored against the branch")
+            except bench.BenchError as e:
+                assert "did not run the checks script" in str(e), e
+            else:
+                raise AssertionError("an infrastructure fault was scored against the branch")
+        seen.clear()
+        assert score("setupy", started, f"{started}; print('PASSED t.py::a')") == {"t.py::a": "PASSED"}
+        assert [(s[0], s[1], s[3]) for s in seen] == [
+            ("setup", "setup-gate", f"echo {bench.STARTED}\npip install -e .\n\n"),
+            ("checks", "checks", f"echo {bench.STARTED}\nrun t.py\n")], seen
         try:
-            bench.run_tests(co, {"test_cmd": "run"}, [], project="p")
-        except bench.BenchError as e:  # the bench's fault, not the code's: an error row, not unresolved
-            assert "launcher did not run" in str(e), e
+            score("setupy", f"{started}; import sys; sys.exit(3)")
+        except bench.Unsafe as e:  # setup.sh failing on the branch: unresolved, as the gate fails it
+            assert "setup.sh failed (exit 3)" in str(e), e
         else:
-            raise AssertionError("a launcher failure was read as the code's")
+            raise AssertionError("a failing setup.sh was ignored")
     finally:
         bench.proc.run_command = real
         del os.environ["GH_TOKEN"]
-    assert seen[0] == ("checks", bench.SCORE_JOB, "run t.py\n", {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}, "p", False), seen
     assert os.environ.get("FACTORY_PROJECT") == was  # the smoke run's loop keeps its own project
 
 
@@ -977,15 +999,34 @@ def test_docker_score_checkout_is_the_launchers_gate_checkout_and_goes_after():
     subprocess.run(GIT + ["branch", "-q", "agent", fix], cwd=repo, check=True)
     where = HOME / "work" / "p" / "runs" / bench.SCORE_JOB / "gate" / "work"
     seen = []
+
+    def fake(dest, suite, files, project=None):
+        dest = Path(dest)
+        seen.append((dest, project, (dest / files[0]).exists(),
+                     (dest / ".git" / "objects" / "info" / "alternates").exists(),
+                     bench.git_ok("cat-file", "-e", f"{fix}^{{tree}}", cwd=dest)))
+        return {}
     real = bench.run_tests
-    bench.run_tests = lambda dest, suite, files, project=None: seen.append((Path(dest), project,
-                                                                            (Path(dest) / files[0]).exists())) or {}
+    bench.run_tests = fake
     try:
         bench.score({}, task, repo, "agent", TMP / "gatework-task", project="p")
     finally:
         bench.run_tests = real
-    assert seen == [(where, "p", True)], seen
-    assert not where.parent.parent.exists()  # not carried into the next task's reset
+    # its own objects, since the container sees only the checkout; removed after, so no next reset carries it
+    assert seen == [(where, "p", True, False, True)], seen
+    assert not where.parent.parent.exists()
+
+
+def test_a_docker_mode_run_scores_through_the_launcher():
+    seen = []
+    real = bench.score, bench.local_runner, bench.require_docker
+    bench.score = lambda suite, task, origin, branch, folder, project=None: seen.append(project) or {}
+    bench.local_runner, bench.require_docker = (lambda: False), (lambda: None)
+    try:
+        run_dir = bench.run_suite("bench-demo", "demo-v1", only=["demo-v1-2"], draft=True)
+    finally:
+        bench.score, bench.local_runner, bench.require_docker = real
+    assert seen == ["bench-demo"], (seen, bench.read_rows(run_dir / "results.jsonl"))
 
 
 def test_scoring_drops_bytecode_and_refuses_a_folder_at_a_harness_path():
