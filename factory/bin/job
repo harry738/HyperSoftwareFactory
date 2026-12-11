@@ -593,8 +593,7 @@ def hand_to_human(job):
     label("issue", job["issue"], add=LABELS["needs_human"])
 
 
-SECRET_ENV = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY")
-SECRET = re.compile(r"(gh[pousr]_|github_pat_|sk-ant-)[A-Za-z0-9_-]{8,}")
+SECRET_ENV, SECRET = archive.SECRET_ENV, archive.SECRET  # one copy of the pattern; the archive's secret check uses it too
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")  # a NUL cannot go in a command-line argument
 HOME_DIR = re.compile(r"((?:[\\/]+)(?:Users|home)(?:[\\/]+))[^\\/\s:\"']+", re.I)
 
@@ -2300,6 +2299,8 @@ def cmd_summary(args):
     for r in rows:
         print("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip())
     print(f"total ${sum(j['cost_usd'] for j in jobs):.2f} (API-equivalent, factory agents only)")
+    for line in archive.status_lines(JOBS, jobs):  # refused cleanups and archive disk use (RM-109 4.4)
+        print(line)
 
 
 def refuse_bundle(job, e):
