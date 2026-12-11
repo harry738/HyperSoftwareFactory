@@ -1,0 +1,3 @@
+### Added
+
+- `RM-088`: `proc.labs_problem()` validates the central `labs` block at the start of every run, tighten-only: no `labs` block is today's single lab; a block without `claude`, a bad lab name, family, models or roles, a cross-lab or cross-family ladder, a non-Claude lab without `max_stages_*`, `projects` or `"credential": "static"`, or outside docker mode, an unknown model ref, and any project loosening are refused with the setting named. New `proc.parse_model()`, `proc.effective_labs()`, `proc.LAB_NAME` and `proc.LAB_ADAPTERS`; refs to a lab without an adapter in this version are refused.
