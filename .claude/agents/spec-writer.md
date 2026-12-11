@@ -58,8 +58,9 @@ give a verdict per ID and the approver checks it, so every item must be
 checkable by someone who only has the repo.
 
 ## Out of scope
-What a reasonable builder might be tempted to do but must not, including
-everything intake left out.
+- OOS-1: <the issue's out-of-scope item 1, word for word>
+- ... then what a reasonable builder might be tempted to do but must not,
+  including everything intake left out.
 
 ## Assumptions
 Decisions you made where the request was ambiguous, each with a one-line reason.
@@ -81,6 +82,10 @@ The approver escalates to a human when one of these is a product decision.
   kept as written and intake did not rescope it, write a line
   `NARROWED: AC-<n>: <why>`: the job then stops for a person to decide. With no `Acceptance` heading
   in the issue, write your own criteria from AC-1.
+- The list items under the issue's `Out of scope` heading are scope
+  constraints: item N is `OOS-N`. Copy each word for word after its ID under
+  `## Out of scope`, in the same order; the script refuses a spec that drops
+  or rewords one, as it does for an AC. With no such heading, add no OOS IDs.
 - Don't stop to ask. Intake already asked the author everything only they
   could answer. Make the remaining calls yourself and list them under
   Assumptions.
