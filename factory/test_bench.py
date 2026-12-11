@@ -1006,26 +1006,26 @@ def test_docker_setup_runs_as_setup_gate_and_its_failure_is_the_branchs():
         bench.proc.run_command = real
 
 
-def test_docker_score_scrubs_again_after_setup_and_uses_the_launchers_checkout():
+def test_docker_score_runs_no_host_git_after_setup_and_uses_the_launchers_checkout():
     repo, base, fix = change_repo("gatework", {"a.txt": b"a\n", "pytest.ini": b"[pytest]\n"},
                                   {"a.txt": b"b\n", "tests/test_new.py": b"def test_x():\n    assert 0\n"})
     task = {"base_commit": base, "fix_sha": fix, "repo": str(repo),
             "test_patch": bench.split_change(repo, base, fix, bench.TEST_GLOBS)}
     where = HOME / "work" / "p" / "runs" / bench.SCORE_JOB / "gate" / "work"
+    hook = TMP / "host-git-ran"
     seen = []
 
-    def setup(dest, project, timeout):  # what branch build code run by setup.sh could write
-        for f, text in (("conftest.py", "forged"), ("pytest.ini", "[pytest]\naddopts = -p forged\n"),
-                        ("tests/__pycache__/test_new.cpython-312.pyc", "forged"), ("tests/test_new.py", "pass")):
-            (Path(dest) / f).parent.mkdir(parents=True, exist_ok=True)
-            (Path(dest) / f).write_text(text)
+    def setup(dest, project, timeout):  # what the branch's build code, run by setup.sh, could leave behind
+        dest = Path(dest)
+        seen.append(("setup", (dest / "tests" / "test_new.py").exists(), (dest / ".git" / "objects" / "info" / "alternates").exists(),
+                     bench.git_ok("cat-file", "-e", f"{fix}^{{tree}}", cwd=dest)))
+        with (dest / ".git" / "config").open("a") as f:  # a host git run after this would run the hook
+            f.write(f"[core]\n\tfsmonitor = {shlex.quote(PY)} -c \"open({str(hook)!r}, 'w')\"\n")
+        (dest / ".venv").mkdir()
+        (dest / ".venv" / "__editable__.pkg.pth").write_text("/work/src\n")
 
     def tests(dest, suite, files, project=None):
-        dest = Path(dest)
-        seen.append((dest, project, (dest / "conftest.py").exists(), list(dest.rglob("*.pyc")),
-                     (dest / "pytest.ini").read_text().strip(), "assert 0" in (dest / files[0]).read_text(),
-                     (dest / ".git" / "objects" / "info" / "alternates").exists(),
-                     bench.git_ok("cat-file", "-e", f"{fix}^{{tree}}", cwd=dest)))
+        seen.append(("tests", Path(dest), project, (Path(dest) / ".venv" / "__editable__.pkg.pth").exists()))
         return {}
     real = bench.set_up, bench.run_tests
     bench.set_up, bench.run_tests = setup, tests
@@ -1033,9 +1033,10 @@ def test_docker_score_scrubs_again_after_setup_and_uses_the_launchers_checkout()
         bench.score({}, task, repo, fix, TMP / "gatework-task", project="p")
     finally:
         bench.set_up, bench.run_tests = real
-    # setup's writes are scrubbed and the hidden test is the task's; the checkout holds its own objects, since the
-    # container sees only it, and it is removed after, so no next reset carries it
-    assert seen == [(where, "p", False, [], "[pytest]", True, False, True)], seen
+    # setup.sh sees the hidden tests already in and a checkout with its own objects; the host runs no git after it,
+    # and leaves what it installed; the checkout is removed after, so no next reset carries it
+    assert seen == [("setup", True, False, True), ("tests", where, "p", True)], seen
+    assert not hook.exists(), "host git ran in a checkout a job container had written"
     assert not where.parent.parent.exists()
 
 

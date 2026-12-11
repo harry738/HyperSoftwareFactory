@@ -208,17 +208,18 @@ def run_tests(checkout, suite, files, project=None):
 
 @contextlib.contextmanager
 def as_project(project):
-    """FACTORY_PROJECT set to `project` for proc, which reads it from the environment; put back after, so a smoke
-    run's loop keeps its own."""
-    was = os.environ.get("FACTORY_PROJECT")
-    os.environ["FACTORY_PROJECT"] = project
+    """FACTORY_HOME and FACTORY_PROJECT set for proc, which reads them from the environment (`factory` sets
+    FACTORY_HOME only for its children); put back after, so a smoke run's loop keeps its own."""
+    was = {k: os.environ.get(k) for k in ("FACTORY_HOME", "FACTORY_PROJECT")}
+    os.environ.update(FACTORY_HOME=str(home()), FACTORY_PROJECT=project)
     try:
         yield {k: v for k, v in os.environ.items() if k not in archive.SECRET_ENV}
     finally:
-        if was is None:
-            os.environ.pop("FACTORY_PROJECT", None)
-        else:
-            os.environ["FACTORY_PROJECT"] = was
+        for k, v in was.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 def in_containers(checkout, cmd, project, timeout):
@@ -245,7 +246,8 @@ def set_up(checkout, project, timeout):
 
 def contained(role, stage, body, checkout, env, values, timeout):
     """docker mode: `body` as a script in a launcher job container for SCORE_JOB. (exit code, output), or None on a
-    timeout, which stops the container. The script prints STARTED first, before any code under test runs, so output
+    timeout, which stops the container; ponytail: a launcher or docker stalled before the script started looks the
+    same as a hang, so the branch takes it (calibrate errors when it happens on the fix). The script prints STARTED first, before any code under test runs, so output
     without it means the container never ran the script (a launcher refusal, docker failing to start it, no
     launcher): BenchError, the bench's fault, never the branch's, which cannot run before that line."""
     with tempfile.TemporaryDirectory(prefix="bench-script-", ignore_cleanup_errors=True) as tmp:
@@ -596,7 +598,8 @@ def score(suite, task, repo, rev, folder, project=None):
     """The hidden tests' results at `rev` of `repo`, or None when the test patch does not apply. With `project`
     (docker mode) the checkout is the launcher's gate checkout for SCORE_JOB, the project's setup.sh runs on it
     first and the tests run in a job container; it is removed afterwards, so the next task's reset does not carry
-    it. The harness and bytecode scrub runs again after setup.sh, which runs the branch's own build code."""
+    it. As the gate's clean checkout, the host runs git in it only before any job container has seen it. What
+    setup.sh's run of the branch's build code changes in it is code under test, as code in the test process is."""
     dest = home() / "work" / project / "runs" / SCORE_JOB / "gate" / "work" if project else folder / "score"
     remove(dest)
     try:
@@ -606,12 +609,10 @@ def score(suite, task, repo, rev, folder, project=None):
             (dest / ".git" / "objects" / "info" / "alternates").unlink()
         put_harness(dest, task["repo"], task["fix_sha"])
         drop_bytecode(dest)
-        if project:
-            set_up(dest, project, suite.get("test_timeout_seconds", 1800))
-            put_harness(dest, task["repo"], task["fix_sha"])
-            drop_bytecode(dest)
         if not put_hidden_tests(dest, task["base_commit"], task["test_patch"]):
             return None
+        if project:  # after every host git step: a job container can write .git, so no host git runs after it
+            set_up(dest, project, suite.get("test_timeout_seconds", 1800))
         return run_tests(dest, suite, test_files(task["test_patch"]), project)  # the files the ground truth came from
     finally:
         if project:  # ponytail: best effort; a killed container may still be writing, and the next score removes it
