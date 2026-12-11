@@ -24,7 +24,7 @@ The industry method is replay: take real changes that were already merged with t
 
 | Piece | Where | Purpose |
 |---|---|---|
-| `factory/bin/bench.py` | public repo | `import`, `run`, `compare`. Generic: knows nothing about any one project |
+| `factory/bin/bench.py` | public repo | `import`, `setup`, `run`, `compare`. Generic: knows nothing about any one project |
 | `factory/bin/bench_gh.py` | public repo | Offline `gh` stand-in for bench runs |
 | `factory/test_bench.py` | public repo | Tests with the existing claude stand-in, a tiny local git repo, no network |
 | Suite, mirror, results | `$FACTORY_HOME/projects/<bench project>/bench/` | Private. The source project's name, code and scores never enter the public repo |
@@ -59,17 +59,21 @@ Run by the operator, once per suite. It reads the source repo and never writes t
 5. **Validate in the scoring image.** At `base_commit` with `test_patch` applied, run the test files the patch touches: the failing IDs become `FAIL_TO_PASS`, and a task with none is dropped. At `fix_sha`, every `FAIL_TO_PASS` must pass, and the IDs that pass at both become `PASS_TO_PASS`. A task whose tests error at either commit (missing service, broken setup) is dropped.
 6. Write `tasks.jsonl` (default cap 20, newest first) and `dropped.jsonl` with one reason per dropped PR. `frozen` starts `false`. The operator reads the briefs and sets `frozen: true`. `run` refuses an unfrozen suite unless `--draft` is given, and a draft run's results are marked as a draft and never compared.
 
+### `factory bench setup <project> <suite>`
+
+Creates the bench project once: a bare `bench/origin.git` cloned from the mirror, with a `refs/bench/<instance_id>` ref on each task's base commit so no base is ever garbage-collected, then `factory onboard <origin.git> --name <project>` with the offline `gh`. It sets `unattended_merge` to `false`, and lowers `job_budget_usd` to at most 15 and `daily_budget_usd` to at most 100. The operator puts the project's `checks.sh` (and `setup.sh`, if needed) in `projects/<project>/` first, as for any project.
+
 ### `factory bench run <project> <suite> [--tasks id,…] [--smoke] [--resume <run-id>]`
 
 Tasks run one at a time, because the bench project's run lock allows one run.
 
 For each task:
 
-1. **Fresh origin.** Clone `bench/mirror.git` as a bare repo into `bench/runs/<run-id>/<instance_id>/origin.git` and point `main` at `base_commit`. The bench project's origin is that path. Any old job state for the bench project is archived under the run folder, so each task starts with an empty queue.
-2. **Factory run.** Start the normal `factory run <bench project>` with `FACTORY_GH` set to `bench_gh.py` and `BENCH_TASK` set to the task file. Every stage is real: intake, spec, holdouts, build, the gate in Docker, review. The bench project's own `config.json` sets its budgets, and the central quota gate applies as usual.
+1. **Reset.** In `bench/origin.git`, delete every ref except `refs/bench/*` and point `main` at `base_commit`. Move any leftover `work/<project>/jobs` into the task folder, prune worktrees, and reset the engine's clone to the new `origin/main`. Each task starts with an empty queue.
+2. **Factory run.** Start the normal `factory run <bench project>` with `FACTORY_GH` set to `bench_gh.py`, `GH_TOKEN` and the other GitHub tokens removed, and `BENCH_TASK` pointing at a brief file that holds only `instance_id` and `problem_statement`. Every stage is real: intake, spec, holdouts, build, the gate in Docker, review. The bench project's own `config.json` sets its budgets, and the central quota gate applies as usual.
 3. **Stop point.** The job ends at PR-ready (the shim recorded `pr create` and review approved), needs-human, rejected or failed. Merging is never attempted: the bench project has `unattended_merge` unset, so policy stops at PR-ready.
 4. **Score.** In a fresh container from the suite's scoring image, check out the job branch from the task's origin, apply `test_patch`, and run `FAIL_TO_PASS` then `PASS_TO_PASS`. If the patch does not apply (the job edited the same test lines), the task counts as unresolved with reason `test_patch_conflict`.
-5. **Record.** Append one row to `bench/runs/<run-id>/results.jsonl` before starting the next task. A stopped run continues with `--resume <run-id>`, which skips tasks that already have a row.
+5. **Record.** Move the job folder into the task folder (`bench/runs/<run-id>/<instance_id>/jobs/`), then append one row to `bench/runs/<run-id>/results.jsonl` before starting the next task. A stopped run continues with `--resume <run-id>`, which skips tasks that already have a row.
 
 `--smoke` runs the suite's `smoke` list (three tasks in `suite.json`, chosen by the operator as the cheapest that validate).
 
@@ -95,7 +99,7 @@ The engine calls `gh` through `FACTORY_GH` already (the test suite relies on it)
 
 Each row of `results.jsonl`:
 
-`instance_id, status (resolved|unresolved|error), outcome (pr-ready|needs-human|rejected|failed), reason, wall_min, stage_min {intake,spec,holdouts,build,gate,review}, gate_min, rounds, cost_usd, cost_status, f2p {passed,total}, p2p {passed,total}, engine_build, models`
+`instance_id, day, status (resolved|unresolved|error), outcome (pr-ready|needs-human|rejected|failed), reason, wall_min, stage_min {intake,spec,holdouts,build,gate,review}, gate_min, rounds, cost_usd, cost_status, f2p {passed,total}, p2p {passed,total}, engine_build, models`
 
 `engine_build` is the RM-108 build identity, e.g. `0.3.0+abc1234`. The values come from the job's existing `usage.jsonl` and `events.jsonl`. Nothing new is measured inside the engine.
 
@@ -118,7 +122,7 @@ The dashboard and `factory kaizen` do not read bench results in this design. `su
 
 ## Budget
 
-The bench project has its own `config.json` budgets (defaults in the example config: `$100` a day, `$15` a job). They use the existing caps, so a bench run can never spend the live project's daily budget. When a cap stops a task, the row gets `status: error` with reason `budget`, and the run stops starting further tasks. The quota gate (RM-101) applies as for any project, so a heavy bench day pauses work instead of exhausting the subscription. Expected cost: smoke about $5–15, full suite about $45–150.
+The bench project has its own `config.json` budgets (`bench setup` lowers them to at most `$15` a job and `$100` a day), so a bench run never spends the live project's budget. The engine enforces the job cap as for any job: a job that hits it ends needs-human and is scored as unresolved. Because each task's job folder is moved out of `work/<project>/jobs`, the engine's own daily sum sees one task at a time, so `bench run` enforces the daily cap itself: before each task it adds up `cost_usd` over today's rows in every run of the project and stops starting tasks once the total reaches `daily_budget_usd`, printing the `--resume` command. The quota gate (RM-101) applies as for any project, so a heavy bench day pauses work instead of exhausting the subscription. Expected cost: smoke about $5–15, full suite about $45–150.
 
 ## Error handling
 
@@ -127,7 +131,8 @@ The bench project has its own `config.json` budgets (defaults in the example con
 | Mirror clone or origin setup fails | `status: error`, `reason: setup`, next task |
 | The bench project's `setup.sh` or the scoring image fails | `status: error`, `reason: environment` |
 | `bench_gh` unsupported call | `status: error`, the call in `reason` |
-| Budget or quota stop | `status: error`, `reason: budget` or `quota`. No further tasks |
+| Daily cap reached | No row; the run stops starting tasks and prints the `--resume` command |
+| Quota stop (a `quota` usage row) | `status: error`, `reason: quota` |
 | Job ends needs-human, rejected or failed | Scored anyway, `unresolved` unless it reached PR-ready and passed |
 | `test_patch` does not apply | `unresolved`, `reason: test_patch_conflict` |
 | Run interrupted | Rows already written stand. `--resume` continues |
@@ -137,7 +142,7 @@ Errors are counted apart from the resolve rate, because they measure the bench s
 ## Security and privacy
 
 - The source repo is read only by `import`, with the operator's existing `gh` login. Bench runs have no token and no network for `gh`. The only git remote is a local bare repo.
-- Hidden tests never enter the job's checkout, prompt or job folder. The scorer applies them in its own container after the job ends. The factory's own holdouts (RM-070) run as normal and are a different thing.
+- Hidden tests never enter the job's checkout, prompt or job folder, and the offline `gh` is given only the brief. Run bench projects with the docker runner: in local mode a stage agent runs on the host, where `tasks.jsonl` sits in the factory home. The scorer applies them in its own container after the job ends. The factory's own holdouts (RM-070) run as normal and are a different thing.
 - The bench project's suite, mirror and results stay in `$FACTORY_HOME`. Public code, tests, docs and issues use only generic names.
 - Job containers get the same isolation as live jobs (RM-005, RM-087). The bench changes no container setting.
 
@@ -162,11 +167,11 @@ Each slice is one PR to `main`, about 150 lines with its test. All touch `factor
 |---|---|---|
 | 1 | Task format, `suite.json`, `import` with validation and brief cleaning | — |
 | 2 | `bench_gh.py` offline stand-in | — |
-| 3 | `run`: fresh origin, factory run, scoring, `results.jsonl`, `--resume` | 1, 2 |
+| 3 | `setup` and `run`: reset, factory run, scoring, `results.jsonl`, daily cap, `--resume` | 1, 2 |
 | 4 | `summary.md` and `compare` | 3 |
 | 5 | Smoke after an engine change in `factory loop` | 4 |
 
-Operator steps, outside the slices: create the bench project in `$FACTORY_HOME`, run `import` against the private source project, read the briefs, choose the smoke three, set `frozen: true`, and run the first full baseline.
+Operator steps, outside the slices: put the bench project's `checks.sh` in `$FACTORY_HOME/projects/<project>/`, run `import` against the private source project, read the briefs, choose the smoke three, set `frozen: true`, run `setup`, and run the first full baseline.
 
 ## Out of scope
 
