@@ -655,13 +655,14 @@ def smoke_after_engine_change(say):
     """For each project whose config sets bench.smoke_after_engine_change to true: one smoke run on this build and
     its verdict against the last smoke run on an earlier build, as one line through say. Never raises and never
     stops the caller: the verdict is information, not a control."""
-    build = version.identity()
+    build = None  # read only once a project opts in, inside the try: an unreadable VERSION must not stop the loop
     for conf in sorted((home() / "projects").glob("*/config.json")):
         project = conf.parent.name
         try:
             c = json.loads(conf.read_text(encoding="utf-8")).get("bench") or {}
             if c.get("smoke_after_engine_change") is not True or not c.get("suite"):
                 continue
+            build = build or version.identity()
             marker = bench_dir(project) / "smoke-last.json"
             last = json.loads(marker.read_text(encoding="utf-8")) if marker.exists() else {}
             if last.get("engine_build") == build:

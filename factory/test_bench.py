@@ -486,6 +486,21 @@ def test_smoke_runs_once_per_build_and_logs_a_verdict():
         bench.run_suite, bench.version.identity = real_run, real_identity
 
 
+def test_smoke_never_raises_when_the_build_is_unreadable():
+    real_identity = bench.version.identity
+
+    def broken():
+        raise FileNotFoundError("VERSION")
+
+    bench.version.identity = broken
+    try:
+        lines = []
+        bench.smoke_after_engine_change(lines.append)  # factory loop calls this; it must not stop the loop
+        assert lines == ["bench smoke smokey skipped: VERSION"], lines  # smokey opted in above
+    finally:
+        bench.version.identity = real_identity
+
+
 if __name__ == "__main__":
     setup()
     for name, fn in list(globals().items()):
