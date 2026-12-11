@@ -3,6 +3,8 @@
 Usage (through factory/bin/factory):
   factory bench import <project> --from <owner/repo> --suite <name> [--limit N] [--clone-from <path>]
                        [--test-cmd <cmd>] [--image <image>]
+  factory bench setup <project> <suite>
+  factory bench run <project> <suite> [--tasks id,...] [--smoke] [--draft] [--resume <run-id>]
 
 Everything lives in $FACTORY_HOME/projects/<project>/bench/. Design: docs/specs/2026-12-11-replay-benchmark-design.md
 """
@@ -12,12 +14,16 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import proc  # factory/bin/proc.py: proc.bash() is Git Bash on Windows, where "bash" on PATH can be WSL
+import version  # factory/bin/version.py: the build identity (RM-108)
 
 BIN = Path(__file__).resolve().parent
 GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))  # tests point this at a stand-in
@@ -26,7 +32,10 @@ DEFAULT_CMD = "python -m pytest -rA -q -p no:cacheprovider {files}"
 RESULT = re.compile(r"^(PASSED|FAILED|ERROR)\s+(\S+)", re.M)
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 USAGE = ("usage: factory bench import <project> --from <owner/repo> --suite <name> [--limit N] [--clone-from <path>] "
-         "[--test-cmd <cmd>] [--image <image>]")
+         "[--test-cmd <cmd>] [--image <image>]\n"
+         "       factory bench setup <project> <suite>\n"
+         "       factory bench run <project> <suite> [--tasks id,...] [--smoke] [--draft] [--resume <run-id>]")
+TOKENS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN")
 
 
 class BenchError(Exception):
@@ -268,6 +277,220 @@ def load_suite(project, name):
     return meta, read_rows(folder / "tasks.jsonl")
 
 
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def config_path(project):
+    return home() / "projects" / project / "config.json"
+
+
+def reset_refs(origin, base):
+    """Every ref of the bare origin gone except refs/bench/*, and main at base."""
+    for ref in git("for-each-ref", "--format=%(refname)", cwd=origin).splitlines():
+        if not ref.startswith("refs/bench/"):
+            git("update-ref", "-d", ref, cwd=origin)
+    git("update-ref", "refs/heads/main", base, cwd=origin)
+    git("symbolic-ref", "HEAD", "refs/heads/main", cwd=origin)
+
+
+def shim_env(folder, task, origin):
+    """The environment for a factory process that uses the offline gh for `task`, with no GitHub token. The gh is
+    given only the brief: the hidden tests stay in tasks.jsonl."""
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "brief.json").write_text(json.dumps({k: task[k] for k in ("instance_id", "problem_statement")}),
+                                       encoding="utf-8")
+    return {**{k: v for k, v in os.environ.items() if k not in TOKENS},
+            "FACTORY_GH": shlex.join([Path(sys.executable).as_posix(), (BIN / "bench_gh.py").as_posix()]),
+            "BENCH_TASK": str(folder / "brief.json"), "BENCH_GH_STATE": str(folder / "gh.json"),
+            "BENCH_ORIGIN": str(origin)}
+
+
+def setup_project(project, name):
+    """The bench project: bench/origin.git from the mirror, onboarded with the offline gh, merge off, budgets capped."""
+    _, tasks = load_suite(project, name)
+    if not tasks:
+        raise BenchError(f"suite {name} has no tasks")
+    root = bench_dir(project)
+    origin = root / "origin.git"
+    if not origin.exists():
+        git("clone", "-q", "--bare", str(root / "mirror.git"), str(origin))
+    for t in tasks:  # keeps every base commit reachable after the branch refs are deleted
+        git("update-ref", f"refs/bench/{t['instance_id']}", t["base_commit"], cwd=origin)
+    reset_refs(origin, tasks[0]["base_commit"])
+    if subprocess.call([sys.executable, str(BIN / "factory"), "onboard", origin.as_posix(), "--name", project],
+                       env=shim_env(root / "setup", tasks[0], origin), stdin=subprocess.DEVNULL):
+        raise BenchError("factory onboard failed; see its output above")
+    conf = json.loads(config_path(project).read_text(encoding="utf-8"))
+    conf.update({"unattended_merge": False, "base_branch": "main",
+                 "job_budget_usd": min(conf.get("job_budget_usd", 15), 15),
+                 "daily_budget_usd": min(conf.get("daily_budget_usd", 100), 100)})
+    config_path(project).write_text(json.dumps(conf, indent=2) + "\n", encoding="utf-8")
+
+
+def reset_project(project, task, folder):
+    """origin.git's main at the task's base, no job folders, and the engine's clone on the new main."""
+    work = home() / "work" / project
+    reset_refs(bench_dir(project) / "origin.git", task["base_commit"])
+    if (work / "jobs").exists():  # left by an interrupted task: kept with this one
+        shutil.move(str(work / "jobs"), str(folder / "stale-jobs"))
+    repo = work / "repo"
+    for line in git("worktree", "list", "--porcelain", cwd=repo).splitlines()[1:]:
+        if line.startswith("worktree "):  # the last task's job worktrees; its PR branch is in its branch.bundle
+            git("worktree", "remove", "--force", line[len("worktree "):], cwd=repo)
+    git("worktree", "prune", cwd=repo)
+    git("fetch", "-q", "--prune", "origin", cwd=repo)
+    git("checkout", "-q", "-B", "main", "origin/main", cwd=repo)
+    git("reset", "-q", "--hard", "origin/main", cwd=repo)
+    git("clean", "-qfdx", cwd=repo)
+    for branch in git("for-each-ref", "--format=%(refname:short)", "refs/heads/", cwd=repo).split():
+        if branch != "main":  # the last task's job branch; its work is in that task's branch.bundle
+            git("branch", "-q", "-D", branch, cwd=repo)
+
+
+def stages(events):
+    return [e for e in events if "type" not in e and "approval" not in e and e.get("to")]
+
+
+def outcome(events):
+    seen = [e["to"] for e in stages(events)]
+    if "approve" in seen:
+        return "pr-ready"
+    return {"needs-human": "needs-human", "needs-info": "needs-human",
+            "rejected": "rejected"}.get(seen[-1] if seen else None, "failed")
+
+
+def stage_minutes(events):
+    """Minutes in each stage, from consecutive stage rows."""
+    rows, out = stages(events), {}
+    for a, b in zip(rows, rows[1:]):
+        spent = (datetime.strptime(b["at"], "%Y-%m-%dT%H:%M:%SZ") - datetime.strptime(a["at"], "%Y-%m-%dT%H:%M:%SZ"))
+        out[a["to"]] = round(out.get(a["to"], 0) + spent.total_seconds() / 60, 1)
+    return out
+
+
+def blank_row(task):
+    return {"instance_id": task["instance_id"], "day": now()[:10], "status": "error", "outcome": None, "reason": None,
+            "wall_min": 0, "stage_min": {}, "gate_min": 0, "rounds": 0, "cost_usd": 0, "cost_status": "reported",
+            "f2p": {"passed": 0, "total": len(task["FAIL_TO_PASS"])},
+            "p2p": {"passed": 0, "total": len(task["PASS_TO_PASS"])},
+            "engine_build": version.identity(), "models": []}
+
+
+def score(suite, task, origin, branch, folder):
+    """The hidden tests' results on `branch`, or None when the test patch does not apply."""
+    dest = folder / "score"
+    shutil.rmtree(dest, ignore_errors=True)
+    checkout(origin, f"origin/{branch}", dest)
+    if not put_hidden_tests(dest, task["base_commit"], task["test_patch"]):
+        return None
+    return run_tests(dest, suite, patch_files(task["test_patch"]))
+
+
+def run_task(project, suite, task, folder):
+    """One task: reset, `factory run` with the offline gh, then the hidden tests on the PR branch. Its results row."""
+    row = blank_row(task)
+    folder.mkdir(parents=True, exist_ok=True)
+    reset_project(project, task, folder)
+    origin = bench_dir(project) / "origin.git"
+    started = time.monotonic()
+    subprocess.call([sys.executable, str(BIN / "factory"), "run", project], env=shim_env(folder, task, origin),
+                    stdin=subprocess.DEVNULL)
+    row["wall_min"] = round((time.monotonic() - started) / 60, 1)
+    jobs = home() / "work" / project / "jobs"
+    if jobs.exists():
+        shutil.move(str(jobs), str(folder / "jobs"))
+    events = read_rows(folder / "jobs" / "events.jsonl")
+    usage = [r for f in sorted((folder / "jobs").glob("*/usage.jsonl")) for r in read_rows(f)]
+    minutes = stage_minutes(events)
+    row.update(outcome=outcome(events), stage_min=minutes, gate_min=minutes.get("gate", 0),
+               rounds=max([e.get("round") or 0 for e in stages(events)] or [0]),
+               cost_usd=round(sum(r.get("cost_usd") or 0 for r in usage), 2),
+               cost_status="estimated" if any(r.get("estimated") for r in usage) else "reported",
+               models=sorted({r["model"] for r in usage if r.get("model")}))
+    gh = json.loads((folder / "gh.json").read_text(encoding="utf-8")) if (folder / "gh.json").exists() else {}
+    if gh.get("unsupported"):
+        row["reason"] = gh["unsupported"][0]
+        return row
+    if any(r.get("class") == "quota" for r in usage):
+        row["reason"] = "quota"
+        return row
+    row["status"] = "unresolved"
+    branch = (gh.get("prs") or [{}])[-1].get("head")
+    if not branch or not git_ok("rev-parse", "--verify", "-q", f"refs/heads/{branch}", cwd=origin):
+        row["reason"] = "no_pr"
+        return row
+    git("bundle", "create", str(folder / "branch.bundle"), f"refs/heads/{branch}", cwd=origin)  # paid-for work is kept
+    results = score(suite, task, origin, branch, folder)
+    if results is None:
+        row["reason"] = "test_patch_conflict"
+        return row
+    if not results:
+        row.update(status="error", reason="environment")
+        return row
+    row["f2p"]["passed"] = sum(results.get(t) == "PASSED" for t in task["FAIL_TO_PASS"])
+    row["p2p"]["passed"] = sum(results.get(t) == "PASSED" for t in task["PASS_TO_PASS"])
+    if (row["outcome"] == "pr-ready" and row["f2p"]["passed"] == row["f2p"]["total"]
+            and row["p2p"]["passed"] == row["p2p"]["total"]):
+        row["status"] = "resolved"
+    else:
+        row["reason"] = "hidden tests failed" if row["outcome"] == "pr-ready" else row["outcome"]
+    return row
+
+
+def spent_today(project):
+    """Today's bench spend over every run of the project: the engine sees one task's jobs at a time."""
+    today = now()[:10]
+    return sum(r.get("cost_usd") or 0 for f in (bench_dir(project) / "runs").glob("*/results.jsonl")
+               for r in read_rows(f) if r.get("day") == today)
+
+
+def daily_cap(project):
+    try:
+        return float(json.loads(config_path(project).read_text(encoding="utf-8")).get("daily_budget_usd", 100))
+    except (OSError, ValueError, TypeError):
+        return 0.0  # fails closed: without a readable budget no task starts
+
+
+def run_suite(project, name, only=None, smoke=False, draft=False, resume=None, out=print):
+    """Run a suite's tasks one at a time, appending a results row after each. Returns the run folder."""
+    meta, tasks = load_suite(project, name)
+    if not meta.get("frozen") and not draft:
+        raise BenchError(f"suite {name} is not frozen: read its tasks and set frozen, or pass --draft")
+    pick = set(meta.get("smoke") or []) if smoke else set(only or [])
+    if smoke and not pick:
+        raise BenchError(f"suite {name} has no smoke list")
+    if resume and not NAME.fullmatch(resume):
+        raise BenchError(f"bad run id {resume!r}")
+    run_id = resume or time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + ("-smoke" if smoke else "")
+    run_dir = bench_dir(project) / "runs" / run_id
+    if resume and not (run_dir / "run.json").exists():
+        raise BenchError(f"no run {resume}")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    head = run_dir / "run.json"
+    if not head.exists():
+        head.write_text(json.dumps({"suite": name, "smoke": smoke, "draft": not meta.get("frozen"),
+                                    "engine_build": version.identity(), "started": now()}) + "\n", encoding="utf-8")
+    elif json.loads(head.read_text(encoding="utf-8"))["suite"] != name:
+        raise BenchError(f"run {run_id} belongs to another suite")
+    done = {r["instance_id"] for r in read_rows(run_dir / "results.jsonl")}
+    for task in tasks:
+        if (pick and task["instance_id"] not in pick) or task["instance_id"] in done:
+            continue
+        # ponytail: checked between tasks, so the last task can overshoot the cap by up to one job budget
+        if spent_today(project) >= daily_cap(project):
+            out(f"bench: daily budget reached; stopping. Continue with: factory bench run {project} {name} --resume {run_id}")
+            break
+        try:
+            row = run_task(project, meta, task, run_dir / task["instance_id"])
+        except (BenchError, OSError) as e:
+            row = {**blank_row(task), "reason": f"setup: {e}"}
+        with (run_dir / "results.jsonl").open("a", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(row) + "\n")
+        out(f"bench: {task['instance_id']} {row['status']} {row.get('reason') or ''}".rstrip())
+    return run_dir
+
+
 def options(args, names, flags=()):
     """{name: value} for `--name value` pairs and bare flags; BenchError on anything else."""
     out, i = {}, 0
@@ -293,6 +516,16 @@ def main(argv):
                                          o.get("--clone-from"), o.get("--test-cmd"), o.get("--image"))
             print(f"kept {len(kept)}, dropped {len(dropped)}. Read {bench_dir(argv[1]) / o['--suite'] / 'tasks.jsonl'}, "
                   "then set smoke and frozen in suite.json")
+            return 0
+        if argv[:1] == ["setup"] and len(argv) == 3:
+            setup_project(argv[1], argv[2])
+            print(f"bench project {argv[1]} is set up from suite {argv[2]}")
+            return 0
+        if argv[:1] == ["run"] and len(argv) >= 3:
+            o = options(argv[3:], {"--tasks", "--resume"}, {"--smoke", "--draft"})
+            run_dir = run_suite(argv[1], argv[2], o["--tasks"].split(",") if "--tasks" in o else None,
+                                bool(o.get("--smoke")), bool(o.get("--draft")), o.get("--resume"))
+            print(f"bench: results in {run_dir / 'results.jsonl'}")
             return 0
         raise BenchError(USAGE)
     except (BenchError, ValueError) as e:

@@ -4,6 +4,7 @@ source repo with stand-ins for gh and claude. No network, no model calls.
 Run from anywhere: python factory/test_bench.py
 """
 
+import ast
 import json
 import os
 import shlex
@@ -234,6 +235,67 @@ def test_offline_gh_fails_loudly_on_an_unknown_call():
     line = "bench_gh: unsupported call: repo delete your-org/project-alpha"
     assert r.returncode == 2 and r.stderr.strip() == line, r
     assert json.loads((TMP / "gh-state.json").read_text())["unsupported"] == [line]
+
+
+def fake_claude():
+    """test_run.py's claude stand-in, read from its source as `factory test-drive` does: its builder writes feature.txt."""
+    tree = ast.parse((BIN.parent / "test_run.py").read_text(encoding="utf-8"))
+    return next(ast.literal_eval(n.value) for n in tree.body
+                if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "FAKE_CLAUDE")
+
+
+def test_setup_onboards_the_bench_project_with_the_offline_gh():
+    conf = HOME / "projects" / "bench-demo"
+    (conf / "checks.sh").write_text("#!/usr/bin/env bash\ntrue\n")
+    suite_file = bench.bench_dir("bench-demo") / "demo-v1" / "suite.json"
+    suite_file.write_text(json.dumps({**json.loads(suite_file.read_text()), "frozen": True, "smoke": ["demo-v1-2"]}))
+    (TMP / "fake_claude.py").write_text(fake_claude(), encoding="utf-8")
+    os.environ.update({"FACTORY_CLAUDE": shlex.join([PY, (TMP / "fake_claude.py").as_posix()]), "PYTHONUTF8": "1",
+                       "QUOTA_FILE": str(TMP / "quota.json"),
+                       "GIT_CONFIG_PARAMETERS": f"'commit.gpgsign=false' 'core.hooksPath={os.devnull}'"})
+    bench.setup_project("bench-demo", "demo-v1")
+    c = json.loads((conf / "config.json").read_text())
+    assert c["unattended_merge"] is False and c["job_budget_usd"] <= 15 and c["daily_budget_usd"] <= 100, c
+    assert c["repo"] == (bench.bench_dir("bench-demo") / "origin.git").as_posix(), c
+    (conf / "config.json").write_text(json.dumps({**c, "stage_timeout_minutes": 2, "retry_waits_seconds": [0]}, indent=2))
+
+
+def test_run_scores_each_task_and_resumes():
+    run_dir = bench.run_suite("bench-demo", "demo-v1")
+    rows = {r["instance_id"]: r for r in bench.read_rows(run_dir / "results.jsonl")}
+    feature, other = rows["demo-v1-2"], rows["demo-v1-1"]
+    assert feature["status"] == "resolved" and feature["outcome"] == "pr-ready", feature
+    assert feature["f2p"] == {"passed": 1, "total": 1} and feature["rounds"] >= 1 and "gate" in feature["stage_min"], feature
+    assert other["status"] == "unresolved" and other["reason"] == "hidden tests failed", other
+    brief = json.loads((run_dir / "demo-v1-2" / "brief.json").read_text())
+    assert sorted(brief) == ["instance_id", "problem_statement"], brief  # the hidden tests never reach the job
+    assert (run_dir / "demo-v1-2" / "branch.bundle").exists() and (run_dir / "demo-v1-2" / "jobs" / "events.jsonl").exists()
+    assert not (HOME / "work" / "bench-demo" / "jobs").exists()
+    assert bench.run_suite("bench-demo", "demo-v1", resume=run_dir.name) == run_dir
+    assert len(bench.read_rows(run_dir / "results.jsonl")) == 2
+
+
+def test_run_stops_at_the_daily_cap_and_refuses_an_unfrozen_suite():
+    path = bench.config_path("bench-demo")
+    c = json.loads(path.read_text())
+    path.write_text(json.dumps({**c, "daily_budget_usd": 0}))
+    lines = []
+    try:
+        run_dir = bench.run_suite("bench-demo", "demo-v1", smoke=True, out=lines.append)
+        assert bench.read_rows(run_dir / "results.jsonl") == [] and "daily budget reached" in lines[0], lines
+    finally:
+        path.write_text(json.dumps(c))
+    suite_file = bench.bench_dir("bench-demo") / "demo-v1" / "suite.json"
+    suite = json.loads(suite_file.read_text())
+    suite_file.write_text(json.dumps({**suite, "frozen": False}))
+    try:
+        bench.run_suite("bench-demo", "demo-v1")
+    except bench.BenchError as e:
+        assert "not frozen" in str(e), e
+    else:
+        raise AssertionError("an unfrozen suite ran without --draft")
+    finally:
+        suite_file.write_text(json.dumps(suite))
 
 
 if __name__ == "__main__":
