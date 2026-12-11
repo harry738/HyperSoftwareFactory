@@ -206,28 +206,41 @@ def run_tests(checkout, suite, files, project=None):
     return parse_results(out + "\n" + err)
 
 
-def in_containers(checkout, cmd, project, timeout):
-    """docker mode: score as the gate checks a commit. The project's setup.sh, then the test command, each in a new
-    launcher job container of the project's image and limits (setup-gate, then checks) that mounts the checkout,
-    which must be work/<project>/runs/<SCORE_JOB>/gate/work, the script and a package cache: never the factory home,
-    the bench folder or another task's hidden tests. Unsafe (unresolved) when setup.sh fails or times out on the
-    branch; BenchError when a container never ran its script."""
+@contextlib.contextmanager
+def as_project(project):
+    """FACTORY_PROJECT set to `project` for proc, which reads it from the environment; put back after, so a smoke
+    run's loop keeps its own."""
     was = os.environ.get("FACTORY_PROJECT")
-    os.environ["FACTORY_PROJECT"] = project  # proc reads the project from here; a smoke run's loop gets its own back
+    os.environ["FACTORY_PROJECT"] = project
     try:
-        env = {k: v for k, v in os.environ.items() if k not in archive.SECRET_ENV}
-        setup = home() / "projects" / project / "setup.sh"  # as proc.layout()'s, without its exit
-        if setup.is_file():
-            ran = contained("setup", "setup-gate", setup.read_text(encoding="utf-8"), checkout, env, None, timeout)
-            if not ran or ran[0]:
-                raise Unsafe(f"setup.sh {'timed out' if not ran else f'failed (exit {ran[0]})'} on the branch")
-        ran = contained("checks", "checks", cmd, checkout, env, {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}, timeout)
-        return parse_results(ran[1]) if ran else {}
+        yield {k: v for k, v in os.environ.items() if k not in archive.SECRET_ENV}
     finally:
         if was is None:
             os.environ.pop("FACTORY_PROJECT", None)
         else:
             os.environ["FACTORY_PROJECT"] = was
+
+
+def in_containers(checkout, cmd, project, timeout):
+    """docker mode: the test command as the gate runs checks.sh, in a new launcher job container (checks) of the
+    project's image and limits that mounts the checkout, which must be work/<project>/runs/<SCORE_JOB>/gate/work,
+    the script and the trusted cache, read-only: never the factory home, the bench folder or another task's hidden
+    tests."""
+    with as_project(project) as env:
+        ran = contained("checks", "checks", cmd, checkout, env, {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}, timeout)
+    return parse_results(ran[1]) if ran else {}
+
+
+def set_up(checkout, project, timeout):
+    """docker mode: the project's setup.sh on the checkout, as the gate's setup-gate, before the tests. Unsafe
+    (unresolved) when it fails or times out."""
+    setup = home() / "projects" / project / "setup.sh"  # as proc.layout()'s, without its exit
+    if not setup.is_file():
+        return
+    with as_project(project) as env:
+        ran = contained("setup", "setup-gate", setup.read_text(encoding="utf-8"), checkout, env, None, timeout)
+    if not ran or ran[0]:
+        raise Unsafe(f"setup.sh {'timed out' if not ran else f'failed (exit {ran[0]})'} on the branch")
 
 
 def contained(role, stage, body, checkout, env, values, timeout):
@@ -244,7 +257,7 @@ def contained(role, stage, body, checkout, env, values, timeout):
             out, err = proc.communicate(p, timeout=timeout)
         except subprocess.TimeoutExpired:
             return None
-    if STARTED not in out.splitlines():
+    if STARTED not in out.splitlines() or "factory: the launcher" in err:  # never ran, or the launcher went
         raise BenchError(f"the launcher did not run the {stage} script: {(out + err).strip()[:300]}")
     return p.returncode, out + "\n" + err
 
@@ -579,19 +592,24 @@ def drop_bytecode(dest):
                 os.unlink(os.path.join(top, name))
 
 
-def score(suite, task, origin, branch, folder, project=None):
-    """The hidden tests' results on `branch`, or None when the test patch does not apply. With `project` (docker
-    mode) the checkout is the launcher's gate checkout for SCORE_JOB and the tests run in a job container; it is
-    removed afterwards, so the next task's reset does not carry it."""
+def score(suite, task, repo, rev, folder, project=None):
+    """The hidden tests' results at `rev` of `repo`, or None when the test patch does not apply. With `project`
+    (docker mode) the checkout is the launcher's gate checkout for SCORE_JOB, the project's setup.sh runs on it
+    first and the tests run in a job container; it is removed afterwards, so the next task's reset does not carry
+    it. The harness and bytecode scrub runs again after setup.sh, which runs the branch's own build code."""
     dest = home() / "work" / project / "runs" / SCORE_JOB / "gate" / "work" if project else folder / "score"
     remove(dest)
     try:
-        checkout(origin, f"origin/{branch}", dest)
+        checkout(repo, rev, dest)
         if project:  # the container sees only the checkout: its own objects, not ones borrowed from origin.git
             git("repack", "-a", "-d", "-q", cwd=dest)
             (dest / ".git" / "objects" / "info" / "alternates").unlink()
         put_harness(dest, task["repo"], task["fix_sha"])
         drop_bytecode(dest)
+        if project:
+            set_up(dest, project, suite.get("test_timeout_seconds", 1800))
+            put_harness(dest, task["repo"], task["fix_sha"])
+            drop_bytecode(dest)
         if not put_hidden_tests(dest, task["base_commit"], task["test_patch"]):
             return None
         return run_tests(dest, suite, test_files(task["test_patch"]), project)  # the files the ground truth came from
@@ -599,6 +617,20 @@ def score(suite, task, origin, branch, folder, project=None):
         if project:  # ponytail: best effort; a killed container may still be writing, and the next score removes it
             proc.remove_tree(dest.parent.parent)
             proc.remove_tree(home() / "work" / project / "caches" / "gate" / SCORE_JOB)
+
+
+def calibrate(suite, task, folder, project):
+    """docker mode: the hidden tests on the fix itself, in the scoring containers. BenchError unless every
+    FAIL_TO_PASS and PASS_TO_PASS test passes there: import validated on this host, so an image or setup.sh that
+    cannot run the suite (no pytest, Python before 3.11, a setup.sh that fails there) is the bench's fault."""
+    # ponytail: once per task, so scoring takes twice as long; cache by image and setup.sh if that matters
+    try:
+        got = score(suite, task, task["repo"], task["fix_sha"], folder, project)
+    except Unsafe as e:
+        raise BenchError(f"the scoring containers fail the fix itself: {e}") from None
+    missed = [t for t in task["FAIL_TO_PASS"] + task["PASS_TO_PASS"] if (got or {}).get(t) != "PASSED"]
+    if missed:
+        raise BenchError(f"the scoring containers do not pass the fix itself ({len(missed)} tests, first {missed[0]})")
 
 
 @contextlib.contextmanager
@@ -692,7 +724,9 @@ def judge(suite, task, origin, folder, row, usage, project=None):
         row["reason"] = "no_pr"
         return row
     try:
-        results = score(suite, task, origin, branch, folder, project)
+        if project:  # the containers must pass the fix itself first, or a failure there is not the branch's
+            calibrate(suite, task, folder, project)
+        results = score(suite, task, origin, f"origin/{branch}", folder, project)
     except Unsafe as e:
         row["reason"] = str(e)
         return row

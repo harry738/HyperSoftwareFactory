@@ -404,7 +404,7 @@ def test_score_runs_only_test_modules_without_secrets():
     os.environ.update({"GH_TOKEN": "gh-secret", "ANTHROPIC_API_KEY": "api-secret"})
     try:
         (TMP / "score-task").mkdir()
-        results = bench.score(suite, task, repo, "main", TMP / "score-task")
+        results = bench.score(suite, task, repo, "origin/main", TMP / "score-task")
     finally:
         for k, v in saved.items():
             os.environ.pop(k) if v is None else os.environ.update({k: v})
@@ -697,7 +697,7 @@ def test_score_puts_the_test_harness_files_back_before_the_hidden_tests_run():
     task = {"base_commit": base, "fix_sha": fix, "repo": str(repo),
             "test_patch": bench.split_change(repo, base, fix, bench.TEST_GLOBS)}
     (TMP / "harness-task").mkdir()
-    assert bench.score(suite, task, repo, "agent", TMP / "harness-task") == {"tests/test_new.py::t": "PASSED"}
+    assert bench.score(suite, task, repo, "origin/agent", TMP / "harness-task") == {"tests/test_new.py::t": "PASSED"}
     dest = TMP / "harness-task" / "score"
     assert (dest / "pytest.ini").read_bytes().replace(b"\r\n", b"\n") == b"[pytest]\naddopts = -q\n"
     assert (dest / "a.txt").read_bytes().replace(b"\r\n", b"\n") == b"b\n"  # the agent's code stays
@@ -841,7 +841,7 @@ def test_harness_is_never_written_through_a_link_on_the_branch():
     suite = {"test_cmd": f"{shlex.quote(PY)} {shlex.quote((TMP / 'strict_runner.py').as_posix())} {{files}}"}
     (TMP / "linked-task").mkdir()
     try:  # a host that checks out links (Linux) refuses; one that writes them as files (Windows) just scores
-        bench.score(suite, task, repo, "agent", TMP / "linked-task")
+        bench.score(suite, task, repo, "origin/agent", TMP / "linked-task")
     except bench.Unsafe:
         pass
     dest = TMP / "linked-co"  # the same branch with a real folder link, whatever this host's git does with links
@@ -940,7 +940,7 @@ def test_reset_heals_a_missing_or_broken_origin_and_clone():
         assert bench.git("rev-parse", "main", cwd=clone).strip() == SHAS["base"], broken
 
 
-def test_docker_scoring_runs_setup_then_tests_in_launcher_containers():
+def test_docker_scoring_runs_the_tests_in_a_launcher_checks_container():
     co = TMP / "launch-co"
     co.mkdir()
     started = f"print({bench.STARTED!r})"
@@ -951,82 +951,135 @@ def test_docker_scoring_runs_setup_then_tests_in_launcher_containers():
                      "GH_TOKEN" in env))
         return subprocess.Popen([PY, "-c", says.pop(0)], **kw)
 
-    def score(project, *code):
-        says[:] = code
-        return bench.run_tests(co, {"test_cmd": "run {files}"}, ["t.py"], project=project)
+    def score(code):
+        says[:] = [code]
+        return bench.run_tests(co, {"test_cmd": "run {files}"}, ["t.py"], project="p")
     real, was = bench.proc.run_command, os.environ.get("FACTORY_PROJECT")
     bench.proc.run_command = fake
     os.environ["GH_TOKEN"] = "secret"
-    (HOME / "projects" / "setupy").mkdir(parents=True)
-    (HOME / "projects" / "setupy" / "setup.sh").write_text("pip install -e .\n")
     try:
-        assert score("p", f"{started}; print('PASSED t.py::a')") == {"t.py::a": "PASSED"}
+        assert score(f"{started}; print('PASSED t.py::a')") == {"t.py::a": "PASSED"}
         assert seen == [("checks", "checks", bench.SCORE_JOB, f"echo {bench.STARTED}\nrun t.py\n",
                          {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}, "p", False)], seen
-        assert score("p", f"{started}; import sys; sys.exit(1)") == {}  # it ran and said nothing: the branch's
-        # never ran: a launcher refusal (its reason on stdout, exit 2) or no launcher at all is the bench's fault
+        assert score(f"{started}; import sys; sys.exit(1)") == {}  # it ran and said nothing: the branch's
+        # the bench's fault, never the branch's: a launcher refusal (its reason on stdout, exit 2), no launcher at
+        # all, or a launcher that went away mid-run (the launch client's own line on its stderr)
         for never in ("import sys; print('launcher: refused: image not permitted'); sys.exit(2)",
-                      "import sys; sys.stderr.write('factory: the launcher at /x: refused'); sys.exit(1)"):
+                      "import sys; sys.stderr.write('factory: the launcher at /x: refused'); sys.exit(1)",
+                      f"import sys; {started}; sys.stderr.write('factory: the launcher at /x: hung up'); sys.exit(1)"):
             try:
-                score("p", never)
-            except bench.Unsafe:
-                raise AssertionError("an infrastructure fault was scored against the branch")
+                score(never)
             except bench.BenchError as e:
-                assert "did not run the checks script" in str(e), e
+                assert not isinstance(e, bench.Unsafe) and "did not run the checks script" in str(e), e
             else:
                 raise AssertionError("an infrastructure fault was scored against the branch")
-        seen.clear()
-        assert score("setupy", started, f"{started}; print('PASSED t.py::a')") == {"t.py::a": "PASSED"}
-        assert [(s[0], s[1], s[3]) for s in seen] == [
-            ("setup", "setup-gate", f"echo {bench.STARTED}\npip install -e .\n\n"),
-            ("checks", "checks", f"echo {bench.STARTED}\nrun t.py\n")], seen
-        try:
-            score("setupy", f"{started}; import sys; sys.exit(3)")
-        except bench.Unsafe as e:  # setup.sh failing on the branch: unresolved, as the gate fails it
-            assert "setup.sh failed (exit 3)" in str(e), e
-        else:
-            raise AssertionError("a failing setup.sh was ignored")
     finally:
         bench.proc.run_command = real
         del os.environ["GH_TOKEN"]
     assert os.environ.get("FACTORY_PROJECT") == was  # the smoke run's loop keeps its own project
 
 
-def test_docker_score_checkout_is_the_launchers_gate_checkout_and_goes_after():
-    repo, base, fix = change_repo("gatework", {"a.txt": b"a\n"}, {"a.txt": b"b\n", "tests/test_new.py": b"x\n"})
+def test_docker_setup_runs_as_setup_gate_and_its_failure_is_the_branchs():
+    (HOME / "projects" / "setupy").mkdir(parents=True)
+    (HOME / "projects" / "setupy" / "setup.sh").write_text("pip install -e .\n")
+    seen, says = [], []
+
+    def fake(role, job, cmd, cwd, env=None, stage=None, values=None, **kw):
+        seen.append((role, stage, Path(cmd[-1]).read_text(encoding="utf-8")))
+        return subprocess.Popen([PY, "-c", says.pop(0)], **kw)
+    real = bench.proc.run_command
+    bench.proc.run_command = fake
+    try:
+        says[:] = [f"print({bench.STARTED!r})"]
+        bench.set_up(TMP, "setupy", 60)
+        assert seen == [("setup", "setup-gate", f"echo {bench.STARTED}\npip install -e .\n\n")], seen
+        says[:] = [f"import sys; print({bench.STARTED!r}); sys.exit(3)"]
+        try:
+            bench.set_up(TMP, "setupy", 60)
+        except bench.Unsafe as e:  # unresolved, as the gate fails it
+            assert "setup.sh failed (exit 3)" in str(e), e
+        else:
+            raise AssertionError("a failing setup.sh was ignored")
+        bench.set_up(TMP, "no-setup", 60)  # a project without setup.sh: nothing runs
+        assert len(seen) == 2, seen
+    finally:
+        bench.proc.run_command = real
+
+
+def test_docker_score_scrubs_again_after_setup_and_uses_the_launchers_checkout():
+    repo, base, fix = change_repo("gatework", {"a.txt": b"a\n", "pytest.ini": b"[pytest]\n"},
+                                  {"a.txt": b"b\n", "tests/test_new.py": b"def test_x():\n    assert 0\n"})
     task = {"base_commit": base, "fix_sha": fix, "repo": str(repo),
             "test_patch": bench.split_change(repo, base, fix, bench.TEST_GLOBS)}
-    subprocess.run(GIT + ["branch", "-q", "agent", fix], cwd=repo, check=True)
     where = HOME / "work" / "p" / "runs" / bench.SCORE_JOB / "gate" / "work"
     seen = []
 
-    def fake(dest, suite, files, project=None):
+    def setup(dest, project, timeout):  # what branch build code run by setup.sh could write
+        for f, text in (("conftest.py", "forged"), ("pytest.ini", "[pytest]\naddopts = -p forged\n"),
+                        ("tests/__pycache__/test_new.cpython-312.pyc", "forged"), ("tests/test_new.py", "pass")):
+            (Path(dest) / f).parent.mkdir(parents=True, exist_ok=True)
+            (Path(dest) / f).write_text(text)
+
+    def tests(dest, suite, files, project=None):
         dest = Path(dest)
-        seen.append((dest, project, (dest / files[0]).exists(),
+        seen.append((dest, project, (dest / "conftest.py").exists(), list(dest.rglob("*.pyc")),
+                     (dest / "pytest.ini").read_text().strip(), "assert 0" in (dest / files[0]).read_text(),
                      (dest / ".git" / "objects" / "info" / "alternates").exists(),
                      bench.git_ok("cat-file", "-e", f"{fix}^{{tree}}", cwd=dest)))
         return {}
-    real = bench.run_tests
-    bench.run_tests = fake
+    real = bench.set_up, bench.run_tests
+    bench.set_up, bench.run_tests = setup, tests
     try:
-        bench.score({}, task, repo, "agent", TMP / "gatework-task", project="p")
+        bench.score({}, task, repo, fix, TMP / "gatework-task", project="p")
     finally:
-        bench.run_tests = real
-    # its own objects, since the container sees only the checkout; removed after, so no next reset carries it
-    assert seen == [(where, "p", True, False, True)], seen
+        bench.set_up, bench.run_tests = real
+    # setup's writes are scrubbed and the hidden test is the task's; the checkout holds its own objects, since the
+    # container sees only it, and it is removed after, so no next reset carries it
+    assert seen == [(where, "p", False, [], "[pytest]", True, False, True)], seen
     assert not where.parent.parent.exists()
 
 
-def test_a_docker_mode_run_scores_through_the_launcher():
+def test_docker_scoring_must_pass_the_fix_itself_first():
+    task = {"repo": "r", "fix_sha": "f", "FAIL_TO_PASS": ["t::a"], "PASS_TO_PASS": ["t::b"]}
+    real = bench.score
+    try:
+        bench.score = lambda *a, **k: {"t::a": "PASSED", "t::b": "PASSED"}
+        bench.calibrate({}, task, TMP, "p")
+        for fake, word in ((lambda *a, **k: {"t::a": "PASSED"}, "do not pass"), (lambda *a, **k: {}, "do not pass"),
+                           (lambda *a, **k: None, "do not pass")):
+            bench.score = fake
+            try:
+                bench.calibrate({}, task, TMP, "p")
+            except bench.BenchError as e:  # an error row: the containers' fault, not the branch's
+                assert not isinstance(e, bench.Unsafe) and word in str(e), e
+            else:
+                raise AssertionError("scoring ran in containers that fail the fix")
+
+        def unsafe(*a, **k):
+            raise bench.Unsafe("setup.sh failed (exit 1) on the branch")
+        bench.score = unsafe
+        try:
+            bench.calibrate({}, task, TMP, "p")
+        except bench.BenchError as e:
+            assert not isinstance(e, bench.Unsafe) and "fail the fix itself" in str(e), e
+        else:
+            raise AssertionError("a setup.sh that fails on the fix was scored against the branch")
+    finally:
+        bench.score = real
+
+
+def test_a_docker_mode_run_calibrates_then_scores_through_the_launcher():
     seen = []
-    real = bench.score, bench.local_runner, bench.require_docker
-    bench.score = lambda suite, task, origin, branch, folder, project=None: seen.append(project) or {}
+    real = bench.score, bench.calibrate, bench.local_runner, bench.require_docker
+    bench.score = lambda suite, task, repo, rev, folder, project=None: seen.append((rev.startswith("origin/"), project)) or {}
+    bench.calibrate = lambda suite, task, folder, project: seen.append(("calibrated", project))
     bench.local_runner, bench.require_docker = (lambda: False), (lambda: None)
     try:
         run_dir = bench.run_suite("bench-demo", "demo-v1", only=["demo-v1-2"], draft=True)
     finally:
-        bench.score, bench.local_runner, bench.require_docker = real
-    assert seen == ["bench-demo"], (seen, bench.read_rows(run_dir / "results.jsonl"))
+        bench.score, bench.calibrate, bench.local_runner, bench.require_docker = real
+    assert seen == [("calibrated", "bench-demo"), (True, "bench-demo")], (seen, bench.read_rows(run_dir / "results.jsonl"))
+
 
 
 def test_scoring_drops_bytecode_and_refuses_a_folder_at_a_harness_path():
