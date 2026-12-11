@@ -546,9 +546,10 @@ def _services(services, permitted):
         if unknown := sorted(set(s) - {"name", "image", "env"}):
             return None, f"{at}.{unknown[0]}: unknown setting; a service has name, image and env"
         name, image, env = s.get("name"), s.get("image"), s.get("env", {})
-        if not (isinstance(name, str) and SERVICE_NAME.fullmatch(name)) or name in RESERVED_NAMES:
+        if (not (isinstance(name, str) and SERVICE_NAME.fullmatch(name)) or name in RESERVED_NAMES
+                or name.startswith(f"{MODEL_HOST}-")):  # RM-088: egress-model-<lab> is a lab's model proxy
             return None, (f"{at}.name: {json.dumps(name)} is not a service name; use lowercase letters, digits and -, "
-                          f"and none of {', '.join(sorted(RESERVED_NAMES))}")
+                          f"and none of {', '.join(sorted(RESERVED_NAMES))} or {MODEL_HOST}-<lab>")
         if name in names:
             return None, f"{at}.name: {name} is already the name of another service"
         if image not in permitted:
@@ -620,6 +621,10 @@ def run_limits_problem(central, project):
 # RM-088 (multi-lab design slice 3): the central `labs` block, which CLIs a run may use, checked before anything uses
 # it. A lab name never starts with a digit, so it cannot collide with a job id, and stays a valid network/service name.
 LAB_NAME = re.compile(r"[a-z][a-z0-9-]{0,30}")
+# The container route of each lab: the model proxy host a job container's NO_PROXY names, and the environment that
+# points the lab's CLI at it with a placeholder login. A lab without one is refused by the launcher (RM-088 slice 4a).
+LAB_ROUTES = {"claude": {"host": MODEL_HOST,
+                         "env": {"ANTHROPIC_BASE_URL": MODEL_PROXY, "CLAUDE_CODE_OAUTH_TOKEN": MODEL_PLACEHOLDER}}}
 LAB_ADAPTERS = {"claude"}  # the labs this HSF version can run a stage on; a ref to any other lab is refused
 LAB_STAGES = ("max_stages_5h", "max_stages_7d", "max_stages_per_job")  # a non-Claude lab's measurable limits
 LAB_DEFAULTS = {"max_wait_hours": 24, "quota_5h_pct": 95, "quota_7d_pct": 95}  # what an unset limit means, as run reads it
@@ -651,6 +656,28 @@ def effective_labs(central, project):
         else:
             labs[name] = {**labs[name], **mine}
     return labs
+
+
+def lab_serves(central, project, project_name, lab, role):
+    """Why `lab` may not run `role` for the project, naming the setting, or None when it may (design 6.1): the labs
+    config must be valid (labs_problem), the lab in the central labs, listing the role and (a lab other than claude)
+    the project, and the project's config must not drop the lab or the role. The launcher asks it of every request
+    for a lab other than claude, from the configs it reads itself."""
+    if why := labs_problem(central, project, project_name):
+        return why
+    top = central.get("labs", {})
+    if lab not in top:
+        return f"lab {lab} is not in the central labs"
+    if top[lab]["roles"] != "*" and role not in top[lab]["roles"]:
+        return f"central labs.{lab}.roles: lab {lab} does not list the role {role}"
+    if lab != "claude" and project_name not in top[lab]["projects"]:
+        return f"central labs.{lab}.projects: lab {lab} does not list the project {project_name}"
+    eff = effective_labs(central, project)
+    if lab not in eff:
+        return f"labs.{lab}: the project's config has dropped lab {lab}"
+    if eff[lab]["roles"] != "*" and role not in eff[lab]["roles"]:
+        return f"labs.{lab}.roles: the project's config drops the role {role} from lab {lab}"
+    return None
 
 
 def _lab_value(key, value):
@@ -1073,12 +1100,14 @@ def wait_tail(p, timeout=None, keep=262144):
     return b"".join(tail)
 
 
-def launch_request(stage, job_id, cmd):
+def launch_request(stage, job_id, cmd, lab="claude"):
     """The launcher request for one run. An agent stage carries the JOB_ENV values that are set in this
-    environment; a checks.sh, setup.sh or git run carries none, so project and branch code never gets the model login."""
+    environment; a checks.sh, setup.sh or git run carries none, so project and branch code never gets the model login.
+    A lab other than claude is named in the request; claude's is left out, so today's requests are unchanged."""
     scripts = {s for stages in SCRIPT_STAGES.values() for s in stages}
     env = {} if stage in scripts else {k: os.environ[k] for k in JOB_ENV if k in os.environ}
-    return {"project": os.environ.get("FACTORY_PROJECT", ""), "job": job_id, "role": stage, "command": cmd, "env": env}
+    req = {"project": os.environ.get("FACTORY_PROJECT", ""), "job": job_id, "role": stage, "command": cmd, "env": env}
+    return req if lab == "claude" else {**req, "lab": lab}
 
 
 def launch(stage, job_id, cmd):
