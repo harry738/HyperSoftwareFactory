@@ -227,9 +227,21 @@ def in_containers(checkout, cmd, project, timeout):
     project's image and limits that mounts the checkout, which must be work/<project>/runs/<SCORE_JOB>/gate/work,
     the script and the trusted cache, read-only: never the factory home, the bench folder or another task's hidden
     tests."""
+    values = {"FACTORY_GATE": "1", "TURBO_FORCE": "true", "NX_SKIP_NX_CACHE": "true", **gate_env(project),
+              "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}  # the gate's checks values (gate's NO_CACHE), autoload off last
     with as_project(project) as env:
-        ran = contained("checks", "checks", cmd, checkout, env, {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}, timeout)
+        ran = contained("checks", "checks", cmd.encode("utf-8"), checkout, env, values, timeout)
     return parse_results(ran[1]) if ran else {}
+
+
+def gate_env(project):
+    """The project's config.json gate_env, the values the gate gives its checks.sh; {} when it has none."""
+    try:
+        conf = json.loads((home() / "projects" / project / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    env = conf.get("gate_env") if isinstance(conf, dict) else None
+    return {str(k): str(v) for k, v in env.items()} if isinstance(env, dict) else {}
 
 
 def set_up(checkout, project, timeout):
@@ -239,20 +251,22 @@ def set_up(checkout, project, timeout):
     if not setup.is_file():
         return
     with as_project(project) as env:
-        ran = contained("setup", "setup-gate", setup.read_text(encoding="utf-8"), checkout, env, None, timeout)
+        ran = contained("setup", "setup-gate", setup.read_bytes(), checkout, env, None, timeout)  # bytes, as the gate
     if not ran or ran[0]:
         raise Unsafe(f"setup.sh {'timed out' if not ran else f'failed (exit {ran[0]})'} on the branch")
 
 
 def contained(role, stage, body, checkout, env, values, timeout):
-    """docker mode: `body` as a script in a launcher job container for SCORE_JOB. (exit code, output), or None on a
-    timeout, which stops the container; ponytail: a launcher or docker stalled before the script started looks the
-    same as a hang, so the branch takes it (calibrate errors when it happens on the fix). The script prints STARTED first, before any code under test runs, so output
-    without it means the container never ran the script (a launcher refusal, docker failing to start it, no
-    launcher): BenchError, the bench's fault, never the branch's, which cannot run before that line."""
+    """docker mode: `body` (bytes) as a script in a launcher job container for SCORE_JOB. (exit code, output), or
+    None on a timeout, which stops the container. The script prints STARTED first, before any code under test runs,
+    so output without it, or with the launch client's own error, means the container never ran the script or lost
+    it (a launcher refusal, docker failing to start it, no launcher): BenchError, the bench's fault, never the
+    branch's, which cannot run before that line.
+    ponytail: a launcher or docker stalled before the script started looks the same as a hang, so the branch takes
+    it; calibrate errors when that happens on the fix."""
     with tempfile.TemporaryDirectory(prefix="bench-script-", ignore_cleanup_errors=True) as tmp:
         script = Path(tmp) / f"{stage}.sh"
-        script.write_text(f"echo {STARTED}\n{body}\n", encoding="utf-8", newline="\n")
+        script.write_bytes(f"echo {STARTED}\n".encode() + body + b"\n")  # body: bytes, run as they are
         p = proc.run_command(role, SCORE_JOB, [proc.bash(), str(script)], checkout, env, stage=stage, values=values,
                              **PIPES)
         try:
@@ -585,6 +599,16 @@ def put_harness(dest, mirror, fix):
             path.unlink(missing_ok=True)
 
 
+def writable(folder):
+    """Every folder under `folder` writable and searchable by its owner, so code under test that locked one
+    (chmod 500) cannot make the next removal fail. Links are never followed."""
+    for top, dirs, _ in os.walk(folder):
+        for d in [top, *(os.path.join(top, d) for d in dirs)]:
+            if not os.path.islink(d):
+                with contextlib.suppress(OSError):
+                    os.chmod(d, os.lstat(d).st_mode | 0o700)
+
+
 def drop_bytecode(dest):
     """Every .pyc file in `dest` gone: Python imports a lone .pyc as a module, so the branch could commit one in a
     hidden test module's place. Links are removed, never followed."""
@@ -601,6 +625,7 @@ def score(suite, task, repo, rev, folder, project=None):
     it. As the gate's clean checkout, the host runs git in it only before any job container has seen it. What
     setup.sh's run of the branch's build code changes in it is code under test, as code in the test process is."""
     dest = home() / "work" / project / "runs" / SCORE_JOB / "gate" / "work" if project else folder / "score"
+    writable(dest.parent.parent if project else dest)
     remove(dest)
     try:
         checkout(repo, rev, dest)
@@ -616,6 +641,7 @@ def score(suite, task, repo, rev, folder, project=None):
         return run_tests(dest, suite, test_files(task["test_patch"]), project)  # the files the ground truth came from
     finally:
         if project:  # ponytail: best effort; a killed container may still be writing, and the next score removes it
+            writable(dest.parent.parent)
             proc.remove_tree(dest.parent.parent)
             proc.remove_tree(home() / "work" / project / "caches" / "gate" / SCORE_JOB)
 

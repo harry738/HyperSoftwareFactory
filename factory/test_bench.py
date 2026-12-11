@@ -24,6 +24,8 @@ import bench  # noqa: E402  factory/bin/bench.py, after FACTORY_HOME is set
 PY = Path(sys.executable).as_posix()
 GIT = ["git", "-c", "user.email=t@example.test", "-c", "user.name=t", "-c", "commit.gpgsign=false"]
 TEST_CMD = f"{shlex.quote(PY)} run_tests.py {{files}}"
+# The values the gate gives its checks.sh (gate NO_CACHE without a gate_env); bench scoring gives the same.
+GATE_VALUES = {"FACTORY_GATE": "1", "TURBO_FORCE": "true", "NX_SKIP_NX_CACHE": "true"}
 
 # The source project's own test runner: prints pytest's -rA summary lines, which bench.parse_results reads.
 RUN_TESTS = r'''
@@ -960,7 +962,15 @@ def test_docker_scoring_runs_the_tests_in_a_launcher_checks_container():
     try:
         assert score(f"{started}; print('PASSED t.py::a')") == {"t.py::a": "PASSED"}
         assert seen == [("checks", "checks", bench.SCORE_JOB, f"echo {bench.STARTED}\nrun t.py\n",
-                         {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}, "p", False)], seen
+                         {**GATE_VALUES, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}, "p", False)], seen
+        # the project's gate_env reaches the tests as at the gate, but cannot turn plugin autoload back on
+        (HOME / "projects" / "gated").mkdir(parents=True)
+        (HOME / "projects" / "gated" / "config.json").write_text(json.dumps(
+            {"gate_env": {"SVC_URL": "http://db:5432", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "0"}}))
+        says[:] = [started]
+        bench.run_tests(co, {"test_cmd": "run"}, [], project="gated")
+        assert seen[-1][4] == {**GATE_VALUES, "SVC_URL": "http://db:5432", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}, seen
+        seen.clear()
         assert score(f"{started}; import sys; sys.exit(1)") == {}  # it ran and said nothing: the branch's
         # the bench's fault, never the branch's: a launcher refusal (its reason on stdout, exit 2), no launcher at
         # all, or a launcher that went away mid-run (the launch client's own line on its stderr)
@@ -981,18 +991,18 @@ def test_docker_scoring_runs_the_tests_in_a_launcher_checks_container():
 
 def test_docker_setup_runs_as_setup_gate_and_its_failure_is_the_branchs():
     (HOME / "projects" / "setupy").mkdir(parents=True)
-    (HOME / "projects" / "setupy" / "setup.sh").write_text("pip install -e .\n")
+    (HOME / "projects" / "setupy" / "setup.sh").write_bytes(b"# caf\xe9 (cp1252)\npip install -e .\n")  # not UTF-8
     seen, says = [], []
 
     def fake(role, job, cmd, cwd, env=None, stage=None, values=None, **kw):
-        seen.append((role, stage, Path(cmd[-1]).read_text(encoding="utf-8")))
+        seen.append((role, stage, Path(cmd[-1]).read_bytes()))
         return subprocess.Popen([PY, "-c", says.pop(0)], **kw)
     real = bench.proc.run_command
     bench.proc.run_command = fake
     try:
         says[:] = [f"print({bench.STARTED!r})"]
         bench.set_up(TMP, "setupy", 60)
-        assert seen == [("setup", "setup-gate", f"echo {bench.STARTED}\npip install -e .\n\n")], seen
+        assert seen == [("setup", "setup-gate", f"echo {bench.STARTED}\n".encode() + b"# caf\xe9 (cp1252)\npip install -e .\n\n")], seen
         says[:] = [f"import sys; print({bench.STARTED!r}); sys.exit(3)"]
         try:
             bench.set_up(TMP, "setupy", 60)
@@ -1012,31 +1022,36 @@ def test_docker_score_runs_no_host_git_after_setup_and_uses_the_launchers_checko
     task = {"base_commit": base, "fix_sha": fix, "repo": str(repo),
             "test_patch": bench.split_change(repo, base, fix, bench.TEST_GLOBS)}
     where = HOME / "work" / "p" / "runs" / bench.SCORE_JOB / "gate" / "work"
-    hook = TMP / "host-git-ran"
-    seen = []
+    seen, after = [], []
 
     def setup(dest, project, timeout):  # what the branch's build code, run by setup.sh, could leave behind
         dest = Path(dest)
         seen.append(("setup", (dest / "tests" / "test_new.py").exists(), (dest / ".git" / "objects" / "info" / "alternates").exists(),
-                     bench.git_ok("cat-file", "-e", f"{fix}^{{tree}}", cwd=dest)))
-        with (dest / ".git" / "config").open("a") as f:  # a host git run after this would run the hook
-            f.write(f"[core]\n\tfsmonitor = {shlex.quote(PY)} -c \"open({str(hook)!r}, 'w')\"\n")
-        (dest / ".venv").mkdir()
+                     real_ok("cat-file", "-e", f"{fix}^{{tree}}", cwd=dest)))
+        after.append("setup ran")  # from here on, any host git call is recorded
+        (dest / ".venv" / "locked").mkdir(parents=True)
         (dest / ".venv" / "__editable__.pkg.pth").write_text("/work/src\n")
+        (dest / ".venv" / "locked" / "f").write_text("x")
+        os.chmod(dest / ".venv" / "locked", 0o500)  # the next removal must still work
 
     def tests(dest, suite, files, project=None):
         seen.append(("tests", Path(dest), project, (Path(dest) / ".venv" / "__editable__.pkg.pth").exists()))
         return {}
-    real = bench.set_up, bench.run_tests
-    bench.set_up, bench.run_tests = setup, tests
+
+    def record(fn):
+        return lambda *a, **k: (after.append(("git", a)) if after else None, fn(*a, **k))[1]
+    real = bench.set_up, bench.run_tests, bench.git, bench.git_ok
+    real_ok = bench.git_ok
+    bench.set_up, bench.run_tests, bench.git, bench.git_ok = setup, tests, record(bench.git), record(bench.git_ok)
     try:
         bench.score({}, task, repo, fix, TMP / "gatework-task", project="p")
     finally:
-        bench.set_up, bench.run_tests = real
-    # setup.sh sees the hidden tests already in and a checkout with its own objects; the host runs no git after it,
-    # and leaves what it installed; the checkout is removed after, so no next reset carries it
+        bench.set_up, bench.run_tests, bench.git, bench.git_ok = real
+    # setup.sh sees the hidden tests already in and a checkout with its own objects; the host runs no git after it
+    # (a job container can write .git, whose config could make host git run commands), and leaves what it
+    # installed; the checkout is removed after, locked folder and all, so no next reset carries it
     assert seen == [("setup", True, False, True), ("tests", where, "p", True)], seen
-    assert not hook.exists(), "host git ran in a checkout a job container had written"
+    assert after == ["setup ran"], after
     assert not where.parent.parent.exists()
 
 
