@@ -94,6 +94,18 @@ The image is then also tagged `software-factory:<version>` beside `software-fact
 
 Clones, worktrees and job records are in the `software-factory-work` volume, mounted at `factory-home/work` in `control`. An install from before the launcher kept them in the `home` volume, where the new mount hides them: copy that folder into the new volume before upgrading, or let running jobs finish first.
 
+## Updating the engine
+
+To move the engine to the newest `main`, run from the repo root on the host:
+
+```sh
+python deploy/update.py [--wait <seconds>]   # --wait defaults to 3600
+```
+
+It refuses, exits 1 and changes nothing when the checkout has uncommitted or untracked files, is not on branch `main`, cannot fast-forward to `origin/main`, or `control` is not running. When `control` already runs `origin/main`, it prints `already at <identity>` and stops. Otherwise it takes every project's `run.lock` inside `control`, so a `factory run` or loop run in progress finishes and no new one starts; it never stops a run. If a run is still going after `--wait` seconds, it gives up with nothing built or restarted. It also gives up without a restart if the checkout changed while it waited, or if the lock holder in `control` ended before the restart (past its deadline, or `control` restarted). Once it holds every lock it fast-forwards the checkout, builds the image with `HSF_VERSION` and `HSF_REVISION`, recreates the services with `up -d --no-build --force-recreate`, and checks that `factory --version` in `control` reports the new commit.
+
+Recreating `control` ends anything else running in it: do not run an update while a manual `factory job`, `grade` or `roadmap sync` is running. The opt-in `console` is not recreated: run `dc --profile console up -d --force-recreate console` after an update. Loops listed in `FACTORY_LOOP_PROJECTS` start again with the new `control` (step 7); a loop started by hand with `dc exec -d` has ended and has to be started again.
+
 ## Job containers
 
 With `{"runner": "docker"}` in `factory-home/config.json`, each agent stage, each `setup.sh` run and the gate's `setup.sh` and `checks.sh` run in a new container that the launcher starts and removes when it exits. A request from `control` names a project, a job, a role (the stage's agent, or `setup`, `setup-base`, `setup-gate`, `checks`, `bundle` or `sync`), a command and values for the two shell time limits (`BASH_MAX_TIMEOUT_MS`, `BASH_DEFAULT_TIMEOUT_MS`), and nothing else — never `CLAUDE_CODE_OAUTH_TOKEN` or `GH_TOKEN`. The launcher refuses any other field, any other environment name, and a project or job that is not a plain folder name. It decides the rest itself: the image and the CPU, memory and process limits from the `containers` blocks of `factory-home/config.json` and the project's `config.json` (see [reference/config.md](../reference/config.md#central-container-limits); only the `factory-home` folder of the `home` volume is mounted, read-only, in `launcher` for this, never the logins in `.claude` and `.config`, and in no job container), user 10001, no capabilities, `no-new-privileges`, Docker's default seccomp, AppArmor and `/proc` masks, a read-only root filesystem, a `tmpfs` for `/tmp`, the `software-factory-jobs` network with the proxy settings for `egress-jobs`, for agent stages only the `software-factory-model` network with `ANTHROPIC_BASE_URL=http://egress-model:3129` and a synthetic placeholder `CLAUDE_CODE_OAUTH_TOKEN=factory-proxy-placeholder`, and these mounts from the work volume:
