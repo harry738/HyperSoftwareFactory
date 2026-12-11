@@ -622,7 +622,8 @@ def write_summary(run_dir):
 
 
 def compare_runs(project, a, b):
-    """Both scorecards and the verdict of b against a. Refuses drafts, different suites and runs not comparable."""
+    """Both scorecards and the verdict of b against a. Refuses drafts, different suites or task selections,
+    unfinished runs and runs not comparable."""
     runs = bench_dir(project) / "runs"
     heads, rows = [], []
     for run_id in (a, b):
@@ -634,6 +635,14 @@ def compare_runs(project, a, b):
         raise BenchError(f"runs of different suites ({heads[0]['suite']}, {heads[1]['suite']}) are not compared")
     if any(h.get("draft") for h in heads):
         raise BenchError("a draft run is not compared")
+    if [(bool(h.get("smoke")), sorted(h.get("tasks") or [])) for h in heads].count(
+            (bool(heads[0].get("smoke")), sorted(heads[0].get("tasks") or []))) != 2:
+        raise BenchError("runs of different task selections (--smoke, --tasks) are not compared")
+    meta, tasks = load_suite(project, heads[0]["suite"])
+    for run_id, h, r in zip((a, b), heads, rows):
+        want = set(meta.get("smoke") or []) if h.get("smoke") else set(h.get("tasks") or [t["instance_id"] for t in tasks])
+        if not want <= {x["instance_id"] for x in r}:
+            raise BenchError(f"run {run_id} did not finish its tasks; finish it with --resume {run_id} first")
     sums = [summary(r) for r in rows]
     if not all(s["comparable"] for s in sums):
         raise BenchError("results not comparable: more than a quarter of a run's tasks are errors")

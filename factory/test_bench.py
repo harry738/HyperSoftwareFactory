@@ -428,6 +428,36 @@ def test_verdict_needs_a_clear_margin():
         raise AssertionError("runs of different suites were compared")
 
 
+
+def test_compare_refuses_other_selections_and_partial_runs():
+    runs = bench.bench_dir("bench-demo") / "runs"
+
+    def make(name, ids, **head):
+        (runs / name).mkdir(parents=True, exist_ok=True)
+        (runs / name / "run.json").write_text(json.dumps({"suite": "demo-v1", "smoke": False, "tasks": None,
+                                                          "draft": False, **head}))
+        bench.write_rows(runs / name / "results.jsonl", [{**row(0, "resolved"), "instance_id": i} for i in ids])
+
+    def refused(a, b, words):
+        try:
+            bench.compare_runs("bench-demo", a, b)
+        except bench.BenchError as e:
+            assert words in str(e), e
+        else:
+            raise AssertionError(f"{a} and {b} were compared")
+
+    make("sel-full", ["demo-v1-1", "demo-v1-2"])
+    make("sel-full2", ["demo-v1-1", "demo-v1-2"])
+    make("sel-smoke", ["demo-v1-2"], smoke=True)
+    make("sel-one", ["demo-v1-1"], tasks=["demo-v1-1"])
+    make("sel-two", ["demo-v1-2"], tasks=["demo-v1-2"])
+    make("sel-cut", ["demo-v1-1"])
+    refused("sel-full", "sel-smoke", "different task selections")
+    refused("sel-one", "sel-two", "different task selections")
+    refused("sel-full", "sel-cut", "did not finish")
+    assert "verdict: no clear change" in bench.compare_runs("bench-demo", "sel-full", "sel-full2")
+
+
 if __name__ == "__main__":
     setup()
     for name, fn in list(globals().items()):
