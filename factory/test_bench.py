@@ -205,6 +205,37 @@ def test_runner_gets_only_test_modules_that_exist_after_the_change():
     assert sorted(bench.test_files(patch)) == ["tests/check_test.py", "tests/test_new.py"], patch
 
 
+def gh(*args):
+    env = {**os.environ, "BENCH_TASK": str(TMP / "gh-task.json"), "BENCH_GH_STATE": str(TMP / "gh-state.json"),
+           "BENCH_ORIGIN": str(TMP / "gh-origin.git")}
+    return subprocess.run([sys.executable, str(BIN / "bench_gh.py"), *args], capture_output=True, text=True, env=env)
+
+
+def test_offline_gh_serves_the_task_and_records_writes():
+    (TMP / "gh-task.json").write_text(json.dumps({"instance_id": "demo-v1-9",
+                                                  "problem_statement": "Add feature.txt\n\nWe need it."}))
+    subprocess.run(GIT + ["init", "-q", "--bare", "-b", "main", str(TMP / "gh-origin.git")], check=True)
+    listed = gh("issue", "list", "--label", "factory", "--state", "open", "--json", "number,title")
+    assert listed.returncode == 0 and json.loads(listed.stdout) == [{"number": 1, "title": "Add feature.txt"}], listed
+    view = json.loads(gh("issue", "view", "1", "--json", "title,body").stdout)
+    assert view["body"] == "We need it.", view
+    made = gh("pr", "create", "--head", "factory/001-x", "--title", "x", "--body", "y", "--draft")
+    assert made.returncode == 0 and made.stdout.strip() == "https://bench.invalid/pull/100", made
+    prs = json.loads(gh("pr", "list", "--head", "factory/001-x", "--state", "all", "--json", "number").stdout)
+    assert [p["number"] for p in prs] == [100], prs
+    assert gh("issue", "edit", "1", "--add-label", "factory:building").returncode == 0
+    assert gh("api", "user", "--jq", ".login").stdout.strip() == "bench"
+    state = json.loads((TMP / "gh-state.json").read_text())
+    assert state["issues"][0]["labels"] == ["factory", "factory:building"] and state["prs"][0]["isDraft"] is True, state
+
+
+def test_offline_gh_fails_loudly_on_an_unknown_call():
+    r = gh("repo", "delete", "your-org/project-alpha")
+    line = "bench_gh: unsupported call: repo delete your-org/project-alpha"
+    assert r.returncode == 2 and r.stderr.strip() == line, r
+    assert json.loads((TMP / "gh-state.json").read_text())["unsupported"] == [line]
+
+
 if __name__ == "__main__":
     setup()
     for name, fn in list(globals().items()):
