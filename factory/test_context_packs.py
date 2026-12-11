@@ -54,7 +54,7 @@ def test_the_stage_gets_the_pack_and_its_usage_row_records_the_sha256():
     body = ast.get_source_segment(SOURCE, attempts)
     assert "pack, pack_sha = context_pack(agent)" in body
     assert 'definition["prompt"] + (f"\\n\\n## Project context pack\\n\\n{pack}" if pack else "")' in body
-    assert '"context_sha256": pack_sha, "agent_sha256": definition["sha256"]}' in body
+    assert '"context_sha256": pack_sha, "agent_sha256": definition["sha256"]' in body
 
 
 if __name__ == "__main__":
