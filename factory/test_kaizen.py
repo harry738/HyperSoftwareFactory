@@ -235,7 +235,8 @@ def test_daily_empty_day_prints_one_line():
     res = factory("kaizen", "daily-demo", "--day", "2026-05-01")
     assert res.returncode == 0 and res.stderr == "", res.stdout + res.stderr
     lines = res.stdout.strip().splitlines()
-    assert len(lines) == 1 and "no activity" in lines[0].lower() and "2026-05-01" in lines[0], res.stdout
+    assert "no activity" in lines[0].lower() and "2026-05-01" in lines[0], res.stdout
+    assert lines[1:] == ["", "Ratchet gaps", "  none"], res.stdout  # RM-111: the section shows on an empty day
 
     jres = factory("kaizen", "daily-demo", "--day", "2026-05-01", "--json")
     assert jres.returncode == 0 and jres.stderr == "", jres.stdout + jres.stderr
