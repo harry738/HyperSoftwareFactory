@@ -71,7 +71,10 @@ both issue bodies declare paths under a `## Paths` heading and no path of one is
 (factory/bin/disjoint.py, RM-049); otherwise one at a time. Merges stay one at a time (RM-009).
 
 Each row in a job's usage.jsonl has a `class`: why the stage ended (ok, quota, transient, timeout, stall,
-lost, limit, config or failed); lost: this run's claim on the job was lost, so the stage was stopped. A stage that hits the subscription's usage limit (quota) is not the job's fault:
+lost, limit, config or failed); lost: this run's claim on the job was lost, so the stage was stopped.
+Each row also has `at` (its end time, UTC), `lab`, `family`, `contract`, `cli_version` and `cost_status`, from
+harness.result() (RM-088); a row without `lab` is claude's, and a session is resumed only on the lab that made it.
+A stage that hits the subscription's usage limit (quota) is not the job's fault:
 the run ends the same way, the job stays in its stage, and the next run resumes the stage's session.
 Unless a reading taken since the stage started shows both windows below their thresholds: the 429 is then the
 model's own limit or a passing one, and the stage is retried or falls down the ladder as before.
@@ -306,8 +309,10 @@ def context_pack(agent):
     return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n").strip(), hashlib.sha256(raw).hexdigest()
 
 
-def last_session(j, agent):
-    sessions = [r["session"] for r in usage(j) if r["agent"] == agent and r["ok"] and r.get("session")]
+def last_session(j, agent, lab="claude"):
+    """The role's last finished session on this lab: a session id from another lab is never resumed (RM-088)."""
+    sessions = [r["session"] for r in usage(j)
+                if r["agent"] == agent and r.get("lab", "claude") == lab and r["ok"] and r.get("session")]
     return sessions[-1] if sessions else None
 
 
@@ -326,22 +331,18 @@ def watch(job_id, cmd, cwd, env, stage, stall=None, unruled=None):
         for line in p.stdout:
             last[0] = time.monotonic()
             tail[:] = [*tail[-9:], line.strip()]
-            try:
-                event = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(event, dict):
-                if event.get("type") == "result":
-                    result.update(event)
-                elif event.get("type") == "assistant":
-                    spoke[0] = True
-                elif event.get("subtype") == "init":  # the tools the stage was offered
-                    result["offered"] = event.get("tools") or []
-                    result["mcp_servers"] = {s["name"]: s.get("status") for s in (event.get("mcp_servers") or [])
-                                             if isinstance(s, dict) and isinstance(s.get("name"), str)}
-                    if unruled and unruled(result["offered"]):
-                        result["restart"] = True
-                        proc.kill_tree(p.pid)
+            event = harness.parse_event(line)
+            if event["kind"] == "result":
+                result.update(event["event"])
+            elif event["kind"] == "turn":
+                spoke[0] = True
+            elif event["kind"] == "init":  # the tools the stage was offered
+                result["offered"], result["cli_version"] = event["tools"], event["cli_version"]
+                result["mcp_servers"] = {s["name"]: s.get("status") for s in event["mcp_servers"]
+                                         if isinstance(s, dict) and isinstance(s.get("name"), str)}
+                if unruled and unruled(result["offered"]):
+                    result["restart"] = True
+                    proc.kill_tree(p.pid)
 
     reader = threading.Thread(target=read, daemon=True)
     reader.start()
@@ -450,7 +451,7 @@ def budget_room(j, agent, held):
 @contextmanager
 def budget_lock():
     """Hold the project's budget lock, against this run's other threads and any other process, and yield the open
-    reservations (id -> job, agent, usd, at) without those past RESERVATION_LIFE. save() writes them back."""
+    reservations (id -> job, agent, usd, at, lab) without those past RESERVATION_LIFE. save() writes them back."""
     JOBS.mkdir(parents=True, exist_ok=True)
     with USAGE_LOCK, (JOBS / "budget.lock").open("w") as f:
         proc.lock(f)
@@ -474,7 +475,7 @@ def reserve(j, agent):
         if why:
             return None, why
         rid = uuid.uuid4().hex
-        held[rid] = {"job": j["id"], "agent": agent, "usd": usd, "at": time.time()}
+        held[rid] = {"job": j["id"], "agent": agent, "usd": usd, "at": time.time(), "lab": "claude"}
         save(held)
         return rid, usd
 
@@ -624,7 +625,8 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools, policy=No
     pinned = {"BASH_MAX_TIMEOUT_MS": COMMAND_TIMEOUT_MS, "BASH_DEFAULT_TIMEOUT_MS": COMMAND_TIMEOUT_MS}
     if DOCKER:  # pin the model proxy route and proxy settings (including private service hosts in NO_PROXY)
         pinned.update(proc.login_route(proc.run_hosts(agent, CONTAINERS, CONFIG)))
-    before = [r for r in usage(j) if r["agent"] == agent and r["round"] == j["round"]]
+    # Only this lab's rows: a session cut on another lab is never resumed here (RM-088). Every stage is claude yet.
+    before = [r for r in usage(j) if r["agent"] == agent and r["round"] == j["round"] and r.get("lab", "claude") == "claude"]
     if before and (before[-1].get("class") == "quota" or "why" in before[-1]):  # cut by the usage limit (or its cap)
         # Checked again on read: a malformed or far-off value (a hand-edited row) holds nothing.
         if before[-1].get("class") == "quota" and (at := harness.reset_at(before[-1].get("retry_not_before"))) \
@@ -686,14 +688,16 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools, policy=No
             said = str(result.get("result") or " ".join(tail))[-300:].strip()
             # A stage that reported no cost (killed, stalled, crashed) is charged its whole reservation (its cost
             # cap), marked as an estimate: it may have spent that much, and the job and daily budgets count it.
-            cost = result.get("total_cost_usd")
+            res = harness.result("claude", m, how, result)  # RM-088: lab, family, contract, cost_status, session
+            cost = res["cost_usd"]
             row = {"agent": agent, "model": m, "mcp": sorted(servers), "round": j["round"], "ok": how == "ok",
                    "how": how, "class": failure_class(how, result, tail), "cost_usd": cap if cost is None else cost,
-                   "session": result.get("session_id"), "seconds": int(time.monotonic() - start), "day": today(),
+                   "session": res["session"], "seconds": int(time.monotonic() - start), "day": today(),
                    "policy_id": POLICY, "hsf": HSF, "run": RUN,
-                   "context_sha256": pack_sha, "agent_sha256": definition["sha256"]}
+                   "context_sha256": pack_sha, "agent_sha256": definition["sha256"], "at": now_utc(),
+                   **{k: res[k] for k in ("lab", "family", "contract", "cli_version", "cost_status")}}
             # From the CLI's result event only, and only for a quota stop: never the tail (RM-088).
-            row["retry_not_before"] = harness.retry_not_before(result) if row["class"] == "quota" else None
+            row["retry_not_before"] = res["retry_not_before"] if row["class"] == "quota" else None
             if cost is None:
                 row["estimated"] = True
             if policy:  # RM-060: the rules it was handed, hashed before it ran, not the file as it left it
