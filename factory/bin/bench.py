@@ -1,0 +1,269 @@
+"""Replay benchmark (RM-099): replay a project's merged changes through the factory, offline, and score them.
+
+Usage (through factory/bin/factory):
+  factory bench import <project> --from <owner/repo> --suite <name> [--limit N] [--clone-from <path>]
+                       [--test-cmd <cmd>] [--image <image>]
+
+Everything lives in $FACTORY_HOME/projects/<project>/bench/. Design: docs/specs/2026-12-11-replay-benchmark-design.md
+"""
+
+import fnmatch
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import proc  # factory/bin/proc.py: proc.bash() is Git Bash on Windows, where "bash" on PATH can be WSL
+
+BIN = Path(__file__).resolve().parent
+GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))  # tests point this at a stand-in
+TEST_GLOBS = ["tests/**", "**/test_*.py", "test_*.py"]
+DEFAULT_CMD = "python -m pytest -rA -q -p no:cacheprovider {files}"
+RESULT = re.compile(r"^(PASSED|FAILED|ERROR)\s+(\S+)", re.M)
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+USAGE = ("usage: factory bench import <project> --from <owner/repo> --suite <name> [--limit N] [--clone-from <path>] "
+         "[--test-cmd <cmd>] [--image <image>]")
+
+
+class BenchError(Exception):
+    """A bench command cannot go on; the message says why."""
+
+
+class Drop(BenchError):
+    """A merged change that cannot be a task; the message is the reason."""
+
+
+def home():
+    return Path(os.environ.get("FACTORY_HOME") or Path.home() / "factory-home")
+
+
+def bench_dir(project):
+    if not NAME.fullmatch(project):
+        raise BenchError(f"bad project name {project!r}")
+    return home() / "projects" / project / "bench"
+
+
+def git(*args, cwd=None):
+    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    if r.returncode:
+        raise BenchError(f"git {args[0]}: {(r.stderr or r.stdout).strip()[:300]}")
+    return r.stdout
+
+
+def git_ok(*args, cwd=None):
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True).returncode == 0
+
+
+def gh_json(*args):
+    r = subprocess.run([*GH, *args], capture_output=True, text=True)
+    if r.returncode:
+        raise BenchError(f"gh {' '.join(args[:2])}: {(r.stderr or r.stdout).strip()[:300]}")
+    return json.loads(r.stdout)
+
+
+def read_rows(path):
+    """The JSON objects in a .jsonl file; unreadable lines and a missing file give nothing."""
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    rows = []
+    for line in lines:
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            continue
+    return rows
+
+
+def write_rows(path, rows):
+    Path(path).write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8", newline="\n")
+
+
+def is_test(path, globs):
+    return any(fnmatch.fnmatch(path, g) for g in globs)
+
+
+def patch_files(patch):
+    """The paths a unified diff writes."""
+    return re.findall(r"^diff --git a/\S+ b/(\S+)$", patch, re.M)
+
+
+def clean_brief(text):
+    """The brief without fenced code blocks or diff lines, so the answer is not handed over."""
+    text = re.sub(r"```.*?(?:```|\Z)", "", text or "", flags=re.S)
+    lines = [line for line in text.splitlines() if not re.match(r"(\+\+\+ |--- |@@ |diff --git )", line)]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+def parse_results(output):
+    """{test id: PASSED | FAILED | ERROR} from a test run's output, in pytest's -rA summary form."""
+    return {m.group(2): m.group(1) for m in RESULT.finditer(output)}
+
+
+def run_tests(checkout, suite, files):
+    """The suite's test command on `files` in `checkout`, in the suite's image when it names one. {} on a timeout."""
+    cmd = (suite.get("test_cmd") or DEFAULT_CMD).replace("{files}", shlex.join(files))
+    argv = [proc.bash(), "-c", cmd]
+    if suite.get("image"):
+        argv = ["docker", "run", "--rm", "--network", "none", "-v", f"{Path(checkout).resolve()}:/w", "-w", "/w",
+                suite["image"], "bash", "-c", cmd]
+    try:
+        r = subprocess.run(argv, cwd=checkout, capture_output=True, text=True,
+                           timeout=suite.get("test_timeout_seconds", 1800))
+    except subprocess.TimeoutExpired:
+        return {}
+    return parse_results(r.stdout + "\n" + r.stderr)
+
+
+def checkout(repo, rev, dest):
+    """A working copy of `repo` at `rev` in `dest`, sharing its objects."""
+    git("clone", "-q", "--shared", "--no-checkout", str(repo), str(dest))
+    git("checkout", "-q", "--detach", rev, cwd=dest)
+
+
+def put_hidden_tests(dest, base, test_patch):
+    """The patch's test files as they were at base, then the patch on top. False when it does not apply."""
+    for f in patch_files(test_patch):
+        if git_ok("cat-file", "-e", f"{base}:{f}", cwd=dest):
+            git("checkout", "-q", base, "--", f, cwd=dest)
+        else:
+            (Path(dest) / f).unlink(missing_ok=True)
+    patch = Path(dest) / ".bench-test.patch"
+    patch.write_text(test_patch, encoding="utf-8", newline="\n")
+    ok = git_ok("apply", "--whitespace=nowarn", patch.name, cwd=dest)
+    patch.unlink()
+    return ok
+
+
+def split_change(mirror, base, fix, globs):
+    """The test half of the change base..fix as a patch. Drop when the change is not both tests and code."""
+    names = git("diff", "--name-only", base, fix, cwd=mirror).splitlines()
+    tests = [n for n in names if is_test(n, globs)]
+    if not tests or len(tests) == len(names):
+        raise Drop("needs both test and non-test changes")
+    return git("diff", "--no-color", base, fix, "--", *tests, cwd=mirror)
+
+
+def validate(mirror, suite, base, fix, test_patch, work):
+    """(FAIL_TO_PASS, PASS_TO_PASS) for the change, or Drop with the reason."""
+    # ponytail: only the test files the change touched run, so PASS_TO_PASS is narrow; widen it to the whole
+    # suite if bench runs miss regressions outside those files.
+    files = patch_files(test_patch)
+    before, after = Path(work) / "before", Path(work) / "after"
+    checkout(mirror, base, before)
+    if not put_hidden_tests(before, base, test_patch):
+        raise Drop("test_patch does not apply at base")
+    was = run_tests(before, suite, files)
+    checkout(mirror, fix, after)
+    now = run_tests(after, suite, files)
+    if not was or not now:
+        raise Drop("tests did not run")
+    if any(r != "PASSED" for r in now.values()):
+        raise Drop("tests fail after the change")
+    f2p = sorted(t for t in now if was.get(t) != "PASSED")
+    if not f2p:
+        raise Drop("no test fails before the change")
+    return f2p, sorted(t for t in now if was.get(t) == "PASSED")
+
+
+def brief(source, pr):
+    """The linked issue's title and body when the PR closes one, else the PR's; code removed."""
+    refs = pr.get("closingIssuesReferences") or []
+    item = gh_json("issue", "view", str(refs[0]["number"]), "-R", source, "--json", "title,body") if refs else pr
+    return f"{item['title']}\n\n{clean_brief(item.get('body'))}".strip()
+
+
+def import_suite(project, source, name, limit=20, clone_from=None, test_cmd=None, image=None):
+    """bench/<name>/tasks.jsonl, dropped.jsonl and suite.json from `source`'s merged PRs. Returns (kept, dropped)."""
+    if not NAME.fullmatch(name):
+        raise BenchError(f"bad suite name {name!r}")
+    root = bench_dir(project)
+    folder = root / name
+    old = folder / "suite.json"
+    if old.exists() and json.loads(old.read_text(encoding="utf-8")).get("frozen"):
+        raise BenchError(f"suite {name} is frozen: import a new suite version instead")
+    root.mkdir(parents=True, exist_ok=True)
+    mirror = root / "mirror.git"
+    if mirror.exists():
+        git("remote", "update", "--prune", cwd=mirror)
+    elif clone_from:
+        git("clone", "-q", "--mirror", clone_from, str(mirror))
+    elif subprocess.run([*GH, "repo", "clone", source, str(mirror), "--", "-q", "--mirror"]).returncode:
+        raise BenchError(f"could not clone {source}")
+    suite = {"suite": name, "source": source, "test_globs": TEST_GLOBS, "test_cmd": test_cmd or DEFAULT_CMD,
+             "image": image, "smoke": [], "frozen": False}
+    prs = gh_json("pr", "list", "-R", source, "--state", "merged", "--limit", str(limit * 5),
+                  "--json", "number,title,body,mergeCommit,closingIssuesReferences")
+    kept, dropped = [], []
+    with tempfile.TemporaryDirectory(prefix="bench-import-", ignore_cleanup_errors=True) as tmp:
+        for pr in prs:
+            if len(kept) >= limit:
+                break
+            try:
+                fix = (pr.get("mergeCommit") or {}).get("oid")
+                if not fix:
+                    raise Drop("no merge commit")
+                base = git("rev-parse", f"{fix}^1", cwd=mirror).strip()
+                test_patch = split_change(mirror, base, fix, suite["test_globs"])
+                f2p, p2p = validate(mirror, suite, base, fix, test_patch, Path(tmp) / str(pr["number"]))
+                text = brief(source, pr)
+            except BenchError as e:
+                dropped.append({"source_pr": pr["number"], "reason": str(e)})
+                continue
+            kept.append({"instance_id": f"{name}-{len(kept) + 1}", "repo": str(mirror), "base_commit": base,
+                         "problem_statement": text, "test_patch": test_patch, "FAIL_TO_PASS": f2p,
+                         "PASS_TO_PASS": p2p, "source_pr": pr["number"], "fix_sha": fix})
+    folder.mkdir(exist_ok=True)
+    write_rows(folder / "tasks.jsonl", kept)
+    write_rows(folder / "dropped.jsonl", dropped)
+    (folder / "suite.json").write_text(json.dumps(suite, indent=2) + "\n", encoding="utf-8")
+    return kept, dropped
+
+
+def load_suite(project, name):
+    """(suite.json, tasks) for a suite."""
+    if not NAME.fullmatch(name):
+        raise BenchError(f"bad suite name {name!r}")
+    folder = bench_dir(project) / name
+    try:
+        meta = json.loads((folder / "suite.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise BenchError(f"suite {name}: {e}")
+    return meta, read_rows(folder / "tasks.jsonl")
+
+
+def options(args, names, flags=()):
+    """{name: value} for `--name value` pairs and bare flags; BenchError on anything else."""
+    out, i = {}, 0
+    while i < len(args):
+        if args[i] in flags:
+            out[args[i]] = True
+            i += 1
+        elif args[i] in names and i + 1 < len(args):
+            out[args[i]] = args[i + 1]
+            i += 2
+        else:
+            raise BenchError(f"unexpected argument {args[i]!r}\n{USAGE}")
+    return out
+
+
+def main(argv):
+    try:
+        if argv[:1] == ["import"] and len(argv) >= 2:
+            o = options(argv[2:], {"--from", "--suite", "--limit", "--clone-from", "--test-cmd", "--image"})
+            if "--from" not in o or "--suite" not in o:
+                raise BenchError(f"import needs --from and --suite\n{USAGE}")
+            kept, dropped = import_suite(argv[1], o["--from"], o["--suite"], int(o.get("--limit", 20)),
+                                         o.get("--clone-from"), o.get("--test-cmd"), o.get("--image"))
+            print(f"kept {len(kept)}, dropped {len(dropped)}. Read {bench_dir(argv[1]) / o['--suite'] / 'tasks.jsonl'}, "
+                  "then set smoke and frozen in suite.json")
+            return 0
+        raise BenchError(USAGE)
+    except (BenchError, ValueError) as e:
+        print(f"factory: bench: {e}", file=sys.stderr)
+        return 1
