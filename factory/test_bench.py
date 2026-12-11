@@ -705,14 +705,6 @@ def test_score_puts_the_test_harness_files_back_before_the_hidden_tests_run():
         assert not (dest / f).exists(), f
 
 
-def test_scoring_container_is_locked_down():
-    argv = bench.docker_argv(TMP / "co", {"image": "suite:1"}, "pytest")
-    for flag in (["--network", "none"], ["--user", "10001:10001"], ["--cap-drop", "ALL"],
-                 ["--security-opt", "no-new-privileges:true"], ["--read-only"], ["--pids-limit"], ["--memory"], ["--cpus"]):
-        assert any(argv[i:i + len(flag)] == flag for i in range(len(argv))), (flag, argv)
-    assert argv[-4:] == ["suite:1", "bash", "-c", "pytest"], argv
-
-
 def test_split_change_reads_non_ascii_and_renamed_test_paths():
     test = "def test_cafe():\n    assert True\n".encode("utf-8")
     repo, base, fix = change_repo("cafe", {"a.txt": b"a\n"}, {"a.txt": b"b\n", "tests/test_café.py": test},
@@ -820,8 +812,6 @@ def test_scoring_loads_no_pytest_plugin_by_entry_point():
     (TMP / "autoload-co").mkdir()
     suite = {"test_cmd": f"{shlex.quote(PY)} {shlex.quote((TMP / 'autoload_runner.py').as_posix())}"}
     assert bench.run_tests(TMP / "autoload-co", suite, []) == {"env::autoload": "PASSED"}
-    argv = bench.docker_argv(TMP / "co", {"image": "suite:1"}, "pytest")
-    assert any(argv[i:i + 2] == ["-e", "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"] for i in range(len(argv))), argv
 
 
 def link_dir(link, target):
@@ -950,23 +940,111 @@ def test_reset_heals_a_missing_or_broken_origin_and_clone():
         assert bench.git("rev-parse", "main", cwd=clone).strip() == SHAS["base"], broken
 
 
-def test_docker_scoring_opens_the_checkout_and_fails_loudly_when_docker_does():
-    co = TMP / "docker-co"
-    (co / "sub").mkdir(parents=True)
-    (co / "sub" / "f.py").write_text("x")
-    os.chmod(co / "sub" / "f.py", 0o600)
-    real = bench.docker_argv
-    bench.docker_argv = lambda *_: [PY, "-c", "import sys; sys.exit(125)"]
+def test_docker_scoring_runs_in_a_launcher_checks_container():
+    co = TMP / "launch-co"
+    co.mkdir()
+    seen = []
+
+    def fake(role, job, cmd, cwd, env=None, values=None, **kw):
+        seen.append((role, job, Path(cmd[-1]).read_text(encoding="utf-8"), values, env.get("FACTORY_PROJECT"),
+                     "GH_TOKEN" in env))
+        say = seen_say.pop(0)
+        return subprocess.Popen([PY, "-c", say], **kw)
+    real, was = bench.proc.run_command, os.environ.get("FACTORY_PROJECT")
+    seen_say = ["print('PASSED t.py::a')",
+                "import sys; sys.stderr.write('factory: the launcher at /x: refused\n'); sys.exit(1)"]
+    bench.proc.run_command = fake
+    os.environ["GH_TOKEN"] = "secret"
     try:
-        bench.run_tests(co, {"image": "suite:1"}, [])
-    except bench.BenchError as e:
-        assert "docker could not start" in str(e), e
-    else:
-        raise AssertionError("docker's own failure was read as the code's")
+        assert bench.run_tests(co, {"test_cmd": "run {files}"}, ["t.py"], project="p") == {"t.py::a": "PASSED"}
+        try:
+            bench.run_tests(co, {"test_cmd": "run"}, [], project="p")
+        except bench.BenchError as e:  # the bench's fault, not the code's: an error row, not unresolved
+            assert "launcher did not run" in str(e), e
+        else:
+            raise AssertionError("a launcher failure was read as the code's")
     finally:
-        bench.docker_argv = real
-    if os.name != "nt":  # Windows: no POSIX modes to open
-        assert (co / "sub" / "f.py").stat().st_mode & 0o666 == 0o666
+        bench.proc.run_command = real
+        del os.environ["GH_TOKEN"]
+    assert seen[0] == ("checks", bench.SCORE_JOB, "run t.py\n", {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}, "p", False), seen
+    assert os.environ.get("FACTORY_PROJECT") == was  # the smoke run's loop keeps its own project
+
+
+def test_docker_score_checkout_is_the_launchers_gate_checkout_and_goes_after():
+    repo, base, fix = change_repo("gatework", {"a.txt": b"a\n"}, {"a.txt": b"b\n", "tests/test_new.py": b"x\n"})
+    task = {"base_commit": base, "fix_sha": fix, "repo": str(repo),
+            "test_patch": bench.split_change(repo, base, fix, bench.TEST_GLOBS)}
+    subprocess.run(GIT + ["branch", "-q", "agent", fix], cwd=repo, check=True)
+    where = HOME / "work" / "p" / "runs" / bench.SCORE_JOB / "gate" / "work"
+    seen = []
+    real = bench.run_tests
+    bench.run_tests = lambda dest, suite, files, project=None: seen.append((Path(dest), project,
+                                                                            (Path(dest) / files[0]).exists())) or {}
+    try:
+        bench.score({}, task, repo, "agent", TMP / "gatework-task", project="p")
+    finally:
+        bench.run_tests = real
+    assert seen == [(where, "p", True)], seen
+    assert not where.parent.parent.exists()  # not carried into the next task's reset
+
+
+def test_scoring_drops_bytecode_and_refuses_a_folder_at_a_harness_path():
+    repo, base, fix = change_repo("pyc", {"a.txt": b"a\n", "pytest.ini": b"[pytest]\n"},
+                                  {"a.txt": b"b\n", "tests/test_new.py": b"x\n"})
+    co = TMP / "pyc-co"
+    bench.checkout(repo, fix, co)
+    for f in ("tests/test_new.pyc", "tests/__pycache__/test_new.cpython-312.pyc"):
+        (co / f).parent.mkdir(parents=True, exist_ok=True)
+        (co / f).write_bytes(b"forged")
+    bench.drop_bytecode(co)
+    assert not list(co.rglob("*.pyc")), list(co.rglob("*.pyc"))
+    (co / "pytest.ini").unlink()
+    (co / "pytest.ini").mkdir()
+    try:
+        bench.put_harness(co, str(repo), fix)
+    except bench.Unsafe as e:  # unresolved, not an error row
+        assert "folder" in str(e), e
+    else:
+        raise AssertionError("a folder at a harness path got through")
+
+
+def test_default_command_runs_the_real_pytest_not_one_on_the_branch():
+    if sys.version_info < (3, 11):  # -P is 3.11's
+        return
+    real, co = TMP / "site", TMP / "shadow-co"
+    real.mkdir()
+    co.mkdir()
+    (real / "pytest.py").write_text("def main():\n    print('PASSED real::t')\n    return 0\n")
+    (co / "pytest.py").write_text("print('PASSED fake::t')\ndef main():\n    return 0\n")
+    os.environ["PYTHONPATH"] = str(real)
+    try:
+        cmd = bench.DEFAULT_CMD.replace("python", shlex.quote(PY), 1)
+        assert bench.run_tests(co, {"test_cmd": cmd}, []) == {"real::t": "PASSED"}
+    finally:
+        del os.environ["PYTHONPATH"]
+
+
+def test_a_run_stopped_after_paid_tasks_is_not_unstarted():
+    calls = []
+
+    def fake(project, meta, task, folder):
+        calls.append(task["instance_id"])
+        if len(calls) > 1:
+            raise bench.BenchBusy("factory run in progress")
+        return {**bench.blank_row(task), "status": "unresolved"}
+    real = bench.run_task
+    bench.run_task = fake
+    try:
+        bench.run_suite("bench-demo", "demo-v1", out=lambda _: None)
+    except bench.NotStarted:
+        raise AssertionError("a paid-for run was read as not started, so smoke would unclaim and pay again")
+    except bench.BenchError as e:
+        assert "--resume" in str(e), e
+    else:
+        raise AssertionError("the busy task was skipped silently")
+    finally:
+        bench.run_task = real
+    assert len(calls) == 2, calls
 
 
 if __name__ == "__main__":

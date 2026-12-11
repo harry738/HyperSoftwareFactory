@@ -2,7 +2,7 @@
 
 Usage (through factory/bin/factory):
   factory bench import <project> --from <owner/repo> --suite <name> [--limit N] [--clone-from <path>]
-                       [--test-cmd <cmd>] [--image <image>]
+                       [--test-cmd <cmd>]
   factory bench setup <project> <suite>
   factory bench run <project> <suite> [--tasks id,...] [--smoke] [--draft] [--resume <run-id>]
   factory bench compare <project> <run-a> <run-b>
@@ -33,11 +33,13 @@ import version  # factory/bin/version.py: the build identity (RM-108)
 BIN = Path(__file__).resolve().parent
 GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))  # tests point this at a stand-in
 TEST_GLOBS = ["tests/**", "**/test_*.py", "test_*.py"]
-DEFAULT_CMD = "python -m pytest -rA -q -p no:cacheprovider {files}"
+# pytest is imported before the checkout goes on sys.path (-P), so a pytest.py or _pytest/ on the branch cannot stand in
+DEFAULT_CMD = ('python -P -c "import os, sys, pytest; sys.path.insert(0, os.getcwd()); sys.exit(pytest.main())" '
+               "-rA -q -p no:cacheprovider {files}")
 RESULT = re.compile(r"^(PASSED|FAILED|ERROR)\s+(\S+)", re.M)
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 USAGE = ("usage: factory bench import <project> --from <owner/repo> --suite <name> [--limit N] [--clone-from <path>] "
-         "[--test-cmd <cmd>] [--image <image>]\n"
+         "[--test-cmd <cmd>]\n"
          "       factory bench setup <project> <suite>\n"
          "       factory bench run <project> <suite> [--tasks id,...] [--smoke] [--draft] [--resume <run-id>]"
          "\n       factory bench compare <project> <run-a> <run-b>")
@@ -53,8 +55,8 @@ HARNESS = ("conftest.py", "pytest.ini", "pytest.toml", ".pytest.toml", ".pytest.
            "pyproject.toml", "sitecustomize.py", "usercustomize.py", "*.pth")
 # Folders whose files register plugins (entry points) for whatever imports from beside them: every file in one counts.
 HARNESS_DIRS = ("*.dist-info", "*.egg-info")
-# The scoring container's limits, as the job launcher's defaults.
-SCORE_LIMITS = {"cpus": 2, "memory_mb": 4096, "pids": 512}
+# docker mode: the job id scoring runs under, as the gate's checks.sh: its checkout is work/<project>/runs/<it>/gate/work
+SCORE_JOB = "bench-score"
 
 
 class BenchError(Exception):
@@ -178,56 +180,44 @@ def parse_results(output):
     return {m.group(2): m.group(1) for m in RESULT.finditer(output)}
 
 
-def docker_argv(checkout, suite, cmd):
-    """The scoring container, locked down as the launcher's job containers: no network, no root, no capabilities, a
-    read-only root and capped CPU, memory and processes. The checkout is its only writable path besides /tmp. The
-    image must run the test command as uid 10001 with only /tmp and /w writable (run_tests opens /w to that uid)."""
-    lim = {**SCORE_LIMITS, **(suite.get("limits") or {})}
-    return ["docker", "run", "--rm", "--network", "none", "--user", "10001:10001", "--cap-drop", "ALL",
-            "--security-opt", "no-new-privileges:true", "--read-only", "--tmpfs", "/tmp:exec,mode=1777", "--init",
-            "--cpus", str(lim["cpus"]), "--memory", f"{lim['memory_mb']}m", "--memory-swap", f"{lim['memory_mb']}m",
-            "--pids-limit", str(lim["pids"]), "-e", "HOME=/tmp", "-e", "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1", "-v", f"{Path(checkout).resolve()}:/w", "-w", "/w",
-            suite["image"], "bash", "-c", cmd]
-
-
-def open_to_container(folder):
-    """Linux: every file and folder in `folder` readable and writable by any user (chmod -R a+rwX), so the scoring
-    container's uid 10001 can write in the mounted checkout. Links are skipped, never followed."""
-    if proc.WINDOWS:  # Windows: Docker Desktop's mounts take no POSIX modes
-        return
-    for top, dirs, names in os.walk(folder):
-        for name in [*dirs, *names]:
-            path = os.path.join(top, name)
-            if not os.path.islink(path):
-                mode = os.lstat(path).st_mode
-                os.chmod(path, mode | 0o666 | (0o111 if mode & 0o111 or name in dirs else 0))
-    os.chmod(folder, os.stat(folder).st_mode | 0o777)
-
-
-def run_tests(checkout, suite, files):
-    """The suite's test command on `files` in `checkout`, in the suite's image when it names one. {} on a timeout.
-    BenchError when docker itself cannot start the container (exit 125): that is the bench's fault, not the code's.
-    The code under test may be agent-written, so the run never sees the operator's tokens, and pytest loads no
-    plugin it was not named (-p) on. Without an image it runs on this host with its home folders pointed at an
-    empty temp folder; that is all the isolation it gets."""
+def run_tests(checkout, suite, files, project=None):
+    """The suite's test command on `files` in `checkout`; {} on a timeout, which stops the run and all it started.
+    With `project` (docker mode scoring) it runs as the gate's checks.sh does: through the launcher, in a new job
+    container of the project's image and limits that mounts only the checkout, which must be
+    work/<project>/runs/<SCORE_JOB>/gate/work, the script and the project's trusted cache, read-only. The code under
+    test never sees the factory home, the bench folder or another task's hidden tests. BenchError when the launcher
+    cannot be reached: that is the bench's fault, not the code's. Without `project` it runs on this host with its
+    home folders pointed at an empty temp folder and the operator's tokens dropped; that is all the isolation it
+    gets. Either way pytest loads no plugin it was not named (-p) on."""
     cmd = (suite.get("test_cmd") or DEFAULT_CMD).replace("{files}", shlex.join(files))
-    env = {k: v for k, v in os.environ.items() if k not in archive.SECRET_ENV}
-    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    pipes = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
+                 start_new_session=not proc.WINDOWS)
+    was = os.environ.get("FACTORY_PROJECT")
     with tempfile.TemporaryDirectory(prefix="bench-home-", ignore_cleanup_errors=True) as fresh:
-        if suite.get("image"):
-            open_to_container(checkout)
-            argv = docker_argv(checkout, suite, cmd)
-        else:
-            argv = [proc.bash(), "-c", cmd]
-            env.update({k: fresh for k in HOME_ENV if k in ("HOME", "USERPROFILE") or k in env})
         try:
-            r = subprocess.run(argv, cwd=checkout, capture_output=True, encoding="utf-8", errors="replace", env=env,
-                               timeout=suite.get("test_timeout_seconds", 1800))
+            if project:  # proc reads the project from the environment; a smoke run's loop gets its own back below
+                os.environ["FACTORY_PROJECT"] = project
+            env = {k: v for k, v in os.environ.items() if k not in archive.SECRET_ENV}
+            env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+            if project:
+                script = Path(fresh) / "score.sh"
+                script.write_text(cmd + "\n", encoding="utf-8", newline="\n")
+                p = proc.run_command("checks", SCORE_JOB, [proc.bash(), str(script)], checkout, env,
+                                     values={"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}, **pipes)
+            else:
+                env.update({k: fresh for k in HOME_ENV if k in ("HOME", "USERPROFILE") or k in env})
+                p = subprocess.Popen([proc.bash(), "-c", cmd], cwd=checkout, env=env, **pipes)
+            out, err = proc.communicate(p, timeout=suite.get("test_timeout_seconds", 1800))
         except subprocess.TimeoutExpired:
             return {}
-    if suite.get("image") and r.returncode == 125:
-        raise BenchError(f"docker could not start the scoring container: {r.stderr.strip()[:300]}")
-    return parse_results(r.stdout + "\n" + r.stderr)
+        finally:
+            if project and was is None:
+                os.environ.pop("FACTORY_PROJECT", None)
+            elif project:
+                os.environ["FACTORY_PROJECT"] = was
+    if project and "factory: the launcher" in err:  # the launch client's own stderr; the container's output is stdout
+        raise BenchError(f"the launcher did not run the tests: {err.strip()[:300]}")
+    return parse_results(out + "\n" + err)
 
 
 def checkout(repo, rev, dest):
@@ -298,7 +288,7 @@ def brief(source, pr):
     return f"{item['title']}\n\n{clean_brief(item.get('body'))}".strip()
 
 
-def import_suite(project, source, name, limit=20, clone_from=None, test_cmd=None, image=None):
+def import_suite(project, source, name, limit=20, clone_from=None, test_cmd=None):
     """bench/<name>/tasks.jsonl, dropped.jsonl and suite.json from `source`'s merged PRs. Returns (kept, dropped)."""
     if not NAME.fullmatch(name):
         raise BenchError(f"bad suite name {name!r}")
@@ -316,7 +306,7 @@ def import_suite(project, source, name, limit=20, clone_from=None, test_cmd=None
     elif subprocess.run([*GH, "repo", "clone", source, str(mirror), "--", "-q", "--mirror"]).returncode:
         raise BenchError(f"could not clone {source}")
     suite = {"suite": name, "source": source, "test_globs": TEST_GLOBS, "test_cmd": test_cmd or DEFAULT_CMD,
-             "image": image, "smoke": [], "frozen": False}
+             "smoke": [], "frozen": False}
     prs = gh_json("pr", "list", "-R", source, "--state", "merged", "--limit", str(limit * 5),
                   "--json", "number,title,body,mergeCommit,closingIssuesReferences")
     kept, dropped = [], []
@@ -540,6 +530,8 @@ def put_harness(dest, mirror, fix):
         parts = Path(f).parts
         if any(blocked(Path(dest, *parts[:i])) for i in range(1, len(parts))) or not inside(path):
             raise Unsafe(f"harness path {f} is a link or under one, or leaves the checkout")
+        if path.is_dir() and not path.is_symlink():  # a folder the branch put at a harness file's path
+            raise Unsafe(f"harness path {f} is a folder on the branch")
         path.unlink(missing_ok=True)  # a link the branch committed goes, not the file it points at
         if f in theirs:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -549,15 +541,31 @@ def put_harness(dest, mirror, fix):
             path.unlink(missing_ok=True)
 
 
-def score(suite, task, origin, branch, folder):
-    """The hidden tests' results on `branch`, or None when the test patch does not apply."""
-    dest = folder / "score"
+def drop_bytecode(dest):
+    """Every .pyc file in `dest` gone: Python imports a lone .pyc as a module, so the branch could commit one in a
+    hidden test module's place. Links are removed, never followed."""
+    for top, _, names in os.walk(dest):
+        for name in names:
+            if name.endswith(".pyc"):
+                os.unlink(os.path.join(top, name))
+
+
+def score(suite, task, origin, branch, folder, project=None):
+    """The hidden tests' results on `branch`, or None when the test patch does not apply. With `project` (docker
+    mode) the checkout is the launcher's gate checkout for SCORE_JOB and the tests run in a job container; it is
+    removed afterwards, so the next task's reset does not carry it."""
+    dest = home() / "work" / project / "runs" / SCORE_JOB / "gate" / "work" if project else folder / "score"
     remove(dest)
-    checkout(origin, f"origin/{branch}", dest)
-    put_harness(dest, task["repo"], task["fix_sha"])
-    if not put_hidden_tests(dest, task["base_commit"], task["test_patch"]):
-        return None
-    return run_tests(dest, suite, test_files(task["test_patch"]))  # the files the task's ground truth came from
+    try:
+        checkout(origin, f"origin/{branch}", dest)
+        put_harness(dest, task["repo"], task["fix_sha"])
+        drop_bytecode(dest)
+        if not put_hidden_tests(dest, task["base_commit"], task["test_patch"]):
+            return None
+        return run_tests(dest, suite, test_files(task["test_patch"]), project)  # the files the ground truth came from
+    finally:
+        if project:
+            remove(dest.parent.parent)
 
 
 @contextlib.contextmanager
@@ -572,11 +580,16 @@ def engine_lock(project):
         yield held
 
 
+def local_runner():
+    """True when BENCH_ALLOW_LOCAL=1 lets the bench run without containers: its own tests only."""
+    return os.environ.get("BENCH_ALLOW_LOCAL") == "1"
+
+
 def require_docker():
     """NotStarted unless the factory runs jobs in containers: in local mode a stage agent runs on this host, sees
     BENCH_TASK and BENCH_ORIGIN and can read the bench folder, hidden tests included. BENCH_ALLOW_LOCAL=1 lifts this
     for the bench's own tests only."""
-    if os.environ.get("BENCH_ALLOW_LOCAL") == "1":
+    if local_runner():
         return
     try:
         mode = proc.central_config(home()).get("runner", "local")
@@ -625,13 +638,13 @@ def run_task(project, suite, task, folder):
     try:
         if failed:
             raise failed
-        return judge(suite, task, origin, folder, row, usage)
+        return judge(suite, task, origin, folder, row, usage, None if local_runner() else project)
     except (BenchError, OSError) as e:
         row.update(status="error", reason=f"setup: {e}")
         return row
 
 
-def judge(suite, task, origin, folder, row, usage):
+def judge(suite, task, origin, folder, row, usage, project=None):
     """The row's status and reason from the offline gh's state and the hidden tests on the PR branch."""
     gh = json.loads((folder / "gh.json").read_text(encoding="utf-8")) if (folder / "gh.json").exists() else {}
     if gh.get("unsupported"):
@@ -646,7 +659,7 @@ def judge(suite, task, origin, folder, row, usage):
         row["reason"] = "no_pr"
         return row
     try:
-        results = score(suite, task, origin, branch, folder)
+        results = score(suite, task, origin, branch, folder, project)
     except Unsafe as e:
         row["reason"] = str(e)
         return row
@@ -733,6 +746,7 @@ def run_suite(project, name, only=None, smoke=False, draft=False, resume=None, o
                                     "draft": not meta.get("frozen"), "engine_build": version.identity(),
                                     "started": now()}) + "\n", encoding="utf-8")
     done = {r["instance_id"] for r in read_rows(run_dir / "results.jsonl")}
+    ran = 0
     for task in tasks:
         if (pick and task["instance_id"] not in pick) or task["instance_id"] in done:
             continue
@@ -743,10 +757,13 @@ def run_suite(project, name, only=None, smoke=False, draft=False, resume=None, o
             break
         try:
             row = run_task(project, meta, task, run_dir / task["instance_id"])
-        except NotStarted:
+        except NotStarted as e:
+            if ran:  # tasks before it ran and were paid for: the run did start, so a smoke run keeps its claim
+                raise BenchError(f"{e}; continue with: factory bench run {project} {name} --resume {run_id}") from e
             raise  # no row: the task did not start, and --resume runs it later
         except (BenchError, OSError) as e:
             row = {**blank_row(task), "reason": f"setup: {e}"}
+        ran += 1
         with (run_dir / "results.jsonl").open("a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(row) + "\n")
         out(f"bench: {task['instance_id']} {row['status']} {row.get('reason') or ''}".rstrip())
@@ -940,11 +957,11 @@ def options(args, names, flags=()):
 def main(argv):
     try:
         if argv[:1] == ["import"] and len(argv) >= 2:
-            o = options(argv[2:], {"--from", "--suite", "--limit", "--clone-from", "--test-cmd", "--image"})
+            o = options(argv[2:], {"--from", "--suite", "--limit", "--clone-from", "--test-cmd"})
             if "--from" not in o or "--suite" not in o:
                 raise BenchError(f"import needs --from and --suite\n{USAGE}")
             kept, dropped = import_suite(argv[1], o["--from"], o["--suite"], int(o.get("--limit", 20)),
-                                         o.get("--clone-from"), o.get("--test-cmd"), o.get("--image"))
+                                         o.get("--clone-from"), o.get("--test-cmd"))
             print(f"kept {len(kept)}, dropped {len(dropped)}. Read {bench_dir(argv[1]) / o['--suite'] / 'tasks.jsonl'}, "
                   "then set smoke and frozen in suite.json")
             return 0
