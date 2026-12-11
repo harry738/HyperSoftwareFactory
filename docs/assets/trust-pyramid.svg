@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="680" viewBox="0 0 1500 680" role="img" aria-labelledby="title desc">
+  <title id="title">How to trust agents more</title>
+  <desc id="desc">An inverted pyramid of five layers of trust, from cheapest at the top to most expensive at the bottom: codebase, static analysis, verification, prose, human review. Each layer lists where HSF implements it.</desc>
+  <rect width="1500" height="680" fill="#091b23"/>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" fill="#e3eeef">
+    <text x="60" y="52" font-size="28" font-weight="700">How to trust agents more</text>
+    <text x="60" y="80" font-size="15" fill="#7bb7e4">Push trust up the pyramid: the higher the layer, the cheaper every check</text>
+
+    <g transform="translate(0,40)">
+      <!-- cost arrow -->
+      <line x1="120" y1="80" x2="120" y2="590" stroke="#7bb7e4" stroke-width="2"/>
+      <path d="M112 584 L120 600 L128 584 Z" fill="#7bb7e4"/>
+      <text x="0" y="0" font-size="16" fill="#7bb7e4" transform="translate(100,340) rotate(-90)" text-anchor="middle">cost per check</text>
+
+      <!-- layers -->
+      <g stroke-width="2" stroke-linejoin="round">
+        <polygon points="200,80 900,80 830,184 270,184" fill="#18343d" stroke="#55e6bc"/>
+        <polygon points="270,184 830,184 760,288 340,288" fill="#163039" stroke="#55e6bc"/>
+        <polygon points="340,288 760,288 690,392 410,392" fill="#142c35" stroke="#55e6bc"/>
+        <polygon points="410,392 690,392 620,496 480,496" fill="#122831" stroke="#e8bc70"/>
+        <polygon points="480,496 620,496 550,600" fill="#10242d" stroke="#f27e75"/>
+      </g>
+
+      <g text-anchor="middle">
+        <text x="550" y="128" font-size="24" font-weight="700">codebase</text>
+        <text x="550" y="154" font-size="13" fill="#a9c3c7">good API design, architecture, refactoring</text>
+        <text x="550" y="232" font-size="24" font-weight="700">static analysis</text>
+        <text x="550" y="258" font-size="13" fill="#a9c3c7">lints, types, compilers, tests, CI</text>
+        <text x="550" y="336" font-size="22" font-weight="700">verification</text>
+        <text x="550" y="362" font-size="13" fill="#a9c3c7">formal, runtime</text>
+        <text x="550" y="438" font-size="20" font-weight="700">prose</text>
+        <text x="550" y="462" font-size="12" fill="#a9c3c7">rules, skills,</text>
+        <text x="550" y="478" font-size="12" fill="#a9c3c7">AGENTS.md</text>
+        <text x="550" y="526" font-size="14" font-weight="700">human</text>
+        <text x="550" y="544" font-size="14" font-weight="700">review</text>
+      </g>
+
+      <!-- where HSF does it -->
+      <g font-size="15">
+        <text x="960" y="60" font-size="14" fill="#7bb7e4" font-weight="700">IN HSF</text>
+        <g stroke="#3d7470" stroke-dasharray="4 4"><line x1="870" y1="132" x2="950" y2="132"/><line x1="800" y1="236" x2="950" y2="236"/><line x1="730" y1="340" x2="950" y2="340"/><line x1="660" y1="444" x2="950" y2="444"/><line x1="590" y1="540" x2="950" y2="540"/></g>
+        <text x="960" y="128">Stdlib-only engine; one writer of job</text>
+        <text x="960" y="148">state; scripts own the control flow</text>
+        <text x="960" y="232">checks.sh in a clean container;</text>
+        <text x="960" y="252">required CI pinned to the head SHA</text>
+        <text x="960" y="336">Holdout checks, mutation score,</text>
+        <text x="960" y="356">signed evidence bundle</text>
+        <text x="960" y="440">AGENTS.md, stage agents, policy.md,</text>
+        <text x="960" y="460">reviewer agents</text>
+        <text x="960" y="536">Operator merges risky paths</text>
+        <text x="960" y="556">(human-merge, tier 2, protected)</text>
+      </g>
+    </g>
+    <text x="60" y="660" font-size="12" fill="#5f8a8f">Adapted from the "poteto pyramid".</text>
+  </g>
+</svg>

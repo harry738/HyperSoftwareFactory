@@ -298,6 +298,10 @@ Defined in [`deploy/compose.yaml`](deploy/compose.yaml). `runner: "local"` (the 
 
 ## 08 / Quality engineering
 
+![An inverted pyramid of trust layers: codebase, static analysis, verification, prose, human review, with cost per check rising toward the bottom](docs/assets/trust-pyramid.svg)
+
+HSF moves trust up this pyramid. Each layer down costs more per check, so the engine leans on the code, the gate and verification first, keeps prose rules for what scripts cannot enforce, and saves the operator for risky paths.
+
 Each gate below names where it lives. "Project-defined" means HSF runs it but the project supplies the commands.
 
 | Gate | Implementation | On pass | On fail |
