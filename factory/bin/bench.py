@@ -18,11 +18,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 import archive  # factory/bin/archive.py: SECRET_ENV, the secrets a scoring run must not see
 import proc  # factory/bin/proc.py: proc.bash() is Git Bash on Windows, where "bash" on PATH can be WSL
+import version  # factory/bin/version.py: the build identity (RM-108)
 
 BIN = Path(__file__).resolve().parent
 GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))  # tests point this at a stand-in
@@ -40,6 +42,8 @@ HOME_ENV = ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA")
 TOKENS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN")
 # What a job leaves under work/<project>/ besides jobs/: docker mode's clones and the stage folders, by job id.
 JOB_STATE = ("worktrees", "runs", "sessions", "holdout-sessions", "caches/jobs", "caches/gate")
+# The engine's run script, which bench starts itself while it holds the project's run lock; a test can point it elsewhere.
+RUN = [sys.executable, str(BIN / "run")]
 # Files the code under test can use to change how the tests run or report. Scoring puts back the fix's own copies.
 HARNESS = ("conftest.py", "pytest.ini", "pytest.toml", ".pytest.toml", ".pytest.ini", "tox.ini", "setup.cfg",
            "pyproject.toml", "sitecustomize.py", "usercustomize.py", "*.pth")
@@ -512,6 +516,45 @@ def reset_project(project, task, folder):
     git("clone", "-q", "--no-local", origin.as_posix(), str(repo))  # as onboard did, but objects by fetch only
 
 
+def set_aside(folder):
+    """A rerun's task folder emptied into attempt-N/, so the offline gh and the row start fresh."""
+    old = [p for p in folder.iterdir() if not p.name.startswith("attempt-")] if folder.exists() else []
+    if old:
+        dest = folder / f"attempt-{len(list(folder.glob('attempt-*'))) + 1}"
+        dest.mkdir()
+        for p in old:
+            shutil.move(str(p), str(dest / p.name))
+
+
+def stages(events):
+    return [e for e in events if "type" not in e and "approval" not in e and e.get("to")]
+
+
+def outcome(events):
+    seen = [e["to"] for e in stages(events)]
+    if "approve" in seen:
+        return "pr-ready"
+    return {"needs-human": "needs-human", "needs-info": "needs-human",
+            "rejected": "rejected"}.get(seen[-1] if seen else None, "failed")
+
+
+def stage_minutes(events):
+    """Minutes in each stage, from consecutive stage rows."""
+    rows, out = stages(events), {}
+    for a, b in zip(rows, rows[1:]):
+        spent = (datetime.strptime(b["at"], "%Y-%m-%dT%H:%M:%SZ") - datetime.strptime(a["at"], "%Y-%m-%dT%H:%M:%SZ"))
+        out[a["to"]] = round(out.get(a["to"], 0) + spent.total_seconds() / 60, 1)
+    return out
+
+
+def blank_row(task):
+    return {"instance_id": task["instance_id"], "day": now()[:10], "status": "error", "outcome": None, "reason": None,
+            "wall_min": 0, "stage_min": {}, "gate_min": 0, "rounds": 0, "cost_usd": 0, "cost_status": "reported",
+            "f2p": {"passed": 0, "total": len(task["FAIL_TO_PASS"])},
+            "p2p": {"passed": 0, "total": len(task["PASS_TO_PASS"])},
+            "engine_build": version.identity(), "models": []}
+
+
 def put_harness(dest, mirror, fix):
     """Every harness file (is_harness) in `dest` as it is at `fix` in `mirror`, and gone where the fix has none, so
     the branch's own conftest.py, pytest config or plugin registrations do not load. Unsafe, before any write through
@@ -609,6 +652,119 @@ def calibrate(suite, task, folder, project):
     missed = [t for t in task["FAIL_TO_PASS"] + task["PASS_TO_PASS"] if (got or {}).get(t) != "PASSED"]
     if missed:
         raise BenchError(f"the scoring containers do not pass the fix itself ({len(missed)} tests, first {missed[0]})")
+
+
+@contextlib.contextmanager
+def engine_lock(project):
+    """The engine's own run lock, work/<project>/run.lock, as `factory run` takes it: a factory run or loop on the
+    bench project is never reset under. Yields the open lock file. BenchBusy when another process holds it."""
+    folder = home() / "work" / project
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / "run.lock").open("w") as held:
+        if not proc.try_lock(held):
+            raise BenchBusy(f"a factory run for {project} is in progress ({folder / 'run.lock'}); not resetting it")
+        yield held
+
+
+def local_runner():
+    """True when BENCH_ALLOW_LOCAL=1 lets the bench run without containers: its own tests only."""
+    return os.environ.get("BENCH_ALLOW_LOCAL") == "1"
+
+
+def require_docker():
+    """NotStarted unless the factory runs jobs in containers: in local mode a stage agent runs on this host, sees
+    BENCH_TASK and BENCH_ORIGIN and can read the bench folder, hidden tests included. BENCH_ALLOW_LOCAL=1 lifts this
+    for the bench's own tests only."""
+    if local_runner():
+        return
+    try:
+        mode = proc.central_config(home()).get("runner", "local")
+    except ValueError as e:
+        raise NotStarted(f"cannot read the runner: {e}") from None
+    if mode != "docker":
+        raise NotStarted(f"bench runs need runner \"docker\" in {home() / 'config.json'}, not {mode!r}: in local mode "
+                         "the job's agent runs on this host, beside the hidden tests")
+
+
+def run_task(project, suite, task, folder):
+    """One task: reset, the engine's run with the offline gh, then the hidden tests on the PR branch. Its results
+    row. Once the job has run, an error still gives the row with the job's cost, as status error. Holds the engine's
+    run lock throughout, and starts the run script itself (as `factory run` does) so the lock covers the run too."""
+    require_docker()
+    row = blank_row(task)
+    set_aside(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    with engine_lock(project) as held:
+        reset_project(project, task, folder)
+        origin = bench_dir(project) / "origin.git"
+        started = time.monotonic()
+        env = {**shim_env(folder, task, origin), "FACTORY_HOME": str(home()), "FACTORY_PROJECT": project}
+        # Windows: msvcrt locks are not inherited; this process holds the lock until the run ends
+        code = subprocess.call(RUN, env=env, stdin=subprocess.DEVNULL, pass_fds=() if proc.WINDOWS else (held.fileno(),))
+        row["wall_min"] = round((time.monotonic() - started) / 60, 1)
+        try:
+            keep_branches(origin, folder / "branch.bundle", ["refs/heads/main"])  # paid-for work is kept
+            move_job_state(project, folder)
+        except (BenchError, OSError) as e:
+            failed = e
+        else:
+            failed = None
+    jobs = folder / "jobs" if (folder / "jobs").exists() else home() / "work" / project / "jobs"
+    events = read_rows(jobs / "events.jsonl")
+    usage = [r for f in sorted(jobs.glob("*/usage.jsonl")) for r in read_rows(f)]
+    minutes = stage_minutes(events)
+    row.update(outcome=outcome(events), stage_min=minutes, gate_min=minutes.get("gate", 0),
+               rounds=max([e.get("round") or 0 for e in stages(events)] or [0]),
+               cost_usd=round(sum(r.get("cost_usd") or 0 for r in usage), 2),
+               cost_status="estimated" if any(r.get("estimated") for r in usage) else "reported",
+               models=sorted({r["model"] for r in usage if r.get("model")}))
+    if code and not stages(events):  # the engine stopped before any job (config, isolation, checkout): not scored
+        row.update(status="error", reason=f"environment: factory run exited {code}")
+        return row
+    try:
+        if failed:
+            raise failed
+        return judge(suite, task, origin, folder, row, usage, None if local_runner() else project)
+    except (BenchError, OSError) as e:
+        row.update(status="error", reason=f"setup: {e}")
+        return row
+
+
+def judge(suite, task, origin, folder, row, usage, project=None):
+    """The row's status and reason from the offline gh's state and the hidden tests on the PR branch."""
+    gh = json.loads((folder / "gh.json").read_text(encoding="utf-8")) if (folder / "gh.json").exists() else {}
+    if gh.get("unsupported"):
+        row["reason"] = gh["unsupported"][0]
+        return row
+    if any(r.get("class") == "quota" for r in usage):
+        row["reason"] = "quota"
+        return row
+    row["status"] = "unresolved"
+    branch = (gh.get("prs") or [{}])[-1].get("head")
+    if not branch or not git_ok("rev-parse", "--verify", "-q", f"refs/heads/{branch}", cwd=origin):
+        row["reason"] = "no_pr"
+        return row
+    try:
+        if project:  # the containers must pass the fix itself first, or a failure there is not the branch's
+            calibrate(suite, task, folder, project)
+        results = score(suite, task, origin, f"origin/{branch}", folder, project)
+    except Unsafe as e:
+        row["reason"] = str(e)
+        return row
+    if results is None:
+        row["reason"] = "test_patch_conflict"
+        return row
+    if not results:  # import saw these tests run at fix_sha: a crash, hang or silence now is the branch's
+        row["reason"] = "tests did not run"
+        return row
+    row["f2p"]["passed"] = sum(results.get(t) == "PASSED" for t in task["FAIL_TO_PASS"])
+    row["p2p"]["passed"] = sum(results.get(t) == "PASSED" for t in task["PASS_TO_PASS"])
+    if (row["outcome"] == "pr-ready" and row["f2p"]["passed"] == row["f2p"]["total"]
+            and row["p2p"]["passed"] == row["p2p"]["total"]):
+        row["status"] = "resolved"
+    else:
+        row["reason"] = "hidden tests failed" if row["outcome"] == "pr-ready" else row["outcome"]
+    return row
 
 
 @contextlib.contextmanager
