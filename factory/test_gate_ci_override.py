@@ -17,7 +17,9 @@ BIN = Path(__file__).resolve().parent / "bin"
 
 # a stand-in gh, from state.json beside it: `pr view` prints the next of "heads", `pr checks --required` "checks",
 # `pr checks` "every" (checks plus a skipped non-Actions check), `run view <id>` "runs"[id] (default: completed with
-# success on "commit"); it exits "exit", and 3 when not run in the repo
+# success on "commit"); it exits "exit", and 3 when not run in the repo. With "polls", the n-th CI read (a
+# `--required` call and the `pr checks` after it) gets polls[n]'s "checks" (and "every": those plus the review) and
+# "exit" instead, the last one repeating
 GH = r'''import json, sys
 from pathlib import Path
 here = Path(__file__).parent
@@ -30,6 +32,14 @@ if a[:2] == ["pr", "view"]:
     (here / "views").write_text(str(n + 1))
     print(json.dumps({"headRefOid": state["heads"][min(n, len(state["heads"]) - 1)]}))
 elif a[:2] == ["pr", "checks"]:
+    if state.get("polls"):
+        n = int((here / "reads").read_text()) if (here / "reads").exists() else 0
+        if "--required" in a:
+            (here / "reads").write_text(str(n + 1))
+        else:
+            n -= 1
+        state.update(state["polls"][min(n, len(state["polls"]) - 1)])
+        state["every"] = [*state["checks"], state["review"]]
     print(json.dumps(state["checks"] if "--required" in a else state["every"]))
     sys.exit(state["exit"])
 elif a[:2] == ["run", "view"]:
@@ -61,10 +71,11 @@ def git(cwd, *args):
 
 
 def gate(checks, ci=GREEN, every=None, heads=None, touch=(), holdouts=None, pr=7, gh_exit=0, flaky_policy=None,
-         runs=None):
+         runs=None, polls=None, wait=0):
     """Run the gate on a branch that adds app.txt and the `touch` files, with checks.sh `checks` and a stand-in gh
     reporting `ci` as required and `every` (default: `ci` plus a skipped review app) for PR `pr`, whose head reads
-    as `heads` in turn ("COMMIT", the default: the branch's commit). Returns (exit code, checks.md, commit)."""
+    as `heads` in turn ("COMMIT", the default: the branch's commit), or, read by read, `polls` (see GH); the gate waits
+    up to `wait` minutes for pending CI. Returns (exit code, checks.md, commit)."""
     with tempfile.TemporaryDirectory(prefix="ci-override-") as d:
         tmp = Path(d)
         home, bare = tmp / "home", tmp / "origin.git"
@@ -87,7 +98,7 @@ def gate(checks, ci=GREEN, every=None, heads=None, touch=(), holdouts=None, pr=7
         git(clone, "add", ".")
         git(clone, "commit", "-q", "-m", "change")
         commit = git(clone, "rev-parse", "HEAD")
-        config = {"base_branch": "main", "protected_paths": ["AGENTS.md"]}
+        config = {"base_branch": "main", "protected_paths": ["AGENTS.md"], "ci_override_wait_minutes": wait}
         if flaky_policy:
             config["flaky_policy"] = flaky_policy
         if holdouts is not None:
@@ -101,11 +112,12 @@ def gate(checks, ci=GREEN, every=None, heads=None, touch=(), holdouts=None, pr=7
         heads = [commit if h == "COMMIT" else h for h in heads or ["COMMIT"]]
         (tmp / "state.json").write_text(json.dumps({"heads": heads, "checks": ci, "exit": gh_exit,
                                                     "every": every if every is not None else [*ci, SKIPPED_REVIEW],
-                                                    "cwd": str(clone), "commit": commit, "runs": {
+                                                    "cwd": str(clone), "commit": commit, "polls": polls,
+                                                    "review": SKIPPED_REVIEW, "runs": {
                                                         k: v and {**v, "headSha": commit if v["headSha"] == "COMMIT"
                                                                   else v["headSha"]} for k, v in (runs or {}).items()}}))
         env = {**os.environ, "FACTORY_HOME": str(home), "FACTORY_PROJECT": "demo", "PYTHONIOENCODING": "utf-8",
-               "CI_TEST_RUNS": (tmp / "runs").as_posix(),
+               "CI_TEST_RUNS": (tmp / "runs").as_posix(), "FACTORY_CI_POLL_SECONDS": "0.05",
                "FACTORY_GH": f"'{Path(sys.executable).as_posix()}' '{(tmp / 'gh.py').as_posix()}'"}
         res = subprocess.run([sys.executable, str(BIN / "gate"), "j1"], env=env, capture_output=True, text=True,
                              cwd=tmp)  # not the repo: gh must still run there
@@ -157,12 +169,40 @@ def test_refused_when_ci_is_pending_red_cancelled_skipped_missing_or_for_another
            "link": "https://github.com/o/r/actions/runs/111/job/3"}
     code, md, _ = gate(FLAKY_FAIL, every=[*GREEN, leg])
     assert code == 1 and "CI not green on" in md and "test (ubuntu-latest, others)" in md, md
-    code, md, _ = gate(FLAKY_FAIL, gh_exit=8)  # gh exits 8 while checks are pending
+    code, md, _ = gate(FLAKY_FAIL, gh_exit=1)  # gh failed: nothing to judge
     assert code == 1 and "CI override refused: no required CI checks" in md, md
     code, md, _ = gate(FLAKY_FAIL, heads=["f" * 40])
     assert code == 1 and "CI override refused: PR #7's head is not" in md, md
     code, md, _ = gate(FLAKY_FAIL, pr=None)
     assert code == 1 and "CI override refused: the job has no PR" in md, md
+
+
+PENDING = [GREEN[0], {**GREEN[1], "bucket": "pending", "state": "IN_PROGRESS"}]
+
+
+def test_pending_ci_on_the_head_is_waited_for_then_judged():
+    # gh exits 8 while a check is pending; the gate reads again until it is green
+    code, md, commit = gate(FLAKY_FAIL, polls=[{"checks": PENDING, "exit": 8}] * 2 + [{"checks": GREEN, "exit": 0}],
+                            wait=1)
+    assert code == 0 and md.startswith("GATE: PASS"), md
+    assert json.loads(header(md)["LOCAL_FAIL_OVERRIDDEN_BY_CI"])["commit"] == commit, md
+    red = [GREEN[0], {**GREEN[1], "bucket": "fail", "state": "FAILURE"}]
+    code, md, _ = gate(FLAKY_FAIL, polls=[{"checks": PENDING, "exit": 8}, {"checks": red, "exit": 1}], wait=1)
+    assert code == 1 and "CI override refused: CI not green on" in md and "after waiting" not in md, md
+    # the head moves during the wait: the next read (two head reads per CI read) stops it at once
+    code, md, _ = gate(FLAKY_FAIL, polls=[{"checks": PENDING, "exit": 8}, {"checks": GREEN, "exit": 0}],
+                       heads=["COMMIT", "COMMIT", "f" * 40], wait=1)
+    assert code == 1 and "CI override refused: PR #7's head is not" in md, md
+    # a run still in progress with every listed check green is waited for too, and the bound ends the wait
+    code, md, _ = gate(FLAKY_FAIL, polls=[{"checks": PENDING, "exit": 8}], wait=0.01)
+    assert code == 1 and "CI override refused: CI not green on" in md and "after waiting 0.01 min" in md, md
+    code, md, _ = gate(FLAKY_FAIL, runs={"222": {"status": "in_progress", "conclusion": "", "headSha": "COMMIT"}},
+                       wait=0.01)
+    assert code == 1 and "CI run 222 not completed with success" in md and "after waiting 0.01 min" in md, md
+    # a run that completed with failure is not waited for
+    code, md, _ = gate(FLAKY_FAIL, runs={"222": {"status": "completed", "conclusion": "failure", "headSha": "COMMIT"}},
+                       wait=1)
+    assert code == 1 and "CI run 222 not completed" in md and "after waiting" not in md, md
 
 
 def test_refused_when_the_head_moves_while_the_checks_are_read():
