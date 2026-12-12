@@ -1,4 +1,5 @@
-"""`factory bench` (RM-099): diff paths and pytest results, splitting a change, import, the offline gh, setup, resetting a project, scoring containers, the harness scrub, scoring, a task's replay, the scorecard, run, compare. No network, no model calls.
+"""`factory bench` (RM-099): the replay benchmark's import, offline gh, run, scoring and compare, on a tiny local
+source repo with stand-ins for gh and claude. No network, no model calls.
 
 Run from anywhere: python factory/test_bench.py
 """
@@ -601,6 +602,115 @@ def test_compare_refuses_other_selections_and_partial_runs():
     assert "verdict: no clear change" in bench.compare_runs("bench-demo", "sel-full", "sel-full2")
 
 
+def smoke_run(conf, name, suite, rows):
+    """A finished smoke run of suite under a project's bench folder; the suite's smoke list is t-0..t-2."""
+    for s in ("s-v1", "s-v2"):
+        (conf / "bench" / s).mkdir(parents=True, exist_ok=True)
+        (conf / "bench" / s / "suite.json").write_text(json.dumps({"frozen": True, "smoke": ["t-0", "t-1", "t-2"]}))
+    run_dir = conf / "bench" / "runs" / name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "run.json").write_text(json.dumps({"suite": suite, "smoke": True, "tasks": None, "draft": False}))
+    bench.write_rows(run_dir / "results.jsonl", rows)
+    return run_dir
+
+
+def test_smoke_runs_once_per_build_and_logs_a_verdict():
+    conf = HOME / "projects" / "smokey"
+    conf.mkdir(parents=True)
+    (conf / "config.json").write_text(json.dumps({"bench": {"smoke_after_engine_change": True, "suite": "s-v1"}}))
+    smoke_run(conf, "old", "s-v1", [row(i, "resolved") for i in range(3)])
+    (conf / "bench" / "smoke-last.json").write_text(json.dumps({"engine_build": "0.1.0+old", "run": "old"}))
+    calls = []
+
+    def fake_run(project, name, smoke=False, out=print, **kw):
+        calls.append((project, name, smoke))
+        return smoke_run(conf, "new", name, [row(0, "resolved"), row(1, "unresolved"), row(2, "unresolved")])
+
+    real_run, real_identity = bench.run_suite, bench.version.identity
+    bench.run_suite, bench.version.identity = fake_run, lambda: "0.1.0+new"
+    try:
+        lines = []
+        bench.smoke_after_engine_change(lines.append)
+        assert calls == [("smokey", "s-v1", True)] and lines == ["bench smoke smokey: new: worse"], (calls, lines)
+        bench.smoke_after_engine_change(lines.append)  # same build: no second run
+        assert len(calls) == 1, calls
+        assert json.loads((conf / "bench" / "smoke-last.json").read_text()) == {"engine_build": "0.1.0+new", "run": "new"}
+    finally:
+        bench.run_suite, bench.version.identity = real_run, real_identity
+
+
+def test_smoke_never_raises_when_the_build_is_unreadable():
+    real_identity = bench.version.identity
+
+    def broken():
+        raise FileNotFoundError("VERSION")
+
+    bench.version.identity = broken
+    try:
+        lines = []
+        bench.smoke_after_engine_change(lines.append)  # factory loop calls this; it must not stop the loop
+        assert lines == ["bench smoke smokey skipped: VERSION"], lines  # smokey opted in above
+    finally:
+        bench.version.identity = real_identity
+
+
+def test_one_bench_run_per_project_at_a_time():
+    lock = bench.bench_dir("bench-demo") / "run.lock"
+    lock.write_text("held by another run\n")
+    try:
+        bench.run_suite("bench-demo", "demo-v1", smoke=True)
+    except bench.BenchBusy as e:
+        assert "run.lock" in str(e), e
+    else:
+        raise AssertionError("a bench run started while another held the project")
+    marker = HOME / "projects" / "smokey" / "bench" / "smoke-last.json"
+    before = marker.read_text()
+    smokey_lock = bench.bench_dir("smokey") / "run.lock"
+    smokey_lock.write_text("held\n")
+    real_identity = bench.version.identity
+    bench.version.identity = lambda: "0.1.0+busy"
+    try:
+        lines = []
+        bench.smoke_after_engine_change(lines.append)
+        assert len(lines) == 1 and lines[0].startswith("bench smoke smokey busy:"), lines
+        assert marker.read_text() == before  # not claimed: the next restart tries again
+    finally:
+        bench.version.identity = real_identity
+        smokey_lock.unlink()
+        lock.unlink()
+    path = bench.config_path("bench-demo")
+    c = json.loads(path.read_text())
+    path.write_text(json.dumps({**c, "daily_budget_usd": 0}))
+    try:
+        bench.run_suite("bench-demo", "demo-v1", smoke=True, out=lambda line: None)
+    finally:
+        path.write_text(json.dumps(c))
+    assert not lock.exists()  # released after the run
+
+
+def test_smoke_compares_only_finished_comparable_runs_of_one_suite():
+    conf = HOME / "projects" / "smokey"
+    marker = conf / "bench" / "smoke-last.json"
+    good = [row(i, "resolved") for i in range(3)]
+    cases = [("errs", "s-v1", [row(i, "error") for i in range(3)], "results not comparable", "new"),
+             ("cut", "s-v1", [], "did not finish", "new"),
+             ("moved", "s-v2", good, "different suites", "moved")]  # a good run on a new suite is the next baseline
+    real_run, real_identity = bench.run_suite, bench.version.identity
+    try:
+        for n, (name, suite, rows, words, baseline) in enumerate(cases):
+            c = json.loads((conf / "config.json").read_text())
+            (conf / "config.json").write_text(json.dumps({"bench": {**c["bench"], "suite": suite}}))
+            bench.run_suite = lambda project, s, smoke=False, out=print, name=name, rows=rows, **kw: smoke_run(conf, name, s, rows)
+            bench.version.identity = lambda n=n: f"0.1.0+case{n}"
+            lines = []
+            bench.smoke_after_engine_change(lines.append)
+            assert len(lines) == 1 and lines[0].startswith(f"bench smoke smokey: {name}: not compared: "), lines
+            assert words in lines[0], lines
+            assert json.loads(marker.read_text()) == {"engine_build": f"0.1.0+case{n}", "run": baseline}, marker.read_text()
+    finally:
+        bench.run_suite, bench.version.identity = real_run, real_identity
+
+
 def test_score_puts_the_test_harness_files_back_before_the_hidden_tests_run():
     repo, base, fix = change_repo(
         "harness", {"a.txt": b"a\n", "pytest.ini": b"[pytest]\naddopts = -q\n"},
@@ -687,6 +797,24 @@ def test_compare_refuses_a_malformed_run_cleanly():
             assert name in str(e), e
         else:
             raise AssertionError(f"{name} was compared")
+
+
+def test_smoke_ignores_a_marker_run_that_is_not_a_plain_name():
+    conf = HOME / "projects" / "smokey"
+    marker = conf / "bench" / "smoke-last.json"
+    (conf / "config.json").write_text(json.dumps({"bench": {"smoke_after_engine_change": True, "suite": "s-v1"}}))
+    real_run, real_identity = bench.run_suite, bench.version.identity
+    bench.run_suite = lambda project, s, smoke=False, out=print, **kw: smoke_run(conf, "fresh", s, [row(i, "resolved") for i in range(3)])
+    try:
+        for n, bad in enumerate(["../runs/fresh", ["x"], 7]):
+            marker.write_text(json.dumps({"engine_build": "old", "run": bad}))
+            bench.version.identity = lambda n=n: f"0.1.0+marker{n}"
+            lines = []
+            bench.smoke_after_engine_change(lines.append)
+            assert lines == ["bench smoke smokey: fresh"], lines
+            assert json.loads(marker.read_text()) == {"engine_build": f"0.1.0+marker{n}", "run": "fresh"}
+    finally:
+        bench.run_suite, bench.version.identity = real_run, real_identity
 
 
 def test_split_change_drops_a_fix_that_changes_the_test_harness():
@@ -781,6 +909,26 @@ sys.exit(1)
     finally:
         bench.RUN = real
     assert log.read_text().split() == ["absent", "absent"], log.read_text()
+
+
+def test_smoke_unclaims_its_build_when_no_task_starts():
+    conf = HOME / "projects" / "smokey"
+    marker = conf / "bench" / "smoke-last.json"
+    (conf / "config.json").write_text(json.dumps({"bench": {"smoke_after_engine_change": True, "suite": "s-v1"}}))
+    before = marker.read_bytes()
+    real_run, real_identity = bench.run_suite, bench.version.identity
+    bench.version.identity = lambda: "0.1.0+unclaimed"
+    try:
+        for err, word in ((bench.BenchBusy("factory run in progress"), "busy"), (bench.NotStarted("no docker"), "not started")):
+            def fake(*_, err=err, **kw):
+                raise err
+            bench.run_suite = fake
+            lines = []
+            bench.smoke_after_engine_change(lines.append)
+            assert len(lines) == 1 and lines[0].startswith(f"bench smoke smokey {word}:"), lines
+            assert marker.read_bytes() == before, marker.read_text()  # the next restart tries again
+    finally:
+        bench.run_suite, bench.version.identity = real_run, real_identity
 
 
 def test_run_refuses_unless_jobs_run_in_containers():

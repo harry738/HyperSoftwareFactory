@@ -978,6 +978,66 @@ def compare_runs(project, a, b):
     return "\n".join(lines + [f"verdict: {verdict(ra, rb, ha.get('smoke') and hb.get('smoke'))}"])
 
 
+def smoke_verdict(project, old_id, run_dir):
+    """(the text after the run id, the run to keep as the next baseline) for a finished smoke run. A run that cannot
+    be compared says why and keeps the old baseline; a good run on a new suite replaces it."""
+    head, rows = load_run(project, run_dir.name)
+    problem = run_problem(project, run_dir.name, head, rows)
+    if problem:
+        return f"not compared: {problem}", old_id
+    if not old_id:
+        return None, run_dir.name
+    try:
+        old_head, old_rows = load_run(project, old_id)
+        problem = pair_problem([old_head, head]) or run_problem(project, old_id, old_head, old_rows)
+    except (BenchError, OSError, ValueError) as e:
+        problem = str(e)
+    if problem:
+        return f"not compared: {problem}", run_dir.name
+    return verdict(old_rows, rows, smoke=True), run_dir.name
+
+
+def smoke_after_engine_change(say):
+    """For each project whose config sets bench.smoke_after_engine_change to true: one smoke run on this build and
+    its verdict against the last smoke run on an earlier build, as one line through say. Never raises and never
+    stops the caller: the verdict is information, not a control."""
+    build = None  # read only once a project opts in, inside the try: an unreadable VERSION must not stop the loop
+    for conf in sorted((home() / "projects").glob("*/config.json")):
+        project = conf.parent.name
+        try:
+            c = json.loads(conf.read_text(encoding="utf-8")).get("bench") or {}
+            if c.get("smoke_after_engine_change") is not True or not c.get("suite"):
+                continue
+            build = build or version.identity()
+            # The bench lock covers the marker too: a manual bench run or another loop's smoke run on this project
+            # makes this one skip, unclaimed, so the next restart tries again.
+            with bench_lock(project):
+                marker = bench_dir(project) / "smoke-last.json"
+                last = json.loads(marker.read_text(encoding="utf-8")) if marker.exists() else {}
+                last = last if isinstance(last, dict) else {}
+                if not (isinstance(last.get("run"), str) and NAME.fullmatch(last["run"])):
+                    last["run"] = None  # only a plain run name becomes a path under runs/
+                if last.get("engine_build") == build:
+                    continue
+                # ponytail: claim the build before running; a crash mid-run means this build gets no smoke run
+                before = marker.read_bytes() if marker.exists() else None
+                marker.write_text(json.dumps({"engine_build": build, "run": last.get("run")}), encoding="utf-8")
+                try:
+                    run_dir = run_suite(project, c["suite"], smoke=True, out=say, locked=True)
+                except NotStarted:  # no task started (engine busy, not docker): unclaimed, the next restart retries
+                    marker.unlink() if before is None else marker.write_bytes(before)
+                    raise
+                text, keep = smoke_verdict(project, last.get("run"), run_dir)
+                marker.write_text(json.dumps({"engine_build": build, "run": keep}), encoding="utf-8")
+            say(f"bench smoke {project}: {run_dir.name}" + (f": {text}" if text else ""))
+        except BenchBusy as e:
+            say(f"bench smoke {project} busy: {e}")
+        except NotStarted as e:
+            say(f"bench smoke {project} not started: {e}")
+        except Exception as e:  # noqa: BLE001  live work comes first; the reason goes to the loop log
+            say(f"bench smoke {project} skipped: {e}")
+
+
 def options(args, names, flags=()):
     """{name: value} for `--name value` pairs and bare flags; BenchError on anything else."""
     out, i = {}, 0

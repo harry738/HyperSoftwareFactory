@@ -287,7 +287,7 @@ Defined in [`deploy/compose.yaml`](deploy/compose.yaml). `runner: "local"` (the 
 | 9 | Modular architecture | Small single-purpose scripts; stdlib-only engine | Implemented; versioned contracts planned (`RM-100`) |
 | 10 | Observability and traceability | Append-only logs, policy revisions, dashboard evidence trail | Implemented; signed audit trail in progress (`RM-091`) |
 | 11 | Controlled autonomy | Autonomy earned per project against measured thresholds (L1 to L4) | Planned; none earned |
-| 12 | Continuous improvement | Reviewer notes filed as issues; report-only post-merge grading; Kaizen reports | Implemented in part; journal & replay planned (`RM-068`, `RM-099`, `RM-110`) |
+| 12 | Continuous improvement | Reviewer notes filed as issues; report-only post-merge grading; Kaizen reports | Implemented in part; replay benchmark stand-in tested (`RM-099`); journal planned (`RM-068`, `RM-110`) |
 
 **Core operating principles ([build plan v7.1](reference/build-plan.md#four-core-operating-principles), script-enforced targets):**
 
