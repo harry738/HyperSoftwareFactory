@@ -352,7 +352,7 @@ def test_gate_rejects_new_and_renamed_in_protected_files():  # S1.9: a new CI wo
 
     def g(*args):
         subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", *args],
-                       check=True, capture_output=True)
+                       check=True, stdout=subprocess.PIPE)
 
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     (repo / "docs").mkdir()

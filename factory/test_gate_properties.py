@@ -51,14 +51,16 @@ def git(cwd, *args):
     env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
     env.update(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.test", GIT_COMMITTER_NAME="t",
                GIT_COMMITTER_EMAIL="t@example.test")
-    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=env, check=True).stdout.strip()
+    res = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=env)
+    assert res.returncode == 0, f"git {args} failed: {res.stderr}"
+    return res.stdout.strip()
 
 
 def make_repo(path, bare, deleted=None):
     """origin/main with src/app.py at x = 1; the branch `job` sets x = 2 and adds tests/check.sh (and removes
     `deleted`, a file at the merge-base, when given)."""
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-    subprocess.run(["git", "clone", "-q", str(bare), str(path)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", "-q", str(bare), str(path)], check=True, stdout=subprocess.PIPE)
     (path / "src").mkdir()
     (path / "src" / "app.py").write_text("x = 1\n", newline="\n")
     if deleted:

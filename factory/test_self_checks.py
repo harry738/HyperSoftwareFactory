@@ -1,8 +1,11 @@
 """Check that this repo's example gate checks, config/self.example/checks.sh, run
-the `others` suite: a failing test file still fails them, a clean tree passes,
-factory/test_run.py is not run, and the tests never see FACTORY_HOME or
-FACTORY_PROJECT. Runs copies of the real checks.sh and scripts/test.sh against
-stand-in test files in a temporary tree, never the real suite.
+the `others` suite for the gate (FACTORY_GATE=1): a failing test file still fails
+them, a clean tree passes, factory/test_run.py is not run, and the tests never see
+FACTORY_HOME or FACTORY_PROJECT. Without FACTORY_GATE (the builder's own run and
+its Stop hook, #473) they run scripts/touched_tests.py, tested in
+scripts/test_touched_tests.py. Runs copies of the real checks.sh, scripts/test.sh
+and scripts/touched_tests.py against stand-in test files in a temporary tree,
+never the real suite.
 
 Run from anywhere: python factory/test_self_checks.py
 """
@@ -35,14 +38,23 @@ def tree(extra=None):
     (tmp / "factory").mkdir()
     shutil.copy(ROOT / "config" / "self.example" / "checks.sh", tmp / "checks.sh")
     shutil.copy(ROOT / "scripts" / "test.sh", tmp / "scripts" / "test.sh")
+    shutil.copy(ROOT / "scripts" / "touched_tests.py", tmp / "scripts" / "touched_tests.py")
     files = {"scripts/test_fine.py": PASSING, "factory/test_env.py": NO_FACTORY_ENV, "factory/test_run.py": ENGINE, **(extra or {})}
     for name, body in files.items():
+        (tmp / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp / name).write_text(body, encoding="utf-8", newline="\n")
     return tmp
 
 
 def checks(tmp, **env):
-    return subprocess.run([proc.bash(), "checks.sh"], cwd=tmp, capture_output=True, text=True, env={**os.environ, **env})
+    env = {"FACTORY_GATE": "1", "FACTORY_BASE": None, **env}  # the engine's FACTORY_BASE is not this tree's
+    return subprocess.run([proc.bash(), "checks.sh"], cwd=tmp, capture_output=True, text=True,
+                          env={k: v for k, v in {**os.environ, **env}.items() if v is not None})
+
+
+def git(tmp, *args):
+    subprocess.run(["git", "-c", "user.email=t@example.test", "-c", "user.name=t", *args], cwd=tmp, check=True,
+                   capture_output=True)
 
 
 def test_clean_tree_passes_without_running_test_run():

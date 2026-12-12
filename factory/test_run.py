@@ -311,6 +311,17 @@ if os.environ.get("FAKE_FLAKY") == agent and not (folder / "flaky-done").exists(
     sys.exit(1)
 job = json.loads((folder / "job.json").read_text())
 rd = folder / ("round-%d" % job["round"])
+if os.environ.get("FAKE_RUNAWAY_UNCOMMITTED") == agent and job["round"] > 1:  # #473: edits build.md, no READY
+    if os.environ.get("FAKE_PARTIAL"):  # the first of several fixes, committed
+        (worktree / "feature.txt").write_text("issue %d round %d\n" % (job["issue"], job["round"]))
+        subprocess.run(["git", "-C", str(worktree), "add", "feature.txt"], check=True)
+        subprocess.run(["git", "-C", str(worktree), "-c", "user.email=b@example.test", "-c", "user.name=builder",
+                        "commit", "-q", "-m", "First fix"], check=True)
+    with (folder / "build.md").open("a") as f:
+        f.write("\n## Round %d\n- fixing it\n" % job["round"])
+    for _ in range(240):
+        print(json.dumps({"type": "assistant", "message": "still fixing"}), flush=True)
+        time.sleep(0.5)
 if agent == "intake" and os.environ.get("FAKE_INTAKE") == "NEEDS-INFO":
     (folder / "intake.md").write_text("DECISION: NEEDS-INFO\nRISK: low\nSURFACES: none\nRESCOPED: no\n\n## Summary\n- one question first\n\n"
                                       "## Questions\n1. Which folder should feature.txt go in?\n")
@@ -329,7 +340,8 @@ elif agent == "builder":
     if os.environ.get("FAKE_TOUCH"):
         (worktree / os.environ["FAKE_TOUCH"]).write_text("{}\n")
     git = ["git", "-C", str(worktree), "-c", "user.email=b@example.test", "-c", "user.name=builder"]
-    for args in (["add", "-A"], ["commit", "-q", "-m", "Add feature"]):
+    fixed = not subprocess.run(git + ["status", "--porcelain"], capture_output=True, text=True).stdout.strip()
+    for args in [] if fixed else (["add", "-A"], ["commit", "-q", "-m", "Add feature"]):  # fixed: committed earlier
         for attempt in range(5):  # on Windows, writing an object can fail while a scanner holds its folder
             done = subprocess.run(git + args, capture_output=True, text=True)
             if done.returncode == 0:
@@ -352,6 +364,10 @@ elif agent.startswith("reviewer-"):
                         "commit", "-q", "-am", "Reviewer edit"], check=True)
 elif agent == "approver":
     (folder / "decision.md").write_text("APPROVE\n\n## Why\nMeets the spec.\n")
+if os.environ.get("FAKE_RUNAWAY_AFTER", "") == agent:  # #473: its work done, still busy when the time limit hits
+    for _ in range(240):
+        print(json.dumps({"type": "assistant", "message": "still checking"}), flush=True)
+        time.sleep(0.5)
 print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "done", "total_cost_usd": 0.01, "session_id": "s-" + agent}))
 '''
 
@@ -361,13 +377,14 @@ JOBS = HOME / "work" / "demo" / "jobs"
 
 def env(**extra):
     # UTF-8 mode on, so proc.setup() starts each engine script once rather than twice on Windows.
-    return {**os.environ, "PYTHONUTF8": "1", "FACTORY_HOME": str(HOME), "GH_TOKEN": "secret", "FAKE_FAIL": "", "FAKE_UNAVAILABLE": "", "FAKE_STALL": "", "FAKE_FLAKY": "", "FAKE_INTAKE": "", "FAKE_TOUCH": "", "FAKE_SILENT": "", "FAKE_EDIT": "", "FAKE_SPEC": "", "FAKE_CHECKS": "", "FAKE_MERGEABLE": "", "FAKE_HEAD_MOVED": "", "FAKE_GATE_FAIL": "", "FAKE_GH_FAIL": "", "FAKE_PR_LIST_FAIL": "",
+    return {**os.environ, "PYTHONUTF8": "1", "FACTORY_HOME": str(HOME), "GH_TOKEN": "secret", "FAKE_FAIL": "", "FAKE_RUNAWAY_AFTER": "", "FAKE_RUNAWAY_UNCOMMITTED": "", "FAKE_PARTIAL": "", "FAKE_UNAVAILABLE": "", "FAKE_STALL": "", "FAKE_FLAKY": "", "FAKE_INTAKE": "", "FAKE_TOUCH": "", "FAKE_SILENT": "", "FAKE_EDIT": "", "FAKE_SPEC": "", "FAKE_CHECKS": "", "FAKE_MERGEABLE": "", "FAKE_HEAD_MOVED": "", "FAKE_GATE_FAIL": "", "FAKE_GH_FAIL": "", "FAKE_PR_LIST_FAIL": "",
             "FAKE_BASE_MOVES": "", "FAKE_MCP_TOOLS": "", "FAKE_MCP_SERVERS": "", "FAKE_INIT_WAIT": "", "FAKE_CI_LABEL": "", "FAKE_CI_HAND_MERGE": "", "FAKE_CI_HEADS": "", "FAKE_MERGE_BASE": "",
             "FACTORY_GH": f"{PY} {(TMP / 'fake_gh.py').as_posix()}", "FACTORY_CLAUDE": f"{PY} {(TMP / 'fake_claude.py').as_posix()}", **extra}
 
 
 def git(*args, cwd=None):
-    subprocess.run(["git", "-c", "user.email=t@example.test", "-c", "user.name=t", *args], cwd=cwd, check=True, capture_output=True)
+    res = subprocess.run(["git", "-c", "user.email=t@example.test", "-c", "user.name=t", *args], cwd=cwd, capture_output=True)
+    assert res.returncode == 0, f"git {args} failed: {res.stderr}"
 
 
 def factory(*args, **extra):
@@ -1600,7 +1617,7 @@ def test_a_pr_merged_by_hand_moves_its_job_to_merged():
     assert last["from"] == "needs-human" and last["to"] == "merged", last
     assert not Path(j["worktree"]).exists(), j["worktree"]
     branches = subprocess.run(["git", "branch", "--list", j["branch"]], cwd=HOME / "work" / "demo" / "repo",
-                              capture_output=True, text=True, check=True).stdout
+                              stdout=subprocess.PIPE, text=True, check=True).stdout
     assert j["branch"].startswith("factory/") and not branches.strip(), branches
     res = factory("run", "demo")  # a merged job stays merged
     assert res.returncode == 0 and job_for_issue(17)["stage"] == "merged", res.stdout + res.stderr
@@ -2267,7 +2284,7 @@ def test_setup_asks_before_each_fix_and_files_go_to_one_onboarding_pr():
 
         # The PR merged on GitHub, which deleted its branch: the base branch's files count before the clone is pulled.
         subprocess.run(["git", "--git-dir", str(bare), "update-ref", "refs/heads/main", "factory/onboarding"], check=True)
-        subprocess.run(["git", "--git-dir", str(bare), "branch", "-D", "factory/onboarding"], capture_output=True, check=True)
+        subprocess.run(["git", "--git-dir", str(bare), "branch", "-D", "factory/onboarding"], stdout=subprocess.PIPE, check=True)
         gh_state(lambda s: [p.update(state="MERGED") for p in s["prs"] if p["head"] == "factory/onboarding"])
         rows = rows_by_id("wiz")  # nobody pulled the clone: GitHub's copy of main counts
         assert all(rows[i]["ok"] for i in ("ci", "agents", "context")), rows
@@ -2287,7 +2304,7 @@ REPO = HOME / "work" / "demo" / "repo"
 
 
 def rev(*args, cwd=REPO):
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+    return subprocess.run(["git", *args], cwd=cwd, stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
 
 
 def move_base(name):

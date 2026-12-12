@@ -32,7 +32,8 @@ def networks(service):
 
 
 def test_the_services_are_control_launcher_the_three_proxies_and_the_console():
-    assert set(SERVICES) == {"control", "launcher", "egress", "egress-jobs", "egress-model", "console"}, set(SERVICES)
+    assert set(SERVICES) == {"control", "launcher", "egress", "egress-jobs", "egress-model", "console",
+                             "egress-model-codex", "egress-model-gemini"}, set(SERVICES)
 
 
 def test_the_launcher_has_no_network():
@@ -146,7 +147,8 @@ def test_the_quota_volume_is_written_by_egress_model_and_read_only_in_control():
     assert "quota" in COMPOSE["volumes"], COMPOSE["volumes"]
     mounts = {name: [v for v in volumes(SERVICES[name]) if v.split(":")[0] == "quota"] for name in SERVICES}
     assert mounts == {"control": ["quota:/run/quota:ro"], "egress-model": ["quota:/run/quota"],
-                      "launcher": [], "egress": [], "egress-jobs": [], "console": []}, mounts
+                      "launcher": [], "egress": [], "egress-jobs": [], "console": [],
+                      "egress-model-codex": [], "egress-model-gemini": []}, mounts
     assert "egress-model" in SERVICES["control"].get("depends_on", []), "the writer fills the new volume first"
 
 

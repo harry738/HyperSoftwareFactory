@@ -888,6 +888,64 @@ def labs_problem(central, project, project_name):
     return None
 
 
+AGENTS_V2 = ("version", "builder", "holdout", "reviewers", "grade", "grade_source")
+GRADES = ("easy", "medium", "hard")
+GRADE_SOURCES = ("intake", "default", "bounded")
+
+
+def agents_problem(agents, central, project, project_name):
+    """Why a job's `agents` object may not be saved, naming the first bad field, or None (RM-074, design slice 7c).
+    Without a `version` key it is version 1: only `reviewers`, each a bare model name claude lists. With one it is
+    version 2: `builder`, `holdout` (or null) and each of `reviewers` a ref to a lab that serves that role for the
+    project, lists the model and has an adapter, plus `grade` and `grade_source`. Fail closed: never raises."""
+    if not isinstance(agents, dict):
+        return "agents: give it as a JSON object"
+    if "labs" in central and (why := labs_problem(central, project, project_name)):
+        return why
+    if "version" not in agents:
+        if extra := sorted(set(agents) - {"reviewers"}):
+            return f"{extra[0]}: version 1 agents hold only reviewers"
+        if "reviewers" not in agents:
+            return "reviewers: missing"
+        if not isinstance(agents["reviewers"], dict):
+            return "reviewers: give it as an object"
+        models = central["labs"]["claude"]["models"] if "labs" in central else None
+        for name, model in agents["reviewers"].items():
+            bare = isinstance(model, str) and model and ":" not in model
+            if not bare or (models is not None and model not in models):
+                return f"reviewers.{name}: {json.dumps(model, default=str)} is not a model claude lists"
+        return None
+    version = agents["version"]
+    if not (isinstance(version, int) and not isinstance(version, bool) and version == 2):
+        return f"version: {json.dumps(version, default=str)} is not 2"
+    if missing := [k for k in AGENTS_V2 if k not in agents]:
+        return f"{missing[0]}: missing"
+    if extra := sorted(set(agents) - set(AGENTS_V2)):
+        return f"{extra[0]}: not a version 2 key"
+    if not isinstance(agents["reviewers"], dict):
+        return "reviewers: give it as an object of model refs"
+    refs = [("builder", "builder", agents["builder"])]
+    if agents["holdout"] is not None:
+        refs.append(("holdout", "holdout", agents["holdout"]))
+    refs += [(f"reviewers.{name}", f"reviewer-{name}", ref) for name, ref in agents["reviewers"].items()]
+    for field, role, ref in refs:
+        try:
+            lab, model = parse_model(ref)
+        except ValueError as e:
+            return f"{field}: {e}"
+        if why := lab_serves(central, project, project_name, lab, role):
+            return f"{field}: {why}"
+        if model not in effective_labs(central, project)[lab]["models"]:
+            return f"{field}: lab {lab} does not list {model}"
+        if lab not in LAB_ADAPTERS:
+            return f"{field}: no adapter for lab {lab} in this HSF version ({ref})"
+    if agents["grade"] not in GRADES:
+        return f"grade: {json.dumps(agents['grade'], default=str)} is not easy, medium or hard"
+    if agents["grade_source"] not in GRADE_SOURCES:
+        return f"grade_source: {json.dumps(agents['grade_source'], default=str)} is not intake, default or bounded"
+    return None
+
+
 # RM-108: the config.json schema this engine reads. A newer or unknown schema_version is refused (fail closed); a
 # missing one is read as 1, the schema of homes made before the field, and `factory check` reports it.
 CONFIG_SCHEMA = 1

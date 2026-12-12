@@ -121,7 +121,7 @@ def test_the_gate_records_the_sha256_of_checks_sh():
     tree.mkdir()
     for cmd in (["init", "-q", "-b", "job"], ["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q",
                                               "--allow-empty", "-m", "x"], ["update-ref", "refs/remotes/origin/main", "HEAD"]):
-        subprocess.run(["git", "-C", str(tree), *cmd], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(tree), *cmd], check=True, stdout=subprocess.PIPE)
     job = HOME / "work" / "gamma" / "jobs" / "001-x"
     (job / "round-1").mkdir(parents=True)
     write(job / "job.json", {"id": "001-x", "round": 1, "worktree": str(tree), "branch": "job"})
