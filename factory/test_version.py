@@ -17,8 +17,9 @@ import version  # noqa: E402
 
 
 def git(cwd, *args):
-    subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", *args],
-                   cwd=cwd, check=True, capture_output=True)
+    res = subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", *args],
+                         cwd=cwd, capture_output=True)
+    assert res.returncode == 0, f"git {args} failed: {res.stderr}"
 
 
 def fake_factory(tmp, text="0.1.0\n"):

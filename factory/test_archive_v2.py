@@ -45,7 +45,9 @@ FAKE_TOKEN = "ghp_" + "Ab3dEf6hIj9kLm2nOp5q"  # SECRET-shaped, made up
 
 
 def git(cwd, *args, check=True):
-    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=check)
+    res = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+    assert res.returncode == 0 or not check, f"git {args} failed: {res.stderr}"
+    return res
 
 
 BARE = TMP / "origin.git"

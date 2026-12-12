@@ -67,7 +67,9 @@ def git(cwd, *args):
     env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
     env.update(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.test", GIT_COMMITTER_NAME="t",
                GIT_COMMITTER_EMAIL="t@example.test")
-    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=env, check=True)
+    res = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=env)
+    assert res.returncode == 0, f"git {args} failed: {res.stderr}"
+    return res
 
 
 def setup_home():

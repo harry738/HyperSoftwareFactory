@@ -41,7 +41,9 @@ os.environ.update(FACTORY_HOME=str(HOME), FACTORY_PROJECT="p",
 
 
 def git(cwd, *args, check=True):
-    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=check)
+    res = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+    assert res.returncode == 0 or not check, f"git {args} failed: {res.stderr}"
+    return res
 
 
 BARE = TMP / "origin.git"

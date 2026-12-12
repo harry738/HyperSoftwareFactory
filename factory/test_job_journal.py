@@ -167,7 +167,9 @@ ENV.pop("FACTORY_RUNNER", None)
 
 
 def git(cwd, *args):
-    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True, env=ENV)
+    res = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=ENV)
+    assert res.returncode == 0, f"git {args} failed: {res.stderr}"
+    return res
 
 
 def setup_repo():

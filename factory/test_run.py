@@ -367,7 +367,8 @@ def env(**extra):
 
 
 def git(*args, cwd=None):
-    subprocess.run(["git", "-c", "user.email=t@example.test", "-c", "user.name=t", *args], cwd=cwd, check=True, capture_output=True)
+    res = subprocess.run(["git", "-c", "user.email=t@example.test", "-c", "user.name=t", *args], cwd=cwd, capture_output=True)
+    assert res.returncode == 0, f"git {args} failed: {res.stderr}"
 
 
 def factory(*args, **extra):

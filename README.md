@@ -302,7 +302,7 @@ Each gate below names where it lives. "Project-defined" means HSF runs it but th
 
 | Gate | Implementation | On pass | On fail |
 |---|---|---|---|
-| Project checks (lint, tests, build) | `checks.sh` per project, run by `factory/bin/gate` in a fresh container on a clean checkout, caches bypassed (`FACTORY_GATE=1`) | Job goes to review | Rework round with the log tail; a fail-then-pass is marked `FLAKY` and fails by default (`flaky_policy`) |
+| Project checks (lint, tests, build) | `checks.sh` per project, run by `factory/bin/gate` in a fresh container on a clean checkout, caches bypassed (`FACTORY_GATE=1`) | Job goes to review | Rework round with the log tail; a fail-then-pass is marked `FLAKY` and fails by default (`flaky_policy`); a failure only in test files the branch does not change passes when every required CI check is green on the same head commit (`LOCAL_FAIL_OVERRIDDEN_BY_CI`) |
 | Holdout checks | `holdout` stage writes `holdouts.sh` from the spec before the build; kept out of every other stage ([config](reference/config.md#holdouts)) | Counted in the gate | Gate fails closed; a missing script fails too |
 | Mutation threshold | Optional gate `mutation` command and `min_score`, in local mode and, in a checks container, in docker mode (`factory/test_mutation_gate.py`, `factory/test_mutation_docker.py`) | Counted in the gate | Gate fails below `min_score` or with no score |
 | Secret scan, dependency audit, complexity | Commented opt-in examples (gitleaks, osv-scanner, lizard) in the `checks.sh` template | Project-defined | Project-defined |
