@@ -1,4 +1,4 @@
-"""`factory bench` (RM-099): diff paths and pytest results, splitting a change, import, the offline gh, setup, resetting a project, scoring containers. No network, no model calls.
+"""`factory bench` (RM-099): diff paths and pytest results, splitting a change, import, the offline gh, setup, resetting a project, scoring containers, the harness scrub. No network, no model calls.
 
 Run from anywhere: python factory/test_bench.py
 """
@@ -477,6 +477,26 @@ def test_docker_setup_runs_as_setup_gate_and_its_failure_is_the_branchs():
         assert len(seen) == 2, seen
     finally:
         bench.proc.run_command = real
+
+
+def test_scoring_drops_bytecode_and_refuses_a_folder_at_a_harness_path():
+    repo, base, fix = change_repo("pyc", {"a.txt": b"a\n", "pytest.ini": b"[pytest]\n"},
+                                  {"a.txt": b"b\n", "tests/test_new.py": b"x\n"})
+    co = TMP / "pyc-co"
+    bench.checkout(repo, fix, co)
+    for f in ("tests/test_new.pyc", "tests/__pycache__/test_new.cpython-312.pyc"):
+        (co / f).parent.mkdir(parents=True, exist_ok=True)
+        (co / f).write_bytes(b"forged")
+    bench.drop_bytecode(co)
+    assert not list(co.rglob("*.pyc")), list(co.rglob("*.pyc"))
+    (co / "pytest.ini").unlink()
+    (co / "pytest.ini").mkdir()
+    try:
+        bench.put_harness(co, str(repo), fix)
+    except bench.Unsafe as e:  # unresolved, not an error row
+        assert "folder" in str(e), e
+    else:
+        raise AssertionError("a folder at a harness path got through")
 
 
 def test_default_command_runs_the_real_pytest_not_one_on_the_branch():
