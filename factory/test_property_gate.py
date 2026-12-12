@@ -43,7 +43,9 @@ SPEC = "## Acceptance criteria\n1. AC-1: one\n2. AC-2: two\n"
 
 
 def git(repo, *args):
-    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
+    res = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    assert res.returncode == 0, f"git {args} failed: {res.stderr}"
+    return res.stdout.strip()
 
 
 def make_repo(name):

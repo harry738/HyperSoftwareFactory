@@ -709,7 +709,9 @@ def write_evidence(job):
              "round": job["round"], "commit": sha},
             {"kind": "spec", "acceptance_criteria": section(d / "spec.md", "Acceptance criteria") if (d / "spec.md").exists() else None},
             {"kind": "gate", "round": job["round"], "result": checks.get("GATE"), "commit": checks.get("COMMIT"),
-             "required": sorted(e["kind"] for e in proofs)},
+             "required": sorted(e["kind"] for e in proofs),
+             **({"local_fail_overridden_by_ci": json.loads(checks["LOCAL_FAIL_OVERRIDDEN_BY_CI"])}  # #472
+                if "LOCAL_FAIL_OVERRIDDEN_BY_CI" in checks else {})},
             *({"kind": "review", "reviewer": r, "verdict": v,
                "commit": header(rd / f"review-{r}.md").get("COMMIT") if (rd / f"review-{r}.md").exists() else None}
               for r, v in (job.get("reviews") or {}).items()),

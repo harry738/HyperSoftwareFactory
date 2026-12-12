@@ -167,13 +167,15 @@ ENV.pop("FACTORY_RUNNER", None)
 
 
 def git(cwd, *args):
-    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True, env=ENV)
+    res = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=ENV)
+    assert res.returncode == 0, f"git {args} failed: {res.stderr}"
+    return res
 
 
 def setup_repo():
     bare = TMP / "origin.git"
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-    subprocess.run(["git", "clone", "-q", str(bare), str(REPO)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", "-q", str(bare), str(REPO)], check=True, stdout=subprocess.PIPE)
     (REPO / "README.md").write_text("init\n")
     git(REPO, "add", "README.md")
     git(REPO, "commit", "-q", "-m", "init")
