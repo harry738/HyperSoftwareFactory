@@ -466,6 +466,8 @@ def ci_override(job, repo, commit, runs):
         return None, "the job has no PR, so no CI to read"
     pr, files = str(job["pr"]), sorted(set(files))
     wait = CONFIG.get("ci_override_wait_minutes", 45)
+    if isinstance(wait, bool) or not isinstance(wait, (int, float)) or wait < 0:
+        wait = 0  # fail closed: a bad bound waits for nothing
     deadline = time.monotonic() + wait * 60
     while True:  # #481: CI still running on the exact head is waited for, up to the bound; anything else ends it
         record, why, running = read_ci(pr, commit)
@@ -504,7 +506,8 @@ def read_ci(pr, commit):
         isinstance(runs[i], dict) and runs[i].get("status") != "completed" and runs[i].get("headSha") == commit
         for i in incomplete)
     if not_green:
-        return None, f"CI not green on {commit[:7]}: {', '.join(sorted({str(c.get('name')) for c in not_green}))}", running
+        names = ", ".join(sorted({str(c.get("name")) for c in not_green}))
+        return None, f"CI not green on {commit[:7]}: {names}", running
     if incomplete:
         return None, f"CI run {', '.join(incomplete)} not completed with success on {commit[:7]}", running
     return {"commit": commit, "runs": ids, "checks": sorted(str(c.get("name")) for c in required)}, None, False
