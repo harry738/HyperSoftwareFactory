@@ -93,7 +93,7 @@ def test_a_failure_with_no_named_file_goes_to_build():
         assert not [e for e in e2e.events(n) if e.get("type") == "ci-rerun"]
 
 
-SUMMARY = "test (ubuntu)	Require every leg	2026-12-12T00:00:00Z event=pull_request engine=success other=failure"
+SUMMARY = "test (ubuntu)\tRequire every leg\t2026-12-12T00:00:00Z event=pull_request engine=success other=failure"
 
 
 def test_a_summary_gate_follows_its_leg_and_a_pending_run_waits():
@@ -123,12 +123,11 @@ def test_a_gate_on_another_run_with_no_file_goes_to_build():
 
 def test_a_log_line_keeps_its_own_tabs():
     j = waiting(56)
-    text = log("factory/test_mine.py") + "
-test (ubuntu)	Run tests	2026-12-12T00:00:00Z start	after a tab"
+    text = log("factory/test_mine.py") + "\ntest (ubuntu)\tRun tests\t2026-12-12T00:00:00Z start\tafter a tab"
     fail_ci(j, 918, "tests-c", text, ["factory/test_mine.py"], "sha56")
     said = e2e.job_cmd("pr-feedback", j["id"])
     assert "feedback-1.md" in said, said
-    assert "start	after a tab" in feedbacks(j)[-1].read_text()
+    assert "start\tafter a tab" in feedbacks(j)[-1].read_text()
 
 
 if __name__ == "__main__":
