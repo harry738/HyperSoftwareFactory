@@ -1,0 +1,235 @@
+"""The central lab ledger (RM-074, multi-lab design slice 7a): the stage count every project shares for each lab other
+than claude, its lock, the headroom check, the lab-down marker. The wait bound for flat-rate labs
+(wait_expired) comes with the slice that wires this into run.
+
+Usage, from a script in factory/bin:
+    import labs
+    ids, why = labs.lab_reserve(central, project, project_name, lab, job, agent)  # ([ids], None) or ([], why)
+    labs.lab_use(ids) / labs.lab_release(ids)  # after the stage ran / when it never started
+    labs.mark_down(lab, reason); labs.down(lab); labs.reset(lab); labs.counts(lab)
+
+State lives in <home>/labs/ (home defaults to $FACTORY_HOME): ledger.jsonl, labs.lock and <lab>.down. Nothing is read
+or created at import. Every doubtful case refuses: a bad ledger line holds a slot of every lab and job, an unreadable
+ledger refuses the reservation, and a lab or limit that is not configured is never unlimited.
+"""
+
+import json
+import os
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+
+import proc
+
+LEDGER_LOCK = threading.Lock()  # this process's threads; labs.lock holds off other processes and projects
+STATES = ("reserved", "used", "released")
+WINDOWS = {"5h": 5 * 3600, "7d": 7 * 24 * 3600}
+STAMP = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def check(lab):
+    """Raise ValueError for a lab name that is not proc.LAB_NAME, before any path is built from it."""
+    if not (isinstance(lab, str) and proc.LAB_NAME.fullmatch(lab)):
+        raise ValueError(f"lab name {json.dumps(lab)} is not a lab name")
+
+
+def folder(home):
+    return Path(home if home is not None else os.environ["FACTORY_HOME"]) / "labs"
+
+
+def number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+@contextmanager
+def ledger_lock(labs):
+    """Hold the ledger lock, as run.budget_lock() does, and yield the ledger's path. The lock file is opened with "w"
+    and never written, so every handle sits at position 0: the byte Windows locks is the same in every process."""
+    with LEDGER_LOCK, (labs / "labs.lock").open("w") as f:
+        proc.lock(f)
+        yield labs / "ledger.jsonl"
+
+
+def read(ledger):
+    """The ledger's text, "" when there is none. Any other OSError propagates."""
+    try:
+        return ledger.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ""
+
+
+def row(line):
+    """The row a line holds, or None when it is not one this module could have written."""
+    try:
+        r = json.loads(line)
+    except ValueError:
+        return None
+    return r if isinstance(r, dict) and number(r.get("at")) and r.get("state") in STATES else None
+
+
+def held(lines, lab, now, life):
+    """(age, (project, job)) of each row that holds a slot of the lab: used, or reserved for less than `life`. A line
+    that is not a row may be a slot of any lab and job, so it counts as one used now, with None for its job."""
+    for line in lines:
+        if not line.strip():
+            continue
+        r = row(line)
+        if r is None:
+            yield 0, None
+        elif r.get("lab") == lab and (r["state"] == "used" or r["state"] == "reserved" and now - r["at"] < life):
+            yield now - r["at"], (r.get("project"), r.get("job"))
+
+
+def reading(lab, quota_dir):
+    """The lab's quota reading, {} when there is none or it cannot be read: the stage caps are the backstop."""
+    if quota_dir is None:
+        quota_dir = Path(os.environ.get("QUOTA_FILE", "/run/quota/quota.json")).parent
+    where = Path(quota_dir)
+    try:
+        r = json.loads((where / f"{lab}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return r if isinstance(r, dict) else {}
+
+
+def lab_headroom(entry, project_name, lab, job, n, lines, home=None, quota_dir=None, now=None, life=7800):
+    """Why `n` more stages of job `job` may not run on `lab` now, naming the setting, or None (design 5.6). `entry` is
+    the lab's effective config and `lines` the ledger's lines, read under the ledger lock."""
+    check(lab)
+    now = time.time() if now is None else now
+    if (mark := down(lab, home)) is not None:
+        return f"lab {lab} is down ({lab}.down: {mark.get('reason')}); reset the lab to clear it"
+    stamp = datetime.fromtimestamp(now, timezone.utc).strftime(STAMP)
+    quota = reading(lab, quota_dir)
+    for window in WINDOWS:
+        key = f"quota_{window}_pct"
+        pct = entry.get(key, proc.LAB_DEFAULTS[key])
+        w = quota.get(window)
+        used = w.get("utilization") if isinstance(w, dict) else None
+        if number(used) and used * 100 >= pct and isinstance(w.get("reset_at"), str) and w["reset_at"] > stamp:
+            return (f"labs.{lab}.{key}: the {window} window is {used:.0%} used (the gate is at {pct}%) "
+                    f"until {w['reset_at']}")
+    slots = list(held(lines, lab, now, life))
+    for window, span in WINDOWS.items():
+        key = f"max_stages_{window}"
+        have = sum(age < span for age, _ in slots)
+        if have + n > entry[key]:
+            return f"labs.{lab}.{key}: {have} stages in the last {window} plus {n} is over the limit of {entry[key]}"
+    mine = sum(who in (None, (project_name, job)) for _, who in slots)
+    if mine + n > entry["max_stages_per_job"]:
+        return (f"labs.{lab}.max_stages_per_job: {project_name} {job} has {mine} stages plus {n}, over the limit of "
+                f"{entry['max_stages_per_job']}")
+    return None
+
+
+def lab_reserve(central, project, project_name, lab, job, agent, n=1, home=None, quota_dir=None, now=None, life=7800):
+    """Reserve `n` stage slots of `lab` for a job: (ids, None), or ([], why) with nothing written. The headroom check
+    and the append happen under one lock, so two threads, runs or projects never both take the last slot."""
+    check(lab)
+    if lab == "claude":
+        return [], "claude is accounted in dollars"
+    if not (isinstance(n, int) and not isinstance(n, bool) and n >= 1):
+        return [], f"n: {n!r} is not a whole number of at least 1"
+    entry = proc.effective_labs(central, project).get(lab)
+    if entry is None:
+        return [], f"lab {lab} is not in the effective labs config"
+    for key in proc.LAB_STAGES:
+        if not number(entry.get(key)):
+            return [], f"labs.{lab}.{key}: not set to a number, and a missing limit is not unlimited"
+    now = time.time() if now is None else now
+    labs = folder(home)
+    labs.mkdir(parents=True, exist_ok=True)
+    with ledger_lock(labs) as ledger:
+        try:
+            text = read(ledger)
+        except OSError as e:
+            return [], f"the lab ledger {ledger} cannot be read: {e}"
+        if why := lab_headroom(entry, project_name, lab, job, n, text.splitlines(), home, quota_dir, now, life):
+            return [], why
+        rows = [{"id": uuid.uuid4().hex, "lab": lab, "project": project_name, "job": job, "agent": agent, "at": now,
+                 "state": "reserved"} for _ in range(n)]
+        with ledger.open("a", encoding="utf-8", newline="\n") as f:
+            f.write(("\n" if text and not text.endswith("\n") else "") + "".join(json.dumps(r) + "\n" for r in rows))
+    return [r["id"] for r in rows], None
+
+
+def settle(ids, state, home):
+    """Set `state` on the reserved rows whose id is in `ids`, rewriting the ledger in one replace. Lines that are not
+    rows are written back unchanged: dropping one could free a real slot."""
+    labs = folder(home)
+    if not labs.is_dir():
+        return
+    ids = set(ids)
+    with ledger_lock(labs) as ledger:
+        lines = read(ledger).splitlines()
+        out = []
+        for line in lines:
+            r = row(line)
+            if r is not None and isinstance(r.get("id"), str) and r["id"] in ids and r["state"] == "reserved":
+                line = json.dumps({**r, "state": state})
+            out.append(line)
+        if out != lines:
+            part = ledger.with_suffix(".part")
+            part.write_text("".join(line + "\n" for line in out), encoding="utf-8", newline="\n")
+            os.replace(part, ledger)
+
+
+def lab_use(ids, home=None):
+    """The stages behind these reservations ran: their slots stay held for the windows."""
+    settle(ids, "used", home)
+
+
+def lab_release(ids, home=None):
+    """The stages behind these reservations never ran: their slots are free again."""
+    settle(ids, "released", home)
+
+
+def mark_down(lab, reason, home=None):
+    """Mark the lab down, unless it already is: the first reason wins, as only one exclusive create can succeed."""
+    check(lab)
+    labs = folder(home)
+    labs.mkdir(parents=True, exist_ok=True)
+    try:
+        with (labs / f"{lab}.down").open("x", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps({"at": datetime.now(timezone.utc).strftime(STAMP), "reason": reason}) + "\n")
+    except FileExistsError:
+        pass
+
+
+def down(lab, home=None):
+    """The lab's down marker as a dict, or None. A marker that cannot be read still keeps the lab down."""
+    check(lab)
+    path = folder(home) / f"{lab}.down"
+    try:
+        mark = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        return {"at": None, "reason": f"the marker {path.name} cannot be read: {e}"}
+    return mark if isinstance(mark, dict) else {"at": None, "reason": f"the marker {path.name} is not an object"}
+
+
+def reset(lab, home=None):
+    """Remove the lab's down marker; whether there was one."""
+    check(lab)
+    try:
+        (folder(home) / f"{lab}.down").unlink()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def counts(lab, home=None, now=None, life=7800):
+    """The slots of the lab held in each window, {"5h": n, "7d": n}, read under the ledger lock."""
+    check(lab)
+    now = time.time() if now is None else now
+    labs = folder(home)
+    if not labs.is_dir():
+        return {window: 0 for window in WINDOWS}
+    with ledger_lock(labs) as ledger:
+        slots = list(held(read(ledger).splitlines(), lab, now, life))
+    return {window: sum(age < span for age, _ in slots) for window, span in WINDOWS.items()}
+

@@ -1,0 +1,379 @@
+"""The central lab ledger (RM-074, multi-lab design slice 7a): factory/bin/labs.py reserves stage slots of a lab
+other than claude across every project, under one lock, and refuses every doubtful case. Every refusal is first
+shown passing against a stub headroom check that accepts everything, then refused by the real one.
+
+Run from anywhere: python factory/test_labs_ledger.py
+Temporary FACTORY_HOME and quota folders only; no factory command, no model, no network. The process race starts two
+plain `python -c` workers.
+"""
+
+import copy
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+BIN = Path(__file__).resolve().parent / "bin"
+sys.path.insert(0, str(BIN))
+import labs  # noqa: E402
+
+ROOT = tempfile.mkdtemp(prefix="test-labs-ledger-")  # every test's folders; removed when the run ends
+REAL = labs.lab_headroom
+STUB = lambda *args, **kwargs: None  # noqa: E731  (accepts everything)
+NOW = 1_800_000_000.0
+CODEX = {"family": "openai", "models": {"gpt-x": "openai"}, "roles": ["reviewer-code"], "projects": ["project-alpha"],
+         "credential": "static", "max_stages_5h": 3, "max_stages_7d": 10, "max_stages_per_job": 5,
+         "quota_5h_pct": 90, "quota_7d_pct": 90}
+CENTRAL = {"runner": "docker", "labs": {"claude": {"family": "anthropic", "models": {}, "roles": "*"}, "codex": CODEX}}
+
+
+def central(**limits):
+    c = copy.deepcopy(CENTRAL)
+    c["labs"]["codex"].update(limits)
+    return c
+
+
+def reserve(home, quota, n=1, project="project-alpha", job="001", c=CENTRAL, p=None, **kw):
+    return labs.lab_reserve(c, p or {}, project, "codex", job, "reviewer", n=n, home=home, quota_dir=quota,
+                            now=kw.pop("now", NOW), **kw)
+
+
+def write_rows(home, *rows):
+    """Append ledger rows: (age in seconds, state) or (age, state, lab, project, job), or a raw string line."""
+    (home / "labs").mkdir(parents=True, exist_ok=True)
+    with (home / "labs" / "ledger.jsonl").open("a", encoding="utf-8", newline="\n") as f:
+        for i, r in enumerate(rows):
+            if isinstance(r, str):
+                f.write(r + "\n")
+                continue
+            age, state, lab, project, job = (*r, "codex", "project-alpha", "001")[:5] if len(r) == 2 else r
+            f.write(json.dumps({"id": f"r{i}-{age}", "lab": lab, "project": project, "job": job, "agent": "x",
+                                "at": NOW - age, "state": state}) + "\n")
+
+
+def ledger(home):
+    path = home / "labs" / "ledger.jsonl"
+    return path.read_bytes() if path.exists() else b""
+
+
+def homes():
+    """A fresh (folder, home, quota dir) under ROOT."""
+    tmp = Path(tempfile.mkdtemp(dir=ROOT))
+    (tmp / "home").mkdir()
+    (tmp / "quota").mkdir()
+    return tmp, tmp / "home", tmp / "quota"
+
+
+def scenario(setup, want, **kw):
+    """Run one setup twice: the stub headroom lets the reserve through, then the real one refuses naming `want`."""
+    for check in (STUB, REAL):
+        tmp, home, quota = homes()
+        setup(home, quota)
+        before = ledger(home)
+        labs.lab_headroom = check
+        try:
+            ids, why = reserve(home, quota, **kw)
+        finally:
+            labs.lab_headroom = REAL
+        if check is STUB:
+            assert ids and why is None, why
+            assert ledger(home).count(b"\n") == before.count(b"\n") + len(ids)
+        else:
+            assert ids == [] and want in why, why
+            assert ledger(home) == before
+
+
+def test_import_does_no_io():
+    tmp = Path(tempfile.mkdtemp(dir=ROOT))
+    saved, cwd = os.environ.pop("FACTORY_HOME", None), os.getcwd()
+    try:
+        os.chdir(tmp)
+        spec = importlib.util.spec_from_file_location("labs_fresh", BIN / "labs.py")
+        spec.loader.exec_module(importlib.util.module_from_spec(spec))
+        assert list(tmp.iterdir()) == []
+    finally:
+        os.chdir(cwd)
+        if saved is not None:
+            os.environ["FACTORY_HOME"] = saved
+    source = (BIN / "labs.py").read_text(encoding="utf-8")
+    imports = {line.split()[1] for line in source.splitlines() if line.startswith(("import ", "from "))}
+    assert imports == {"json", "os", "threading", "time", "uuid", "contextlib", "datetime", "pathlib", "proc"}
+    assert b"\r\n" not in (BIN / "labs.py").read_bytes()
+
+
+def test_state_files_and_factory_home_default():
+    tmp, home, quota = homes()
+    saved = os.environ.get("FACTORY_HOME")
+    os.environ["FACTORY_HOME"] = str(home)
+    try:
+        ids, why = labs.lab_reserve(CENTRAL, {}, "project-alpha", "codex", "001", "reviewer", quota_dir=quota)
+        labs.mark_down("codex", "x")
+    finally:
+        if saved is None:
+            del os.environ["FACTORY_HOME"]
+        else:
+            os.environ["FACTORY_HOME"] = saved
+    assert len(ids) == 1 and why is None
+    assert sorted(p.name for p in (home / "labs").iterdir()) == ["codex.down", "labs.lock", "ledger.jsonl"]
+
+
+def test_reserve_n_rows():
+    tmp, home, quota = homes()
+    ids, why = labs.lab_reserve(central=CENTRAL, project={}, project_name="project-alpha", lab="codex", job="001",
+                                agent="reviewer", n=2, home=home, quota_dir=quota, now=NOW, life=7800)
+    assert why is None and len(ids) == 2
+    rows = [json.loads(line) for line in ledger(home).decode().splitlines()]
+    assert [r["id"] for r in rows] == ids
+    for r in rows:
+        assert set(r) == {"id", "lab", "project", "job", "agent", "at", "state"}
+        assert (r["lab"], r["project"], r["job"], r["agent"], r["at"], r["state"]) == \
+            ("codex", "project-alpha", "001", "reviewer", NOW, "reserved")
+    write_rows(home, (0, "used"))  # 3 of 3 five-hour slots held: n=2 with none left refuses and writes nothing
+    labs.lab_use(ids[:1], home=home)
+    before = ledger(home)
+    ids, why = reserve(home, quota, n=2)
+    assert ids == [] and "max_stages_5h" in why and ledger(home) == before
+
+
+def test_refused_before_state():
+    tmp, home, quota = homes()
+    assert labs.lab_reserve(CENTRAL, {}, "project-alpha", "claude", "001", "x", home=home) == \
+        ([], "claude is accounted in dollars")
+    for n in (0, -1, 1.5, True, "2"):
+        ids, why = reserve(home, quota, n=n)
+        assert ids == [] and why.startswith("n:")
+    for key in ("max_stages_5h", "max_stages_7d", "max_stages_per_job"):
+        c = central()
+        del c["labs"]["codex"][key]
+        ids, why = reserve(home, quota, c=c)
+        assert ids == [] and key in why
+        ids, why = reserve(home, quota, c=central(**{key: "9"}))
+        assert ids == [] and key in why
+    ids, why = reserve(home, quota, p={"labs": {"codex": False}})
+    assert ids == [] and "codex" in why
+    assert list(home.iterdir()) == []
+
+
+def test_feature_off():
+    tmp, home, quota = homes()
+    ids, why = labs.lab_reserve({}, {}, "project-alpha", "codex", "001", "reviewer", home=home, quota_dir=quota)
+    assert ids == [] and why
+    assert not (home / "labs").exists()
+    root = BIN.parent.parent
+    for folder in (root / "factory" / "bin", root / "scripts", root / "deploy"):
+        for path in folder.rglob("*"):
+            if path.is_file() and path.name != "labs.py" and path.suffix in ("", ".py") \
+                    and "__pycache__" not in path.parts:
+                text = path.read_text(encoding="utf-8", errors="replace")
+                assert "import labs" not in text and "from labs" not in text, path
+
+
+def test_bad_lab_names_raise():
+    tmp, home, quota = homes()
+    calls = (lambda lab: labs.lab_reserve(CENTRAL, {}, "project-alpha", lab, "001", "x", home=home, quota_dir=quota),
+             lambda lab: labs.mark_down(lab, "x", home=home), lambda lab: labs.down(lab, home=home),
+             lambda lab: labs.reset(lab, home=home), lambda lab: labs.counts(lab, home=home),
+             lambda lab: REAL(CODEX, "project-alpha", lab, "001", 1, [], home=home))
+    for bad in ("../x", "Codex", "", None, "1lab"):
+        for call in calls:
+            try:
+                call(bad)
+            except ValueError:
+                continue
+            raise AssertionError(f"{bad!r} was accepted")
+    assert list(home.iterdir()) == []
+
+
+def test_refused_down():
+    scenario(lambda home, quota: labs.mark_down("codex", "auth_error", home=home), "codex.down")
+    tmp, home, quota = homes()
+    labs.mark_down("codex", "auth_error", home=home)
+    assert "auth_error" in reserve(home, quota)[1]
+
+
+def quota_file(window, used, reset_at="2099-01-01T00:00:00Z"):
+    def setup(home, quota):
+        (quota / "codex.json").write_text(json.dumps({window: {"utilization": used, "status": "allowed",
+                                                               "reset_at": reset_at}}), encoding="utf-8")
+    return setup
+
+
+def test_refused_quota():
+    scenario(quota_file("5h", 0.9), "quota_5h_pct")
+    scenario(quota_file("7d", 0.95), "quota_7d_pct")
+    scenario(quota_file("5h", 0.8), "quota_5h_pct", p={"labs": {"codex": {"quota_5h_pct": 80}}})  # project tightens
+    for setup in (quota_file("5h", 0.9, "2020-01-01T00:00:00Z"), quota_file("5h", 0.89), quota_file("7d", "1")):
+        tmp, home, quota = homes()
+        setup(home, quota)
+        assert reserve(home, quota)[1] is None
+    for text in ("not json", "[1]", ""):  # an unparsable reading is no refusal
+        tmp, home, quota = homes()
+        (quota / "codex.json").write_text(text, encoding="utf-8")
+        assert reserve(home, quota)[1] is None
+    tmp, home, quota = homes()  # QUOTA_FILE's folder is the default
+    quota_file("5h", 1.0)(home, quota)
+    saved = os.environ.get("QUOTA_FILE")
+    os.environ["QUOTA_FILE"] = str(quota / "quota.json")
+    try:
+        ids, why = labs.lab_reserve(CENTRAL, {}, "project-alpha", "codex", "001", "x", home=home, now=NOW)
+    finally:
+        if saved is None:
+            del os.environ["QUOTA_FILE"]
+        else:
+            os.environ["QUOTA_FILE"] = saved
+    assert ids == [] and "quota_5h_pct" in why
+
+
+def test_refused_stage_limits():
+    other = ("codex", "project-beta", "001")  # rows from another project count against the windows
+    scenario(lambda home, quota: write_rows(home, (60, "used"), (60, "reserved", *other), (100, "used", *other)),
+             "max_stages_5h")
+    scenario(lambda home, quota: write_rows(home, *[(6 * 3600, "used", *other)] * 10), "max_stages_7d")
+    scenario(lambda home, quota: write_rows(home, *[(6 * 3600, "used")] * 5), "max_stages_per_job",
+             c=central(max_stages_7d=100))
+    scenario(lambda home, quota: write_rows(home, (60, "used")), "max_stages_5h",
+             p={"labs": {"codex": {"max_stages_5h": 1}}})  # a project that lowers a limit is held to it
+    tmp, home, quota = homes()  # rows of other labs, other jobs and older than 7 days do not count where they don't
+    write_rows(home, (60, "used", "other-lab", "project-alpha", "001"),
+               *[(8 * 86400, "used", "codex", "project-alpha", "003")] * 9,
+               *[(6 * 3600, "used", "codex", "project-alpha", "002")] * 5,
+               *[(6 * 3600, "used", "codex", "project-beta", "001")] * 4)
+    ids, why = reserve(home, quota, c=central(max_stages_7d=10))
+    assert why is None, why
+
+
+def test_release_use_and_stale():
+    tmp, home, quota = homes()
+    c = central(max_stages_5h=1)
+    ids, why = reserve(home, quota, c=c)
+    assert why is None and "max_stages_5h" in reserve(home, quota, c=c)[1]
+    labs.lab_release(ids, home=home)
+    assert json.loads(ledger(home))["state"] == "released"
+    ids, why = reserve(home, quota, c=c)  # a released row frees its slot
+    assert why is None
+    labs.lab_use(ids, home=home)
+    assert json.loads(ledger(home).splitlines()[1])["state"] == "used"
+    labs.lab_release(ids, home=home)  # a used row stays used
+    assert json.loads(ledger(home).splitlines()[1])["state"] == "used"
+    before = ledger(home)
+    labs.lab_use(["nope"], home=home)
+    labs.lab_release([], home=home)
+    assert ledger(home) == before
+    assert sorted(p.name for p in (home / "labs").iterdir()) == ["labs.lock", "ledger.jsonl"]
+    tmp, home, quota = homes()
+    labs.lab_use(["x"], home=home)
+    assert list(home.iterdir()) == []
+    tmp, home, quota = homes()  # a stale reserved row is not counted; a used one of the same age is
+    write_rows(home, (7800, "reserved"), (7800, "used"), (7799, "reserved"))
+    assert labs.counts("codex", home=home, now=NOW) == {"5h": 2, "7d": 2}
+    assert labs.counts("codex", home=home, now=NOW, life=8000) == {"5h": 3, "7d": 3}
+    assert labs.counts("codex", home=home, now=NOW, life=60) == {"5h": 1, "7d": 1}
+    assert reserve(home, quota, c=central(max_stages_5h=3))[1] is None
+
+
+def test_down_marker():
+    tmp, home, quota = homes()
+    assert labs.down("codex", home=home) is None and labs.reset("codex", home=home) is False
+    assert not (home / "labs").exists()
+    labs.mark_down("codex", "first", home=home)
+    labs.mark_down("codex", "second", home=home)
+    mark = labs.down("codex", home=home)
+    assert mark["reason"] == "first" and mark["at"].endswith("Z")
+    assert "first" in reserve(home, quota)[1]
+    assert labs.reset("codex", home=home) is True and labs.reset("codex", home=home) is False
+    assert labs.down("codex", home=home) is None and reserve(home, quota)[1] is None
+    (home / "labs" / "codex.down").write_text("{broken", encoding="utf-8")  # a damaged marker keeps it down
+    assert labs.down("codex", home=home)["reason"] and "codex.down" in reserve(home, quota)[1]
+
+
+def test_counts():
+    tmp, home, quota = homes()
+    assert labs.counts("codex", home=home) == {"5h": 0, "7d": 0} and not (home / "labs").exists()
+    write_rows(home, (60, "used"), (60, "reserved"), (6 * 3600, "used"), (8 * 86400, "used"), (60, "released"),
+               (9000, "reserved"), (60, "used", "other-lab", "project-alpha", "001"))
+    assert labs.counts("codex", home=home, now=NOW) == {"5h": 2, "7d": 3}
+
+
+def test_garbage_line_fails_closed():
+    for bad in ("{not json", "[1, 2]", '{"at": "x", "state": "used"}', '{"at": 1, "state": "gone"}'):
+        tmp, home, quota = homes()
+        write_rows(home, bad)
+        ids, why = reserve(home, quota, c=central(max_stages_5h=1))
+        assert ids == [] and "max_stages_5h" in why
+        assert labs.counts("codex", home=home, now=NOW) == {"5h": 1, "7d": 1}
+        assert labs.counts("other-lab", home=home, now=NOW) == {"5h": 1, "7d": 1}
+        ids, why = reserve(home, quota, c=central(max_stages_5h=9, max_stages_per_job=1), job="777")
+        assert ids == [] and "max_stages_per_job" in why
+        ids, why = reserve(home, quota)
+        labs.lab_use(ids, home=home)
+        lines = ledger(home).decode().splitlines()
+        assert lines[0] == bad and json.loads(lines[1])["state"] == "used"
+    tmp, home, quota = homes()
+    (home / "labs" / "ledger.jsonl").mkdir(parents=True)  # a ledger that cannot be read refuses
+    ids, why = reserve(home, quota)
+    assert ids == [] and why and list((home / "labs" / "ledger.jsonl").iterdir()) == []
+
+
+def test_thread_race_for_last_slot():
+    tmp, home, quota = homes()
+    write_rows(home, (60, "used"), (60, "used"))
+    go, got = threading.Barrier(2), {}
+
+    def worker(project):
+        go.wait()
+        got[project] = reserve(home, quota, project=project)
+
+    threads = [threading.Thread(target=worker, args=(p,)) for p in ("project-alpha", "project-beta")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(bool(ids) for ids, why in got.values()) == [False, True], got
+    assert len(ledger(home).splitlines()) == 3
+
+
+WORKER = """
+import json, os, sys, time
+sys.path.insert(0, sys.argv[1])
+import labs
+central, home, quota, project, go = json.loads(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
+while not os.path.exists(go):
+    time.sleep(0.005)
+print(json.dumps(labs.lab_reserve(central, {}, project, "codex", "001", "reviewer", home=home, quota_dir=quota)))
+"""
+
+
+def test_process_race_for_last_slot():
+    tmp, home, quota = homes()
+    write_rows(home, (60, "used"), (60, "used"))
+    path = home / "labs" / "ledger.jsonl"  # the children read their own clock: the two rows are held now
+    path.write_text("".join(json.dumps({**json.loads(line), "at": time.time()}) + "\n"
+                            for line in path.read_text(encoding="utf-8").splitlines()), encoding="utf-8", newline="\n")
+    go = tmp / "go"
+    procs = [subprocess.Popen([sys.executable, "-c", WORKER, str(BIN), json.dumps(CENTRAL), str(home), str(quota),
+                               project, str(go)], stdout=subprocess.PIPE, text=True)
+             for project in ("project-alpha", "project-beta")]
+    time.sleep(1)
+    go.touch()
+    results = [json.loads(p.communicate(timeout=60)[0]) for p in procs]
+    assert all(p.returncode == 0 for p in procs)
+    assert sorted(bool(ids) for ids, why in results) == [False, True], results
+    assert "max_stages_5h" in [why for ids, why in results if why][0]
+    assert len(ledger(home).splitlines()) == 3
+
+
+if __name__ == "__main__":
+    try:
+        for name, test in list(globals().items()):
+            if name.startswith("test_"):
+                test()
+                print(f"ok  {name}", flush=True)
+    finally:
+        shutil.rmtree(ROOT, ignore_errors=True)
+    print("all passed")
