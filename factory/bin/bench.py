@@ -4,6 +4,7 @@ Usage (through factory/bin/factory):
   factory bench import <project> --from <owner/repo> --suite <name> [--limit N] [--clone-from <path>]
                        [--test-cmd <cmd>]
   factory bench setup <project> <suite>
+  factory bench run <project> <suite> [--tasks id,...] [--smoke] [--draft] [--resume <run-id>]
 
 Everything lives in $FACTORY_HOME/projects/<project>/bench/. Design: docs/specs/2026-12-11-replay-benchmark-design.md
 """
@@ -38,7 +39,8 @@ RESULT = re.compile(r"^(PASSED|FAILED|ERROR)\s+(\S+)", re.M)
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 USAGE = ("usage: factory bench import <project> --from <owner/repo> --suite <name> [--limit N] [--clone-from <path>] "
          "[--test-cmd <cmd>]\n"
-         "       factory bench setup <project> <suite>")
+         "       factory bench setup <project> <suite>\n"
+         "       factory bench run <project> <suite> [--tasks id,...] [--smoke] [--draft] [--resume <run-id>]")
 # What a host scoring run sees as its home: an empty temp folder, not the operator's (HOME, USERPROFILE always).
 HOME_ENV = ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA")
 TOKENS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN")
@@ -769,6 +771,22 @@ def judge(suite, task, origin, folder, row, usage, project=None):
     return row
 
 
+def spent_today(project):
+    """Today's bench spend: every usage row the factory wrote today, in any run folder (an errored, interrupted or
+    set-aside task's too) or still in the engine's jobs folder. The engine sees one task's jobs at a time."""
+    today = now()[:10]
+    files = [f for f in (bench_dir(project) / "runs").rglob("usage.jsonl") if f.parent.parent.name == "jobs"]
+    files += (home() / "work" / project / "jobs").glob("*/usage.jsonl")
+    return round(sum(r.get("cost_usd") or 0 for f in files for r in read_rows(f) if r.get("day") == today), 2)
+
+
+def daily_cap(project):
+    try:
+        return float(json.loads(config_path(project).read_text(encoding="utf-8")).get("daily_budget_usd", 100))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0.0  # fails closed: without a readable budget no task starts
+
+
 @contextlib.contextmanager
 def bench_lock(project):
     """One bench run per project at a time: each task resets the project's origin, clone and jobs folder."""
@@ -785,6 +803,69 @@ def bench_lock(project):
         yield
     finally:
         path.unlink(missing_ok=True)
+
+
+def run_suite(project, name, only=None, smoke=False, draft=False, resume=None, out=print, locked=False):
+    """Run a suite's tasks one at a time, appending a results row after each. Returns the run folder.
+    Takes the project's bench lock, unless the caller already holds it (locked=True)."""
+    if not locked:
+        with bench_lock(project):
+            return run_suite(project, name, only, smoke, draft, resume, out, locked=True)
+    require_docker()
+    meta, tasks = load_suite(project, name)
+    if not meta.get("frozen") and not draft:
+        raise BenchError(f"suite {name} is not frozen: read its tasks and set frozen, or pass --draft")
+    if resume and not NAME.fullmatch(resume):
+        raise BenchError(f"bad run id {resume!r}")
+    run_id = resume or time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + ("-smoke" if smoke else "")
+    run_dir = bench_dir(project) / "runs" / run_id
+    for n in range(2, 100):  # a new run never adopts another run's folder: one started in the same second gets -2, -3, ...
+        if resume or not run_dir.exists():
+            break
+        run_dir = run_dir.with_name(f"{run_id}-{n}")
+    run_id = run_dir.name
+    if resume and not (run_dir / "run.json").exists():
+        raise BenchError(f"no run {resume}")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    head = run_dir / "run.json"
+    if head.exists():  # a resume keeps the run's own task selection
+        info = json.loads(head.read_text(encoding="utf-8"))
+        if info["suite"] != name:
+            raise BenchError(f"run {run_id} belongs to another suite")
+        if (smoke or only) and (bool(smoke), sorted(only or [])) != (bool(info.get("smoke")), sorted(info.get("tasks") or [])):
+            raise BenchError(f"run {run_id} has another task selection; resume it without --smoke or --tasks")
+        smoke, only = bool(info.get("smoke")), info.get("tasks")
+    pick = set(meta.get("smoke") or []) if smoke else set(only or [])
+    if smoke and not pick:
+        raise BenchError(f"suite {name} has no smoke list")
+    if not head.exists():
+        head.write_text(json.dumps({"suite": name, "smoke": smoke, "tasks": sorted(only) if only else None,
+                                    "draft": not meta.get("frozen"), "engine_build": version.identity(),
+                                    "started": now()}) + "\n", encoding="utf-8")
+    done = {r["instance_id"] for r in read_rows(run_dir / "results.jsonl")}
+    ran = 0
+    for task in tasks:
+        if (pick and task["instance_id"] not in pick) or task["instance_id"] in done:
+            continue
+        # ponytail: checked between tasks, so the last task can overshoot the cap by up to one job budget
+        if spent_today(project) >= daily_cap(project):
+            out(f"bench: daily budget reached; stopping. Continue with: factory bench run {project} {name} "
+                f"--resume {run_id}{' --smoke' if smoke else ''}")
+            break
+        try:
+            row = run_task(project, meta, task, run_dir / task["instance_id"])
+        except NotStarted as e:
+            if ran:  # tasks before it ran and were paid for: the run did start, so a smoke run keeps its claim
+                raise BenchError(f"{e}; continue with: factory bench run {project} {name} --resume {run_id}") from e
+            raise  # no row: the task did not start, and --resume runs it later
+        except (BenchError, OSError) as e:
+            row = {**blank_row(task), "reason": f"setup: {e}"}
+        ran += 1
+        with (run_dir / "results.jsonl").open("a", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(row) + "\n")
+        out(f"bench: {task['instance_id']} {row['status']} {row.get('reason') or ''}".rstrip())
+    write_summary(run_dir)
+    return run_dir
 
 
 def cost_per_resolved(rows):
@@ -846,11 +927,17 @@ def main(argv):
             kept, dropped = import_suite(argv[1], o["--from"], o["--suite"], int(o.get("--limit", 20)),
                                          o.get("--clone-from"), o.get("--test-cmd"))
             print(f"kept {len(kept)}, dropped {len(dropped)}. Read {bench_dir(argv[1]) / o['--suite'] / 'tasks.jsonl'}, "
-                  "then set frozen in suite.json")
+                  "then set smoke and frozen in suite.json")
             return 0
         if argv[:1] == ["setup"] and len(argv) == 3:
             setup_project(argv[1], argv[2])
             print(f"bench project {argv[1]} is set up from suite {argv[2]}")
+            return 0
+        if argv[:1] == ["run"] and len(argv) >= 3:
+            o = options(argv[3:], {"--tasks", "--resume"}, {"--smoke", "--draft"})
+            run_dir = run_suite(argv[1], argv[2], o["--tasks"].split(",") if "--tasks" in o else None,
+                                bool(o.get("--smoke")), bool(o.get("--draft")), o.get("--resume"))
+            print(f"bench: results in {run_dir / 'results.jsonl'}")
             return 0
         raise BenchError(USAGE)
     except (BenchError, ValueError) as e:

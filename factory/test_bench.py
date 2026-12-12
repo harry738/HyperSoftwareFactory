@@ -1,4 +1,4 @@
-"""`factory bench` (RM-099): diff paths and pytest results, splitting a change, import, the offline gh, setup, resetting a project, scoring containers, the harness scrub, scoring, a task's replay, the scorecard. No network, no model calls.
+"""`factory bench` (RM-099): diff paths and pytest results, splitting a change, import, the offline gh, setup, resetting a project, scoring containers, the harness scrub, scoring, a task's replay, the scorecard, run. No network, no model calls.
 
 Run from anywhere: python factory/test_bench.py
 """
@@ -281,6 +281,27 @@ def test_setup_onboards_the_bench_project_with_the_offline_gh():
     (conf / "config.json").write_text(json.dumps({**c, "stage_timeout_minutes": 2, "retry_waits_seconds": [0]}, indent=2))
 
 
+def test_run_scores_each_task_and_resumes():
+    run_dir = bench.run_suite("bench-demo", "demo-v1")
+    rows = {r["instance_id"]: r for r in bench.read_rows(run_dir / "results.jsonl")}
+    feature, other = rows["demo-v1-2"], rows["demo-v1-1"]
+    assert feature["status"] == "resolved" and feature["outcome"] == "pr-ready", feature
+    assert feature["f2p"] == {"passed": 1, "total": 1} and feature["rounds"] >= 1 and "gate" in feature["stage_min"], feature
+    assert other["status"] == "unresolved" and other["reason"] == "hidden tests failed", other
+    brief = json.loads((run_dir / "demo-v1-2" / "brief.json").read_text())
+    assert sorted(brief) == ["instance_id", "problem_statement"], brief  # the hidden tests never reach the job
+    assert (run_dir / "demo-v1-2" / "branch.bundle").exists() and (run_dir / "demo-v1-2" / "jobs" / "events.jsonl").exists()
+    assert not (HOME / "work" / "bench-demo" / "jobs").exists()
+    # The hidden tests never reach the job: not as a file in its checkout, not as an object in the engine's clone
+    # (which job clones copy and local-mode worktrees share). demo-v1-2 ran last; its fix is SHAS["a"].
+    checkouts = [p for p in (run_dir / "demo-v1-2" / "worktrees").iterdir() if p.is_dir()]
+    assert checkouts and not any((p / "tests" / "test_feature.py").exists() for p in checkouts), checkouts
+    assert not fix_objects("a") & objects(HOME / "work" / "bench-demo" / "repo")
+    assert "| resolved | 1 |" in (run_dir / "summary.md").read_text(encoding="utf-8")
+    assert bench.run_suite("bench-demo", "demo-v1", resume=run_dir.name) == run_dir
+    assert len(bench.read_rows(run_dir / "results.jsonl")) == 2
+
+
 def objects(repo):
     """Every object id in a repo's object store, reachable or not."""
     return set(subprocess.run(["git", "cat-file", "--batch-all-objects", "--batch-check=%(objectname)"], cwd=repo,
@@ -311,6 +332,80 @@ def test_reset_leaves_no_later_history_where_the_job_can_reach_it():
     assert set(refs) <= {"HEAD", "refs/heads/main"}, refs
     assert bench.git("rev-parse", "main", cwd=clone).strip() == SHAS["base"]
     assert bench.git("rev-parse", "origin/main", cwd=clone).strip() == SHAS["base"]
+
+
+def test_a_factory_run_that_starts_no_job_is_an_error_not_a_failure():
+    real = getattr(bench, "RUN", None)
+    bench.RUN = [PY, "-c", "import sys; sys.exit(1)"]
+    try:
+        run_dir = bench.run_suite("bench-demo", "demo-v1", only=["demo-v1-2"])
+    finally:
+        bench.RUN = real
+    rows = bench.read_rows(run_dir / "results.jsonl")
+    assert [(r["status"], r["reason"]) for r in rows] == [("error", "environment: factory run exited 1")], rows
+
+
+def test_two_new_runs_in_one_second_get_their_own_folders():
+    real, bench.time.strftime = bench.time.strftime, lambda *a: "20260101T000000Z"
+    try:
+        a = bench.run_suite("bench-demo", "demo-v1", only=["demo-v1-2"])
+        b = bench.run_suite("bench-demo", "demo-v1", only=["demo-v1-1"])
+    finally:
+        bench.time.strftime = real
+    assert a != b and b.name == a.name + "-2", (a, b)
+    assert json.loads((b / "run.json").read_text())["tasks"] == ["demo-v1-1"]
+
+
+def test_bench_run_refuses_while_a_factory_run_holds_the_project():
+    sys.path.insert(0, str(BIN))
+    import proc
+    folder = HOME / "work" / "bench-demo"
+    calls = []
+    real = getattr(bench, "RUN", None)
+    bench.RUN = [PY, "-c", "open(%r, 'w').write('ran')" % str(TMP / "ran-under-lock")]
+    with (folder / "run.lock").open("w") as held:
+        assert proc.try_lock(held)
+        try:
+            bench.run_suite("bench-demo", "demo-v1", only=["demo-v1-2"], out=calls.append)
+        except bench.BenchBusy as e:
+            assert "in progress" in str(e), e
+        else:
+            raise AssertionError("bench reset the project under a factory run")
+        finally:
+            bench.RUN = real
+    assert not (TMP / "ran-under-lock").exists()
+    assert (folder / "repo").exists()
+
+
+def test_run_stops_at_the_daily_cap_and_refuses_an_unfrozen_suite():
+    path = bench.config_path("bench-demo")
+    c = json.loads(path.read_text())
+    path.write_text(json.dumps({**c, "daily_budget_usd": 0}))
+    lines = []
+    try:
+        run_dir = bench.run_suite("bench-demo", "demo-v1", smoke=True, out=lines.append)
+        assert bench.read_rows(run_dir / "results.jsonl") == [] and "daily budget reached" in lines[0], lines
+    finally:
+        path.write_text(json.dumps(c))
+    for bad in ("{not json", json.dumps({**c, "daily_budget_usd": "x"}), json.dumps([1])):
+        path.write_text(bad)  # an unreadable budget fails closed: no task starts
+        lines = []
+        try:
+            run_dir = bench.run_suite("bench-demo", "demo-v1", smoke=True, out=lines.append)
+            assert bench.read_rows(run_dir / "results.jsonl") == [] and "daily budget reached" in lines[0], (bad, lines)
+        finally:
+            path.write_text(json.dumps(c))
+    suite_file = bench.bench_dir("bench-demo") / "demo-v1" / "suite.json"
+    suite = json.loads(suite_file.read_text())
+    suite_file.write_text(json.dumps({**suite, "frozen": False}))
+    try:
+        bench.run_suite("bench-demo", "demo-v1")
+    except bench.BenchError as e:
+        assert "not frozen" in str(e), e
+    else:
+        raise AssertionError("an unfrozen suite ran without --draft")
+    finally:
+        suite_file.write_text(json.dumps(suite))
 
 
 # A runner that stops on a missing path, as pytest does, and fails a test when a secret reaches it.
@@ -379,6 +474,67 @@ def test_judge_maps_each_ending_to_error_or_unresolved():
     slow = {"test_cmd": f"{shlex.quote(PY)} -c 'import time; time.sleep(5)'", "test_timeout_seconds": 1}
     (TMP / "slow-co").mkdir()
     assert bench.run_tests(TMP / "slow-co", slow, []) == {}  # a timeout is the environment's, not the agent's
+
+
+def test_resumed_smoke_run_keeps_its_selection_and_a_failed_score_keeps_its_cost():
+    path = bench.config_path("bench-demo")
+    c = json.loads(path.read_text())
+    path.write_text(json.dumps({**c, "daily_budget_usd": 0}))
+    lines = []
+    try:
+        run_dir = bench.run_suite("bench-demo", "demo-v1", smoke=True, out=lines.append)
+    finally:
+        path.write_text(json.dumps(c))
+    assert f"--resume {run_dir.name} --smoke" in lines[0], lines
+    try:
+        bench.run_suite("bench-demo", "demo-v1", only=["demo-v1-1"], resume=run_dir.name)
+    except bench.BenchError as e:
+        assert "selection" in str(e), e
+    else:
+        raise AssertionError("a resume widened the run's task selection")
+    before, real = bench.spent_today("bench-demo"), bench.score
+
+    def broken(*_):
+        raise bench.BenchError("checkout failed")
+    bench.score = broken
+    try:
+        bench.run_suite("bench-demo", "demo-v1", resume=run_dir.name)
+    finally:
+        bench.score = real
+    rows = bench.read_rows(run_dir / "results.jsonl")
+    assert [r["instance_id"] for r in rows] == ["demo-v1-2"], rows  # the smoke list only
+    row = rows[0]
+    assert row["status"] == "error" and row["reason"] == "setup: checkout failed", row
+    assert row["outcome"] == "pr-ready" and row["cost_usd"] > 0 and row["models"], row
+    assert round(bench.spent_today("bench-demo") - before, 2) == row["cost_usd"], (before, row)
+    assert (run_dir / "demo-v1-2" / "branch.bundle").exists()
+
+
+def test_resume_after_an_interrupt_starts_the_task_fresh_and_keeps_the_leftovers():
+    root = bench.bench_dir("bench-demo")
+    run_dir = root / "runs" / "interrupted"
+    folder = run_dir / "demo-v1-2"
+    (folder / "jobs").mkdir(parents=True)
+    (folder / "jobs" / "events.jsonl").write_text("")
+    (folder / "gh.json").write_text(json.dumps({"issues": [], "prs": [{"number": 100, "head": "factory/001-old"}]}))
+    (run_dir / "run.json").write_text(json.dumps({"suite": "demo-v1", "smoke": False, "tasks": ["demo-v1-2"],
+                                                  "draft": False, "engine_build": "x", "started": bench.now()}))
+    origin = root / "origin.git"
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.test",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.test"}
+    old = subprocess.run(["git", "commit-tree", "main^{tree}", "-p", "main", "-m", "old attempt"], cwd=origin,
+                         env=env, check=True, capture_output=True, text=True).stdout.strip()
+    bench.git("update-ref", "refs/heads/factory/001-old", old, cwd=origin)
+    stale = HOME / "work" / "bench-demo" / "worktrees" / "001-add-feature-txt"
+    stale.mkdir(parents=True)
+    (stale / "old.txt").write_text("old attempt\n")
+    bench.run_suite("bench-demo", "demo-v1", resume="interrupted")
+    rows = bench.read_rows(run_dir / "results.jsonl")
+    assert [(r["instance_id"], r["status"]) for r in rows] == [("demo-v1-2", "resolved")], rows
+    assert json.loads((folder / "attempt-1" / "gh.json").read_text())["prs"][0]["head"] == "factory/001-old"
+    assert (folder / "attempt-1" / "jobs" / "events.jsonl").exists()
+    assert (folder / "stale" / "worktrees" / "001-add-feature-txt" / "old.txt").exists()
+    assert "refs/heads/factory/001-old" in bench.git("bundle", "list-heads", str(folder / "stale" / "origin.bundle"))
 
 
 def row(i, status, wall=10.0, cost=2.0, outcome_="pr-ready"):
@@ -542,6 +698,54 @@ def test_harness_is_never_written_through_a_link_on_the_branch():
     assert [(outside / f).read_text() for f in ("conftest.py", "host.ini")] == ["host\n", "host\n"]
 
 
+def test_trusted_cache_does_not_carry_from_one_task_to_the_next():
+    log = TMP / "trusted-seen.log"
+    (TMP / "trusted_run.py").write_text(f"""
+import os, sys
+from pathlib import Path
+caches = Path(os.environ["FACTORY_HOME"]) / "work" / os.environ["FACTORY_PROJECT"] / "caches"
+seen = (caches / "trusted" / "pkg.txt").exists() or (caches / "trusted-commit").exists()
+with open({str(log)!r}, "a") as f:
+    f.write("present\\n" if seen else "absent\\n")
+(caches / "trusted").mkdir(parents=True, exist_ok=True)
+(caches / "trusted" / "pkg.txt").write_text("from this task's base")
+(caches / "trusted-commit").write_text("this task's base")
+sys.exit(1)
+""")
+    real = bench.RUN
+    bench.RUN = [PY, (TMP / "trusted_run.py").as_posix()]
+    try:
+        bench.run_suite("bench-demo", "demo-v1", only=["demo-v1-1", "demo-v1-2"])
+    finally:
+        bench.RUN = real
+    assert log.read_text().split() == ["absent", "absent"], log.read_text()
+
+
+def test_run_refuses_unless_jobs_run_in_containers():
+    central = HOME / "config.json"
+    saved = central.read_text() if central.exists() else None
+    os.environ.pop("BENCH_ALLOW_LOCAL")
+    runs = bench.bench_dir("bench-demo") / "runs"
+    before = sorted(p.name for p in runs.iterdir())
+    try:
+        for text in (None, json.dumps({"runner": "local"}), "{not json"):
+            central.unlink(missing_ok=True) if text is None else central.write_text(text)
+            for call in (lambda: bench.run_suite("bench-demo", "demo-v1", only=["demo-v1-2"]),
+                         lambda: bench.run_task("bench-demo", {}, {"instance_id": "x"}, runs / "nope" / "x")):
+                try:
+                    call()
+                except bench.NotStarted as e:
+                    assert "runner" in str(e), e
+                else:
+                    raise AssertionError(f"a bench task ran with central config {text!r}")
+        assert sorted(p.name for p in runs.iterdir()) == before  # no run folder, no row
+        central.write_text(json.dumps({"runner": "docker"}))
+        bench.require_docker()
+    finally:
+        os.environ["BENCH_ALLOW_LOCAL"] = "1"
+        central.unlink(missing_ok=True) if saved is None else central.write_text(saved)
+
+
 def test_reset_heals_a_missing_or_broken_origin_and_clone():
     tasks = {t["instance_id"]: t for t in bench.load_suite("bench-demo", "demo-v1")[1]}
     origin, clone = bench.bench_dir("bench-demo") / "origin.git", HOME / "work" / "bench-demo" / "repo"
@@ -699,6 +903,19 @@ def test_docker_scoring_must_pass_the_fix_itself_first():
         bench.score = real
 
 
+def test_a_docker_mode_run_calibrates_then_scores_through_the_launcher():
+    seen = []
+    real = bench.score, bench.calibrate, bench.local_runner, bench.require_docker
+    bench.score = lambda suite, task, repo, rev, folder, project=None: seen.append((rev.startswith("origin/"), project)) or {}
+    bench.calibrate = lambda suite, task, folder, project: seen.append(("calibrated", project))
+    bench.local_runner, bench.require_docker = (lambda: False), (lambda: None)
+    try:
+        run_dir = bench.run_suite("bench-demo", "demo-v1", only=["demo-v1-2"], draft=True)
+    finally:
+        bench.score, bench.calibrate, bench.local_runner, bench.require_docker = real
+    assert seen == [("calibrated", "bench-demo"), (True, "bench-demo")], (seen, bench.read_rows(run_dir / "results.jsonl"))
+
+
 def test_scoring_drops_bytecode_and_refuses_a_folder_at_a_harness_path():
     repo, base, fix = change_repo("pyc", {"a.txt": b"a\n", "pytest.ini": b"[pytest]\n"},
                                   {"a.txt": b"b\n", "tests/test_new.py": b"x\n"})
@@ -733,6 +950,29 @@ def test_default_command_runs_the_real_pytest_not_one_on_the_branch():
         assert bench.run_tests(co, {"test_cmd": cmd}, []) == {"real::t": "PASSED"}
     finally:
         del os.environ["PYTHONPATH"]
+
+
+def test_a_run_stopped_after_paid_tasks_is_not_unstarted():
+    calls = []
+
+    def fake(project, meta, task, folder):
+        calls.append(task["instance_id"])
+        if len(calls) > 1:
+            raise bench.BenchBusy("factory run in progress")
+        return {**bench.blank_row(task), "status": "unresolved"}
+    real = bench.run_task
+    bench.run_task = fake
+    try:
+        bench.run_suite("bench-demo", "demo-v1", out=lambda _: None)
+    except bench.NotStarted:
+        raise AssertionError("a paid-for run was read as not started, so smoke would unclaim and pay again")
+    except bench.BenchError as e:
+        assert "--resume" in str(e), e
+    else:
+        raise AssertionError("the busy task was skipped silently")
+    finally:
+        bench.run_task = real
+    assert len(calls) == 2, calls
 
 
 if __name__ == "__main__":
