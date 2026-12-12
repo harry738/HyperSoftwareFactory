@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from testgit import run_git  # noqa: E402
 
 BIN = Path(__file__).resolve().parent / "bin"
 FAKE_GH = r'''
@@ -59,8 +60,8 @@ def setup(tmp):
     conf, work, origin = tmp / "home" / "projects" / "demo", tmp / "home" / "work" / "demo", tmp / "origin.git"
     conf.mkdir(parents=True)
     shutil.copy(BIN.parent / "config.json", conf / "config.json")
-    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
-    subprocess.run(["git", "clone", "-q", str(origin), str(work / "repo")], check=True, stdout=subprocess.PIPE)
+    run_git(["git", "init", "-q", "--bare", "-b", "main", str(origin)])
+    run_git(["git", "clone", "-q", str(origin), str(work / "repo")])
     for name in ("a.txt", "b.txt"):
         (work / "repo" / name).write_text(name)
         git(work / "repo", "-c", "user.name=t", "-c", "user.email=t@example.test", "add", name)

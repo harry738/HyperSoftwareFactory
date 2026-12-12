@@ -14,6 +14,7 @@ import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
+from testgit import run_git  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "factory" / "bin"
@@ -57,8 +58,8 @@ def setup(tmp, extra):
     """origin with main; the job's branch with one reviewed commit, then `extra` (None, or (path, text)) on top; main
     then moves on with an unrelated commit, so every merge below is a base merge."""
     origin, wt = tmp / "origin.git", tmp / "wt"
-    REAL_RUN(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
-    REAL_RUN(["git", "clone", "-q", str(origin), str(wt)], check=True, stdout=subprocess.PIPE)
+    run_git(["git", "init", "-q", "--bare", "-b", "main", str(origin)])
+    run_git(["git", "clone", "-q", str(origin), str(wt)])
     for k, v in (("user.name", "t"), ("user.email", "t@example.invalid"), ("commit.gpgsign", "false")):
         sh(wt, "config", k, v)
     sh(wt, "checkout", "-qb", "main")
@@ -69,7 +70,7 @@ def setup(tmp, extra):
     if extra:
         commit(wt, extra[0], extra[1], "after the reviews")
     other = tmp / "other"
-    REAL_RUN(["git", "clone", "-q", str(origin), str(other)], check=True, stdout=subprocess.PIPE)
+    run_git(["git", "clone", "-q", str(origin), str(other)])
     for k, v in (("user.name", "t"), ("user.email", "t@example.invalid"), ("commit.gpgsign", "false")):
         sh(other, "config", k, v)
     commit(other, "base.py", "y = 1\n", "main moves on")

@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from testgit import run_git  # noqa: E402
 
 BIN = Path(__file__).resolve().parent / "bin"
 TMP = Path(tempfile.mkdtemp(prefix="mutation-docker-"))
@@ -58,8 +59,8 @@ def set_up():
     CONF.mkdir(parents=True)
     (WORK / "jobs" / JOB / "round-1").mkdir(parents=True)
     (HOME / "config.json").write_text(json.dumps({"runner": "docker"}))
-    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-    subprocess.run(["git", "clone", "-q", str(bare), str(repo)], check=True, stdout=subprocess.PIPE)
+    run_git(["git", "init", "-q", "--bare", "-b", "main", str(bare)])
+    run_git(["git", "clone", "-q", str(bare), str(repo)])
     (repo / "app.txt").write_bytes(b"a\nb\nc\n")
     git(repo, "add", ".")
     git(repo, "commit", "-q", "-m", "init")

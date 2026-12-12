@@ -21,6 +21,7 @@ from pathlib import Path
 BIN = Path(__file__).resolve().parent / "bin"
 sys.path.insert(0, str(BIN))
 import proc  # noqa: E402
+from testgit import run_git  # noqa: E402
 
 FACTORY = BIN / "factory"
 TMP = Path(tempfile.mkdtemp(prefix="factory-test-drive-test-"))
@@ -198,15 +199,15 @@ def test_ignores_git_repository_overrides():
     other.mkdir()
     git = ["git", "-c", "user.email=t@example.test", "-c", "user.name=t", "-c", "commit.gpgsign=false",
            "-c", f"core.hooksPath={os.devnull}"]
-    subprocess.run([*git, "init", "-q", "-b", "main"], cwd=other, env=CLEAN_ENV, check=True, stdout=subprocess.PIPE, text=True)
+    run_git([*git, "init", "-q", "-b", "main"], cwd=other, env=CLEAN_ENV)
     (other / "readme.txt").write_text("untouched\n")
-    subprocess.run([*git, "add", "-A"], cwd=other, env=CLEAN_ENV, check=True, stdout=subprocess.PIPE, text=True)
-    subprocess.run([*git, "commit", "-q", "-m", "init"], cwd=other, env=CLEAN_ENV, check=True, stdout=subprocess.PIPE, text=True)
+    run_git([*git, "add", "-A"], cwd=other, env=CLEAN_ENV)
+    run_git([*git, "commit", "-q", "-m", "init"], cwd=other, env=CLEAN_ENV)
     before = snapshot(other)
     res = drive(GIT_INDEX_FILE=str(other / ".git" / "index"), GIT_DIR=str(other / ".git"), GIT_WORK_TREE=str(other))
     assert res.returncode == 0 and "test-drive: done." in res.stdout, res.stdout + res.stderr
     assert snapshot(other) == before, "test-drive modified an external git repository via GIT_* overrides"
-    status = subprocess.run(["git", "-C", str(other), "status", "--porcelain"], env=CLEAN_ENV, check=True, stdout=subprocess.PIPE, text=True)
+    status = run_git(["git", "-C", str(other), "status", "--porcelain"], env=CLEAN_ENV)
     assert status.stdout == "", status.stdout
 
 

@@ -14,6 +14,7 @@ from pathlib import Path
 BIN = Path(__file__).resolve().parent / "bin"
 sys.path.insert(0, str(BIN))
 import archive
+from testgit import run_git  # noqa: E402
 
 
 def git(cwd, *args):
@@ -27,8 +28,8 @@ def git(cwd, *args):
 
 def init_repo(tmp):
     bare, repo = tmp / "origin.git", tmp / "repo"
-    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-    subprocess.run(["git", "clone", "-q", str(bare), str(repo)], check=True, stdout=subprocess.PIPE)
+    run_git(["git", "init", "-q", "--bare", "-b", "main", str(bare)])
+    run_git(["git", "clone", "-q", str(bare), str(repo)])
     (repo / "README.md").write_text("init\n", encoding="utf-8")
     git(repo, "add", "README.md")
     git(repo, "commit", "-q", "-m", "init")
@@ -84,7 +85,7 @@ def test_unmerged_commits_and_dirty_changes_archive_and_restore():
         git(repo, "worktree", "remove", "--force", str(wt))
         git(repo, "branch", "-D", "job-lost")
         restored = tmp / "restored"
-        subprocess.run(["git", "clone", "-q", str(out / "bundle.bundle"), str(restored)], check=True, stdout=subprocess.PIPE)
+        run_git(["git", "clone", "-q", str(out / "bundle.bundle"), str(restored)])
         assert git(restored, "rev-parse", "HEAD").stdout.strip() == head_sha
         git(restored, "apply", str(out / "changes.patch"))
         assert "dirty edit" in (restored / "feature.txt").read_text(encoding="utf-8")

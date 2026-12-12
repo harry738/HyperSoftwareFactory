@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from testgit import run_git  # noqa: E402
 
 BIN = Path(__file__).resolve().parent / "bin"
 
@@ -30,8 +31,8 @@ def setup_repo(tmp):
     repo = home / "work" / "demo" / "repo"
     conf.mkdir(parents=True)
     (jobs / "round-1").mkdir(parents=True)
-    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-    subprocess.run(["git", "clone", "-q", str(bare), str(clone)], check=True, stdout=subprocess.PIPE)
+    run_git(["git", "init", "-q", "--bare", "-b", "main", str(bare)])
+    run_git(["git", "clone", "-q", str(bare), str(clone)])
     (clone / "README.md").write_text("hello\n", encoding="utf-8")
     git(clone, "add", "README.md")
     git(clone, "commit", "-q", "-m", "init")
@@ -41,7 +42,7 @@ def setup_repo(tmp):
     git(clone, "add", "app.txt")
     git(clone, "commit", "-q", "-m", "change")
     commit = git(clone, "rev-parse", "HEAD").stdout.strip()
-    subprocess.run(["git", "clone", "-q", str(bare), str(repo)], check=True, stdout=subprocess.PIPE)
+    run_git(["git", "clone", "-q", str(bare), str(repo)])
     (conf / "config.json").write_text(json.dumps({
         "base_branch": "main",
         "protected_paths": ["AGENTS.md"],

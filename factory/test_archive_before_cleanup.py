@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "factory" / "bin"
 sys.path.insert(0, str(BIN))
 import cleanup  # noqa: E402
+from testgit import run_git  # noqa: E402
 
 TMP = Path(tempfile.mkdtemp(prefix="factory-archive-first-"))
 HOME = TMP / "home"  # override any real home: the tests must not read or write it
@@ -47,8 +48,8 @@ def git(cwd, *args, check=True):
 
 
 BARE = TMP / "origin.git"
-subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(BARE)], check=True)
-subprocess.run(["git", "clone", "-q", str(BARE), str(REPO)], check=True, stdout=subprocess.PIPE)
+run_git(["git", "init", "-q", "--bare", "-b", "main", str(BARE)])
+run_git(["git", "clone", "-q", str(BARE), str(REPO)])
 (REPO / "README.md").write_text("init\n")
 git(REPO, "add", "README.md")
 git(REPO, "commit", "-q", "-m", "init")
@@ -242,7 +243,7 @@ def test_a_delete_cut_short_is_finished_by_the_next_sweep():
 
 def test_an_empty_git_dir_inside_an_outer_repo_is_refused_and_kept():
     outer = TMP / "outer"
-    subprocess.run(["git", "init", "-q", str(outer)], check=True)
+    run_git(["git", "init", "-q", str(outer)])
     (outer / ".gitignore").write_text("worktrees/\n")
     git(outer, "add", ".gitignore")
     git(outer, "commit", "-q", "-m", "outer")
@@ -272,7 +273,7 @@ def test_docker_archive_refuses_when_the_engine_branch_holds_commits_the_clone_d
     git(wt, "add", "built.txt")
     git(wt, "commit", "-q", "-m", "imported")  # the engine's refs/heads/factory/014-docker-dropped
     scratch = TMP / "clone-014"  # the clone after `git reset --hard origin/main`
-    subprocess.run(["git", "clone", "-q", "-b", "main", str(BARE), str(scratch)], check=True, stdout=subprocess.PIPE)
+    run_git(["git", "clone", "-q", "-b", "main", str(BARE), str(scratch)])
     git(scratch, "branch", rec["branch"], "main")
     run_dir = TMP / "run-014"
 

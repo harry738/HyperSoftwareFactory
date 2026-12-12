@@ -20,6 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "factory" / "bin"))
 import proc  # noqa: E402
+from testgit import run_git  # noqa: E402
 
 PASSING = "print('ok')\n"
 # Leaves a marker and fails, so running it shows both in the marker and the exit code.
@@ -53,8 +54,7 @@ def checks(tmp, **env):
 
 
 def git(tmp, *args):
-    subprocess.run(["git", "-c", "user.email=t@example.test", "-c", "user.name=t", *args], cwd=tmp, check=True,
-                   capture_output=True)
+    run_git(["git", "-c", "user.email=t@example.test", "-c", "user.name=t", *args], cwd=tmp)
 
 
 def test_clean_tree_passes_without_running_test_run():

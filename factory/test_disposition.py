@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "factory" / "bin"
 sys.path.insert(0, str(ROOT / "factory"))
 from test_contracts import contract, problems  # noqa: E402
+from testgit import run_git  # noqa: E402
 
 TMP = Path(tempfile.mkdtemp(prefix="factory-disposition-"))
 HOME = TMP / "home"  # override any real home: the tests must not read or write it
@@ -50,8 +51,8 @@ def git(cwd, *args, check=True):
 
 
 BARE = TMP / "origin.git"
-subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(BARE)], check=True)
-subprocess.run(["git", "clone", "-q", str(BARE), str(REPO)], check=True, stdout=subprocess.PIPE)
+run_git(["git", "init", "-q", "--bare", "-b", "main", str(BARE)])
+run_git(["git", "clone", "-q", str(BARE), str(REPO)])
 (REPO / "README.md").write_text("init\n")
 git(REPO, "add", "README.md")
 git(REPO, "commit", "-q", "-m", "init")

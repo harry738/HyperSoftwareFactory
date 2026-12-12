@@ -82,8 +82,8 @@ def setup_home():
     (conf / "config.json").write_text(json.dumps(CONFIG))
     (conf / "checks.sh").write_text("echo checks\n")
     (conf / "setup.sh").write_text("echo setup\n")
-    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-    subprocess.run(["git", "clone", "-q", str(bare), str(repo)], check=True, stdout=subprocess.PIPE)
+    run_git(["git", "init", "-q", "--bare", "-b", "main", str(bare)])
+    run_git(["git", "clone", "-q", str(bare), str(repo)])
     (repo / "README.md").write_text("hello\n")
     git(repo, "add", "README.md")
     git(repo, "commit", "-q", "-m", "init")
@@ -101,6 +101,7 @@ os.environ.update(FACTORY_HOME=str(HOME), FACTORY_PROJECT=PROJECT, FACTORY_LAUNC
                   FACTORY_DOCKER=f"{Path(sys.executable).as_posix()} {FAKE_DOCKER.as_posix()}",
                   FAKE_DOCKER_RECORD=str(RECORD), FAKE_DOCKER_PIDS=str(PIDS), PYTHONIOENCODING="utf-8")
 import proc  # noqa: E402  (BIN is on the path)
+from testgit import run_git  # noqa: E402
 
 
 def calls():

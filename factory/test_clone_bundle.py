@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 import test_run as t
+from testgit import run_git  # noqa: E402
 
 BIN = t.BIN
 WORK = t.HOME / "work" / "demo"
@@ -170,8 +171,7 @@ def origin_ref(name):
 
 def bundled(j, stage="bundle"):
     """The commit the job's last bundle step wrote, read from the bundle file."""
-    res = subprocess.run(["git", "bundle", "list-heads", str(WORK / "runs" / j["id"] / stage / "out" / "job.bundle")],
-                         cwd=REPO, stdout=subprocess.PIPE, text=True, check=True)
+    res = run_git(["git", "bundle", "list-heads", str(WORK / "runs" / j["id"] / stage / "out" / "job.bundle")], cwd=REPO)
     return res.stdout.split()[0]
 
 
@@ -278,8 +278,8 @@ def test_a_conflict_with_the_base_sends_the_base_to_the_clone_for_the_builder():
     assert res.returncode == 0 and "merge-main round" in res.stdout, res.stdout + res.stderr
     j = t.job(1)
     assert j["round"] == 2 and j["stage"] == "needs-human", j
-    sent = subprocess.run(["git", "bundle", "list-heads", str(WORK / "runs" / j["id"] / "sync" / "in" / "sync.bundle")],
-                          cwd=REPO, stdout=subprocess.PIPE, text=True, check=True).stdout.split()
+    sent = run_git(["git", "bundle", "list-heads", str(WORK / "runs" / j["id"] / "sync" / "in" / "sync.bundle")],
+                   cwd=REPO).stdout.split()
     assert sent == [ref("origin/main"), "refs/remotes/origin/main"], sent
     assert ref(j["branch"]) == origin_ref(j["branch"]) == bundled(j), "round 2's commit came in and was pushed"
 
@@ -381,8 +381,7 @@ def test_an_unattended_merge_merges_in_the_clone_and_pushes_from_the_engine_clon
     assert f"- Clean checkout of commit {merged}" in said, said
     assert f"/runs/{j['id']}/gate/work: " in log and "moved-base-" in log and "feature.txt" in log, log
     assert not gate_leftovers(j), gate_leftovers(j)
-    parents = subprocess.run(["git", "rev-list", "--parents", "-n", "1", merged], cwd=REPO, stdout=subprocess.PIPE,
-                             text=True, check=True).stdout.split()
+    parents = run_git(["git", "rev-list", "--parents", "-n", "1", merged], cwd=REPO).stdout.split()
     assert bundled(j) == merged and len(parents) == 3, (merged, parents)
     assert ref("origin/main") in parents[1:], parents
 
@@ -427,17 +426,15 @@ def test_removing_a_clone_never_changes_what_a_link_in_it_points_at():
 def test_failed_clone_at_create_leaves_no_record_and_allows_retry():
     """A failed git fetch/clone in docker-mode cmd_create leaves no job record, so a retry creates both."""
     t.label(66)
-    origin_url = subprocess.run(["git", "remote", "get-url", "origin"], cwd=REPO,
-                                stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
+    origin_url = run_git(["git", "remote", "get-url", "origin"], cwd=REPO).stdout.strip()
     try:
-        subprocess.run(["git", "remote", "set-url", "origin", (t.TMP / "missing-origin.git").as_posix()],
-                       cwd=REPO, check=True)
+        run_git(["git", "remote", "set-url", "origin", (t.TMP / "missing-origin.git").as_posix()], cwd=REPO)
         failed = subprocess.run([sys.executable, str(BIN / "job"), "create", "66"],
                                 env=t.env(FACTORY_PROJECT="demo"), capture_output=True, text=True)
         assert failed.returncode != 0, failed.stdout + failed.stderr
         assert not any(json.loads(p.read_text())["issue"] == 66 for p in t.JOBS.glob("*/job.json")), "left a job record"
     finally:
-        subprocess.run(["git", "remote", "set-url", "origin", origin_url], cwd=REPO, check=True)
+        run_git(["git", "remote", "set-url", "origin", origin_url], cwd=REPO)
     retried = subprocess.run([sys.executable, str(BIN / "job"), "create", "66"],
                              env=t.env(FACTORY_PROJECT="demo"), capture_output=True, text=True)
     assert retried.returncode == 0, retried.stdout + retried.stderr
@@ -457,9 +454,8 @@ def test_docker_retry_approval_binds_to_the_job_clones_current_head():
     c_env = {**t.env(), "FAKE_CONTAINER": "1"}  # runs as the job container, not control
 
     def cgit(*args):
-        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.test",
-                               "-c", "commit.gpgsign=false", *args],
-                              cwd=clone, env=c_env, stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
+        return run_git(["git", "-c", "user.name=t", "-c", "user.email=t@example.test",
+                        "-c", "commit.gpgsign=false", *args], cwd=clone, env=c_env).stdout.strip()
 
     # Make an unimported commit in the job clone AND leave an uncommitted file (common when a builder times out).
     (clone / "wip.txt").write_text("draft\n")
