@@ -18,6 +18,13 @@ import cleanup  # noqa: E402
 import proc  # noqa: E402
 
 TMP = Path(tempfile.mkdtemp(prefix="factory-cleanup-test-"))
+
+
+def git_in(cwd, *args):
+    """git in cwd; a failed call fails with git's stderr."""
+    res = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    assert res.returncode == 0, f"git {args} failed: {res.stderr}"
+    return res.stdout
 os.environ["FACTORY_HOME"] = str(TMP / "home")  # no config.json there: proc.runner() says local
 
 
@@ -45,7 +52,7 @@ def copy(path):
     path.mkdir(parents=True)
     (path / "src").mkdir()
     (path / "src" / "a.txt").write_text("x")
-    git = lambda *a: subprocess.run(["git", "-C", str(path), *a], capture_output=True, check=True)
+    git = lambda *a: git_in(path, *a)
     git("init", "-q")
     git("add", "-A")
     git("-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", "x")
@@ -149,7 +156,7 @@ def test_a_failed_delete_is_logged_and_never_raises():
 def test_local_mode_also_drops_git_s_worktree_and_the_branch():
     jobs, area = area_for("local")
     repo = TMP / "local" / "repo"
-    git = lambda *a: subprocess.run(["git", *a], cwd=repo, capture_output=True, text=True, check=True).stdout
+    git = lambda *a: git_in(repo, *a)
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     git("-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "x")
     wt = area / "010-local"
@@ -162,7 +169,7 @@ def test_local_mode_also_drops_git_s_worktree_and_the_branch():
 
 def _init_repo_with_worktree(name, area, job_id):
     repo = TMP / name / "repo"
-    git = lambda *a: subprocess.run(["git", *a], cwd=repo, capture_output=True, text=True, check=True).stdout
+    git = lambda *a: git_in(repo, *a)
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     git("-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "x")
     wt = area / job_id

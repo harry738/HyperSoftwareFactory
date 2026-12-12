@@ -193,6 +193,19 @@ def test_the_gate_writes_the_holdouts_header_line_after_checks_sha256():
     assert "HOLDOUTS" not in gate("gate-off", None, "exit 1\n"), "holdouts off: no line"
 
 
+def test_write_evidence_copies_the_ci_override_into_the_gate_entry():  # #472
+    record = {"commit": "{sha}", "files": ["tests/test_b.py"], "runs": ["111"], "checks": ["test (ubuntu-latest)"]}
+    checks = "GATE: PASS
+COMMIT: {sha}
+LOCAL_FAIL_OVERRIDDEN_BY_CI: " + json.dumps(record) + "
+
+"
+    home, b, sha = write_evidence("ci-override", {}, checks)
+    gate = next(e for e in b["entries"] if e["kind"] == "gate")
+    assert gate["local_fail_overridden_by_ci"] == {**record, "commit": sha}, gate
+    assert evidence.verify(home, b) is None
+
+
 if __name__ == "__main__":
     if not shutil.which("ssh-keygen"):
         print("skip: ssh-keygen is not installed; test_evidence_proofs needs it")
