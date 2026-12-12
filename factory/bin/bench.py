@@ -48,7 +48,7 @@ HOME_ENV = ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA")
 TOKENS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN")
 # What a job leaves under work/<project>/ besides jobs/: docker mode's clones and the stage folders, by job id.
 JOB_STATE = ("worktrees", "runs", "sessions", "holdout-sessions", "caches/jobs", "caches/gate")
-# The engine's run script, which bench starts itself while it holds the project's run lock; tests point it elsewhere.
+# The engine's run script, which bench starts itself while it holds the project's run lock; a test can point it elsewhere.
 RUN = [sys.executable, str(BIN / "run")]
 # Files the code under test can use to change how the tests run or report. Scoring puts back the fix's own copies.
 HARNESS = ("conftest.py", "pytest.ini", "pytest.toml", ".pytest.toml", ".pytest.ini", "tox.ini", "setup.cfg",
@@ -144,7 +144,7 @@ def is_harness(path):
 
 
 def patch_entries(patch):
-    """[(path, deleted)] for a diff from split_change. Without renames both sides of `diff --git a/X b/X` are the
+    """[(path, deleted)] for a git diff made without rename detection. Without renames both sides of `diff --git a/X b/X` are the
     same path, so X is the first half; that holds for paths with spaces too."""
     # ponytail: a path git still quotes (tab, newline, double quote) is not read; such test files are rare.
     out = []
@@ -160,7 +160,7 @@ def patch_entries(patch):
 
 
 def patch_files(patch):
-    """The paths a diff from split_change writes or deletes."""
+    """The paths a git diff made without rename detection writes or deletes."""
     return [path for path, _ in patch_entries(patch)]
 
 
@@ -209,7 +209,7 @@ def run_tests(checkout, suite, files, project=None):
 @contextlib.contextmanager
 def as_project(project):
     """FACTORY_HOME and FACTORY_PROJECT set for proc, which reads them from the environment (`factory` sets
-    FACTORY_HOME only for its children); put back after, so a smoke run's loop keeps its own."""
+    FACTORY_HOME only for its children); put back after, so the calling process keeps its own."""
     was = {k: os.environ.get(k) for k in ("FACTORY_HOME", "FACTORY_PROJECT")}
     os.environ.update(FACTORY_HOME=str(home()), FACTORY_PROJECT=project)
     try:

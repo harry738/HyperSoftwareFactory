@@ -176,6 +176,8 @@ Each slice is one PR to `main`, about 150 lines with its test. All touch `factor
 | 4 | `summary.md` and `compare` | 3 |
 | 5 | Smoke after an engine change in `factory loop` | 4 |
 
+The slices were built and reviewed together, then landed as a stack of fifteen smaller PRs (this spec, then fourteen code layers in the order above).
+
 Operator steps, outside the slices: put the bench project's `checks.sh` in `$FACTORY_HOME/projects/<project>/`, run `import` against the private source project, read the briefs, choose the smoke three, set `frozen: true`, run `setup`, and run the first full baseline.
 
 ## Out of scope

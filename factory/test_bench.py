@@ -146,6 +146,24 @@ def test_clean_brief_and_parse_results():
     assert bench.parse_results(out) == {"tests/a.py::t1": "PASSED", "tests/a.py::t2": "FAILED", "tests/b.py": "ERROR"}
 
 
+def test_diff_paths_sort_into_test_modules_and_harness_files():
+    for path in ("conftest.py", "pkg/conftest.py", "pytest.ini", "a/x.pth", "x-1.0.dist-info/entry_points.txt",
+                 "src/y.egg-info/PKG-INFO"):
+        assert bench.is_harness(path), path
+    for path in ("src/app.py", "conftest.txt", "dist-info/x.py"):
+        assert not bench.is_harness(path), path
+    assert bench.is_test("tests/data.json", bench.TEST_GLOBS) and bench.is_test("pkg/test_a.py", bench.TEST_GLOBS)
+    assert not bench.is_test("src/app.py", bench.TEST_GLOBS)
+    patch = ("diff --git a/tests/test_a.py b/tests/test_a.py\n--- a/tests/test_a.py\n+++ b/tests/test_a.py\n"
+             "diff --git a/tests/my dir/b_test.py b/tests/my dir/b_test.py\n"
+             "diff --git a/tests/test_gone.py b/tests/test_gone.py\ndeleted file mode 100644\n"
+             "diff --git a/tests/conftest.py b/tests/conftest.py\n")
+    assert bench.patch_entries(patch) == [("tests/test_a.py", False), ("tests/my dir/b_test.py", False),
+                                          ("tests/test_gone.py", True), ("tests/conftest.py", False)]
+    assert bench.patch_files(patch)[-1] == "tests/conftest.py"
+    assert bench.test_files(patch) == ["tests/test_a.py", "tests/my dir/b_test.py"]  # no deleted file, no conftest
+
+
 def test_cli_refuses_an_incomplete_import():
     r = subprocess.run([sys.executable, str(BIN / "factory"), "bench", "import", "bench-demo"],
                        capture_output=True, text=True, env={**os.environ, "FACTORY_HOME": str(HOME)})
@@ -788,7 +806,7 @@ def test_smoke_ignores_a_marker_run_that_is_not_a_plain_name():
         bench.run_suite, bench.version.identity = real_run, real_identity
 
 
-def test_import_drops_a_fix_that_changes_the_test_harness():
+def test_split_change_drops_a_fix_that_changes_the_test_harness():
     for name, harness in (("h-src", "src/conftest.py"), ("h-cfg", "setup.cfg"), ("h-egg", "x.egg-info/entry_points.txt")):
         repo, base, fix = change_repo(name, {"a.txt": b"a\n"},
                                       {"a.txt": b"b\n", harness: b"x\n", "tests/test_n.py": b"def test_n():\n    pass\n"})
