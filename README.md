@@ -311,7 +311,7 @@ Each gate below names where it lives. "Project-defined" means HSF runs it but th
 | Spec contract | `factory/bin/acceptance.py` | Build starts | Narrowed criteria stop the job for a person |
 | Required CI | GitHub checks read by the engine; merge pinned to the gate's head commit | Merge allowed by policy | CI round once per pushed commit; red base branch or a check failing on three or more PRs stops the line |
 | Merge protection | `unattended_merge` must be `true`; `.claude/hooks/no-hand-merge.py` blocks hand merges | Engine merges with `--match-head-commit` | Person merges |
-| Budgets and limits | Stage, job and daily USD budgets; turn, time, command and stall limits; subscription quota thresholds | Stage continues | Stage stopped; job held or sent to a person |
+| Budgets and limits | Stage, job and daily USD budgets; turn, time, command and stall limits; subscription quota thresholds | Stage continues | Stage stopped; job held or sent to a person. A builder at its time limit with a READY `build.md` and its commits goes to the gate; a retried stage that stops again with nothing changed says so in `decision.md` |
 
 **This repository's own CI** ([tests.yml](.github/workflows/tests.yml)) runs `bash scripts/test.sh` on Ubuntu and Windows for every PR and every push to `main`, split into an engine leg and an others leg. A docs-only PR skips the suite, and the classifier fails closed: anything it cannot classify runs the suite. Pull requests are also reviewed by CodeRabbit and Codex against the rules in [AGENTS.md](AGENTS.md#code-review-rules).
 

@@ -21,7 +21,7 @@ def into_build(n):
     """Issue n's job, waiting in build: its builder failed once, so the next run starts the builder first."""
     e2e.label(n)
     res = e2e.factory("run", "demo", FAKE_FAIL="builder")
-    assert res.returncode == 0 and e2e.job_for_issue(n)["stage"] == "build", res.stdout + res.stderr
+    assert res.returncode == 1 and e2e.job_for_issue(n)["stage"] == "build", res.stdout + res.stderr
 
 
 def timed_out(**fake):
@@ -72,6 +72,7 @@ def test_a_build_with_no_ready_build_md_stops_and_a_retry_that_changes_nothing_s
 if __name__ == "__main__":
     e2e.set_up()
     e2e.test_onboard_registers_clones_and_reports()
+    e2e.config(stage_budget_usd=1)  # a failed or timed-out stage is charged the stage budget: keep inside the job's
     res = e2e.factory("run", "demo")  # issue 1, labelled by set_up, out of the way first
     assert res.returncode == 0, res.stdout + res.stderr
     for name, test in list(globals().items()):
