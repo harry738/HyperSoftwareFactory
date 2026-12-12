@@ -78,7 +78,7 @@ behind holds the worktree's lock and the gate waits for it.
 
 Write `STATUS: READY` in build.md as soon as the build is done and its tests
 pass: a build that hits the time limit with a READY build.md and its commits in
-place still goes to the gate.
+place (after round 1, a new commit this round) still goes to the gate.
 
 Then verify every acceptance criterion and record the evidence in build.md: the
 command you ran and its result, or what the page showed.

@@ -17,7 +17,8 @@ Every stage has limits, set in config.json: a wall-clock timeout, a stall limit
 across all its stages. Hitting any of them hands the job to a person
 (`job stop`); `job retry` puts it back. A builder stopped by the time limit after
 it wrote STATUS: READY in build.md this stage goes to the gate instead, when job
-accepts the build (a clean tree with commits past the base); else it stops too. A stage that fails for a passing reason,
+accepts the build (a clean tree with commits past the base, and after round 1 a commit
+from this round); else it stops too. A stage that fails for a passing reason,
 such as a rate limit, is tried again after a wait.
 
 Every run starts by bringing the main checkout, which intake reads, up to
