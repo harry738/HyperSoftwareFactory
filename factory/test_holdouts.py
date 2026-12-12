@@ -20,7 +20,9 @@ def git(cwd, *args):
     env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
     env.update(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.test", GIT_COMMITTER_NAME="t",
                GIT_COMMITTER_EMAIL="t@example.test")
-    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=env, check=True)
+    res = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=env)
+    assert res.returncode == 0, f"git {args} failed: {res.stderr}"
+    return res
 
 
 def gate_on(tmp, holdouts, script, checks="exit 0\n"):
@@ -31,7 +33,7 @@ def gate_on(tmp, holdouts, script, checks="exit 0\n"):
     (jobs / "j1" / "round-1").mkdir(parents=True)
     conf.mkdir(parents=True)
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-    subprocess.run(["git", "clone", "-q", str(bare), str(clone)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", "-q", str(bare), str(clone)], check=True, stdout=subprocess.PIPE)
     (clone / "README.md").write_text("hello\n")
     git(clone, "add", "README.md")
     git(clone, "commit", "-q", "-m", "init")

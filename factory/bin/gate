@@ -48,6 +48,20 @@ checks-retry.log, and a row goes to flakes.jsonl in the jobs folder. Whether a
 flake passes is config.json `flaky_policy`: "pass" passes it, and anything
 else, the default "fail" included, fails it.
 
+CI judges a local failure outside the change (#472). When checks.sh fails and its retry fails too (neither by a
+timeout; a fail then a pass stays flaky_policy's), the gate names each run's failing test file from the line
+`test.sh: FAILED <file> (exit <rc>)` that scripts/test.sh prints last (checks.sh's stdout and stderr share one pipe,
+so the line is last only when nothing ran after it) with checks.sh's own exit code. If both are named and exist at the
+commit, neither they nor scripts/test.sh is in the branch's changed files (`git diff --name-only
+origin/<base>...<commit>`), every required check on the job's PR (`gh pr checks --required`) and every GitHub Actions
+check on it concluded success, and every Actions run of those checks (`gh run view`: a run covers the jobs it has not
+created yet, such as a summary job) completed with success on that commit, while the PR's head is that exact commit,
+checks.sh counts as passed: holdouts, mutation and properties then run as
+after a pass, and a PASS gets a header line `LOCAL_FAIL_OVERRIDDEN_BY_CI: {"commit", "files", "runs", "checks"}`
+(runs: the GitHub Actions run ids), which the job's evidence bundle copies into its gate entry. Anything else (a name
+not found, a touched file or runner, no PR, CI pending, red, cancelled, skipped or missing, or
+the head moved) refuses it, and checks.md says why.
+
 With config.json `holdouts` on (RM-070), once checks.sh passes the gate runs the job folder's holdouts.sh, which the
 holdout stage wrote from spec.md before the first build, the same way and in the same checkout; its output goes to
 the job's holdouts/round-N-holdouts.log (round-N-merge-holdouts.log), outside the round folder, and checks.md gives
@@ -362,7 +376,7 @@ def run_checks(worktree, capture=True, env=None, values=None, job_id=None, scrip
     script = Path(CHECKS if script is None else script)
     if DOCKER:  # the gate's clean checkout, which the launcher mounts for job_id: no lock or pass marker needed
         p = proc.run_command("checks", job_id or Path(worktree).name, [bash(), script.as_posix()], worktree, env,
-                             values=values, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             values=values, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                              start_new_session=not proc.WINDOWS)
         start = time.monotonic()
         code, log = finish(p, "checks.sh")
@@ -375,9 +389,10 @@ def run_checks(worktree, capture=True, env=None, values=None, job_id=None, scrip
         proc.lock(f)
         start = time.monotonic()
         head = clean_head(worktree)
-        pipe = subprocess.PIPE if capture else None
+        pipe = subprocess.PIPE if capture else None  # one pipe for both streams: the log keeps the order they were written
         p = proc.run_command("checks", Path(worktree).name, [bash(), script.as_posix()], worktree, env,
-                             values=values, stdout=pipe, stderr=pipe, text=True, start_new_session=not proc.WINDOWS)
+                             values=values, stdout=pipe, stderr=subprocess.STDOUT if capture else None, text=True,
+                             start_new_session=not proc.WINDOWS)
         code, log = finish(p, "checks.sh")
         # remember a clean pass, so the Stop hook needn't run the same checks again
         if code == 0 and head and clean_head(worktree) == head:
@@ -398,6 +413,76 @@ def run_holdouts(job_id, checkout, env):
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=not proc.WINDOWS)
     code, log = finish(p, "holdouts.sh")
     return code, log
+
+
+GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))  # as job's; tests point this at a stand-in
+FAILED = re.compile(r"test\.sh: FAILED (\S+\.py) \(exit (\d+)\)")  # scripts/test.sh's last line when a test file failed
+RUNNER = "scripts/test.sh"  # runs the tests and names the failing file, so a branch that changes it is not believed
+CI_RUN = re.compile(r"/actions/runs/(\d+)/")  # only GitHub Actions checks have one
+
+
+def failing_test(code, log):
+    """#472: the test file scripts/test.sh names on the log's last line when it fails, or None: the failure was not in
+    a test file. test.sh prints the line after the file's own output, so nothing a test prints can come after it; the
+    log is one pipe for both streams, so a later step's output comes after it; and the exit code it names must be
+    checks.sh's, so a later step that failed silently is not hidden either."""
+    lines = log.rstrip().splitlines()
+    m = FAILED.fullmatch(lines[-1].strip()) if lines else None
+    return m[1] if m and int(m[2]) == code else None
+
+
+def gh_json(*args):
+    """`gh`'s JSON output, or None when it failed, hung or printed none. Run in the project's repo, as job runs it."""
+    try:
+        res = subprocess.run([*GH, *args], cwd=REPO, capture_output=True, text=True, timeout=60)
+        return json.loads(res.stdout) if res.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):  # no gh, not JSON, or hung
+        return None
+
+
+def run_succeeded(run, commit):
+    """True when `gh run view`'s JSON says the run completed with success on commit."""
+    return isinstance(run, dict) and (run.get("status"), run.get("conclusion"), run.get("headSha")) == (
+        "completed", "success", commit)
+
+
+def ci_override(job, repo, commit, runs):
+    """#472: CI judges a local failure outside the change. (record, None) when both checks.sh runs ((exit code, log)
+    each) failed in a named test file, no such file nor scripts/test.sh is in the branch's changed files, every
+    required check on the job's PR concluded success for `commit`, so did every GitHub Actions check on it (a docs-only
+    PR skips the test legs), and so did each of their Actions runs as a whole (a required summary job that has not been
+    created yet is in no check list, but its run is not complete); else (None, why). Fails closed."""
+    files = [failing_test(code, log) for code, log in runs]
+    if len(runs) < 2 or None in files or not all(at(repo, commit, f) for f in files):
+        return None, "a failing test file could not be named from the log"
+    changed = git(repo, "diff", "-z", "--name-only", "--no-renames", f"origin/{CONFIG['base_branch']}...{commit}")
+    if touched := sorted((set(files) | {RUNNER}) & set(changed.split("\0"))):
+        return None, f"the branch changes {', '.join(touched)}"
+    if not job.get("pr"):
+        return None, "the job has no PR, so no CI to read"
+    pr = str(job["pr"])
+    head = lambda: (gh_json("pr", "view", pr, "--json", "headRefOid") or {}).get("headRefOid")
+    if head() != commit:
+        return None, f"PR #{pr}'s head is not {commit[:7]}"
+    # ponytail: `gh pr checks` reads the PR's head, not a SHA, so the head is read on both sides of it
+    required = gh_json("pr", "checks", pr, "--required", "--json", "name,bucket,state,link")
+    every = gh_json("pr", "checks", pr, "--json", "name,bucket,state,link")
+    actions = [c for c in every if isinstance(c, dict) and CI_RUN.search(str(c.get("link") or ""))]         if isinstance(every, list) else []
+    ids = sorted({CI_RUN.search(str(c["link"]))[1] for c in actions}, key=int)
+    incomplete = [i for i in ids if not run_succeeded(gh_json("run", "view", i, "--json", "status,conclusion,headSha"),
+                                                      commit)]
+    if head() != commit:
+        return None, f"PR #{pr}'s head moved off {commit[:7]} while its checks were read"
+    lists = (required, every)
+    if not all(x and isinstance(x, list) and all(isinstance(c, dict) for c in x) for x in lists):
+        return None, f"no required CI checks reported on PR #{pr}"
+    if not_green := sorted({str(c.get("name")) for c in required + actions
+                            if c.get("bucket") != "pass" or c.get("state") != "SUCCESS"}):
+        return None, f"CI not green on {commit[:7]}: {', '.join(not_green)}"
+    if incomplete:
+        return None, f"CI run {', '.join(incomplete)} not completed with success on {commit[:7]}"
+    names = sorted(str(c.get("name")) for c in required)
+    return {"commit": commit, "files": sorted(set(files)), "runs": ids, "checks": names}, None
 
 
 def at(worktree, commit, path):
@@ -587,6 +672,7 @@ def gate(job_id, merge):
     pass_flake = CONFIG.get("flaky_policy", "fail") == "pass"
     mutated, lines_line = None, None
     plan, heads, plan_error = None, None, None  # RM-111 docker mode: the head runs made on the gate's checkout
+    overridden, refused = None, None  # #472: CI's verdict on a local failure outside the change
     mutation_dirty = False  # docker mode: the mutation run did not finish cleanly, so the checkout may hold a mutant
     if mutation:  # RM-090: the lines the job touched, from the same repository protected_changes() read
         # pinned format: ambient diff.noprefix, dstPrefix, interHunkContext or a textconv driver cannot move the lines
@@ -617,13 +703,16 @@ def gate(job_id, merge):
                     verify_snapshot(checks_snap, checks_sha256)
                     retry = run_checks(checkout, env=env, values=NO_CACHE, job_id=job_id, script=checks_snap)
                 verify_snapshot(checks_snap, checks_sha256)
-                if proc.holdouts_on(CONFIG) and not protected and (code == 0 or (retry and retry[0] == 0 and pass_flake)):
+                checks_ok = code == 0 or (retry and retry[0] == 0 and pass_flake)
+                # #472: only when the retry failed too, so flaky_policy still decides a fail-then-pass
+                if not checks_ok and retry and retry[0] != 0 and TIMED_OUT not in (code, retry[0]):
+                    overridden, refused = ci_override(job, repo, commit, [(code, log), retry[:2]])
+                    checks_ok = bool(overridden)
+                if proc.holdouts_on(CONFIG) and not protected and checks_ok:
                     holdout = run_holdouts(job_id, checkout, env)  # RM-070: only after checks.sh passed
-                ok = (code == 0 or (retry and retry[0] == 0 and pass_flake)) and (
-                    not proc.holdouts_on(CONFIG) or (holdout is not None and holdout[0] == 0))
+                ok = checks_ok and (not proc.holdouts_on(CONFIG) or (holdout is not None and holdout[0] == 0))
                 if DOCKER and mutation and ok and not protected:  # before the finally deletes the checkout
                     mutated = run_mutation_docker(job_id, checkout, env, mutation["command"], data.decode())
-                checks_ok = code == 0 or (retry and retry[0] == 0 and pass_flake)
                 # a mutation run that did not finish cleanly may have left a mutant in the checkout (no clean-tree
                 # check in docker mode): no head run on it, so no head result for code that is not the head commit
                 mutation_dirty = mutated is not None and mutated[0] != 0
@@ -643,7 +732,7 @@ def gate(job_id, merge):
                 shutil.rmtree(WORK / "caches" / "gate" / job_id, ignore_errors=True)
     setup_failed = bool(setup and setup[0] != 0)
     flaky = retry is not None and retry[0] == 0
-    passed = code == 0 or (flaky and pass_flake)
+    passed = code == 0 or (flaky and pass_flake) or bool(overridden)
     holdouts_ok = not proc.holdouts_on(CONFIG) or (holdout is not None and holdout[0] == 0)  # fail closed
     if mutation and not DOCKER and passed and holdouts_ok and not protected and not setup_failed:  # the job's worktree
         mutated = run_mutation(checkout, {**env, "FACTORY_MUTATION_LINES": str(lines_file)}, mutation["command"], commit)
@@ -711,7 +800,12 @@ def gate(job_id, merge):
     if retry:
         summary.append(ran(" attempt 2", retry[0], retry[2], retry[3]))
         if flaky:
-            summary.append(f"Flaky: failed, then passed on the same commit; flaky_policy {'passes' if passed else 'fails'} it")
+            summary.append(f"Flaky: failed, then passed on the same commit; flaky_policy {'passes' if pass_flake else 'fails'} it")
+    if overridden:
+        summary.append(f"Local failure in {', '.join(overridden['files'])}, which the branch does not change, "
+                       f"overridden by required CI green on {commit[:7]} (runs {', '.join(overridden['runs']) or 'none'})")
+    elif refused:
+        summary.append(f"CI override refused: {refused}")
     if proc.holdouts_on(CONFIG):
         summary.append("Holdouts: " + ("not run: the gate already failed" if holdout is None else "passed"
                        if holdout[0] == 0 else f"failed with exit {holdout[0]}"))
@@ -736,6 +830,7 @@ def gate(job_id, merge):
     (round_dir / f"{name}.md").write_text(
         f"GATE: {verdict}\n" + ("FLAKY: yes\n" if flaky else "") + f"COMMIT: {commit}\n"
         f"CHECKS_SHA256: {checks_sha256}\n" + (f"{holdouts_line}\n" if holdouts_line else "")
+        + (f"LOCAL_FAIL_OVERRIDDEN_BY_CI: {json.dumps(overridden)}\n" if overridden and verdict == "PASS" else "")
         + (f"{properties}\n" if properties else "")
         + (f"{mutation_line}\n{lines_line}\n" if mutation_line else "") + "\n"
         "## Summary\n" + "\n".join(f"- {s}" for s in summary) + "\n\n"
@@ -748,7 +843,8 @@ def gate(job_id, merge):
     )
     print(f"GATE: {verdict} ({job_id} round {job['round']}, {'setup' if setup_failed else 'checks'}.sh exit {code} "
           f"in {seconds}s{again}"
-          + (", flaky" if flaky else "") + (f", holdouts exit {holdout[0]}" if holdout else "")
+          + (", flaky" if flaky else "") + (", local failure overridden by CI" if overridden else "")
+          + (f", holdouts exit {holdout[0]}" if holdout else "")
           + (f", {mutation_line}" if mutation_line else "")
           + (f", protected paths changed: {', '.join(protected)}" if protected else "") + ")")
     sys.exit(0 if verdict == "PASS" else 1)

@@ -65,7 +65,9 @@ def git(cwd, *args):
     env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
     env.update(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.test", GIT_COMMITTER_NAME="t",
                GIT_COMMITTER_EMAIL="t@example.test")
-    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=env, check=True).stdout.strip()
+    res = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=env)
+    assert res.returncode == 0, f"git {args} failed: {res.stderr}"
+    return res.stdout.strip()
 
 
 def gate_case(name, props, checks="exit 0\n", mutation=None, side_base=False):
@@ -79,7 +81,7 @@ def gate_case(name, props, checks="exit 0\n", mutation=None, side_base=False):
     conf.mkdir(parents=True)
     hook.mkdir()
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-    subprocess.run(["git", "clone", "-q", str(bare), str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", "-q", str(bare), str(repo)], check=True, stdout=subprocess.PIPE)
     (repo / "src").mkdir()
     (repo / "src" / "app.py").write_text("x = 1\n", newline="\n")
     git(repo, "add", "-A")

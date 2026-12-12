@@ -22,7 +22,7 @@ def test_onboarding_pr_body_has_build_identity_footer():
         tmp = Path(d)
         bare, clone = tmp / "origin.git", tmp / "clone"
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-        subprocess.run(["git", "clone", "-q", str(bare), str(clone)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", "-q", str(bare), str(clone)], check=True, stdout=subprocess.PIPE)
         who = ["-c", "user.name=t", "-c", "user.email=t@example.test"]
         (clone / "README.md").write_text("hello\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(clone), "add", "README.md"], check=True)

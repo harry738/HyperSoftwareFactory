@@ -61,7 +61,8 @@ def source_repo():
         repo.mkdir()
         for cmd in (["init", "-q", "-b", "main"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
                                                      "--allow-empty", "-m", "first"]):
-            subprocess.run(["git", *cmd], cwd=repo, check=True, capture_output=True)
+            res = subprocess.run(["git", *cmd], cwd=repo, capture_output=True, text=True)
+            assert res.returncode == 0, f"git {cmd} failed: {res.stderr}"
     return repo
 
 

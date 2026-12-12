@@ -45,12 +45,14 @@ FAKE_TOKEN = "ghp_" + "Ab3dEf6hIj9kLm2nOp5q"  # SECRET-shaped, made up
 
 
 def git(cwd, *args, check=True):
-    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=check)
+    res = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+    assert res.returncode == 0 or not check, f"git {args} failed: {res.stderr}"
+    return res
 
 
 BARE = TMP / "origin.git"
 subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(BARE)], check=True)
-subprocess.run(["git", "clone", "-q", str(BARE), str(REPO)], check=True, capture_output=True)
+subprocess.run(["git", "clone", "-q", str(BARE), str(REPO)], check=True, stdout=subprocess.PIPE)
 (REPO / "README.md").write_text("init\n")
 git(REPO, "add", "README.md")
 git(REPO, "commit", "-q", "-m", "init")
@@ -87,7 +89,7 @@ def run(d, wt, rec):
 def land(commands):
     """Change origin/main in a scratch clone, then refresh the engine's origin/main."""
     scratch = Path(tempfile.mkdtemp(dir=TMP))
-    subprocess.run(["git", "clone", "-q", str(BARE), str(scratch / "c")], check=True, capture_output=True)
+    subprocess.run(["git", "clone", "-q", str(BARE), str(scratch / "c")], check=True, stdout=subprocess.PIPE)
     for c in commands:
         git(scratch / "c", *c)
     git(scratch / "c", "push", "-q", "origin", "HEAD:main")

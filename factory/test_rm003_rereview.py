@@ -22,7 +22,9 @@ REAL_RUN = subprocess.run
 
 
 def sh(cwd, *args):
-    return REAL_RUN(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+    res = REAL_RUN(["git", *args], cwd=cwd, capture_output=True, text=True)
+    assert res.returncode == 0, f"git {args} failed: {res.stderr}"
+    return res.stdout.strip()
 
 
 def commit(cwd, path, text, msg):
@@ -56,7 +58,7 @@ def setup(tmp, extra):
     then moves on with an unrelated commit, so every merge below is a base merge."""
     origin, wt = tmp / "origin.git", tmp / "wt"
     REAL_RUN(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
-    REAL_RUN(["git", "clone", "-q", str(origin), str(wt)], check=True, capture_output=True)
+    REAL_RUN(["git", "clone", "-q", str(origin), str(wt)], check=True, stdout=subprocess.PIPE)
     for k, v in (("user.name", "t"), ("user.email", "t@example.invalid"), ("commit.gpgsign", "false")):
         sh(wt, "config", k, v)
     sh(wt, "checkout", "-qb", "main")
@@ -67,7 +69,7 @@ def setup(tmp, extra):
     if extra:
         commit(wt, extra[0], extra[1], "after the reviews")
     other = tmp / "other"
-    REAL_RUN(["git", "clone", "-q", str(origin), str(other)], check=True, capture_output=True)
+    REAL_RUN(["git", "clone", "-q", str(origin), str(other)], check=True, stdout=subprocess.PIPE)
     for k, v in (("user.name", "t"), ("user.email", "t@example.invalid"), ("commit.gpgsign", "false")):
         sh(other, "config", k, v)
     commit(other, "base.py", "y = 1\n", "main moves on")
