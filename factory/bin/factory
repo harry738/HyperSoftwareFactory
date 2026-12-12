@@ -22,6 +22,7 @@
                                                                      from events.jsonl, usage.jsonl and flakes.jsonl:
                                                                      metrics plus daily worked, didn't work and 7-day
                                                                      lesson candidates; reads only
+  factory bench import <project> ...                                 the replay benchmark (RM-099); see factory/bin/bench.py
   factory archive <project> rm <job> [<approval>] [--lost-work]      RM-109: without <approval>, show the job's archive/
                                                                      (each copy's verdict, its size) and the approval;
                                                                      with it, delete archive/ under archive.lock if it is
@@ -107,6 +108,7 @@ from urllib.parse import quote
 
 import archive  # factory/bin/archive.py: RM-109 archives, and their removal
 import acceptance  # factory/bin/acceptance.py: the issue's acceptance criteria, as the spec gate reads them
+import bench  # factory/bin/bench.py: the replay benchmark (RM-099)
 import evidence  # factory/bin/evidence.py: the signed evidence bundle, written by job
 import harness  # factory/bin/harness.py: the lab's readiness rows (RM-088)
 import kaizen  # factory/bin/kaizen.py: the weekly Kaizen report (RM-068)
@@ -971,6 +973,8 @@ def main(argv):
         test_drive(int(argv[2]) if len(argv) == 3 else 0)
     elif argv[:2] == ["test-drive", "--demo"] and (opts := demo_options(argv[2:])):
         test_drive(demo=opts)
+    elif argv[:1] == ["bench"]:
+        sys.exit(bench.main(argv[1:]))
     elif argv[:1] == ["kaizen"] and len(argv) >= 2 and (opts := kaizen_options(argv[2:])) is not None:
         if argv[1] not in projects():
             die(f"no project {argv[1]!r} in {HOME / 'projects'}; onboard it first")
