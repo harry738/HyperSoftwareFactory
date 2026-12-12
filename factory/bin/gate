@@ -59,8 +59,10 @@ created yet, such as a summary job) completed with success on that commit, while
 checks.sh counts as passed: holdouts, mutation and properties then run as
 after a pass, and a PASS gets a header line `LOCAL_FAIL_OVERRIDDEN_BY_CI: {"commit", "files", "runs", "checks"}`
 (runs: the GitHub Actions run ids), which the job's evidence bundle copies into its gate entry. Anything else (a name
-not found, a touched file or runner, no PR, CI pending, red, cancelled, skipped or missing, or
-the head moved) refuses it, and checks.md says why.
+not found, a touched file or runner, no PR, CI red, cancelled, skipped or missing, or the head moved) refuses it, and
+checks.md says why. CI still running on the exact head is read again about every minute, up to config.json
+`ci_override_wait_minutes` (default 45; 0, NaN, Infinity or over 240: no wait), and refused when the bound is
+reached (#481).
 
 With config.json `holdouts` on (RM-070), once checks.sh passes the gate runs the job folder's holdouts.sh, which the
 holdout stage wrote from spec.md before the first build, the same way and in the same checkout; its output goes to
@@ -105,6 +107,7 @@ import contextlib
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -419,6 +422,8 @@ GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))  # as job's; tests point th
 FAILED = re.compile(r"test\.sh: FAILED (\S+\.py) \(exit (\d+)\)")  # scripts/test.sh's last line when a test file failed
 RUNNER = "scripts/test.sh"  # runs the tests and names the failing file, so a branch that changes it is not believed
 CI_RUN = re.compile(r"/actions/runs/(\d+)/")  # only GitHub Actions checks have one
+CI_POLL = float(os.environ.get("FACTORY_CI_POLL_SECONDS", 60))  # #481: between CI reads while waiting; tests shorten it
+CI_WAIT_CAP = 240  # minutes; ci_override_wait_minutes above it is refused as a bad bound, not clamped
 
 
 def failing_test(code, log):
@@ -431,11 +436,12 @@ def failing_test(code, log):
     return m[1] if m and int(m[2]) == code else None
 
 
-def gh_json(*args):
-    """`gh`'s JSON output, or None when it failed, hung or printed none. Run in the project's repo, as job runs it."""
+def gh_json(*args, ok=(0,)):
+    """`gh`'s JSON output, or None when it exited with a code not in ok, hung or printed none. Run in the project's
+    repo, as job runs it."""
     try:
         res = subprocess.run([*GH, *args], cwd=REPO, capture_output=True, text=True, timeout=60)
-        return json.loads(res.stdout) if res.returncode == 0 else None
+        return json.loads(res.stdout) if res.returncode in ok else None
     except (OSError, ValueError, subprocess.TimeoutExpired):  # no gh, not JSON, or hung
         return None
 
@@ -451,7 +457,8 @@ def ci_override(job, repo, commit, runs):
     each) failed in a named test file, no such file nor scripts/test.sh is in the branch's changed files, every
     required check on the job's PR concluded success for `commit`, so did every GitHub Actions check on it (a docs-only
     PR skips the test legs), and so did each of their Actions runs as a whole (a required summary job that has not been
-    created yet is in no check list, but its run is not complete); else (None, why). Fails closed."""
+    created yet is in no check list, but its run is not complete); else (None, why). CI only still running on that
+    head is read again every CI_POLL seconds, up to ci_override_wait_minutes (#481). Fails closed."""
     files = [failing_test(code, log) for code, log in runs]
     if len(runs) < 2 or None in files or not all(at(repo, commit, f) for f in files):
         return None, "a failing test file could not be named from the log"
@@ -460,29 +467,55 @@ def ci_override(job, repo, commit, runs):
         return None, f"the branch changes {', '.join(touched)}"
     if not job.get("pr"):
         return None, "the job has no PR, so no CI to read"
-    pr = str(job["pr"])
+    pr, files = str(job["pr"]), sorted(set(files))
+    wait = CONFIG.get("ci_override_wait_minutes", 45)
+    # json.loads reads NaN and Infinity: either, or a bound past CI_WAIT_CAP, would hold the gate forever
+    if isinstance(wait, bool) or not isinstance(wait, (int, float)) or not math.isfinite(wait) or not (
+            0 <= wait <= CI_WAIT_CAP):
+        wait = 0  # fail closed: a bad bound waits for nothing
+    deadline = time.monotonic() + wait * 60
+    while True:  # #481: CI still running on the exact head is waited for, up to the bound; anything else ends it
+        record, why, running = read_ci(pr, commit)
+        if record:
+            return {"commit": commit, "files": files, **record}, None
+        if not running or time.monotonic() >= deadline:
+            return None, f"{why} after waiting {wait} min" if running and wait else why
+        if STOP.exists():
+            raise Stopped(f"the stop file {STOP} appeared while the gate waited for CI")
+        print(f"gate: {why}; waiting for CI", flush=True)
+        time.sleep(min(CI_POLL, max(0, deadline - time.monotonic())))
+
+
+def read_ci(pr, commit):
+    """One read of the PR's CI for ci_override: (record, None, False) when it is all green on commit, else (None, why,
+    running), running True only when every check not green is pending and every run not complete is still running on
+    commit, with the head still commit: only then is waiting worth it."""
     head = lambda: (gh_json("pr", "view", pr, "--json", "headRefOid") or {}).get("headRefOid")
     if head() != commit:
-        return None, f"PR #{pr}'s head is not {commit[:7]}"
-    # ponytail: `gh pr checks` reads the PR's head, not a SHA, so the head is read on both sides of it
-    required = gh_json("pr", "checks", pr, "--required", "--json", "name,bucket,state,link")
-    every = gh_json("pr", "checks", pr, "--json", "name,bucket,state,link")
+        return None, f"PR #{pr}'s head is not {commit[:7]}", False
+    # ponytail: `gh pr checks` reads the PR's head, not a SHA, so the head is read on both sides of it.
+    # It exits 8 while a check is pending and 1 when one failed; its JSON still says which (an error prints none).
+    required = gh_json("pr", "checks", pr, "--required", "--json", "name,bucket,state,link", ok=(0, 1, 8))
+    every = gh_json("pr", "checks", pr, "--json", "name,bucket,state,link", ok=(0, 1, 8))
     actions = [c for c in every if isinstance(c, dict) and CI_RUN.search(str(c.get("link") or ""))]         if isinstance(every, list) else []
     ids = sorted({CI_RUN.search(str(c["link"]))[1] for c in actions}, key=int)
-    incomplete = [i for i in ids if not run_succeeded(gh_json("run", "view", i, "--json", "status,conclusion,headSha"),
-                                                      commit)]
+    runs = {i: gh_json("run", "view", i, "--json", "status,conclusion,headSha") for i in ids}
+    incomplete = [i for i in ids if not run_succeeded(runs[i], commit)]
     if head() != commit:
-        return None, f"PR #{pr}'s head moved off {commit[:7]} while its checks were read"
+        return None, f"PR #{pr}'s head moved off {commit[:7]} while its checks were read", False
     lists = (required, every)
     if not all(x and isinstance(x, list) and all(isinstance(c, dict) for c in x) for x in lists):
-        return None, f"no required CI checks reported on PR #{pr}"
-    if not_green := sorted({str(c.get("name")) for c in required + actions
-                            if c.get("bucket") != "pass" or c.get("state") != "SUCCESS"}):
-        return None, f"CI not green on {commit[:7]}: {', '.join(not_green)}"
+        return None, f"no required CI checks reported on PR #{pr}", False
+    not_green = [c for c in required + actions if c.get("bucket") != "pass" or c.get("state") != "SUCCESS"]
+    running = all(c.get("bucket") == "pending" for c in not_green) and all(
+        isinstance(runs[i], dict) and runs[i].get("status") != "completed" and runs[i].get("headSha") == commit
+        for i in incomplete)
+    if not_green:
+        names = ", ".join(sorted({str(c.get("name")) for c in not_green}))
+        return None, f"CI not green on {commit[:7]}: {names}", running
     if incomplete:
-        return None, f"CI run {', '.join(incomplete)} not completed with success on {commit[:7]}"
-    names = sorted(str(c.get("name")) for c in required)
-    return {"commit": commit, "files": sorted(set(files)), "runs": ids, "checks": names}, None
+        return None, f"CI run {', '.join(incomplete)} not completed with success on {commit[:7]}", running
+    return {"commit": commit, "runs": ids, "checks": sorted(str(c.get("name")) for c in required)}, None, False
 
 
 def at(worktree, commit, path):
