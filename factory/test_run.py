@@ -86,6 +86,10 @@ elif a[:2] == ["run", "rerun"]:
     if not os.environ.get("FAKE_CHECKS") or os.environ.get("FAKE_RERUN_PASSES"):  # the account is fixed: the re-run passes
         for p in s["prs"]:
             p["checks"], p["rerun"] = [], True
+elif a[:2] == ["run", "view"]:  # a failed job's log, from logs: {job id: text}
+    if opt("--job") not in s.get("logs", {}):
+        sys.exit("fake gh: no log for job %s" % opt("--job"))
+    out(s["logs"][opt("--job")])
 elif a[:2] == ["pr", "merge"]:
     pr()["merge_args"] = a[3:]
     if os.environ.get("FAKE_MERGE_BASE"):  # does what GitHub would merge contain the newest main?
@@ -139,7 +143,7 @@ elif a[:2] == ["pr", "create"]:
 elif a[:2] == ["pr", "view"]:
     p = pr()
     out({"isDraft": p["isDraft"], "state": p["state"], "comments": p["comments"], "reviews": p.get("reviews", []),
-         "baseRefName": p.get("baseRefName", "main"),
+         "baseRefName": p.get("baseRefName", "main"), "files": [{"path": f} for f in p.get("files", [])],
          "mergeable": os.environ.get("FAKE_MERGEABLE") or p.get("mergeable", "MERGEABLE"),
          "headRefOid": None if os.environ.get("FAKE_NO_HEAD_SHA") else p.get("headRefOid", "sha0")})
 elif a[:2] == ["pr", "checks"]:

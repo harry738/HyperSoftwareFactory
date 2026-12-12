@@ -1805,6 +1805,23 @@ def rerun_once(job, checks, sha=None):
     return None
 
 
+FAILED_FILE = re.compile(r"test\.sh: FAILED (\S+)")  # scripts/test.sh's last line for a failing test file
+
+
+def ci_logs(checks, keep=40):
+    """(check, failing test file or None, the last `keep` lines of its failed-step log) per check. Only GitHub
+    Actions checks have a log; one `gh` cannot read names no file."""
+    out = []
+    for c in checks:
+        found = CI_LINK.search(c.get("link") or "")
+        res = run([*GH, "run", "view", "--job", found[2], "--log-failed"], check=False) if found else None
+        # ponytail: each `gh` log line is "job<TAB>step<TAB>time text"; the last field keeps the text
+        lines = [line.split("\t")[-1] for line in (res.stdout if res and res.returncode == 0 else "").splitlines()]
+        files = [m[1] for line in lines if (m := FAILED_FILE.search(line))]
+        out.append((c, files[-1] if files else None, "\n".join(lines[-keep:])))
+    return out
+
+
 def rerun(checks):
     """Re-run the failed jobs of the GitHub Actions runs behind these checks. What `gh` said for any it refused."""
     refused = []
@@ -2225,7 +2242,7 @@ def cmd_pr_feedback(job):
     if job["stage"] != "needs-human" or not job["pr"] or job.get("stopped_in") in {"intake", "spec"}:
         return print(f"{job['id']}: nothing")
     trusted, since = {operator(), *CONFIG.get("trusted_logins", [])}, job["ended"]
-    pr = gh_json("pr", "view", str(job["pr"]), "--json", "reviews,comments,headRefOid")
+    pr = gh_json("pr", "view", str(job["pr"]), "--json", "reviews,comments,headRefOid,files")
     said = [(r["submittedAt"], r["body"]) for r in pr["reviews"] if r["author"]["login"] in trusted
             and (r["state"] == "CHANGES_REQUESTED" or r["body"].startswith("/factory"))]
     said += [(c["createdAt"], c["body"]) for c in pr["comments"]
@@ -2263,10 +2280,22 @@ def cmd_pr_feedback(job):
                 if not said:
                     print(f"{job['id']}: nothing")
                 return
+            logs = ci_logs(failed)
+            named = {f for _, f, _ in logs}
+            # #479: every failing test file is one the branch does not touch (a host or runner flake): re-run once
+            if None not in named and not named & {f["path"] for f in pr.get("files") or []} \
+                    and not rerun_once(job, failed, pr["headRefOid"]):
+                save(job)
+                append_event({"type": "ci-rerun", "at": now(), "job": job["id"], "issue": job.get("issue"),
+                              "pr": job["pr"], "sha": pr["headRefOid"], "files": sorted(named),
+                              "policy_id": current_policy(), "hsf": proc.hsf()})
+                return print(f"{job['id']}: CI failed on PR #{job['pr']} in {', '.join(sorted(named))}, which the "
+                             "change does not touch; re-ran it once")
             job["ci_feedback_sha"], job["ci_class"] = pr["headRefOid"], kind
-            return cmd_feedback(job, "CI failed on the pull request. Fix the cause, not the check.\n\n"
-                                + "\n".join(f"- {c['name']}: {c['link']}" for c in failed),
-                                who="CI on the pull request", keep_budget=True)
+            return cmd_feedback(job, "CI failed on the pull request. Fix the cause, not the check.\n\n" + "\n\n".join(
+                f"- {c['name']}: {c['link']}" + (f"\n  failing test file: {f}" if f else "")
+                + (f"\n\n```\n{tail}\n```" if tail else "") for c, f, tail in logs),
+                who="CI on the pull request", keep_budget=True)
     print(f"{job['id']}: nothing")
 
 
