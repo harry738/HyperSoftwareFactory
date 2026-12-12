@@ -137,6 +137,14 @@ def test_cleanup_and_new_event_kinds_match_contract():
             assert problems({**r, "undocumented_extra": 1}, events, k) == ["undocumented key undocumented_extra"], k
 
 
+def stage_of(job_file):
+    """A job.json's stage, or None while it cannot be read."""
+    try:
+        return json.loads(job_file.read_text()).get("stage")
+    except (OSError, ValueError):  # Windows: opening it while the demo replaces it is denied; the next poll reads it
+        return None
+
+
 def demo_rows():
     """Run the demo until its six jobs settle, stop it, and return {file name: [rows]} from its throwaway home."""
     with socket.socket() as s:
@@ -155,7 +163,7 @@ def demo_rows():
             assert demo.poll() is None, "".join(lines)
             found = re.search(r"throwaway home in (.+?) \(kept", "".join(lines))
             home = found and Path(found.group(1)) / "home" / "work" / "demo"
-            stages = [json.loads(f.read_text()).get("stage") for f in (home or ROOT / "-").glob("jobs/*/job.json")]
+            stages = [stage_of(f) for f in (home or ROOT / "-").glob("jobs/*/job.json")]
             if len(stages) == 6 and all(s in ("merged", "needs-human") for s in stages):
                 break
         else:
