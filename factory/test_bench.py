@@ -1,4 +1,4 @@
-"""`factory bench` (RM-099): diff paths and pytest results, splitting a change, import, the offline gh, setup, resetting a project, scoring containers, the harness scrub, scoring. No network, no model calls.
+"""`factory bench` (RM-099): diff paths and pytest results, splitting a change, import, the offline gh, setup, resetting a project, scoring containers, the harness scrub, scoring, a task's replay. No network, no model calls.
 
 Run from anywhere: python factory/test_bench.py
 """
@@ -17,6 +17,7 @@ sys.path.insert(0, str(BIN))
 TMP = Path(tempfile.mkdtemp(prefix="factory-bench-test-"))
 HOME = TMP / "home"
 os.environ["FACTORY_HOME"] = str(HOME)
+os.environ["BENCH_ALLOW_LOCAL"] = "1"  # these tests run jobs in local mode; bench refuses that without it
 import bench  # noqa: E402  factory/bin/bench.py, after FACTORY_HOME is set
 
 PY = Path(sys.executable).as_posix()
@@ -344,6 +345,40 @@ def test_score_runs_only_test_modules_without_secrets():
         for k, v in saved.items():
             os.environ.pop(k) if v is None else os.environ.update({k: v})
     assert results == {"tests/test_new.py::t": "PASSED"}, results
+
+
+def test_judge_maps_each_ending_to_error_or_unresolved():
+    task = {"instance_id": "t-1", "base_commit": SHAS["base"], "test_patch": "", "FAIL_TO_PASS": ["x"], "PASS_TO_PASS": []}
+    origin = bench.bench_dir("bench-demo") / "origin.git"
+    bench.git("update-ref", "refs/heads/factory/009-judge", SHAS["base"], cwd=origin)
+    pr = {"prs": [{"number": 100, "head": "factory/009-judge"}]}
+    cases = [({"unsupported": ["bench_gh: unsupported call: repo x"]}, [], None, ("error", "bench_gh: unsupported call: repo x")),
+             (pr, [{"class": "quota"}], None, ("error", "quota")),
+             ({"prs": []}, [], None, ("unresolved", "no_pr")),
+             ({"prs": [{"number": 100, "head": "factory/gone"}]}, [], None, ("unresolved", "no_pr")),
+             (pr, [], None, ("unresolved", "test_patch_conflict")),
+             (pr, [], {}, ("unresolved", "tests did not run")),  # import saw them run at fix_sha: the branch's
+             (pr, [], bench.Unsafe("harness path x is a link"),
+              ("unresolved", "harness path x is a link"))]
+    real = bench.score
+    try:
+        for n, (gh_state, usage, results, want) in enumerate(cases):
+            folder = TMP / "judge" / str(n)
+            folder.mkdir(parents=True)
+            (folder / "gh.json").write_text(json.dumps(gh_state))
+            def fake(*_, results=results):
+                if isinstance(results, Exception):
+                    raise results
+                return results
+            bench.score = fake
+            row = bench.judge({}, task, origin, folder, {**bench.blank_row(task), "outcome": "pr-ready"}, usage)
+            assert (row["status"], row["reason"]) == want, (n, row)
+    finally:
+        bench.score = real
+        bench.git("update-ref", "-d", "refs/heads/factory/009-judge", cwd=origin)
+    slow = {"test_cmd": f"{shlex.quote(PY)} -c 'import time; time.sleep(5)'", "test_timeout_seconds": 1}
+    (TMP / "slow-co").mkdir()
+    assert bench.run_tests(TMP / "slow-co", slow, []) == {}  # a timeout is the environment's, not the agent's
 
 
 def test_score_puts_the_test_harness_files_back_before_the_hidden_tests_run():
