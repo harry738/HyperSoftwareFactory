@@ -512,6 +512,63 @@ def reset_project(project, task, folder):
     git("clone", "-q", "--no-local", origin.as_posix(), str(repo))  # as onboard did, but objects by fetch only
 
 
+def put_harness(dest, mirror, fix):
+    """Every harness file (is_harness) in `dest` as it is at `fix` in `mirror`, and gone where the fix has none, so
+    the branch's own conftest.py, pytest config or plugin registrations do not load. Unsafe, before any write through
+    it, when a harness path is or sits under a link, or resolves outside `dest`. This limits accidental and casual
+    interference only: code on the branch still runs inside the test process and can rewrite what it reports."""
+    def harness(paths):
+        return {p for p in paths if p and is_harness(p)}
+    ls = ("-c", "core.quotePath=false", "ls-files", "-z")
+    here = harness(git(*ls, "--cached", "--others", cwd=dest).split("\0"))
+    theirs = harness(git("-c", "core.quotePath=false", "ls-tree", "-r", "-z", "--name-only", fix, cwd=mirror).split("\0"))
+    root = os.path.realpath(dest)
+
+    def inside(path):
+        try:
+            return os.path.commonpath([root, os.path.realpath(path)]) == root
+        except ValueError:  # Windows: another drive
+            return False
+
+    def blocked(path):  # a parent folder that is a link, or a file where the fix has a folder
+        link = path.is_symlink() or getattr(os.path, "isjunction", lambda _: False)(path)
+        return link or (path.exists() and not path.is_dir())
+
+    for f in sorted(here | theirs):
+        path = Path(dest) / f
+        parts = Path(f).parts
+        if any(blocked(Path(dest, *parts[:i])) for i in range(1, len(parts))) or not inside(path):
+            raise Unsafe(f"harness path {f} is a link or under one, or leaves the checkout")
+        if path.is_dir() and not path.is_symlink():  # a folder the branch put at a harness file's path
+            raise Unsafe(f"harness path {f} is a folder on the branch")
+        path.unlink(missing_ok=True)  # a link the branch committed goes, not the file it points at
+        if f in theirs:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(subprocess.run(["git", "cat-file", "blob", f"{fix}:{f}"], cwd=mirror, capture_output=True,
+                                            check=True).stdout)
+        else:
+            path.unlink(missing_ok=True)
+
+
+def writable(folder):
+    """Every folder under `folder` writable and searchable by its owner, so code under test that locked one
+    (chmod 500) cannot make the next removal fail. Links are never followed."""
+    for top, dirs, _ in os.walk(folder):
+        for d in [top, *(os.path.join(top, d) for d in dirs)]:
+            if not os.path.islink(d):
+                with contextlib.suppress(OSError):
+                    os.chmod(d, os.lstat(d).st_mode | 0o700)
+
+
+def drop_bytecode(dest):
+    """Every .pyc file in `dest` gone: Python imports a lone .pyc as a module, so the branch could commit one in a
+    hidden test module's place. Links are removed, never followed."""
+    for top, _, names in os.walk(dest):
+        for name in names:
+            if name.endswith(".pyc"):
+                os.unlink(os.path.join(top, name))
+
+
 @contextlib.contextmanager
 def bench_lock(project):
     """One bench run per project at a time: each task resets the project's origin, clone and jobs folder."""
