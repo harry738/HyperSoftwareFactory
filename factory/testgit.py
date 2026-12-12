@@ -10,8 +10,8 @@ import subprocess
 _RUN = subprocess.run  # bound now: some tests stub subprocess.run but still need real git for their fixtures
 
 
-def run_git(cmd, cwd=None, env=None):
-    res = _RUN([str(c) for c in cmd], cwd=cwd, env=env, capture_output=True, text=True)
+def run_git(cmd, cwd=None, env=None, input=None):
+    res = _RUN([str(c) for c in cmd], cwd=cwd, env=env, input=input, capture_output=True, text=True)
     if res.returncode:
         raise AssertionError(f"{' '.join(map(str, cmd))} exited {res.returncode}: {res.stderr.strip()}")
     return res

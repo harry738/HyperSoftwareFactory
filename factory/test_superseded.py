@@ -14,6 +14,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from testgit import run_git
+
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "factory" / "bin"
 TMP = Path(tempfile.mkdtemp(prefix="factory-superseded-"))
@@ -54,8 +56,8 @@ def git(cwd, *args):
 
 
 BARE = TMP / "origin.git"
-subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(BARE)], check=True)
-subprocess.run(["git", "clone", "-q", str(BARE), str(REPO)], check=True, stdout=subprocess.PIPE)
+run_git(["git", "init", "-q", "--bare", "-b", "main", str(BARE)])
+run_git(["git", "clone", "-q", str(BARE), str(REPO)])
 (REPO / "README.md").write_text("init\n")
 git(REPO, "add", "README.md")
 git(REPO, "commit", "-q", "-m", "init")
