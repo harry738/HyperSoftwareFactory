@@ -15,7 +15,10 @@ run without the GitHub token: the factory does every push and GitHub call.
 Every stage has limits, set in config.json: a wall-clock timeout, a stall limit
 (no output for that long), a turn cap and a cost cap. A job also has a budget
 across all its stages. Hitting any of them hands the job to a person
-(`job stop`); `job retry` puts it back. A stage that fails for a passing reason,
+(`job stop`); `job retry` puts it back. A builder stopped by the time limit after
+it wrote STATUS: READY in build.md this stage goes to the gate instead, when job
+accepts the build (a clean tree with commits past the base, and after round 1 a commit
+from this round); else it stops too. A stage that fails for a passing reason,
 such as a rate limit, is tried again after a wait.
 
 Every run starts by bringing the main checkout, which intake reads, up to
@@ -221,6 +224,14 @@ def load(job_id):
 
 def first_line(path):
     return path.read_text().split("\n", 1)[0].strip() if path.exists() else None
+
+
+def branch_head(j):
+    """The job's newest commit where the engine reads it: its worktree's HEAD, or in docker mode its branch in the
+    engine's clone, which `job import` updates. "" when git cannot read it."""
+    here, ref = (REPO, j["branch"]) if DOCKER else (j["worktree"], "HEAD")
+    return subprocess.run(["git", "rev-parse", "--verify", "-q", ref], cwd=here, capture_output=True,
+                          text=True).stdout.strip()
 
 
 def say(j, text):
@@ -622,6 +633,7 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools, policy=No
     # The command limit goes in both ways: the environment overrides an inherited value, and --settings
     # outranks the env block of the project's settings, which the branch under build could edit.
     env.update(BASH_MAX_TIMEOUT_MS=COMMAND_TIMEOUT_MS, BASH_DEFAULT_TIMEOUT_MS=COMMAND_TIMEOUT_MS)  # over any inherited value
+    env["FACTORY_BASE"] = f"origin/{CONFIG['base_branch']}"  # scripts/touched_tests.py's base; docker mode drops it (JOB_ENV)
     pinned = {"BASH_MAX_TIMEOUT_MS": COMMAND_TIMEOUT_MS, "BASH_DEFAULT_TIMEOUT_MS": COMMAND_TIMEOUT_MS}
     if DOCKER:  # pin the model proxy route and proxy settings (including private service hosts in NO_PROXY)
         pinned.update(proc.login_route(proc.run_hosts(agent, CONTAINERS, CONFIG)))
@@ -636,6 +648,8 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools, policy=No
                        f"{before[-1]['retry_not_before']}, the reset the CLI reported. The job stays in its stage.")
         resume = before[-1].get("session") or resume
     tried = models_to_try(model or definition["model"])
+    began = time.time()  # a build.md older than this is an earlier round's
+    started_at = branch_head(j) if agent == "builder" and j["round"] > 1 else None  # build.md may say READY from then
     not_before = None  # a near reset the CLI reported: a transient retry waits for it
     for m in tried:
         definition["model"] = m
@@ -746,7 +760,25 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools, policy=No
     if how == "lost":  # another run may hold the job now: leave its state alone
         return say(j, f"{agent} stopped: this run lost its claim on the job")
     if how == "timeout":
-        return stop(j, f"The {agent} stage ran past its {TIMEOUT // 60}-minute limit and was stopped.")
+        why = f"The {agent} stage ran past its {TIMEOUT // 60}-minute limit and was stopped."
+        built = d / "build.md"
+        if agent == "builder" and first_line(built) == "STATUS: READY" and built.stat().st_mtime >= began:
+            # #473: the build was done and only its own checks ran on. job refuses a dirty tree or no commits. Past
+            # round 1 the branch must have moved too: build.md may still say READY from the round before.
+            ok, out = job("import", j["id"]) if DOCKER and started_at else (True, "")
+            if ok and started_at and branch_head(j) == started_at:
+                ok, out = False, "the branch has no new commit this round"
+            if ok:
+                ok, out = job("advance", j["id"], "gate")
+            if ok:
+                say(j, f"{why[:-1]}, but build.md says STATUS: READY: the build goes to the gate")
+                print(out, flush=True)
+                return True
+            if load(j["id"])["stage"] == "needs-human":  # docker mode: the commits were refused, and a person has the job
+                print(out, flush=True)
+                return False
+            why += f" build.md says STATUS: READY, but the build did not go to the gate: {out}"
+        return stop(j, why)
     if how == "stall":
         return stop(j, f"The {agent} stage produced no output for {STALL // 60} minutes and was stopped.")
     if "max_" in str(result.get("subtype")):  # the CLI's own turn or cost cap
@@ -802,6 +834,8 @@ def build(j):
                     message += f" The code review's acceptance verdicts block approval: {why}"
     if not run_agent(j, "builder", message, resume=last_session(j, "builder") if n > 1 else None):
         return False
+    if load(j["id"])["stage"] == "gate":  # READY at the time limit: already sent to the gate
+        return True
     if first_line(d / "build.md") == "STATUS: BLOCKED":
         return advance(j, "needs-human")
     ok, why = job("advance", j["id"], "gate")
@@ -813,7 +847,8 @@ def build(j):
         return False
     say(j, f"the gate step refused the build: {why}")  # nothing committed, or a dirty tree: tell the builder once
     return run_agent(j, "builder", f"Build round {n}. The factory refused to send your build to the gate: {why} "
-                     "Fix that, commit, and update build.md.", resume=last_session(j, "builder")) and advance(j, "gate")
+                     "Fix that, commit, and update build.md.", resume=last_session(j, "builder")) and (
+        load(j["id"])["stage"] == "gate" or advance(j, "gate"))  # READY at the time limit: already in the gate
 
 
 def merge_main(j):
