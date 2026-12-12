@@ -27,7 +27,8 @@ Usage:
   job split <job>                file a NEEDS-SPLIT spec's `## Children` list as issues, blocked_by linked (RM-092)
   job line                       recount the checks that stopped the line and clear the ones that recovered
   job watch                      RM-062: base CI on each factory merge commit; red opens a revert PR for the operator
-  job agents <job> <json>        record the routed agent set (called by factory/bin/route)
+  job agents <job> <json>        record the routed agent set (called by factory/bin/route); the JSON must pass
+                                 proc.agents_problem() as version 1 or 2, else it is refused and nothing is saved
   job sync <job>                 refresh reviews, gate and cost from the job's files
   job import <job>               docker mode: take the commits in the job's clone into the engine's clone
   job serve <job>                start the review dev server if it isn't running (when resuming a review)
@@ -573,6 +574,7 @@ def sync(job):
             "risk": h.get("RISK"),
             "surfaces": [s.strip() for s in h.get("SURFACES", "").split(",")
                          if s.strip() and s.strip() != "none"],
+            "grade": h.get("GRADE") if h.get("GRADE") in proc.GRADES else None,  # RM-074: read, not used yet
         }
     if job["round"]:
         rd = round_dir(job)
@@ -2311,7 +2313,13 @@ def cmd_reject(job, text, disposition=None, sha=None):
 def cmd_agents(job, spec):
     if job["stage"] != "intake" or (job["intake"] or {}).get("decision") != "ACCEPT":
         die(f"{job['id']}: route only an intake job that intake ACCEPTed")
-    job["agents"] = json.loads(spec)
+    try:
+        agents = json.loads(spec)
+    except ValueError as e:
+        die(f"{job['id']}: agents: not JSON ({e})")
+    if why := proc.agents_problem(agents, CENTRAL, CONFIG, os.environ["FACTORY_PROJECT"]):
+        die(f"{job['id']}: {why}")
+    job["agents"] = agents
     save(job)
 
 
