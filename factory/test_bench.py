@@ -1,4 +1,4 @@
-"""`factory bench` (RM-099): diff paths and pytest results, splitting a change, import, the offline gh, setup, resetting a project. No network, no model calls.
+"""`factory bench` (RM-099): diff paths and pytest results, splitting a change, import, the offline gh, setup, resetting a project, scoring containers. No network, no model calls.
 
 Run from anywhere: python factory/test_bench.py
 """
@@ -22,6 +22,8 @@ import bench  # noqa: E402  factory/bin/bench.py, after FACTORY_HOME is set
 PY = Path(sys.executable).as_posix()
 GIT = ["git", "-c", "user.email=t@example.test", "-c", "user.name=t", "-c", "commit.gpgsign=false"]
 TEST_CMD = f"{shlex.quote(PY)} run_tests.py {{files}}"
+# The values the gate gives its checks.sh (gate NO_CACHE without a gate_env); bench scoring gives the same.
+GATE_VALUES = {"FACTORY_GATE": "1", "TURBO_FORCE": "true", "NX_SKIP_NX_CACHE": "true"}
 
 # The source project's own test runner: prints pytest's -rA summary lines, which bench.parse_results reads.
 RUN_TESTS = r'''
@@ -401,6 +403,80 @@ def test_reset_heals_a_missing_or_broken_origin_and_clone():
         folder.mkdir(parents=True)
         bench.reset_project("bench-demo", tasks["demo-v1-2"], folder)
         assert bench.git("rev-parse", "main", cwd=clone).strip() == SHAS["base"], broken
+
+
+def test_docker_scoring_runs_the_tests_in_a_launcher_checks_container():
+    co = TMP / "launch-co"
+    co.mkdir()
+    started = f"print({bench.STARTED!r})"
+    seen, says = [], []
+
+    def fake(role, job, cmd, cwd, env=None, stage=None, values=None, **kw):
+        seen.append((role, stage, job, Path(cmd[-1]).read_text(encoding="utf-8"), values, env.get("FACTORY_PROJECT"),
+                     "GH_TOKEN" in env))
+        return subprocess.Popen([PY, "-c", says.pop(0)], **kw)
+
+    def score(code):
+        says[:] = [code]
+        return bench.run_tests(co, {"test_cmd": "run {files}"}, ["t.py"], project="p")
+    real, was = bench.proc.run_command, os.environ.get("FACTORY_PROJECT")
+    bench.proc.run_command = fake
+    os.environ["GH_TOKEN"] = "secret"
+    try:
+        assert score(f"{started}; print('PASSED t.py::a')") == {"t.py::a": "PASSED"}
+        assert seen == [("checks", "checks", bench.SCORE_JOB, f"echo {bench.STARTED}\nrun t.py\n",
+                         {**GATE_VALUES, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}, "p", False)], seen
+        # the project's gate_env reaches the tests as at the gate, but cannot turn plugin autoload back on
+        (HOME / "projects" / "gated").mkdir(parents=True)
+        (HOME / "projects" / "gated" / "config.json").write_text(json.dumps(
+            {"gate_env": {"SVC_URL": "http://db:5432", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "0"}}))
+        says[:] = [started]
+        bench.run_tests(co, {"test_cmd": "run"}, [], project="gated")
+        assert seen[-1][4] == {**GATE_VALUES, "SVC_URL": "http://db:5432", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}, seen
+        seen.clear()
+        assert score(f"{started}; import sys; sys.exit(1)") == {}  # it ran and said nothing: the branch's
+        # the bench's fault, never the branch's: a launcher refusal (its reason on stdout, exit 2), no launcher at
+        # all, or a launcher that went away mid-run (the launch client's own line on its stderr)
+        for never in ("import sys; print('launcher: refused: image not permitted'); sys.exit(2)",
+                      "import sys; sys.stderr.write('factory: the launcher at /x: refused'); sys.exit(1)",
+                      f"import sys; {started}; sys.stderr.write('factory: the launcher at /x: hung up'); sys.exit(1)"):
+            try:
+                score(never)
+            except bench.BenchError as e:
+                assert not isinstance(e, bench.Unsafe) and "did not run the checks script" in str(e), e
+            else:
+                raise AssertionError("an infrastructure fault was scored against the branch")
+    finally:
+        bench.proc.run_command = real
+        del os.environ["GH_TOKEN"]
+    assert os.environ.get("FACTORY_PROJECT") == was  # the smoke run's loop keeps its own project
+
+
+def test_docker_setup_runs_as_setup_gate_and_its_failure_is_the_branchs():
+    (HOME / "projects" / "setupy").mkdir(parents=True)
+    (HOME / "projects" / "setupy" / "setup.sh").write_bytes(b"# caf\xe9 (cp1252)\npip install -e .\n")  # not UTF-8
+    seen, says = [], []
+
+    def fake(role, job, cmd, cwd, env=None, stage=None, values=None, **kw):
+        seen.append((role, stage, Path(cmd[-1]).read_bytes()))
+        return subprocess.Popen([PY, "-c", says.pop(0)], **kw)
+    real = bench.proc.run_command
+    bench.proc.run_command = fake
+    try:
+        says[:] = [f"print({bench.STARTED!r})"]
+        bench.set_up(TMP, "setupy", 60)
+        assert seen == [("setup", "setup-gate", f"echo {bench.STARTED}\n".encode() + b"# caf\xe9 (cp1252)\npip install -e .\n\n")], seen
+        says[:] = [f"import sys; print({bench.STARTED!r}); sys.exit(3)"]
+        try:
+            bench.set_up(TMP, "setupy", 60)
+        except bench.Unsafe as e:  # unresolved, as the gate fails it
+            assert "setup.sh failed (exit 3)" in str(e), e
+        else:
+            raise AssertionError("a failing setup.sh was ignored")
+        bench.set_up(TMP, "no-setup", 60)  # a project without setup.sh: nothing runs
+        assert len(seen) == 2, seen
+    finally:
+        bench.proc.run_command = real
 
 
 def test_default_command_runs_the_real_pytest_not_one_on_the_branch():
