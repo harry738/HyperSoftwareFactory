@@ -1,9 +1,11 @@
-"""`factory bench` (RM-099): diff paths and pytest results, splitting a change. No network, no model calls.
+"""`factory bench` (RM-099): diff paths and pytest results, splitting a change, import. No network, no model calls.
 
 Run from anywhere: python factory/test_bench.py
 """
 
+import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -16,7 +18,121 @@ HOME = TMP / "home"
 os.environ["FACTORY_HOME"] = str(HOME)
 import bench  # noqa: E402  factory/bin/bench.py, after FACTORY_HOME is set
 
+PY = Path(sys.executable).as_posix()
 GIT = ["git", "-c", "user.email=t@example.test", "-c", "user.name=t", "-c", "commit.gpgsign=false"]
+TEST_CMD = f"{shlex.quote(PY)} run_tests.py {{files}}"
+
+# The source project's own test runner: prints pytest's -rA summary lines, which bench.parse_results reads.
+RUN_TESTS = r'''
+import sys
+from pathlib import Path
+for f in sys.argv[1:]:
+    ns = {"__file__": f}
+    try:
+        exec(compile(Path(f).read_text(), f, "exec"), ns)
+    except Exception:
+        print("ERROR %s" % f)
+        continue
+    for name, fn in list(ns.items()):
+        if name.startswith("test_") and callable(fn):
+            try:
+                fn()
+                print("PASSED %s::%s" % (f, name))
+            except Exception:
+                print("FAILED %s::%s" % (f, name))
+'''
+
+# gh for import: merged PRs and one linked issue, from import-gh.json beside it.
+IMPORT_GH = r'''
+import json, sys
+from pathlib import Path
+s = json.loads(Path(__file__).with_name("import-gh.json").read_text())
+a = sys.argv[1:]
+if a[:2] == ["pr", "list"]:
+    print(json.dumps(s["prs"]))
+elif a[:2] == ["issue", "view"]:
+    print(json.dumps(s["issues"][a[2]]))
+else:
+    sys.exit("import gh: unsupported %s" % a)
+'''
+
+SRC = None
+SHAS = {}
+
+
+def commit(repo, files, msg):
+    for name, text in files.items():
+        path = repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    subprocess.run(GIT + ["add", "-A"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(GIT + ["commit", "-q", "-m", msg], cwd=repo, check=True, capture_output=True)
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def setup():
+    """A source repo with three merged changes: two that make tasks and one that is dropped."""
+    global SRC
+    SRC = TMP / "source"
+    SRC.mkdir()
+    subprocess.run(GIT + ["init", "-q", "-b", "main"], cwd=SRC, check=True)
+    SHAS["base"] = commit(SRC, {"run_tests.py": RUN_TESTS, "AGENTS.md": "# Fixture\n",
+                                "tests/test_base.py": "def test_ok():\n    assert True\n"}, "base")
+    SHAS["a"] = commit(SRC, {"feature.txt": "done\n", "tests/test_feature.py":
+                             "from pathlib import Path\n\n\ndef test_feature():\n    assert Path('feature.txt').exists()\n"},
+                       "add feature")
+    SHAS["b"] = commit(SRC, {"other.txt": "done\n", "tests/test_other.py":
+                             "from pathlib import Path\n\n\ndef test_other():\n    assert Path('other.txt').exists()\n"},
+                       "add other")
+    SHAS["c"] = commit(SRC, {"README.md": "hi\n", "tests/test_base.py":
+                             "def test_ok():\n    assert True\n\n\ndef test_also():\n    assert True\n"}, "readme")
+    gh_dir = TMP / "import-gh"
+    gh_dir.mkdir()
+    (gh_dir / "gh.py").write_text(IMPORT_GH)
+    (gh_dir / "import-gh.json").write_text(json.dumps({
+        "prs": [  # newest first, as gh lists them
+            {"number": 13, "title": "Readme", "body": "", "mergeCommit": {"oid": SHAS["c"]}, "closingIssuesReferences": []},
+            {"number": 12, "title": "Add other.txt", "body": "Other please.", "mergeCommit": {"oid": SHAS["b"]},
+             "closingIssuesReferences": []},
+            {"number": 11, "title": "Fix it", "body": "x", "mergeCommit": {"oid": SHAS["a"]},
+             "closingIssuesReferences": [{"number": 5}]}],
+        "issues": {"5": {"title": "Add feature.txt", "body": "We need feature.txt.\n```\necho done > feature.txt\n```\nThanks."}}}))
+    bench.GH = [PY, (gh_dir / "gh.py").as_posix()]
+
+
+def import_demo():
+    return bench.import_suite("bench-demo", "your-org/project-alpha", "demo-v1", clone_from=str(SRC), test_cmd=TEST_CMD)
+
+
+def test_import_keeps_validated_changes_and_drops_the_rest():
+    kept, dropped = import_demo()
+    assert [t["source_pr"] for t in kept] == [12, 11], kept
+    assert [t["instance_id"] for t in kept] == ["demo-v1-1", "demo-v1-2"], kept
+    assert dropped == [{"source_pr": 13, "reason": "no test fails before the change"}], dropped
+    feature = kept[1]
+    assert feature["FAIL_TO_PASS"] == ["tests/test_feature.py::test_feature"], feature
+    assert feature["PASS_TO_PASS"] == [], feature
+    assert feature["fix_sha"] == SHAS["a"] and feature["base_commit"] == SHAS["base"], feature
+    assert bench.patch_files(feature["test_patch"]) == ["tests/test_feature.py"], feature["test_patch"]
+    assert feature["problem_statement"] == "Add feature.txt\n\nWe need feature.txt.\n\nThanks.", feature["problem_statement"]
+    assert kept[0]["problem_statement"] == "Add other.txt\n\nOther please.", kept[0]
+    suite = json.loads((bench.bench_dir("bench-demo") / "demo-v1" / "suite.json").read_text())
+    assert suite["frozen"] is False and suite["smoke"] == [] and suite["test_cmd"] == TEST_CMD, suite
+    assert bench.read_rows(bench.bench_dir("bench-demo") / "demo-v1" / "tasks.jsonl") == kept
+
+
+def test_import_refuses_a_frozen_suite():
+    path = bench.bench_dir("bench-demo") / "demo-v1" / "suite.json"
+    suite = json.loads(path.read_text())
+    path.write_text(json.dumps({**suite, "frozen": True}))
+    try:
+        import_demo()
+    except bench.BenchError as e:
+        assert "frozen" in str(e), e
+    else:
+        raise AssertionError("re-importing a frozen suite was allowed")
+    finally:
+        path.write_text(json.dumps(suite))
 
 
 def test_clean_brief_and_parse_results():
@@ -41,6 +157,12 @@ def test_diff_paths_sort_into_test_modules_and_harness_files():
                                           ("tests/test_gone.py", True), ("tests/conftest.py", False)]
     assert bench.patch_files(patch)[-1] == "tests/conftest.py"
     assert bench.test_files(patch) == ["tests/test_a.py", "tests/my dir/b_test.py"]  # no deleted file, no conftest
+
+
+def test_cli_refuses_an_incomplete_import():
+    r = subprocess.run([sys.executable, str(BIN / "factory"), "bench", "import", "bench-demo"],
+                       capture_output=True, text=True, env={**os.environ, "FACTORY_HOME": str(HOME)})
+    assert r.returncode == 1 and r.stderr.startswith("factory: bench: import needs --from and --suite"), (r.returncode, r.stderr)
 
 
 def change_repo(name, before, after, config=()):
@@ -114,6 +236,30 @@ def test_split_change_reads_non_ascii_and_renamed_test_paths():
     assert sorted(bench.patch_files(patch)) == ["tests/test_new_name.py", "tests/test_old_name.py"], patch
 
 
+HOME_RUNNER = r"""
+import os, sys
+for k in sys.argv[1:]:
+    print("FAILED home::%s" % k if os.environ.get(k) == os.environ.get("BENCH_TEST_OPERATOR_" + k) else "PASSED home::%s" % k)
+"""
+
+
+def test_host_scoring_runs_with_a_fresh_home():
+    (TMP / "home_runner.py").write_text(HOME_RUNNER)
+    keys = ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA"]
+    saved = {k: os.environ.get(k) for k in keys}
+    for k in keys:
+        os.environ[k] = os.environ["BENCH_TEST_OPERATOR_" + k] = str(TMP / ("operator-" + k.lower()))
+    try:
+        (TMP / "home-co").mkdir()
+        suite = {"test_cmd": f"{shlex.quote(PY)} {shlex.quote((TMP / 'home_runner.py').as_posix())} " + " ".join(keys)}
+        results = bench.run_tests(TMP / "home-co", suite, [])
+    finally:
+        for k, v in saved.items():
+            os.environ.pop("BENCH_TEST_OPERATOR_" + k)
+            os.environ.pop(k) if v is None else os.environ.update({k: v})
+    assert results == {f"home::{k}": "PASSED" for k in keys}, results
+
+
 def test_split_change_drops_a_fix_that_changes_the_test_harness():
     for name, harness in (("h-src", "src/conftest.py"), ("h-cfg", "setup.cfg"), ("h-egg", "x.egg-info/entry_points.txt")):
         repo, base, fix = change_repo(name, {"a.txt": b"a\n"},
@@ -129,7 +275,37 @@ def test_split_change_drops_a_fix_that_changes_the_test_harness():
     assert "tests/conftest.py" in bench.split_change(repo, base, fix, bench.TEST_GLOBS)  # a test-side harness is hidden
 
 
+AUTOLOAD_RUNNER = r"""
+import os
+print("%s env::autoload" % ("PASSED" if os.environ.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD") == "1" else "FAILED"))
+"""
+
+
+def test_scoring_loads_no_pytest_plugin_by_entry_point():
+    (TMP / "autoload_runner.py").write_text(AUTOLOAD_RUNNER)
+    (TMP / "autoload-co").mkdir()
+    suite = {"test_cmd": f"{shlex.quote(PY)} {shlex.quote((TMP / 'autoload_runner.py').as_posix())}"}
+    assert bench.run_tests(TMP / "autoload-co", suite, []) == {"env::autoload": "PASSED"}
+
+
+def test_default_command_runs_the_real_pytest_not_one_on_the_branch():
+    if sys.version_info < (3, 11):  # -P is 3.11's
+        return
+    real, co = TMP / "site", TMP / "shadow-co"
+    real.mkdir()
+    co.mkdir()
+    (real / "pytest.py").write_text("def main():\n    print('PASSED real::t')\n    return 0\n")
+    (co / "pytest.py").write_text("print('PASSED fake::t')\ndef main():\n    return 0\n")
+    os.environ["PYTHONPATH"] = str(real)
+    try:
+        cmd = bench.DEFAULT_CMD.replace("python", shlex.quote(PY), 1)
+        assert bench.run_tests(co, {"test_cmd": cmd}, []) == {"real::t": "PASSED"}
+    finally:
+        del os.environ["PYTHONPATH"]
+
+
 if __name__ == "__main__":
+    setup()
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
             fn()

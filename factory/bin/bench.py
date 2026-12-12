@@ -1,20 +1,44 @@
 """Replay benchmark (RM-099): replay a project's merged changes through the factory, offline, and score them.
 
+Usage (through factory/bin/factory):
+  factory bench import <project> --from <owner/repo> --suite <name> [--limit N] [--clone-from <path>]
+                       [--test-cmd <cmd>]
+
 Everything lives in $FACTORY_HOME/projects/<project>/bench/. Design: docs/specs/2026-12-11-replay-benchmark-design.md
 """
 
 import fnmatch
+import json
+import os
 import re
+import shlex
 import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
+import archive  # factory/bin/archive.py: SECRET_ENV, the secrets a scoring run must not see
+import proc  # factory/bin/proc.py: proc.bash() is Git Bash on Windows, where "bash" on PATH can be WSL
+
+GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))  # tests point this at a stand-in
 TEST_GLOBS = ["tests/**", "**/test_*.py", "test_*.py"]
+# pytest is imported before the checkout goes on sys.path (-P), so a pytest.py or _pytest/ on the branch cannot stand in
+DEFAULT_CMD = ('python -P -c "import os, sys, pytest; sys.path.insert(0, os.getcwd()); sys.exit(pytest.main())" '
+               "-rA -q -p no:cacheprovider {files}")
 RESULT = re.compile(r"^(PASSED|FAILED|ERROR)\s+(\S+)", re.M)
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+USAGE = ("usage: factory bench import <project> --from <owner/repo> --suite <name> [--limit N] [--clone-from <path>] "
+         "[--test-cmd <cmd>]")
+# What a host scoring run sees as its home: an empty temp folder, not the operator's (HOME, USERPROFILE always).
+HOME_ENV = ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA")
 # Files the code under test can use to change how the tests run or report. Scoring puts back the fix's own copies.
 HARNESS = ("conftest.py", "pytest.ini", "pytest.toml", ".pytest.toml", ".pytest.ini", "tox.ini", "setup.cfg",
            "pyproject.toml", "sitecustomize.py", "usercustomize.py", "*.pth")
 # Folders whose files register plugins (entry points) for whatever imports from beside them: every file in one counts.
 HARNESS_DIRS = ("*.dist-info", "*.egg-info")
+PIPES = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
+             start_new_session=os.name != "nt")
 
 
 class BenchError(Exception):
@@ -23,6 +47,16 @@ class BenchError(Exception):
 
 class Drop(BenchError):
     """A merged change that cannot be a task; the message is the reason."""
+
+
+def home():
+    return Path(os.environ.get("FACTORY_HOME") or Path.home() / "factory-home")
+
+
+def bench_dir(project):
+    if not NAME.fullmatch(project):
+        raise BenchError(f"bad project name {project!r}")
+    return home() / "projects" / project / "bench"
 
 
 def git(*args, cwd=None):
@@ -35,6 +69,32 @@ def git(*args, cwd=None):
 
 def git_ok(*args, cwd=None):
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True).returncode == 0
+
+
+def gh_json(*args):
+    r = subprocess.run([*GH, *args], capture_output=True, encoding="utf-8", errors="replace")
+    if r.returncode:
+        raise BenchError(f"gh {' '.join(args[:2])}: {(r.stderr or r.stdout).strip()[:300]}")
+    return json.loads(r.stdout)
+
+
+def read_rows(path):
+    """The JSON objects in a .jsonl file; unreadable lines and a missing file give nothing."""
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    rows = []
+    for line in lines:
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            continue
+    return rows
+
+
+def write_rows(path, rows):
+    Path(path).write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8", newline="\n")
 
 
 def is_test(path, globs):
@@ -90,6 +150,24 @@ def parse_results(output):
     return {m.group(2): m.group(1) for m in RESULT.finditer(output)}
 
 
+def run_tests(checkout, suite, files):
+    """The suite's test command on `files` in `checkout`; {} on a timeout, which stops the run and all it started.
+    It runs on this host with its home folders pointed at an empty temp folder and the operator's tokens dropped; that is all
+    the isolation it gets. pytest loads no plugin it was not named (-p) on."""
+    cmd = (suite.get("test_cmd") or DEFAULT_CMD).replace("{files}", shlex.join(files))
+    timeout = suite.get("test_timeout_seconds", 1800)
+    env = {k: v for k, v in os.environ.items() if k not in archive.SECRET_ENV}
+    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    with tempfile.TemporaryDirectory(prefix="bench-home-", ignore_cleanup_errors=True) as fresh:
+        env.update({k: fresh for k in HOME_ENV if k in ("HOME", "USERPROFILE") or k in env})
+        p = subprocess.Popen([proc.bash(), "-c", cmd], cwd=checkout, env=env, **PIPES)
+        try:
+            out, err = proc.communicate(p, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return {}
+    return parse_results(out + "\n" + err)
+
+
 def checkout(repo, rev, dest):
     """A working copy of `repo` at `rev` in `dest`, sharing its objects."""
     git("clone", "-q", "--shared", "--no-checkout", str(repo), str(dest))
@@ -125,3 +203,117 @@ def split_change(mirror, base, fix, globs):
     # prefixes, unquoted paths, no renames (so patch_entries can read each path).
     return git("-c", "core.quotePath=false", "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color",
                "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", base, fix, "--", *tests, cwd=mirror)
+
+
+def validate(mirror, suite, base, fix, test_patch, work):
+    """(FAIL_TO_PASS, PASS_TO_PASS) for the change, or Drop with the reason."""
+    # ponytail: only the test files the change touched run, so PASS_TO_PASS is narrow; widen it to the whole
+    # suite if bench runs miss regressions outside those files.
+    files = test_files(test_patch)
+    if not files:
+        raise Drop("no test module to run")
+    before, after = Path(work) / "before", Path(work) / "after"
+    checkout(mirror, base, before)
+    if not put_hidden_tests(before, base, test_patch):
+        raise Drop("test_patch does not apply at base")
+    was = run_tests(before, suite, files)
+    checkout(mirror, fix, after)
+    now = run_tests(after, suite, files)
+    if not was or not now:
+        raise Drop("tests did not run")
+    if any(r != "PASSED" for r in now.values()):
+        raise Drop("tests fail after the change")
+    f2p = sorted(t for t in now if was.get(t) != "PASSED")
+    if not f2p:
+        raise Drop("no test fails before the change")
+    return f2p, sorted(t for t in now if was.get(t) == "PASSED")
+
+
+def brief(source, pr):
+    """The linked issue's title and body when the PR closes one, else the PR's; code removed."""
+    refs = pr.get("closingIssuesReferences") or []
+    item = gh_json("issue", "view", str(refs[0]["number"]), "-R", source, "--json", "title,body") if refs else pr
+    return f"{item['title']}\n\n{clean_brief(item.get('body'))}".strip()
+
+
+def import_suite(project, source, name, limit=20, clone_from=None, test_cmd=None):
+    """bench/<name>/tasks.jsonl, dropped.jsonl and suite.json from `source`'s merged PRs. Returns (kept, dropped)."""
+    if not NAME.fullmatch(name):
+        raise BenchError(f"bad suite name {name!r}")
+    root = bench_dir(project)
+    folder = root / name
+    old = folder / "suite.json"
+    if old.exists() and json.loads(old.read_text(encoding="utf-8")).get("frozen"):
+        raise BenchError(f"suite {name} is frozen: import a new suite version instead")
+    root.mkdir(parents=True, exist_ok=True)
+    mirror = root / "mirror.git"
+    if mirror.exists():
+        git("remote", "update", "--prune", cwd=mirror)
+    elif clone_from:
+        git("clone", "-q", "--mirror", clone_from, str(mirror))
+    elif subprocess.run([*GH, "repo", "clone", source, str(mirror), "--", "-q", "--mirror"]).returncode:
+        raise BenchError(f"could not clone {source}")
+    suite = {"suite": name, "source": source, "test_globs": TEST_GLOBS, "test_cmd": test_cmd or DEFAULT_CMD,
+             "smoke": [], "frozen": False}
+    prs = gh_json("pr", "list", "-R", source, "--state", "merged", "--limit", str(limit * 5),
+                  "--json", "number,title,body,mergeCommit,closingIssuesReferences")
+    kept, dropped = [], []
+    with tempfile.TemporaryDirectory(prefix="bench-import-", ignore_cleanup_errors=True) as tmp:
+        for pr in prs:
+            if len(kept) >= limit:
+                break
+            try:
+                fix = (pr.get("mergeCommit") or {}).get("oid")
+                if not fix:
+                    raise Drop("no merge commit")
+                base = git("rev-parse", f"{fix}^1", cwd=mirror).strip()
+                test_patch = split_change(mirror, base, fix, suite["test_globs"])
+                f2p, p2p = validate(mirror, suite, base, fix, test_patch, Path(tmp) / str(pr["number"]))
+                text = brief(source, pr)
+            except BenchError as e:
+                dropped.append({"source_pr": pr["number"], "reason": str(e)})
+                continue
+            kept.append({"instance_id": f"{name}-{len(kept) + 1}", "repo": str(mirror), "base_commit": base,
+                         "problem_statement": text, "test_patch": test_patch, "FAIL_TO_PASS": f2p,
+                         "PASS_TO_PASS": p2p, "source_pr": pr["number"], "fix_sha": fix})
+    folder.mkdir(exist_ok=True)
+    write_rows(folder / "tasks.jsonl", kept)
+    write_rows(folder / "dropped.jsonl", dropped)
+    (folder / "suite.json").write_text(json.dumps(suite, indent=2) + "\n", encoding="utf-8")
+    return kept, dropped
+
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def options(args, names, flags=()):
+    """{name: value} for `--name value` pairs and bare flags; BenchError on anything else."""
+    out, i = {}, 0
+    while i < len(args):
+        if args[i] in flags:
+            out[args[i]] = True
+            i += 1
+        elif args[i] in names and i + 1 < len(args):
+            out[args[i]] = args[i + 1]
+            i += 2
+        else:
+            raise BenchError(f"unexpected argument {args[i]!r}\n{USAGE}")
+    return out
+
+
+def main(argv):
+    try:
+        if argv[:1] == ["import"] and len(argv) >= 2:
+            o = options(argv[2:], {"--from", "--suite", "--limit", "--clone-from", "--test-cmd"})
+            if "--from" not in o or "--suite" not in o:
+                raise BenchError(f"import needs --from and --suite\n{USAGE}")
+            kept, dropped = import_suite(argv[1], o["--from"], o["--suite"], int(o.get("--limit", 20)),
+                                         o.get("--clone-from"), o.get("--test-cmd"))
+            print(f"kept {len(kept)}, dropped {len(dropped)}. Read {bench_dir(argv[1]) / o['--suite'] / 'tasks.jsonl'}, "
+                  "then set frozen in suite.json")
+            return 0
+        raise BenchError(USAGE)
+    except (BenchError, ValueError) as e:
+        print(f"factory: bench: {e}", file=sys.stderr)
+        return 1
