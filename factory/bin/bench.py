@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -37,6 +38,8 @@ USAGE = ("usage: factory bench import <project> --from <owner/repo> --suite <nam
 # What a host scoring run sees as its home: an empty temp folder, not the operator's (HOME, USERPROFILE always).
 HOME_ENV = ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA")
 TOKENS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN")
+# What a job leaves under work/<project>/ besides jobs/: docker mode's clones and the stage folders, by job id.
+JOB_STATE = ("worktrees", "runs", "sessions", "holdout-sessions", "caches/jobs", "caches/gate")
 # Files the code under test can use to change how the tests run or report. Scoring puts back the fix's own copies.
 HARNESS = ("conftest.py", "pytest.ini", "pytest.toml", ".pytest.toml", ".pytest.ini", "tox.ini", "setup.cfg",
            "pyproject.toml", "sitecustomize.py", "usercustomize.py", "*.pth")
@@ -373,6 +376,56 @@ def _setup_project(project, name):
                  "job_budget_usd": min(conf.get("job_budget_usd", 15), 15),
                  "daily_budget_usd": min(conf.get("daily_budget_usd", 100), 100)})
     config_path(project).write_text(json.dumps(conf, indent=2) + "\n", encoding="utf-8")
+
+
+def keep_branches(repo, bundle, exclude):
+    """Every branch of `repo` but main, past `exclude` (rev-list args), in `bundle`; nothing when there is none."""
+    heads = [h for h in git("for-each-ref", "--format=%(refname)", "refs/heads/", cwd=repo).split()
+             if h != "refs/heads/main"]
+    if not heads:
+        return
+    Path(bundle).parent.mkdir(parents=True, exist_ok=True)
+    r = subprocess.run(["git", "bundle", "create", str(bundle), *heads, "--not", *exclude], cwd=repo,
+                       capture_output=True, encoding="utf-8", errors="replace")
+    if r.returncode and "empty bundle" not in r.stderr:
+        raise BenchError(f"git bundle: {r.stderr.strip()[:300]}")
+
+
+def is_repo(path, bare=False):
+    """Whether `path` is itself a git repository (bare: a bare one), not a folder inside some other repository."""
+    path = Path(path)
+    return (path / "HEAD").is_file() and (path / "objects").is_dir() if bare else (path / ".git").exists()
+
+
+def move_job_state(project, dest):
+    """work/<project>/jobs and the job folders in JOB_STATE moved into `dest`, so the next job starts clean."""
+    work = home() / "work" / project
+    for name in ("jobs", *JOB_STATE):
+        if (work / name).exists():
+            Path(dest).mkdir(parents=True, exist_ok=True)
+            shutil.move(str(work / name), str(Path(dest) / name.replace("/", "-")))
+
+
+def reset_project(project, task, folder):
+    """origin.git made anew at the task's base, no job folders, and the engine's clone made anew from it, so neither
+    holds an object from after the base: job clones copy the engine clone's objects and local-mode worktrees share
+    them. What an interrupted or failed task left (unbundled branches, job folders) is kept in <folder>/stale/.
+    The caller holds the engine's run lock."""
+    work, origin = home() / "work" / project, bench_dir(project) / "origin.git"
+    repo, stale = work / "repo", folder / "stale"
+    if is_repo(origin, bare=True):  # a missing or broken one is made anew below
+        keep_branches(origin, stale / "origin.bundle", ["refs/heads/main"])
+    if is_repo(repo):
+        keep_branches(repo, stale / "clone.bundle", ["--remotes"])
+        for line in git("worktree", "list", "--porcelain", cwd=repo).splitlines()[1:]:
+            path = line[len("worktree "):]
+            if line.startswith("worktree ") and Path(path).exists():  # local mode's job worktrees; branches bundled
+                git_ok("worktree", "remove", "--force", path, cwd=repo)  # one git refuses is moved aside below
+    move_job_state(project, stale)
+    remove(work / "caches")  # the trusted package cache and its stamp: setup-base refills it from this task's base
+    fresh_origin(project, task)
+    remove(repo)
+    git("clone", "-q", "--no-local", origin.as_posix(), str(repo))  # as onboard did, but objects by fetch only
 
 
 @contextlib.contextmanager

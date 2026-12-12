@@ -1,4 +1,4 @@
-"""`factory bench` (RM-099): diff paths and pytest results, splitting a change, import, the offline gh, setup. No network, no model calls.
+"""`factory bench` (RM-099): diff paths and pytest results, splitting a change, import, the offline gh, setup, resetting a project. No network, no model calls.
 
 Run from anywhere: python factory/test_bench.py
 """
@@ -278,6 +278,38 @@ def test_setup_onboards_the_bench_project_with_the_offline_gh():
     (conf / "config.json").write_text(json.dumps({**c, "stage_timeout_minutes": 2, "retry_waits_seconds": [0]}, indent=2))
 
 
+def objects(repo):
+    """Every object id in a repo's object store, reachable or not."""
+    return set(subprocess.run(["git", "cat-file", "--batch-all-objects", "--batch-check=%(objectname)"], cwd=repo,
+                              capture_output=True, text=True, check=True).stdout.split())
+
+
+def fix_objects(*keys):
+    """The fix commits SHAS[k] and the hidden test blobs they added."""
+    out = set()
+    for k in keys:
+        out.add(SHAS[k])
+        for f in ("tests/test_feature.py", "tests/test_other.py"):
+            r = subprocess.run(["git", "rev-parse", "-q", "--verify", f"{SHAS[k]}:{f}"], cwd=SRC, capture_output=True, text=True)
+            out.update(r.stdout.split())
+    return out
+
+
+def test_reset_leaves_no_later_history_where_the_job_can_reach_it():
+    tasks = {t["instance_id"]: t for t in bench.load_suite("bench-demo", "demo-v1")[1]}
+    folder = bench.bench_dir("bench-demo") / "runs" / "reset-check" / "demo-v1-2"
+    folder.mkdir(parents=True)
+    bench.reset_project("bench-demo", tasks["demo-v1-2"], folder)
+    origin, clone = bench.bench_dir("bench-demo") / "origin.git", HOME / "work" / "bench-demo" / "repo"
+    later = fix_objects("a", "b", "c")
+    for repo in (origin, clone):
+        assert not later & objects(repo), (repo, later & objects(repo))
+    refs = bench.git("ls-remote", str(origin)).split()[1::2]
+    assert set(refs) <= {"HEAD", "refs/heads/main"}, refs
+    assert bench.git("rev-parse", "main", cwd=clone).strip() == SHAS["base"]
+    assert bench.git("rev-parse", "origin/main", cwd=clone).strip() == SHAS["base"]
+
+
 def test_split_change_reads_non_ascii_and_renamed_test_paths():
     test = "def test_cafe():\n    assert True\n".encode("utf-8")
     repo, base, fix = change_repo("cafe", {"a.txt": b"a\n"}, {"a.txt": b"b\n", "tests/test_café.py": test},
@@ -354,6 +386,21 @@ def test_scoring_loads_no_pytest_plugin_by_entry_point():
     (TMP / "autoload-co").mkdir()
     suite = {"test_cmd": f"{shlex.quote(PY)} {shlex.quote((TMP / 'autoload_runner.py').as_posix())}"}
     assert bench.run_tests(TMP / "autoload-co", suite, []) == {"env::autoload": "PASSED"}
+
+
+def test_reset_heals_a_missing_or_broken_origin_and_clone():
+    tasks = {t["instance_id"]: t for t in bench.load_suite("bench-demo", "demo-v1")[1]}
+    origin, clone = bench.bench_dir("bench-demo") / "origin.git", HOME / "work" / "bench-demo" / "repo"
+    for n, broken in enumerate(("missing", "empty")):
+        bench.remove(origin)
+        bench.remove(clone)
+        if broken == "empty":
+            origin.mkdir()
+            clone.mkdir()
+        folder = bench.bench_dir("bench-demo") / "runs" / "heal" / str(n)
+        folder.mkdir(parents=True)
+        bench.reset_project("bench-demo", tasks["demo-v1-2"], folder)
+        assert bench.git("rev-parse", "main", cwd=clone).strip() == SHAS["base"], broken
 
 
 def test_default_command_runs_the_real_pytest_not_one_on_the_branch():
