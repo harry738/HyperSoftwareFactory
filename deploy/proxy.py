@@ -21,6 +21,17 @@
   the default, with one message) is refused with 413, and more than 100 header lines with 431.
   From each response's anthropic-ratelimit- headers (only those: never the body, never a request header) it
   writes the subscription's 5-hour and 7-day window readings to $QUOTA_FILE, which `run` reads before each stage.
+
+  All of the above is the Claude lab: $MODEL_LAB unset or exactly `claude`. Any other $MODEL_LAB serves that lab
+  from $MODEL_PROFILE, a JSON object with exactly the keys paths (plain origin-form paths), auth_header (a header
+  name, never a framing or hop-by-hop one), auth_scheme ("Bearer" or ""), credential_env (the env var holding the
+  lab's credential, never CLAUDE_CODE_OAUTH_TOKEN, GH_TOKEN or GITHUB_TOKEN) and models (the allowed model names);
+  $MODEL_UPSTREAM_HOST must then be set explicitly. A missing or invalid profile is logged once (BAD_MODEL_PROFILE)
+  and every request gets 503. Such a lab accepts POST to its paths only, strips the client's credential headers
+  (the Claude ones and auth_header), injects `auth_header: auth_scheme $credential_env`, and refuses a chunked body
+  or one without Content-Length with 411. It reads the whole body before it connects upstream and pins the model:
+  a body that is not strict UTF-8 JSON, or whose top-level object has no, a duplicate or an unlisted `model`, is
+  refused with 403. The body is forwarded unchanged, and no quota file is written for such a lab.
 """
 
 import asyncio
@@ -68,6 +79,14 @@ STRIP_HEADERS = frozenset({
     "host", "authorization", "x-api-key", "connection", "proxy-connection",
     "keep-alive", "upgrade", "te", "trailer", "expect", "proxy-authorization",
 })
+MODEL_LAB = os.environ.get("MODEL_LAB", "claude")
+PROFILE_KEYS = frozenset({"paths", "auth_header", "auth_scheme", "credential_env", "models"})
+PROFILE_BAD_HEADERS = frozenset({
+    "content-length", "transfer-encoding", "host", "connection", "proxy-connection",
+    "keep-alive", "upgrade", "te", "trailer", "expect",
+})
+PROFILE_BAD_CREDENTIALS = frozenset({"CLAUDE_CODE_OAUTH_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"})
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 def files(which):
@@ -139,21 +158,77 @@ def refuse(writer, status):
     writer.write(f"HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode())
 
 
-def model_path_allowed(target):
-    """True only for plain ASCII origin-form paths on MODEL_PATHS (optional query string preserved)."""
+def origin_path(target):
+    """The path (before any query string) of a plain ASCII origin-form target, or None."""
     if not target.startswith("/") or any(ord(c) <= 0x20 or ord(c) >= 0x7F or c in ("\\", "#") for c in target):
-        return False
+        return None
     path = target.partition("?")[0]
-    if ".." in path.split("/"):
-        return False
-    return path in MODEL_PATHS
+    return None if ".." in path.split("/") else path
 
 
-def parse_model_headers(raw_lines):
-    """Parse and validate HTTP/1.1 headers for model reverse proxying.
+def model_path_allowed(target, paths=None):
+    """True only for plain ASCII origin-form paths on MODEL_PATHS, or on paths (optional query string preserved)."""
+    path = origin_path(target)
+    return path is not None and path in (MODEL_PATHS if paths is None else paths)
+
+
+def load_profile(env):
+    """(profile, None) for a valid MODEL_PROFILE in env, else (None, reason). Wrong JSON types are refused, not coerced."""
+    if "MODEL_PROFILE" not in env:
+        return None, "MODEL_PROFILE is not set"
+    try:
+        profile = json.loads(env["MODEL_PROFILE"])
+    except (ValueError, RecursionError):
+        return None, "MODEL_PROFILE is not JSON"
+    if not isinstance(profile, dict) or set(profile) != PROFILE_KEYS:
+        return None, f"MODEL_PROFILE must be an object with exactly the keys {', '.join(sorted(PROFILE_KEYS))}"
+    paths, header, scheme = profile["paths"], profile["auth_header"], profile["auth_scheme"]
+    cred, models = profile["credential_env"], profile["models"]
+    if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and origin_path(p) == p for p in paths):
+        return None, "paths must be a non-empty list of plain origin-form paths"
+    if not isinstance(header, str) or not HEADER_NAME.fullmatch(header) or header.lower() in PROFILE_BAD_HEADERS:
+        return None, "auth_header must be a header name, not a framing or hop-by-hop one"
+    if not isinstance(scheme, str) or scheme not in ("Bearer", ""):
+        return None, 'auth_scheme must be "Bearer" or ""'
+    if not isinstance(cred, str) or not ENV_NAME.fullmatch(cred) or cred.upper() in PROFILE_BAD_CREDENTIALS:
+        return None, "credential_env must be an env var name other than the Claude and GitHub tokens"
+    if not isinstance(models, list) or not models or not all(isinstance(m, str) and m for m in models):
+        return None, "models must be a non-empty list of non-empty strings"
+    if not env.get("MODEL_UPSTREAM_HOST"):
+        return None, "MODEL_UPSTREAM_HOST must be set explicitly"
+    return {**profile, "paths": frozenset(paths), "models": frozenset(models)}, None
+
+
+LAB_PROFILE = None  # the validated profile of a non-Claude MODEL_LAB; None refuses every request with 503
+if MODEL_LAB != "claude":
+    LAB_PROFILE, _why = load_profile(os.environ)
+    if _why:
+        print(f"BAD_MODEL_PROFILE {MODEL_LAB[:40]!r}: {_why}", flush=True)
+
+
+class _Pairs(list):
+    """A JSON object kept as its key-value pairs, so duplicate keys stay visible."""
+
+
+def pinned_model(body, models):
+    """(allowed, model) for a request body: allowed only when it is strict UTF-8 JSON whose top-level object has
+    exactly one `model` member, a string listed in models. model is that string, or None; nothing else is read."""
+    try:
+        value = json.loads(body.decode("utf-8"), object_pairs_hook=_Pairs)
+    except Exception:  # bad UTF-8 or JSON, RecursionError on deep nesting: whatever it is, refuse
+        return False, None
+    if not isinstance(value, _Pairs):
+        return False, None
+    named = [v for k, v in value if k == "model"]
+    model = named[0] if len(named) == 1 and isinstance(named[0], str) else None
+    return model is not None and model in models, model
+
+
+def parse_model_headers(raw_lines, strip=()):
+    """Parse and validate HTTP/1.1 headers for model reverse proxying; strip names more (lower-case) headers to drop.
     Returns (forwarded_headers, content_length, chunked, expect_continue). Raises ValueError on malformed/smuggled framing."""
     headers = []
-    hop = set(STRIP_HEADERS)
+    hop = set(STRIP_HEADERS) | set(strip)
     content_length = None
     chunked = False
     expect_continue = False
@@ -293,15 +368,17 @@ def record_quota(header_lines, status=None):
         print(f"FAIL_QUOTA {e}", flush=True)
 
 
-async def forward_response(up_reader, writer, relayed=None):
-    """Forward response status, headers (forcing Connection: close), and stream body byte-for-byte."""
+async def forward_response(up_reader, writer, relayed=None, quota=True):
+    """Forward response status, headers (forcing Connection: close), and stream body byte-for-byte.
+    quota=False (a non-Claude lab) never calls record_quota()."""
     head = await asyncio.wait_for(up_reader.readuntil(b"\r\n\r\n"), 300)
     if relayed is not None:
         relayed.append(True)
     lines = head[:-4].split(b"\r\n")
     parts = lines[0].split(b" ", 2)
     status = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
-    record_quota(lines[1:], status)
+    if quota:
+        record_quota(lines[1:], status)
     out = [lines[0]]
     for line in lines[1:]:
         if line.split(b":", 1)[0].strip().lower() in (b"connection", b"keep-alive"):
@@ -339,7 +416,80 @@ async def handle(reader, writer):
             upstream.close()
 
 
+async def handle_lab_model(reader, writer):
+    """handle_model for a non-Claude MODEL_LAB: every check, and the whole body, before any upstream connection."""
+    upstream = None
+    try:
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 30)
+        profile = LAB_PROFILE
+        if profile is None:
+            return refuse(writer, "503 Service Unavailable")
+        lines = head[:-4].split(b"\r\n")
+        parts = lines[0].decode("ascii").split(" ")
+        if len(parts) != 3 or parts[2] not in ("HTTP/1.1", "HTTP/1.0"):
+            return refuse(writer, "400 Bad Request")
+        if len(lines) - 1 > MAX_HEADER_LINES:
+            return refuse(writer, "431 Request Header Fields Too Large")
+        method, target, _ = parts
+        if method != "POST" or not model_path_allowed(target, profile["paths"]):
+            print(f"DENY_MODEL {method[:20]!r} {target[:200]!r}", flush=True)
+            return refuse(writer, "403 Forbidden")
+        try:
+            headers, content_length, chunked, expect_continue = parse_model_headers(
+                lines[1:], strip={profile["auth_header"].lower()})
+        except ValueError:
+            return refuse(writer, "400 Bad Request")
+        if chunked or content_length is None:
+            return refuse(writer, "411 Length Required")
+        if content_length > MODEL_MAX_BODY:
+            print(f"DENY_MODEL body {content_length} over {MODEL_MAX_BODY}", flush=True)
+            return refuse(writer, "413 Content Too Large")
+        credential = os.environ.get(profile["credential_env"], "").strip()
+        if not credential or "\r" in credential or "\n" in credential:
+            print(f"FAIL_MODEL missing {profile['credential_env']}", flush=True)
+            return refuse(writer, "503 Service Unavailable")
+        if expect_continue:
+            writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+            await writer.drain()
+        body = bytearray()
+        while len(body) < content_length:
+            data = await asyncio.wait_for(reader.read(min(65536, content_length - len(body))), 300)
+            if not data:
+                raise EOFError("truncated request body")
+            body += data
+        allowed_model, model = pinned_model(bytes(body), profile["models"])
+        if not allowed_model:
+            print("DENY_MODEL model" + ("" if model is None else f" {model[:100]!r}"), flush=True)
+            return refuse(writer, "403 Forbidden")
+        try:
+            up_reader, upstream = await connect(MODEL_HOST, MODEL_UPSTREAM_PORT,
+                                                allow_private=MODEL_ALLOW_PRIVATE, tls=MODEL_UPSTREAM_TLS)
+        except OSError as e:
+            print(f"FAIL_MODEL {MODEL_HOST}: {e}", flush=True)
+            return refuse(writer, "502 Bad Gateway")
+        print(f"ALLOW_MODEL {method} {target[:200]}", flush=True)
+        auth = f"{profile['auth_scheme']} {credential}" if profile["auth_scheme"] else credential
+        out_head = [
+            f"POST {target} HTTP/1.1",
+            f"Host: {MODEL_HOST}",
+            f"{profile['auth_header']}: {auth}",
+            "Connection: close",
+            *(f"{k}: {v}" for k, v in headers),
+        ]
+        upstream.write(("\r\n".join(out_head) + "\r\n\r\n").encode("latin1") + bytes(body))
+        await upstream.drain()
+        await forward_response(up_reader, writer, quota=False)
+    except (OSError, ValueError, EOFError, asyncio.TimeoutError, asyncio.LimitOverrunError):
+        pass
+    finally:
+        writer.close()
+        if upstream:
+            upstream.close()
+
+
 async def handle_model(reader, writer):
+    if MODEL_LAB != "claude":
+        return await handle_lab_model(reader, writer)
     upstream = None
     relayed = []
     try:

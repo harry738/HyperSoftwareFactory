@@ -198,15 +198,15 @@ def test_ignores_git_repository_overrides():
     other.mkdir()
     git = ["git", "-c", "user.email=t@example.test", "-c", "user.name=t", "-c", "commit.gpgsign=false",
            "-c", f"core.hooksPath={os.devnull}"]
-    subprocess.run([*git, "init", "-q", "-b", "main"], cwd=other, env=CLEAN_ENV, check=True, capture_output=True, text=True)
+    subprocess.run([*git, "init", "-q", "-b", "main"], cwd=other, env=CLEAN_ENV, check=True, stdout=subprocess.PIPE, text=True)
     (other / "readme.txt").write_text("untouched\n")
-    subprocess.run([*git, "add", "-A"], cwd=other, env=CLEAN_ENV, check=True, capture_output=True, text=True)
-    subprocess.run([*git, "commit", "-q", "-m", "init"], cwd=other, env=CLEAN_ENV, check=True, capture_output=True, text=True)
+    subprocess.run([*git, "add", "-A"], cwd=other, env=CLEAN_ENV, check=True, stdout=subprocess.PIPE, text=True)
+    subprocess.run([*git, "commit", "-q", "-m", "init"], cwd=other, env=CLEAN_ENV, check=True, stdout=subprocess.PIPE, text=True)
     before = snapshot(other)
     res = drive(GIT_INDEX_FILE=str(other / ".git" / "index"), GIT_DIR=str(other / ".git"), GIT_WORK_TREE=str(other))
     assert res.returncode == 0 and "test-drive: done." in res.stdout, res.stdout + res.stderr
     assert snapshot(other) == before, "test-drive modified an external git repository via GIT_* overrides"
-    status = subprocess.run(["git", "-C", str(other), "status", "--porcelain"], env=CLEAN_ENV, check=True, capture_output=True, text=True)
+    status = subprocess.run(["git", "-C", str(other), "status", "--porcelain"], env=CLEAN_ENV, check=True, stdout=subprocess.PIPE, text=True)
     assert status.stdout == "", status.stdout
 
 

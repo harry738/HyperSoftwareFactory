@@ -19,7 +19,9 @@ line with exactly these fields, optionally lab, and no others:
                  script or git role, and for an agent stage unless the central and project configs, read here,
                  let it serve the role and project (proc.lab_serves) and this version has its route (proc.LAB_ROUTES).
                  Such a stage joins <FACTORY_MODEL_NETWORK>-<lab> instead of the model network, gets only that lab's
-                 route environment and placeholder, never Claude's, and no session folder.
+                 route environment and placeholder, never Claude's, and its own session folder, sessions/<lab>/<job>
+                 (holdout-<lab>-sessions/<job> for the holdout), mounted writable at the route's home, a plain path
+                 under /home/factory/ outside /home/factory/.claude; a route whose home is not is refused.
 
 The launcher, not the caller, decides everything else: the image and the CPU, memory and process limits, the
 unprivileged user, no capabilities, no-new-privileges, a read-only root filesystem, a tmpfs for /tmp, removal on exit,
@@ -36,7 +38,10 @@ pointing at egress-model and a synthetic placeholder token, and the mounts, all 
   /job                    the stage's inputs, a copy of the job folder without the engine records, read-only; for
                           setup, setup-base, setup-gate and checks, only the script; for sync, only the bundle it
                           fetches
-  /home/factory/.claude   the job's Claude session folder, writable, so a retried stage can resume (agent stages)
+  /home/factory/.claude   Claude's: the job's Claude session folder, sessions/<job> (holdout-sessions/<job> for the
+                          holdout), writable, so a retried stage can resume (agent stages). Another lab's stage gets
+                          its own instead, at its route's home: sessions/<lab>/<job>, and for the holdout a separate
+                          holdout-<lab>-sessions/<job>
   /checks                 the builder only: the project's checks.sh and nothing else of its config folder, read-only
   /cache                  the project's package cache, with XDG_CACHE_HOME and npm_config_cache pointing into it:
                           the job's private cache, writable, for the builder and setup; the project's trusted cache,
@@ -115,6 +120,10 @@ ROLES = sorted([*(p.stem for p in proc.AGENTS.glob("*.md")), *SCRIPTS])
 WRITES_WORK = {"builder", "setup", "setup-base", "setup-gate", "checks", "sync"}  # every other role's is read-only
 GATE = {"setup-gate", "checks"}  # the gate's runs: on its clean checkout, never the job's working copy
 BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*")
+# A non-Claude lab's session mount target (proc.LAB_ROUTES[lab]["home"]): a plain path under /home/factory/, so no
+# comma adds a mount option and no .. leaves it; never Claude's own folder or anything in it.
+LAB_HOME = re.compile(r"/home/factory(/[A-Za-z0-9._-]+)+")
+CLAUDE_HOME = proc.LAB_ROUTES["claude"]["home"]
 CACHE_ENV = {"XDG_CACHE_HOME": "/cache", "npm_config_cache": "/cache/npm"}
 
 
@@ -162,6 +171,11 @@ def plan(req):
             raise Refused(why)
         if lab not in proc.LAB_ROUTES:
             raise Refused(f"no container route for lab {lab} in this HSF version")
+        home = proc.LAB_ROUTES[lab].get("home")
+        if not (isinstance(home, str) and LAB_HOME.fullmatch(home) and not {".", ".."} & set(home.split("/"))
+                and home != CLAUDE_HOME and not home.startswith(CLAUDE_HOME + "/")):
+            raise Refused(f"lab {lab}: its route's home must be a plain path under /home/factory/ outside "
+                          f"{CLAUDE_HOME}, not {home!r}")
     if not (isinstance(command, list) and command and all(isinstance(a, str) for a in command)):
         raise Refused("command must be a non-empty list of strings")
     if not (isinstance(env, dict) and all(isinstance(v, str) for v in env.values())):
@@ -232,7 +246,10 @@ def plan(req):
             *mount("/job", f"{run}/in", True),
             # RM-070: the holdout stage's session is its own, so no later stage of the job reads what it wrote
             *(mount("/home/factory/.claude", ("holdout-" if role == "holdout" else "") + f"sessions/{job}", False)
-              if agent and lab == "claude" else []),  # per-lab session folders: design slice 4b
+              if agent and lab == "claude" else []),
+            # RM-088 slice 4b: any other lab's session is its own, at its CLI's config folder, and the holdout's apart
+            *(mount(route["home"], f"holdout-{lab}-sessions/{job}" if role == "holdout" else f"sessions/{lab}/{job}",
+                    False) if agent and lab != "claude" else []),
             *(mount("/checks", f"{run}/checks", True) if role == "builder" else []),
             *(mount("/cache", *cache) if cache else []),
             "--workdir", "/work", *(a for k, v in proxy_env.items() for a in ("-e", f"{k}={v}")),

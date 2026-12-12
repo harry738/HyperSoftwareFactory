@@ -28,7 +28,7 @@ def child_env(**set_vars):
 
 def status():
     return subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain", "--ignored"],
-                          capture_output=True, text=True, check=True).stdout
+                          stdout=subprocess.PIPE, text=True, check=True).stdout
 
 
 def assert_stopped(res, what):
@@ -75,7 +75,7 @@ def test_stop_hook_without_the_variables_does_not_block():
 
 def test_no_script_names_the_legacy_layout():
     files = subprocess.run(["git", "-C", str(ROOT), "ls-files", "factory/bin/"],
-                           capture_output=True, text=True, check=True).stdout.split()
+                           stdout=subprocess.PIPE, text=True, check=True).stdout.split()
     assert files, "git lists no files under factory/bin/"
     for name in files:
         text = (ROOT / name).read_text(encoding="utf-8")

@@ -5,6 +5,11 @@
 # the working directory. Keep it fast, deterministic and non-interactive, and
 # never let it rewrite files (no auto-fix, no formatter in write mode).
 #
+# The gate sets FACTORY_GATE=1. Without it this is the builder's own run (its
+# checks command and its Stop hook): run only the tests for the files the branch
+# changed there, so the builder's checks fit its stage limit, and leave the full
+# suite to the gate and CI (config/self.example/checks.sh does this).
+#
 # Replace the block below with this project's checks. A worked example for a
 # Next.js app (lint, typecheck, unit tests, build, Playwright walkthrough) is in
 # reference/binley/checks.sh.
