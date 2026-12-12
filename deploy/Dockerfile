@@ -41,6 +41,37 @@ RUN if [ -n "$PLAYWRIGHT_VERSION" ]; then \
       npx -y "playwright@$PLAYWRIGHT_VERSION" install --with-deps chromium && chmod -R a+rX /ms-playwright; \
     fi
 
+# The codex and gemini CLIs (RM-088), off by default. A version installs exactly that npm release, and only when the
+# fetched tarball's sha512 equals the integrity given in SRI form (`npm view <package>@<version> dist.integrity`);
+# a version without an integrity fails the build. The package names are unconfirmed until the operator spike.
+# ponytail: the integrity covers the CLI's own tarball only; npm resolves its dependencies at build time, unpinned.
+ARG CODEX_CLI_VERSION=
+ARG CODEX_CLI_INTEGRITY=
+ARG GEMINI_CLI_VERSION=
+ARG GEMINI_CLI_INTEGRITY=
+RUN if [ -n "$CODEX_CLI_VERSION" ]; then \
+      set -eu; \
+      if [ -z "$CODEX_CLI_INTEGRITY" ]; then echo "CODEX_CLI_VERSION needs CODEX_CLI_INTEGRITY" >&2; exit 1; fi; \
+      pkg=@openai/codex; tmp=$(mktemp -d); \
+      npm pack --silent --pack-destination "$tmp" "$pkg@$CODEX_CLI_VERSION" >/dev/null; \
+      set -- "$tmp"/*.tgz; tarball=$1; \
+      actual=$(python -c 'import base64, hashlib, sys; print("sha512-" + base64.b64encode(hashlib.sha512(open(sys.argv[1], "rb").read()).digest()).decode())' "$tarball"); \
+      if [ "$actual" != "$CODEX_CLI_INTEGRITY" ]; then echo "$pkg@$CODEX_CLI_VERSION is $actual, not CODEX_CLI_INTEGRITY" >&2; exit 1; fi; \
+      npm install -g "$tarball"; \
+      rm -rf "$tmp"; \
+    fi
+RUN if [ -n "$GEMINI_CLI_VERSION" ]; then \
+      set -eu; \
+      if [ -z "$GEMINI_CLI_INTEGRITY" ]; then echo "GEMINI_CLI_VERSION needs GEMINI_CLI_INTEGRITY" >&2; exit 1; fi; \
+      pkg=@google/gemini-cli; tmp=$(mktemp -d); \
+      npm pack --silent --pack-destination "$tmp" "$pkg@$GEMINI_CLI_VERSION" >/dev/null; \
+      set -- "$tmp"/*.tgz; tarball=$1; \
+      actual=$(python -c 'import base64, hashlib, sys; print("sha512-" + base64.b64encode(hashlib.sha512(open(sys.argv[1], "rb").read()).digest()).decode())' "$tarball"); \
+      if [ "$actual" != "$GEMINI_CLI_INTEGRITY" ]; then echo "$pkg@$GEMINI_CLI_VERSION is $actual, not GEMINI_CLI_INTEGRITY" >&2; exit 1; fi; \
+      npm install -g "$tarball"; \
+      rm -rf "$tmp"; \
+    fi
+
 # git: commit identity, and HTTPS auth from GH_TOKEN with nothing written to disk.
 RUN git config --system user.name "Software Factory" \
  && git config --system user.email "factory@localhost" \

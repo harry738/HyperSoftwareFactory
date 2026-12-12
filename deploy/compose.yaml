@@ -4,6 +4,7 @@
 # control: the engine and the GitHub token, no Docker socket. launcher: the Docker socket, no network.
 # egress: control's proxy (the control list). egress-jobs: the job containers' proxy (project registries only).
 # egress-model: authenticating reverse proxy for agent stages only (injects the model login outside job containers).
+# egress-model-<lab>: the same for another lab's login (codex, gemini), opt-in through its profile lab-<lab>.
 # Job containers are not services: the launcher starts one per stage run.
 name: software-factory
 
@@ -28,6 +29,11 @@ services:
         # RM-108: the image's version and commit labels, and the commit factory --version reports without .git.
         HSF_VERSION: ${HSF_VERSION:-}
         HSF_REVISION: ${HSF_REVISION:-}
+        # RM-088: the codex and gemini CLIs; empty installs nothing, a version needs its tarball's sha512 integrity.
+        CODEX_CLI_VERSION: ${CODEX_CLI_VERSION:-}
+        CODEX_CLI_INTEGRITY: ${CODEX_CLI_INTEGRITY:-}
+        GEMINI_CLI_VERSION: ${GEMINI_CLI_VERSION:-}
+        GEMINI_CLI_INTEGRITY: ${GEMINI_CLI_INTEGRITY:-}
       # A version tag beside software-factory:local, which every service and job container runs.
       tags: ["software-factory:${HSF_VERSION:-dev}"]
     command: ["factory", "supervise"]
@@ -118,6 +124,41 @@ services:
       # Passed through only when set in the shell or deploy/.env; never enters job containers.
       - CLAUDE_CODE_OAUTH_TOKEN
 
+  # RM-088, opt-in: `docker compose -f deploy/compose.yaml --profile lab-<lab> up -d egress-model-<lab>`.
+  # Each lab's proxy holds only its own credential, on a model network of its own, and mounts nothing. Passed through
+  # from the shell or deploy/.env: MODEL_UPSTREAM_HOST, MODEL_PROFILE and FACTORY_LAB_<LAB>_TOKEN.
+  egress-model-codex:
+    <<: *locked
+    pull_policy: never
+    profiles: ["lab-codex"]
+    command: ["python", "/opt/factory/deploy/proxy.py"]
+    networks: [model-codex, outside] # the only member of model-codex besides codex agent stage containers
+    pids_limit: 256
+    mem_limit: 256m
+    environment:
+      - PROXY_MODE=model
+      - MODEL_PORT=3129
+      - MODEL_LAB=codex
+      - MODEL_UPSTREAM_HOST
+      - MODEL_PROFILE
+      - FACTORY_LAB_CODEX_TOKEN
+
+  egress-model-gemini:
+    <<: *locked
+    pull_policy: never
+    profiles: ["lab-gemini"]
+    command: ["python", "/opt/factory/deploy/proxy.py"]
+    networks: [model-gemini, outside] # the only member of model-gemini besides gemini agent stage containers
+    pids_limit: 256
+    mem_limit: 256m
+    environment:
+      - PROXY_MODE=model
+      - MODEL_PORT=3129
+      - MODEL_LAB=gemini
+      - MODEL_UPSTREAM_HOST
+      - MODEL_PROFILE
+      - FACTORY_LAB_GEMINI_TOKEN
+
   # RM-057, opt-in: `docker compose -f deploy/compose.yaml --profile console up -d console`, then http://127.0.0.1:8020/.
   # The dashboard, read-only: no token, the factory home and job records mounted read-only, every POST refused
   # (FACTORY_DASHBOARD_READONLY), and published on the host's 127.0.0.1 only. Not in control: control's network
@@ -157,6 +198,16 @@ networks:
       com.docker.network.bridge.gateway_mode_ipv4: isolated
   model:
     name: software-factory-model # the launcher adds agent stages only (never setup, checks, bundle or sync)
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+  model-codex:
+    name: software-factory-model-codex # the launcher's FACTORY_MODEL_NETWORK plus -codex
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+  model-gemini:
+    name: software-factory-model-gemini # the launcher's FACTORY_MODEL_NETWORK plus -gemini
     internal: true
     driver_opts:
       com.docker.network.bridge.gateway_mode_ipv4: isolated
