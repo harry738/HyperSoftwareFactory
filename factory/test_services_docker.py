@@ -116,6 +116,7 @@ def host():
                  "import os; print(os.stat('/var/run/docker.sock').st_gid)")
     assert gid.returncode == 0, gid.stderr
     engine = None
+    td.stop_on_sigterm()
     try:
         for v in (work, sock):
             assert docker("volume", "create", v).returncode == 0
@@ -142,8 +143,8 @@ def host():
             if "listening" in docker("logs", launcher).stdout:
                 break
             time.sleep(0.2)
-        engine = subprocess.Popen(["docker", "run", "--rm", "--network", "none", "-v", f"{work}:/vol", "-v",
-                                   f"{sock}:/run/launcher", td.IMAGE, "python", ME, "control"],
+        engine = subprocess.Popen(["docker", "run", "--rm", "--name", f"factory-test-engine-{tag}", "--network", "none",
+                                   "-v", f"{work}:/vol", "-v", f"{sock}:/run/launcher", td.IMAGE, "python", ME, "control"],
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
         ready = f"/vol/demo/runs/{JOB}/gate/work/ready"
@@ -188,9 +189,7 @@ def host():
     finally:
         if engine:
             engine.kill()
-        docker("rm", "-f", launcher, bystander, old_db)
-        for c in docker("ps", "-aq", "--filter", mine).stdout.split():
-            docker("rm", "-f", "-v", c)
+        td.remove_containers(tag, work)  # with the engine's, which killing its `docker run` leaves running
         for net in (*docker("network", "ls", "-q", "--filter", mine).stdout.split(), jobs, model, inside, apart):
             docker("network", "rm", net)
         for v in (work, sock):

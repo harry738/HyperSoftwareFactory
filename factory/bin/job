@@ -18,6 +18,8 @@ Usage:
                                  needs-info or needs-human → rejected, with your reason (stdin) as rejection.md.
                                  A job with a PR needs both flags: where its work went, and the commit that carries
                                  it (for archived, the archive's head_sha). Recorded in job.json and events.jsonl
+  job superseded                 a waiting job whose issue was closed elsewhere: rejected (archived first), or with an
+                                 open PR of its own, kept with a line in decision.md
   job stop <job>                 a limit was hit: any running stage → needs-human, with the reason (stdin)
   job retry <job> [<approval>]   put a stopped job back in the stage it stopped in, with a fresh budget. Without
                                  <approval> it only shows what it would retry, and the approval for exactly that
@@ -1315,8 +1317,9 @@ def record_disposition(job, given, archived, reason):
     if job.get("disposition"):
         return
     head = json.loads((archived / "manifest.json").read_text())["head_sha"] if archived else None
-    if given:
-        (kind, sha), by = given, operator()
+    if given:  # (kind, sha) from `job reject`, or (kind, sha, "factory") from `job superseded`
+        kind, sha, *who = given
+        by = who[0] if who else operator()
     elif archived and not job["pr"]:
         kind, sha, by = "archived", head, "factory"
     else:
@@ -1805,6 +1808,29 @@ def rerun_once(job, checks, sha=None):
     return None
 
 
+FAILED_FILE = re.compile(r"test\.sh: FAILED (\S+)")  # scripts/test.sh's last line for a failing test file
+
+
+def ci_logs(checks, keep=40):
+    """(check, failing test file or None, the last `keep` lines of its failed-step log) per check. Only GitHub
+    Actions checks have a log; one `gh` cannot read names no file."""
+    out = []
+    for c in checks:
+        found = CI_LINK.search(c.get("link") or "")
+        res = run([*GH, "run", "view", "--job", found[2], "--log-failed"], check=False) if found else None
+        # each `gh` log line is "job<TAB>step<TAB>time text"; the third field keeps the text, tabs and all
+        lines = [line.split("\t", 2)[-1] for line in (res.stdout if res and res.returncode == 0 else "").splitlines()]
+        files = [m[1] for line in lines if (m := FAILED_FILE.search(line))]
+        out.append((c, files[-1] if files else None, "\n".join(lines[-keep:])))
+    return out
+
+
+def run_of(check):
+    """The GitHub Actions run id behind a check, or None."""
+    found = CI_LINK.search(check.get("link") or "")
+    return found and found[1]
+
+
 def rerun(checks):
     """Re-run the failed jobs of the GitHub Actions runs behind these checks. What `gh` said for any it refused."""
     refused = []
@@ -2225,7 +2251,7 @@ def cmd_pr_feedback(job):
     if job["stage"] != "needs-human" or not job["pr"] or job.get("stopped_in") in {"intake", "spec"}:
         return print(f"{job['id']}: nothing")
     trusted, since = {operator(), *CONFIG.get("trusted_logins", [])}, job["ended"]
-    pr = gh_json("pr", "view", str(job["pr"]), "--json", "reviews,comments,headRefOid")
+    pr = gh_json("pr", "view", str(job["pr"]), "--json", "reviews,comments,headRefOid,files")
     said = [(r["submittedAt"], r["body"]) for r in pr["reviews"] if r["author"]["login"] in trusted
             and (r["state"] == "CHANGES_REQUESTED" or r["body"].startswith("/factory"))]
     said += [(c["createdAt"], c["body"]) for c in pr["comments"]
@@ -2263,10 +2289,30 @@ def cmd_pr_feedback(job):
                 if not said:
                     print(f"{job['id']}: nothing")
                 return
+            if any(c["bucket"] == "pending" for c in checks):  # logs and re-runs wait for the run to finish
+                return print(f"{job['id']}: nothing")
+            logs = ci_logs(failed)
+            # A check naming no file in a run where another check names one (a summary gate over `needs:` legs)
+            # follows that leg: `gh run rerun <id> --failed` re-runs it too.
+            ran = {run_of(c) for c, f, _ in logs if f}
+            named = {f for c, f, _ in logs if f or run_of(c) not in ran}
+            # #479: every failing test file is one the branch does not touch (a host or runner flake): re-run once
+            if None not in named and not named & {f["path"] for f in pr.get("files") or []} \
+                    and (why := rerun_once(job, failed, pr["headRefOid"])) != "It failed again after one re-run.":
+                if why:  # GitHub refused it: try again next tick rather than spend a round
+                    return print(f"{job['id']}: CI failed on PR #{job['pr']} in {', '.join(sorted(named))}, which "
+                                 "the change does not touch. " + why.splitlines()[0])
+                save(job)
+                append_event({"type": "ci-rerun", "at": now(), "job": job["id"], "issue": job.get("issue"),
+                              "pr": job["pr"], "sha": pr["headRefOid"], "files": sorted(named),
+                              "policy_id": current_policy(), "hsf": proc.hsf()})
+                return print(f"{job['id']}: CI failed on PR #{job['pr']} in {', '.join(sorted(named))}, which the "
+                             "change does not touch; re-ran it once")
             job["ci_feedback_sha"], job["ci_class"] = pr["headRefOid"], kind
-            return cmd_feedback(job, "CI failed on the pull request. Fix the cause, not the check.\n\n"
-                                + "\n".join(f"- {c['name']}: {c['link']}" for c in failed),
-                                who="CI on the pull request", keep_budget=True)
+            return cmd_feedback(job, "CI failed on the pull request. Fix the cause, not the check.\n\n" + "\n\n".join(
+                f"- {c['name']}: {c['link']}" + (f"\n  failing test file: {f}" if f else "")
+                + (f"\n\n```\n{tail}\n```" if tail else "") for c, f, tail in logs),
+                who="CI on the pull request", keep_budget=True)
     print(f"{job['id']}: nothing")
 
 
@@ -2347,6 +2393,55 @@ def cmd_reject(job, text, disposition=None, sha=None):
     (job_dir(job["id"]) / "rejection.md").write_text(f"REJECTED\n\nBy @{operator()} while the job was {job['stage']}.\n\n{text.strip()}\n")
     save(advance(sync(job), "rejected", given))
     print(f"{job['id']}: rejected")
+
+
+def cmd_superseded():
+    """#480 (RM-109): a waiting job whose issue was closed elsewhere ends rejected through `advance`, so its work is
+    archived first and the disposition, the event row and the issue comment are a manual reject's. A job with an open
+    PR, or a PR job.json never recorded that merged, is kept, with a line in decision.md."""
+    landed = lambda sha, onto: run(["git", "merge-base", "--is-ancestor", sha, onto], check=False).returncode == 0
+    for j in all_jobs():
+        if j["stage"] not in WAITING:
+            continue
+        try:
+            issue = gh_json("issue", "view", str(j["issue"]), "--json", "state,closedByPullRequestsReferences")
+            if issue["state"] != "CLOSED":
+                continue
+            if j["pr"]:
+                if (state := pr_state(j)) == "MERGED":  # cmd_queue's
+                    continue
+            else:  # `gh pr create` ran but job.json never got the number: look the branch up
+                found = {p["state"] for p in gh_json("pr", "list", "--head", j["branch"], "--state", "all",
+                                                     "--json", "state")} if j.get("branch") else set()
+                state = next((s for s in ("OPEN", "MERGED", "CLOSED") if s in found), None)
+            by = ", ".join(f"#{n}" for n in (p["number"] for p in issue.get("closedByPullRequestsReferences") or [])
+                           if gh_json("pr", "view", str(n), "--json", "state")["state"] == "MERGED")
+            closed = f"Issue #{j['issue']} was closed" + (f" by PR {by}" if by else " (GitHub reports no closing PR)")
+            given, why = None, ""
+            if state == "CLOSED":  # its PR closed unmerged: the work is in the archive or already on the base
+                archived = archive_first(j)
+                head = archived and json.loads((archived / "manifest.json").read_text())["head_sha"]
+                tip = (run(["git", "ls-remote", "origin", f"refs/heads/{j['branch']}"]).stdout.split() or [None])[0]
+                if archived and (not tip or landed(tip, head)):
+                    given = ("archived", head, "factory")
+                elif not archived and tip and landed(tip, f"origin/{BASE}"):
+                    given = ("ported", tip, "factory")
+                else:  # a commit pushed from elsewhere is on the branch only: deleting it would lose it
+                    why = f" (its branch is at {tip or 'nothing'}, the archive at {head or 'nothing'})"
+            if state in ("OPEN", "MERGED") or (state and not given):
+                note, d = f"{closed}; this job is kept for a person{why}.", job_dir(j["id"]) / "decision.md"
+                if note not in (d.read_text() if d.exists() else ""):
+                    with d.open("a") as f:
+                        f.write(f"\n{note}\n")
+                    print(f"{j['id']}: {note}")
+                continue
+            (job_dir(j["id"]) / "rejection.md").write_text(
+                f"REJECTED\n\nBy the factory while the job was {j['stage']}.\n\n{closed}, and this job has no open PR "
+                "of its own. Its unmerged work, if any, is archived in the job's archive/ folder.\n")
+            save(advance(sync(j), "rejected", given))
+            print(f"{j['id']}: rejected, {closed[0].lower()}{closed[1:]}")
+        except (Refused, subprocess.CalledProcessError) as e:  # one stuck job mustn't stop the loop
+            print(f"job: warning: {j['id']} stays {j['stage']}: {e}", file=sys.stderr)
 
 
 def cmd_agents(job, spec):
@@ -2455,6 +2550,8 @@ def main(argv):
             cmd_line()
         elif cmd == "watch" and not args:
             cmd_watch()
+        elif cmd == "superseded" and not args:
+            cmd_superseded()
         elif cmd == "policy-round" and len(args) == 1:
             cmd_policy_round(resolve(args[0]), sys.stdin.read())
         elif cmd == "pr-feedback" and len(args) == 1:
