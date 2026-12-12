@@ -1317,8 +1317,9 @@ def record_disposition(job, given, archived, reason):
     if job.get("disposition"):
         return
     head = json.loads((archived / "manifest.json").read_text())["head_sha"] if archived else None
-    if given:
-        (kind, sha), by = given, operator()
+    if given:  # (kind, sha) from `job reject`, or (kind, sha, "factory") from `job superseded`
+        kind, sha, *who = given
+        by = who[0] if who else operator()
     elif archived and not job["pr"]:
         kind, sha, by = "archived", head, "factory"
     else:
@@ -2353,23 +2354,39 @@ def cmd_reject(job, text, disposition=None, sha=None):
 
 def cmd_superseded():
     """#480 (RM-109): a waiting job whose issue was closed elsewhere ends rejected through `advance`, so its work is
-    archived first and the disposition, the event row and the issue comment are a manual reject's. A job whose own
-    PR is open is kept, with a line in decision.md."""
+    archived first and the disposition, the event row and the issue comment are a manual reject's. A job with an open
+    PR, or a PR job.json never recorded that merged, is kept, with a line in decision.md."""
+    landed = lambda sha, onto: run(["git", "merge-base", "--is-ancestor", sha, onto], check=False).returncode == 0
     for j in all_jobs():
         if j["stage"] not in WAITING:
             continue
         try:
             issue = gh_json("issue", "view", str(j["issue"]), "--json", "state,closedByPullRequestsReferences")
-            if issue["state"] != "CLOSED" or (state := pr_state(j) if j["pr"] else None) == "MERGED":  # cmd_queue's
+            if issue["state"] != "CLOSED":
                 continue
-            by = ", ".join(f"#{p['number']}" for p in issue.get("closedByPullRequestsReferences") or [])
+            if j["pr"]:
+                if (state := pr_state(j)) == "MERGED":  # cmd_queue's
+                    continue
+            else:  # `gh pr create` ran but job.json never got the number: look the branch up
+                found = {p["state"] for p in gh_json("pr", "list", "--head", j["branch"], "--state", "all",
+                                                     "--json", "state")} if j.get("branch") else set()
+                state = next((s for s in ("OPEN", "MERGED", "CLOSED") if s in found), None)
+            by = ", ".join(f"#{n}" for n in (p["number"] for p in issue.get("closedByPullRequestsReferences") or [])
+                           if gh_json("pr", "view", str(n), "--json", "state")["state"] == "MERGED")
             closed = f"Issue #{j['issue']} was closed" + (f" by PR {by}" if by else " (GitHub reports no closing PR)")
-            given = None
-            if state == "CLOSED":  # its own PR closed unmerged: the archive is where the work went
+            given, why = None, ""
+            if state == "CLOSED":  # its PR closed unmerged: the work is in the archive or already on the base
                 archived = archive_first(j)
-                given = archived and ("archived", json.loads((archived / "manifest.json").read_text())["head_sha"])
-            if state == "OPEN" or (state and not given):  # ponytail: nothing archived from a closed PR: a person's
-                note, d = f"{closed}; this job is kept for a person.", job_dir(j["id"]) / "decision.md"
+                head = archived and json.loads((archived / "manifest.json").read_text())["head_sha"]
+                tip = (run(["git", "ls-remote", "origin", f"refs/heads/{j['branch']}"]).stdout.split() or [None])[0]
+                if archived and (not tip or landed(tip, head)):
+                    given = ("archived", head, "factory")
+                elif not archived and tip and landed(tip, f"origin/{BASE}"):
+                    given = ("ported", tip, "factory")
+                else:  # a commit pushed from elsewhere is on the branch only: deleting it would lose it
+                    why = f" (its branch is at {tip or 'nothing'}, the archive at {head or 'nothing'})"
+            if state in ("OPEN", "MERGED") or (state and not given):
+                note, d = f"{closed}; this job is kept for a person{why}.", job_dir(j["id"]) / "decision.md"
                 if note not in (d.read_text() if d.exists() else ""):
                     with d.open("a") as f:
                         f.write(f"\n{note}\n")
@@ -2377,8 +2394,7 @@ def cmd_superseded():
                 continue
             (job_dir(j["id"]) / "rejection.md").write_text(
                 f"REJECTED\n\nBy the factory while the job was {j['stage']}.\n\n{closed}, and this job has no open PR "
-                "of its own. Its unmerged work, if any, is archived in the job's archive/ folder (disposition: "
-                "archived).\n")
+                "of its own. Its unmerged work, if any, is archived in the job's archive/ folder.\n")
             save(advance(sync(j), "rejected", given))
             print(f"{j['id']}: rejected, {closed[0].lower()}{closed[1:]}")
         except (Refused, subprocess.CalledProcessError) as e:  # one stuck job mustn't stop the loop

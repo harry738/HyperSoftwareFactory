@@ -22,7 +22,7 @@ HOME = TMP / "home"  # override any real home: the tests must not read or write 
 (HOME / "projects" / "p" / "config.json").write_bytes((ROOT / "factory" / "config.json").read_bytes())
 WORK = HOME / "work" / "p"
 REPO, JOBS, AREA = WORK / "repo", WORK / "jobs", WORK / "worktrees"
-GH_CALLS, STATE = TMP / "gh-calls.jsonl", TMP / "gh-state.json"  # STATE: {"issues": {n: [state, [pr]]}, "prs": {n: state}}
+GH_CALLS, STATE = TMP / "gh-calls.jsonl", TMP / "gh-state.json"  # STATE: {"issues": {n: [state, [pr]]}, "prs": {n: state}, "branches": {b: [state]}}
 STUB = TMP / "gh_stub.py"
 STUB.write_text(f"""import json, sys
 a = sys.argv[1:]
@@ -34,11 +34,13 @@ elif a[:2] == ["issue", "view"] and a[-1].startswith("state"):
     state, prs = s["issues"].get(a[2], ["OPEN", []])
     print(json.dumps({{"state": state, "closedByPullRequestsReferences": [{{"number": n}} for n in prs]}}))
 elif a[:2] == ["pr", "view"] and a[-1] == "state":
-    print(json.dumps({{"state": s["prs"][a[2]]}}))
+    print(json.dumps({{"state": s["prs"].get(a[2], "MERGED")}}))
+elif a[:2] == ["pr", "list"]:
+    print(json.dumps([{{"state": x}} for x in s["branches"].get(a[a.index("--head") + 1], [])]))
 elif "view" in a:
     print(json.dumps({{"comments": []}}))
 """)
-STATE.write_text(json.dumps({"issues": {}, "prs": {}}))
+STATE.write_text(json.dumps({"issues": {}, "prs": {}, "branches": {}}))
 os.environ.update(FACTORY_HOME=str(HOME), FACTORY_PROJECT="p",
                   FACTORY_GH=f"{shlex.quote(Path(sys.executable).as_posix())} {shlex.quote(STUB.as_posix())}",
                   GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.test",
@@ -63,7 +65,7 @@ JOBS.mkdir(parents=True)
 AREA.mkdir(parents=True)
 
 
-def make_job(job_id, issue, closed_by=None, pr=None, pr_state=None, unpushed=False):
+def make_job(job_id, issue, closed_by=None, pr=None, pr_state=None, unpushed=False, unrecorded=None):
     """A needs-human job on a pushed branch off origin/main; `closed_by` (a list of PRs) closes its issue."""
     wt, branch = AREA / job_id, f"factory/{job_id}"
     git(REPO, "worktree", "add", "-q", "-b", branch, str(wt), "origin/main")
@@ -83,6 +85,8 @@ def make_job(job_id, issue, closed_by=None, pr=None, pr_state=None, unpushed=Fal
     s["issues"][str(issue)] = ["CLOSED", closed_by] if closed_by is not None else ["OPEN", []]
     if pr:
         s["prs"][str(pr)] = pr_state
+    if unrecorded:  # PRs on the branch that job.json never recorded
+        s["branches"][branch] = unrecorded
     STATE.write_text(json.dumps(s))
     return d, git(wt, "rev-parse", "HEAD")
 
@@ -121,6 +125,7 @@ def test_a_closed_issue_with_no_pr_is_rejected_naming_the_closing_pr():
     assert record(d)["stage"] == "rejected", res.stdout + res.stderr
     assert "rejected, issue #51 was closed by PR #99" in res.stdout, res.stdout
     assert "closed by PR #99" in (d / "rejection.md").read_text()
+    assert "disposition" not in (d / "rejection.md").read_text()  # nothing was archived, so no disposition claimed
     assert [r["to"] for r in rows(d.name)] == ["rejected"], rows(d.name)  # nothing to save: no disposition row
     comments = calls(51)
     assert len(comments) == 1 and "closed by PR #99" in " ".join(comments[0]), comments
@@ -154,7 +159,8 @@ def test_a_closed_own_pr_is_rejected_with_its_archive_as_the_disposition():
     d, head = make_job("005-closedpr", 54, closed_by=[97], pr=8, pr_state="CLOSED", unpushed=True)
     superseded()
     j = record(d)
-    assert j["stage"] == "rejected" and j["disposition"]["kind"] == "archived" and j["disposition"]["sha"] == head, j
+    assert j["stage"] == "rejected" and j["disposition"] == {"kind": "archived", "sha": head, "by": "factory"}, j
+    assert [r["by"] for r in rows(d.name) if r.get("type") == "disposition"] == ["factory"]
     assert len(calls(54)) == 1
 
 
@@ -162,6 +168,40 @@ def test_a_merged_own_pr_is_left_to_the_queue():
     d, _ = make_job("006-mergedpr", 55, closed_by=[9], pr=9, pr_state="MERGED")
     superseded()
     assert record(d)["stage"] == "needs-human" and not rows(d.name) and not (d / "decision.md").exists()
+
+
+def test_an_unrecorded_open_or_merged_pr_keeps_the_job():
+    for job_id, issue, st in (("007-unrec-open", 56, "OPEN"), ("008-unrec-merged", 57, "MERGED")):
+        d, _ = make_job(job_id, issue, closed_by=[95], unrecorded=[st])
+        superseded()
+        assert record(d)["stage"] == "needs-human" and not rows(d.name) and not calls(issue), job_id
+        assert "kept for a person" in (d / "decision.md").read_text()
+
+
+def test_a_closed_own_pr_whose_work_landed_is_rejected_as_ported():
+    d, head = make_job("009-landed", 58, closed_by=[94], pr=10, pr_state="CLOSED")
+    superseded()
+    j = record(d)
+    assert j["stage"] == "rejected" and j["disposition"] == {"kind": "ported", "sha": head, "by": "factory"}, j
+
+
+def test_a_commit_pushed_from_elsewhere_keeps_the_job_and_its_branch():
+    d, head = make_job("010-pushed", 59, closed_by=[93], pr=11, pr_state="CLOSED", unpushed=True)
+    other = git(REPO, "commit-tree", "origin/main^{tree}", "-p", "origin/main", "-m", "fix from elsewhere")
+    git(REPO, "push", "-q", "origin", f"{other}:refs/heads/factory/010-pushed")
+    superseded()
+    assert record(d)["stage"] == "needs-human" and not calls(59) and not calls(11, ("pr", "close"))
+    assert other in (d / "decision.md").read_text() and head in (d / "decision.md").read_text()
+    assert git(REPO, "ls-remote", "origin", "refs/heads/factory/010-pushed").startswith(other)
+
+
+def test_an_open_pr_referencing_the_issue_is_not_named_as_its_closer():
+    d, _ = make_job("011-openref", 60, closed_by=[12])
+    s = json.loads(STATE.read_text())
+    s["prs"]["12"] = "OPEN"
+    STATE.write_text(json.dumps(s))
+    res = superseded()
+    assert "issue #60 was closed (GitHub reports no closing PR)" in res.stdout, res.stdout
 
 
 if __name__ == "__main__":
