@@ -1,7 +1,7 @@
 """CI judges a local failure outside the change (#472): the gate passes a checks.sh failure only when it and its retry
-each fail in a different test file named on test.sh's last line, neither file nor scripts/test.sh is in the branch's
-changed files, and every required and every GitHub Actions CI check on the PR concluded success for the exact head
-commit. Anything else fails as before.
+each fail in a test file named, with checks.sh's exit code, on test.sh's last line, no such file nor scripts/test.sh
+is in the branch's changed files, and every required and every GitHub Actions CI check on the PR, and each Actions run
+as a whole, concluded success for the exact head commit. Anything else fails as before.
 
 Run from anywhere: python factory/test_gate_ci_override.py
 """
@@ -16,7 +16,8 @@ from pathlib import Path
 BIN = Path(__file__).resolve().parent / "bin"
 
 # a stand-in gh, from state.json beside it: `pr view` prints the next of "heads", `pr checks --required` "checks",
-# `pr checks` "every" (checks plus a skipped non-Actions check); it exits "exit", and 3 when not run in the repo
+# `pr checks` "every" (checks plus a skipped non-Actions check), `run view <id>` "runs"[id] (default: completed with
+# success on "commit"); it exits "exit", and 3 when not run in the repo
 GH = r'''import json, sys
 from pathlib import Path
 here = Path(__file__).parent
@@ -31,6 +32,9 @@ if a[:2] == ["pr", "view"]:
 elif a[:2] == ["pr", "checks"]:
     print(json.dumps(state["checks"] if "--required" in a else state["every"]))
     sys.exit(state["exit"])
+elif a[:2] == ["run", "view"]:
+    print(json.dumps(state["runs"].get(a[2], {"status": "completed", "conclusion": "success",
+                                              "headSha": state["commit"]})))
 else:
     sys.exit(f"unexpected gh {a}")
 '''
@@ -39,7 +43,7 @@ else:
 FLAKE = ('n=$(cat "$CI_TEST_RUNS" 2>/dev/null || echo 0); echo $((n + 1)) > "$CI_TEST_RUNS"\n'
          'f=tests/test_b.py; [ "$n" = 0 ] || f=tests/test_c.py\n'
          "echo '== tests/test_a.py'; echo ok; echo \"== $f\"; echo 'AssertionError: boom' >&2\n")
-FLAKY_FAIL = FLAKE + 'echo "test.sh: FAILED $f" >&2; exit 1\n'
+FLAKY_FAIL = FLAKE + 'echo "test.sh: FAILED $f (exit 1)" >&2; exit 1\n'
 SKIPPED_REVIEW = {"name": "CodeRabbit", "bucket": "skipping", "state": "SKIPPED", "link": "https://coderabbit.ai/x"}
 GREEN = [{"name": "test (ubuntu-latest)", "bucket": "pass", "state": "SUCCESS",
           "link": "https://github.com/o/r/actions/runs/111/job/1"},
@@ -56,7 +60,8 @@ def git(cwd, *args):
     return res.stdout.strip()
 
 
-def gate(checks, ci=GREEN, every=None, heads=None, touch=(), holdouts=None, pr=7, gh_exit=0, flaky_policy=None):
+def gate(checks, ci=GREEN, every=None, heads=None, touch=(), holdouts=None, pr=7, gh_exit=0, flaky_policy=None,
+         runs=None):
     """Run the gate on a branch that adds app.txt and the `touch` files, with checks.sh `checks` and a stand-in gh
     reporting `ci` as required and `every` (default: `ci` plus a skipped review app) for PR `pr`, whose head reads
     as `heads` in turn ("COMMIT", the default: the branch's commit). Returns (exit code, checks.md, commit)."""
@@ -96,7 +101,9 @@ def gate(checks, ci=GREEN, every=None, heads=None, touch=(), holdouts=None, pr=7
         heads = [commit if h == "COMMIT" else h for h in heads or ["COMMIT"]]
         (tmp / "state.json").write_text(json.dumps({"heads": heads, "checks": ci, "exit": gh_exit,
                                                     "every": every if every is not None else [*ci, SKIPPED_REVIEW],
-                                                    "cwd": str(clone)}))
+                                                    "cwd": str(clone), "commit": commit, "runs": {
+                                                        k: v and {**v, "headSha": commit if v["headSha"] == "COMMIT"
+                                                                  else v["headSha"]} for k, v in (runs or {}).items()}}))
         env = {**os.environ, "FACTORY_HOME": str(home), "FACTORY_PROJECT": "demo", "PYTHONIOENCODING": "utf-8",
                "CI_TEST_RUNS": (tmp / "runs").as_posix(),
                "FACTORY_GH": f"'{Path(sys.executable).as_posix()}' '{(tmp / 'gh.py').as_posix()}'"}
@@ -131,8 +138,8 @@ def test_refused_when_the_branch_touches_the_failing_test_or_the_runner():
 
 def test_a_touched_failing_test_cannot_blame_another_file_by_printing_its_name():
     # the touched test prints test.sh-shaped lines for an untouched file; test.sh's own line comes last and wins
-    forged = FLAKE + ("echo '== tests/test_a.py' >&2; echo 'test.sh: FAILED tests/test_a.py' >&2\n"
-                      'echo "test.sh: FAILED $f" >&2; exit 1\n')
+    forged = FLAKE + ("echo '== tests/test_a.py' >&2; echo 'test.sh: FAILED tests/test_a.py (exit 1)' >&2\n"
+                      'echo "test.sh: FAILED $f (exit 1)" >&2; exit 1\n')
     code, md, _ = gate(forged, touch=("tests/test_b.py",))
     assert code == 1 and "CI override refused: the branch changes tests/test_b.py" in md, md
 
@@ -165,22 +172,44 @@ def test_refused_when_the_head_moves_while_the_checks_are_read():
 
 def test_refused_when_no_failing_test_file_can_be_named():
     for checks in ["echo 'lint: 3 problems'; exit 1\n",  # no test.sh line at all
-                   "echo 'test.sh: FAILED tests/test_b.py' >&2; echo 'lint failed' >&2; exit 1\n",  # not last
-                   "echo 'test.sh: FAILED tests/test_zz.py' >&2; exit 1\n"]:  # no such file at the commit
+                   "echo 'test.sh: FAILED tests/test_b.py (exit 1)' >&2; echo 'lint failed' >&2; exit 1\n",  # not last
+                   "echo 'test.sh: FAILED tests/test_zz.py (exit 1)' >&2; exit 1\n"]:  # no such file at the commit
         code, md, _ = gate(checks)
         assert code == 1 and "CI override refused: a failing test file could not be named" in md, md
 
 
-def test_refused_when_both_runs_fail_in_the_same_file():
-    code, md, _ = gate("echo 'test.sh: FAILED tests/test_b.py' >&2; exit 1\n")
-    assert code == 1 and "CI override refused: both runs failed in tests/test_b.py" in md, md
+def test_both_runs_failing_in_the_same_untouched_file_is_still_ci_s_to_judge():
+    code, md, _ = gate("echo 'test.sh: FAILED tests/test_b.py (exit 1)' >&2; exit 1\n")
+    assert code == 0 and md.startswith("GATE: PASS"), md
+    assert json.loads(header(md)["LOCAL_FAIL_OVERRIDDEN_BY_CI"])["files"] == ["tests/test_b.py"], md
+
+
+def test_refused_when_a_later_step_failed_after_test_sh():
+    # checks.sh without set -e: a stdout-only step after test.sh failed comes after its line in the one pipe
+    code, md, _ = gate(FLAKE + 'echo "test.sh: FAILED $f (exit 1)" >&2\necho "app.py:1: E999 lint"; exit 1\n')
+    assert code == 1 and "CI override refused: a failing test file could not be named" in md, md
+    # a silent step: the exit code test.sh named is not checks.sh's
+    code, md, _ = gate(FLAKE + 'echo "test.sh: FAILED $f (exit 1)" >&2\nexit 2\n')
+    assert code == 1 and "CI override refused: a failing test file could not be named" in md, md
+
+
+def test_refused_while_a_run_has_a_required_job_not_yet_created():
+    # the windows summary has not been created: every check listed is green, but its run is still in progress
+    every = [GREEN[0], {**GREEN[1], "name": "test (windows-latest, others)"}]
+    code, md, _ = gate(FLAKY_FAIL, ci=[GREEN[0]], every=every,
+                       runs={"222": {"status": "in_progress", "conclusion": "", "headSha": "COMMIT"}})
+    assert code == 1 and "CI override refused: CI run 222 not completed with success" in md, md
+    for run in [{"status": "completed", "conclusion": "failure", "headSha": "COMMIT"},
+                {"status": "completed", "conclusion": "success", "headSha": "f" * 40}, None]:
+        code, md, _ = gate(FLAKY_FAIL, runs={"111": run})
+        assert code == 1 and "CI override refused: CI run 111 not completed with success" in md, md
 
 
 def test_a_fail_then_pass_is_still_flaky_policys():
     once = 'n=$(cat "$CI_TEST_RUNS" 2>/dev/null || echo 0); echo 1 > "$CI_TEST_RUNS"; [ "$n" = 1 ] && exit 0\n'
-    code, md, _ = gate(once + "echo 'test.sh: FAILED tests/test_b.py' >&2; exit 1\n")
+    code, md, _ = gate(once + "echo 'test.sh: FAILED tests/test_b.py (exit 1)' >&2; exit 1\n")
     assert code == 1 and md.startswith("GATE: FAIL\nFLAKY: yes") and "CI override" not in md, md
-    code, md, _ = gate(once + "echo 'test.sh: FAILED tests/test_b.py' >&2; exit 1\n", flaky_policy="pass")
+    code, md, _ = gate(once + "echo 'test.sh: FAILED tests/test_b.py (exit 1)' >&2; exit 1\n", flaky_policy="pass")
     assert code == 0 and md.startswith("GATE: PASS\nFLAKY: yes") and "CI override" not in md, md
 
 

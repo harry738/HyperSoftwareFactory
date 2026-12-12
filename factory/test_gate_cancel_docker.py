@@ -83,7 +83,7 @@ def setup_home():
     (conf / "checks.sh").write_text("echo checks\n")
     (conf / "setup.sh").write_text("echo setup\n")
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-    subprocess.run(["git", "clone", "-q", str(bare), str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", "-q", str(bare), str(repo)], check=True, stdout=subprocess.PIPE)
     (repo / "README.md").write_text("hello\n")
     git(repo, "add", "README.md")
     git(repo, "commit", "-q", "-m", "init")

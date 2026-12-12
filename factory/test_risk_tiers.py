@@ -63,7 +63,7 @@ def gate_on(tmp, changed, tiers):
     (jobs / "j1" / "round-1").mkdir(parents=True)
     conf.mkdir(parents=True)
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-    subprocess.run(["git", "clone", "-q", str(bare), str(clone)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", "-q", str(bare), str(clone)], check=True, stdout=subprocess.PIPE)
     (clone / "README.md").write_text("hello\n")
     git(clone, "add", "README.md")
     git(clone, "commit", "-q", "-m", "init")
@@ -149,7 +149,7 @@ def test_a_file_renamed_out_of_a_tier_2_path_is_an_always_stop():
         job = load_job(tmp / "home")
         bare, clone = tmp / "origin.git", tmp / "clone"
         subprocess.run(["git", "init", "-q", "--bare", "-b", job.BASE, str(bare)], check=True)
-        subprocess.run(["git", "clone", "-q", str(bare), str(clone)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", "-q", str(bare), str(clone)], check=True, stdout=subprocess.PIPE)
         (clone / "billing").mkdir()
         (clone / "billing" / "charge.py").write_text("".join(f"line {i}\n" for i in range(20)))
         git(clone, "add", ".")

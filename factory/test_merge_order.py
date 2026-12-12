@@ -74,7 +74,7 @@ def setup_git():
     origin, repo = TMP / "origin.git", WORK / "repo"
     repo.rmdir()  # setup_home's empty folder: the engine's clone goes there
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
-    subprocess.run(["git", "clone", "-q", str(origin), str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", "-q", str(origin), str(repo)], check=True, stdout=subprocess.PIPE)
     for k, v in (("user.name", "t"), ("user.email", "t@example.invalid"), ("commit.gpgsign", "false")):
         git(repo, "config", k, v)
     git(repo, "checkout", "-qb", "main")
@@ -87,7 +87,7 @@ def setup_git():
 
 def make_worktree(origin, job_id):
     wt = WORK / "worktrees" / job_id
-    subprocess.run(["git", "clone", "-q", str(origin), str(wt)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", "-q", str(origin), str(wt)], check=True, stdout=subprocess.PIPE)
     for k, v in (("user.name", "t"), ("user.email", "t@example.invalid"), ("commit.gpgsign", "false")):
         git(wt, "config", k, v)
     git(wt, "checkout", "-qb", f"factory/{job_id}")

@@ -48,7 +48,7 @@ def git(cwd, *args, check=True):
 
 BARE = TMP / "origin.git"
 subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(BARE)], check=True)
-subprocess.run(["git", "clone", "-q", str(BARE), str(REPO)], check=True, capture_output=True)
+subprocess.run(["git", "clone", "-q", str(BARE), str(REPO)], check=True, stdout=subprocess.PIPE)
 (REPO / "README.md").write_text("init\n")
 git(REPO, "add", "README.md")
 git(REPO, "commit", "-q", "-m", "init")
@@ -272,7 +272,7 @@ def test_docker_archive_refuses_when_the_engine_branch_holds_commits_the_clone_d
     git(wt, "add", "built.txt")
     git(wt, "commit", "-q", "-m", "imported")  # the engine's refs/heads/factory/014-docker-dropped
     scratch = TMP / "clone-014"  # the clone after `git reset --hard origin/main`
-    subprocess.run(["git", "clone", "-q", "-b", "main", str(BARE), str(scratch)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", "-q", "-b", "main", str(BARE), str(scratch)], check=True, stdout=subprocess.PIPE)
     git(scratch, "branch", rec["branch"], "main")
     run_dir = TMP / "run-014"
 

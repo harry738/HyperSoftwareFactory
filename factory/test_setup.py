@@ -40,7 +40,7 @@ def make_repo_with_onboarding_branch(tmp):
     git(clone, "commit", "-q", "-m", "Add AGENTS.md (factory setup)")
     git(clone, "push", "-q", "origin", f"HEAD:refs/heads/{setup.BRANCH}")
     sha = subprocess.run(["git", "--git-dir", str(bare), "rev-parse", f"refs/heads/{setup.BRANCH}"],
-                         capture_output=True, text=True, check=True).stdout.strip()
+                         stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
     git(clone, "checkout", "-q", "main")
     git(clone, "branch", "-q", "-D", setup.BRANCH)
     return bare, clone, sha
@@ -89,7 +89,7 @@ def test_open_pr_distinguishes_open_none_and_error_and_fails_closed():
             assert ok is False, said
             assert any("could not tell whether factory/onboarding has an open PR" in line for line in said), said
             after_sha = subprocess.run(["git", "--git-dir", str(bare), "rev-parse", f"refs/heads/{setup.BRANCH}"],
-                                       capture_output=True, text=True, check=True).stdout.strip()
+                                       stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
             assert after_sha == existing_sha, "onboarding branch was modified despite PR lookup failure"
 
 
@@ -255,7 +255,7 @@ def test_detect_handles_non_object_scripts_and_add_to_pr_stops_on_fetch_failure(
             ok = setup.add_to_pr(clone, conf, {"base_branch": "main"}, said.append, "CONTEXT.md", "# demo\n")
         assert ok is False and any("could not fetch origin" in line for line in said), said
         after_sha = subprocess.run(["git", "--git-dir", str(bare), "rev-parse", f"refs/heads/{setup.BRANCH}"],
-                                   capture_output=True, text=True, check=True).stdout.strip()
+                                   stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
         assert after_sha == existing_sha
 
 

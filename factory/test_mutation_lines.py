@@ -62,7 +62,7 @@ def gate_with(command, min_score, delete_only=False, git_env=None):
         (jobs / "j1" / "round-1").mkdir(parents=True)
         conf.mkdir(parents=True)
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-        subprocess.run(["git", "clone", "-q", str(bare), str(clone)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", "-q", str(bare), str(clone)], check=True, stdout=subprocess.PIPE)
         (clone / "app.py").write_bytes(b"a = 1\nb = 2\nc = 3\nd = 4\n")
         (clone / "old.py").write_bytes(b"gone = 1\n")
         git(clone, "add", ".")

@@ -97,7 +97,7 @@ def test_identity_with_git_is_commit_and_dirty():
         git(tmp, "init", "-q")
         git(tmp, "add", ".")
         git(tmp, "commit", "-q", "-m", "init")
-        sha = subprocess.run(["git", "rev-parse", "--short=7", "HEAD"], cwd=tmp, capture_output=True,
+        sha = subprocess.run(["git", "rev-parse", "--short=7", "HEAD"], cwd=tmp, stdout=subprocess.PIPE,
                              text=True, check=True).stdout.strip()
         os.environ["HSF_REVISION"] = "ignored"  # git wins over the env fallback
         try:
@@ -525,7 +525,7 @@ def test_lock_path_ignores_tmpdir_and_serializes_shared_dir():
         # Folding leaves zero untracked lock/staging files in the git working tree.
         (d / "01-a.md").write_text("### Added\n\n- `RM-108`: clean tree.\n", encoding="utf-8")
         assert [p.name for p in version.fold_changelog(cl, d)] == ["01-a.md"]
-        status = subprocess.run(["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True, check=True).stdout
+        status = subprocess.run(["git", "status", "--porcelain"], cwd=repo, stdout=subprocess.PIPE, text=True, check=True).stdout
         assert ".lock" not in status and "staging" not in status, status
 
         # Shared --dir with two different --changelog targets still serializes via the dir lock.

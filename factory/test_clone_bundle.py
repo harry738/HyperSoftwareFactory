@@ -171,7 +171,7 @@ def origin_ref(name):
 def bundled(j, stage="bundle"):
     """The commit the job's last bundle step wrote, read from the bundle file."""
     res = subprocess.run(["git", "bundle", "list-heads", str(WORK / "runs" / j["id"] / stage / "out" / "job.bundle")],
-                         cwd=REPO, capture_output=True, text=True, check=True)
+                         cwd=REPO, stdout=subprocess.PIPE, text=True, check=True)
     return res.stdout.split()[0]
 
 
@@ -279,7 +279,7 @@ def test_a_conflict_with_the_base_sends_the_base_to_the_clone_for_the_builder():
     j = t.job(1)
     assert j["round"] == 2 and j["stage"] == "needs-human", j
     sent = subprocess.run(["git", "bundle", "list-heads", str(WORK / "runs" / j["id"] / "sync" / "in" / "sync.bundle")],
-                          cwd=REPO, capture_output=True, text=True, check=True).stdout.split()
+                          cwd=REPO, stdout=subprocess.PIPE, text=True, check=True).stdout.split()
     assert sent == [ref("origin/main"), "refs/remotes/origin/main"], sent
     assert ref(j["branch"]) == origin_ref(j["branch"]) == bundled(j), "round 2's commit came in and was pushed"
 
@@ -381,7 +381,7 @@ def test_an_unattended_merge_merges_in_the_clone_and_pushes_from_the_engine_clon
     assert f"- Clean checkout of commit {merged}" in said, said
     assert f"/runs/{j['id']}/gate/work: " in log and "moved-base-" in log and "feature.txt" in log, log
     assert not gate_leftovers(j), gate_leftovers(j)
-    parents = subprocess.run(["git", "rev-list", "--parents", "-n", "1", merged], cwd=REPO, capture_output=True,
+    parents = subprocess.run(["git", "rev-list", "--parents", "-n", "1", merged], cwd=REPO, stdout=subprocess.PIPE,
                              text=True, check=True).stdout.split()
     assert bundled(j) == merged and len(parents) == 3, (merged, parents)
     assert ref("origin/main") in parents[1:], parents
@@ -428,7 +428,7 @@ def test_failed_clone_at_create_leaves_no_record_and_allows_retry():
     """A failed git fetch/clone in docker-mode cmd_create leaves no job record, so a retry creates both."""
     t.label(66)
     origin_url = subprocess.run(["git", "remote", "get-url", "origin"], cwd=REPO,
-                                capture_output=True, text=True, check=True).stdout.strip()
+                                stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
     try:
         subprocess.run(["git", "remote", "set-url", "origin", (t.TMP / "missing-origin.git").as_posix()],
                        cwd=REPO, check=True)
@@ -459,7 +459,7 @@ def test_docker_retry_approval_binds_to_the_job_clones_current_head():
     def cgit(*args):
         return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.test",
                                "-c", "commit.gpgsign=false", *args],
-                              cwd=clone, env=c_env, capture_output=True, text=True, check=True).stdout.strip()
+                              cwd=clone, env=c_env, stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
 
     # Make an unimported commit in the job clone AND leave an uncommitted file (common when a builder times out).
     (clone / "wip.txt").write_text("draft\n")

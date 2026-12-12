@@ -175,7 +175,7 @@ def git(cwd, *args):
 def setup_repo():
     bare = TMP / "origin.git"
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-    subprocess.run(["git", "clone", "-q", str(bare), str(REPO)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", "-q", str(bare), str(REPO)], check=True, stdout=subprocess.PIPE)
     (REPO / "README.md").write_text("init\n")
     git(REPO, "add", "README.md")
     git(REPO, "commit", "-q", "-m", "init")

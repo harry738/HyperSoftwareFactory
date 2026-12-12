@@ -83,14 +83,14 @@ class Case:
         self.home, self.state, self.record = self.dir / "home", self.dir / "state.json", self.dir / "calls.jsonl"
         self.dir.mkdir()
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.origin)], check=True)
-        subprocess.run(["git", "clone", "-q", str(self.origin), str(self.seed)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", "-q", str(self.origin), str(self.seed)], check=True, stdout=subprocess.PIPE)
         git(self.seed, "checkout", "-q", "-b", "main")
         (self.seed / "factory").mkdir()
         commit(self.seed, "factory/VERSION", "0.2.0\n")
         (self.seed / "deploy").mkdir()
         commit(self.seed, "deploy/compose.yaml", "services: {}\n")  # update.py refuses outside a repo root
         git(self.seed, "push", "-q", "origin", "main")
-        subprocess.run(["git", "clone", "-q", str(self.origin), str(self.clone)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", "-q", str(self.origin), str(self.clone)], check=True, stdout=subprocess.PIPE)
         for p in projects:
             (self.home / "factory-home" / "projects" / p).mkdir(parents=True)
             (self.home / "factory-home" / "projects" / p / "config.json").write_text("{}")

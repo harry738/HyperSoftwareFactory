@@ -59,7 +59,7 @@ def set_up():
     (WORK / "jobs" / JOB / "round-1").mkdir(parents=True)
     (HOME / "config.json").write_text(json.dumps({"runner": "docker"}))
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-    subprocess.run(["git", "clone", "-q", str(bare), str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", "-q", str(bare), str(repo)], check=True, stdout=subprocess.PIPE)
     (repo / "app.txt").write_bytes(b"a\nb\nc\n")
     git(repo, "add", ".")
     git(repo, "commit", "-q", "-m", "init")

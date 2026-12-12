@@ -81,7 +81,7 @@ def gate_case(name, props, checks="exit 0\n", mutation=None, side_base=False):
     conf.mkdir(parents=True)
     hook.mkdir()
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-    subprocess.run(["git", "clone", "-q", str(bare), str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", "-q", str(bare), str(repo)], check=True, stdout=subprocess.PIPE)
     (repo / "src").mkdir()
     (repo / "src" / "app.py").write_text("x = 1\n", newline="\n")
     git(repo, "add", "-A")

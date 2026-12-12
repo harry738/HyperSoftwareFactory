@@ -50,13 +50,16 @@ else, the default "fail" included, fails it.
 
 CI judges a local failure outside the change (#472). When checks.sh fails and its retry fails too (neither by a
 timeout; a fail then a pass stays flaky_policy's), the gate names each run's failing test file from the line
-`test.sh: FAILED <file>` that scripts/test.sh prints last. If both are named, exist at the commit and differ, neither
-they nor scripts/test.sh is in the branch's changed files (`git diff --name-only origin/<base>...<commit>`), and every
-required check on the job's PR (`gh pr checks --required`) and every GitHub Actions check on it concluded success
-while the PR's head is that exact commit, checks.sh counts as passed: holdouts, mutation and properties then run as
+`test.sh: FAILED <file> (exit <rc>)` that scripts/test.sh prints last (checks.sh's stdout and stderr share one pipe,
+so the line is last only when nothing ran after it) with checks.sh's own exit code. If both are named and exist at the
+commit, neither they nor scripts/test.sh is in the branch's changed files (`git diff --name-only
+origin/<base>...<commit>`), every required check on the job's PR (`gh pr checks --required`) and every GitHub Actions
+check on it concluded success, and every Actions run of those checks (`gh run view`: a run covers the jobs it has not
+created yet, such as a summary job) completed with success on that commit, while the PR's head is that exact commit,
+checks.sh counts as passed: holdouts, mutation and properties then run as
 after a pass, and a PASS gets a header line `LOCAL_FAIL_OVERRIDDEN_BY_CI: {"commit", "files", "runs", "checks"}`
 (runs: the GitHub Actions run ids), which the job's evidence bundle copies into its gate entry. Anything else (a name
-not found, the same file twice, a touched file or runner, no PR, CI pending, red, cancelled, skipped or missing, or
+not found, a touched file or runner, no PR, CI pending, red, cancelled, skipped or missing, or
 the head moved) refuses it, and checks.md says why.
 
 With config.json `holdouts` on (RM-070), once checks.sh passes the gate runs the job folder's holdouts.sh, which the
@@ -373,7 +376,7 @@ def run_checks(worktree, capture=True, env=None, values=None, job_id=None, scrip
     script = Path(CHECKS if script is None else script)
     if DOCKER:  # the gate's clean checkout, which the launcher mounts for job_id: no lock or pass marker needed
         p = proc.run_command("checks", job_id or Path(worktree).name, [bash(), script.as_posix()], worktree, env,
-                             values=values, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             values=values, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                              start_new_session=not proc.WINDOWS)
         start = time.monotonic()
         code, log = finish(p, "checks.sh")
@@ -386,9 +389,10 @@ def run_checks(worktree, capture=True, env=None, values=None, job_id=None, scrip
         proc.lock(f)
         start = time.monotonic()
         head = clean_head(worktree)
-        pipe = subprocess.PIPE if capture else None
+        pipe = subprocess.PIPE if capture else None  # one pipe for both streams: the log keeps the order they were written
         p = proc.run_command("checks", Path(worktree).name, [bash(), script.as_posix()], worktree, env,
-                             values=values, stdout=pipe, stderr=pipe, text=True, start_new_session=not proc.WINDOWS)
+                             values=values, stdout=pipe, stderr=subprocess.STDOUT if capture else None, text=True,
+                             start_new_session=not proc.WINDOWS)
         code, log = finish(p, "checks.sh")
         # remember a clean pass, so the Stop hook needn't run the same checks again
         if code == 0 and head and clean_head(worktree) == head:
@@ -412,17 +416,19 @@ def run_holdouts(job_id, checkout, env):
 
 
 GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))  # as job's; tests point this at a stand-in
-FAILED = re.compile(r"test\.sh: FAILED (\S+\.py)")  # scripts/test.sh's last line when a test file failed
+FAILED = re.compile(r"test\.sh: FAILED (\S+\.py) \(exit (\d+)\)")  # scripts/test.sh's last line when a test file failed
 RUNNER = "scripts/test.sh"  # runs the tests and names the failing file, so a branch that changes it is not believed
 CI_RUN = re.compile(r"/actions/runs/(\d+)/")  # only GitHub Actions checks have one
 
 
-def failing_test(log):
+def failing_test(code, log):
     """#472: the test file scripts/test.sh names on the log's last line when it fails, or None: the failure was not in
-    a test file. test.sh prints the line after the file's own output, so nothing a test prints can come after it."""
+    a test file. test.sh prints the line after the file's own output, so nothing a test prints can come after it; the
+    log is one pipe for both streams, so a later step's output comes after it; and the exit code it names must be
+    checks.sh's, so a later step that failed silently is not hidden either."""
     lines = log.rstrip().splitlines()
     m = FAILED.fullmatch(lines[-1].strip()) if lines else None
-    return m[1] if m else None
+    return m[1] if m and int(m[2]) == code else None
 
 
 def gh_json(*args):
@@ -434,16 +440,21 @@ def gh_json(*args):
         return None
 
 
-def ci_override(job, repo, commit, logs):
-    """#472: CI judges a local failure outside the change. (record, None) when both checks.sh runs failed in a named
-    test file, each a different one (the flake: a different one each time), neither file nor scripts/test.sh is in the
-    branch's changed files, every required check on the job's PR concluded success for `commit`, and so did every
-    GitHub Actions check on it (a docs-only PR skips the test legs); else (None, why). Fails closed."""
-    files = [failing_test(log) for log in logs]
-    if len(logs) < 2 or None in files or not all(at(repo, commit, f) for f in files):
+def run_succeeded(run, commit):
+    """True when `gh run view`'s JSON says the run completed with success on commit."""
+    return isinstance(run, dict) and (run.get("status"), run.get("conclusion"), run.get("headSha")) == (
+        "completed", "success", commit)
+
+
+def ci_override(job, repo, commit, runs):
+    """#472: CI judges a local failure outside the change. (record, None) when both checks.sh runs ((exit code, log)
+    each) failed in a named test file, no such file nor scripts/test.sh is in the branch's changed files, every
+    required check on the job's PR concluded success for `commit`, so did every GitHub Actions check on it (a docs-only
+    PR skips the test legs), and so did each of their Actions runs as a whole (a required summary job that has not been
+    created yet is in no check list, but its run is not complete); else (None, why). Fails closed."""
+    files = [failing_test(code, log) for code, log in runs]
+    if len(runs) < 2 or None in files or not all(at(repo, commit, f) for f in files):
         return None, "a failing test file could not be named from the log"
-    if len(set(files)) < len(files):
-        return None, f"both runs failed in {files[0]}, so it is not a flake"
     changed = git(repo, "diff", "-z", "--name-only", "--no-renames", f"origin/{CONFIG['base_branch']}...{commit}")
     if touched := sorted((set(files) | {RUNNER}) & set(changed.split("\0"))):
         return None, f"the branch changes {', '.join(touched)}"
@@ -456,18 +467,22 @@ def ci_override(job, repo, commit, logs):
     # ponytail: `gh pr checks` reads the PR's head, not a SHA, so the head is read on both sides of it
     required = gh_json("pr", "checks", pr, "--required", "--json", "name,bucket,state,link")
     every = gh_json("pr", "checks", pr, "--json", "name,bucket,state,link")
+    actions = [c for c in every if isinstance(c, dict) and CI_RUN.search(str(c.get("link") or ""))]         if isinstance(every, list) else []
+    ids = sorted({CI_RUN.search(str(c["link"]))[1] for c in actions}, key=int)
+    incomplete = [i for i in ids if not run_succeeded(gh_json("run", "view", i, "--json", "status,conclusion,headSha"),
+                                                      commit)]
     if head() != commit:
         return None, f"PR #{pr}'s head moved off {commit[:7]} while its checks were read"
     lists = (required, every)
     if not all(x and isinstance(x, list) and all(isinstance(c, dict) for c in x) for x in lists):
         return None, f"no required CI checks reported on PR #{pr}"
-    actions = [c for c in every if CI_RUN.search(str(c.get("link") or ""))]
     if not_green := sorted({str(c.get("name")) for c in required + actions
                             if c.get("bucket") != "pass" or c.get("state") != "SUCCESS"}):
         return None, f"CI not green on {commit[:7]}: {', '.join(not_green)}"
-    runs = sorted({CI_RUN.search(str(c["link"]))[1] for c in actions}, key=int)
+    if incomplete:
+        return None, f"CI run {', '.join(incomplete)} not completed with success on {commit[:7]}"
     names = sorted(str(c.get("name")) for c in required)
-    return {"commit": commit, "files": sorted(files), "runs": runs, "checks": names}, None
+    return {"commit": commit, "files": sorted(set(files)), "runs": ids, "checks": names}, None
 
 
 def at(worktree, commit, path):
@@ -691,7 +706,7 @@ def gate(job_id, merge):
                 checks_ok = code == 0 or (retry and retry[0] == 0 and pass_flake)
                 # #472: only when the retry failed too, so flaky_policy still decides a fail-then-pass
                 if not checks_ok and retry and retry[0] != 0 and TIMED_OUT not in (code, retry[0]):
-                    overridden, refused = ci_override(job, repo, commit, [log, retry[1]])
+                    overridden, refused = ci_override(job, repo, commit, [(code, log), retry[:2]])
                     checks_ok = bool(overridden)
                 if proc.holdouts_on(CONFIG) and not protected and checks_ok:
                     holdout = run_holdouts(job_id, checkout, env)  # RM-070: only after checks.sh passed

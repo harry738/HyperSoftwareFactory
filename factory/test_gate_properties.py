@@ -60,7 +60,7 @@ def make_repo(path, bare, deleted=None):
     """origin/main with src/app.py at x = 1; the branch `job` sets x = 2 and adds tests/check.sh (and removes
     `deleted`, a file at the merge-base, when given)."""
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-    subprocess.run(["git", "clone", "-q", str(bare), str(path)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", "-q", str(bare), str(path)], check=True, stdout=subprocess.PIPE)
     (path / "src").mkdir()
     (path / "src" / "app.py").write_text("x = 1\n", newline="\n")
     if deleted:

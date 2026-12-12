@@ -70,7 +70,7 @@ esac
 for t in "${files[@]}"; do
   [[ $suite == others && $t == factory/test_run.py ]] && continue
   echo "== $t"
-  # the gate reads this last line to name the failing file (#472): after the file's own output, on either stream
-  "$py" "$t" || { rc=$?; echo "test.sh: FAILED $t" >&2; exit "$rc"; }
+  # the gate reads this last line to name the failing file and its exit code (#472): after the file's own output
+  "$py" "$t" || { rc=$?; echo "test.sh: FAILED $t (exit $rc)" >&2; exit "$rc"; }
 done
 echo "all test files passed ($suite)"

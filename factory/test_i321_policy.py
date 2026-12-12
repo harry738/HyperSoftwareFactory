@@ -31,7 +31,7 @@ def setup_repo(tmp):
     conf.mkdir(parents=True)
     (jobs / "round-1").mkdir(parents=True)
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-    subprocess.run(["git", "clone", "-q", str(bare), str(clone)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", "-q", str(bare), str(clone)], check=True, stdout=subprocess.PIPE)
     (clone / "README.md").write_text("hello\n", encoding="utf-8")
     git(clone, "add", "README.md")
     git(clone, "commit", "-q", "-m", "init")
@@ -41,7 +41,7 @@ def setup_repo(tmp):
     git(clone, "add", "app.txt")
     git(clone, "commit", "-q", "-m", "change")
     commit = git(clone, "rev-parse", "HEAD").stdout.strip()
-    subprocess.run(["git", "clone", "-q", str(bare), str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", "-q", str(bare), str(repo)], check=True, stdout=subprocess.PIPE)
     (conf / "config.json").write_text(json.dumps({
         "base_branch": "main",
         "protected_paths": ["AGENTS.md"],

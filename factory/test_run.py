@@ -1601,7 +1601,7 @@ def test_a_pr_merged_by_hand_moves_its_job_to_merged():
     assert last["from"] == "needs-human" and last["to"] == "merged", last
     assert not Path(j["worktree"]).exists(), j["worktree"]
     branches = subprocess.run(["git", "branch", "--list", j["branch"]], cwd=HOME / "work" / "demo" / "repo",
-                              capture_output=True, text=True, check=True).stdout
+                              stdout=subprocess.PIPE, text=True, check=True).stdout
     assert j["branch"].startswith("factory/") and not branches.strip(), branches
     res = factory("run", "demo")  # a merged job stays merged
     assert res.returncode == 0 and job_for_issue(17)["stage"] == "merged", res.stdout + res.stderr
@@ -2268,7 +2268,7 @@ def test_setup_asks_before_each_fix_and_files_go_to_one_onboarding_pr():
 
         # The PR merged on GitHub, which deleted its branch: the base branch's files count before the clone is pulled.
         subprocess.run(["git", "--git-dir", str(bare), "update-ref", "refs/heads/main", "factory/onboarding"], check=True)
-        subprocess.run(["git", "--git-dir", str(bare), "branch", "-D", "factory/onboarding"], capture_output=True, check=True)
+        subprocess.run(["git", "--git-dir", str(bare), "branch", "-D", "factory/onboarding"], stdout=subprocess.PIPE, check=True)
         gh_state(lambda s: [p.update(state="MERGED") for p in s["prs"] if p["head"] == "factory/onboarding"])
         rows = rows_by_id("wiz")  # nobody pulled the clone: GitHub's copy of main counts
         assert all(rows[i]["ok"] for i in ("ci", "agents", "context")), rows
@@ -2288,7 +2288,7 @@ REPO = HOME / "work" / "demo" / "repo"
 
 
 def rev(*args, cwd=REPO):
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+    return subprocess.run(["git", *args], cwd=cwd, stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
 
 
 def move_base(name):
