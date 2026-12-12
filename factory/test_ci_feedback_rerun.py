@@ -24,14 +24,17 @@ def waiting(n):
     return j
 
 
-def fail_ci(j, run_id, name, log, files, sha):
-    """The PR's head is `sha`, touches `files`, and its check `name` failed with `log`, or with no log for None."""
+def fail_ci(j, run_id, name, log, files, sha, more=()):
+    """The PR's head is `sha`, touches `files`, and its check `name` failed with `log`, or with no log for None.
+    `more` adds (job id, name, bucket, log) checks of the same run."""
     def change(s):
         pr = next(p for p in s["prs"] if p["number"] == j["pr"])
         pr.update(headRefOid=sha, files=files, checks=[
-            {"name": name, "bucket": "fail", "link": f"https://example.test/o/r/actions/runs/{run_id}/job/{run_id}"}])
-        if log is not None:
-            s.setdefault("logs", {})[str(run_id)] = log
+            {"name": n, "bucket": b, "link": f"https://example.test/o/r/actions/runs/{run_id}/job/{job_id}"}
+            for job_id, n, b, _ in [(run_id, name, "fail", log), *more]])
+        for job_id, _, _, text in [(run_id, name, "fail", log), *more]:
+            if text is not None:
+                s.setdefault("logs", {})[str(job_id)] = text
     e2e.gh_state(change)
 
 
@@ -88,6 +91,44 @@ def test_a_failure_with_no_named_file_goes_to_build():
         assert "feedback-1.md" in said and reruns(j) == 0, said
         assert "failing test file" not in feedbacks(j)[-1].read_text()
         assert not [e for e in e2e.events(n) if e.get("type") == "ci-rerun"]
+
+
+SUMMARY = "test (ubuntu)	Require every leg	2026-12-12T00:00:00Z event=pull_request engine=success other=failure"
+
+
+def test_a_summary_gate_follows_its_leg_and_a_pending_run_waits():
+    j = waiting(54)
+    # The leg failed in an untouched file; the summary gate of the same run is still running: wait for the run.
+    leg = (9155, "test (ubuntu)", "pending", None)
+    fail_ci(j, 915, "other-ubuntu", log("factory/test_x.py"), ["factory/bin/job"], "sha54", more=[leg])
+    said = e2e.job_cmd("pr-feedback", j["id"])
+    assert "nothing" in said and reruns(j) == 0 and not feedbacks(j), said
+    # The gate fails too, with no FAILED line of its own: it follows the leg, so the run is re-run once, no round.
+    fail_ci(j, 915, "other-ubuntu", log("factory/test_x.py"), ["factory/bin/job"], "sha54",
+            more=[(9155, "test (ubuntu)", "fail", SUMMARY)])
+    said = e2e.job_cmd("pr-feedback", j["id"])
+    assert "re-ran it once" in said and reruns(j) == 1 and not feedbacks(j), said
+    row = [e for e in e2e.events(54) if e.get("type") == "ci-rerun"]
+    assert row and row[-1]["files"] == ["factory/test_x.py"], row
+
+
+def test_a_gate_on_another_run_with_no_file_goes_to_build():
+    j = waiting(55)
+    fail_ci(j, 916, "other-ubuntu", log("factory/test_x.py"), ["factory/bin/job"], "sha55")
+    e2e.gh_state(lambda s: next(p for p in s["prs"] if p["number"] == j["pr"])["checks"].append(
+        {"name": "lint", "bucket": "fail", "link": "https://example.test/o/r/actions/runs/917/job/917"}))
+    said = e2e.job_cmd("pr-feedback", j["id"])
+    assert "feedback-1.md" in said and reruns(j) == 0, said
+
+
+def test_a_log_line_keeps_its_own_tabs():
+    j = waiting(56)
+    text = log("factory/test_mine.py") + "
+test (ubuntu)	Run tests	2026-12-12T00:00:00Z start	after a tab"
+    fail_ci(j, 918, "tests-c", text, ["factory/test_mine.py"], "sha56")
+    said = e2e.job_cmd("pr-feedback", j["id"])
+    assert "feedback-1.md" in said, said
+    assert "start	after a tab" in feedbacks(j)[-1].read_text()
 
 
 if __name__ == "__main__":

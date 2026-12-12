@@ -1815,11 +1815,17 @@ def ci_logs(checks, keep=40):
     for c in checks:
         found = CI_LINK.search(c.get("link") or "")
         res = run([*GH, "run", "view", "--job", found[2], "--log-failed"], check=False) if found else None
-        # ponytail: each `gh` log line is "job<TAB>step<TAB>time text"; the last field keeps the text
-        lines = [line.split("\t")[-1] for line in (res.stdout if res and res.returncode == 0 else "").splitlines()]
+        # each `gh` log line is "job<TAB>step<TAB>time text"; the third field keeps the text, tabs and all
+        lines = [line.split("\t", 2)[-1] for line in (res.stdout if res and res.returncode == 0 else "").splitlines()]
         files = [m[1] for line in lines if (m := FAILED_FILE.search(line))]
         out.append((c, files[-1] if files else None, "\n".join(lines[-keep:])))
     return out
+
+
+def run_of(check):
+    """The GitHub Actions run id behind a check, or None."""
+    found = CI_LINK.search(check.get("link") or "")
+    return found and found[1]
 
 
 def rerun(checks):
@@ -2280,11 +2286,19 @@ def cmd_pr_feedback(job):
                 if not said:
                     print(f"{job['id']}: nothing")
                 return
+            if any(c["bucket"] == "pending" for c in checks):  # logs and re-runs wait for the run to finish
+                return print(f"{job['id']}: nothing")
             logs = ci_logs(failed)
-            named = {f for _, f, _ in logs}
+            # A check naming no file in a run where another check names one (a summary gate over `needs:` legs)
+            # follows that leg: `gh run rerun <id> --failed` re-runs it too.
+            ran = {run_of(c) for c, f, _ in logs if f}
+            named = {f for c, f, _ in logs if f or run_of(c) not in ran}
             # #479: every failing test file is one the branch does not touch (a host or runner flake): re-run once
             if None not in named and not named & {f["path"] for f in pr.get("files") or []} \
-                    and not rerun_once(job, failed, pr["headRefOid"]):
+                    and (why := rerun_once(job, failed, pr["headRefOid"])) != "It failed again after one re-run.":
+                if why:  # GitHub refused it: try again next tick rather than spend a round
+                    return print(f"{job['id']}: CI failed on PR #{job['pr']} in {', '.join(sorted(named))}, which "
+                                 "the change does not touch. " + why.splitlines()[0])
                 save(job)
                 append_event({"type": "ci-rerun", "at": now(), "job": job["id"], "issue": job.get("issue"),
                               "pr": job["pr"], "sha": pr["headRefOid"], "files": sorted(named),
