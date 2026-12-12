@@ -45,6 +45,10 @@ HARNESS = ("conftest.py", "pytest.ini", "pytest.toml", ".pytest.toml", ".pytest.
            "pyproject.toml", "sitecustomize.py", "usercustomize.py", "*.pth")
 # Folders whose files register plugins (entry points) for whatever imports from beside them: every file in one counts.
 HARNESS_DIRS = ("*.dist-info", "*.egg-info")
+# docker mode: the job id scoring runs under, as the gate's checks.sh: its checkout is work/<project>/runs/<it>/gate/work
+SCORE_JOB = "bench-score"
+# docker mode: the first line every scoring script prints, before any code under test can run (contained)
+STARTED = "bench: script started"
 PIPES = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
              start_new_session=os.name != "nt")
 
@@ -59,6 +63,11 @@ class NotStarted(BenchError):
 
 class BenchBusy(NotStarted):
     """Another bench run holds the project."""
+
+
+class Unsafe(BenchError):
+    """The branch under test made scoring impossible (a harness path that is a link or a folder, setup.sh failing
+    on it): the branch's doing, so unresolved with this reason."""
 
 
 class Drop(BenchError):
@@ -166,12 +175,15 @@ def parse_results(output):
     return {m.group(2): m.group(1) for m in RESULT.finditer(output)}
 
 
-def run_tests(checkout, suite, files):
+def run_tests(checkout, suite, files, project=None):
     """The suite's test command on `files` in `checkout`; {} on a timeout, which stops the run and all it started.
-    It runs on this host with its home folders pointed at an empty temp folder and the operator's tokens dropped; that is all
-    the isolation it gets. pytest loads no plugin it was not named (-p) on."""
+    With `project` (docker mode scoring) it runs in launcher job containers (in_containers). Without it, it runs on
+    this host with its home folders pointed at an empty temp folder and the operator's tokens dropped; that is all
+    the isolation it gets. Either way pytest loads no plugin it was not named (-p) on."""
     cmd = (suite.get("test_cmd") or DEFAULT_CMD).replace("{files}", shlex.join(files))
     timeout = suite.get("test_timeout_seconds", 1800)
+    if project:
+        return in_containers(checkout, cmd, project, timeout)
     env = {k: v for k, v in os.environ.items() if k not in archive.SECRET_ENV}
     env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     with tempfile.TemporaryDirectory(prefix="bench-home-", ignore_cleanup_errors=True) as fresh:
@@ -182,6 +194,78 @@ def run_tests(checkout, suite, files):
         except subprocess.TimeoutExpired:
             return {}
     return parse_results(out + "\n" + err)
+
+
+@contextlib.contextmanager
+def as_project(project):
+    """FACTORY_HOME and FACTORY_PROJECT set for proc, which reads them from the environment (`factory` sets
+    FACTORY_HOME only for its children); put back after, so the calling process keeps its own."""
+    was = {k: os.environ.get(k) for k in ("FACTORY_HOME", "FACTORY_PROJECT")}
+    os.environ.update(FACTORY_HOME=str(home()), FACTORY_PROJECT=project)
+    try:
+        yield {k: v for k, v in os.environ.items() if k not in archive.SECRET_ENV}
+    finally:
+        for k, v in was.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def in_containers(checkout, cmd, project, timeout):
+    """docker mode: the test command as the gate runs checks.sh, in a new launcher job container (checks) of the
+    project's image and limits that mounts the checkout, which must be work/<project>/runs/<SCORE_JOB>/gate/work,
+    the script and the trusted cache, read-only: never the factory home, the bench folder or another task's hidden
+    tests."""
+    values = {"FACTORY_GATE": "1", "TURBO_FORCE": "true", "NX_SKIP_NX_CACHE": "true", **gate_env(project),
+              "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}  # the gate's checks values (gate's NO_CACHE), autoload off last
+    with as_project(project) as env:
+        ran = contained("checks", "checks", cmd.encode("utf-8"), checkout, env, values, timeout)
+    return parse_results(ran[1]) if ran else {}
+
+
+def gate_env(project):
+    """The project's config.json gate_env, the values the gate gives its checks.sh; {} when it has none."""
+    try:
+        conf = json.loads((home() / "projects" / project / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    env = conf.get("gate_env") if isinstance(conf, dict) else None
+    return {str(k): str(v) for k, v in env.items()} if isinstance(env, dict) else {}
+
+
+def set_up(checkout, project, timeout):
+    """docker mode: the project's setup.sh on the checkout, as the gate's setup-gate, before the tests. Unsafe
+    (unresolved) when it fails or times out."""
+    setup = home() / "projects" / project / "setup.sh"  # as proc.layout()'s, without its exit
+    if not setup.is_file():
+        return
+    with as_project(project) as env:
+        ran = contained("setup", "setup-gate", setup.read_bytes(), checkout, env, None, timeout)  # bytes, as the gate
+    if not ran or ran[0]:
+        raise Unsafe(f"setup.sh {'timed out' if not ran else f'failed (exit {ran[0]})'} on the branch")
+
+
+def contained(role, stage, body, checkout, env, values, timeout):
+    """docker mode: `body` (bytes) as a script in a launcher job container for SCORE_JOB. (exit code, output), or
+    None on a timeout, which stops the container. The script prints STARTED first, before any code under test runs,
+    so output without it, or with the launch client's own error, means the container never ran the script or lost
+    it (a launcher refusal, docker failing to start it, no launcher): BenchError, the bench's fault, never the
+    branch's, which cannot run before that line.
+    ponytail: a launcher or docker stalled before the script started looks the same as a hang, so the branch takes
+    it."""
+    with tempfile.TemporaryDirectory(prefix="bench-script-", ignore_cleanup_errors=True) as tmp:
+        script = Path(tmp) / f"{stage}.sh"
+        script.write_bytes(f"echo {STARTED}\n".encode() + body + b"\n")  # body: bytes, run as they are
+        p = proc.run_command(role, SCORE_JOB, [proc.bash(), str(script)], checkout, env, stage=stage, values=values,
+                             **PIPES)
+        try:
+            out, err = proc.communicate(p, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return None
+    if STARTED not in out.splitlines() or "factory: the launcher" in err:  # never ran, or the launcher went
+        raise BenchError(f"the launcher did not run the {stage} script: {(out + err).strip()[:300]}")
+    return p.returncode, out + "\n" + err
 
 
 def checkout(repo, rev, dest):
