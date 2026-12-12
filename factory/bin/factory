@@ -22,7 +22,7 @@
                                                                      from events.jsonl, usage.jsonl and flakes.jsonl:
                                                                      metrics plus daily worked, didn't work and 7-day
                                                                      lesson candidates; reads only
-  factory bench import <project> ...                                 the replay benchmark (RM-099); see factory/bin/bench.py
+  factory bench import|setup <project> ...                           the replay benchmark (RM-099); see factory/bin/bench.py
   factory archive <project> rm <job> [<approval>] [--lost-work]      RM-109: without <approval>, show the job's archive/
                                                                      (each copy's verdict, its size) and the approval;
                                                                      with it, delete archive/ under archive.lock if it is

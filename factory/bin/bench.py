@@ -3,10 +3,12 @@
 Usage (through factory/bin/factory):
   factory bench import <project> --from <owner/repo> --suite <name> [--limit N] [--clone-from <path>]
                        [--test-cmd <cmd>]
+  factory bench setup <project> <suite>
 
 Everything lives in $FACTORY_HOME/projects/<project>/bench/. Design: docs/specs/2026-12-11-replay-benchmark-design.md
 """
 
+import contextlib
 import fnmatch
 import json
 import os
@@ -21,6 +23,7 @@ from pathlib import Path
 import archive  # factory/bin/archive.py: SECRET_ENV, the secrets a scoring run must not see
 import proc  # factory/bin/proc.py: proc.bash() is Git Bash on Windows, where "bash" on PATH can be WSL
 
+BIN = Path(__file__).resolve().parent
 GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))  # tests point this at a stand-in
 TEST_GLOBS = ["tests/**", "**/test_*.py", "test_*.py"]
 # pytest is imported before the checkout goes on sys.path (-P), so a pytest.py or _pytest/ on the branch cannot stand in
@@ -29,9 +32,11 @@ DEFAULT_CMD = ('python -P -c "import os, sys, pytest; sys.path.insert(0, os.getc
 RESULT = re.compile(r"^(PASSED|FAILED|ERROR)\s+(\S+)", re.M)
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 USAGE = ("usage: factory bench import <project> --from <owner/repo> --suite <name> [--limit N] [--clone-from <path>] "
-         "[--test-cmd <cmd>]")
+         "[--test-cmd <cmd>]\n"
+         "       factory bench setup <project> <suite>")
 # What a host scoring run sees as its home: an empty temp folder, not the operator's (HOME, USERPROFILE always).
 HOME_ENV = ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA")
+TOKENS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN")
 # Files the code under test can use to change how the tests run or report. Scoring puts back the fix's own copies.
 HARNESS = ("conftest.py", "pytest.ini", "pytest.toml", ".pytest.toml", ".pytest.ini", "tox.ini", "setup.cfg",
            "pyproject.toml", "sitecustomize.py", "usercustomize.py", "*.pth")
@@ -43,6 +48,14 @@ PIPES = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", e
 
 class BenchError(Exception):
     """A bench command cannot go on; the message says why."""
+
+
+class NotStarted(BenchError):
+    """A task did not start: no row, and --resume runs it later."""
+
+
+class BenchBusy(NotStarted):
+    """Another bench run holds the project."""
 
 
 class Drop(BenchError):
@@ -283,8 +296,101 @@ def import_suite(project, source, name, limit=20, clone_from=None, test_cmd=None
     return kept, dropped
 
 
+def load_suite(project, name):
+    """(suite.json, tasks) for a suite."""
+    if not NAME.fullmatch(name):
+        raise BenchError(f"bad suite name {name!r}")
+    folder = bench_dir(project) / name
+    try:
+        meta = json.loads((folder / "suite.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise BenchError(f"suite {name}: {e}")
+    return meta, read_rows(folder / "tasks.jsonl")
+
+
 def now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def config_path(project):
+    return home() / "projects" / project / "config.json"
+
+
+def remove(path):
+    """A folder gone, git's read-only objects included; BenchError when it is still there."""
+    proc.remove_tree(path)
+    if Path(path).exists():
+        raise BenchError(f"could not remove {path}")
+
+
+def fresh_origin(project, task):
+    """bench/origin.git made anew with only main, at the task's base. A fetch sends only the objects reachable from
+    base, so no later commit (no task's fix, no hidden test) is in it. The pin refs/bench/<id> stays in the mirror,
+    which the job never sees, so gc there keeps the base."""
+    root = bench_dir(project)
+    origin, mirror, pin = root / "origin.git", root / "mirror.git", f"refs/bench/{task['instance_id']}"
+    git("update-ref", pin, task["base_commit"], cwd=mirror)
+    remove(origin)
+    git("init", "-q", "--bare", str(origin))
+    git("fetch", "-q", "--no-tags", mirror.as_posix(), f"{pin}:refs/heads/main", cwd=origin)
+    git("symbolic-ref", "HEAD", "refs/heads/main", cwd=origin)
+    return origin
+
+
+def shim_env(folder, task, origin):
+    """The environment for a factory process that uses the offline gh for `task`, with no GitHub token. The gh is
+    given only the brief: the hidden tests stay in tasks.jsonl."""
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "brief.json").write_text(json.dumps({k: task[k] for k in ("instance_id", "problem_statement")}),
+                                       encoding="utf-8")
+    return {**{k: v for k, v in os.environ.items() if k not in TOKENS},
+            "FACTORY_GH": shlex.join([Path(sys.executable).as_posix(), (BIN / "bench_gh.py").as_posix()]),
+            "BENCH_TASK": str(folder / "brief.json"), "BENCH_GH_STATE": str(folder / "gh.json"),
+            "BENCH_ORIGIN": str(origin)}
+
+
+def setup_project(project, name):
+    """The bench project: bench/origin.git from the mirror, onboarded with the offline gh, merge off, budgets capped.
+    Holds the project's bench lock: it resets the same origin a bench run uses."""
+    with bench_lock(project):
+        _setup_project(project, name)
+
+
+def _setup_project(project, name):
+    _, tasks = load_suite(project, name)
+    if not tasks:
+        raise BenchError(f"suite {name} has no tasks")
+    root = bench_dir(project)
+    for t in tasks:  # keeps every base commit in the mirror, whatever its branches do
+        git("update-ref", f"refs/bench/{t['instance_id']}", t["base_commit"], cwd=root / "mirror.git")
+    origin = fresh_origin(project, tasks[0])  # each task makes it anew; onboard needs one now
+    (root / "setup" / "gh.json").unlink(missing_ok=True)  # the offline gh starts from the task, not a rerun's state
+    if subprocess.call([sys.executable, str(BIN / "factory"), "onboard", origin.as_posix(), "--name", project],
+                       env=shim_env(root / "setup", tasks[0], origin), stdin=subprocess.DEVNULL):
+        raise BenchError("factory onboard failed; see its output above")
+    conf = json.loads(config_path(project).read_text(encoding="utf-8"))
+    conf.update({"unattended_merge": False, "base_branch": "main",
+                 "job_budget_usd": min(conf.get("job_budget_usd", 15), 15),
+                 "daily_budget_usd": min(conf.get("daily_budget_usd", 100), 100)})
+    config_path(project).write_text(json.dumps(conf, indent=2) + "\n", encoding="utf-8")
+
+
+@contextlib.contextmanager
+def bench_lock(project):
+    """One bench run per project at a time: each task resets the project's origin, clone and jobs folder."""
+    path = bench_dir(project) / "run.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        # ponytail: a killed run leaves the lock behind; every run then refuses until the operator deletes it
+        raise BenchBusy(f"another bench run holds {path}; if none is running, delete it") from None
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(f"{os.getpid()} {now()}\n")
+    try:
+        yield
+    finally:
+        path.unlink(missing_ok=True)
 
 
 def options(args, names, flags=()):
@@ -312,6 +418,10 @@ def main(argv):
                                          o.get("--clone-from"), o.get("--test-cmd"))
             print(f"kept {len(kept)}, dropped {len(dropped)}. Read {bench_dir(argv[1]) / o['--suite'] / 'tasks.jsonl'}, "
                   "then set frozen in suite.json")
+            return 0
+        if argv[:1] == ["setup"] and len(argv) == 3:
+            setup_project(argv[1], argv[2])
+            print(f"bench project {argv[1]} is set up from suite {argv[2]}")
             return 0
         raise BenchError(USAGE)
     except (BenchError, ValueError) as e:
