@@ -1,0 +1,3 @@
+### Added
+
+- `RM-109`: each loop pass runs `job superseded`: a job waiting at needs-human or needs-info whose issue was closed elsewhere, with no open PR of its own, is rejected through the `job reject` path (archive first, the archive's disposition, one stage row and one issue comment naming the closing PR); a job with an open PR is kept and its `decision.md` gets a line saying the issue is closed (#480). A PR on the job's branch that `job.json` never recorded counts too; a closed PR's job is rejected as `archived` or `ported` by `factory`, or kept when the remote branch holds a commit the archive lacks; only merged PRs are named as the closer.
