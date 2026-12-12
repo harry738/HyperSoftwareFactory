@@ -40,6 +40,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import subprocess
 import sys
 import time
@@ -114,12 +115,26 @@ def proxy(name, network, alias, allow_list):
     assert res.returncode == 0, res.stderr
 
 
+def remove_containers(tag, work):
+    """Every container a run started, on failure as well as on success (#479): those named with its tag
+    (factory-test-*-<tag>) and those its launcher started on its work volume."""
+    left = {c for f in (f"name={tag}", f"label=factory.volume={work}") for c in docker("ps", "-aq", "--filter", f).stdout.split()}
+    if left:
+        docker("rm", "-f", "-v", *sorted(left))
+
+
+def stop_on_sigterm():
+    # ponytail: a CI time-out or `kill` sends SIGTERM, which skips `finally`; exiting runs it. SIGKILL still leaks.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+
+
 def host():
     """Build the image, set up the networks, proxies and launcher, run the engine's part, then check no job
     container is left."""
     if not available():
         print("skipped: no Linux Docker engine here")
         return
+    stop_on_sigterm()
     build = docker("build", "-q", "-t", IMAGE, "-f", "-", str(ROOT), input=DOCKERFILE, timeout=900)
     assert build.returncode == 0, build.stdout + build.stderr
     tag = secrets.token_hex(4)
@@ -168,7 +183,8 @@ def host():
                          " except OSError: time.sleep(0.2)\nelse: raise SystemExit(1)")
             assert res.returncode == 0, f"{other} must connect from the default network: {res.stderr}"
 
-        res = docker("run", "--rm", "--network", inside, *LOCKED, IMAGE, "python", "/opt/factory/deploy/verify.py",
+        res = docker("run", "--rm", "--name", f"factory-test-verify-{tag}", "--network", inside, *LOCKED, IMAGE,
+                     "python", "/opt/factory/deploy/verify.py",
                      timeout=300)
         print(res.stdout, end="")
         assert res.returncode == 0 and "ok    github.com (200)" in res.stdout, res.stdout + res.stderr
@@ -185,8 +201,10 @@ def host():
             if "listening" in docker("logs", launcher).stdout:
                 break
             time.sleep(0.2)
-        engine = ["run", "--rm", "--network", "none", "-v", f"{work}:/vol", "-v", f"{sock}:/run/launcher", IMAGE, "python", ME]
-        res = docker(*engine, "control", *others, timeout=900)
+        engine = lambda part, *args, **kw: docker(  # named, so that a time-out's leftover is removed too
+            "run", "--rm", "--name", f"factory-test-engine-{part}-{tag}", "--network", "none", "-v", f"{work}:/vol",
+            "-v", f"{sock}:/run/launcher", IMAGE, "python", ME, part, *args, **kw)
+        res = engine("control", *others, timeout=900)
         print(res.stdout, end="")
         assert res.returncode == 0, res.stdout + res.stderr + docker("logs", launcher).stdout
 
@@ -197,7 +215,7 @@ def host():
 
         proxy_address = address(egress_jobs, jobs)
         assert docker("stop", egress_jobs).returncode == 0
-        res = docker(*engine, "offline", proxy_address, timeout=300)
+        res = engine("offline", proxy_address, timeout=300)
         print(res.stdout, end="")
         assert res.returncode == 0, res.stdout + res.stderr + docker("logs", launcher).stdout
         left = []
@@ -209,7 +227,7 @@ def host():
         assert not left, f"job containers left behind: {left}"
         print("ok  no job container is left: the stalled one was killed and removed")
     finally:
-        docker("rm", "-f", launcher, egress, egress_jobs, egress_model, model_up, bystander, listener)
+        remove_containers(tag, work)
         for net in (inside, jobs, model):
             docker("network", "rm", net)
         for v in (work, sock):
@@ -611,7 +629,32 @@ def upstream():
     ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
 
 
+def test_a_failed_run_removes_its_containers():
+    """#479: a run that fails part-way removes the containers it started, as a passing one does."""
+    global docker, available
+    seen, real = [], (docker, available)
+
+    def fake(*args, **kw):
+        seen.append(args)
+        return subprocess.CompletedProcess(args, 1 if args[:2] == ("volume", "create") else 0,
+                                           "c1\n" if args[:2] == ("ps", "-aq") else "", "")
+    docker, available = fake, lambda: True
+    try:
+        host()
+        raise RuntimeError("the run should fail at its first volume")
+    except AssertionError:
+        pass
+    finally:
+        docker, available = real
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    assert ("rm", "-f", "-v", "c1") in seen, seen
+    assert [a[3] for a in seen if a[:2] == ("ps", "-aq")][0].startswith("name="), seen
+    print("ok  a failed run removes the containers it started")
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 1:
+        test_a_failed_run_removes_its_containers()
     {"control": control, "stage": stage, "offline": offline, "outbound": outbound, "upstream": upstream}.get(
         sys.argv[1] if len(sys.argv) > 1 else "", host)()
     if len(sys.argv) == 1:
