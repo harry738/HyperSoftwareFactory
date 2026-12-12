@@ -5,6 +5,7 @@ Usage (through factory/bin/factory):
                        [--test-cmd <cmd>]
   factory bench setup <project> <suite>
   factory bench run <project> <suite> [--tasks id,...] [--smoke] [--draft] [--resume <run-id>]
+  factory bench compare <project> <run-a> <run-b>
 
 Everything lives in $FACTORY_HOME/projects/<project>/bench/. Design: docs/specs/2026-12-11-replay-benchmark-design.md
 """
@@ -40,7 +41,8 @@ NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 USAGE = ("usage: factory bench import <project> --from <owner/repo> --suite <name> [--limit N] [--clone-from <path>] "
          "[--test-cmd <cmd>]\n"
          "       factory bench setup <project> <suite>\n"
-         "       factory bench run <project> <suite> [--tasks id,...] [--smoke] [--draft] [--resume <run-id>]")
+         "       factory bench run <project> <suite> [--tasks id,...] [--smoke] [--draft] [--resume <run-id>]\n"
+         "       factory bench compare <project> <run-a> <run-b>")
 # What a host scoring run sees as its home: an empty temp folder, not the operator's (HOME, USERPROFILE always).
 HOME_ENV = ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA")
 TOKENS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN")
@@ -885,6 +887,29 @@ def summary(rows):
             "comparable": bool(rows) and (len(rows) - len(scored)) * 4 <= len(rows)}
 
 
+def verdict(a, b, smoke=False):
+    """better | worse | no clear change, for run b against run a, on the tasks both scored."""
+    sa = {r["instance_id"]: r for r in a if r["status"] != "error"}
+    sb = {r["instance_id"]: r for r in b if r["status"] != "error"}
+    common = sorted(set(sa) & set(sb))
+    if not common:
+        return "no clear change"
+    ra, rb = [sa[i] for i in common], [sb[i] for i in common]
+    drop = sum(r["status"] == "resolved" for r in ra) - sum(r["status"] == "resolved" for r in rb)
+    margin = 1 if smoke else 2
+
+    def rise(x, y):
+        return None if not x or y is None else (y - x) / x
+
+    changes = [c for c in (rise(statistics.median(r["wall_min"] for r in ra), statistics.median(r["wall_min"] for r in rb)),
+                           rise(cost_per_resolved(ra), cost_per_resolved(rb))) if c is not None]
+    if drop >= margin or any(c >= 0.25 for c in changes):  # any worse sign wins: controls only tighten
+        return "worse"
+    if drop <= -margin or any(c <= -0.25 for c in changes):
+        return "better"
+    return "no clear change"
+
+
 def summary_text(head, s):
     title = (f"suite {head['suite']}  build {head.get('engine_build')}  started {head.get('started')}"
              + ("  (draft)" if head.get("draft") else "") + ("" if s["comparable"] else "  RESULTS NOT COMPARABLE"))
@@ -896,6 +921,56 @@ def write_summary(run_dir):
     head = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
     (run_dir / "summary.md").write_text(summary_text(head, summary(read_rows(run_dir / "results.jsonl"))),
                                         encoding="utf-8", newline="\n")
+
+
+def load_run(project, run_id):
+    """(run.json, results rows) for a run."""
+    folder = bench_dir(project) / "runs" / run_id
+    if not NAME.fullmatch(run_id) or not (folder / "run.json").exists():
+        raise BenchError(f"no run {run_id}")
+    try:
+        head = json.loads((folder / "run.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise BenchError(f"run {run_id}: unreadable run.json: {e}") from None
+    if not isinstance(head, dict) or not isinstance(head.get("suite"), str):
+        raise BenchError(f"run {run_id}: run.json is not a run header")
+    return head, read_rows(folder / "results.jsonl")
+
+
+def run_problem(project, run_id, head, rows):
+    """Why a run cannot take a side in a verdict (a draft, unfinished, mostly errors), or None."""
+    if head.get("draft"):
+        return "a draft run is not compared"
+    meta, tasks = load_suite(project, head["suite"])
+    want = set(meta.get("smoke") or []) if head.get("smoke") else set(head.get("tasks") or [t["instance_id"] for t in tasks])
+    if not want <= {x["instance_id"] for x in rows}:
+        return f"run {run_id} did not finish its tasks; finish it with --resume {run_id} first"
+    s = summary(rows)
+    if not s["comparable"]:
+        return f"results not comparable: {s['errors']} of run {run_id}'s {s['tasks']} tasks are errors (over a quarter)"
+    return None
+
+
+def pair_problem(heads):
+    """Why two runs are not compared with each other (other suites or task selections), or None."""
+    if heads[0]["suite"] != heads[1]["suite"]:
+        return f"runs of different suites ({heads[0]['suite']}, {heads[1]['suite']}) are not compared"
+    if len({(bool(h.get("smoke")), tuple(sorted(h.get("tasks") or []))) for h in heads}) != 1:
+        return "runs of different task selections (--smoke, --tasks) are not compared"
+    return None
+
+
+def compare_runs(project, a, b):
+    """Both scorecards and the verdict of b against a. Refuses drafts, different suites or task selections,
+    unfinished runs and runs not comparable."""
+    (ha, ra), (hb, rb) = load_run(project, a), load_run(project, b)
+    problem = pair_problem([ha, hb]) or run_problem(project, a, ha, ra) or run_problem(project, b, hb, rb)
+    if problem:
+        raise BenchError(problem)
+    sums = [summary(ra), summary(rb)]
+    lines = [f"{'metric':<20}{a:>22}{b:>22}"] + [f"{k:<20}{str(sums[0][k]):>22}{str(sums[1][k]):>22}"
+                                                  for k in sums[0] if k != "comparable"]
+    return "\n".join(lines + [f"verdict: {verdict(ra, rb, ha.get('smoke') and hb.get('smoke'))}"])
 
 
 def options(args, names, flags=()):
@@ -933,6 +1008,9 @@ def main(argv):
             run_dir = run_suite(argv[1], argv[2], o["--tasks"].split(",") if "--tasks" in o else None,
                                 bool(o.get("--smoke")), bool(o.get("--draft")), o.get("--resume"))
             print(f"bench: results in {run_dir / 'results.jsonl'}")
+            return 0
+        if argv[:1] == ["compare"] and len(argv) == 4:
+            print(compare_runs(argv[1], argv[2], argv[3]))
             return 0
         raise BenchError(USAGE)
     except (BenchError, ValueError) as e:
