@@ -1,4 +1,4 @@
-"""`factory bench` (RM-099): diff paths and pytest results, splitting a change, import, the offline gh, setup, resetting a project, scoring containers, the harness scrub, scoring, a task's replay, the scorecard, run. No network, no model calls.
+"""`factory bench` (RM-099): diff paths and pytest results, splitting a change, import, the offline gh, setup, resetting a project, scoring containers, the harness scrub, scoring, a task's replay, the scorecard, run, compare. No network, no model calls.
 
 Run from anywhere: python factory/test_bench.py
 """
@@ -552,6 +552,55 @@ def test_summary_counts_errors_apart():
     assert bench.summary([row(1, "error"), row(2, "error"), row(3, "resolved")])["comparable"] is False
 
 
+def test_verdict_needs_a_clear_margin():
+    base = [row(i, "resolved") for i in range(10)]
+    assert bench.verdict(base, base[:8] + [row(8, "unresolved"), row(9, "unresolved")]) == "worse"
+    assert bench.verdict(base, base[:9] + [row(9, "unresolved")]) == "no clear change"
+    assert bench.verdict(base, base[:9] + [row(9, "unresolved")], smoke=True) == "worse"
+    assert bench.verdict(base, [row(i, "resolved", wall=13.0) for i in range(10)]) == "worse"
+    assert bench.verdict(base, [row(i, "resolved", wall=7.0) for i in range(10)]) == "better"
+    runs = bench.bench_dir("bench-demo") / "runs"
+    for name, suite in (("cmp-a", "demo-v1"), ("cmp-b", "demo-v2")):
+        (runs / name).mkdir(parents=True, exist_ok=True)
+        (runs / name / "run.json").write_text(json.dumps({"suite": suite, "smoke": False, "draft": False}))
+        bench.write_rows(runs / name / "results.jsonl", base)
+    try:
+        bench.compare_runs("bench-demo", "cmp-a", "cmp-b")
+    except bench.BenchError as e:
+        assert "different suites" in str(e), e
+    else:
+        raise AssertionError("runs of different suites were compared")
+
+
+def test_compare_refuses_other_selections_and_partial_runs():
+    runs = bench.bench_dir("bench-demo") / "runs"
+
+    def make(name, ids, **head):
+        (runs / name).mkdir(parents=True, exist_ok=True)
+        (runs / name / "run.json").write_text(json.dumps({"suite": "demo-v1", "smoke": False, "tasks": None,
+                                                          "draft": False, **head}))
+        bench.write_rows(runs / name / "results.jsonl", [{**row(0, "resolved"), "instance_id": i} for i in ids])
+
+    def refused(a, b, words):
+        try:
+            bench.compare_runs("bench-demo", a, b)
+        except bench.BenchError as e:
+            assert words in str(e), e
+        else:
+            raise AssertionError(f"{a} and {b} were compared")
+
+    make("sel-full", ["demo-v1-1", "demo-v1-2"])
+    make("sel-full2", ["demo-v1-1", "demo-v1-2"])
+    make("sel-smoke", ["demo-v1-2"], smoke=True)
+    make("sel-one", ["demo-v1-1"], tasks=["demo-v1-1"])
+    make("sel-two", ["demo-v1-2"], tasks=["demo-v1-2"])
+    make("sel-cut", ["demo-v1-1"])
+    refused("sel-full", "sel-smoke", "different task selections")
+    refused("sel-one", "sel-two", "different task selections")
+    refused("sel-full", "sel-cut", "did not finish")
+    assert "verdict: no clear change" in bench.compare_runs("bench-demo", "sel-full", "sel-full2")
+
+
 def test_score_puts_the_test_harness_files_back_before_the_hidden_tests_run():
     repo, base, fix = change_repo(
         "harness", {"a.txt": b"a\n", "pytest.ini": b"[pytest]\naddopts = -q\n"},
@@ -625,6 +674,19 @@ def test_setup_takes_the_bench_lock():
         raise AssertionError("setup ran while a bench run held the project")
     finally:
         lock.unlink()
+
+
+def test_compare_refuses_a_malformed_run_cleanly():
+    runs = bench.bench_dir("bench-demo") / "runs"
+    for name, text in (("bad-json", "{not json"), ("bad-shape", "[1, 2]")):
+        (runs / name).mkdir(parents=True, exist_ok=True)
+        (runs / name / "run.json").write_text(text)
+        try:
+            bench.compare_runs("bench-demo", name, "sel-full")
+        except bench.BenchError as e:
+            assert name in str(e), e
+        else:
+            raise AssertionError(f"{name} was compared")
 
 
 def test_split_change_drops_a_fix_that_changes_the_test_harness():
