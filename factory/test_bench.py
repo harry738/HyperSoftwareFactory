@@ -1,8 +1,9 @@
-"""`factory bench` (RM-099): diff paths and pytest results, splitting a change, import, the offline gh. No network, no model calls.
+"""`factory bench` (RM-099): diff paths and pytest results, splitting a change, import, the offline gh, setup. No network, no model calls.
 
 Run from anywhere: python factory/test_bench.py
 """
 
+import ast
 import json
 import os
 import shlex
@@ -254,6 +255,29 @@ def test_offline_gh_fails_loudly_on_an_unknown_call():
     assert json.loads((TMP / "gh-state.json").read_text())["unsupported"] == [line]
 
 
+def fake_claude():
+    """test_run.py's claude stand-in, read from its source as `factory test-drive` does: its builder writes feature.txt."""
+    tree = ast.parse((BIN.parent / "test_run.py").read_text(encoding="utf-8"))
+    return next(ast.literal_eval(n.value) for n in tree.body
+                if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "FAKE_CLAUDE")
+
+
+def test_setup_onboards_the_bench_project_with_the_offline_gh():
+    conf = HOME / "projects" / "bench-demo"
+    (conf / "checks.sh").write_text("#!/usr/bin/env bash\ntrue\n")
+    suite_file = bench.bench_dir("bench-demo") / "demo-v1" / "suite.json"
+    suite_file.write_text(json.dumps({**json.loads(suite_file.read_text()), "frozen": True, "smoke": ["demo-v1-2"]}))
+    (TMP / "fake_claude.py").write_text(fake_claude(), encoding="utf-8")
+    os.environ.update({"FACTORY_CLAUDE": shlex.join([PY, (TMP / "fake_claude.py").as_posix()]), "PYTHONUTF8": "1",
+                       "QUOTA_FILE": str(TMP / "quota.json"),
+                       "GIT_CONFIG_PARAMETERS": f"'commit.gpgsign=false' 'core.hooksPath={os.devnull}'"})
+    bench.setup_project("bench-demo", "demo-v1")
+    c = json.loads((conf / "config.json").read_text())
+    assert c["unattended_merge"] is False and c["job_budget_usd"] <= 15 and c["daily_budget_usd"] <= 100, c
+    assert c["repo"] == (bench.bench_dir("bench-demo") / "origin.git").as_posix(), c
+    (conf / "config.json").write_text(json.dumps({**c, "stage_timeout_minutes": 2, "retry_waits_seconds": [0]}, indent=2))
+
+
 def test_split_change_reads_non_ascii_and_renamed_test_paths():
     test = "def test_cafe():\n    assert True\n".encode("utf-8")
     repo, base, fix = change_repo("cafe", {"a.txt": b"a\n"}, {"a.txt": b"b\n", "tests/test_café.py": test},
@@ -289,6 +313,19 @@ def test_host_scoring_runs_with_a_fresh_home():
             os.environ.pop("BENCH_TEST_OPERATOR_" + k)
             os.environ.pop(k) if v is None else os.environ.update({k: v})
     assert results == {f"home::{k}": "PASSED" for k in keys}, results
+
+
+def test_setup_takes_the_bench_lock():
+    lock = bench.bench_dir("bench-demo") / "run.lock"
+    lock.write_text("held\n")
+    try:
+        bench.setup_project("bench-demo", "demo-v1")
+    except bench.BenchBusy as e:
+        assert "run.lock" in str(e), e
+    else:
+        raise AssertionError("setup ran while a bench run held the project")
+    finally:
+        lock.unlink()
 
 
 def test_split_change_drops_a_fix_that_changes_the_test_harness():
