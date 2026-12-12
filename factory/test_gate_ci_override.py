@@ -169,7 +169,7 @@ def test_refused_when_ci_is_pending_red_cancelled_skipped_missing_or_for_another
            "link": "https://github.com/o/r/actions/runs/111/job/3"}
     code, md, _ = gate(FLAKY_FAIL, every=[*GREEN, leg])
     assert code == 1 and "CI not green on" in md and "test (ubuntu-latest, others)" in md, md
-    code, md, _ = gate(FLAKY_FAIL, gh_exit=1)  # gh failed: nothing to judge
+    code, md, _ = gate(FLAKY_FAIL, gh_exit=4)  # gh failed: nothing to judge
     assert code == 1 and "CI override refused: no required CI checks" in md, md
     code, md, _ = gate(FLAKY_FAIL, heads=["f" * 40])
     assert code == 1 and "CI override refused: PR #7's head is not" in md, md

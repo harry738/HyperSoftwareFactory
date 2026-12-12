@@ -59,8 +59,9 @@ created yet, such as a summary job) completed with success on that commit, while
 checks.sh counts as passed: holdouts, mutation and properties then run as
 after a pass, and a PASS gets a header line `LOCAL_FAIL_OVERRIDDEN_BY_CI: {"commit", "files", "runs", "checks"}`
 (runs: the GitHub Actions run ids), which the job's evidence bundle copies into its gate entry. Anything else (a name
-not found, a touched file or runner, no PR, CI pending, red, cancelled, skipped or missing, or
-the head moved) refuses it, and checks.md says why.
+not found, a touched file or runner, no PR, CI red, cancelled, skipped or missing, or the head moved) refuses it, and
+checks.md says why. CI still running on the exact head is read again about every minute, up to config.json
+`ci_override_wait_minutes` (default 45; 0: no wait), and refused when the bound is reached (#481).
 
 With config.json `holdouts` on (RM-070), once checks.sh passes the gate runs the job folder's holdouts.sh, which the
 holdout stage wrote from spec.md before the first build, the same way and in the same checkout; its output goes to
@@ -486,9 +487,9 @@ def read_ci(pr, commit):
     if head() != commit:
         return None, f"PR #{pr}'s head is not {commit[:7]}", False
     # ponytail: `gh pr checks` reads the PR's head, not a SHA, so the head is read on both sides of it.
-    # It exits 8 while a check is pending; its JSON still says which.
-    required = gh_json("pr", "checks", pr, "--required", "--json", "name,bucket,state,link", ok=(0, 8))
-    every = gh_json("pr", "checks", pr, "--json", "name,bucket,state,link", ok=(0, 8))
+    # It exits 8 while a check is pending and 1 when one failed; its JSON still says which (an error prints none).
+    required = gh_json("pr", "checks", pr, "--required", "--json", "name,bucket,state,link", ok=(0, 1, 8))
+    every = gh_json("pr", "checks", pr, "--json", "name,bucket,state,link", ok=(0, 1, 8))
     actions = [c for c in every if isinstance(c, dict) and CI_RUN.search(str(c.get("link") or ""))]         if isinstance(every, list) else []
     ids = sorted({CI_RUN.search(str(c["link"]))[1] for c in actions}, key=int)
     runs = {i: gh_json("run", "view", i, "--json", "status,conclusion,headSha") for i in ids}
