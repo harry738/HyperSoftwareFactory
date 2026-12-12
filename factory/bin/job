@@ -2112,7 +2112,7 @@ def cmd_stop(job, why):
     if not why.strip():
         die("no reason on stdin")
     if same_as_retried(job, job["stage"]):  # #473: a retry that changed nothing is not offered again as it is
-        why = (why.strip() + f"\n\n{NOTHING_CHANGED} `job retry` put it back in {job['stage']} in round {job['round']} "
+        why = (why.strip() + f"\n\n{NOTHING_CHANGED} it stopped in {job['stage']} before, `job retry` restarted it in round {job['round']} "
                f"at {job['retried']['head'][:12] or 'no commit'}, and the branch is still there. A retry as it is will "
                "likely stop the same way: give feedback (`job feedback`), change the limit in config.json, or reject "
                "the job.")
@@ -2139,8 +2139,8 @@ def cmd_retry(job, given=None):
     said = ", ".join(f"{k} {v}" for k, v in shown.items())
     back = "intake" if job["stopped_in"] == "spec" else job["stopped_in"]
     if given is None:  # a preview, not a failure
-        if retried_at(job, back, tip):
-            print(f"{NOTHING_CHANGED} it was retried in {back} at this head and stopped again. "
+        if retried_at(job, job["stopped_in"], tip):
+            print(f"{NOTHING_CHANGED} it was retried at this head and stopped in {job['stopped_in']} again. "
                   "Consider `job feedback` or `job reject` instead.")
         print(f"{job['id']}: {said}.\nTo put it back in {back} with a fresh budget, approve exactly this:\n"
               f"  job retry {job['id']} {proc.approval('retry', job['id'], shown)}")
@@ -2148,7 +2148,9 @@ def cmd_retry(job, given=None):
     if not proc.approved(JOBS, "retry", job["id"], shown, given):
         die(f"{job['id']} is not what approval {given} was for (now: {said}); run `job retry {job['id']}` again")
     require_slot(job["id"])
-    job["retried"] = {"stage": back, "round": job["round"], "head": tip}  # #473: a stop with no change says so
+    # #473: a stop with no change says so. The stage that stopped, not the one it goes back to: a spec stop restarts
+    # in intake, and cmd_stop compares the stage that stops again.
+    job["retried"] = {"stage": job["stopped_in"], "round": job["round"], "head": tip}
     if job.pop("stopped_in") == "spec":  # the issue may have changed since intake saw it: intake triages it again
         write_issue_md(job)
         d = job_dir(job["id"])
@@ -2167,7 +2169,8 @@ NOTHING_CHANGED = "Nothing changed since the last stop:"
 
 
 def same_as_retried(job, stage):
-    """True when `job retry` last put the job back in stage, in this round, and its head is still where it was then.
+    """True when `job retry` last restarted the job after a stop in stage, in this round, and its head is still where it
+    was then.
     Never fails: a head it cannot read counts as a change."""
     r = job.get("retried") or {}
     if r.get("stage") != stage or r.get("round") != job["round"]:
@@ -2179,7 +2182,7 @@ def same_as_retried(job, stage):
 
 
 def retried_at(job, stage, tip):
-    """True when `job retry` last put the job back in stage, in this round, at head tip."""
+    """True when `job retry` last restarted the job after a stop in stage, in this round, at head tip."""
     return job.get("retried") == {"stage": stage, "round": job["round"], "head": tip}
 
 

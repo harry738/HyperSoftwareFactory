@@ -3,8 +3,9 @@
 checks command and its Stop hook): only the test files that cover what the branch changed since it left its base
 (see base()), committed or not. The gate (FACTORY_GATE=1) and CI run the full suite.
 
-A test file covers a changed file when it is that file, or when its name has the changed file's name as a word:
-factory/bin/gate is covered by factory/test_gate_properties.py, factory/checks.sh by factory/test_self_checks.py.
+A test file covers a changed file when it is that file, or when its name has the changed file's name as a word
+(hyphens read as underscores): factory/bin/gate is covered by factory/test_gate_properties.py, factory/checks.sh by
+factory/test_self_checks.py, scripts/factory-onboard.py by scripts/test_factory_onboard.py.
 factory/test_run.py is never run here: it outruns the stage limit, and CI runs it.
 
 Run from the repo root: python scripts/touched_tests.py
@@ -47,7 +48,7 @@ def covering(paths, tests):
     """The test files in `tests` that cover a path in `paths`, in `tests` order, never ENGINE.
     ponytail: by name, not by import; a wider net is the gate's job."""
     def words(path):
-        return f"_{PurePosixPath(path).stem.lower()}_"
+        return f"_{PurePosixPath(path).stem.lower().replace('-', '_')}_"
     return [t for t in tests if t != ENGINE and any(
         p == t or words(p) in "_" + PurePosixPath(t).stem.lower().removeprefix("test_") + "_" for p in paths)]
 

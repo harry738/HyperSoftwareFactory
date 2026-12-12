@@ -1,7 +1,7 @@
 """Issue #473: a builder that hits the stage time limit after writing STATUS: READY, with its commits in place, goes
-to the gate; one that hits it with no READY build.md, or in a later round with no new commit, stops as before; and a
-stage that `job retry` put back and that stops again with the branch where it was says so in decision.md and in the
-next retry preview.
+to the gate; one that hits it with no READY build.md, or in a later round with only round 1's READY, stops as before;
+and a stage that `job retry` put back and that stops again with the branch where it was says so in decision.md and in
+the next retry preview.
 
 Run from anywhere: python factory/test_i473_builder_timeout.py
 """
@@ -54,13 +54,31 @@ def test_a_ready_build_at_the_time_limit_goes_to_the_gate():
     assert decision(96).startswith("APPROVE"), decision(96)  # reviewed and approved, not handed over at the limit
 
 
-def test_a_later_round_with_no_new_commit_stops_though_build_md_still_says_ready():
-    e2e.label(98)  # round 1 fails the gate; round 2's builder touches build.md, commits nothing, and runs away
-    res = timed_out(FAKE_GATE_FAIL="1", FAKE_RUNAWAY_UNCOMMITTED="builder")
+def test_a_later_round_stops_on_round_1s_ready_and_goes_to_the_gate_on_its_own_after_a_retry():
+    e2e.label(98)  # round 1 fails the gate; round 2's builder commits a first fix, adds to build.md, and runs away
+    res = timed_out(FAKE_GATE_FAIL="1", FAKE_RUNAWAY_UNCOMMITTED="builder", FAKE_PARTIAL="1")
     j = e2e.job_for_issue(98)
     assert j["stage"] == "needs-human" and j["stopped_in"] == "build" and j["round"] == 2, j
-    assert "goes to the gate" not in res.stdout and "no new commit this round" in decision(98), res.stdout + decision(98)
-    assert not (e2e.JOBS / j["id"] / "round-2" / "checks.md").exists(), "round 2 went to the gate at round 1's head"
+    assert "goes to the gate" not in res.stdout and "ran past its" in decision(98), res.stdout + decision(98)
+    assert not (e2e.JOBS / j["id"] / "round-2" / "checks.md").exists(), "round 2 went to the gate half built"
+    assert (e2e.JOBS / j["id"] / "build.md").read_text().startswith("STATUS: BUILDING round 2")
+    assert "back in build" in e2e.retry(j["id"])
+    res = timed_out(FAKE_RUNAWAY_AFTER="builder")  # the fix is committed already: READY with no new commit, then busy
+    assert "build.md says STATUS: READY: the build goes to the gate" in res.stdout, res.stdout + res.stderr
+    j = e2e.job_for_issue(98)
+    assert j["round"] == 2 and "stopped_in" not in j and j["gate"] == "PASS", j
+
+
+def test_a_spec_stage_retried_that_stops_again_unchanged_says_so():
+    e2e.label(95)
+    timed_out(FAKE_RUNAWAY="spec-writer")
+    j = e2e.job_for_issue(95)
+    assert j["stage"] == "needs-human" and j["stopped_in"] == "spec", j
+    assert "back in intake" in e2e.retry(j["id"])
+    timed_out(FAKE_RUNAWAY="spec-writer")  # intake and route again, then the same spec stop
+    j = e2e.job_for_issue(95)
+    assert j["stage"] == "needs-human" and j["stopped_in"] == "spec", j
+    assert NOTHING in decision(95), decision(95)
 
 
 def test_a_build_with_no_ready_build_md_stops_and_a_retry_that_changes_nothing_says_so():
