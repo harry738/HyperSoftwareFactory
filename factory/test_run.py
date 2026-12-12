@@ -700,7 +700,7 @@ def test_low_risk_paths_and_the_council_slot():
     assert res.returncode == 0, res.stdout + res.stderr
     j = job(8)
     assert j["risk"] == "low" and j["agents"]["reviewers"] == {"code": "haiku"}, j  # every changed file is on a low path
-    assert [e["to"] for e in events(8) if "to" in e][-3:] == ["approve", "council", "needs-human"]  # the Dev council's slot, empty for now
+    assert [e["to"] for e in events(8) if "to" in e][-2:] == ["approve", "needs-human"]  # a project council key alone never enters the council (RM-066)
     assert j["stage"] == "needs-human" and "approver" in stages_run(8)
 
 

@@ -1255,7 +1255,7 @@ def advance(job, stage, disposition=None):
         next_round(job)
         label("issue", job["issue"], remove=LABELS["needs_human"])
 
-    if stage == "needs-human" and old != "council" and "council" in CONFIG:
+    if stage == "needs-human" and old != "council" and proc.council_mode(CENTRAL, CONFIG) == "shadow":
         stage = "council"  # the Dev council sees the job before a person does
 
     if stage == "needs-human":
