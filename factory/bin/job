@@ -2139,7 +2139,7 @@ def cmd_retry(job, given=None):
     said = ", ".join(f"{k} {v}" for k, v in shown.items())
     back = "intake" if job["stopped_in"] == "spec" else job["stopped_in"]
     if given is None:  # a preview, not a failure
-        if job.get("retried") == {"stage": back, "round": job["round"], "head": tip}:
+        if retried_at(job, back, tip):
             print(f"{NOTHING_CHANGED} it was retried in {back} at this head and stopped again. "
                   "Consider `job feedback` or `job reject` instead.")
         print(f"{job['id']}: {said}.\nTo put it back in {back} with a fresh budget, approve exactly this:\n"
@@ -2173,9 +2173,14 @@ def same_as_retried(job, stage):
     if r.get("stage") != stage or r.get("round") != job["round"]:
         return False
     try:
-        return tip_of(job) == r["head"]
+        return retried_at(job, stage, tip_of(job))
     except (SystemExit, Refused, OSError, subprocess.SubprocessError):
         return False
+
+
+def retried_at(job, stage, tip):
+    """True when `job retry` last put the job back in stage, in this round, at head tip."""
+    return job.get("retried") == {"stage": stage, "round": job["round"], "head": tip}
 
 
 def tip_of(job):

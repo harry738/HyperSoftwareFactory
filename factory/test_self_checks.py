@@ -47,7 +47,7 @@ def tree(extra=None):
 
 
 def checks(tmp, **env):
-    env = {"FACTORY_GATE": "1", **env}
+    env = {"FACTORY_GATE": "1", "FACTORY_BASE": None, **env}  # the engine's FACTORY_BASE is not this tree's
     return subprocess.run([proc.bash(), "checks.sh"], cwd=tmp, capture_output=True, text=True,
                           env={k: v for k, v in {**os.environ, **env}.items() if v is not None})
 
@@ -93,6 +93,24 @@ def test_the_builders_run_covers_only_what_the_branch_changed():
         assert not (tmp / "factory" / "test_run.ran").exists(), "the builder's run ran factory/test_run.py"
         r = checks(tmp)  # the gate runs everything: the failing file too
         assert r.returncode != 0 and "== factory/test_gate_x.py" in r.stdout, r.stdout + r.stderr
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_the_base_is_factory_base_or_a_clones_one_origin_branch():
+    tmp = tree({"factory/test_widget.py": PASSING, "factory/bin/widget": "x\n"})
+    try:
+        git(tmp, "init", "-q")
+        git(tmp, "add", "-A")
+        git(tmp, "commit", "-q", "-m", "base")
+        git(tmp, "update-ref", "refs/remotes/origin/sprint", "HEAD")  # a docker job's clone has only its base
+        (tmp / "factory" / "bin" / "widget").write_text("y\n")
+        r = checks(tmp, FACTORY_GATE=None)
+        ran = [ln[3:] for ln in r.stdout.splitlines() if ln.startswith("== ")]
+        assert r.returncode == 0 and ran == ["factory/test_widget.py"], r.stdout + r.stderr
+        git(tmp, "update-ref", "refs/remotes/origin/main", "HEAD")  # local mode: the engine names the base
+        r = checks(tmp, FACTORY_GATE=None, FACTORY_BASE="origin/nowhere")
+        assert r.returncode == 0 and "cannot tell what changed since origin/nowhere" in r.stdout, r.stdout + r.stderr
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
