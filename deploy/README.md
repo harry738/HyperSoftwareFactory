@@ -82,7 +82,7 @@ The operator does these steps; nothing in the factory does them on its own. Run 
 
 `setup.sh` and `config.json` in the same folder are written the same way. Save them with LF line endings.
 
-Tokens are passed at run time, from the shell or `deploy/.env` (ignored by git): `CLAUDE_CODE_OAUTH_TOKEN` (used by `egress-model` in docker mode, and by `control` only in local mode) and the project's `GH_TOKEN` (`control` only). `CLAUDE_VERSION` pins Claude Code (the apt version, such as `2.1.323-1`); `PLAYWRIGHT_VERSION` adds Chromium for projects with pages. `PYTHON_VERSION` (default `3.14`) and `NODE_VERSION` (default `24`) pick the python and node base images; with neither set the image is built as before. When a project's CI pins other versions, the `ci-pins` row of `factory check` names the build command, for example `docker build --build-arg PYTHON_VERSION=3.11 --build-arg NODE_VERSION=20 -f deploy/Dockerfile -t software-factory:<project> .`; add that image to the central `containers.images` and set it as the project's `containers.image`.
+Tokens are passed at run time, from the shell or `deploy/.env` (ignored by git): `CLAUDE_CODE_OAUTH_TOKEN` (used by `egress-model` in docker mode, and by `control` only in local mode) and the project's `GH_TOKEN` (`control` only). `CLAUDE_VERSION` pins Claude Code (the apt version, such as `2.1.323-1`); `PLAYWRIGHT_VERSION` adds Chromium for projects with pages. `CODEX_CLI_VERSION` and `GEMINI_CLI_VERSION` add the codex and gemini CLIs (`RM-088`): empty installs nothing, and a version needs its `CODEX_CLI_INTEGRITY` or `GEMINI_CLI_INTEGRITY`, the npm tarball's sha512 in SRI form, or the build fails. `PYTHON_VERSION` (default `3.14`) and `NODE_VERSION` (default `24`) pick the python and node base images; with neither set the image is built as before. When a project's CI pins other versions, the `ci-pins` row of `factory check` names the build command, for example `docker build --build-arg PYTHON_VERSION=3.11 --build-arg NODE_VERSION=20 -f deploy/Dockerfile -t software-factory:<project> .`; add that image to the central `containers.images` and set it as the project's `containers.image`.
 
 To stamp the image with HSF's version and commit (`RM-108`), build with both set:
 
@@ -139,6 +139,16 @@ Before a job's first stage in a run, `run` starts `verify.py job` in a job conta
 A project's test services and the reviewers' dev server run in containers too. For the builder, the setup runs, `checks.sh` and the page reviewers, the launcher makes a network private to that run, starts each service the project's `containers.services` declares on it, from the central `service_images` list, with no volume, and for a page reviewer the project's `dev_server` as `dev-server`, then the job container on the job network and that one (plus `software-factory-model` for agent stages). A job's two page reviewers share one such network, with one set of services and one dev server, since two dev servers in one working copy would fight over what they write there. They go when the run ends, passes, fails or is killed (for the page reviewers, when the last one ends); at start the launcher removes any a previous launcher on the same work volume left. Nothing in `control` and no other job's container is on that network.
 
 The job's clone is made when the job is created, so intake reads the code in `/work` (read-only). Not done yet: job containers share one network, so two at once could reach each other; one job runs at a time. The design is `docs/specs/2026-11-29-container-isolation-design.md`.
+
+### Other labs' model proxies (opt-in)
+
+`egress-model-codex` and `egress-model-gemini` (`RM-088`) are proxies like `egress-model` for another lab's login, each alone on its own internal network (`software-factory-model-<lab>`) with no volume. Neither starts with a plain `up -d`; each has its own profile, `lab-codex` or `lab-gemini`:
+
+```sh
+dc --profile lab-codex up -d egress-model-codex
+```
+
+Each reads three names from the shell or `deploy/.env`: `MODEL_UPSTREAM_HOST`, `MODEL_PROFILE` (the lab's JSON profile) and `FACTORY_LAB_<LAB>_TOKEN` (`FACTORY_LAB_CODEX_TOKEN` or `FACTORY_LAB_GEMINI_TOKEN`), the only credential the service receives, so the profile's `credential_env` must name it. Both services read the same `MODEL_UPSTREAM_HOST` and `MODEL_PROFILE`, so start each lab with its own values. Until the profile and credential are set, the proxy refuses every request with 503. No lab can run a stage yet: this version has no adapter for codex or gemini.
 
 ## Read-only dashboard (opt-in)
 
