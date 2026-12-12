@@ -10,6 +10,7 @@ from pathlib import Path
 BIN = Path(__file__).resolve().parent / "bin"
 sys.path.insert(0, str(BIN))
 import version  # noqa: E402
+from testgit import run_git  # noqa: E402
 
 
 def test_every_git_call_passes_no_optional_locks():
@@ -19,9 +20,9 @@ def test_every_git_call_passes_no_optional_locks():
         factory.mkdir()
         (factory / "VERSION").write_text("0.1.0\n", encoding="utf-8")
         g = ["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", "-C", str(root)]
-        subprocess.run(g + ["init", "-q"], check=True, stdout=subprocess.PIPE)
-        subprocess.run(g + ["add", "."], check=True, stdout=subprocess.PIPE)
-        subprocess.run(g + ["commit", "-q", "-m", "init"], check=True, stdout=subprocess.PIPE)
+        run_git(g + ["init", "-q"])
+        run_git(g + ["add", "."])
+        run_git(g + ["commit", "-q", "-m", "init"])
         calls, real = [], subprocess.run
 
         def spy(cmd, *a, **k):

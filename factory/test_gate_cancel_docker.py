@@ -27,6 +27,7 @@ if os.name == "nt" or not hasattr(socket, "AF_UNIX"):
 
 BIN = Path(__file__).resolve().parent / "bin"
 sys.path.insert(0, str(BIN))
+from testgit import run_git  # noqa: E402  (setup_home below needs it at import)
 TMP = Path(tempfile.mkdtemp(prefix="gate-cancel-docker-"))
 HOME, PROJECT, JOB = TMP / "home", "demo", "001-x"
 WORK = HOME / "work" / PROJECT
@@ -101,7 +102,6 @@ os.environ.update(FACTORY_HOME=str(HOME), FACTORY_PROJECT=PROJECT, FACTORY_LAUNC
                   FACTORY_DOCKER=f"{Path(sys.executable).as_posix()} {FAKE_DOCKER.as_posix()}",
                   FAKE_DOCKER_RECORD=str(RECORD), FAKE_DOCKER_PIDS=str(PIDS), PYTHONIOENCODING="utf-8")
 import proc  # noqa: E402  (BIN is on the path)
-from testgit import run_git  # noqa: E402
 
 
 def calls():
