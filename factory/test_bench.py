@@ -1,4 +1,4 @@
-"""`factory bench` (RM-099): diff paths and pytest results, splitting a change, import, the offline gh, setup, resetting a project, scoring containers, the harness scrub. No network, no model calls.
+"""`factory bench` (RM-099): diff paths and pytest results, splitting a change, import, the offline gh, setup, resetting a project, scoring containers, the harness scrub, scoring. No network, no model calls.
 
 Run from anywhere: python factory/test_bench.py
 """
@@ -312,6 +312,65 @@ def test_reset_leaves_no_later_history_where_the_job_can_reach_it():
     assert bench.git("rev-parse", "origin/main", cwd=clone).strip() == SHAS["base"]
 
 
+# A runner that stops on a missing path, as pytest does, and fails a test when a secret reaches it.
+STRICT_RUNNER = r"""
+import os, sys
+from pathlib import Path
+if not all(Path(f).is_file() for f in sys.argv[1:]):
+    sys.exit("missing path")
+for f in sys.argv[1:]:
+    print("PASSED %s::t" % f)
+for k in ("GH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
+    if os.environ.get(k):
+        print("FAILED secret::%s" % k)
+"""
+
+
+def test_score_runs_only_test_modules_without_secrets():
+    repo, base, fix = change_repo(
+        "score", {"a.txt": b"a\n", "tests/test_old.py": b"x\n"},
+        {"a.txt": b"b\n", "tests/test_old.py": None, "tests/data/x.json": b"{}\n", "tests/conftest.py": b"\n",
+         "tests/test_new.py": b"x\n"})
+    (TMP / "strict_runner.py").write_text(STRICT_RUNNER)
+    suite = {"test_cmd": f"{shlex.quote(PY)} {shlex.quote((TMP / 'strict_runner.py').as_posix())} {{files}}"}
+    task = {"base_commit": base, "fix_sha": fix, "repo": str(repo),
+            "test_patch": bench.split_change(repo, base, fix, bench.TEST_GLOBS)}
+    saved = {k: os.environ.get(k) for k in ("GH_TOKEN", "ANTHROPIC_API_KEY")}
+    os.environ.update({"GH_TOKEN": "gh-secret", "ANTHROPIC_API_KEY": "api-secret"})
+    try:
+        (TMP / "score-task").mkdir()
+        results = bench.score(suite, task, repo, "origin/main", TMP / "score-task")
+    finally:
+        for k, v in saved.items():
+            os.environ.pop(k) if v is None else os.environ.update({k: v})
+    assert results == {"tests/test_new.py::t": "PASSED"}, results
+
+
+def test_score_puts_the_test_harness_files_back_before_the_hidden_tests_run():
+    repo, base, fix = change_repo(
+        "harness", {"a.txt": b"a\n", "pytest.ini": b"[pytest]\naddopts = -q\n"},
+        {"a.txt": b"b\n", "tests/test_new.py": b"x\n"})
+    subprocess.run(GIT + ["checkout", "-q", "-b", "agent", base], cwd=repo, check=True)
+    forged = ("conftest.py", "src/pkg/conftest.py", "sitecustomize.py", "x.pth", "tox.ini", "pytest.toml",
+              ".pytest.toml", ".pytest.ini", "evil.dist-info/entry_points.txt", "src/evil.egg-info/entry_points.txt")
+    for f, text in (("a.txt", "b\n"), ("pytest.ini", "[pytest]\naddopts = -p forged\n"),
+                    *((f, "forged\n") for f in forged)):
+        (repo / f).parent.mkdir(parents=True, exist_ok=True)
+        (repo / f).write_text(text)
+    subprocess.run(GIT + ["add", "-A"], cwd=repo, check=True)
+    subprocess.run(GIT + ["commit", "-q", "-m", "agent"], cwd=repo, check=True)
+    suite = {"test_cmd": f"{shlex.quote(PY)} {shlex.quote((TMP / 'strict_runner.py').as_posix())} {{files}}"}
+    task = {"base_commit": base, "fix_sha": fix, "repo": str(repo),
+            "test_patch": bench.split_change(repo, base, fix, bench.TEST_GLOBS)}
+    (TMP / "harness-task").mkdir()
+    assert bench.score(suite, task, repo, "origin/agent", TMP / "harness-task") == {"tests/test_new.py::t": "PASSED"}
+    dest = TMP / "harness-task" / "score"
+    assert (dest / "pytest.ini").read_bytes().replace(b"\r\n", b"\n") == b"[pytest]\naddopts = -q\n"
+    assert (dest / "a.txt").read_bytes().replace(b"\r\n", b"\n") == b"b\n"  # the agent's code stays
+    for f in forged:
+        assert not (dest / f).exists(), f
+
+
 def test_split_change_reads_non_ascii_and_renamed_test_paths():
     test = "def test_cafe():\n    assert True\n".encode("utf-8")
     repo, base, fix = change_repo("cafe", {"a.txt": b"a\n"}, {"a.txt": b"b\n", "tests/test_café.py": test},
@@ -388,6 +447,49 @@ def test_scoring_loads_no_pytest_plugin_by_entry_point():
     (TMP / "autoload-co").mkdir()
     suite = {"test_cmd": f"{shlex.quote(PY)} {shlex.quote((TMP / 'autoload_runner.py').as_posix())}"}
     assert bench.run_tests(TMP / "autoload-co", suite, []) == {"env::autoload": "PASSED"}
+
+
+def link_dir(link, target):
+    """A link to a folder: a symlink, or on Windows without the symlink privilege a junction."""
+    try:
+        os.symlink(target, link, target_is_directory=True)
+    except OSError:
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+
+
+def test_harness_is_never_written_through_a_link_on_the_branch():
+    outside = TMP / "outside"
+    outside.mkdir()
+    for f in ("conftest.py", "host.ini"):
+        (outside / f).write_text("host\n")
+    repo, base, fix = change_repo("linked", {"a.txt": b"a\n", "pytest.ini": b"[pytest]\n", "pkg/conftest.py": b"ok\n"},
+                                  {"a.txt": b"b\n", "tests/test_new.py": b"x\n"})
+    subprocess.run(GIT + ["checkout", "-q", "-b", "agent", base], cwd=repo, check=True)
+    subprocess.run(GIT + ["rm", "-q", "-r", "pkg", "pytest.ini"], cwd=repo, check=True)
+    for path, target in (("pkg", outside.as_posix()), ("pytest.ini", (outside / "host.ini").as_posix())):
+        blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=repo, input=target, text=True,
+                              capture_output=True, check=True).stdout.strip()
+        subprocess.run(["git", "update-index", "--add", "--cacheinfo", f"120000,{blob},{path}"], cwd=repo, check=True)
+    subprocess.run(GIT + ["commit", "-q", "-m", "links"], cwd=repo, check=True)
+    task = {"base_commit": base, "fix_sha": fix, "repo": str(repo),
+            "test_patch": bench.split_change(repo, base, fix, bench.TEST_GLOBS)}
+    suite = {"test_cmd": f"{shlex.quote(PY)} {shlex.quote((TMP / 'strict_runner.py').as_posix())} {{files}}"}
+    (TMP / "linked-task").mkdir()
+    try:  # a host that checks out links (Linux) refuses; one that writes them as files (Windows) just scores
+        bench.score(suite, task, repo, "origin/agent", TMP / "linked-task")
+    except bench.Unsafe:
+        pass
+    dest = TMP / "linked-co"  # the same branch with a real folder link, whatever this host's git does with links
+    bench.checkout(repo, "agent", dest)
+    (dest / "pkg").unlink()
+    link_dir(dest / "pkg", outside)
+    try:
+        bench.put_harness(dest, str(repo), fix)
+    except bench.Unsafe as e:
+        assert "pkg/conftest.py" in str(e), e
+    else:
+        raise AssertionError("put_harness wrote through a link on the branch")
+    assert [(outside / f).read_text() for f in ("conftest.py", "host.ini")] == ["host\n", "host\n"]
 
 
 def test_reset_heals_a_missing_or_broken_origin_and_clone():
@@ -477,6 +579,74 @@ def test_docker_setup_runs_as_setup_gate_and_its_failure_is_the_branchs():
         assert len(seen) == 2, seen
     finally:
         bench.proc.run_command = real
+
+
+def test_docker_score_runs_no_host_git_after_setup_and_uses_the_launchers_checkout():
+    repo, base, fix = change_repo("gatework", {"a.txt": b"a\n", "pytest.ini": b"[pytest]\n"},
+                                  {"a.txt": b"b\n", "tests/test_new.py": b"def test_x():\n    assert 0\n"})
+    task = {"base_commit": base, "fix_sha": fix, "repo": str(repo),
+            "test_patch": bench.split_change(repo, base, fix, bench.TEST_GLOBS)}
+    where = HOME / "work" / "p" / "runs" / bench.SCORE_JOB / "gate" / "work"
+    seen, after = [], []
+
+    def setup(dest, project, timeout):  # what the branch's build code, run by setup.sh, could leave behind
+        dest = Path(dest)
+        seen.append(("setup", (dest / "tests" / "test_new.py").exists(), (dest / ".git" / "objects" / "info" / "alternates").exists(),
+                     real_ok("cat-file", "-e", f"{fix}^{{tree}}", cwd=dest)))
+        after.append("setup ran")  # from here on, any host git call is recorded
+        (dest / ".venv" / "locked").mkdir(parents=True)
+        (dest / ".venv" / "__editable__.pkg.pth").write_text("/work/src\n")
+        (dest / ".venv" / "locked" / "f").write_text("x")
+        os.chmod(dest / ".venv" / "locked", 0o500)  # the next removal must still work
+
+    def tests(dest, suite, files, project=None):
+        seen.append(("tests", Path(dest), project, (Path(dest) / ".venv" / "__editable__.pkg.pth").exists()))
+        return {}
+
+    def record(fn):
+        return lambda *a, **k: (after.append(("git", a)) if after else None, fn(*a, **k))[1]
+    real = bench.set_up, bench.run_tests, bench.git, bench.git_ok
+    real_ok = bench.git_ok
+    bench.set_up, bench.run_tests, bench.git, bench.git_ok = setup, tests, record(bench.git), record(bench.git_ok)
+    try:
+        bench.score({}, task, repo, fix, TMP / "gatework-task", project="p")
+    finally:
+        bench.set_up, bench.run_tests, bench.git, bench.git_ok = real
+    # setup.sh sees the hidden tests already in and a checkout with its own objects; the host runs no git after it
+    # (a job container can write .git, whose config could make host git run commands), and leaves what it
+    # installed; the checkout is removed after, locked folder and all, so no next reset carries it
+    assert seen == [("setup", True, False, True), ("tests", where, "p", True)], seen
+    assert after == ["setup ran"], after
+    assert not where.parent.parent.exists()
+
+
+def test_docker_scoring_must_pass_the_fix_itself_first():
+    task = {"repo": "r", "fix_sha": "f", "FAIL_TO_PASS": ["t::a"], "PASS_TO_PASS": ["t::b"]}
+    real = bench.score
+    try:
+        bench.score = lambda *a, **k: {"t::a": "PASSED", "t::b": "PASSED"}
+        bench.calibrate({}, task, TMP, "p")
+        for fake, word in ((lambda *a, **k: {"t::a": "PASSED"}, "do not pass"), (lambda *a, **k: {}, "do not pass"),
+                           (lambda *a, **k: None, "do not pass")):
+            bench.score = fake
+            try:
+                bench.calibrate({}, task, TMP, "p")
+            except bench.BenchError as e:  # an error row: the containers' fault, not the branch's
+                assert not isinstance(e, bench.Unsafe) and word in str(e), e
+            else:
+                raise AssertionError("scoring ran in containers that fail the fix")
+
+        def unsafe(*a, **k):
+            raise bench.Unsafe("setup.sh failed (exit 1) on the branch")
+        bench.score = unsafe
+        try:
+            bench.calibrate({}, task, TMP, "p")
+        except bench.BenchError as e:
+            assert not isinstance(e, bench.Unsafe) and "fail the fix itself" in str(e), e
+        else:
+            raise AssertionError("a setup.sh that fails on the fix was scored against the branch")
+    finally:
+        bench.score = real
 
 
 def test_scoring_drops_bytecode_and_refuses_a_folder_at_a_harness_path():

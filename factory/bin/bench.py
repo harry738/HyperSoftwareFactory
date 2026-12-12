@@ -253,7 +253,7 @@ def contained(role, stage, body, checkout, env, values, timeout):
     it (a launcher refusal, docker failing to start it, no launcher): BenchError, the bench's fault, never the
     branch's, which cannot run before that line.
     ponytail: a launcher or docker stalled before the script started looks the same as a hang, so the branch takes
-    it."""
+    it; calibrate errors when that happens on the fix."""
     with tempfile.TemporaryDirectory(prefix="bench-script-", ignore_cleanup_errors=True) as tmp:
         script = Path(tmp) / f"{stage}.sh"
         script.write_bytes(f"echo {STARTED}\n".encode() + body + b"\n")  # body: bytes, run as they are
@@ -567,6 +567,48 @@ def drop_bytecode(dest):
         for name in names:
             if name.endswith(".pyc"):
                 os.unlink(os.path.join(top, name))
+
+
+def score(suite, task, repo, rev, folder, project=None):
+    """The hidden tests' results at `rev` of `repo`, or None when the test patch does not apply. With `project`
+    (docker mode) the checkout is the launcher's gate checkout for SCORE_JOB, the project's setup.sh runs on it
+    first and the tests run in a job container; it is removed afterwards, so the next task's reset does not carry
+    it. As the gate's clean checkout, the host runs git in it only before any job container has seen it. What
+    setup.sh's run of the branch's build code changes in it is code under test, as code in the test process is."""
+    dest = home() / "work" / project / "runs" / SCORE_JOB / "gate" / "work" if project else folder / "score"
+    writable(dest.parent.parent if project else dest)
+    remove(dest)
+    try:
+        checkout(repo, rev, dest)
+        if project:  # the container sees only the checkout: its own objects, not ones borrowed from origin.git
+            git("repack", "-a", "-d", "-q", cwd=dest)
+            (dest / ".git" / "objects" / "info" / "alternates").unlink()
+        put_harness(dest, task["repo"], task["fix_sha"])
+        drop_bytecode(dest)
+        if not put_hidden_tests(dest, task["base_commit"], task["test_patch"]):
+            return None
+        if project:  # after every host git step: a job container can write .git, so no host git runs after it
+            set_up(dest, project, suite.get("test_timeout_seconds", 1800))
+        return run_tests(dest, suite, test_files(task["test_patch"]), project)  # the files the ground truth came from
+    finally:
+        if project:  # ponytail: best effort; a killed container may still be writing, and the next score removes it
+            writable(dest.parent.parent)
+            proc.remove_tree(dest.parent.parent)
+            proc.remove_tree(home() / "work" / project / "caches" / "gate" / SCORE_JOB)
+
+
+def calibrate(suite, task, folder, project):
+    """docker mode: the hidden tests on the fix itself, in the scoring containers. BenchError unless every
+    FAIL_TO_PASS and PASS_TO_PASS test passes there: import validated on this host, so an image or setup.sh that
+    cannot run the suite (no pytest, Python before 3.11, a setup.sh that fails there) is the bench's fault."""
+    # ponytail: once per task, so scoring takes twice as long; cache by image and setup.sh if that matters
+    try:
+        got = score(suite, task, task["repo"], task["fix_sha"], folder, project)
+    except Unsafe as e:
+        raise BenchError(f"the scoring containers fail the fix itself: {e}") from None
+    missed = [t for t in task["FAIL_TO_PASS"] + task["PASS_TO_PASS"] if (got or {}).get(t) != "PASSED"]
+    if missed:
+        raise BenchError(f"the scoring containers do not pass the fix itself ({len(missed)} tests, first {missed[0]})")
 
 
 @contextlib.contextmanager
