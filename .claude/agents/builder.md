@@ -61,12 +61,24 @@ other jobs.
 
 ## Test
 
-Run the checks from the worktree: the `Checks command:` in your prompt when it
-gives one, otherwise `<main checkout>/factory/bin/gate --checks`. It runs the
-project's `checks.sh` and must pass: the gate runs exactly this after you
-finish, and reviewers only start once it passes. Run it in the foreground and
-wait for it, never with `run_in_background` and never twice at once: a run you
-leave behind holds the worktree's lock and the gate waits for it.
+Run only the test files that cover the files you changed, and every test file
+you added or changed, one file at a time the way AGENTS.md runs a single test
+file. Never run the whole test suite or a whole leg of it, such as a
+`scripts/test.sh` or a test command with no file named: after you finish, the gate runs the project's
+full `checks.sh` on a clean checkout, and CI runs the full suite. Your stage has
+a time limit, and a full suite can use it up.
+
+The `Checks command:` in your prompt (otherwise
+`<main checkout>/factory/bin/gate --checks`) runs the project's `checks.sh`
+without `FACTORY_GATE=1`, as your Stop hook does when you stop. A project's
+`checks.sh` runs only the tests for your changed files then; run it when
+AGENTS.md says it does, and it must pass. Run it in the foreground and wait for
+it, never with `run_in_background` and never twice at once: a run you leave
+behind holds the worktree's lock and the gate waits for it.
+
+Write `STATUS: READY` in build.md as soon as the build is done and its tests
+pass: a build that hits the time limit with a READY build.md and its commits in
+place still goes to the gate.
 
 Then verify every acceptance criterion and record the evidence in build.md: the
 command you ran and its result, or what the page showed.

@@ -35,7 +35,8 @@ This binds every factory job agent: the builder and any other stage agent.
 
 - During a stage, do not run the engine suite: not `scripts/test.sh engine`, not `factory/test_run.py` directly, and not the full `bash scripts/test.sh`, which includes it. Not in the foreground, not in the background. This holds when the change touches the engine too.
 - Why: `factory/test_run.py` takes 45 to 70 minutes and prints nothing while a test runs, so the stage stall timer (`stage_stall_minutes`) stops the job.
-- Run the job's checks command instead. For this repo it runs `scripts/test.sh others`. Single test files other than `factory/test_run.py` are fine too, for example `python factory/test_self_checks.py`.
+- Run only the test files that cover the files you changed, and the test files you added or changed, one at a time, for example `python factory/test_self_checks.py`. Never `scripts/test.sh` whole or a whole leg (`others` too): the gate and CI run those.
+- The job's checks command does the same for this repo: without `FACTORY_GATE=1` it runs `scripts/touched_tests.py`, the test files whose names match the files the branch changed. The builder's Stop hook runs it too. The gate sets `FACTORY_GATE=1` and runs `scripts/test.sh others`.
 - The required CI checks run `factory/test_run.py` on every pull request before merge. A builder that adds or changes a test in `factory/test_run.py` says in `build.md` that CI will be the first run of it.
 
 The only page is the dashboard: `cd factory && python -m http.server`, then open `/dashboard.html`. Its user is the operator.
