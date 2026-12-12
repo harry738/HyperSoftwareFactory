@@ -346,6 +346,17 @@ def test_a_factory_run_that_starts_no_job_is_an_error_not_a_failure():
     assert [(r["status"], r["reason"]) for r in rows] == [("error", "environment: factory run exited 1")], rows
 
 
+def test_two_new_runs_in_one_second_get_their_own_folders():
+    real, bench.time.strftime = bench.time.strftime, lambda *a: "20260101T000000Z"
+    try:
+        a = bench.run_suite("bench-demo", "demo-v1", only=["demo-v1-2"])
+        b = bench.run_suite("bench-demo", "demo-v1", only=["demo-v1-1"])
+    finally:
+        bench.time.strftime = real
+    assert a != b and b.name == a.name + "-2", (a, b)
+    assert json.loads((b / "run.json").read_text())["tasks"] == ["demo-v1-1"]
+
+
 def test_bench_run_refuses_while_a_factory_run_holds_the_project():
     sys.path.insert(0, str(BIN))
     import proc
