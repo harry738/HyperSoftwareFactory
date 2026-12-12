@@ -819,6 +819,11 @@ def run_suite(project, name, only=None, smoke=False, draft=False, resume=None, o
         raise BenchError(f"bad run id {resume!r}")
     run_id = resume or time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + ("-smoke" if smoke else "")
     run_dir = bench_dir(project) / "runs" / run_id
+    for n in range(2, 100):  # a new run never adopts another run's folder: one started in the same second gets -2, -3, ...
+        if resume or not run_dir.exists():
+            break
+        run_dir = run_dir.with_name(f"{run_id}-{n}")
+    run_id = run_dir.name
     if resume and not (run_dir / "run.json").exists():
         raise BenchError(f"no run {resume}")
     run_dir.mkdir(parents=True, exist_ok=True)
