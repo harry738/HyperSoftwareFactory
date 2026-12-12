@@ -352,6 +352,10 @@ elif agent.startswith("reviewer-"):
                         "commit", "-q", "-am", "Reviewer edit"], check=True)
 elif agent == "approver":
     (folder / "decision.md").write_text("APPROVE\n\n## Why\nMeets the spec.\n")
+if os.environ.get("FAKE_RUNAWAY_AFTER", "") == agent:  # #473: its work done, still busy when the time limit hits
+    for _ in range(240):
+        print(json.dumps({"type": "assistant", "message": "still checking"}), flush=True)
+        time.sleep(0.5)
 print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "done", "total_cost_usd": 0.01, "session_id": "s-" + agent}))
 '''
 
@@ -361,7 +365,7 @@ JOBS = HOME / "work" / "demo" / "jobs"
 
 def env(**extra):
     # UTF-8 mode on, so proc.setup() starts each engine script once rather than twice on Windows.
-    return {**os.environ, "PYTHONUTF8": "1", "FACTORY_HOME": str(HOME), "GH_TOKEN": "secret", "FAKE_FAIL": "", "FAKE_UNAVAILABLE": "", "FAKE_STALL": "", "FAKE_FLAKY": "", "FAKE_INTAKE": "", "FAKE_TOUCH": "", "FAKE_SILENT": "", "FAKE_EDIT": "", "FAKE_SPEC": "", "FAKE_CHECKS": "", "FAKE_MERGEABLE": "", "FAKE_HEAD_MOVED": "", "FAKE_GATE_FAIL": "", "FAKE_GH_FAIL": "", "FAKE_PR_LIST_FAIL": "",
+    return {**os.environ, "PYTHONUTF8": "1", "FACTORY_HOME": str(HOME), "GH_TOKEN": "secret", "FAKE_FAIL": "", "FAKE_RUNAWAY_AFTER": "", "FAKE_UNAVAILABLE": "", "FAKE_STALL": "", "FAKE_FLAKY": "", "FAKE_INTAKE": "", "FAKE_TOUCH": "", "FAKE_SILENT": "", "FAKE_EDIT": "", "FAKE_SPEC": "", "FAKE_CHECKS": "", "FAKE_MERGEABLE": "", "FAKE_HEAD_MOVED": "", "FAKE_GATE_FAIL": "", "FAKE_GH_FAIL": "", "FAKE_PR_LIST_FAIL": "",
             "FAKE_BASE_MOVES": "", "FAKE_MCP_TOOLS": "", "FAKE_MCP_SERVERS": "", "FAKE_INIT_WAIT": "", "FAKE_CI_LABEL": "", "FAKE_CI_HAND_MERGE": "", "FAKE_CI_HEADS": "", "FAKE_MERGE_BASE": "",
             "FACTORY_GH": f"{PY} {(TMP / 'fake_gh.py').as_posix()}", "FACTORY_CLAUDE": f"{PY} {(TMP / 'fake_claude.py').as_posix()}", **extra}
 
