@@ -623,8 +623,12 @@ def run_limits_problem(central, project):
 LAB_NAME = re.compile(r"[a-z][a-z0-9-]{0,30}")
 # The container route of each lab: the model proxy host a job container's NO_PROXY names, and the environment that
 # points the lab's CLI at it with a placeholder login. A lab without one is refused by the launcher (RM-088 slice 4a).
+# `home` is the absolute config folder the lab's CLI reads in the job container, where the launcher mounts the job's
+# session folder for that lab (slice 4b); the launcher refuses any other lab's that is not a plain path under
+# /home/factory/ outside Claude's.
 LAB_ROUTES = {"claude": {"host": MODEL_HOST,
-                         "env": {"ANTHROPIC_BASE_URL": MODEL_PROXY, "CLAUDE_CODE_OAUTH_TOKEN": MODEL_PLACEHOLDER}}}
+                         "env": {"ANTHROPIC_BASE_URL": MODEL_PROXY, "CLAUDE_CODE_OAUTH_TOKEN": MODEL_PLACEHOLDER},
+                         "home": "/home/factory/.claude"}}
 LAB_ADAPTERS = {"claude"}  # the labs this HSF version can run a stage on; a ref to any other lab is refused
 LAB_STAGES = ("max_stages_5h", "max_stages_7d", "max_stages_per_job")  # a non-Claude lab's measurable limits
 LAB_DEFAULTS = {"max_wait_hours": 24, "quota_5h_pct": 95, "quota_7d_pct": 95}  # what an unset limit means, as run reads it
@@ -1134,12 +1138,16 @@ def launch(stage, job_id, cmd):
         return 1
 
 
-def stage_folders(job_folder, role, checks=None):
+def stage_folders(job_folder, role, checks=None, lab="claude"):
     """docker mode: make a stage run's folders fresh and return (inputs, output). The inputs are a copy of the job
     folder without the engine records; the output folder is empty. They are <work>/<project>/runs/<job>/<role>/in
-    and /out, where the launcher mounts them from. Also makes the job's Claude session folder and its working
+    and /out, where the launcher mounts them from. Also makes the job's Claude session folders and its working
     copy's folder, for a job whose clone `job create` could not make. For the builder it also copies `checks`, the
-    project's checks.sh, alone into the run's checks/ folder, and makes the job's private cache."""
+    project's checks.sh, alone into the run's checks/ folder, and makes the job's private cache. For a `lab` other
+    than claude it also makes that lab's session folders, sessions/<lab>/<job> and holdout-<lab>-sessions/<job>
+    (RM-088 slice 4b). Raises ValueError, before touching anything, for a `lab` that is not a lab name."""
+    if not (isinstance(lab, str) and LAB_NAME.fullmatch(lab)):
+        raise ValueError(f"lab must be a lab name, not {lab!r}")
     job_folder = Path(job_folder)
     work, job_id = job_folder.parents[1], job_folder.name
     run = work / "runs" / job_id / role
@@ -1149,6 +1157,9 @@ def stage_folders(job_folder, role, checks=None):
     (run / "out").mkdir()
     for folder in (work / "sessions" / job_id, work / "holdout-sessions" / job_id, work / "worktrees" / job_id):
         folder.mkdir(parents=True, exist_ok=True)
+    if lab != "claude":
+        for folder in (work / "sessions" / lab / job_id, work / f"holdout-{lab}-sessions" / job_id):
+            folder.mkdir(parents=True, exist_ok=True)
     if role == "builder":  # its own checks command: the project's checks.sh alone, and the job's private cache
         (run / "checks").mkdir()
         if checks and Path(checks).exists():

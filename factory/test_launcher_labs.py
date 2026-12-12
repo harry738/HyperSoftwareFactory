@@ -31,7 +31,8 @@ CODEX = {"family": "openai", "models": {"gpt-test": "openai"}, "roles": ["review
 CENTRAL = {"runner": "docker", "containers": {"service_images": ["postgres:16"]},
            "labs": {"claude": {"family": "anthropic", "models": {"opus": "anthropic"}, "roles": "*"}, "codex": CODEX}}
 STAND_IN = {"host": "egress-model-codex",
-            "env": {"CODEX_TEST_BASE_URL": "http://egress-model-codex:3130", "CODEX_TEST_TOKEN": "placeholder"}}
+            "env": {"CODEX_TEST_BASE_URL": "http://egress-model-codex:3130", "CODEX_TEST_TOKEN": "placeholder"},
+            "home": "/home/factory/.codex"}
 
 
 def configure(central=CENTRAL, **projects):
@@ -132,7 +133,7 @@ def test_a_non_claude_stage_gets_only_its_own_labs_network_and_route():
     assert not {"ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN"} & set(env)
     assert proc.MODEL_PLACEHOLDER not in " ".join(args)
     assert env["NO_PROXY"].split(",")[-1] == "egress-model-codex" and proc.MODEL_HOST not in env["NO_PROXY"].split(","), env
-    assert not any("/home/factory/.claude" in a or "sessions/" in a for a in args), "no session folder yet (slice 4b)"
+    assert not any("dst=/home/factory/.claude," in a for a in args), "no mount at Claude's session folder"
     assert values == {"BASH_MAX_TIMEOUT_MS": "1000"}
 
 
@@ -173,7 +174,8 @@ def test_launch_request_names_a_lab_only_when_it_is_not_claude():
 
 
 def test_the_claude_route_is_todays_model_login():
-    assert proc.LAB_ROUTES["claude"] == {"host": proc.MODEL_HOST, "env": launcher.MODEL_ENV}
+    assert proc.LAB_ROUTES["claude"] == {"host": proc.MODEL_HOST, "env": launcher.MODEL_ENV,
+                                       "home": "/home/factory/.claude"}
     assert launcher.MODEL_ENV == {"ANTHROPIC_BASE_URL": proc.MODEL_PROXY, "CLAUDE_CODE_OAUTH_TOKEN": proc.MODEL_PLACEHOLDER}
 
 
