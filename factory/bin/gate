@@ -426,10 +426,10 @@ def failing_test(log):
 
 def gh_json(*args):
     """`gh`'s JSON output, or None when it failed or printed none."""
-    res = subprocess.run([*GH, *args], capture_output=True, text=True)
     try:
+        res = subprocess.run([*GH, *args], capture_output=True, text=True)
         return json.loads(res.stdout) if res.returncode == 0 else None
-    except ValueError:
+    except (OSError, ValueError):  # no gh, or not JSON
         return None
 
 
@@ -452,12 +452,13 @@ def ci_override(job, repo, commit, logs):
     # ponytail: `gh pr checks` reads the PR's head, not a SHA, so the head is read on both sides of it
     if head() != commit:
         return None, f"PR #{job['pr']}'s head moved off {commit[:7]} while its checks were read"
-    if not checks or not isinstance(checks, list):
+    if not checks or not isinstance(checks, list) or not all(isinstance(c, dict) for c in checks):
         return None, f"no required CI checks reported on PR #{job['pr']}"
     if not_green := [c.get("name") for c in checks if c.get("bucket") != "pass" or c.get("state") != "SUCCESS"]:
         return None, f"required CI not green on {commit[:7]}: {', '.join(map(str, not_green))}"
-    runs = sorted({m[1] for c in checks if (m := CI_RUN.search(c.get("link") or ""))}, key=int)
-    return {"commit": commit, "files": sorted(set(files)), "runs": runs, "checks": sorted(c["name"] for c in checks)}, None
+    runs = sorted({m[1] for c in checks if (m := CI_RUN.search(str(c.get("link") or "")))}, key=int)
+    names = sorted(str(c.get("name")) for c in checks)
+    return {"commit": commit, "files": sorted(set(files)), "runs": runs, "checks": names}, None
 
 
 def at(worktree, commit, path):
