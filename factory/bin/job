@@ -18,6 +18,8 @@ Usage:
                                  needs-info or needs-human → rejected, with your reason (stdin) as rejection.md.
                                  A job with a PR needs both flags: where its work went, and the commit that carries
                                  it (for archived, the archive's head_sha). Recorded in job.json and events.jsonl
+  job superseded                 a waiting job whose issue was closed elsewhere: rejected (archived first), or with an
+                                 open PR of its own, kept with a line in decision.md
   job stop <job>                 a limit was hit: any running stage → needs-human, with the reason (stdin)
   job retry <job> [<approval>]   put a stopped job back in the stage it stopped in, with a fresh budget. Without
                                  <approval> it only shows what it would retry, and the approval for exactly that
@@ -2349,6 +2351,40 @@ def cmd_reject(job, text, disposition=None, sha=None):
     print(f"{job['id']}: rejected")
 
 
+def cmd_superseded():
+    """#480 (RM-109): a waiting job whose issue was closed elsewhere ends rejected through `advance`, so its work is
+    archived first and the disposition, the event row and the issue comment are a manual reject's. A job whose own
+    PR is open is kept, with a line in decision.md."""
+    for j in all_jobs():
+        if j["stage"] not in WAITING:
+            continue
+        try:
+            issue = gh_json("issue", "view", str(j["issue"]), "--json", "state,closedByPullRequestsReferences")
+            if issue["state"] != "CLOSED" or (state := pr_state(j) if j["pr"] else None) == "MERGED":  # cmd_queue's
+                continue
+            by = ", ".join(f"#{p['number']}" for p in issue.get("closedByPullRequestsReferences") or [])
+            closed = f"Issue #{j['issue']} was closed" + (f" by PR {by}" if by else " (GitHub reports no closing PR)")
+            given = None
+            if state == "CLOSED":  # its own PR closed unmerged: the archive is where the work went
+                archived = archive_first(j)
+                given = archived and ("archived", json.loads((archived / "manifest.json").read_text())["head_sha"])
+            if state == "OPEN" or (state and not given):  # ponytail: nothing archived from a closed PR: a person's
+                note, d = f"{closed}; this job is kept for a person.", job_dir(j["id"]) / "decision.md"
+                if note not in (d.read_text() if d.exists() else ""):
+                    with d.open("a") as f:
+                        f.write(f"\n{note}\n")
+                    print(f"{j['id']}: {note}")
+                continue
+            (job_dir(j["id"]) / "rejection.md").write_text(
+                f"REJECTED\n\nBy the factory while the job was {j['stage']}.\n\n{closed}, and this job has no open PR "
+                "of its own. Its unmerged work, if any, is archived in the job's archive/ folder (disposition: "
+                "archived).\n")
+            save(advance(sync(j), "rejected", given))
+            print(f"{j['id']}: rejected, {closed[0].lower()}{closed[1:]}")
+        except (Refused, subprocess.CalledProcessError) as e:  # one stuck job mustn't stop the loop
+            print(f"job: warning: {j['id']} stays {j['stage']}: {e}", file=sys.stderr)
+
+
 def cmd_agents(job, spec):
     if job["stage"] != "intake" or (job["intake"] or {}).get("decision") != "ACCEPT":
         die(f"{job['id']}: route only an intake job that intake ACCEPTed")
@@ -2455,6 +2491,8 @@ def main(argv):
             cmd_line()
         elif cmd == "watch" and not args:
             cmd_watch()
+        elif cmd == "superseded" and not args:
+            cmd_superseded()
         elif cmd == "policy-round" and len(args) == 1:
             cmd_policy_round(resolve(args[0]), sys.stdin.read())
         elif cmd == "pr-feedback" and len(args) == 1:
