@@ -1,4 +1,4 @@
-"""`factory bench` (RM-099): diff paths and pytest results, splitting a change, import, the offline gh, setup, resetting a project, scoring containers, the harness scrub, scoring, a task's replay. No network, no model calls.
+"""`factory bench` (RM-099): diff paths and pytest results, splitting a change, import, the offline gh, setup, resetting a project, scoring containers, the harness scrub, scoring, a task's replay, the scorecard. No network, no model calls.
 
 Run from anywhere: python factory/test_bench.py
 """
@@ -379,6 +379,21 @@ def test_judge_maps_each_ending_to_error_or_unresolved():
     slow = {"test_cmd": f"{shlex.quote(PY)} -c 'import time; time.sleep(5)'", "test_timeout_seconds": 1}
     (TMP / "slow-co").mkdir()
     assert bench.run_tests(TMP / "slow-co", slow, []) == {}  # a timeout is the environment's, not the agent's
+
+
+def row(i, status, wall=10.0, cost=2.0, outcome_="pr-ready"):
+    return {"instance_id": f"t-{i}", "status": status, "outcome": outcome_, "wall_min": wall, "gate_min": 3.0,
+            "rounds": 1, "cost_usd": cost}
+
+
+def test_summary_counts_errors_apart():
+    rows = [row(1, "resolved"), row(2, "resolved", wall=20.0), row(3, "unresolved", outcome_="needs-human"),
+            {**row(4, "error"), "reason": "environment"}]
+    s = bench.summary(rows)
+    assert (s["tasks"], s["errors"], s["resolved"], s["resolve_rate"]) == (4, 1, 2, 0.667), s
+    assert s["median_wall_min"] == 10.0 and s["p90_wall_min"] == 20.0 and s["escalation_rate"] == 0.333, s
+    assert s["cost_per_resolved"] == 4.0 and s["comparable"] is True, s
+    assert bench.summary([row(1, "error"), row(2, "error"), row(3, "resolved")])["comparable"] is False
 
 
 def test_score_puts_the_test_harness_files_back_before_the_hidden_tests_run():

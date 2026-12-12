@@ -11,10 +11,12 @@ Everything lives in $FACTORY_HOME/projects/<project>/bench/. Design: docs/specs/
 import contextlib
 import fnmatch
 import json
+import math
 import os
 import re
 import shlex
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -783,6 +785,41 @@ def bench_lock(project):
         yield
     finally:
         path.unlink(missing_ok=True)
+
+
+def cost_per_resolved(rows):
+    resolved = sum(r["status"] == "resolved" for r in rows)
+    return round(sum(r.get("cost_usd") or 0 for r in rows) / resolved, 2) if resolved else None
+
+
+def summary(rows):
+    """The scorecard numbers for a run's rows. Errors measure the bench setup, so they stay out of the rates."""
+    scored = [r for r in rows if r["status"] != "error"]
+    walls = sorted(r["wall_min"] for r in scored)
+    share = (lambda n: round(n / len(scored), 3)) if scored else (lambda n: None)
+    return {"tasks": len(rows), "errors": len(rows) - len(scored),
+            "resolved": sum(r["status"] == "resolved" for r in scored),
+            "resolve_rate": share(sum(r["status"] == "resolved" for r in scored)),
+            "median_wall_min": statistics.median(walls) if walls else None,
+            "p90_wall_min": walls[math.ceil(0.9 * len(walls)) - 1] if walls else None,
+            "median_gate_min": statistics.median(r["gate_min"] for r in scored) if scored else None,
+            "mean_rounds": round(statistics.mean(r["rounds"] for r in scored), 2) if scored else None,
+            "cost_per_resolved": cost_per_resolved(rows),
+            "escalation_rate": share(sum(r.get("outcome") == "needs-human" for r in scored)),
+            "comparable": bool(rows) and (len(rows) - len(scored)) * 4 <= len(rows)}
+
+
+def summary_text(head, s):
+    title = (f"suite {head['suite']}  build {head.get('engine_build')}  started {head.get('started')}"
+             + ("  (draft)" if head.get("draft") else "") + ("" if s["comparable"] else "  RESULTS NOT COMPARABLE"))
+    rows = [f"| {k} | {v} |" for k, v in s.items() if k != "comparable"]
+    return "\n".join([title, "", "| Metric | Value |", "|---|---|", *rows]) + "\n"
+
+
+def write_summary(run_dir):
+    head = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+    (run_dir / "summary.md").write_text(summary_text(head, summary(read_rows(run_dir / "results.jsonl"))),
+                                        encoding="utf-8", newline="\n")
 
 
 def options(args, names, flags=()):
