@@ -40,7 +40,7 @@ What the gate does with a flake: a `checks.sh` run that fails, then passes when 
 
 ### `ci_override_wait_minutes`
 
-How long the gate waits, in minutes, for CI still running on the PR's exact head commit before it decides the CI override (`LOCAL_FAIL_OVERRIDDEN_BY_CI`, a failure and its retry in test files the branch does not change): it reads the checks again about every minute while every check not green is pending and every Actions run not complete is still running on that commit, and stops at once when the head moves, a check fails or is cancelled, or the bound is reached, each refusing the override with its reason in `checks.md`. The stop file ends the wait with no verdict. `0` turns the wait off. Default: `45`. Read by `factory/bin/gate`. The run's claim heartbeat keeps renewing the job's lease while the gate waits, and no stall timer watches the gate.
+How long the gate waits, in minutes, for CI still running on the PR's exact head commit before it decides the CI override (`LOCAL_FAIL_OVERRIDDEN_BY_CI`, a failure and its retry in test files the branch does not change): it reads the checks again about every minute while every check not green is pending and every Actions run not complete is still running on that commit, and stops at once when the head moves, a check fails or is cancelled, or the bound is reached, each refusing the override with its reason in `checks.md`. The stop file ends the wait with no verdict. `0` turns the wait off, and so does any value that is not a finite number from `0` to `240`. Default: `45`. Read by `factory/bin/gate`. The run's claim heartbeat keeps renewing the job's lease while the gate waits, and no stall timer watches the gate.
 
 ### `holdouts`
 

@@ -120,7 +120,7 @@ def gate(checks, ci=GREEN, every=None, heads=None, touch=(), holdouts=None, pr=7
                "CI_TEST_RUNS": (tmp / "runs").as_posix(), "FACTORY_CI_POLL_SECONDS": "0.05",
                "FACTORY_GH": f"'{Path(sys.executable).as_posix()}' '{(tmp / 'gh.py').as_posix()}'"}
         res = subprocess.run([sys.executable, str(BIN / "gate"), "j1"], env=env, capture_output=True, text=True,
-                             cwd=tmp)  # not the repo: gh must still run there
+                             cwd=tmp, timeout=120)  # not the repo: gh must still run there
         md = jobs / "j1" / "round-1" / "checks.md"
         return res.returncode, (md.read_text() if md.exists() else res.stdout + res.stderr), commit
 
@@ -199,6 +199,10 @@ def test_pending_ci_on_the_head_is_waited_for_then_judged():
     code, md, _ = gate(FLAKY_FAIL, runs={"222": {"status": "in_progress", "conclusion": "", "headSha": "COMMIT"}},
                        wait=0.01)
     assert code == 1 and "CI run 222 not completed with success" in md and "after waiting 0.01 min" in md, md
+    # NaN, Infinity (json.dumps writes both) and a bound past the cap wait for nothing, not forever
+    for bad in (float("nan"), float("inf"), 1e308, 241):
+        code, md, _ = gate(FLAKY_FAIL, polls=[{"checks": PENDING, "exit": 8}], wait=bad)
+        assert code == 1 and "CI override refused: CI not green on" in md and "after waiting" not in md, (bad, md)
     # a run that completed with failure is not waited for
     code, md, _ = gate(FLAKY_FAIL, runs={"222": {"status": "completed", "conclusion": "failure", "headSha": "COMMIT"}},
                        wait=1)
