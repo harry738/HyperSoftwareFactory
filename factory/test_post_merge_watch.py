@@ -36,7 +36,9 @@ state.write_text(json.dumps(s))
 
 
 def git(cwd, *args):
-    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True).stdout.strip()
+    res = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+    assert res.returncode == 0, f"git {args} failed: {res.stderr}"
+    return res.stdout.strip()
 
 
 def watch(tmp, runs):
@@ -58,7 +60,7 @@ def setup(tmp):
     conf.mkdir(parents=True)
     shutil.copy(BIN.parent / "config.json", conf / "config.json")
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
-    subprocess.run(["git", "clone", "-q", str(origin), str(work / "repo")], check=True, capture_output=True)
+    subprocess.run(["git", "clone", "-q", str(origin), str(work / "repo")], check=True, stdout=subprocess.PIPE)
     for name in ("a.txt", "b.txt"):
         (work / "repo" / name).write_text(name)
         git(work / "repo", "-c", "user.name=t", "-c", "user.email=t@example.test", "add", name)

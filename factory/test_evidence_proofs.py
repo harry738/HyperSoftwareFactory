@@ -75,7 +75,9 @@ def git(cwd, *args):
     env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
     env.update(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.test", GIT_COMMITTER_NAME="t",
                GIT_COMMITTER_EMAIL="t@example.test")
-    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=env, check=True).stdout
+    res = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=env)
+    assert res.returncode == 0, f"git {args} failed: {res.stderr}"
+    return res.stdout
 
 
 WRITE = r"""
@@ -164,7 +166,7 @@ def gate(name, holdouts, script):
     (jobs / "j1" / "round-1").mkdir(parents=True)
     conf.mkdir(parents=True)
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-    subprocess.run(["git", "clone", "-q", str(bare), str(clone)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", "-q", str(bare), str(clone)], check=True, stdout=subprocess.PIPE)
     (clone / "app.txt").write_text("feature\n")
     git(clone, "add", "app.txt")
     git(clone, "commit", "-q", "-m", "init")
@@ -189,6 +191,15 @@ def test_the_gate_writes_the_holdouts_header_line_after_checks_sha256():
     lines = gate("gate-pass", True, "exit 0\n").split("\n\n", 1)[0].splitlines()
     assert lines[0] == "GATE: PASS" and lines[3] == "HOLDOUTS: PASS", lines
     assert "HOLDOUTS" not in gate("gate-off", None, "exit 1\n"), "holdouts off: no line"
+
+
+def test_write_evidence_copies_the_ci_override_into_the_gate_entry():  # #472
+    record = {"commit": "{sha}", "files": ["tests/test_b.py"], "runs": ["111"], "checks": ["test (ubuntu-latest)"]}
+    checks = "GATE: PASS\nCOMMIT: {sha}\nLOCAL_FAIL_OVERRIDDEN_BY_CI: " + json.dumps(record) + "\n\n"
+    home, b, sha = write_evidence("ci-override", {}, checks)
+    gate = next(e for e in b["entries"] if e["kind"] == "gate")
+    assert gate["local_fail_overridden_by_ci"] == {**record, "commit": sha}, gate
+    assert evidence.verify(home, b) is None
 
 
 if __name__ == "__main__":

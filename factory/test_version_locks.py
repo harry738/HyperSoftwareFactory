@@ -19,9 +19,9 @@ def test_every_git_call_passes_no_optional_locks():
         factory.mkdir()
         (factory / "VERSION").write_text("0.1.0\n", encoding="utf-8")
         g = ["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", "-C", str(root)]
-        subprocess.run(g + ["init", "-q"], check=True, capture_output=True)
-        subprocess.run(g + ["add", "."], check=True, capture_output=True)
-        subprocess.run(g + ["commit", "-q", "-m", "init"], check=True, capture_output=True)
+        subprocess.run(g + ["init", "-q"], check=True, stdout=subprocess.PIPE)
+        subprocess.run(g + ["add", "."], check=True, stdout=subprocess.PIPE)
+        subprocess.run(g + ["commit", "-q", "-m", "init"], check=True, stdout=subprocess.PIPE)
         calls, real = [], subprocess.run
 
         def spy(cmd, *a, **k):
