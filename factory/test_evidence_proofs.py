@@ -195,11 +195,7 @@ def test_the_gate_writes_the_holdouts_header_line_after_checks_sha256():
 
 def test_write_evidence_copies_the_ci_override_into_the_gate_entry():  # #472
     record = {"commit": "{sha}", "files": ["tests/test_b.py"], "runs": ["111"], "checks": ["test (ubuntu-latest)"]}
-    checks = "GATE: PASS
-COMMIT: {sha}
-LOCAL_FAIL_OVERRIDDEN_BY_CI: " + json.dumps(record) + "
-
-"
+    checks = "GATE: PASS\nCOMMIT: {sha}\nLOCAL_FAIL_OVERRIDDEN_BY_CI: " + json.dumps(record) + "\n\n"
     home, b, sha = write_evidence("ci-override", {}, checks)
     gate = next(e for e in b["entries"] if e["kind"] == "gate")
     assert gate["local_fail_overridden_by_ci"] == {**record, "commit": sha}, gate

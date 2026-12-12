@@ -39,7 +39,7 @@ else:
 FLAKE = ('n=$(cat "$CI_TEST_RUNS" 2>/dev/null || echo 0); echo $((n + 1)) > "$CI_TEST_RUNS"\n'
          'f=tests/test_b.py; [ "$n" = 0 ] || f=tests/test_c.py\n'
          "echo '== tests/test_a.py'; echo ok; echo \"== $f\"; echo 'AssertionError: boom' >&2\n")
-FAIL_IN_A = FLAKE + 'echo "test.sh: FAILED $f" >&2; exit 1\n'
+FLAKY_FAIL = FLAKE + 'echo "test.sh: FAILED $f" >&2; exit 1\n'
 SKIPPED_REVIEW = {"name": "CodeRabbit", "bucket": "skipping", "state": "SKIPPED", "link": "https://coderabbit.ai/x"}
 GREEN = [{"name": "test (ubuntu-latest)", "bucket": "pass", "state": "SUCCESS",
           "link": "https://github.com/o/r/actions/runs/111/job/1"},
@@ -111,7 +111,7 @@ def header(md):
 
 
 def test_an_untouched_failing_test_passes_when_required_ci_is_green_on_the_head():
-    code, md, commit = gate(FAIL_IN_A)
+    code, md, commit = gate(FLAKY_FAIL)
     assert code == 0 and md.startswith("GATE: PASS"), md
     got = json.loads(header(md)["LOCAL_FAIL_OVERRIDDEN_BY_CI"])
     assert got == {"commit": commit, "files": ["tests/test_b.py", "tests/test_c.py"], "runs": ["111", "222"],
@@ -120,12 +120,12 @@ def test_an_untouched_failing_test_passes_when_required_ci_is_green_on_the_head(
 
 
 def test_refused_when_the_branch_touches_the_failing_test_or_the_runner():
-    code, md, _ = gate(FAIL_IN_A, touch=("tests/test_b.py",))
+    code, md, _ = gate(FLAKY_FAIL, touch=("tests/test_b.py",))
     assert code == 1 and md.startswith("GATE: FAIL") and "LOCAL_FAIL_OVERRIDDEN_BY_CI" not in md, md
     assert "CI override refused: the branch changes tests/test_b.py" in md, md
-    code, md, _ = gate(FAIL_IN_A, touch=("scripts/test.sh",))
+    code, md, _ = gate(FLAKY_FAIL, touch=("scripts/test.sh",))
     assert code == 1 and "CI override refused: the branch changes scripts/test.sh" in md, md
-    code, md, _ = gate(FAIL_IN_A, touch=("tests/test_a.py",))  # a passing test the branch touched does not matter
+    code, md, _ = gate(FLAKY_FAIL, touch=("tests/test_a.py",))  # a passing test the branch touched does not matter
     assert code == 0 and md.startswith("GATE: PASS"), md
 
 
@@ -143,23 +143,23 @@ def test_refused_when_ci_is_pending_red_cancelled_skipped_missing_or_for_another
                     ([GREEN[0], {**GREEN[1], "bucket": "cancel", "state": "CANCELLED"}], "not green"),
                     ([GREEN[0], {**GREEN[1], "bucket": "skipping", "state": "SKIPPED"}], "not green"),
                     ([], "no required CI checks")]:
-        code, md, _ = gate(FAIL_IN_A, ci=ci)
+        code, md, _ = gate(FLAKY_FAIL, ci=ci)
         assert code == 1 and md.startswith("GATE: FAIL") and "CI override refused: " in md and why in md, md
     # a docs-only PR: the required summary checks pass, but the Actions test legs were skipped
     leg = {"name": "test (ubuntu-latest, others)", "bucket": "skipping", "state": "SKIPPED",
            "link": "https://github.com/o/r/actions/runs/111/job/3"}
-    code, md, _ = gate(FAIL_IN_A, every=[*GREEN, leg])
+    code, md, _ = gate(FLAKY_FAIL, every=[*GREEN, leg])
     assert code == 1 and "CI not green on" in md and "test (ubuntu-latest, others)" in md, md
-    code, md, _ = gate(FAIL_IN_A, gh_exit=8)  # gh exits 8 while checks are pending
+    code, md, _ = gate(FLAKY_FAIL, gh_exit=8)  # gh exits 8 while checks are pending
     assert code == 1 and "CI override refused: no required CI checks" in md, md
-    code, md, _ = gate(FAIL_IN_A, heads=["f" * 40])
+    code, md, _ = gate(FLAKY_FAIL, heads=["f" * 40])
     assert code == 1 and "CI override refused: PR #7's head is not" in md, md
-    code, md, _ = gate(FAIL_IN_A, pr=None)
+    code, md, _ = gate(FLAKY_FAIL, pr=None)
     assert code == 1 and "CI override refused: the job has no PR" in md, md
 
 
 def test_refused_when_the_head_moves_while_the_checks_are_read():
-    code, md, _ = gate(FAIL_IN_A, heads=["COMMIT", "f" * 40])
+    code, md, _ = gate(FLAKY_FAIL, heads=["COMMIT", "f" * 40])
     assert code == 1 and "CI override refused: PR #7's head moved off" in md, md
 
 
@@ -185,10 +185,10 @@ def test_a_fail_then_pass_is_still_flaky_policys():
 
 
 def test_a_failing_holdout_is_never_overridden():
-    code, md, _ = gate(FAIL_IN_A, holdouts="exit 3\n")
+    code, md, _ = gate(FLAKY_FAIL, holdouts="exit 3\n")
     assert code == 1 and md.startswith("GATE: FAIL") and "HOLDOUTS: FAIL (exit 3)" in md, md
     assert "LOCAL_FAIL_OVERRIDDEN_BY_CI" not in header(md), md
-    code, md, _ = gate(FAIL_IN_A, holdouts="exit 0\n")
+    code, md, _ = gate(FLAKY_FAIL, holdouts="exit 0\n")
     assert code == 0 and "HOLDOUTS: PASS" in md, md
 
 
