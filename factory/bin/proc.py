@@ -708,13 +708,50 @@ def _roles_problem(where, roles, star):
 
 
 SEPARATION = ("off", "shadow", "required")  # ranked: a project may only raise it
+COUNCIL_BUDGETS = ("daily_budget_usd", "seat_budget_usd", "decision_days")  # each a positive number
+
+
+def _council_problem(council, central):
+    """Why a central council with mode shadow cannot be run, naming the setting, or None (RM-066): `seats` a non-empty
+    object of seat name to a bare Claude model name, one `labs.claude.models` lists when the central config has a
+    `labs` block; `max_jobs_per_day` a positive whole number; and each of COUNCIL_BUDGETS a positive number. A `labs`
+    block it cannot read skips the model check; labs_problem() refuses that block next."""
+    seats = council.get("seats")
+    if not (isinstance(seats, dict) and seats):
+        return "central council.seats: give it as a non-empty object of seat name to model ref"
+    try:
+        listed = central["labs"]["claude"]["models"] if "labs" in central else None
+    except (KeyError, TypeError, IndexError):
+        listed = None
+    for seat, ref in seats.items():
+        if not (isinstance(seat, str) and LAB_NAME.fullmatch(seat)):
+            return (f"central council.seats: {json.dumps(seat)} is not a seat name; use a lowercase letter, then up "
+                    "to 30 lowercase letters, digits or -")
+        where = f"central council.seats.{seat}"
+        try:
+            lab, model = parse_model(ref)
+        except ValueError as e:
+            return f"{where}: {e}"
+        if lab != "claude":
+            return f"{where}: {ref} is on lab {lab}; seats are claude-only for now"
+        if ":" in ref:
+            return f"{where}: write bare model names for claude ({ref})"
+        if isinstance(listed, dict) and model not in listed:
+            return f"{where}: {model} is not a model claude lists in the central labs.claude.models"
+    if not _limit(council.get("max_jobs_per_day"), "max_jobs_per_day"):
+        return "central council.max_jobs_per_day: give it as a positive whole number"
+    for key in COUNCIL_BUDGETS:
+        if not _limit(council.get(key), "cpus"):  # "cpus": any positive number
+            return f"central council.{key}: give it as a positive number"
+    return None
 
 
 def _modes_problem(central, project):
     """Why the lab modes `separation`, `council.mode` or `overflow.mode` in either file cannot be run, naming the
     setting, or None (design 5.3). Tighten-only: nothing reads these keys yet, so a loose mode is refused at load,
-    never left to wait for its first reader. The rest of separation `required` (grades, reviewer-redteam) is a later
-    slice's check."""
+    never left to wait for its first reader. A central council with mode shadow must also carry valid seats and
+    numbers (_council_problem), whatever the project's council says. The rest of separation `required` (grades,
+    reviewer-redteam) is a later slice's check."""
     top = central.get("separation", "off")
     if not (isinstance(top, str) and top in SEPARATION):
         return "central separation: give it as off, shadow or required"
@@ -732,6 +769,8 @@ def _modes_problem(central, project):
         council = central["council"]
         if not (isinstance(council, dict) and council.get("mode") in ("off", "shadow")):
             return "central council.mode: give it as off or shadow; config cannot switch on a deciding council"
+        if council["mode"] == "shadow" and (why := _council_problem(council, central)):
+            return why
     council = project.get("council")
     # a project council without mode leaves the central mode as it is (council_mode); only a mode is checked
     if isinstance(council, dict) and "mode" in council and council["mode"] != "off":
