@@ -79,6 +79,10 @@ def test_an_unreadable_reading_or_ledger_is_null_and_never_raises():
     (home / "labs" / "ledger.jsonl").mkdir(parents=True)  # a folder where the ledger should be: reading it fails
     codex = json.loads(status(home, quota))["labs"]["codex"]
     assert codex["reading"] is None and codex["counts"] is None and codex["down"] is None, codex
+    home, quota = folders("torn")
+    (home / "labs").mkdir(parents=True)
+    (home / "labs" / "ledger.jsonl").write_bytes(b'{"lab":"codex"}\n\xff\xfe torn\n')  # not UTF-8
+    assert json.loads(status(home, quota))["labs"]["codex"]["counts"] is None
 
 
 def lab_reset(home, *args):

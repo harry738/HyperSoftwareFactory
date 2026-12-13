@@ -249,7 +249,7 @@ def quota_status(claude, blind, central, project, project_name, home=None, quota
             continue
         try:
             held_now = counts(lab, home)
-        except OSError:
+        except (OSError, ValueError):  # ValueError: a torn ledger that is not UTF-8
             held_now = None
         out[lab] = {"reading": reading(lab, quota_dir) or None, "counts": held_now,
                     "max_stages_5h": entry.get("max_stages_5h"), "max_stages_7d": entry.get("max_stages_7d"),

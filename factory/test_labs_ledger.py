@@ -11,6 +11,7 @@ import copy
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -171,8 +172,10 @@ def test_feature_off():
             if path.is_file() and path.name != "labs.py" and path.suffix in ("", ".py") \
                     and "__pycache__" not in path.parts:
                 text = path.read_text(encoding="utf-8", errors="replace")
-                if path.name in ("run", "factory"):  # slice 7b: quota-status.json and lab-reset, never a reservation
-                    assert "lab_reserve" not in text and "lab_use" not in text and "mark_down" not in text, path
+                if path.name in ("run", "factory"):  # slice 7b: quota-status.json and lab-reset, nothing else
+                    used = set(re.findall(r"\blabs\.(\w+)\(", text))
+                    assert used <= ({"quota_status"} if path.name == "run" else {"down", "reset"}), (path, used)
+                    assert path.name == "run" or text.count("labs.reset(") == 1, path  # only in lab-reset
                 else:
                     assert "import labs" not in text and "from labs" not in text, path
 
