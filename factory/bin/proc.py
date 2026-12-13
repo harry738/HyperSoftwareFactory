@@ -770,11 +770,11 @@ def ref_family(ref, eff):
     return eff[lab]["models"][model] if model else eff[lab]["family"]
 
 
-def pick_ref(role, builder_family, central, project, project_name, prefer=None):
-    """A ref for `role` (RM-089, design 5.6): `prefer` when its lab serves the role and, under separation required,
-    its family is independent; else the first served model, in central labs order then each lab's ladder then its
-    models, whose family is neither the builder's nor `unverified`. Below required, when none is independent, the
-    first served model at all. Raises ValueError with the reason when nothing qualifies."""
+def pick_ref(role, builder_family, central, project, project_name, prefer=None, labs=None):
+    """A ref for `role` (RM-089, design 5.6): the first served model whose family is neither the builder's nor
+    `unverified`, trying `prefer` first, then central labs order, each lab's ladder, then its models. Below required,
+    when none is independent, the first served model at all (`prefer` first). `labs` limits the labs tried. Raises
+    ValueError with the reason when nothing qualifies."""
     eff, required = effective_labs(central, project), effective_separation(central, project) == "required"
     why = {}
 
@@ -786,10 +786,10 @@ def pick_ref(role, builder_family, central, project, project_name, prefer=None):
     def independent(lab, model):
         return eff[lab]["models"][model] not in (builder_family, "unverified")
 
-    if prefer is not None and served(*parse_model(prefer)) and (not required or independent(*parse_model(prefer))):
-        return prefer
-    candidates = [(lab, m) for lab in central.get("labs", {}) if lab in eff
-                  for m in dict.fromkeys([*eff[lab].get("ladder", []), *eff[lab]["models"]]) if served(lab, m)]
+    order = ([parse_model(prefer)] if prefer is not None else []) + [
+        (lab, m) for lab in central.get("labs", {}) if lab in eff
+        for m in dict.fromkeys([*eff[lab].get("ladder", []), *eff[lab]["models"]])]
+    candidates = [c for c in dict.fromkeys(order) if (labs is None or c[0] in labs) and served(*c)]
     for lab, m in [c for c in candidates if independent(*c)] or ([] if required else candidates):
         return m if lab == "claude" else f"{lab}:{m}"
     reasons = "; ".join(w for w in why.values() if w)
@@ -801,10 +801,13 @@ def separate(agents, risk, central, project, project_name, holdouts):
     """`agents` with separation applied, as route saves them (RM-089, design 5.6), or raises ValueError naming the
     setting. Off: unchanged. Required: the code reviewer and (with holdouts on) the holdout must not be the builder's
     family or `unverified`, and a cross-family `redteam` reviewer is added at every risk. Shadow: a `redteam`
-    reviewer at medium and high risk, when any lab serves it; nothing is refused. A version 1 job builds on claude."""
+    reviewer at medium and high risk, when any lab serves it; nothing is refused. A version 1 job builds on claude
+    and saves only claude's models. Required with no `labs` block (today's single lab) is refused."""
     sep = effective_separation(central, project)
-    if sep == "off" or "labs" not in central:  # ponytail: no labs block is today's single lab, as labs_problem reads it
+    if sep == "off" or (sep == "shadow" and "labs" not in central):  # ponytail: no labs block is today's single lab
         return agents
+    if "labs" not in central:
+        raise ValueError("separation required needs the central labs block with a lab of another family")
     eff = effective_labs(central, project)
     builder = ref_family(agents.get("builder"), eff)
     reviewers = dict(agents["reviewers"])
@@ -816,9 +819,9 @@ def separate(agents, risk, central, project, project_name, holdouts):
                 raise ValueError(f"separation required: the {what} {ref or 'claude'} is {family}, not a family "
                                  f"other than the builder's {builder}")
     if sep == "required" or risk in ("medium", "high"):
-        try:  # ponytail: the code reviewer's model when it may serve the role, as a version 1 job needs
+        try:  # ponytail: the code reviewer's model first, when independent or nothing else is
             reviewers["redteam"] = pick_ref("reviewer-redteam", builder, central, project, project_name,
-                                            reviewers.get("code"))
+                                            reviewers.get("code"), None if "version" in agents else ("claude",))
         except ValueError as e:
             if sep == "required":
                 raise ValueError(f"separation required: {e}") from None

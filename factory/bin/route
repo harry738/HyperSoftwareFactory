@@ -12,7 +12,8 @@ in version 2 `agents` and a `route` row in jobs/events.jsonl. Without `grades`, 
 Recorded only: run does not read agents.builder or agents.holdout yet (RM-074 slice 7c part 2).
 
 With `separation` shadow or required and a `labs` block (RM-089), it adds a `redteam` reviewer and, under required,
-refuses (exit 1, nothing saved) a code reviewer, red-team reviewer or holdout of the builder's family (proc.separate).
+refuses (exit 1, nothing saved) a code reviewer, red-team reviewer or holdout of the builder's family, or no `labs`
+block at all (proc.separate).
 """
 
 import json
@@ -75,8 +76,8 @@ def main(argv):
         grade, source = bound(intake.get("grade"), intake["risk"])
         agents = {"version": 2, "builder": GRADES[grade]["builder"], "holdout": GRADES[grade].get("holdout"),
                   "reviewers": reviewers, "grade": grade, "grade_source": source}
-    # RM-089: separation and the red-team reviewer. Off, or no labs block, saves today's agents.
-    if "labs" in CENTRAL and {CENTRAL.get("separation"), CONFIG.get("separation")} - {None, "off"}:
+    # RM-089: separation and the red-team reviewer. Off, or shadow with no labs block, saves today's agents.
+    if {CENTRAL.get("separation"), CONFIG.get("separation")} - {None, "off"}:
         project = os.environ["FACTORY_PROJECT"]
         if why := proc.labs_problem(CENTRAL, CONFIG, project):
             die(why)

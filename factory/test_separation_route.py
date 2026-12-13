@@ -1,6 +1,7 @@
 """RM-089 design slice 8a: separation in route. proc.separate() refuses, under `separation: required`, a code reviewer,
 red-team reviewer or holdout of the builder's family or `unverified`, and adds a `redteam` reviewer (every risk under
-required, medium/high under shadow). Off, or no labs block, is today's assignment. Every refusal is first shown
+required, medium/high under shadow). Off, or shadow with no labs block, is today's assignment; required with no labs
+block is refused. Every refusal is first shown
 passing an accept-all stub, then refused, then accepted once the config is fixed.
 
 Run from the repo root: python factory/test_separation_route.py
@@ -112,10 +113,19 @@ def test_redteam_by_risk_and_mode():
         shadow = separate(agents(reviewers={"code": "sonnet"}), risk, central(separation="shadow"))
         assert ("redteam" in shadow["reviewers"]) == (risk != "low"), (risk, shadow)
         assert shadow["reviewers"]["code"] == "sonnet"  # shadow refuses nothing
+        # an independent family wins over the code reviewer's own model, below required too
+        assert shadow["reviewers"].get("redteam", "altlab:alt-1") == "altlab:alt-1", shadow
     # shadow with no lab serving the red-team: nothing added, nothing refused
     none = central(separation="shadow", labs={"claude": {**CLAUDE, "roles": "*"}})
     p = {**CONFIG, "routing": {t: {"code": "sonnet"} for t in ROUTING}, "labs": {"claude": {"roles": ["reviewer-code"]}}}
     assert separate({"reviewers": {"code": "sonnet"}}, "high", none, p) == {"reviewers": {"code": "sonnet"}}
+    # a version 1 job saves only claude's models: with claude not serving the red-team, another lab is not added
+    v1 = {"reviewers": {"code": "sonnet"}}
+    shadow, p = central(separation="shadow"), {**p, "labs": {"claude": {"roles": ["builder", "reviewer-code"]}}}
+    assert proc.pick_ref("reviewer-redteam", "anthropic", shadow, p, PROJECT, "sonnet") == "altlab:alt-1"  # the bug
+    assert proc.labs_problem(shadow, p, PROJECT) is None
+    assert separate(v1, "medium", shadow, p) == v1
+    assert proc.agents_problem(separate(v1, "medium", shadow, CONFIG), shadow, CONFIG, PROJECT) is None
     # the project raises shadow to required
     refused(agents(reviewers={"code": "sonnet"}), "code reviewer", c=central(separation="shadow"),
             p={**CONFIG, "separation": "required"})
@@ -125,7 +135,12 @@ def test_off_is_todays_assignment():
     for a in (agents(reviewers={"code": "sonnet"}), {"reviewers": {"code": "sonnet"}}):
         for c in (central(separation="off"), {k: v for k, v in CENTRAL.items() if k != "separation"}):
             assert separate(a, "high", c) is a
-        assert separate(a, "high", {"separation": "required"}) is a  # no labs block: today's single lab
+        assert separate(a, "high", {"separation": "shadow"}) is a  # no labs block: today's single lab
+        try:  # ... which required cannot pass: refused, not silently skipped
+            separate(a, "high", {"separation": "required"})
+            raise AssertionError("required with no labs block passed")
+        except ValueError as e:
+            assert "needs the central labs block" in str(e), e
 
 
 # End to end through factory/bin/route: claude is the only lab with an adapter, so required always refuses.
@@ -164,7 +179,7 @@ def test_route_off_and_shadow_without_another_family_save_todays_agents():
     assert today[0] == 0 and json.loads(today[3])["agents"] == {"reviewers": {"code": "sonnet", "ux": "sonnet",
                                                                               "ui": "haiku"}}, today
     assert route({**labs, "separation": "off"}) == today
-    assert route({"separation": "required"}) == route({}) == today  # no labs block
+    assert route({"separation": "shadow"}) == route({}) == today  # no labs block
     # shadow at low risk adds nothing; at medium the red-team reuses the code model, the only one that serves
     assert route({**labs, "separation": "shadow"}, "low") == route(labs, "low")
     code, out, err, saved = route({**labs, "separation": "shadow"})
@@ -174,6 +189,9 @@ def test_route_off_and_shadow_without_another_family_save_todays_agents():
 def test_route_required_refuses_and_saves_nothing():
     code, out, err, saved = route({"labs": {"claude": CLAUDE}, "separation": "required"})
     assert code == 1 and "separation required: the code reviewer sonnet is anthropic" in err, err
+    assert json.loads(saved)["agents"] is None and out == ""
+    code, out, err, saved = route({"separation": "required"})  # no labs block: refused, not today's agents
+    assert code == 1 and "separation required needs the central labs block" in err, err
     assert json.loads(saved)["agents"] is None and out == ""
 
 
