@@ -408,6 +408,7 @@ LOGIN_ROUTE = {
 ENGINE_RECORDS = {"job.json", "usage.jsonl", "isolation.md", "evidence-bundle.json", "holdouts.sh", "holdouts"}
 ENGINE_RECORDS |= {"archive", "archive.lock", "archive.swept"}  # RM-109: a job's archive of unmerged work never reaches a stage
 ENGINE_RECORDS |= {"properties.jsonl", "properties.lock"}  # RM-111: only the engine writes the property ledger
+ENGINE_RECORDS |= {"council"}  # RM-066: a job's council record is the engine's, never a stage's input
 OUTPUT_LIMIT = 1_000_000  # bytes: a larger file in a stage's output folder is not copied in
 
 
@@ -732,7 +733,7 @@ def _modes_problem(central, project):
         if not (isinstance(council, dict) and council.get("mode") in ("off", "shadow")):
             return "central council.mode: give it as off or shadow; config cannot switch on a deciding council"
     council = project.get("council")
-    # ponytail: a project council without mode is today's slot switch (job advance); only a mode is checked
+    # a project council without mode leaves the central mode as it is (council_mode); only a mode is checked
     if isinstance(council, dict) and "mode" in council and council["mode"] != "off":
         return "council.mode: a project may only set off"
     for where, cfg in (("central ", central), ("", project)):
@@ -741,6 +742,19 @@ def _modes_problem(central, project):
             if not (isinstance(overflow, dict) and overflow.get("mode") == "off"):
                 return f"{where}overflow.mode: give it as off; overflow waits for RM-092"
     return None
+
+
+def council_mode(central, project):
+    """The effective council mode, "shadow" or "off" (RM-066, design 5.6): "shadow" only when the central
+    `council.mode` is shadow and the project has no `council` key or a `council` object whose mode is not off.
+    Tighten-only and fail-closed: a `council` that is not an object in either file gives "off"."""
+    council = central.get("council")
+    if not (isinstance(council, dict) and council.get("mode") == "shadow"):
+        return "off"
+    if "council" not in project:
+        return "shadow"
+    council = project["council"]
+    return "shadow" if isinstance(council, dict) and council.get("mode") != "off" else "off"
 
 
 def labs_problem(central, project, project_name):
