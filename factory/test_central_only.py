@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from testgit import run_git  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "factory" / "bin"
@@ -27,8 +28,7 @@ def child_env(**set_vars):
 
 
 def status():
-    return subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain", "--ignored"],
-                          stdout=subprocess.PIPE, text=True, check=True).stdout
+    return run_git(["git", "-C", str(ROOT), "status", "--porcelain", "--ignored"]).stdout
 
 
 def assert_stopped(res, what):
@@ -74,8 +74,7 @@ def test_stop_hook_without_the_variables_does_not_block():
 
 
 def test_no_script_names_the_legacy_layout():
-    files = subprocess.run(["git", "-C", str(ROOT), "ls-files", "factory/bin/"],
-                           stdout=subprocess.PIPE, text=True, check=True).stdout.split()
+    files = run_git(["git", "-C", str(ROOT), "ls-files", "factory/bin/"]).stdout.split()
     assert files, "git lists no files under factory/bin/"
     for name in files:
         text = (ROOT / name).read_text(encoding="utf-8")

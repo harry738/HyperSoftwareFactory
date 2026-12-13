@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from testgit import run_git  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "factory" / "bin"
@@ -73,8 +74,8 @@ def setup_home(rules):
 def setup_git():
     origin, repo = TMP / "origin.git", WORK / "repo"
     repo.rmdir()  # setup_home's empty folder: the engine's clone goes there
-    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
-    subprocess.run(["git", "clone", "-q", str(origin), str(repo)], check=True, stdout=subprocess.PIPE)
+    run_git(["git", "init", "-q", "--bare", "-b", "main", str(origin)])
+    run_git(["git", "clone", "-q", str(origin), str(repo)])
     for k, v in (("user.name", "t"), ("user.email", "t@example.invalid"), ("commit.gpgsign", "false")):
         git(repo, "config", k, v)
     git(repo, "checkout", "-qb", "main")
@@ -87,7 +88,7 @@ def setup_git():
 
 def make_worktree(origin, job_id):
     wt = WORK / "worktrees" / job_id
-    subprocess.run(["git", "clone", "-q", str(origin), str(wt)], check=True, stdout=subprocess.PIPE)
+    run_git(["git", "clone", "-q", str(origin), str(wt)])
     for k, v in (("user.name", "t"), ("user.email", "t@example.invalid"), ("commit.gpgsign", "false")):
         git(wt, "config", k, v)
     git(wt, "checkout", "-qb", f"factory/{job_id}")

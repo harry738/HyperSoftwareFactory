@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "factory" / "bin"
 sys.path.insert(0, str(BIN))
 import ledger  # noqa: E402
+from testgit import run_git  # noqa: E402
 
 TMP = Path(tempfile.mkdtemp(prefix="factory-gate-properties-docker-"))
 SPEC = "## Acceptance criteria\n1. AC-1: one\n2. AC-2: two\n"
@@ -80,8 +81,8 @@ def gate_case(name, props, checks="exit 0\n", mutation=None, side_base=False):
     (d / "round-1").mkdir(parents=True)
     conf.mkdir(parents=True)
     hook.mkdir()
-    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-    subprocess.run(["git", "clone", "-q", str(bare), str(repo)], check=True, stdout=subprocess.PIPE)
+    run_git(["git", "init", "-q", "--bare", "-b", "main", str(bare)])
+    run_git(["git", "clone", "-q", str(bare), str(repo)])
     (repo / "src").mkdir()
     (repo / "src" / "app.py").write_text("x = 1\n", newline="\n")
     git(repo, "add", "-A")

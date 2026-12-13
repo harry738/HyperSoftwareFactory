@@ -4,7 +4,6 @@ Run from anywhere: python factory/test_setup_footer.py
 """
 
 import json
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -15,19 +14,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "bin"))
 import proc
 import setup
 from test_setup import make_repo_with_onboarding_branch
+from testgit import run_git  # noqa: E402
 
 
 def test_onboarding_pr_body_has_build_identity_footer():
     with tempfile.TemporaryDirectory(prefix="setup-footer-") as d:
         tmp = Path(d)
         bare, clone = tmp / "origin.git", tmp / "clone"
-        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-        subprocess.run(["git", "clone", "-q", str(bare), str(clone)], check=True, stdout=subprocess.PIPE)
+        run_git(["git", "init", "-q", "--bare", "-b", "main", str(bare)])
+        run_git(["git", "clone", "-q", str(bare), str(clone)])
         who = ["-c", "user.name=t", "-c", "user.email=t@example.test"]
         (clone / "README.md").write_text("hello\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(clone), "add", "README.md"], check=True)
-        subprocess.run(["git", "-C", str(clone), *who, "commit", "-q", "-m", "init"], check=True)
-        subprocess.run(["git", "-C", str(clone), "push", "-q", "origin", "HEAD:main"], check=True)
+        run_git(["git", "-C", str(clone), "add", "README.md"])
+        run_git(["git", "-C", str(clone), *who, "commit", "-q", "-m", "init"])
+        run_git(["git", "-C", str(clone), "push", "-q", "origin", "HEAD:main"])
         home = tmp / "home"
         conf = home / "projects" / "project-alpha"
         conf.mkdir(parents=True)

@@ -20,6 +20,7 @@ HOME = TMP / "home"
 os.environ["FACTORY_HOME"] = str(HOME)
 os.environ["BENCH_ALLOW_LOCAL"] = "1"  # these tests run jobs in local mode; bench refuses that without it
 import bench  # noqa: E402  factory/bin/bench.py, after FACTORY_HOME is set
+from testgit import run_git  # noqa: E402  factory/ is on sys.path: this file's own folder
 
 PY = Path(sys.executable).as_posix()
 GIT = ["git", "-c", "user.email=t@example.test", "-c", "user.name=t", "-c", "commit.gpgsign=false"]
@@ -70,9 +71,9 @@ def commit(repo, files, msg):
         path = repo / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
-    subprocess.run(GIT + ["add", "-A"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(GIT + ["commit", "-q", "-m", msg], cwd=repo, check=True, capture_output=True)
-    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+    run_git(GIT + ["add", "-A"], cwd=repo)
+    run_git(GIT + ["commit", "-q", "-m", msg], cwd=repo)
+    return run_git(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
 
 
 def setup():
@@ -80,7 +81,7 @@ def setup():
     global SRC
     SRC = TMP / "source"
     SRC.mkdir()
-    subprocess.run(GIT + ["init", "-q", "-b", "main"], cwd=SRC, check=True)
+    run_git(GIT + ["init", "-q", "-b", "main"], cwd=SRC)
     SHAS["base"] = commit(SRC, {"run_tests.py": RUN_TESTS, "AGENTS.md": "# Fixture\n",
                                 "tests/test_base.py": "def test_ok():\n    assert True\n"}, "base")
     SHAS["a"] = commit(SRC, {"feature.txt": "done\n", "tests/test_feature.py":
@@ -174,19 +175,18 @@ def change_repo(name, before, after, config=()):
     """(repo, base, fix): a repo whose one change turns the bytes files `before` into `after` (None deletes)."""
     repo = TMP / name
     repo.mkdir()
-    subprocess.run(GIT + ["init", "-q", "-b", "main"], cwd=repo, check=True)
+    run_git(GIT + ["init", "-q", "-b", "main"], cwd=repo)
     for key, value in config:
-        subprocess.run(["git", "config", key, value], cwd=repo, check=True)
+        run_git(["git", "config", key, value], cwd=repo)
     shas = []
     for files in (before, after):
         for f, data in files.items():
             path = repo / f
             path.parent.mkdir(parents=True, exist_ok=True)
             path.unlink(missing_ok=True) if data is None else path.write_bytes(data)
-        subprocess.run(GIT + ["add", "-A"], cwd=repo, check=True, capture_output=True)
-        subprocess.run(GIT + ["commit", "-q", "-m", "c"], cwd=repo, check=True, capture_output=True)
-        shas.append(subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True,
-                                   text=True).stdout.strip())
+        run_git(GIT + ["add", "-A"], cwd=repo)
+        run_git(GIT + ["commit", "-q", "-m", "c"], cwd=repo)
+        shas.append(run_git(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip())
     return repo, shas[0], shas[1]
 
 
@@ -237,7 +237,7 @@ def gh(*args):
 def test_offline_gh_serves_the_task_and_records_writes():
     (TMP / "gh-task.json").write_text(json.dumps({"instance_id": "demo-v1-9",
                                                   "problem_statement": "Add feature.txt\n\nWe need it."}))
-    subprocess.run(GIT + ["init", "-q", "--bare", "-b", "main", str(TMP / "gh-origin.git")], check=True)
+    run_git(GIT + ["init", "-q", "--bare", "-b", "main", str(TMP / "gh-origin.git")])
     listed = gh("issue", "list", "--label", "factory", "--state", "open", "--json", "number,title")
     assert listed.returncode == 0 and json.loads(listed.stdout) == [{"number": 1, "title": "Add feature.txt"}], listed
     view = json.loads(gh("issue", "view", "1", "--json", "title,body").stdout)
@@ -305,8 +305,7 @@ def test_run_scores_each_task_and_resumes():
 
 def objects(repo):
     """Every object id in a repo's object store, reachable or not."""
-    return set(subprocess.run(["git", "cat-file", "--batch-all-objects", "--batch-check=%(objectname)"], cwd=repo,
-                              capture_output=True, text=True, check=True).stdout.split())
+    return set(run_git(["git", "cat-file", "--batch-all-objects", "--batch-check=%(objectname)"], cwd=repo).stdout.split())
 
 
 def fix_objects(*keys):
@@ -523,8 +522,7 @@ def test_resume_after_an_interrupt_starts_the_task_fresh_and_keeps_the_leftovers
     origin = root / "origin.git"
     env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.test",
            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.test"}
-    old = subprocess.run(["git", "commit-tree", "main^{tree}", "-p", "main", "-m", "old attempt"], cwd=origin,
-                         env=env, check=True, capture_output=True, text=True).stdout.strip()
+    old = run_git(["git", "commit-tree", "main^{tree}", "-p", "main", "-m", "old attempt"], cwd=origin, env=env).stdout.strip()
     bench.git("update-ref", "refs/heads/factory/001-old", old, cwd=origin)
     stale = HOME / "work" / "bench-demo" / "worktrees" / "001-add-feature-txt"
     stale.mkdir(parents=True)
@@ -715,15 +713,15 @@ def test_score_puts_the_test_harness_files_back_before_the_hidden_tests_run():
     repo, base, fix = change_repo(
         "harness", {"a.txt": b"a\n", "pytest.ini": b"[pytest]\naddopts = -q\n"},
         {"a.txt": b"b\n", "tests/test_new.py": b"x\n"})
-    subprocess.run(GIT + ["checkout", "-q", "-b", "agent", base], cwd=repo, check=True)
+    run_git(GIT + ["checkout", "-q", "-b", "agent", base], cwd=repo)
     forged = ("conftest.py", "src/pkg/conftest.py", "sitecustomize.py", "x.pth", "tox.ini", "pytest.toml",
               ".pytest.toml", ".pytest.ini", "evil.dist-info/entry_points.txt", "src/evil.egg-info/entry_points.txt")
     for f, text in (("a.txt", "b\n"), ("pytest.ini", "[pytest]\naddopts = -p forged\n"),
                     *((f, "forged\n") for f in forged)):
         (repo / f).parent.mkdir(parents=True, exist_ok=True)
         (repo / f).write_text(text)
-    subprocess.run(GIT + ["add", "-A"], cwd=repo, check=True)
-    subprocess.run(GIT + ["commit", "-q", "-m", "agent"], cwd=repo, check=True)
+    run_git(GIT + ["add", "-A"], cwd=repo)
+    run_git(GIT + ["commit", "-q", "-m", "agent"], cwd=repo)
     suite = {"test_cmd": f"{shlex.quote(PY)} {shlex.quote((TMP / 'strict_runner.py').as_posix())} {{files}}"}
     task = {"base_commit": base, "fix_sha": fix, "repo": str(repo),
             "test_patch": bench.split_change(repo, base, fix, bench.TEST_GLOBS)}
@@ -860,13 +858,12 @@ def test_harness_is_never_written_through_a_link_on_the_branch():
         (outside / f).write_text("host\n")
     repo, base, fix = change_repo("linked", {"a.txt": b"a\n", "pytest.ini": b"[pytest]\n", "pkg/conftest.py": b"ok\n"},
                                   {"a.txt": b"b\n", "tests/test_new.py": b"x\n"})
-    subprocess.run(GIT + ["checkout", "-q", "-b", "agent", base], cwd=repo, check=True)
-    subprocess.run(GIT + ["rm", "-q", "-r", "pkg", "pytest.ini"], cwd=repo, check=True)
+    run_git(GIT + ["checkout", "-q", "-b", "agent", base], cwd=repo)
+    run_git(GIT + ["rm", "-q", "-r", "pkg", "pytest.ini"], cwd=repo)
     for path, target in (("pkg", outside.as_posix()), ("pytest.ini", (outside / "host.ini").as_posix())):
-        blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=repo, input=target, text=True,
-                              capture_output=True, check=True).stdout.strip()
-        subprocess.run(["git", "update-index", "--add", "--cacheinfo", f"120000,{blob},{path}"], cwd=repo, check=True)
-    subprocess.run(GIT + ["commit", "-q", "-m", "links"], cwd=repo, check=True)
+        blob = run_git(["git", "hash-object", "-w", "--stdin"], cwd=repo, input=target).stdout.strip()
+        run_git(["git", "update-index", "--add", "--cacheinfo", f"120000,{blob},{path}"], cwd=repo)
+    run_git(GIT + ["commit", "-q", "-m", "links"], cwd=repo)
     task = {"base_commit": base, "fix_sha": fix, "repo": str(repo),
             "test_patch": bench.split_change(repo, base, fix, bench.TEST_GLOBS)}
     suite = {"test_cmd": f"{shlex.quote(PY)} {shlex.quote((TMP / 'strict_runner.py').as_posix())} {{files}}"}

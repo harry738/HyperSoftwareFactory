@@ -21,6 +21,7 @@ BIN = Path(__file__).resolve().parent / "bin"
 TMP = Path(tempfile.mkdtemp(prefix="factory-evidence-proofs-test-"))
 sys.path.insert(0, str(BIN))
 import evidence  # noqa: E402
+from testgit import run_git  # noqa: E402
 
 A, B = "a" * 40, "b" * 40
 
@@ -165,8 +166,8 @@ def gate(name, holdouts, script):
     conf, jobs = home / "projects" / "demo", home / "work" / "demo" / "jobs"
     (jobs / "j1" / "round-1").mkdir(parents=True)
     conf.mkdir(parents=True)
-    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-    subprocess.run(["git", "clone", "-q", str(bare), str(clone)], check=True, stdout=subprocess.PIPE)
+    run_git(["git", "init", "-q", "--bare", "-b", "main", str(bare)])
+    run_git(["git", "clone", "-q", str(bare), str(clone)])
     (clone / "app.txt").write_text("feature\n")
     git(clone, "add", "app.txt")
     git(clone, "commit", "-q", "-m", "init")

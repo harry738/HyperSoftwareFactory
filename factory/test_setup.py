@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "bin"))
 import setup
+from testgit import run_git  # noqa: E402
 
 
 def git(cwd, *args):
@@ -27,8 +28,8 @@ def git(cwd, *args):
 
 def make_repo_with_onboarding_branch(tmp):
     bare, clone = tmp / "origin.git", tmp / "clone"
-    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-    subprocess.run(["git", "clone", "-q", str(bare), str(clone)], check=True)
+    run_git(["git", "init", "-q", "--bare", "-b", "main", str(bare)])
+    run_git(["git", "clone", "-q", str(bare), str(clone)])
     (clone / "README.md").write_text("hello\n", encoding="utf-8")
     git(clone, "add", "README.md")
     git(clone, "commit", "-q", "-m", "init")
@@ -39,8 +40,7 @@ def make_repo_with_onboarding_branch(tmp):
     git(clone, "add", "AGENTS.md")
     git(clone, "commit", "-q", "-m", "Add AGENTS.md (factory setup)")
     git(clone, "push", "-q", "origin", f"HEAD:refs/heads/{setup.BRANCH}")
-    sha = subprocess.run(["git", "--git-dir", str(bare), "rev-parse", f"refs/heads/{setup.BRANCH}"],
-                         stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
+    sha = run_git(["git", "--git-dir", str(bare), "rev-parse", f"refs/heads/{setup.BRANCH}"]).stdout.strip()
     git(clone, "checkout", "-q", "main")
     git(clone, "branch", "-q", "-D", setup.BRANCH)
     return bare, clone, sha
@@ -88,8 +88,8 @@ def test_open_pr_distinguishes_open_none_and_error_and_fails_closed():
                 ok = setup.add_to_pr(clone, conf, config, said.append, "CONTEXT.md", "# demo\n")
             assert ok is False, said
             assert any("could not tell whether factory/onboarding has an open PR" in line for line in said), said
-            after_sha = subprocess.run(["git", "--git-dir", str(bare), "rev-parse", f"refs/heads/{setup.BRANCH}"],
-                                       stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
+            after_sha = run_git(["git", "--git-dir", str(bare), "rev-parse",
+                                 f"refs/heads/{setup.BRANCH}"]).stdout.strip()
             assert after_sha == existing_sha, "onboarding branch was modified despite PR lookup failure"
 
 
@@ -254,8 +254,7 @@ def test_detect_handles_non_object_scripts_and_add_to_pr_stops_on_fetch_failure(
         with patch.object(setup, "git", return_value=failed):
             ok = setup.add_to_pr(clone, conf, {"base_branch": "main"}, said.append, "CONTEXT.md", "# demo\n")
         assert ok is False and any("could not fetch origin" in line for line in said), said
-        after_sha = subprocess.run(["git", "--git-dir", str(bare), "rev-parse", f"refs/heads/{setup.BRANCH}"],
-                                   stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
+        after_sha = run_git(["git", "--git-dir", str(bare), "rev-parse", f"refs/heads/{setup.BRANCH}"]).stdout.strip()
         assert after_sha == existing_sha
 
 

@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "factory" / "bin"
 sys.path.insert(0, str(BIN))
 import kaizen  # noqa: E402
+from testgit import run_git  # noqa: E402
 
 TMP = Path(tempfile.mkdtemp(prefix="factory-job-journal-"))
 
@@ -174,8 +175,8 @@ def git(cwd, *args):
 
 def setup_repo():
     bare = TMP / "origin.git"
-    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-    subprocess.run(["git", "clone", "-q", str(bare), str(REPO)], check=True, stdout=subprocess.PIPE)
+    run_git(["git", "init", "-q", "--bare", "-b", "main", str(bare)])
+    run_git(["git", "clone", "-q", str(bare), str(REPO)])
     (REPO / "README.md").write_text("init\n")
     git(REPO, "add", "README.md")
     git(REPO, "commit", "-q", "-m", "init")

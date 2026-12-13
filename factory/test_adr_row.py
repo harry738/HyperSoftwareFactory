@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "bin"))
 import proc
 import setup
 from test_setup import git, make_repo_with_onboarding_branch
+from testgit import run_git  # noqa: E402
 
 CONFIG = {"base_branch": "main", "labels": {"queue": "factory"}}
 
@@ -60,7 +61,7 @@ def test_row_is_ok_only_with_markdown_under_docs_adr_on_the_base_branch():
         assert not r["ok"] and r["change"] == f"add a starter {setup.ADR} to the onboarding PR" and r["payload"], r
         assert "optional" in r["what"], r
         other = Path(d) / "other"  # pushed from elsewhere: only GitHub's copy of main has it, not this clone
-        subprocess.run(["git", "clone", "-q", str(bare), str(other)], check=True)
+        run_git(["git", "clone", "-q", str(bare), str(other)])
         (other / "docs" / "adr").mkdir(parents=True)
         (other / "docs" / "adr" / "x.md").write_text("# x\n", encoding="utf-8")
         git(other, "add", "-A")

@@ -23,6 +23,7 @@ BIN = ROOT / "factory" / "bin"
 sys.path.insert(0, str(BIN))
 import ledger  # noqa: E402
 import proc  # noqa: E402
+from testgit import run_git  # noqa: E402
 
 TMP = Path(tempfile.mkdtemp(prefix="factory-gate-properties-"))
 (TMP / "gh.py").write_text("import json\nprint(json.dumps({'labels': [], 'isDraft': False}))\n")
@@ -59,8 +60,8 @@ def git(cwd, *args):
 def make_repo(path, bare, deleted=None):
     """origin/main with src/app.py at x = 1; the branch `job` sets x = 2 and adds tests/check.sh (and removes
     `deleted`, a file at the merge-base, when given)."""
-    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-    subprocess.run(["git", "clone", "-q", str(bare), str(path)], check=True, stdout=subprocess.PIPE)
+    run_git(["git", "init", "-q", "--bare", "-b", "main", str(bare)])
+    run_git(["git", "clone", "-q", str(bare), str(path)])
     (path / "src").mkdir()
     (path / "src" / "app.py").write_text("x = 1\n", newline="\n")
     if deleted:

@@ -27,6 +27,7 @@ if os.name == "nt" or not hasattr(socket, "AF_UNIX"):
 
 BIN = Path(__file__).resolve().parent / "bin"
 sys.path.insert(0, str(BIN))
+from testgit import run_git  # noqa: E402  (setup_home below needs it at import)
 TMP = Path(tempfile.mkdtemp(prefix="gate-cancel-docker-"))
 HOME, PROJECT, JOB = TMP / "home", "demo", "001-x"
 WORK = HOME / "work" / PROJECT
@@ -82,8 +83,8 @@ def setup_home():
     (conf / "config.json").write_text(json.dumps(CONFIG))
     (conf / "checks.sh").write_text("echo checks\n")
     (conf / "setup.sh").write_text("echo setup\n")
-    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-    subprocess.run(["git", "clone", "-q", str(bare), str(repo)], check=True, stdout=subprocess.PIPE)
+    run_git(["git", "init", "-q", "--bare", "-b", "main", str(bare)])
+    run_git(["git", "clone", "-q", str(bare), str(repo)])
     (repo / "README.md").write_text("hello\n")
     git(repo, "add", "README.md")
     git(repo, "commit", "-q", "-m", "init")

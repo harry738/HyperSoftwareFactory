@@ -16,6 +16,7 @@ BIN = Path(__file__).resolve().parent / "bin"
 sys.path.insert(0, str(BIN))
 import cleanup  # noqa: E402
 import proc  # noqa: E402
+from testgit import run_git  # noqa: E402
 
 TMP = Path(tempfile.mkdtemp(prefix="factory-cleanup-test-"))
 
@@ -157,7 +158,7 @@ def test_local_mode_also_drops_git_s_worktree_and_the_branch():
     jobs, area = area_for("local")
     repo = TMP / "local" / "repo"
     git = lambda *a: git_in(repo, *a)
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    run_git(["git", "init", "-q", str(repo)])
     git("-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "x")
     wt = area / "010-local"
     git("worktree", "add", "-q", "-b", "factory/010-local", str(wt))
@@ -170,7 +171,7 @@ def test_local_mode_also_drops_git_s_worktree_and_the_branch():
 def _init_repo_with_worktree(name, area, job_id):
     repo = TMP / name / "repo"
     git = lambda *a: git_in(repo, *a)
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    run_git(["git", "init", "-q", str(repo)])
     git("-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "x")
     wt = area / job_id
     git("worktree", "add", "-q", "-b", f"factory/{job_id}", str(wt))

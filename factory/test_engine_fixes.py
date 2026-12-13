@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "factory" / "bin"
 sys.path.insert(0, str(BIN))
 import proc  # noqa: E402
+from testgit import run_git  # noqa: E402
 
 proc.setup()
 TMP = Path(tempfile.mkdtemp(prefix="factory-test-"))
@@ -253,11 +254,11 @@ def test_rejection_clears_ready_for_agent():  # frontier must not re-release a r
 
 def test_worktree_cleanup_can_be_repeated():  # the trial-1 leftover that blocked the queue
     repo = TMP / "repo"
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q",
-                    "--allow-empty", "-m", "x"], check=True)
+    run_git(["git", "init", "-q", str(repo)])
+    run_git(["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q",
+             "--allow-empty", "-m", "x"])
     wt = repo / ".worktrees" / "006-cleanup"
-    subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "-b", "factory/006-cleanup", str(wt)], check=True)
+    run_git(["git", "-C", str(repo), "worktree", "add", "-q", "-b", "factory/006-cleanup", str(wt)])
     (wt / "big.txt").write_text("x")
     j = {"id": "006-cleanup", "worktree": str(wt), "branch": "factory/006-cleanup"}
     job.run = lambda cmd, cwd=None, check=True: REAL_RUN(cmd, cwd=repo, check=check)
@@ -351,10 +352,9 @@ def test_gate_rejects_new_and_renamed_in_protected_files():  # S1.9: a new CI wo
     repo = TMP / "protectedrepo"
 
     def g(*args):
-        subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", *args],
-                       check=True, stdout=subprocess.PIPE)
+        run_git(["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", *args])
 
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    run_git(["git", "init", "-q", str(repo)])
     (repo / "docs").mkdir()
     (repo / "docs" / "deploy.yml").write_text("on: push\n")
     (repo / "README.md").write_text("x\n")
@@ -377,9 +377,9 @@ def test_gate_rejects_new_and_renamed_in_protected_files():  # S1.9: a new CI wo
 def test_hook_skips_checks_after_a_clean_pass():  # hardening: the Stop hook doesn't repeat a passed run
     gate = load_script("gate")
     repo = TMP / "hookrepo"
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q",
-                    "--allow-empty", "-m", "x"], check=True)
+    run_git(["git", "init", "-q", str(repo)])
+    run_git(["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q",
+             "--allow-empty", "-m", "x"])
     assert not gate.passed_on_head(repo)  # no marker yet
     head = gate.clean_head(repo)
     (gate.git_dir(repo) / "factory-checks-passed").write_text(head)
@@ -395,9 +395,9 @@ def test_a_stopped_gate_leaves_no_child_or_lock():  # RM-004: the stop file or t
     import threading
     gate = load_script("gate")
     repo = TMP / "stoprepo"
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q",
-                    "--allow-empty", "-m", "x"], check=True)
+    run_git(["git", "init", "-q", str(repo)])
+    run_git(["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q",
+             "--allow-empty", "-m", "x"])
     pid_file = TMP / "gate-child.pid"
     checks = TMP / "slow-checks.sh"  # a check that starts a child of its own and waits on it
     checks.write_text(f'"{Path(sys.executable).as_posix()}" -c "import os, time; '

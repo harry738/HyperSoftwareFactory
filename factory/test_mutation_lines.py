@@ -18,6 +18,7 @@ from pathlib import Path
 BIN = Path(__file__).resolve().parent / "bin"
 sys.path.insert(0, str(BIN))
 from mutate import touched_lines
+from testgit import run_git  # noqa: E402
 
 
 def test_touched_lines_on_fixed_diffs():
@@ -61,8 +62,8 @@ def gate_with(command, min_score, delete_only=False, git_env=None):
         conf, jobs = home / "projects" / "demo", home / "work" / "demo" / "jobs"
         (jobs / "j1" / "round-1").mkdir(parents=True)
         conf.mkdir(parents=True)
-        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-        subprocess.run(["git", "clone", "-q", str(bare), str(clone)], check=True, stdout=subprocess.PIPE)
+        run_git(["git", "init", "-q", "--bare", "-b", "main", str(bare)])
+        run_git(["git", "clone", "-q", str(bare), str(clone)])
         (clone / "app.py").write_bytes(b"a = 1\nb = 2\nc = 3\nd = 4\n")
         (clone / "old.py").write_bytes(b"gone = 1\n")
         git(clone, "add", ".")
