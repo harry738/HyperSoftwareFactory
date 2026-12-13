@@ -115,6 +115,7 @@ import claim
 import cleanup
 import disjoint
 import harness
+import labs
 import pins
 import proc
 
@@ -561,7 +562,8 @@ def quota_seen(j, agent, started, ran):
     if blind:
         print(f"quota gate blind: {j['id']}'s {agent} stage made model calls and no quota reading arrived", flush=True)
     with USAGE_LOCK:
-        QUOTA_STATUS.write_text(json.dumps({**(reading or {}), "blind": blind}), encoding="utf-8")
+        QUOTA_STATUS.write_text(labs.quota_status(reading, blind, CENTRAL, CONFIG, os.environ["FACTORY_PROJECT"]),
+                                encoding="utf-8")
 
 
 def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None, policy=None):

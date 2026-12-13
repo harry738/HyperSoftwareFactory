@@ -171,7 +171,10 @@ def test_feature_off():
             if path.is_file() and path.name != "labs.py" and path.suffix in ("", ".py") \
                     and "__pycache__" not in path.parts:
                 text = path.read_text(encoding="utf-8", errors="replace")
-                assert "import labs" not in text and "from labs" not in text, path
+                if path.name in ("run", "factory"):  # slice 7b: quota-status.json and lab-reset, never a reservation
+                    assert "lab_reserve" not in text and "lab_use" not in text and "mark_down" not in text, path
+                else:
+                    assert "import labs" not in text and "from labs" not in text, path
 
 
 def test_bad_lab_names_raise():

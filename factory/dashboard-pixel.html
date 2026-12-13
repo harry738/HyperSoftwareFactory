@@ -1171,14 +1171,20 @@ function spendHtml(c, spend) {
   ])
 }
 
-// The subscription quota gate (RM-101): a line per window, or the warning when the gate is blind.
+// The subscription quota gate (RM-101): a line per window, or the warning when the gate is blind. Then a line per
+// flat-rate lab (RM-074): its stage counts against its caps, its own reading's windows, and DOWN while marked down.
 function quotaRows(q) {
   const none = [['quota', '<span class="note">no reading yet: only the model proxy (docker runner) measures it</span>']]
   if (!q) return none
-  if (q.blind) return [['quota', 'quota gate blind: a stage made model calls and no reading arrived']]
-  const rows = ['5h', '7d'].filter((w) => q[w] && typeof q[w].utilization === 'number').map((w) =>
-    [`quota ${w}`, `${(q[w].utilization * 100).toFixed(0)}% used, resets ${esc(q[w].reset_at ?? 'unknown')}`])
-  return rows.length ? rows : none
+  const windows = (r) => ['5h', '7d'].filter((w) => r?.[w] && typeof r[w].utilization === 'number')
+  const rows = q.blind ? [['quota', 'quota gate blind: a stage made model calls and no reading arrived']]
+    : windows(q).map((w) => [`quota ${w}`, `${(q[w].utilization * 100).toFixed(0)}% used, resets ${esc(q[w].reset_at ?? 'unknown')}`])
+  const labs = pairs(q.labs).map(([lab, l]) => [`quota ${lab}`, [
+    `${esc(l?.counts?.['5h'] ?? '?')}/${esc(l?.max_stages_5h ?? '?')} stages 5h, ${esc(l?.counts?.['7d'] ?? '?')}/${esc(l?.max_stages_7d ?? '?')} 7d`,
+    ...windows(l?.reading).map((w) => `${w} ${(l.reading[w].utilization * 100).toFixed(0)}% used, resets ${esc(l.reading[w].reset_at ?? 'unknown')}`),
+    ...(l?.down ? [`DOWN since ${esc(l.down.at ?? 'unknown')}: ${esc(l.down.reason ?? 'no reason given')}`] : []),
+  ].join('<br>')])
+  return [...(rows.length ? rows : none), ...labs]
 }
 
 function mcpHtml(mcp) {
