@@ -213,6 +213,17 @@ def test_bad_grades_refused_by_labs_problem():
     assert saved(job_id)["agents"] is None and events() == rows
 
 
+def test_refused_agents_stop_route():
+    # the project's claude no longer serves the code reviewer: route exits 1 with the reason and writes nothing
+    # ponytail: labs_problem() catches this before `job agents` (which runs the same check) gets the v2 object
+    configs(CENTRAL, {**PROJECT_CONFIG, "labs": {"claude": {"roles": ["builder", "holdout"]}}})
+    job_id = make_job("low", "easy")
+    rows = events()
+    r = run("route", job_id)
+    assert r.returncode == 1 and "reviewer-code" in r.stderr, r.stderr
+    assert saved(job_id)["agents"] is None and events() == rows
+
+
 if __name__ == "__main__":
     try:
         for name, fn in list(globals().items()):
