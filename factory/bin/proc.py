@@ -713,8 +713,8 @@ SEPARATION = ("off", "shadow", "required")  # ranked: a project may only raise i
 def _modes_problem(central, project):
     """Why the lab modes `separation`, `council.mode` or `overflow.mode` in either file cannot be run, naming the
     setting, or None (design 5.3). Tighten-only: nothing reads these keys yet, so a loose mode is refused at load,
-    never left to wait for its first reader. The rest of separation `required` (grades, reviewer-redteam) is a later
-    slice's check."""
+    never left to wait for its first reader. The rest of separation `required` (a cross-family code reviewer,
+    red-team reviewer and holdout) is route's check, per job (separate())."""
     top = central.get("separation", "off")
     if not (isinstance(top, str) and top in SEPARATION):
         return "central separation: give it as off, shadow or required"
@@ -755,6 +755,74 @@ def council_mode(central, project):
         return "shadow"
     council = project["council"]
     return "shadow" if isinstance(council, dict) and council.get("mode") != "off" else "off"
+
+
+def effective_separation(central, project):
+    """The higher of the central and project `separation` (off < shadow < required). Valid only for configs
+    labs_problem() accepts."""
+    top = central.get("separation", "off")
+    return max(top, project.get("separation", top), key=SEPARATION.index)
+
+
+def ref_family(ref, eff):
+    """The family of a model ref in the effective labs; no ref is claude's, as run runs a stage without one."""
+    lab, model = parse_model(ref) if ref else ("claude", None)
+    return eff[lab]["models"][model] if model else eff[lab]["family"]
+
+
+def pick_ref(role, builder_family, central, project, project_name, prefer=None):
+    """A ref for `role` (RM-089, design 5.6): `prefer` when its lab serves the role and, under separation required,
+    its family is independent; else the first served model, in central labs order then each lab's ladder then its
+    models, whose family is neither the builder's nor `unverified`. Below required, when none is independent, the
+    first served model at all. Raises ValueError with the reason when nothing qualifies."""
+    eff, required = effective_labs(central, project), effective_separation(central, project) == "required"
+    why = {}
+
+    def served(lab, model):
+        why[lab] = lab_serves(central, project, project_name, lab, role) or (
+            None if lab in LAB_ADAPTERS else f"no adapter for lab {lab} in this HSF version")
+        return why[lab] is None and model in eff[lab]["models"]
+
+    def independent(lab, model):
+        return eff[lab]["models"][model] not in (builder_family, "unverified")
+
+    if prefer is not None and served(*parse_model(prefer)) and (not required or independent(*parse_model(prefer))):
+        return prefer
+    candidates = [(lab, m) for lab in central.get("labs", {}) if lab in eff
+                  for m in dict.fromkeys([*eff[lab].get("ladder", []), *eff[lab]["models"]]) if served(lab, m)]
+    for lab, m in [c for c in candidates if independent(*c)] or ([] if required else candidates):
+        return m if lab == "claude" else f"{lab}:{m}"
+    reasons = "; ".join(w for w in why.values() if w)
+    scope = f" outside the builder's family {builder_family}" if required else ""
+    raise ValueError(f"no lab serves {role}{scope}" + (f" ({reasons})" if reasons else ""))
+
+
+def separate(agents, risk, central, project, project_name, holdouts):
+    """`agents` with separation applied, as route saves them (RM-089, design 5.6), or raises ValueError naming the
+    setting. Off: unchanged. Required: the code reviewer and (with holdouts on) the holdout must not be the builder's
+    family or `unverified`, and a cross-family `redteam` reviewer is added at every risk. Shadow: a `redteam`
+    reviewer at medium and high risk, when any lab serves it; nothing is refused. A version 1 job builds on claude."""
+    sep = effective_separation(central, project)
+    if sep == "off" or "labs" not in central:  # ponytail: no labs block is today's single lab, as labs_problem reads it
+        return agents
+    eff = effective_labs(central, project)
+    builder = ref_family(agents.get("builder"), eff)
+    reviewers = dict(agents["reviewers"])
+    if sep == "required":
+        checked = [("code reviewer", reviewers.get("code"))] + [("holdout", agents.get("holdout"))] * bool(holdouts)
+        for what, ref in checked:
+            family = ref_family(ref, eff)
+            if family in (builder, "unverified"):
+                raise ValueError(f"separation required: the {what} {ref or 'claude'} is {family}, not a family "
+                                 f"other than the builder's {builder}")
+    if sep == "required" or risk in ("medium", "high"):
+        try:  # ponytail: the code reviewer's model when it may serve the role, as a version 1 job needs
+            reviewers["redteam"] = pick_ref("reviewer-redteam", builder, central, project, project_name,
+                                            reviewers.get("code"))
+        except ValueError as e:
+            if sep == "required":
+                raise ValueError(f"separation required: {e}") from None
+    return {**agents, "reviewers": reviewers}
 
 
 def labs_problem(central, project, project_name):
