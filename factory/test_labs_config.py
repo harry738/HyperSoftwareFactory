@@ -132,7 +132,8 @@ def test_unknown_central_lab_key():
 def test_roles():
     refused(central(codex=lab(CODEX, roles=...)), PROJECT_CONFIG, "central labs.codex.roles")
     refused(central(codex=lab(CODEX, roles="holdout")), PROJECT_CONFIG, "central labs.codex.roles")
-    refused(central(codex=lab(CODEX, roles=["reviewer-redteam"])), PROJECT_CONFIG, "unknown agent reviewer-redteam")
+    refused(central(codex=lab(CODEX, roles=["reviewer-redteams"])), PROJECT_CONFIG, "unknown agent reviewer-redteams")
+    assert proc.labs_problem(central(codex=lab(CODEX, roles=["reviewer-redteam"])), PROJECT_CONFIG, PROJECT) is None
     refused(central(codex=lab(CODEX, roles="*")), PROJECT_CONFIG, "only claude may use \"*\"")
     refused(central(claude=lab(CLAUDE, roles=["builder", "council-seat"])), PROJECT_CONFIG, "unknown agent council-seat")
     for odd in ("../../CLAUDE", "BUILDER", "../agents/builder"):
