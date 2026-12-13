@@ -62,13 +62,18 @@ VERDICT: PASS | CHANGES | BLOCKED
 
 ## Notes
 Non-blocking observations. Optional.
+
+## Blocked
+BLOCKED only: the rule, and why the fix is not this job's call.
 ```
 
 - The first line must be exactly `VERDICT: PASS`, `VERDICT: CHANGES` or
   `VERDICT: BLOCKED`.
 - CHANGES: an attack you can show at a path:line that the change makes possible.
   BLOCKED: one a fix in this job should not decide alone, such as a policy rule
-  the spec itself breaks. PASS: every attack you tried was stopped.
+  the spec itself breaks; write a `## Blocked` section naming the rule and why
+  the fix is not this job's call. The factory hands that section to a human.
+  PASS: every attack you tried was stopped.
 - Cite evidence for every finding. A finding without a path:line does not count;
   leave it out. Pre-existing problems the change did not make worse go under Notes.
 - Under Findings and Notes, write "None." when there is nothing.

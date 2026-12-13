@@ -323,7 +323,9 @@ def test_refs_resolve_against_the_effective_labs():
 
 # Issue #425: separation, council.mode and overflow.mode, tighten-only, checked even with no labs block.
 
-MODES = {"separation": "shadow", "council": {"mode": "shadow"}, "overflow": {"mode": "off"}}
+SHADOW = {"mode": "shadow", "seats": {"architect": "fable", "risk": "opus", "product": "sonnet"},
+          "max_jobs_per_day": 10, "daily_budget_usd": 5, "seat_budget_usd": 0.5, "decision_days": 14}
+MODES = {"separation": "shadow", "council": SHADOW, "overflow": {"mode": "off"}}
 
 
 def test_modes_absent_or_valid_pass():
@@ -374,10 +376,89 @@ def test_central_council_mode():
 
 
 def test_project_council_mode_only_off():
-    refused({"council": {"mode": "shadow"}}, project(council={"mode": "shadow"}),
+    refused({"council": SHADOW}, project(council={"mode": "shadow"}),
             "council.mode: a project may only set off")
     for bad in ("decide", None, "on"):
         refused({}, project(council={"mode": bad}), "council.mode: a project may only set off")
+
+
+# Issue #465 (RM-066): a central shadow council must carry Claude-only seats and its four numbers.
+
+def shadow(**changes):
+    """SHADOW with keys changed, or removed when the value is ...."""
+    return lab(SHADOW, **changes)
+
+
+def test_valid_shadow_council_passes():
+    assert proc.labs_problem({"council": SHADOW}, PROJECT_CONFIG, PROJECT) is None
+    assert proc.labs_problem({**VALID, "council": SHADOW}, PROJECT_CONFIG, PROJECT) is None
+    # seats or numbers in a project council are not checked; only its mode is
+    assert proc.labs_problem({"council": SHADOW}, project(council={"mode": "off", "seats": 3}), PROJECT) is None
+
+
+def test_shadow_council_seats_shape():
+    for bad in (..., {}, ["fable"], "fable", 3, None):
+        refused({"council": shadow(seats=bad)}, PROJECT_CONFIG, "central council.seats:")
+    for name in ("Architect", "a" * 32, "1st", ""):
+        why = proc.labs_problem({"council": shadow(seats={name: "fable"})}, PROJECT_CONFIG, PROJECT)
+        refused({"council": shadow(seats={name: "fable"})}, PROJECT_CONFIG, "central council.seats:")
+        assert name in why and not why.startswith("central council.seats."), why
+    assert proc.labs_problem({"council": shadow(seats={"a" * 31: "fable"})}, PROJECT_CONFIG, PROJECT) is None
+
+
+def test_shadow_council_seat_refs():
+    for bad in ("", 3, None, ":x", "Bad:x", "codex:"):
+        refused({"council": shadow(seats={"risk": bad})}, PROJECT_CONFIG, "central council.seats.risk:")
+    for c in ({"council": shadow(seats={"risk": "codex:gpt-x"})},
+              {**VALID, "council": shadow(seats={"risk": "codex:gpt-x"})}):
+        refused(c, PROJECT_CONFIG, "central council.seats.risk:")
+        why = proc.labs_problem(c, PROJECT_CONFIG, PROJECT)
+        assert "codex:gpt-x" in why and "claude-only" in why, why
+    refused({"council": shadow(seats={"risk": "claude:fable"})}, PROJECT_CONFIG,
+            "central council.seats.risk: write bare model names for claude")
+
+
+def test_shadow_council_seat_models_checked_against_labs():
+    unlisted = shadow(seats={"architect": "fable", "risk": "mythos"})
+    refused({**VALID, "council": unlisted}, PROJECT_CONFIG, "central council.seats.risk:")
+    refused({**VALID, "council": unlisted}, PROJECT_CONFIG, "is not a model claude lists")
+    assert proc.labs_problem({"council": unlisted}, PROJECT_CONFIG, PROJECT) is None  # no labs block: any bare name
+
+
+def test_shadow_council_numbers():
+    for key in ("max_jobs_per_day", "daily_budget_usd", "seat_budget_usd", "decision_days"):
+        for bad in (..., True, None, "3", 0, -1, float("inf"), float("nan")):
+            refused({"council": shadow(**{key: bad})}, PROJECT_CONFIG, f"central council.{key}:")
+    for bad in (1.5, 2.0):
+        refused({"council": shadow(max_jobs_per_day=bad)}, PROJECT_CONFIG,
+                "central council.max_jobs_per_day: give it as a positive whole number")
+    refused({"council": shadow(seat_budget_usd=-0.5)}, PROJECT_CONFIG,
+            "central council.seat_budget_usd: give it as a positive number")
+    assert proc.labs_problem({"council": shadow(decision_days=0.5)}, PROJECT_CONFIG, PROJECT) is None
+
+
+def test_shadow_council_checks_in_order():
+    everything_wrong = {"mode": "shadow", "max_jobs_per_day": 0, "daily_budget_usd": 0}
+    assert proc.labs_problem({"council": everything_wrong}, PROJECT_CONFIG, PROJECT).startswith("central council.seats:")
+    no_numbers = shadow(max_jobs_per_day=..., daily_budget_usd=..., seat_budget_usd=..., decision_days=...)
+    assert proc.labs_problem({"council": no_numbers}, PROJECT_CONFIG, PROJECT).startswith(
+        "central council.max_jobs_per_day:")
+    assert proc.labs_problem({"council": shadow(seat_budget_usd=0, decision_days=0)}, PROJECT_CONFIG,
+                             PROJECT).startswith("central council.seat_budget_usd:")
+
+
+def test_shadow_council_never_raises_on_bad_labs():
+    for labs in ([], {"claude": "x"}, {"claude": {"models": 3}}, {"claude": {}}, None, "x"):
+        why = proc.labs_problem({"labs": labs, "council": SHADOW}, PROJECT_CONFIG, PROJECT)
+        assert isinstance(why, str) and why.startswith("central labs"), why
+
+
+def test_shadow_council_checked_whatever_the_project_says():
+    refused({"council": shadow(seats={})}, project(council={"mode": "off"}), "central council.seats:")
+    refused({"council": shadow(seats={})}, project(council={}), "central council.seats:")
+    # mode off skips every shadow check
+    assert proc.labs_problem({"council": {"mode": "off", "seats": {"risk": "codex:gpt-x"}, "max_jobs_per_day": 0}},
+                             PROJECT_CONFIG, PROJECT) is None
 
 
 def test_overflow_mode():
