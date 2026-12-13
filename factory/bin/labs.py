@@ -233,3 +233,25 @@ def counts(lab, home=None, now=None, life=7800):
         slots = list(held(read(ledger).splitlines(), lab, now, life))
     return {window: sum(age < span for age, _ in slots) for window, span in WINDOWS.items()}
 
+
+def quota_status(claude, blind, central, project, project_name, home=None, quota_dir=None):
+    """The text of work/<project>/quota-status.json: Claude's reading (`claude`) and `blind` at the top level as
+    before, plus a `labs` key for each lab other than claude that serves the project (design 5.5), or none when no
+    lab does.
+    A lab reading or ledger that cannot be read is null; this never raises for it."""
+    status = {**(claude or {}), "blind": blind}
+    out = {}
+    for lab, entry in proc.effective_labs(central, project).items():
+        roles = entry.get("roles")
+        # ponytail: "*" passes lab_serves' role checks for any name, so "*" itself stands for every role
+        if lab == "claude" or all(proc.lab_serves(central, project, project_name, lab, r)
+                                  for r in (roles if isinstance(roles, list) else ["*"])):
+            continue
+        try:
+            held_now = counts(lab, home)
+        except (OSError, ValueError):  # ValueError: a torn ledger that is not UTF-8
+            held_now = None
+        out[lab] = {"reading": reading(lab, quota_dir) or None, "counts": held_now,
+                    "max_stages_5h": entry.get("max_stages_5h"), "max_stages_7d": entry.get("max_stages_7d"),
+                    "down": down(lab, home)}
+    return json.dumps({**status, "labs": out} if out else status)

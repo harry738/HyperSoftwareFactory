@@ -186,7 +186,7 @@ The source the project was onboarded from: a GitHub `owner/name` or a git URL or
 
 ### `council`
 
-The template has no such key. When it is present, a job that reaches needs-human through `advance` in `factory/bin/job` passes through the `council` stage first. A job that is stopped instead, by `job stop` or by the engine stopping it directly, goes straight to needs-human. `factory/bin/run` currently passes that stage straight through to needs-human. A project `council` with a `mode` other than `off` refuses every run (`proc.labs_problem`); a `council` without `mode` keeps the behaviour above.
+The template has no such key, and a project `council` key never switches the council stage on (`RM-066`). A job that reaches needs-human through `advance` in `factory/bin/job` passes through the `council` stage first only when the central `council.mode` is `shadow` and the project does not set `council.mode` to `off` (`proc.council_mode`); a `council` that is not an object in either file counts as `off`. A job that is stopped instead, by `job stop` or by the engine stopping it directly, goes straight to needs-human. `factory/bin/run` currently passes that stage straight through to needs-human. A project `council` with a `mode` other than `off` refuses every run (`proc.labs_problem`).
 
 ## Run profiles
 
