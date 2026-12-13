@@ -910,7 +910,7 @@ def _grades_problem(central, project, project_name, eff):
     project's may only name, per grade and role, the central model or a stronger one of the same lab (ladder order)."""
     if "grades" not in central:
         return "grades: the central config has no grades to tighten; remove it" if "grades" in project else None
-    top = central["grades"]
+    top, top_labs = central["grades"], central["labs"]
     for where, conf, labs in (("central grades", top, central["labs"]),
                               ("grades" if "grades" in project else "central grades", project.get("grades", top), eff)):
         if not (isinstance(conf, dict) and set(conf) == set(GRADES)):
@@ -940,7 +940,9 @@ def _grades_problem(central, project, project_name, eff):
                 if conf is top:
                     continue
                 their_lab, theirs = parse_model(top[grade][role])
-                ladder = project.get("model_ladder", []) if lab == "claude" else labs[lab].get("ladder", [])
+                # the order comes from the engine or the central lab, never the project, which could reorder it
+                # ponytail: claude's order is fixed; a claude model off it is only ever equal to itself
+                ladder = CLAUDE_ORDER if lab == "claude" else top_labs[lab].get("ladder", [])
                 if lab != their_lab or model != theirs and not (
                         model in ladder and theirs in ladder and ladder.index(model) < ladder.index(theirs)):
                     return (f"{setting}: {ref} is not {top[grade][role]} or a stronger {their_lab} model in ladder "
@@ -950,6 +952,7 @@ def _grades_problem(central, project, project_name, eff):
 
 AGENTS_V2 = ("version", "builder", "holdout", "reviewers", "grade", "grade_source")
 GRADES = ("easy", "medium", "hard")
+CLAUDE_ORDER = ("fable", "opus", "sonnet", "haiku")  # strongest first: what "stronger" means in grades
 GRADE_SOURCES = ("intake", "default", "bounded")
 
 

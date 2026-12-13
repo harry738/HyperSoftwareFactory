@@ -148,6 +148,12 @@ def test_route_row_fields():
     agents, ev = routed("low", "easy")
     assert ev["headroom"] == {"codex": {"5h": 0, "7d": 0}}, ev["headroom"]
     assert agents["builder"] == "haiku"
+    # a torn ledger: headroom is null for that lab, the route still saves its agents and its row
+    (HOME / "labs").mkdir(exist_ok=True)
+    (HOME / "labs" / "ledger.jsonl").write_bytes(b"\xff\xfe\n")
+    agents, ev = routed("low", "easy")
+    assert ev["headroom"] == {"codex": None} and agents["builder"] == "haiku", ev
+    (HOME / "labs" / "ledger.jsonl").unlink()
 
 
 def test_route_after_intake_refused():
@@ -200,6 +206,11 @@ def test_bad_grades_refused_by_labs_problem():
     refused(CENTRAL, {**PROJECT_CONFIG, "grades": g(medium={"builder": "haiku"})},
             "grades.medium.builder: haiku is not sonnet or a stronger claude model")
     refused(CENTRAL, {**PROJECT_CONFIG, "grades": g(hard={"builder": "fable"})}, "grades.hard: set the same roles")
+    # the project cannot reorder the ladder to call a weaker model stronger
+    weak = {"easy": {"builder": "haiku"}, "medium": {"builder": "haiku"}, "hard": {"builder": "haiku", "holdout": "haiku"}}
+    for ladder in (["haiku", "sonnet", "opus", "fable"], ["haiku", "fable", "opus", "sonnet"]):
+        refused(CENTRAL, {**PROJECT_CONFIG, "model_ladder": ladder, "grades": weak},
+                "grades.medium.builder: haiku is not sonnet or a stronger claude model")
     refused(CENTRAL, {**PROJECT_CONFIG, "grades": g(easy={"builder": "haiku", "holdout": "opus"})},
             "grades.easy: set the same roles")
     refused(CENTRAL, {**PROJECT_CONFIG, "labs": {"claude": {"roles": ["holdout", "reviewer-code", "reviewer-ux", "reviewer-ui", "reviewer-security"]}}},

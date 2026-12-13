@@ -7,8 +7,9 @@ Reads `risk` and `surfaces` from intake.md (through job.json), looks them up in
 config.json's `routing` and `surface_reviewers` tables, and records the result
 in job.json with `job agents`. Prints the agent set.
 
-With `grades` in the config (RM-074), it also picks the builder (and holdout) from intake's GRADE, bounded by risk,
-writes version 2 `agents` and appends a `route` row to jobs/events.jsonl. Without `grades`, version 1 as before.
+With `grades` in the config (RM-074), it also records the builder (and holdout) for intake's GRADE, bounded by risk,
+in version 2 `agents` and a `route` row in jobs/events.jsonl. Without `grades`, version 1 as before.
+Recorded only: run does not read agents.builder or agents.holdout yet (RM-074 slice 7c part 2).
 """
 
 import json
@@ -71,17 +72,24 @@ def main(argv):
         grade, source = bound(intake.get("grade"), intake["risk"])
         agents = {"version": 2, "builder": GRADES[grade]["builder"], "holdout": GRADES[grade].get("holdout"),
                   "reviewers": reviewers, "grade": grade, "grade_source": source}
-    res = subprocess.run([sys.executable, job_bin, "agents", job_id, json.dumps(agents)], capture_output=True, text=True)
-    if res.returncode != 0:
-        die(res.stderr.strip())
-    if GRADES is not None:
+    if GRADES is not None:  # the row is built before the agents are saved: a failure here leaves nothing half-done
         import labs  # factory/bin/labs.py; only a graded route reads the ledger
-        headroom = {lab: labs.counts(lab) for lab in proc.effective_labs(CENTRAL, CONFIG) if lab != "claude"}
+        headroom = {}
+        for lab in proc.effective_labs(CENTRAL, CONFIG):
+            if lab != "claude":
+                try:
+                    headroom[lab] = labs.counts(lab)
+                except (OSError, ValueError):  # ValueError: a torn ledger that is not UTF-8; as labs.quota_status
+                    headroom[lab] = None
         row = {"at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "job": job_id, "issue": job["issue"],
                "type": "route", "grade": grade, "grade_source": source, "written_grade": intake.get("grade"),
                "risk": intake["risk"], "builder": agents["builder"], "holdout": agents["holdout"],
                "reviewers": reviewers, "headroom": headroom,  # recorded, never used to choose (overflow: slice 10)
                "policy_id": proc.record_policy(os.environ["FACTORY_HOME"], project, CENTRAL, CONFIG)}
+    res = subprocess.run([sys.executable, job_bin, "agents", job_id, json.dumps(agents)], capture_output=True, text=True)
+    if res.returncode != 0:
+        die(res.stderr.strip())
+    if GRADES is not None:
         with (LAYOUT["jobs"] / "events.lock").open("w") as held:  # the lock factory/bin/job takes for the same file
             proc.lock(held)
             with (LAYOUT["jobs"] / "events.jsonl").open("a") as f:
