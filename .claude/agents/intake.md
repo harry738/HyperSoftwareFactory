@@ -59,6 +59,7 @@ DECISION: ACCEPT | NEEDS-INFO | REJECT
 RISK: low | medium | high
 SURFACES: ui, security | ui | security | none
 RESCOPED: yes | no
+GRADE: easy | medium | hard
 
 ## Summary
 - 3 to 5 short bullets: what happened in this step and why
@@ -75,9 +76,12 @@ Two or three sentences on the decision, citing the code you looked at.
 For NEEDS-INFO only: numbered questions for the author.
 ```
 
-- The four header lines come first, then a blank line. Write `RISK`,
-  `SURFACES` and `RESCOPED` on every decision; for NEEDS-INFO and REJECT,
-  write your best guess.
+- The five header lines come first, then a blank line. Write `RISK`,
+  `SURFACES`, `RESCOPED` and `GRADE` on every decision; for NEEDS-INFO and
+  REJECT, write your best guess.
+- `GRADE` rates the build alone, its size and difficulty: `easy` (a few
+  lines, an obvious change), `medium` (several files or some design),
+  `hard` (large or subtle). Never grade by risk; the factory weighs risk.
 - `## Summary` comes right after the header: 3 to 5 short bullets a human can
   skim on the dashboard. The detail goes in the sections below it.
 - `RESCOPED: yes` when your Scope differs from what the issue asked for.

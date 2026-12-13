@@ -6,11 +6,16 @@ Usage: route <job-id>
 Reads `risk` and `surfaces` from intake.md (through job.json), looks them up in
 config.json's `routing` and `surface_reviewers` tables, and records the result
 in job.json with `job agents`. Prints the agent set.
+
+With `grades` in the config (RM-074), it also picks the builder (and holdout) from intake's GRADE, bounded by risk,
+writes version 2 `agents` and appends a `route` row to jobs/events.jsonl. Without `grades`, version 1 as before.
 """
 
 import json
+import os
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import proc  # helpers shared by the factory scripts, factory/bin/proc.py
@@ -19,11 +24,25 @@ proc.setup()
 
 LAYOUT = proc.layout()  # <home>/projects/<project>/ and <home>/work/<project>/
 CONFIG = json.loads(LAYOUT["config"].read_text())
+try:
+    CENTRAL = proc.central_config()
+except ValueError as e:
+    sys.exit(f"route: {e}")
+GRADES = CONFIG.get("grades", CENTRAL.get("grades"))  # a project's grades only tighten the central ones (labs_problem)
 
 
 def die(msg):
     print(f"route: {msg}", file=sys.stderr)
     sys.exit(1)
+
+
+def bound(grade, risk):
+    """The grade intake wrote, bounded by risk (design 5.6): intake read untrusted issue text. (grade, source)."""
+    if grade not in proc.GRADES:
+        return "hard", "default"
+    if risk == "high" and grade != "hard" or risk == "medium" and grade == "easy":
+        return ("hard" if risk == "high" else "medium"), "bounded"
+    return grade, "intake"
 
 
 def main(argv):
@@ -45,9 +64,29 @@ def main(argv):
             die(f"surface {surface!r} isn't in config.json surface_reviewers ({', '.join(CONFIG['surface_reviewers'])})")
         reviewers.update(extra)
     agents = {"reviewers": reviewers}
+    if GRADES is not None:
+        project = os.environ["FACTORY_PROJECT"]
+        if why := proc.labs_problem(CENTRAL, CONFIG, project):
+            die(why)
+        grade, source = bound(intake.get("grade"), intake["risk"])
+        agents = {"version": 2, "builder": GRADES[grade]["builder"], "holdout": GRADES[grade].get("holdout"),
+                  "reviewers": reviewers, "grade": grade, "grade_source": source}
     res = subprocess.run([sys.executable, job_bin, "agents", job_id, json.dumps(agents)], capture_output=True, text=True)
     if res.returncode != 0:
         die(res.stderr.strip())
+    if GRADES is not None:
+        import labs  # factory/bin/labs.py; only a graded route reads the ledger
+        headroom = {lab: labs.counts(lab) for lab in proc.effective_labs(CENTRAL, CONFIG) if lab != "claude"}
+        row = {"at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "job": job_id, "issue": job["issue"],
+               "type": "route", "grade": grade, "grade_source": source, "written_grade": intake.get("grade"),
+               "risk": intake["risk"], "builder": agents["builder"], "holdout": agents["holdout"],
+               "reviewers": reviewers, "headroom": headroom,  # recorded, never used to choose (overflow: slice 10)
+               "policy_id": proc.record_policy(os.environ["FACTORY_HOME"], project, CENTRAL, CONFIG)}
+        with (LAYOUT["jobs"] / "events.lock").open("w") as held:  # the lock factory/bin/job takes for the same file
+            proc.lock(held)
+            with (LAYOUT["jobs"] / "events.jsonl").open("a") as f:
+                f.write(json.dumps(row) + "\n")
+        print(f"{job_id}: builder {agents['builder']} ({grade}, {source})")
     print(f"{job_id}: reviewers " + ", ".join(f"{k} {v}" for k, v in reviewers.items()))
 
 

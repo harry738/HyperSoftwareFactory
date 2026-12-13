@@ -752,6 +752,8 @@ def labs_problem(central, project, project_name):
     if why := _modes_problem(central, project):
         return why
     if "labs" not in central:
+        if "grades" in central or "grades" in project:
+            return "grades: needs the central labs block; add labs or remove grades"
         return "labs: the central config has no labs to tighten; remove it" if "labs" in project else None
     labs = central["labs"]
     if not isinstance(labs, dict):
@@ -885,6 +887,50 @@ def labs_problem(central, project, project_name):
             return f"{setting}: write bare model names for claude ({ref})"
         if lab not in LAB_ADAPTERS:
             return f"{setting}: no adapter for lab {lab} in this HSF version ({ref})"
+    return _grades_problem(central, project, project_name, eff)
+
+
+def _grades_problem(central, project, project_name, eff):
+    """Why `grades` (RM-074: the builder, and optional holdout, per grade) cannot be run, naming the setting, or None.
+    The central one is checked against the central labs, the one route will use against the project's labs. A
+    project's may only name, per grade and role, the central model or a stronger one of the same lab (ladder order)."""
+    if "grades" not in central:
+        return "grades: the central config has no grades to tighten; remove it" if "grades" in project else None
+    top = central["grades"]
+    for where, conf, labs in (("central grades", top, central["labs"]),
+                              ("grades" if "grades" in project else "central grades", project.get("grades", top), eff)):
+        if not (isinstance(conf, dict) and set(conf) == set(GRADES)):
+            return f"{where}: give it as an object with exactly the keys easy, medium and hard"
+        for grade in GRADES:
+            g = conf[grade]
+            if not (isinstance(g, dict) and "builder" in g and set(g) <= {"builder", "holdout"}):
+                return f"{where}.{grade}: give it as {{\"builder\": ref}}, optionally with \"holdout\": ref"
+            if conf is not top and set(g) != set(top[grade]):
+                return f"{where}.{grade}: set the same roles as the central grades.{grade}; a project may only tighten"
+            for role, ref in g.items():
+                setting = f"{where}.{grade}.{role}"
+                try:
+                    lab, model = parse_model(ref)
+                except ValueError as e:
+                    return f"{setting}: {e}"
+                if lab not in labs:
+                    return f"{setting}: lab {lab} is not enabled"
+                if model not in labs[lab]["models"]:
+                    return f"{setting}: lab {lab} does not list {model}"
+                if labs[lab]["roles"] != "*" and role not in labs[lab]["roles"]:
+                    return f"{setting}: lab {lab} does not list the role {role}"
+                if lab != "claude" and project_name not in labs[lab]["projects"]:
+                    return f"{setting}: lab {lab} does not list the project {project_name}"
+                if lab not in LAB_ADAPTERS:
+                    return f"{setting}: no adapter for lab {lab} in this HSF version ({ref})"
+                if conf is top:
+                    continue
+                their_lab, theirs = parse_model(top[grade][role])
+                ladder = project.get("model_ladder", []) if lab == "claude" else labs[lab].get("ladder", [])
+                if lab != their_lab or model != theirs and not (
+                        model in ladder and theirs in ladder and ladder.index(model) < ladder.index(theirs)):
+                    return (f"{setting}: {ref} is not {top[grade][role]} or a stronger {their_lab} model in ladder "
+                            "order; a project may only tighten")
     return None
 
 
