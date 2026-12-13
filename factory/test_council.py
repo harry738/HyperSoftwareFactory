@@ -18,6 +18,9 @@ import proc  # noqa: E402
 import test_run as tr  # noqa: E402
 
 CENTRAL = tr.HOME / "config.json"
+# A central shadow council with the seats and numbers _modes_problem() asks of it.
+SHADOW = {"mode": "shadow", "seats": {"architect": "fable", "risk": "opus", "product": "sonnet"},
+          "max_jobs_per_day": 10, "daily_budget_usd": 5, "seat_budget_usd": 0.5, "decision_days": 14}
 
 
 def settings(central=None, project=None):
@@ -76,7 +79,7 @@ def test_a_project_council_key_with_the_central_mode_off_skips_the_council():
 
 
 def test_a_project_set_off_skips_a_central_shadow_council():
-    settings(central={"mode": "shadow"}, project={"mode": "off"})
+    settings(central=SHADOW, project={"mode": "off"})
     try:
         assert "council" not in handed_off(82)
     finally:
@@ -84,7 +87,7 @@ def test_a_project_set_off_skips_a_central_shadow_council():
 
 
 def test_a_central_shadow_council_is_entered_before_needs_human():
-    settings(central={"mode": "shadow"})
+    settings(central=SHADOW)
     try:
         assert handed_off(83)[-3:] == ["approve", "council", "needs-human"], to(83)
     finally:
@@ -92,7 +95,7 @@ def test_a_central_shadow_council_is_entered_before_needs_human():
 
 
 def test_a_stop_goes_straight_to_needs_human_in_shadow_mode():
-    settings(central={"mode": "shadow"})
+    settings(central=SHADOW)
     try:
         tr.label(84)
         res = tr.factory("run", "demo", FAKE_FAIL="builder")
