@@ -9,7 +9,7 @@ in job.json with `job agents`. Prints the agent set.
 
 With `grades` in the config (RM-074), it also records the builder (and holdout) for intake's GRADE, bounded by risk,
 in version 2 `agents` and a `route` row in jobs/events.jsonl. Without `grades`, version 1 as before.
-Recorded only: run does not read agents.builder or agents.holdout yet (RM-074 slice 7c part 2).
+run runs the builder stage on agents.builder and the holdout stage on agents.holdout (RM-074 slice 7c part 2).
 
 With `separation` shadow or required and a `labs` block (RM-089), it adds a `redteam` reviewer and, under required,
 refuses (exit 1, nothing saved) a code reviewer, red-team reviewer or holdout of the builder's family, or no `labs`

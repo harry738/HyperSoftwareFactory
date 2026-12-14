@@ -1021,9 +1021,31 @@ def council(j):
 # ---- One step per stage -----------------------------------------------------
 
 
+def recorded_model(j, role):
+    """RM-074 slice 7c part 2: (model, why) for the builder or holdout stage of a version 2 job, from the ref route
+    recorded in agents.<role>. (None, None) runs the agent file's model: not a version 2 job, or a null holdout.
+    `why` names the field when the ref cannot run, and the job stops: no fallback to the agent file's model."""
+    agents = j.get("agents")
+    if not (isinstance(agents, dict) and agents.get("version") == 2):
+        return None, None
+    ref = agents.get(role)
+    if role == "holdout" and ref is None:
+        return None, None
+    try:
+        lab, model = proc.parse_model(ref)
+    except ValueError as e:
+        return None, f"agents.{role}: {e}"
+    if lab not in proc.LAB_ADAPTERS:
+        return None, f"agents.{role}: no adapter for lab {lab} in this HSF version"
+    return model, None
+
+
 def build(j):
     d, n = JOBS / j["id"], j["round"]
     message = f"Build round {n}. Port: {port(j, 0)}."
+    builder, why = recorded_model(j, "builder")  # before the holdout, so a job that cannot build spends nothing
+    if why:
+        return stop(j, why)
     # RM-070: the unseen holdout checks are written from spec.md before the first build, so there is no diff to see.
     # ponytail: only docker mode keeps holdouts.sh from the builder; in local mode it is a file on the same machine.
     ready = d / "holdouts" / "ready"
@@ -1032,9 +1054,12 @@ def build(j):
             if (d / "holdouts.sh").is_file():
                 return stop(j, "Holdouts are on, but this job's holdouts.sh has no holdouts/ready completion marker from before its first build.")
             return stop(j, "Holdouts are on, but this job has no holdouts.sh from before its first build.")
+        holdout, why = recorded_model(j, "holdout")
+        if why:
+            return stop(j, why)
         ready.unlink(missing_ok=True)
         try:
-            ok = run_agent(j, "holdout", "Write holdouts.sh from spec.md only.")
+            ok = run_agent(j, "holdout", "Write holdouts.sh from spec.md only.", model=holdout)
         except Halt:
             raise
         except BaseException:
@@ -1065,7 +1090,7 @@ def build(j):
                 if why:
                     message += f" The code review's acceptance verdicts block approval: {why}"
     unready(j)
-    if not run_agent(j, "builder", message, resume=last_session(j, "builder") if n > 1 else None):
+    if not run_agent(j, "builder", message, model=builder, resume=last_session(j, "builder") if n > 1 else None):
         return False
     if load(j["id"])["stage"] == "gate":  # READY at the time limit: already sent to the gate
         return True
@@ -1080,7 +1105,7 @@ def build(j):
         return False
     say(j, f"the gate step refused the build: {why}")  # nothing committed, or a dirty tree: tell the builder once
     return run_agent(j, "builder", f"Build round {n}. The factory refused to send your build to the gate: {why} "
-                     "Fix that, commit, and update build.md.", resume=last_session(j, "builder")) and (
+                     "Fix that, commit, and update build.md.", model=builder, resume=last_session(j, "builder")) and (
         load(j["id"])["stage"] == "gate" or advance(j, "gate"))  # READY at the time limit: already in the gate
 
 
