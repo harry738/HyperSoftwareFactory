@@ -135,7 +135,7 @@ def test_roles():
     refused(central(codex=lab(CODEX, roles=["reviewer-redteams"])), PROJECT_CONFIG, "unknown agent reviewer-redteams")
     assert proc.labs_problem(central(codex=lab(CODEX, roles=["reviewer-redteam"])), PROJECT_CONFIG, PROJECT) is None
     refused(central(codex=lab(CODEX, roles="*")), PROJECT_CONFIG, "only claude may use \"*\"")
-    refused(central(claude=lab(CLAUDE, roles=["builder", "council-seat"])), PROJECT_CONFIG, "unknown agent council-seat")
+    refused(central(claude=lab(CLAUDE, roles=["builder", "no-such-agent"])), PROJECT_CONFIG, "unknown agent no-such-agent")
     for odd in ("../../CLAUDE", "BUILDER", "../agents/builder"):
         refused(central(codex=lab(CODEX, roles=[odd])), PROJECT_CONFIG, f"unknown agent {odd}")
 
@@ -285,7 +285,7 @@ def test_project_lab_entry_shape():
 def test_project_role_the_central_lab_lacks():
     refused(VALID, project(labs={"codex": {"roles": ["holdout", "builder"]}}), "labs.codex.roles: builder is not")
     refused(VALID, project(labs={"codex": {"roles": "*"}}), "labs.codex.roles: \"*\" is more than the central roles")
-    refused(VALID, project(labs={"claude": {"roles": ["council-seat"]}}), "labs.claude.roles: unknown agent")
+    refused(VALID, project(labs={"claude": {"roles": ["no-such-agent"]}}), "labs.claude.roles: unknown agent")
 
 
 def test_project_higher_limit():
