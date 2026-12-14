@@ -228,7 +228,7 @@ Inside `review()`'s parallel pool a `Wait` from one reviewer thread does not dis
 
 **Review (`RM-089`).** `review()` runs reviewers as now, each on its own ref. `route` adds the red-team reviewer when `separation` is `required` (every risk), or when it is `shadow` and the risk is `medium` or `high`. So under `required` a low-risk job always has a red-team reviewer, and check (a) below never meets a job without one. The red-team reviewer gets the same read-only tool profile as the code reviewer and the same `changes.diff`, `spec.md` and `policy.md`; its instructions tell it to hunt spec loopholes, auth and tenant bypasses, boundary inputs and policy regressions, and to cite evidence or write nothing that counts. Its verdict is `APPROVE`, `CHANGES` or `BLOCKED`, counted like any reviewer's, inside the 3-round cap.
 
-**Risk floor and sensitive reviewers keep route's rules.** At `gate -> review`, `job advance` no longer does `agents.reviewers.update(...)`. It adds only reviewer names not already present, never replaces an existing reviewer's ref, and picks each new reviewer's ref with the same function `route` uses (`proc.pick_ref(role, builder_family, central, project)`), which applies lab enablement, project opt-in, capabilities and separation. If no ref satisfies them, the job stops with the reason, as `route` would have refused.
+**Risk floor and sensitive reviewers keep route's rules.** At `gate -> review`, `job advance` no longer does `agents.reviewers.update(...)`. It adds only reviewer names not already present, replaces an existing reviewer's ref only with a model of the same lab at or above it on that lab's ladder (operator decision 2026-12-12; never another lab, and never onto the builder's family when it was not), and picks each new reviewer's ref with the same function `route` uses (`proc.pick_ref(role, builder_family, central, project)`), which applies lab enablement, project opt-in, capabilities and separation. If no ref satisfies them, the job stops with the reason, as `route` would have refused.
 
 **Separation check (`RM-089`)**, in `job advance` from `review` to `approve`:
 - `off`: today's rule.
@@ -282,7 +282,7 @@ It prints per-seat and tally agreement over the last N decided jobs, and the und
 | Claude quota full | Run halts (unchanged `RM-101` behaviour) | Unchanged |
 | Two runs or reviewer threads race for the last slot | `lab_reserve()` checks and reserves under one central lock | No double-counted headroom across projects |
 | No assignment satisfies separation | `route` exits 1; job stopped with the reason | No silent fallback to same-family review |
-| Risk floor adds a reviewer at the gate | Picked with route's rules; an existing ref is never replaced; no valid ref stops the job | Separation is not undone after route |
+| Risk floor adds a reviewer at the gate | Picked with route's rules; an existing ref is only raised within its own lab's ladder (operator decision 2026-12-12), never moved to another lab; no valid ref stops the job | Separation is not undone after route |
 | A review's lab cannot be determined, or any of its rows is builder-family or `unverified` | Separation check refuses | Missing evidence is not independence |
 | Grade missing, invalid or injected | Missing or invalid is `hard`; any grade is bounded by risk | Untrusted text cannot weaken a medium or high-risk build |
 | CLI output is malformed or huge | Unparsed lines are `other`; tail capped; result missing -> `crash` | No parsing of untrusted output as control |
