@@ -120,7 +120,7 @@ def test_job_stamps_events_job_json_and_what_it_posts():
 
 def test_run_policy_and_roadmap_rows_carry_it():
     run, policy, roadmap = ((BIN / n).read_text(encoding="utf-8") for n in ("run", "policy", "roadmap"))
-    assert "HSF = proc.hsf()" in run and run.count('"hsf": HSF') == 2, "usage rows and the run's event rows"
+    assert "HSF = proc.hsf()" in run and run.count('"hsf": HSF') == 3, "stage and council usage rows and the run's event rows"
     assert '"hsf": proc.hsf()}' in policy and '"reason": reason, "hsf": proc.hsf()}' in roadmap
 
 
