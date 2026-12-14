@@ -1046,19 +1046,57 @@ def next_round(job):
     job["reviews"] = {}
 
 
+def raises_ref(have, want, eff, builder):
+    """True when reviewer ref `want` may replace `have` (RM-089): the same lab, at or above it on that lab's ladder
+    (best first), and with a labs block not onto the builder's family or `unverified` unless `have` already was."""
+    (lab, old), (wlab, new) = proc.parse_model(have), proc.parse_model(want)
+    if lab != wlab:  # never across labs, in any separation mode
+        return False
+    ladder = (CONFIG.get("model_ladder") or []) if lab == "claude" else eff.get(lab, {}).get("ladder", [])
+    if lab == "claude" and not {old, new} <= set(ladder):
+        ladder = proc.CLAUDE_ORDER
+    if not ({old, new} <= set(ladder) and ladder.index(new) <= ladder.index(old)):
+        return False
+    if not eff:  # no labs block: today's single lab
+        return True
+    shared = (builder, "unverified")
+    try:
+        return proc.ref_family(want, eff) not in shared or proc.ref_family(have, eff) in shared
+    except KeyError:  # a model the labs block does not list: its family is unknown, so the ref stays
+        return False
+
+
 def route_reviewers(job):
-    """The risk tier comes from the changed paths; intake may have raised it, and cannot lower it."""
+    """The risk tier comes from the changed paths; intake may have raised it, and cannot lower it. Routing's and
+    sensitive_reviewers' reviewers are added (picked with route's rules when there is a labs block), and an existing
+    one is only raised within its own lab's ladder (RM-089). When a new reviewer has no allowed ref the job stops
+    (needs-human) before anything about it changes, and the move is refused."""
     rated = (job.get("intake") or {}).get("risk")
     rated = rated if rated in RISKS else "medium"
-    job["risk"] = max(rated, risk_floor(changed_files(job)), key=RISKS.index)
-    if job["risk"] != rated:
-        job["agents"]["reviewers"].update(CONFIG["routing"][job["risk"]])
-        print(f"{job['id']}: intake rated this {rated}; its changed paths make it {job['risk']}")
+    risk = max(rated, risk_floor(changed_files(job)), key=RISKS.index)
     touched = sensitive_changes(job)
+    labs = "labs" in CENTRAL
+    eff = proc.effective_labs(CENTRAL, CONFIG) if labs else {}
+    builder = proc.ref_family(job["agents"].get("builder"), eff) if labs else None
+    chosen = dict(job["agents"]["reviewers"])
+    for wanted in [CONFIG["routing"][risk]] * (risk != rated) + [CONFIG["sensitive_reviewers"]] * bool(touched):
+        for name, ref in wanted.items():
+            if name not in chosen:
+                try:
+                    chosen[name] = proc.pick_ref(f"reviewer-{name}", builder, CENTRAL, CONFIG,
+                                                 os.environ["FACTORY_PROJECT"], prefer=ref) if labs else ref
+                except ValueError as e:
+                    why = f"No allowed model for the new {name} reviewer (reviewer-{name}): {e}"
+                    cmd_stop(job, why)
+                    raise Refused(why) from None
+            elif raises_ref(chosen[name], ref, eff, builder):
+                chosen[name] = ref
+    job["risk"], job["agents"]["reviewers"] = risk, chosen
+    if risk != rated:
+        print(f"{job['id']}: intake rated this {rated}; its changed paths make it {risk}")
     if touched:  # risk by path, whatever intake rated it
-        job["agents"]["reviewers"].update(CONFIG["sensitive_reviewers"])
         print(f"{job['id']}: sensitive paths changed ({', '.join(touched)}): reviewers "
-              + ", ".join(f"{k} {v}" for k, v in job["agents"]["reviewers"].items()))
+              + ", ".join(f"{k} {v}" for k, v in chosen.items()))
     job["reviews"] = {r: "pending" for r in reviewers(job)}
 
 
@@ -1230,10 +1268,11 @@ def advance(job, stage, disposition=None):
         gated, sha = round_dir(job) / "merge-checks.md", git(job, "rev-parse", head(job)).stdout.strip()
         h = header(gated) if gated.exists() else {}
         require(h.get("GATE") == "PASS" and h.get("COMMIT") == sha, "the merge gate has not passed the branch head")
+        route_reviewers(job)  # before next_round: a job it stops keeps its round (RM-089)
+        reviews = job["reviews"]
         next_round(job)
         shutil.copyfile(gated, round_dir(job) / "checks.md")  # the merge gate passed this commit: the new round's gate
-        job["gate"], job["reviewed_head"] = "PASS", None
-        route_reviewers(job)
+        job["gate"], job["reviewed_head"], job["reviews"] = "PASS", None, reviews
 
     elif old == "approve":
         line = first_line(d / "decision.md")
