@@ -88,7 +88,7 @@ The waits, in seconds, before each retry of a stage that failed for a passing re
 
 ### `model_ladder`
 
-An ordered list of model names, best first. When the CLI reports that a stage's model is unavailable (usage limit, no access, or a CLI too old for it), the stage runs again on the next model down. It never moves to one above, and later stages in the same run skip a model already found unavailable. A rate limit is retried as before and never moves down the ladder. A project config without the key has no fallback. Default: `["fable", "opus", "sonnet", "haiku"]`. Read by `factory/bin/run`.
+An ordered list of model names, best first. When the CLI reports that a stage's model is unavailable (usage limit, no access, or a CLI too old for it), the stage runs again on the next model down. It never moves to one above, and later stages in the same run skip a model already found unavailable. A rate limit is retried as before and never moves down the ladder. A project config without the key has no fallback. Default: `["fable", "opus", "sonnet", "haiku"]`. Read by `factory/bin/run`, and by `factory/bin/job`, which raises an existing claude reviewer's model only up this ladder (or the fixed order `fable`, `opus`, `sonnet`, `haiku` when the ladder does not hold both models).
 
 ### `mcp`
 
@@ -138,7 +138,7 @@ The issue label names the factory uses. An object with the keys `queue` (issues 
 
 ### `routing`
 
-The reviewers for each risk tier. An object from risk tier (`low`, `medium`, `high`) to an object from reviewer role to model. Read by `factory/bin/route` and `factory/bin/job` (when the changed paths raise a job's risk).
+The reviewers for each risk tier. An object from risk tier (`low`, `medium`, `high`) to an object from reviewer role to model. Read by `factory/bin/route` and `factory/bin/job` (when the changed paths raise a job's risk). There a reviewer the job lacks is added, picked with route's rules (`proc.pick_ref`) when a `labs` block is set, and an existing reviewer's model is only raised within its own lab's ladder, never moved to another lab.
 
 ### `surface_reviewers`
 
@@ -154,7 +154,7 @@ Paths whose change makes a job high risk, adds `sensitive_reviewers` and sends t
 
 ### `sensitive_reviewers`
 
-Reviewers added when a job changes a sensitive path. An object from reviewer role to model. Read by `factory/bin/job`.
+Reviewers added when a job changes a sensitive path. An object from reviewer role to model. Read by `factory/bin/job`. A reviewer the job lacks is added, picked with route's rules (`proc.pick_ref`) when a `labs` block is set, and an existing reviewer's model is only raised within its own lab's ladder, never moved to another lab.
 
 ### `risk_paths`
 
