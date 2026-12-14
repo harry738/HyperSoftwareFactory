@@ -335,6 +335,24 @@ def last_session(j, agent, lab="claude"):
     return sessions[-1] if sessions else None
 
 
+def round_session(j, agent, n):
+    """The session of the role's latest finished usage row in round n, or None (RM-089): what the review stamp names."""
+    sessions = [r["session"] for r in usage(j)
+                if r.get("agent") == agent and r.get("round") == n and r.get("ok") and r.get("session")]
+    return sessions[-1] if sessions else None
+
+
+def stamp_review(j, path, r, n, commit):
+    """Rewrite reviewer r's review file with the engine's stamp under the verdict: COMMIT: <commit>, then SESSION: <id>
+    when round n has a finished session for it. Every COMMIT: or SESSION: line right after the verdict goes first, so
+    a rerun replaces the stamp and a reviewer cannot leave its own there. Returns the rest of the file, unstamped."""
+    verdict, _, rest = path.read_text().partition("\n")
+    rest = re.sub(r"\A(?:(?:COMMIT|SESSION):.*\n)+", "", rest)
+    session = round_session(j, f"reviewer-{r}", n)
+    path.write_text(f"{verdict}\nCOMMIT: {commit}\n" + (f"SESSION: {session}\n" if session else "") + rest)
+    return rest
+
+
 def watch(job_id, cmd, cwd, env, stage, stall=None, unruled=None):
     """Run one stage and read its event stream. Kills it when it runs past the stage
     timeout or prints nothing for the stall limit (stall, or the stage's), or, ending as "restart", as soon as
@@ -1183,8 +1201,7 @@ def review(j):
             (rd / "policy-tampered").touch()  # the next review() drops the copy and the round's verdicts
             return stop(j, f"round-{n}/policy.md changed while reviewer-{r} ran; the round's verdicts do not count")
         if path.exists():  # the engine records which commit the verdict is for, as the gate does in checks.md
-            verdict, _, rest = path.read_text().partition("\n")
-            path.write_text(f"{verdict}\nCOMMIT: {commit}\n" + re.sub(r"\ACOMMIT:.*\n", "", rest))
+            rest = stamp_review(j, path, r, n, commit)
             found = acceptance.verdicts(rest)
             if found or r == "code":  # RM-010: the code reviewer answers each AC ID in the spec
                 ids = acceptance.spec_entries((JOBS / j["id"] / "spec.md").read_text())[0]
