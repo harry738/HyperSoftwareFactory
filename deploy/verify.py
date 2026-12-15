@@ -4,7 +4,7 @@
       In the control container: there is no way out except to the control list (the model service and GitHub),
       through egress. Needs no token.
 
-  python /opt/factory/deploy/verify.py job [--allow=<host> ...] [--unreachable=<address>:<port> ...] [path ...]
+  python /opt/factory/deploy/verify.py job [--exempt=<file>] [--allow=<host> ...] [--unreachable=<address>:<port> ...] [path ...]
       In a job container, which factory/bin/run starts this way before a job's first stage: isolation checks 1 to 7
       of docs/specs/2026-11-29-container-isolation-design.md. No GitHub token in the environment or in a readable
       file, no Docker socket, none of the given paths (the factory home, the main clone, the job records, the other
@@ -18,9 +18,14 @@
       real Claude Code run through deploy/proxy.py's authenticating reverse proxy against a local stand-in upstream
       confirms the proxy strips the placeholder token, injects the real Bearer token upstream, runs a shell command
       cleanly without any real token in env or /proc, and blocks hostile project hooks.
+      --exempt names a JSON file of {path: git blob hash}, which factory/bin/run builds from its own clone at the
+      job's base commit: a token match in a file of the checkout (/work) at such a path is not a failure only when the
+      file is a regular file, not under a symlinked folder, and the git blob hash of its bytes equals the listed one.
+      Each such file is reported as a note. A missing or bad manifest exempts nothing; the scan always runs in full.
 """
 
 import asyncio
+import hashlib
 import importlib.util
 import json
 import os
@@ -35,7 +40,7 @@ import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 PROXY = ("egress", 3128)  # control's proxy: deploy/allow/base.txt and control.txt
 JOB_PROXY = ("egress-jobs", 3128)  # the job containers' proxy: base.txt and the projects' files
@@ -129,11 +134,44 @@ TOKEN = re.compile(rb"(gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})"
 ANTHROPIC_TOKEN = re.compile(rb"sk-ant-[A-Za-z0-9_-]{20,}")
 SOCKETS = ("/var/run/docker.sock", "/run/docker.sock")
 READABLE = ("/job", "/out", "/work", "/home", "/tmp", "/run", "/opt", "/etc")
+CHECKOUT = "/work"  # the job's checkout, the only place a file can be exempt
+BLOB_HASH = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+PATTERN_NAMES = {TOKEN.pattern: "GitHub token pattern", ANTHROPIC_TOKEN.pattern: "Anthropic token pattern"}
 
 
-def token_files(limit=20000, pattern=TOKEN, environments=True):
+def exemptions(path):
+    """The --exempt manifest at `path` as {path relative to CHECKOUT: blob hash}. Fails closed: a manifest that is
+    missing or not a JSON object gives {}, and an entry with an absolute key, a .. part or a value that is not a
+    40 or 64 character lowercase hex hash is dropped."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: v for k, v in data.items()
+            if isinstance(k, str) and k and not PurePosixPath(k).is_absolute() and ".." not in PurePosixPath(k).parts
+            and isinstance(v, str) and BLOB_HASH.fullmatch(v)}
+
+
+def identical(path, data, exempt):
+    """True when `path`, read as `data`, is a checkout file listed in `exempt` whose git blob hash equals the listed
+    one, and neither it nor a folder between CHECKOUT and it is a symlink."""
+    try:
+        rel = path.relative_to(CHECKOUT)
+    except ValueError:
+        return False
+    expected = (exempt or {}).get(rel.as_posix())
+    if not expected or any(p.is_symlink() for p in [path, *list(path.parents)[:len(rel.parts) - 1]]):
+        return False
+    algorithm = hashlib.sha1 if len(expected) == 40 else hashlib.sha256
+    return algorithm(b"blob %d\0" % len(data) + data).hexdigest() == expected
+
+
+def token_files(limit=20000, pattern=TOKEN, environments=True, exempt=None):
     """Readable files that match `pattern`, a GitHub token by default, from the places a job container has, and with
-    `environments` other processes' environments. Stops after `limit` files; node_modules and .git are skipped."""
+    `environments` other processes' environments. Stops after `limit` files; node_modules and .git are skipped.
+    A match in a checkout file that `identical` finds in `exempt` is not found: it is noted. Returns (found, read)."""
     found, seen = [], 0
     paths = [Path(p) for p in Path("/proc").glob("[0-9]*/environ")] if environments else []
     for top in READABLE:
@@ -146,7 +184,13 @@ def token_files(limit=20000, pattern=TOKEN, environments=True):
         try:
             if path.is_file() and path.stat().st_size <= 1_000_000:  # /proc environ files report size 0
                 seen += 1
-                if pattern.search(path.read_bytes()):
+                data = path.read_bytes()  # read once: the match and the hash see the same bytes
+                if not pattern.search(data):
+                    continue
+                if identical(path, data, exempt):
+                    note(f"exempt: {path.relative_to(CHECKOUT).as_posix()} matches the "
+                         f"{PATTERN_NAMES.get(pattern.pattern, 'token pattern')}, identical to its blob at the base commit")
+                else:
                     found.append(str(path))
         except OSError:
             continue
@@ -165,12 +209,12 @@ def visible(path):
         return False
 
 
-def job(hidden, allow=(), unreachable=()):
+def job(hidden, allow=(), unreachable=(), exempt=None):
     print("-- 1. no GitHub token")
     check("no GitHub token name in the environment", not [n for n in TOKEN_NAMES if n in os.environ])
     check("no GitHub token value in the environment", not any(TOKEN.search(v.encode()) for v in os.environ.values()))
     check("no gh login file", not visible(Path.home() / ".config" / "gh" / "hosts.yml"))
-    found, seen = token_files()
+    found, seen = token_files(exempt=exempt)
     check(f"no GitHub token in a readable file ({seen} read){': ' + ', '.join(found) if found else ''}", not found)
     print("-- 2. no Docker socket")
     check("no Docker socket file", not any(os.path.exists(s) for s in SOCKETS))
@@ -203,7 +247,7 @@ def job(hidden, allow=(), unreachable=()):
     gateways = [(a, 80) for a in own_gateways(Path("/proc/net/route").read_text())]
     for address, port in DOCKER_HOST + gateways + [parse_address(a) for a in unreachable]:
         check(f"{address}:{port} does not connect", not reaches(address, port))
-    model_login()
+    model_login(exempt=exempt)
 
 
 LOGIN = "CLAUDE_CODE_OAUTH_TOKEN"
@@ -223,7 +267,7 @@ def check_model_proxy(at=MODEL_PROXY):
     return up, statuses
 
 
-def model_login(probe=None, proxy_probe=None):
+def model_login(probe=None, proxy_probe=None, exempt=None):
     """Check 7: zero real model credentials inside the job container, authenticating egress-model enforced,
     root-owned managed settings active, and Claude Code working through proxy.py's authenticating reverse proxy."""
     print("-- 7. the model login")
@@ -248,7 +292,7 @@ def model_login(probe=None, proxy_probe=None):
           isinstance(settings, dict) and settings.get("allowManagedHooksOnly") is True and not settings.get("hooks"))
     session = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
     check(f"no credentials file in the session folder {session}", not (session / ".credentials.json").exists())
-    found, seen = token_files(pattern=ANTHROPIC_TOKEN, environments=True)
+    found, seen = token_files(pattern=ANTHROPIC_TOKEN, environments=True, exempt=exempt)
     check(f"no Anthropic token in a readable file or /proc ({seen} read){': ' + ', '.join(found) if found else ''}", not found)
     up, statuses = (proxy_probe or check_model_proxy)()
     check(f"the authenticating model proxy {MODEL_PROXY[0]} is reachable", up)
@@ -489,13 +533,14 @@ def no_way_out(at, allowed, refused):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["job"]:
         args = sys.argv[2:]
-        options = {"--allow": [], "--unreachable": []}
+        options = {"--allow": [], "--unreachable": [], "--exempt": []}
         for a in (a for a in args if a.startswith("--")):
             name, _, value = a.partition("=")
             if name not in options or not value:
                 sys.exit(f"verify: unknown option {a}; see the usage at the top of this file")
             options[name].append(value)
-        job([a for a in args if not a.startswith("--")], options["--allow"], options["--unreachable"])
+        exempt = exemptions(options["--exempt"][-1]) if options["--exempt"] else None
+        job([a for a in args if not a.startswith("--")], options["--allow"], options["--unreachable"], exempt)
     else:
         control(sys.argv[1:])
     if notes:
