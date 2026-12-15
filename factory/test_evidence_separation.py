@@ -96,6 +96,10 @@ def test_a_session_line_the_reviewer_wrote_under_the_verdict_never_survives():
     run.stamp_review(j, path, "code", 1, SHA)
     assert path.read_text() == f"VERDICT: PASS\nCOMMIT: {SHA}\nbody\n", path.read_text()
     assert run.round_session(j, "reviewer-code", 1) is None
+    for forged in ("VERDICT: PASS\nSESSION: x", "VERDICT: PASS\nCOMMIT: y\nSESSION: x", "VERDICT: PASS\nSESSION: x\nCOMMIT: y"):
+        path.write_text(forged)  # the last line has no newline
+        run.stamp_review(j, path, "code", 1, SHA)
+        assert path.read_text() == f"VERDICT: PASS\nCOMMIT: {SHA}\n", (forged, path.read_text())
 
 
 # ---- proc.separation_result ------------------------------------------------------------------------------------
@@ -152,7 +156,7 @@ STAMPS = {"code": "c1", "redteam": "r1"}
 
 
 def write_evidence(name, separation="shadow", labs=True, holdouts=True, usage=CROSS, stamps=STAMPS, agents=True,
-                   council=False):
+                   council=False, builder="opus"):
     """write_evidence() on a stand-in job in round 2 with code and redteam reviews; the home and the bundle."""
     d = job.JOBS / name
     (d / "round-2").mkdir(parents=True)
@@ -171,7 +175,7 @@ def write_evidence(name, separation="shadow", labs=True, holdouts=True, usage=CR
     j = {"id": name, "issue": 7, "branch": "job", "pr": None, "round": 2, "worktree": str(clone),
          "reviews": {"code": "PASS", "redteam": "PASS"}}
     if agents:
-        j["agents"] = {"version": 2, "builder": "opus", "reviewers": {"code": "altlab:alt-1",
+        j["agents"] = {"version": 2, "builder": builder, "reviewers": {"code": "altlab:alt-1",
                                                                        "redteam": "altlab:alt-1"},
                        "holdout": "altlab:alt-1"}
     saved = (job.CENTRAL, copy.deepcopy(job.CONFIG))
@@ -182,7 +186,8 @@ def write_evidence(name, separation="shadow", labs=True, holdouts=True, usage=CR
         digest, why = job.write_evidence(j)
     finally:
         job.CENTRAL, job.CONFIG = saved
-    assert digest, why
+    if not digest:
+        return None, why
     return HOME, json.loads((d / evidence.BUNDLE).read_text(encoding="utf-8"))
 
 
@@ -270,6 +275,9 @@ def test_old_usage_rows_and_a_job_without_agents_still_write():
     assert entry["builder"] == {"ref": None, "family": "anthropic"} and entry["result"] == "refuse", entry
     assert by_reviewer(b)["code"]["family"] is None
     assert evidence.verify(home, b) is None
+    # A builder ref whose lab the labs block no longer has: no bundle, and write_evidence() does not raise.
+    home, why = write_evidence("lost-lab", builder="gonelab:x")
+    assert home is None and "gonelab" in why, why
 
 
 def test_no_council_entry_even_with_a_council_folder():

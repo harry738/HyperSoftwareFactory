@@ -778,7 +778,7 @@ def write_evidence(job):
             *policy_entries([i for i in ids if i]),
         ]
         return evidence.write(os.environ["FACTORY_HOME"], d, entries), sha
-    except (Refused, OSError, ValueError) as e:
+    except (Refused, OSError, ValueError, KeyError) as e:  # KeyError: a builder ref whose lab the labs block dropped
         print(f"{job['id']}: could not write the evidence bundle: {e}", file=sys.stderr)
         return None, str(e)
 
