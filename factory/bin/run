@@ -101,6 +101,7 @@ project's budget. Whatever happens, the job then goes on to needs-human.
 """
 
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -353,11 +354,12 @@ def stamp_review(j, path, r, n, commit):
     return rest
 
 
-def watch(job_id, cmd, cwd, env, stage, stall=None, unruled=None):
+def watch(job_id, cmd, cwd, env, stage, stall=None, unruled=None, lines=None):
     """Run one stage and read its event stream. Kills it when it runs past the stage
     timeout or prints nothing for the stall limit (stall, or the stage's), or, ending as "restart", as soon as
-    its init event offers a tool that unruled(offered) returns, before any model turn. Returns (how it ended,
-    its final result event, its last lines of output, whether an assistant event was seen)."""
+    its init event offers a tool that unruled(offered) returns, before any model turn. Appends every output line to
+    `lines` when given. Returns (how it ended, its final result event, its last lines of output, whether an
+    assistant event was seen)."""
     stall = stall or STALL
     p = proc.run_command("agent", job_id, cmd, cwd, env, stage=stage, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                          encoding="utf-8", errors="replace", start_new_session=not proc.WINDOWS)
@@ -368,6 +370,8 @@ def watch(job_id, cmd, cwd, env, stage, stall=None, unruled=None):
         for line in p.stdout:
             last[0] = time.monotonic()
             tail[:] = [*tail[-9:], line.strip()]
+            if lines is not None:
+                lines.append(line.strip())
             event = harness.parse_event(line)
             if event["kind"] == "result":
                 result.update(event["event"])
@@ -1328,22 +1332,52 @@ def step(j):
     return say(j, f"nothing to do in stage {stage}")
 
 
+def exempt_files(j):
+    """docker mode: the files verify.py may exempt from its token scans, as (proc.exempt_manifest's {path: blob}, None),
+    from the job's base commit, `git merge-base origin/<base> <job branch>` in the engine's own clone, never from the
+    job's checkout. Fails closed: when the base, git or verify.py's patterns cannot be had, ({}, the reason)."""
+    try:
+        spec = importlib.util.spec_from_file_location("verify", VERIFY)
+        verify = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(verify)
+        patterns = [verify.TOKEN, verify.ANTHROPIC_TOKEN]
+    except Exception as e:  # anything verify.py raises while loading means no exemptions, never a skipped check
+        return {}, f"deploy/verify.py could not be loaded: {type(e).__name__}"
+    base = subprocess.run(["git", "merge-base", f"origin/{CONFIG['base_branch']}", f"refs/heads/{j['branch']}"],
+                          cwd=REPO, capture_output=True, text=True)
+    if base.returncode != 0 or not base.stdout.strip():
+        return {}, "the job's base commit was not found"
+    try:
+        return proc.exempt_manifest(REPO, base.stdout.strip(), patterns), None
+    except (OSError, ValueError, IndexError, subprocess.CalledProcessError) as e:
+        return {}, f"git could not list the base commit's files: {type(e).__name__}"
+
+
 def isolated(j):
     """docker mode: run deploy/verify.py's job checks in a job container with the builder's mounts. A failing
     check ends the run here, before the job's next stage. What the checks report without checking (lines that
     start "note", such as whether the model login can be read from the Claude Code process) is printed and kept in
-    the job folder's isolation.md, an engine record."""
-    proc.stage_folders(JOBS / j["id"], "builder", LAYOUT["checks"])
+    the job folder's isolation.md, an engine record. Files the project committed with a token-like string in them
+    are exempt from the token scan when unchanged since the job's base commit: see exempt_files (RM-087). On a
+    failure it prints every FAIL line of the output as well as the last lines."""
+    inputs, _ = proc.stage_folders(JOBS / j["id"], "builder", LAYOUT["checks"])
+    exempt, reason = exempt_files(j)
+    if reason:
+        print(f"isolation: no files exempted ({reason})", flush=True)
+    # The inputs folder is mounted read-only at /job and remade for every stage, so the job cannot change it.
+    (inputs / "isolation-exempt.json").write_text(json.dumps(exempt), encoding="utf-8")
     hidden = [os.environ["FACTORY_HOME"], REPO.as_posix(), JOBS.as_posix(), LAYOUT["worktrees"].as_posix()]
     env = {k: v for k, v in os.environ.items() if k not in TOKENS}
     # Check 7 runs Claude Code and prints nothing for up to its own two-minute limit, so a short stage stall limit
     # must not kill the check that guards every stage.
-    how, _, tail, _ = watch(j["id"], ["python", VERIFY, "job", *hidden], REPO, env, "builder", stall=max(STALL, 300))
+    lines = []
+    how, _, tail, _ = watch(j["id"], ["python", VERIFY, "job", "--exempt=/job/isolation-exempt.json", *hidden], REPO,
+                            env, "builder", stall=max(STALL, 300), lines=lines)
     if how != "ok":
-        print("\n".join(tail), flush=True)
+        print("\n".join([line for line in lines if line.startswith("FAIL") and line not in tail] + tail), flush=True)
         sys.exit(f"isolation: a check failed in {j['id']}'s job container ({how}), so this run stops before any stage")
     print(f"isolation: {j['id']}'s job container passed its checks", flush=True)
-    notes = [line[6:] for line in tail if line.startswith("note  ")]  # verify.py prints them last
+    notes = [line[6:] for line in lines if line.startswith("note  ")]
     for text in notes:
         print(f"isolation: note: {text}", flush=True)
     with (JOBS / j["id"] / "isolation.md").open("a", encoding="utf-8") as f:

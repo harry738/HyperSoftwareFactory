@@ -22,6 +22,7 @@
   run_command(role, ...)  start an agent stage, checks.sh or setup.sh for a job; the one place they start
   communicate(p)          wait for a run_command process; on any error while waiting, stop it and its children
   stage_folders(...)      docker mode: a stage run's fresh inputs and empty output folder, from the job folder
+  exempt_manifest(...)    docker mode: the files of a commit in the engine's clone that match a token pattern, as {path: blob}
   script_run(...)         docker mode: a checks.sh or setup.sh run's folders, and the command its container runs
   git_run(...)            docker mode: a bundle, sync or head run's fresh input and output folders
   git_command(...)        docker mode: the fixed command a bundle, sync or head run's container runs in the job's clone
@@ -1408,6 +1409,34 @@ def stage_folders(job_folder, role, checks=None, lab="claude"):
             shutil.copyfile(checks, run / "checks" / "checks.sh")
         private_cache(work, job_id)
     return run / "in", run / "out"
+
+
+def exempt_manifest(repo, commit, patterns):
+    """docker mode: {path: blob hash} for the regular files (mode 100644 or 100755) of `commit` in `repo`, the
+    engine's own clone, that are at most 1,000,000 bytes and match one of `patterns` (bytes regexes), the files
+    verify.py may exempt from its token scan (RM-087). Paths are POSIX and relative to the repo root. Runs git only
+    in `repo`; raises subprocess.CalledProcessError when git fails. Holds no file content, only names and hashes."""
+    listing = subprocess.run(["git", "ls-tree", "-r", "-z", "-l", commit], cwd=repo, capture_output=True, check=True)
+    candidates = []
+    for entry in listing.stdout.split(b"\0"):
+        meta, _, path = entry.partition(b"\t")
+        fields = meta.split()
+        if (len(fields) == 4 and fields[0] in (b"100644", b"100755") and fields[1] == b"blob"
+                and int(fields[3]) <= 1_000_000):
+            candidates.append((os.fsdecode(path), fields[2]))
+    if not candidates:
+        return {}
+    batch = subprocess.run(["git", "cat-file", "--batch"], cwd=repo, capture_output=True, check=True,
+                           input=b"".join(blob + b"\n" for _, blob in candidates)).stdout
+    found, at = {}, 0
+    for path, blob in candidates:  # each object comes back as "<blob> blob <size>\n<content>\n", in order
+        end = batch.index(b"\n", at)
+        size = int(batch[at:end].split()[2])
+        data = batch[end + 1:end + 1 + size]
+        at = end + 2 + size
+        if any(p.search(data) for p in patterns):
+            found[path] = blob.decode()
+    return found
 
 
 def script_run(role, job_id, script, values=None):
