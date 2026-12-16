@@ -1426,16 +1426,20 @@ def exempt_manifest(repo, commit, patterns):
             candidates.append((os.fsdecode(path), fields[2]))
     if not candidates:
         return {}
-    batch = subprocess.run(["git", "cat-file", "--batch"], cwd=repo, capture_output=True, check=True,
-                           input=b"".join(blob + b"\n" for _, blob in candidates)).stdout
-    found, at = {}, 0
-    for path, blob in candidates:  # each object comes back as "<blob> blob <size>\n<content>\n", in order
-        end = batch.index(b"\n", at)
-        size = int(batch[at:end].split()[2])
-        data = batch[end + 1:end + 1 + size]
-        at = end + 2 + size
-        if any(p.search(data) for p in patterns):
-            found[path] = blob.decode()
+    found = {}
+    with subprocess.Popen(["git", "cat-file", "--batch"], cwd=repo, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as batch:
+        for path, blob in candidates:  # one at a time, so one blob is held: "<blob> blob <size>\n<content>\n"
+            batch.stdin.write(blob + b"\n")
+            batch.stdin.flush()  # git flushes each object without --buffer, so this cannot deadlock
+            size = int(batch.stdout.readline().split()[2])
+            data = batch.stdout.read(size)
+            batch.stdout.read(1)
+            if any(p.search(data) for p in patterns):
+                found[path] = blob.decode()
+        batch.stdin.close()
+    if batch.returncode:
+        raise subprocess.CalledProcessError(batch.returncode, batch.args)
     return found
 
 

@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -91,6 +92,25 @@ def test_the_manifest_lists_only_matching_regular_files_up_to_the_size_limit():
         assert False, "an unknown commit is an error, for run to report"
     except subprocess.CalledProcessError:
         pass
+
+
+def test_the_manifest_holds_one_blob_at_a_time():
+    verify = load_verify()
+    repo = TMP / "many"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    for i in range(8):  # eight 900 KB files under the size limit; only the last holds a key
+        (repo / f"f{i}.txt").write_bytes(b"y" * 900_000 + (GITHUB_KEY.encode() if i == 7 else b""))
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "many")
+    tracemalloc.start()
+    try:
+        manifest = proc.exempt_manifest(repo, "HEAD", [verify.TOKEN])
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert list(manifest) == ["f7.txt"], manifest
+    assert peak < 3_000_000, f"held {peak} bytes; the batch is read whole, not one blob at a time"
 
 
 def cases(name, key, pattern_of, label):
