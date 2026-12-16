@@ -7,6 +7,7 @@ Run from anywhere: python factory/test_council.py
 """
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -404,22 +405,23 @@ def council_fixture(jobs):
         rows.append({"at": started, "job": job, "type": "council", "event": "skip" if skipped else "start",
                      "round": rnd})
 
-    def feedback(job, k, who):
-        (jobs / job / f"feedback-{k}.md").write_text(f"# Feedback {k}\n\nFrom {who} after the job stopped for a "
-                                                     "person.\n\nfix it\n")
+    def feedback(job, k, who, at):  # written the second its needs-human -> build row is logged
+        f = jobs / job / f"feedback-{k}.md"
+        f.write_text(f"# Feedback {k}\n\nFrom {who} after the job stopped for a person.\n\nfix it\n")
+        os.utime(f, (council._at(at).timestamp(),) * 2)
 
     # merged on GitHub, the next sync records it; CI feedback in between is not a person's
     row("2026-03-01T00:00:00Z", "a-merge", None, "intake", 1)
     record("a-merge", 1, "2026-03-01T01:00:00Z", ["MERGE", "MERGE", "REWRITE"])
     row("2026-03-01T01:05:00Z", "a-merge", "council", "needs-human", 1)
     (jobs / "a-merge").mkdir(exist_ok=True)
-    feedback("a-merge", 1, "CI on the pull request")
+    feedback("a-merge", 1, "CI on the pull request", "2026-03-01T02:00:00Z")
     row("2026-03-01T02:00:00Z", "a-merge", "needs-human", "build", 2)
     row("2026-03-01T03:00:00Z", "a-merge", "approve", "merged", 2)
     # a person's feedback, then a merge: REWRITE
     row("2026-03-02T00:00:00Z", "b-rewrite", None, "intake", 1)
     record("b-rewrite", 1, "2026-03-02T01:00:00Z", ["REWRITE", "MERGE", "INVALID"])
-    feedback("b-rewrite", 1, "@operator")
+    feedback("b-rewrite", 1, "@operator", "2026-03-02T02:00:00Z")
     row("2026-03-02T02:00:00Z", "b-rewrite", "needs-human", "build", 2)
     row("2026-03-02T03:00:00Z", "b-rewrite", "approve", "merged", 2)
     # `job reject`: ESCALATE
@@ -435,14 +437,14 @@ def council_fixture(jobs):
     # entered council twice: a review on the pull request (REWRITE), then a merge (MERGE)
     row("2026-03-06T00:00:00Z", "f-twice", None, "intake", 1)
     record("f-twice", 1, "2026-03-06T01:00:00Z", ["MERGE", "MERGE", "MERGE"])
-    feedback("f-twice", 1, "a review on the pull request")
+    feedback("f-twice", 1, "a review on the pull request", "2026-03-06T02:00:00Z")
     row("2026-03-06T02:00:00Z", "f-twice", "needs-human", "build", 2)
     record("f-twice", 2, "2026-03-06T05:00:00Z", ["MERGE", "REWRITE", "MERGE"])
     row("2026-03-06T06:00:00Z", "f-twice", "approve", "merged", 2)
     # the PR policy's feedback is not a person's; a `job stop` job has no council and never appears
     row("2026-03-07T00:00:00Z", "g-policy", None, "intake", 1)
     record("g-policy", 1, "2026-03-07T01:00:00Z", ["REWRITE", "REWRITE", "REWRITE"])
-    feedback("g-policy", 1, "the PR policy")
+    feedback("g-policy", 1, "the PR policy", "2026-03-07T02:00:00Z")
     row("2026-03-07T02:00:00Z", "g-policy", "needs-human", "build", 2)
     row("2026-03-07T03:00:00Z", "h-stopped", "build", "needs-human", 1, why="time limit")
     (jobs / "events.jsonl").write_text("".join(json.dumps(r) + "\n" for r in sorted(rows, key=lambda r: r["at"])))
@@ -492,6 +494,49 @@ def test_the_clock_decides_undecided():
         council_fixture(jobs)
         early = council.report(jobs, decision_days=30, now=NOW)
     assert outcomes(early)[("d-idle", 1)] == "MERGE", outcomes(early)  # the merge 16 days on is now within the window
+
+
+def merge_main_fixture(jobs):
+    """`job merge-main` on review -> build also writes feedback-<k>.md, so the k-th needs-human -> build row is not
+    feedback-<k>.md. Each file's mtime is the second its row was logged, as job writes them."""
+    rows = []
+
+    def row(at, job, old, new, rnd, who=None, k=None):
+        rows.append({"at": at, "job": job, "from": old, "to": new, "round": rnd})
+        if who:
+            (jobs / job).mkdir(exist_ok=True)
+            f = jobs / job / f"feedback-{k}.md"
+            f.write_text(f"# Feedback {k}\n\nFrom {who}.\n\nfix it\n")
+            t = council._at(at).timestamp()
+            os.utime(f, (t, t))
+
+    def record(job, rnd, started, position):
+        d = jobs / job / "council" / f"round-{rnd}"
+        d.mkdir(parents=True)
+        (d / "record.json").write_text(json.dumps({"job": job, "round": rnd, "started": started, "tally": {
+            "position": position}, "seats": {"risk": {"r2": {"position": position}}}}))
+
+    # merge-main on review, then @op's feedback: REWRITE, not MERGE
+    row("2026-03-01T00:00:00Z", "m-op", "review", "build", 2, "the factory: the pull request conflicts", 1)
+    record("m-op", 2, "2026-03-01T01:00:00Z", "REWRITE")
+    row("2026-03-01T02:00:00Z", "m-op", "needs-human", "build", 3, "@operator after the job stopped", 2)
+    row("2026-03-01T03:00:00Z", "m-op", "approve", "merged", 3)
+    # merge-main on review, @op's feedback, a second council, then CI: the second council is a MERGE, not a REWRITE
+    row("2026-03-02T00:00:00Z", "m-ci", "review", "build", 2, "the factory: the pull request conflicts", 1)
+    record("m-ci", 2, "2026-03-02T01:00:00Z", "REWRITE")
+    row("2026-03-02T02:00:00Z", "m-ci", "needs-human", "build", 3, "@operator after the job stopped", 2)
+    record("m-ci", 3, "2026-03-02T03:00:00Z", "MERGE")
+    row("2026-03-02T04:00:00Z", "m-ci", "needs-human", "build", 4, "CI on the pull request", 3)
+    row("2026-03-02T05:00:00Z", "m-ci", "approve", "merged", 4)
+    (jobs / "events.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+def test_merge_main_feedback_does_not_shift_a_persons_feedback():
+    with tempfile.TemporaryDirectory() as tmp:
+        jobs = Path(tmp)
+        merge_main_fixture(jobs)
+        rep = council.report(jobs, decision_days=14, now=NOW)
+    assert outcomes(rep) == {("m-op", 2): "REWRITE", ("m-ci", 2): "REWRITE", ("m-ci", 3): "MERGE"}, outcomes(rep)
 
 
 def test_the_command_reads_only_and_refuses_an_unknown_project():

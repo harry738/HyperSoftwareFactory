@@ -7,8 +7,8 @@ operator then did. Report only, like `factory grade`: it reads a project's jobs 
   text(report) -> str                               the plain-text form `factory council-report` prints
 
 A council's outcome is the first decisive event for its job after the council started, within decision_days:
-MERGE (a `to: merged` row), REWRITE (a person's feedback: a needs-human -> build row whose feedback-<k>.md says
-`From @<login>` or `From a review on the pull request`), ESCALATE (a `to: rejected` row). Feedback from CI or the PR
+MERGE (a `to: merged` row), REWRITE (a person's feedback: a needs-human -> build row whose feedback-<k>.md, the newest
+written by the row's time, says `From @<login>` or `From a review on the pull request`), ESCALATE (a `to: rejected` row). Feedback from CI or the PR
 policy is not a person's and is passed over. With none, the council is undecided; a skipped council is listed only.
 """
 
@@ -51,6 +51,22 @@ def _person(jobs, job, k):
     return next((ln for ln in lines if ln.strip() and not ln.startswith("#")), "").startswith(PEOPLE)
 
 
+def _sent(jobs, job, at, after):
+    """The k of the feedback-<k>.md a needs-human -> build row at `at` sent: the newest one written by then, past
+    `after` (the last one paired). Counting rows drifts: `job merge-main` writes feedback-<k>.md on review -> build
+    too. `job` writes the file just before it logs the row, whose `at` is cut to the second, hence the + 1.
+    ponytail: a jobs folder copied without its mtimes pairs nothing, so those councils read undecided."""
+    best, cut = None, at.timestamp() + 1
+    for f in (jobs / job).glob("feedback-*.md"):
+        try:
+            n, t = int(f.stem[9:]), f.stat().st_mtime
+        except (ValueError, OSError):
+            continue
+        if n > after and t < cut and (best is None or n > best):
+            best = n
+    return best
+
+
 def _decisions(jobs):
     """Per job, its decisive stage changes in order: (time, MERGE | REWRITE | ESCALATE)."""
     out, rounds, k = {}, {}, {}
@@ -69,9 +85,13 @@ def _decisions(jobs):
         elif r.get("to") == "rejected":
             kind = "ESCALATE"
         elif r.get("from") == "needs-human" and r.get("to") == "build" and (prev is None or (r.get("round") or 0) > prev):
-            # ponytail: feedback starts a new round and `job retry` does not, so the k-th such row is feedback-<k>.md
-            k[job] = k.get(job, 0) + 1
-            kind = "REWRITE" if _person(jobs, job, k[job]) else None
+            # feedback starts a new round and `job retry` does not; the row's file is found by time, not by count
+            sent = _sent(jobs, job, at, k.get(job, 0))
+            if sent is None:
+                kind = "undecided"  # whose feedback it was is unknown: never guess an outcome
+            else:
+                k[job] = sent
+                kind = "REWRITE" if _person(jobs, job, sent) else None
         else:
             kind = None
         if kind:
