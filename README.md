@@ -94,6 +94,8 @@ A failed gate or a `CHANGES` verdict sends the job back to the builder with the 
 
 ## 06 / Architecture
 
+New here? Start with the one-page [architecture overview](docs/architecture-overview.md).
+
 Diagrams show what the code does today. Anything off by default is labelled opt-in.
 
 ### System context
