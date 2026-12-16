@@ -2093,10 +2093,12 @@ def cmd_watch():
     Red opens a revert PR labelled human-merge, which the factory never merges, and logs a `post-merge-red` row in
     events.jsonl. With config.json deploy.health_url, green CI then runs factory/bin/health.py once on that URL, and
     an unhealthy deploy, or a probe with no answer within HEALTH_TIMEOUT, is red too. Only a merge commit that is still
-    the base's newest commit is probed: a deploy failure is never blamed on an older merge."""
-    url, tip = (CONFIG.get("deploy") or {}).get("health_url"), None
-    if url:
-        tip = run(["git", "ls-remote", "origin", f"refs/heads/{BASE}"], check=False).stdout.split()[:1]
+    the base's newest commit is probed, read just before the probe and again after an unhealthy result: a deploy
+    failure is never blamed on an older merge."""
+    url = (CONFIG.get("deploy") or {}).get("health_url")
+
+    def tip():
+        return run(["git", "ls-remote", "origin", f"refs/heads/{BASE}"], check=False).stdout.split()[:1]
     for listed in all_jobs():
         if listed.get("watch") != "pending":
             continue
@@ -2113,9 +2115,10 @@ def cmd_watch():
             red = sorted({name for name, _, outcome in checks if outcome in RED})
             if not red and any(status != "completed" or outcome not in PASSED for _, status, outcome in checks):
                 continue  # unfinished, or cancelled or never run (unproven): a rerun can still decide it
-            if not red and url and not tip:
+            newest = tip() if not red and url else None
+            if not red and url and not newest:
                 continue  # the base's tip is unreadable: a later run decides
-            if not red and url and tip == [sha]:  # an older merge: green on CI alone, now and on later runs
+            if not red and url and newest == [sha]:  # an older merge: green on CI alone, now and on later runs
                 # ponytail: assumes base CI green means the deploy is done; the probe retries for its bounded window
                 try:  # under watch.lock: a server that drips bytes must not hold the loop
                     res = subprocess.run([*HEALTH, url], cwd=REPO, capture_output=True, text=True,
@@ -2124,7 +2127,10 @@ def cmd_watch():
                     reason = None if not res.returncode else isinstance(got, dict) and got.get("reason") or "no result"
                 except subprocess.TimeoutExpired:  # fail closed
                     reason = f"no result within {HEALTH_TIMEOUT:g}s"
-                if reason:
+                newest = tip() if reason else newest  # a merge that landed during the probe may own the failure
+                if not newest:
+                    continue  # unreadable: a later run probes again
+                if reason and newest == [sha]:
                     red = ["deploy health: " + reason]
             j["watch"] = "red" if red else "green"
             if red:

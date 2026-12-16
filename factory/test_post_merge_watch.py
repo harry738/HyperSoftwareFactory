@@ -43,6 +43,10 @@ s.setdefault("probes", []).append(sys.argv[1:])
 state.write_text(json.dumps(s))
 if s.get("hang"):  # a server that drips bytes: the probe never returns on its own
     time.sleep(60)
+if s.get("land"):  # a newer merge lands on the base while the probe runs (cwd is the factory's checkout)
+    import subprocess
+    git = lambda *a: subprocess.run(["git", *a], capture_output=True, text=True, check=True).stdout.strip()
+    git("push", "-q", "origin", git("commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "newer") + ":refs/heads/main")
 print(json.dumps({"healthy": s["healthy"], "checks": [], "reason": "ok" if s["healthy"] else "status 503, expected 200"}))
 sys.exit(0 if s["healthy"] else 1)
 '''
@@ -181,6 +185,18 @@ def test_only_the_newest_merge_on_the_base_is_probed():
         out, s, j = watch(tmp, GREEN)
         assert "probes" not in s and "created" not in s and j["watch"] == "green", (out, s.get("probes"))
         assert not events.exists(), "an unhealthy deploy is not blamed on an older merge"
+
+
+def test_a_merge_that_lands_during_the_probe_takes_the_blame_off_this_one():
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        sha, origin, events = setup(tmp, {"health_url": URL})
+        state = json.loads((tmp / "state.json").read_text())
+        (tmp / "state.json").write_text(json.dumps({**state, "land": True}))
+        out, s, j = watch(tmp, GREEN)
+        assert s["probes"] == [[URL]] and git(origin, "rev-parse", "main") != sha, "the tip moved during the probe"
+        assert "created" not in s and j["watch"] == "green", (out, j)
+        assert not events.exists(), "the unhealthy deploy may be the newer merge's: no revert of this one"
 
 
 def test_the_deploy_block_is_validated():
