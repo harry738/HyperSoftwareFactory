@@ -82,6 +82,29 @@ def test_an_empty_project_reports_dashes():
         res.stdout + res.stderr
 
 
+def test_grading_section_counts_graded_merges_by_verdict_and_risk():  # RM-063, slice 2
+    res = factory("kaizen", "demo")  # demo has no grading.jsonl yet
+    assert "Post-merge grading (14 days on)\n  no grades yet" in res.stdout, res.stdout
+    assert json.loads(factory("kaizen", "demo", "--json").stdout)["grading"] is None
+    grades = [(1, "clean", "APPROVE with notes", "low"), (2, "reverted", "APPROVE", "high"),
+              (3, "hot-fixed", "APPROVE", "low"), (2, "clean", "APPROVE", "low"),  # PR 2 again: the first row counts
+              (4, "clean", None, None), (5, "pending", "APPROVE", "low"), (6, "clean", "\x1b[31m", "x\ny")]
+    rows = [{"pr": pr, "job": f"j{pr}", "grade": g, "decision": d, "risk": r} for pr, g, d, r in grades]
+    (JOBS / "grading.jsonl").write_text("\n".join(map(json.dumps, rows)) + "\nnot json\n")
+    try:
+        rep = json.loads(factory("kaizen", "demo", "--json").stdout)["grading"]
+        assert rep == {"graded": 5, "reverted": 1, "hot_fixed": 1,
+                       "by_verdict": {"APPROVE": [3, 1, 1], "unknown": [2, 0, 0]},
+                       "by_risk": {"high": [1, 1, 0], "low": [2, 0, 1], "unknown": [2, 0, 0]}}, rep
+        out = factory("kaizen", "demo").stdout
+        assert "  graded merges           5\n  reverted                1\n  hot-fixed               1" in out, out
+        assert "  verdict APPROVE         3 graded, 1 reverted, 1 hot-fixed" in out, out
+        assert "  risk unknown            2 graded, 0 reverted, 0 hot-fixed" in out, out
+        assert "\x1b" not in out and out.index("Post-merge grading") < out.index("Ratchet gaps"), out
+    finally:
+        (JOBS / "grading.jsonl").unlink()
+
+
 def setup_daily_project():
     (HOME / "projects" / "daily-demo").mkdir(parents=True)
     (HOME / "projects" / "daily-demo" / "config.json").write_text(json.dumps({"repo": "your-org/project-beta"}))

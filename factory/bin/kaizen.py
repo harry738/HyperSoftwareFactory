@@ -3,6 +3,7 @@ jobs/events.jsonl, jobs/*/usage.jsonl, and jobs/flakes.jsonl.
 
   report(jobs, days, now) -> dict            weekly window; reads only; unparseable rows are skipped, never fatal
   text(report) -> str                        the plain-text form `factory kaizen` prints
+  grading(jobs) -> dict | None               graded / reverted / hot-fixed merges by verdict and risk (RM-063)
   parse_day(text) -> date | None             strict YYYY-MM-DD UTC date parser (fail-closed)
   daily_report(jobs, day, now) -> dict       one UTC day plus Worked / Didn't work / Lesson candidates (7d window)
   daily_text(report) -> str                  the plain-text form `factory kaizen --day` prints
@@ -128,7 +129,50 @@ def report(jobs, days=7, now=None):
     since = now - timedelta(days=days)
     moves, first = _load_moves(jobs)
     metrics, _ = _window_metrics(moves, first, _load_usage(jobs), since)
-    return {"days": days, "since": since.strftime("%Y-%m-%dT%H:%M:%SZ"), **metrics, "ratchet_gaps": ratchet_gaps(jobs)}
+    return {"days": days, "since": since.strftime("%Y-%m-%dT%H:%M:%SZ"), **metrics, "grading": grading(jobs),
+            "ratchet_gaps": ratchet_gaps(jobs)}
+
+
+VERDICT_RE = re.compile(r"[A-Z][A-Z_-]{0,14}")  # fits the 24-column label
+RISK_RE = re.compile(r"[a-z0-9-]{1,18}")
+
+
+def grading(jobs):
+    """Counts from jobs/grading.jsonl (RM-063, slice 2), or None when nothing is graded yet. Report only.
+
+    All rows, no date window: a grade lands 14 days after its merge. One row per PR (the first); rows without
+    an int pr or a known grade are skipped. by_verdict / by_risk map a value to [graded, reverted, hot-fixed].
+    """
+    path = jobs / "grading.jsonl"
+    if not path.exists():
+        return None
+    seen, out = set(), {"graded": 0, "reverted": 0, "hot_fixed": 0, "by_verdict": {}, "by_risk": {}}
+    for row in _jsonl(path):
+        pr, grade = row.get("pr"), row.get("grade")
+        if _int(pr) is None or pr in seen or grade not in ("clean", *INCIDENT_GRADES):
+            continue
+        seen.add(pr)
+        word = (row.get("decision") or "").split(" ", 1)[0] if isinstance(row.get("decision"), str) else ""
+        risk = row.get("risk") if isinstance(row.get("risk"), str) else ""
+        hit = [1, grade == "reverted", grade == "hot-fixed"]
+        for key, value in (("by_verdict", word if VERDICT_RE.fullmatch(word) else "unknown"),
+                           ("by_risk", risk if RISK_RE.fullmatch(risk) else "unknown")):
+            out[key][value] = [a + b for a, b in zip(out[key].get(value, [0, 0, 0]), hit)]
+        out["graded"], out["reverted"], out["hot_fixed"] = (
+            out["graded"] + 1, out["reverted"] + hit[1], out["hot_fixed"] + hit[2])
+    out["by_verdict"], out["by_risk"] = dict(sorted(out["by_verdict"].items())), dict(sorted(out["by_risk"].items()))
+    return out
+
+
+def _grading_lines(g):
+    head = ["", "Post-merge grading (14 days on)"]
+    if g is None:
+        return [*head, "  no grades yet  (factory grade <project> writes them)"]
+    return [*head, f"  graded merges           {g['graded']}", f"  reverted                {g['reverted']}",
+            f"  hot-fixed               {g['hot_fixed']}",
+            *(f"  {kind} {value:<{23 - len(kind)}}{n} graded, {rev} reverted, {hot} hot-fixed"
+              for kind, key in (("verdict", "by_verdict"), ("risk", "by_risk"))
+              for value, (n, rev, hot) in g[key].items())]
 
 
 def _metric_lines(metrics):
@@ -148,7 +192,7 @@ def _metric_lines(metrics):
 
 def text(rep):
     return "\n".join([f"Kaizen, last {rep['days']} days (since {rep['since']})", *_metric_lines(rep),
-                      *_gap_lines(rep["ratchet_gaps"])])
+                      *_grading_lines(rep["grading"]), *_gap_lines(rep["ratchet_gaps"])])
 
 
 def _flake_day(row):
