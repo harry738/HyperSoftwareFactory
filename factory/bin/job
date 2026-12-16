@@ -367,7 +367,12 @@ def evidence_stop(job):
             bad = [k for k, v in found.items() if len(v) != 1]
             commit, gate = (None, None) if bad else (found["commit"][0], found["gate"][0])
             reviewed = reviewed_commit(job)
+            # #514: a builder whose lab the labs block dropped has family null; its separation is unknown (fail closed)
+            lost = [e for e in bundle["entries"] if e.get("kind") == "separation"
+                    and (e.get("builder") or {}).get("family") is None]
             problem = (f"it needs one {bad[0]} entry" if bad
+                       else f"its separation builder {lost[0]['builder'].get('ref')} has no family (its lab is gone)"
+                       if lost
                        else "no reviewed head is recorded" if not reviewed
                        else f"it is for commit {commit.get('commit')}, not the reviewed head {reviewed}"
                        if commit.get("commit") != reviewed

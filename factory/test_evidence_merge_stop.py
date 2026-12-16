@@ -143,6 +143,19 @@ def test_review_to_approve_writes_the_bundle_before_always_stop():
         assert j["round"] == 2 and j["always_stop"] == [] and mod.evidence_stop(j) == [], j
 
 
+def test_a_builder_lab_removed_during_review_still_stops_the_merge():  # #514: a null builder family fails closed
+    with tempfile.TemporaryDirectory(prefix="factory-rm012-") as td:
+        mod = load_job(Path(td))
+        j = make_job(mod, Path(td))
+        j["agents"]["builder"] = "gonelab:x"  # its lab left the labs block during review
+        claude = {"family": "anthropic", "models": {"opus": "anthropic"}, "roles": "*"}
+        mod.CENTRAL = {**mod.CENTRAL, "separation": "shadow", "labs": {"claude": claude}}
+        bundle(mod, j, result=None)
+        j = drive_review_to_approve(mod, j, SHA)
+        assert "builder" in one_reason(mod.evidence_stop(j)), j
+        assert j["always_stop"], j
+
+
 def test_a_raise_in_always_stop_posts_no_comment_and_approve_writes_once():
     with tempfile.TemporaryDirectory(prefix="factory-rm012-") as td:
         mod = load_job(Path(td))
