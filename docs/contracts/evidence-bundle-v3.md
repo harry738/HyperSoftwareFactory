@@ -161,5 +161,5 @@ Zero or more, one per policy id seen in the job's usage rows, its events and the
 - `version` is 2 or 3; `entries` is a non-empty list of objects with exactly one `criteria` entry whose `map` is an object.
 - Each `prev` links, and `digest` is the last entry's hash; then the signature.
 - For each `gate` entry with `required`: one entry of each named kind, bound to the `commit` entry's commit. Pass or fail of the proof is not checked.
-- Only when given the job folder: the files `holdouts.log_sha256` and `mutation.lines_sha256` name are re-hashed. The dashboard badge passes the folder; `evidence_stop` and `factory evidence verify` do not. A reader that does not pass it checks the chain and signature only.
+- Only when given the job folder: the files `holdouts.log_sha256` and `mutation.lines_sha256` name are re-hashed. The dashboard badge passes the folder; `evidence_stop` and `factory evidence verify` do not. A reader that does not pass it still checks the version, the criteria entry, the chain, the signature and the proofs; only the file re-hash is skipped.
 - `verify` does not check entry fields beyond these; this contract is what the writer writes.
