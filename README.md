@@ -112,7 +112,7 @@ Diagrams show what the code does today. Anything off by default is labelled opt-
 
 ![Trust boundaries with runner docker. The trusted control, launcher and factory home sit at the top; control holds the GitHub token and the model login it is given. Untrusted agent and script/git containers sit in the middle with a placeholder token only, and job commits return to control only as a checked git bundle. Four egress proxies sit below: egress (control's proxy) leads to GitHub, egress-jobs only to project registries, egress-model injects the real model token, and the opt-in codex/gemini proxies hold their own lab tokens.](docs/assets/diagrams/trust-boundaries.svg)
 
-GitHub tokens stay in `control`. The real model token stays in `egress-model`. Project rules and checks are not mounted into job containers. Job commits come back as a git bundle the engine checks before it takes them.
+GitHub tokens stay in `control`. The real model token is held by `egress-model`, and by `control` for local mode; job containers never get it. Project rules and checks are not mounted into job containers. Job commits come back as a git bundle the engine checks before it takes them.
 
 ### Quality-gate pipeline
 
@@ -181,7 +181,7 @@ HSF is a supervised pilot, not a certified security boundary. [SECURITY.md](SECU
 |---|---|
 | Agent permissions | Per-stage tool lists set by the engine; MCP servers granted per stage with a reason; a tool a server adds later is quarantined until listed |
 | Isolation | Docker mode: one container per stage, per-job clone, no project rules mounted, default seccomp and AppArmor; isolation checks run before each job. Local mode is not a sandbox |
-| Secrets | GitHub tokens never enter stage environments. The model token lives only in `egress-model`, which injects it for two API paths |
+| Secrets | GitHub tokens never enter stage environments. The model token never enters job containers: `egress-model` holds it and injects it for two API paths. `control` also holds it, for local mode |
 | Authentication and authorisation | Engine uses the operator's `gh` login; `rerun` and `round` act only for the operator or `trusted_logins`; dashboard POSTs require loopback, matching `Host` and `Origin`, and a hash-bound approval |
 | Supply chain | Package hosts on an allowlist; trusted package cache written only by `setup.sh` on the base commit; Python engine has no third-party dependencies |
 | Code execution | Builder and checks run in job containers; job commits come back as a bundle the engine verifies |
