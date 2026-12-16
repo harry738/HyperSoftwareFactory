@@ -9,7 +9,7 @@
   labs_problem(...)       the central labs block, lab modes or a project's tightening of them, that cannot run, named (RM-088)
   parse_model(ref)        a model ref as (lab, model); a bare name is claude's
   effective_labs(...)     the labs a project may use: the central block overlaid by the project's
-  profile_problem(...)    a project's schedule, tests or merge block that is invalid, named (RM-015)
+  profile_problem(...)    a project's schedule, tests, merge or deploy block that is invalid, named (RM-015)
   schedule_open(...)      whether a run may start or resume a job now, under the project's schedule windows (RM-015)
   schema_problem(...)     a config.json schema_version this engine cannot read, named (RM-108)
   file_sha256(path)       the sha256 of a file, or None when it cannot be read (RM-108)
@@ -58,6 +58,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -225,8 +226,16 @@ def _merge_mode(mode):
     return _one_of("supervised", "unattended")(mode)
 
 
+def _health_url(url):  # RM-062 deploy.health_url: the same rules as health.py's check_url, which probes it
+    parts = urllib.parse.urlsplit(url) if isinstance(url, str) else None
+    if parts and parts.scheme in ("http", "https") and "@" not in parts.netloc and parts.hostname:
+        return None
+    return "give it as an http or https URL with a host and no credentials"
+
+
 PROFILE = {
     "schedule": {"windows": _windows},
+    "deploy": {"health_url": _health_url},
     "tests": {"profile": _one_of("full"), "flaky": _one_of("rerun-once-record-both")},
     "merge": {"mode": _merge_mode, "ceiling": _one_of("LOW", "MEDIUM", "HIGH"), "daily_cap": _whole(0, 100)},
 }

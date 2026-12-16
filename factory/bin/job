@@ -28,7 +28,8 @@ Usage:
   job merge-main <job>           a PR that conflicts with the base: start a round that merges it
   job split <job>                file a NEEDS-SPLIT spec's `## Children` list as issues, blocked_by linked (RM-092)
   job line                       recount the checks that stopped the line and clear the ones that recovered
-  job watch                      RM-062: base CI on each factory merge commit; red opens a revert PR for the operator
+  job watch                      RM-062: base CI (then deploy.health_url) on each factory merge commit; red opens a
+                                 revert PR for the operator
   job agents <job> <json>        record the routed agent set (called by factory/bin/route); the JSON must pass
                                  proc.agents_problem() as version 1 or 2, else it is refused and nothing is saved
   job sync <job>                 refresh reviews, gate and cost from the job's files
@@ -88,6 +89,8 @@ REPO, JOBS, WORKTREES = LAYOUT["repo"], LAYOUT["jobs"], LAYOUT["worktrees"]
 BIN = Path(__file__).resolve().parent
 CONFIG = json.loads(LAYOUT["config"].read_text())
 GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))  # tests point this at a stand-in
+HEALTH = shlex.split(os.environ["FACTORY_HEALTH"]) if "FACTORY_HEALTH" in os.environ else [
+    sys.executable, str(BIN / "health.py")]  # RM-062 deploy probe; tests point this at a stand-in
 LABELS = CONFIG["labels"]
 BASE = CONFIG["base_branch"]
 MARKER = "<!-- factory -->"
@@ -2087,7 +2090,8 @@ def cmd_watch():
     """RM-062: for each job the factory merged, read the base's CI on its merge commit. Green, once every check has
     finished with a passing outcome, ends the watch; unreadable, empty, unfinished or cancelled waits for a later run.
     Red opens a revert PR labelled human-merge, which the factory never merges, and logs a `post-merge-red` row in
-    events.jsonl."""
+    events.jsonl. With config.json deploy.health_url, green CI then runs factory/bin/health.py once on that URL, and
+    an unhealthy deploy is red too."""
     for listed in all_jobs():
         if listed.get("watch") != "pending":
             continue
@@ -2104,6 +2108,12 @@ def cmd_watch():
             red = sorted({name for name, _, outcome in checks if outcome in RED})
             if not red and any(status != "completed" or outcome not in PASSED for _, status, outcome in checks):
                 continue  # unfinished, or cancelled or never run (unproven): a rerun can still decide it
+            if not red and (url := (CONFIG.get("deploy") or {}).get("health_url")):
+                # ponytail: assumes base CI green means the deploy is done; the probe retries for its bounded window
+                res = run([*HEALTH, url], check=False)
+                if res.returncode != 0:  # unhealthy, or no answer from the probe: fail closed
+                    got = json_or_none(res.stdout)
+                    red = ["deploy health: " + (isinstance(got, dict) and got.get("reason") or "no result")]
             j["watch"] = "red" if red else "green"
             if red:
                 try:
@@ -2131,9 +2141,9 @@ def open_revert(job, sha, red):
         run(["git", "push", "origin", f"HEAD:refs/heads/{branch}"], cwd=tmp)
     finally:
         run(["git", "worktree", "remove", "--force", str(tmp)], check=False)
-    body = (f"{MARKER}\n{BASE} CI failed on {sha}, the merge commit of #{job['pr']}: {', '.join(red)}.\n\n"
+    body = (f"{MARKER}\n{BASE} failed after {sha}, the merge commit of #{job['pr']}: {', '.join(red)}.\n\n"
             "This reverts it. The factory never merges this PR; the operator decides.")
-    return gh("pr", "create", "--base", BASE, "--head", branch, "--title", f"Revert #{job['pr']}: {BASE} CI is red",
+    return gh("pr", "create", "--base", BASE, "--head", branch, "--title", f"Revert #{job['pr']}: {BASE} is red",
               "--body", proc.footer(body, current_policy()), "--label", LABELS["human_merge"]).strip()
 
 
