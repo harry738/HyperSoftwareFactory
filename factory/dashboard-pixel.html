@@ -435,6 +435,8 @@
     <div class="d-head">
       <div class="num" id="s-num"></div>
       <h3 id="s-title">Settings</h3>
+      <div class="d-actions" id="s-actions"></div>
+      <p class="note d-said" id="s-said" role="status"></p>
       <button class="close" data-close aria-label="Close">×</button>
     </div>
     <div class="s-body" id="s-body" tabindex="0" role="region" aria-label="Project settings"></div>
@@ -1036,33 +1038,37 @@ async function openDrawer(id, from) {
   }
 }
 
+// POST the preview, confirm what it showed, then POST the approval it gave. Returns the line to show, '' when
+// dismissed, or null when stale() says the drawer closed or moved on meanwhile.
+async function previewThenAct(url, body, label, stale) {
+  const send = async (b) => {
+    const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) })
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    return res.json()
+  }
+  try {
+    const shown = await send(body)
+    if (stale()) return null
+    if (!shown.ok) return `Not done: ${shown.output}`
+    if (!window.confirm(`${label}?\n\n${shown.output}`)) return ''
+    if (stale()) return null
+    const r = await send({ ...body, approval: shown.approval })
+    return `${r.ok ? 'Done' : 'Not done'}: ${r.output}`
+  } catch (err) {
+    return `Not done: ${err.message}`
+  }
+}
+
 $('d-actions').addEventListener('click', async (e) => {
   const b = e.target.closest('.d-act')
   if (!b || b.disabled) return
   const slug = current.slug, id = openJobId, act = b.dataset.act, gen = drawerGen
   const text = act === 'feedback' ? $('d-feedback').value : undefined // sent as JSON data, shown with textContent only
   const stale = () => gen !== drawerGen || openJobId !== id || current.slug !== slug // closed, or another job or project
-  const send = async (body) => {
-    const res = await fetch(`${slug}/${act}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
-    if (!res.ok) throw new Error(`HTTP ${res.status}`)
-    return res.json()
-  }
   b.disabled = true
   $('d-said').textContent = `Reading what ${act.toUpperCase()} would do…`
-  let said = ''
-  try {
-    const shown = await send({ job: id, text })
-    if (stale()) return
-    if (!shown.ok) said = `Not done: ${shown.output}`
-    else if (window.confirm(`${act.toUpperCase()} ${id}?\n\n${shown.output}`)) {
-      if (stale()) return
-      const r = await send({ job: id, text, approval: shown.approval })
-      said = `${r.ok ? 'Done' : 'Not done'}: ${r.output}`
-    }
-  } catch (err) {
-    said = `Not done: ${err.message}`
-  }
-  if (stale()) return
+  const said = await previewThenAct(`${slug}/${act}`, { job: id, text }, `${act.toUpperCase()} ${id}`, stale)
+  if (said === null || stale()) return
   b.disabled = false
   $('d-said').textContent = said
 })
@@ -1220,6 +1226,8 @@ async function openSettings(from, fixedMessage = '') {
   $('s-body').innerHTML = `${READ_ONLY}<p class="note">Reading the settings and running factory check…</p>`
   $('s-body').setAttribute('aria-busy', 'true')
   $('s-status').textContent = ''
+  $('s-actions').innerHTML = p.project ? LOOP_ACTS : '' // shown where RETRY and STOP are: a factory-home project
+  $('s-said').textContent = ''
   $('s-body').scrollTop = 0
   document.body.classList.add('settings-open')
   // Modal like the job drawer: the page behind is inert, and focus waits for the .25s slide.
@@ -1240,6 +1248,23 @@ async function openSettings(from, fixedMessage = '') {
   $('s-body').removeAttribute('aria-busy')
   $('s-status').textContent = said // the drawer's live region: focus stays on Close while this loads
 }
+
+// PAUSE and RESUME (create or remove work/<project>/stop) and SYNC (`factory roadmap <project> sync`): each
+// previews first, then sends the approval of exactly what it showed, as RETRY and STOP do (RM-094).
+const LOOP_ACTS = ['pause', 'resume', 'sync']
+  .map((a) => `<button type="button" class="btn s-act" data-act="${a}">${a.toUpperCase()}</button>`).join('')
+$('s-actions').addEventListener('click', async (e) => {
+  const b = e.target.closest('.s-act')
+  if (!b || b.disabled) return
+  const slug = current.slug, gen = settingsGen, act = b.dataset.act
+  const stale = () => !settingsOpen || gen !== settingsGen || current.slug !== slug
+  b.disabled = true
+  $('s-said').textContent = `Reading what ${act.toUpperCase()} would do…`
+  const said = await previewThenAct(`${slug}/${act}`, {}, `${act.toUpperCase()} ${current.name}`, stale)
+  if (said === null || stale()) return
+  b.disabled = false
+  $('s-said').textContent = said
+})
 
 // FIX: confirm the exact change, POST it, then read the settings again (the server dropped its cached checklist).
 $('s-body').addEventListener('click', async (e) => {

@@ -442,6 +442,68 @@ def test_job_retry_and_stop_buttons():
         shutil.rmtree(site, ignore_errors=True)
 
 
+def test_loop_pause_resume_sync_buttons():
+    """PAUSE, RESUME and SYNC in Settings, shown where RETRY and STOP are: each previews, sends nothing when
+    dismissed, and on OK sends back exactly the approval the preview gave (RM-094)."""
+    from playwright.sync_api import sync_playwright
+
+    site = Path(tempfile.mkdtemp(prefix="dash-browser-"))
+    make_hub_site(site)
+    posts = []
+
+    class Actor(SimpleHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            posts.append((self.path, body))
+            out = json.dumps({"ok": True, "output": f"done {body['approval']}"} if "approval" in body
+                             else {"ok": True, "output": f"preview of {self.path}", "approval": "00112233445566ff"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(Actor, directory=str(site)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            page = browser.new_page()
+            url = f"http://127.0.0.1:{server.server_address[1]}/dashboard.html"
+            page.goto(url)  # no factory-home project (no "project"): no buttons, as for RETRY and STOP
+            page.click("#settings")
+            page.wait_for_selector("#s-body .ready")
+            assert page.locator("#s-actions .s-act").count() == 0, "a project with no factory home has no loop action"
+            page.close()
+            (site / "projects.json").write_text(json.dumps([{"slug": "alpha", "name": "Alpha", "installed": True,
+                                                             "project": "alpha"}]), encoding="utf-8")
+            page = browser.new_page()
+            page.goto(url)
+            page.click("#settings")
+            page.wait_for_selector("#s-actions [data-act='sync']")
+            assert page.locator("#s-actions .s-act").count() == 3
+            for act in ("pause", "resume", "sync"):
+                posts.clear()
+                asked = []
+                page.once("dialog", lambda d: (asked.append(d.message), d.dismiss()))
+                page.click(f"#s-actions [data-act='{act}']")
+                page.wait_for_function(f"!document.querySelector(\"#s-actions [data-act='{act}']\").disabled")
+                assert asked and f"preview of /alpha/{act}" in asked[0], asked
+                assert posts == [(f"/alpha/{act}", {})], "a dismissed action sent more"
+                page.once("dialog", lambda d: d.accept())
+                page.click(f"#s-actions [data-act='{act}']")
+                page.wait_for_function("document.querySelector('#s-said').textContent.startsWith('Done')")
+                assert posts[-1] == (f"/alpha/{act}", {"approval": "00112233445566ff"}), posts
+                assert page.inner_text("#s-said") == "Done: done 00112233445566ff"
+            browser.close()
+    finally:
+        server.shutdown()
+        shutil.rmtree(site, ignore_errors=True)
+
+
 def test_job_evidence_view():
     """A job opens on its evidence: stages, rounds, each stage run with its policy, estimated costs, quota holds,
     MCP quarantine and hash-bound approvals, read from job.json, usage.jsonl and events.jsonl. Nothing of another job."""
@@ -656,6 +718,8 @@ def main() -> int:
     print("ok  browser: a test-drive board fits a 1280x720 projector and says it runs on stand-ins")
     test_job_retry_and_stop_buttons()
     print("ok  browser: RETRY and STOP preview first, then send the approval they showed")
+    test_loop_pause_resume_sync_buttons()
+    print("ok  browser: PAUSE, RESUME and SYNC preview first, then send the approval they showed")
     test_job_evidence_view()
     print("ok  browser: a job opens on its evidence trail")
     test_kanban_view()
