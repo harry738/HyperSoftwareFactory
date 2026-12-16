@@ -648,10 +648,14 @@ def current_evidence(bundle, job):
     for the job's current round: job rewrites the bundle once per round, so until it does the file is the last round's
     evidence. check is {"status": verified | failed | absent, "reason"}; an error while verifying is failed."""
     try:
-        data = json.loads(bundle.read_text(encoding="utf-8"))
-        problem = evidence.verify(HOME, data, bundle.parent)  # as the dashboard badge: also re-hashes proof files
-    except FileNotFoundError:
+        text = bundle.read_text(encoding="utf-8")
+    except FileNotFoundError:  # only a missing bundle is absent; any error from verify below is failed
         return None, None, {"status": "absent", "reason": None}
+    except Exception as e:  # unreadable, such as a folder in its place
+        return None, None, {"status": "failed", "reason": f"cannot verify the bundle: {e}"}
+    try:
+        data = json.loads(text)
+        problem = evidence.verify(HOME, data, bundle.parent)  # as the dashboard badge: also re-hashes proof files
     except Exception as e:  # unreadable, not JSON, or a verifier that cannot run: fail closed
         problem = f"cannot verify the bundle: {e}"
     if problem:

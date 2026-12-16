@@ -7,6 +7,8 @@ Needs no git, Docker, network or model: gh is a stand-in that records its argume
 """
 
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shlex
@@ -144,6 +146,25 @@ def test_status_evidence_check_is_absent_without_a_bundle_and_fails_closed():
     bundle.mkdir()  # a bundle that cannot be read: an error while verifying is a failure, not verified
     got = json.loads(factory("status", "alpha", "754")[1])
     assert got["evidence"] is None and got["evidence_check"]["status"] == "failed", got
+
+
+def test_status_a_missing_file_inside_the_verifier_is_failed_not_absent():
+    """Only a missing bundle is absent: a FileNotFoundError raised while verifying (a temp dir that is gone) fails."""
+    loader = importlib.machinery.SourceFileLoader("factory_cli", str(BIN / "factory"))
+    cli = importlib.util.module_from_spec(importlib.util.spec_from_loader("factory_cli", loader))
+    loader.exec_module(cli)
+    bundle = TMP / "verify-raises" / evidence.BUNDLE
+    bundle.parent.mkdir()
+    bundle.write_text(json.dumps({"entries": []}))
+
+    def gone(*_):
+        raise FileNotFoundError("no temp dir")
+    real, cli.evidence.verify = cli.evidence.verify, gone
+    try:
+        got = cli.current_evidence(bundle, {"round": 1})
+    finally:
+        cli.evidence.verify = real
+    assert got[:2] == (None, None) and got[2]["status"] == "failed" and "no temp dir" in got[2]["reason"], got
 
 
 if __name__ == "__main__":
