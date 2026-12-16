@@ -1,6 +1,7 @@
 """Issue #448 (RM-066, design slice 9a part 1): `job advance` enters the council stage only when the effective council
 mode is shadow, the central `council.mode` tightened by the project; a stop still goes straight to needs-human, and a
-job's council/ folder is an engine record no stage sees.
+job's council/ folder is an engine record no stage sees. Issue #470 (slice 9b): `factory council-report` scores each
+recorded council against the operator's outcome.
 
 Run from anywhere: python factory/test_council.py
 """
@@ -374,6 +375,141 @@ def test_the_packet_fences_planted_lines_and_fits_its_cap():
     assert lines[lines.index(lines[reviews + 1], reviews + 2) - 1] == "[truncated]"
     assert not [line for line in lines if line.startswith("@@")]
     assert "| 1 +" in packet or "feature.txt" in packet  # the diff stat, not the diff
+
+
+# ---- Issue #470 (slice 9b): `factory council-report`, agreement with what the operator did ------------------------
+
+import council  # noqa: E402  factory/bin/council.py
+
+NOW = "2026-03-30T00:00:00Z"
+
+
+def council_fixture(jobs):
+    """One job per row of the design's 5.6 table, plus a stopped job, in a jobs folder: events.jsonl, each job's
+    council/round-<N>/record.json and its feedback-<k>.md files, as job and run write them."""
+    rows = []
+
+    def row(at, job, old, new, rnd, **extra):
+        rows.append({"at": at, "job": job, "from": old, "to": new, "round": rnd, **extra})
+
+    def record(job, rnd, started, positions=None, skipped=None):
+        d = jobs / job / "council" / f"round-{rnd}"
+        d.mkdir(parents=True)
+        seats = {s: {"ref": "opus", "r1": {"position": p}, "r2": {"position": p}}
+                 for s, p in zip(("architect", "risk", "product"), positions or ())}
+        tally = None if skipped else {"position": max(set(positions), key=positions.count) if "INVALID" not in positions
+                                      else "ESCALATE"}
+        (d / "record.json").write_text(json.dumps({"job": job, "round": rnd, "started": started, "seats": seats,
+                                                   "tally": tally, "skipped": skipped}))
+        rows.append({"at": started, "job": job, "type": "council", "event": "skip" if skipped else "start",
+                     "round": rnd})
+
+    def feedback(job, k, who):
+        (jobs / job / f"feedback-{k}.md").write_text(f"# Feedback {k}\n\nFrom {who} after the job stopped for a "
+                                                     "person.\n\nfix it\n")
+
+    # merged on GitHub, the next sync records it; CI feedback in between is not a person's
+    row("2026-03-01T00:00:00Z", "a-merge", None, "intake", 1)
+    record("a-merge", 1, "2026-03-01T01:00:00Z", ["MERGE", "MERGE", "REWRITE"])
+    row("2026-03-01T01:05:00Z", "a-merge", "council", "needs-human", 1)
+    (jobs / "a-merge").mkdir(exist_ok=True)
+    feedback("a-merge", 1, "CI on the pull request")
+    row("2026-03-01T02:00:00Z", "a-merge", "needs-human", "build", 2)
+    row("2026-03-01T03:00:00Z", "a-merge", "approve", "merged", 2)
+    # a person's feedback, then a merge: REWRITE
+    row("2026-03-02T00:00:00Z", "b-rewrite", None, "intake", 1)
+    record("b-rewrite", 1, "2026-03-02T01:00:00Z", ["REWRITE", "MERGE", "INVALID"])
+    feedback("b-rewrite", 1, "@operator")
+    row("2026-03-02T02:00:00Z", "b-rewrite", "needs-human", "build", 2)
+    row("2026-03-02T03:00:00Z", "b-rewrite", "approve", "merged", 2)
+    # `job reject`: ESCALATE
+    row("2026-03-03T00:00:00Z", "c-reject", None, "intake", 1)
+    record("c-reject", 1, "2026-03-03T01:00:00Z", ["ESCALATE", "ESCALATE", "MERGE"])
+    row("2026-03-04T00:00:00Z", "c-reject", "needs-human", "rejected", 1)
+    # nothing within decision_days (a merge after it does not count): undecided
+    record("d-idle", 1, "2026-03-04T01:00:00Z", ["MERGE", "MERGE", "MERGE"])
+    row("2026-03-20T00:00:00Z", "d-idle", "needs-human", "merged", 1)
+    # a skipped council: listed, never counted
+    record("e-skip", 1, "2026-03-05T01:00:00Z", skipped="council mode is off")
+    row("2026-03-05T02:00:00Z", "e-skip", "needs-human", "merged", 1)
+    # entered council twice: a review on the pull request (REWRITE), then a merge (MERGE)
+    row("2026-03-06T00:00:00Z", "f-twice", None, "intake", 1)
+    record("f-twice", 1, "2026-03-06T01:00:00Z", ["MERGE", "MERGE", "MERGE"])
+    feedback("f-twice", 1, "a review on the pull request")
+    row("2026-03-06T02:00:00Z", "f-twice", "needs-human", "build", 2)
+    record("f-twice", 2, "2026-03-06T05:00:00Z", ["MERGE", "REWRITE", "MERGE"])
+    row("2026-03-06T06:00:00Z", "f-twice", "approve", "merged", 2)
+    # the PR policy's feedback is not a person's; a `job stop` job has no council and never appears
+    row("2026-03-07T00:00:00Z", "g-policy", None, "intake", 1)
+    record("g-policy", 1, "2026-03-07T01:00:00Z", ["REWRITE", "REWRITE", "REWRITE"])
+    feedback("g-policy", 1, "the PR policy")
+    row("2026-03-07T02:00:00Z", "g-policy", "needs-human", "build", 2)
+    row("2026-03-07T03:00:00Z", "h-stopped", "build", "needs-human", 1, why="time limit")
+    (jobs / "events.jsonl").write_text("".join(json.dumps(r) + "\n" for r in sorted(rows, key=lambda r: r["at"])))
+
+
+def outcomes(rep):
+    return {(c["job"], c["round"]): c["outcome"] for c in rep["councils"]}
+
+
+def test_each_council_gets_the_operators_outcome():
+    with tempfile.TemporaryDirectory() as tmp:
+        jobs = Path(tmp)
+        council_fixture(jobs)
+        rep = council.report(jobs, decision_days=14, now=NOW)
+    assert outcomes(rep) == {
+        ("a-merge", 1): "MERGE", ("b-rewrite", 1): "REWRITE", ("c-reject", 1): "ESCALATE",
+        ("d-idle", 1): "undecided", ("e-skip", 1): "skipped", ("f-twice", 1): "REWRITE",
+        ("f-twice", 2): "MERGE", ("g-policy", 1): "undecided"}, outcomes(rep)
+    assert rep["undecided"] == 2 and rep["skipped"] == 1 and rep["decided"] == 5, rep
+
+
+def test_agreement_counts_seats_tally_and_invalid():
+    with tempfile.TemporaryDirectory() as tmp:
+        jobs = Path(tmp)
+        council_fixture(jobs)
+        rep = council.report(jobs, decision_days=14, now=NOW)
+    # tallies: a MERGE=MERGE, b ESCALATE (an INVALID seat)!=REWRITE, c ESCALATE, f1 MERGE!=REWRITE, f2 MERGE
+    assert rep["tally"]["of"] == 5 and rep["tally"]["agree"] == 3, rep["tally"]
+    # risk seat: MERGE, MERGE(b, REWRITE), ESCALATE, MERGE(f1, REWRITE), REWRITE(f2, MERGE) -> 2 of 5
+    assert rep["seats"]["risk"] == {"agree": 2, "of": 5, "invalid": 0}, rep["seats"]
+    # product seat: REWRITE(a), INVALID(b), MERGE(c), MERGE(f1), MERGE(f2) -> 1 of 5, one invalid
+    assert rep["seats"]["product"] == {"agree": 1, "of": 5, "invalid": 1}, rep["seats"]
+    assert "undecided 2" in council.text(rep) and "skipped" in council.text(rep)
+
+
+def test_last_n_keeps_the_most_recent_decided_councils():
+    with tempfile.TemporaryDirectory() as tmp:
+        jobs = Path(tmp)
+        council_fixture(jobs)
+        rep = council.report(jobs, last=2, decision_days=14, now=NOW)
+    assert rep["tally"] == {"agree": 1, "of": 2}, rep["tally"]  # f-twice 1 (REWRITE) and 2 (MERGE)
+
+
+def test_the_clock_decides_undecided():
+    with tempfile.TemporaryDirectory() as tmp:
+        jobs = Path(tmp)
+        council_fixture(jobs)
+        early = council.report(jobs, decision_days=30, now=NOW)
+    assert outcomes(early)[("d-idle", 1)] == "MERGE", outcomes(early)  # the merge 16 days on is now within the window
+
+
+def test_the_command_reads_only_and_refuses_an_unknown_project():
+    (tr.HOME / "projects" / "agree").mkdir(parents=True, exist_ok=True)
+    (tr.HOME / "projects" / "agree" / "config.json").write_text("{}")
+    jobs = tr.HOME / "work" / "agree" / "jobs"
+    jobs.mkdir(parents=True, exist_ok=True)
+    council_fixture(jobs)
+    before = {p: p.read_bytes() for p in jobs.rglob("*") if p.is_file()}
+    res = tr.factory("council-report", "agree", "--last", "3", "--json")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert json.loads(res.stdout)["tally"]["of"] == 3, res.stdout
+    res = tr.factory("council-report", "agree")
+    assert res.returncode == 0 and "tally" in res.stdout, res.stdout + res.stderr
+    assert {p: p.read_bytes() for p in jobs.rglob("*") if p.is_file()} == before
+    nope, grade = tr.factory("council-report", "nope"), tr.factory("grade", "nope")
+    assert nope.returncode != 0 and nope.stderr == grade.stderr, (nope.stderr, grade.stderr)
+    assert tr.factory("council-report", "agree", "--last", "0").returncode != 0
 
 
 if __name__ == "__main__":
