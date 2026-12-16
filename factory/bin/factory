@@ -42,8 +42,10 @@
                                                                      ($FACTORY_HOME/labs/<lab>.down) and print what it
                                                                      said, or that there was none; changes no config
   factory status <project> <issue>                                   RM-106: {"issue", "job", "stage", "round", "pr",
-                                                                     "pr_url", "evidence", "evidence_commit"}; evidence null
-                                                                     unless it verifies for this round; job null if none
+                                                                     "pr_url", "evidence", "evidence_commit",
+                                                                     "evidence_check"}; evidence null unless it verifies
+                                                                     for this round; evidence_check {"status": verified |
+                                                                     failed | absent, "reason"}; job null if none
   factory check <project> [--json]                                   the readiness checklist again, from the clone and
                                                                      config folder; clones and writes nothing. --json
                                                                      prints [{"id", "ok", "what", "fix", "change"}],
@@ -642,18 +644,23 @@ def submit(name, task_file):
 
 
 def current_evidence(bundle, job):
-    """(path, commit) of a job's evidence bundle when it verifies and was written for the job's current round, else
-    (None, None): job rewrites the bundle once per round, so until it does the file is the last round's evidence."""
+    """(path, commit, check) of a job's evidence bundle. path and commit are set only when it verifies and was written
+    for the job's current round: job rewrites the bundle once per round, so until it does the file is the last round's
+    evidence. check is {"status": verified | failed | absent, "reason"}; an error while verifying is failed."""
     try:
         data = json.loads(bundle.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None, None
-    if evidence.verify(HOME, data):
-        return None, None
+        problem = evidence.verify(HOME, data)  # what `factory evidence verify` and the dashboard badge call
+    except FileNotFoundError:
+        return None, None, {"status": "absent", "reason": None}
+    except Exception as e:  # unreadable, not JSON, or a verifier that cannot run: fail closed
+        problem = f"cannot verify the bundle: {e}"
+    if problem:
+        return None, None, {"status": "failed", "reason": problem}
     commit = next((e for e in data["entries"] if e.get("kind") == "commit"), {})
     if commit.get("round") != job.get("round") or not isinstance(commit.get("commit"), str):
-        return None, None
-    return str(bundle), commit["commit"]
+        return None, None, {"status": "absent",
+                            "reason": f"the bundle is for round {commit.get('round')}, not round {job.get('round')}"}
+    return str(bundle), commit["commit"], {"status": "verified", "reason": None}
 
 
 def issue_status(name, issue):
@@ -670,11 +677,11 @@ def issue_status(name, issue):
         if job.get("issue") == issue and (found is None or number > found[0]):
             found = (number, path.parent, job)
     out = {"project": name, "issue": issue, "job": None, "stage": None, "round": None, "pr": None, "pr_url": None,
-           "evidence": None, "evidence_commit": None}
+           "evidence": None, "evidence_commit": None, "evidence_check": {"status": "absent", "reason": None}}
     if found:
         _, folder, job = found
         out.update({k: job.get(k) for k in ("stage", "round", "pr", "pr_url")}, job=job.get("id"))
-        out.update(zip(("evidence", "evidence_commit"), current_evidence(folder / evidence.BUNDLE, job)))
+        out.update(zip(("evidence", "evidence_commit", "evidence_check"), current_evidence(folder / evidence.BUNDLE, job)))
     print(json.dumps(out))
 
 
