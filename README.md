@@ -59,27 +59,7 @@ Coding agents generate software quickly. They do not, by themselves, provide a g
 
 <sub>Factory-floor illustration. Merge remains subject to policy, checks and operator approval.</sub>
 
-```mermaid
-%%{init: {"theme":"base","themeVariables":{"background":"#091b23","primaryColor":"#18343d","primaryTextColor":"#e3eeef","primaryBorderColor":"#55e6bc","lineColor":"#7bb7e4","secondaryColor":"#10262f","tertiaryColor":"#10262f","clusterBkg":"#10262f","clusterBorder":"#3d7470","edgeLabelBackground":"#10262f","fontFamily":"monospace"}}}%%
-flowchart LR
-    I["ISSUE<br/>labelled factory"] --> S["SPEC<br/>criteria AC-n"] --> B["BUILD<br/>isolated workspace"] --> V{"VERIFY<br/>gate + review"}
-    V -- PASS --> M{"MERGE<br/>policy decides"}
-    V -- FAIL / CHANGES --> R["Bounded rework<br/>3 rounds default"]
-    R --> B
-    R -- limit reached --> H["Operator"]
-    M -- person required --> H
-    M -- permitted --> D["Merged"]
-    H --> D
-    classDef factory fill:#18343d,stroke:#55e6bc,color:#e3eeef
-    classDef input fill:#18343d,stroke:#7bb7e4,color:#e3eeef
-    classDef decision fill:#18343d,stroke:#e8bc70,color:#e3eeef
-    classDef blocked fill:#18343d,stroke:#f27e75,color:#e3eeef
-    classDef learning fill:#18343d,stroke:#bdabed,color:#e3eeef
-    class I input
-    class S,B,V,D factory
-    class M,H decision
-    class R blocked
-```
+![HSF job loop: an issue labelled factory goes through intake, spec, opt-in holdouts and build. The engine then pushes a draft PR, which goes through the gate, review and the approver agent. Merge needs CI green and auto-merge, which is off by default, so by default or on escalation a person decides. Gate failures and CHANGES verdicts loop back to build; after 3 rounds or a BLOCKED verdict, a person decides.](docs/assets/diagrams/hsf-approach.svg)
 
 | Stage | Input | Output | Owner | Gate |
 |---|---|---|---|---|
@@ -114,134 +94,29 @@ A failed gate or a `CHANGES` verdict sends the job back to the builder with the 
 
 ## 06 / Architecture
 
-Diagrams show what the code does today. Dashed links are planned.
+Diagrams show what the code does today. Anything off by default is labelled opt-in.
 
 ### System context
 
-```mermaid
-%%{init: {"theme":"base","themeVariables":{"background":"#091b23","primaryColor":"#18343d","primaryTextColor":"#e3eeef","primaryBorderColor":"#55e6bc","lineColor":"#7bb7e4","secondaryColor":"#10262f","tertiaryColor":"#10262f","clusterBkg":"#10262f","clusterBorder":"#3d7470","edgeLabelBackground":"#10262f","fontFamily":"monospace"}}}%%
-flowchart LR
-    OP["Operator"] -- labels issues, approves, merges --> GH["GitHub<br/>issues, PRs, CI"]
-    OP -- commands, dashboard --> HSF["HSF engine<br/>FACTORY_HOME"]
-    HSF <-- gh, engine only --> GH
-    HSF -- stages via proxy --> CL["Claude subscription<br/>api.anthropic.com"]
-    HSF -- allowlisted egress --> PK["Package registries"]
-    HSF -. planned .-> LABS["Codex / Gemini CLIs"]
-    classDef factory fill:#18343d,stroke:#55e6bc,color:#e3eeef
-    classDef input fill:#18343d,stroke:#7bb7e4,color:#e3eeef
-    classDef decision fill:#18343d,stroke:#e8bc70,color:#e3eeef
-    classDef blocked fill:#18343d,stroke:#f27e75,color:#e3eeef
-    classDef learning fill:#18343d,stroke:#bdabed,color:#e3eeef
-    class OP decision
-    class GH,CL,PK input
-    class HSF factory
-    class LABS learning
-```
+![HSF system context. The operator labels and merges on GitHub and drives the HSF engine through the CLI and dashboard. The engine reaches GitHub through its own egress proxy and launches agent and script stage containers. Agent stages reach Claude only through egress-model, both stage kinds reach package registries through egress-jobs, and Codex/Gemini go through opt-in lab proxies. All of this applies with runner docker only.](docs/assets/diagrams/system-context.svg)
 
 ### Logical components
 
-```mermaid
-%%{init: {"theme":"base","themeVariables":{"background":"#091b23","primaryColor":"#18343d","primaryTextColor":"#e3eeef","primaryBorderColor":"#55e6bc","lineColor":"#7bb7e4","secondaryColor":"#10262f","tertiaryColor":"#10262f","clusterBkg":"#10262f","clusterBorder":"#3d7470","edgeLabelBackground":"#10262f","fontFamily":"monospace"}}}%%
-flowchart TD
-    CLI["factory CLI"] --> RUN["run loop"]
-    RUN --> JOB["job<br/>state writer"]
-    RUN --> ROUTE["route / policy"]
-    RUN --> STG["Agent stages"]
-    RUN --> GATE["gate<br/>checks.sh, holdouts.sh"]
-    RUN --> EVD["evidence.py"]
-    JOB --> LOG["events.jsonl / usage.jsonl"]
-    EVD --> BUN["evidence-bundle.json"]
-    LOG --> DASH["Dashboard"]
-    RM["roadmap"] --> DASH
-    CFG["Central + project config.json"] --> ROUTE
-    classDef factory fill:#18343d,stroke:#55e6bc,color:#e3eeef
-    classDef input fill:#18343d,stroke:#7bb7e4,color:#e3eeef
-    classDef decision fill:#18343d,stroke:#e8bc70,color:#e3eeef
-    classDef blocked fill:#18343d,stroke:#f27e75,color:#e3eeef
-    classDef learning fill:#18343d,stroke:#bdabed,color:#e3eeef
-    class CLI,RUN,JOB,STG,GATE,EVD,RM factory
-    class ROUTE,CFG decision
-    class LOG,BUN,DASH input
-```
+![Architecture diagram of the HSF engine. The factory CLI starts the run loop. The loop runs policy (fails closed), route after intake, the agent stages, and the gate (holdouts opt-in), advances job, and syncs the roadmap. job is the only state writer: it opens the draft PR on GitHub, merges only when unattended merge is turned on, and writes the evidence bundle and event logs, which the dashboard reads. The dashboard sends approval-bound retry and stop back to job.](docs/assets/diagrams/logical-components.svg)
 
 ### End-to-end sequence
 
-```mermaid
-sequenceDiagram
-    participant O as Operator
-    participant G as GitHub
-    participant E as Engine
-    participant A as Agent stage
-    participant C as Gate container
-    O->>G: label issue "factory"
-    E->>G: read queued issues
-    E->>A: intake, then spec
-    A-->>E: spec.md with AC-n
-    E->>A: build (no GitHub token)
-    A-->>E: commits as git bundle
-    E->>C: checks.sh, holdouts.sh on clean checkout
-    C-->>E: PASS / FAIL
-    E->>A: reviewers (read-only)
-    A-->>E: verdict per AC-n
-    E->>G: push branch, open PR with evidence
-    alt policy permits and CI green on pinned SHA
-        E->>G: merge
-    else person required
-        O->>G: review evidence, merge
-    end
-```
+![Sequence diagram of one factory job across five participants (Operator, GitHub, Engine, Agent stages, Gate). It runs from labelling the issue through intake and spec, an opt-in holdout step, the build, a draft PR, the gate, the reviewers, the approver, and then two merge paths: by default the operator merges, and an opt-in unattended merge runs a merge gate and then merges the pinned SHA on green CI.](docs/assets/diagrams/end-to-end-sequence.svg)
 
 ### Trust boundaries
 
-```mermaid
-%%{init: {"theme":"base","themeVariables":{"background":"#091b23","primaryColor":"#18343d","primaryTextColor":"#e3eeef","primaryBorderColor":"#55e6bc","lineColor":"#7bb7e4","secondaryColor":"#10262f","tertiaryColor":"#10262f","clusterBkg":"#10262f","clusterBorder":"#3d7470","edgeLabelBackground":"#10262f","fontFamily":"monospace"}}}%%
-flowchart LR
-    subgraph T1["Trusted: operator host"]
-      OP["Operator"]
-      HOME["FACTORY_HOME<br/>config, policy, logs"]
-      CTRL["control<br/>engine + gh token"]
-    end
-    subgraph T2["Untrusted: job containers"]
-      AG["Agent stage<br/>placeholder credential only"]
-      CK["setup / checks"]
-    end
-    subgraph T3["Egress"]
-      EM["egress-model<br/>holds model token"]
-      EJ["egress-jobs<br/>allowlist"]
-    end
-    CTRL -- launcher --> AG & CK
-    AG --> EM --> API["Model API"]
-    AG & CK --> EJ --> NET["Allowed hosts"]
-    classDef factory fill:#18343d,stroke:#55e6bc,color:#e3eeef
-    classDef input fill:#18343d,stroke:#7bb7e4,color:#e3eeef
-    classDef decision fill:#18343d,stroke:#e8bc70,color:#e3eeef
-    classDef blocked fill:#18343d,stroke:#f27e75,color:#e3eeef
-    classDef learning fill:#18343d,stroke:#bdabed,color:#e3eeef
-    class OP decision
-    class HOME,CTRL factory
-    class AG,CK blocked
-    class EM,EJ input
-    class API,NET input
-```
+![Trust boundaries with runner docker. The trusted control, launcher and factory home sit at the top; control holds the GitHub token and the model login it is given. Untrusted agent and script/git containers sit in the middle with a placeholder token only, and job commits return to control only as a checked git bundle. Four egress proxies sit below: egress (control's proxy) leads to GitHub, egress-jobs only to project registries, egress-model injects the real model token, and the opt-in codex/gemini proxies hold their own lab tokens.](docs/assets/diagrams/trust-boundaries.svg)
 
 GitHub tokens stay in `control`. The real model token stays in `egress-model`. Project rules and checks are not mounted into job containers. Job commits come back as a git bundle the engine checks before it takes them.
 
 ### Quality-gate pipeline
 
-```mermaid
-%%{init: {"theme":"base","themeVariables":{"background":"#091b23","primaryColor":"#18343d","primaryTextColor":"#e3eeef","primaryBorderColor":"#55e6bc","lineColor":"#7bb7e4","secondaryColor":"#10262f","tertiaryColor":"#10262f","clusterBkg":"#10262f","clusterBorder":"#3d7470","edgeLabelBackground":"#10262f","fontFamily":"monospace"}}}%%
-flowchart LR
-    S["Spec contract"] --> B["Build limits"] --> C["checks.sh<br/>clean container"] --> HO["holdouts.sh"] --> MU["mutation min_score<br/>if set"] --> RV["Reviewers<br/>code, security, UI, UX"] --> CI["Required CI<br/>pinned head SHA"] --> P{"Policy"}
-    C & HO & MU & RV & CI -- fail --> X["Rework or stop"]
-    classDef factory fill:#18343d,stroke:#55e6bc,color:#e3eeef
-    classDef input fill:#18343d,stroke:#7bb7e4,color:#e3eeef
-    classDef decision fill:#18343d,stroke:#e8bc70,color:#e3eeef
-    classDef blocked fill:#18343d,stroke:#f27e75,color:#e3eeef
-    classDef learning fill:#18343d,stroke:#bdabed,color:#e3eeef
-    class S,B,C,HO,MU,RV,CI factory
-    class P decision
-    class X blocked
-```
+![Quality gates a change passes: spec contract, builder, draft PR, then a gate of checks.sh (in a container with the docker runner) plus opt-in holdouts and mutation that gives one verdict. Next come reviewers, the approver and an opt-in merge gate with CI on the pinned head. A gate FAIL or review CHANGES starts a rework round back to the builder, and after 3 rounds, an ESCALATE, the default supervised merge or a failed merge gate, the job goes to a person.](docs/assets/diagrams/quality-gates.svg)
 
 ### Evidence and audit trail
 
@@ -249,26 +124,7 @@ Every stage transition appends a typed row to `jobs/events.jsonl`; every stage r
 
 ### Deployment
 
-```mermaid
-%%{init: {"theme":"base","themeVariables":{"background":"#091b23","primaryColor":"#18343d","primaryTextColor":"#e3eeef","primaryBorderColor":"#55e6bc","lineColor":"#7bb7e4","secondaryColor":"#10262f","tertiaryColor":"#10262f","clusterBkg":"#10262f","clusterBorder":"#3d7470","edgeLabelBackground":"#10262f","fontFamily":"monospace"}}}%%
-flowchart TD
-    subgraph DD["Docker Desktop, one host"]
-      CTRL["control"] --> L["launcher<br/>Docker socket, no network"]
-      L --> J["Job containers<br/>one per stage"]
-      J --> EJ["egress-jobs"]
-      J --> EM["egress-model"]
-      CTRL --> EG["egress"]
-      CON["console<br/>read-only, 127.0.0.1, opt-in"]
-    end
-    classDef factory fill:#18343d,stroke:#55e6bc,color:#e3eeef
-    classDef input fill:#18343d,stroke:#7bb7e4,color:#e3eeef
-    classDef decision fill:#18343d,stroke:#e8bc70,color:#e3eeef
-    classDef blocked fill:#18343d,stroke:#f27e75,color:#e3eeef
-    classDef learning fill:#18343d,stroke:#bdabed,color:#e3eeef
-    class CTRL,L,J factory
-    class EJ,EM,EG input
-    class CON learning
-```
+![The Docker deployment as compose defines it. On one host, control sends stage requests to the launcher, which holds the Docker socket and starts the script and agent stage containers. Each group of containers reaches the internet only through its own egress proxy: egress for control, egress-jobs for registries, egress-model for model calls, plus opt-in codex/gemini proxies. An opt-in read-only console is served to the operator's browser on 127.0.0.1:8020.](docs/assets/diagrams/deployment.svg)
 
 Defined in [`deploy/compose.yaml`](deploy/compose.yaml). `runner: "local"` (the default) runs stages as local processes and is a test harness, not a security boundary. See [deploy/README.md](deploy/README.md).
 
