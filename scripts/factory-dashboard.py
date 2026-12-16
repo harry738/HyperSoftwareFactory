@@ -43,7 +43,7 @@ the last `factory roadmap <project> sync` wrote to roadmap.status.json, for the 
 
 /<slug>/evidence.json maps each of a central project's jobs to its evidence bundle's state (RM-091): pass, fail
 with the problem, or missing (no bundle, or one from an earlier round), from `evidence.verify()`. Unlike `factory
-evidence verify` and `factory issue-status` (which do not re-hash yet; that follows after #429), the badge also re-hashes
+evidence verify` (which does not re-hash yet; that follows after #429), the badge, like `factory status`, also re-hashes
 the holdouts log and mutation lines the bundle names. Read-only; verify needs only evidence.allowed_signers, never the
 signing key.
 
@@ -450,7 +450,7 @@ def bundle_check(path):
 def evidence_status(p):
     """job id -> {"status": pass | fail | missing, "problem"} for a central project's jobs; {} for a per-repo one.
     pass: the bundle verifies, the files it names re-hash to its hashes, and it was written for the job's round. That is
-    current_evidence() in factory/bin/factory plus the re-hash, which that one does not do yet (after #429)."""
+    current_evidence() in factory/bin/factory, which re-hashes them too (RM-106 slice 2)."""
     out = {}
     for job_file in sorted(p["jobs"].glob("*/job.json")) if p.get("project") and p["jobs"].is_dir() else ():
         try:

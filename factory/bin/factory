@@ -649,7 +649,7 @@ def current_evidence(bundle, job):
     evidence. check is {"status": verified | failed | absent, "reason"}; an error while verifying is failed."""
     try:
         data = json.loads(bundle.read_text(encoding="utf-8"))
-        problem = evidence.verify(HOME, data)  # what `factory evidence verify` and the dashboard badge call
+        problem = evidence.verify(HOME, data, bundle.parent)  # as the dashboard badge: also re-hashes proof files
     except FileNotFoundError:
         return None, None, {"status": "absent", "reason": None}
     except Exception as e:  # unreadable, not JSON, or a verifier that cannot run: fail closed

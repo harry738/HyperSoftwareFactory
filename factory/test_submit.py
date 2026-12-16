@@ -6,6 +6,7 @@ Run from anywhere: python factory/test_submit.py
 Needs no git, Docker, network or model: gh is a stand-in that records its arguments.
 """
 
+import hashlib
 import json
 import os
 import shlex
@@ -127,6 +128,18 @@ def test_status_evidence_check_is_absent_without_a_bundle_and_fails_closed():
     got = json.loads(factory("status", "alpha", "754")[1])
     assert got["evidence"] is None and got["evidence_check"]["status"] == "failed", got
     assert "changed" in got["evidence_check"]["reason"], got
+    log = folder / "holdouts" / "round-1-holdouts.log"
+    log.parent.mkdir()
+    log.write_bytes(b"PASS h1\n")
+    evidence.write(HOME, folder, [{"kind": "commit", "round": 1, "commit": "c" * 40}, {"kind": "criteria", "map": {}},
+                                  {"kind": "holdouts", "round": 1, "log_sha256": hashlib.sha256(b"PASS h1\n").hexdigest()}])
+    assert json.loads(factory("status", "alpha", "754")[1])["evidence_check"]["status"] == "verified"
+    log.write_bytes(b"PASS h1 and more\n")  # the bundle is intact, a proof file it hashes was changed
+    got = json.loads(factory("status", "alpha", "754")[1])
+    assert got["evidence"] is None and got["evidence_check"]["status"] == "failed", got
+    log.unlink()
+    got = json.loads(factory("status", "alpha", "754")[1])
+    assert got["evidence_check"]["status"] == "failed" and "missing" in got["evidence_check"]["reason"], got
     bundle.unlink()
     bundle.mkdir()  # a bundle that cannot be read: an error while verifying is a failure, not verified
     got = json.loads(factory("status", "alpha", "754")[1])
