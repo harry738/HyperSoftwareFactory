@@ -179,6 +179,23 @@ def test_no_allowed_ref_stops_from_merging():  # AC-12
     stopped("012-merging", before, "merging", s.handed)
 
 
+def test_builder_lab_gone_stops_cleanly():  # #498: a builder ref in no effective lab stops, never a traceback
+    with Setup(["src/app.py"], "required") as s:
+        before = new_job("013-lost-lab", {"code": "altlab:alt-1"})
+        before["agents"]["builder"] = "gonelab:x"
+        job.save(before)
+        try:
+            job.advance(copy.deepcopy(before), "review")
+        except job.Refused as e:
+            assert "gonelab:x" in str(e), e
+        else:
+            raise AssertionError("advance did not refuse")
+    saved = json.loads((TMP / "013-lost-lab" / "job.json").read_text())
+    assert saved["stage"] == "needs-human" and saved["stopped_in"] == "gate", saved
+    assert saved["agents"] == before["agents"] and saved["round"] == 1, saved
+    assert "gonelab:x" in (TMP / "013-lost-lab" / "decision.md").read_text() and s.handed == 1
+
+
 def test_merging_to_review_still_opens_a_round():  # the reorder keeps merging → review as it was
     with Setup(["src/lib/payments.ts"], "required"):
         before = new_job("012-moved", {"code": "altlab:alt-1"}, stage="merging")

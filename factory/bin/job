@@ -701,10 +701,11 @@ def review_session(path):
     return m.group(1) if m else None
 
 
-def review_run(usage, r, session):
-    """A review entry's session and the lab and family of the latest usage row of reviewer r with that session; the
-    lab and family are None when there is no session, no such row or the row lacks them."""
-    found = [u for u in usage if session and u.get("session") == session and u.get("agent") == f"reviewer-{r}"]
+def review_run(usage, r, session, rnd):
+    """A review entry's session and the lab and family of the latest usage row of reviewer r with that session in
+    round rnd; the lab and family are None when there is no session, no such row or the row lacks them."""
+    found = [u for u in usage if session and u.get("session") == session and u.get("agent") == f"reviewer-{r}"
+             and u.get("round") == rnd]
     return {"lab": found[-1].get("lab") if found else None, "family": found[-1].get("family") if found else None,
             "session": session}
 
@@ -717,8 +718,12 @@ def separation_entries(job, usage, rd):
     if mode not in ("shadow", "required"):
         return []
     agents = job.get("agents") or {}
-    builder = proc.ref_family(agents.get("builder"), proc.effective_labs(CENTRAL, CONFIG))
-    reviewers, checked = [], []
+    try:
+        builder = proc.ref_family(agents.get("builder"), proc.effective_labs(CENTRAL, CONFIG))
+    except KeyError:  # the builder's lab is no longer in the effective labs: its family is unknown
+        builder = None
+    # An unknown builder family could match nothing, so it refuses by itself (fail closed).
+    reviewers, checked = [], ([] if builder else [("builder", None)])
     for r in ("code", "redteam"):
         ran = [u for u in usage if u.get("agent") == f"reviewer-{r}" and u.get("round") == job["round"]]
         session = review_session(rd / f"review-{r}.md")
@@ -764,7 +769,7 @@ def write_evidence(job):
                 if "LOCAL_FAIL_OVERRIDDEN_BY_CI" in checks else {})},
             *({"kind": "review", "reviewer": r, "verdict": v,
                "commit": header(rd / f"review-{r}.md").get("COMMIT") if (rd / f"review-{r}.md").exists() else None,
-               **review_run(usage, r, review_session(rd / f"review-{r}.md"))}
+               **review_run(usage, r, review_session(rd / f"review-{r}.md"), job["round"])}
               for r, v in (job.get("reviews") or {}).items()),
             *separation_entries(job, usage, rd),
             {"kind": "criteria", "map": acceptance.trace(spec, {r: (rd / f"review-{r}.md").read_text()
@@ -778,7 +783,7 @@ def write_evidence(job):
             *policy_entries([i for i in ids if i]),
         ]
         return evidence.write(os.environ["FACTORY_HOME"], d, entries), sha
-    except (Refused, OSError, ValueError, KeyError) as e:  # KeyError: a builder ref whose lab the labs block dropped
+    except (Refused, OSError, ValueError, KeyError) as e:  # KeyError: a backstop only
         print(f"{job['id']}: could not write the evidence bundle: {e}", file=sys.stderr)
         return None, str(e)
 
@@ -1127,7 +1132,12 @@ def route_reviewers(job):
     touched = sensitive_changes(job)
     labs = "labs" in CENTRAL
     eff = proc.effective_labs(CENTRAL, CONFIG) if labs else {}
-    builder = proc.ref_family(job["agents"].get("builder"), eff) if labs else None
+    try:
+        builder = proc.ref_family(job["agents"].get("builder"), eff) if labs else None
+    except KeyError:  # #498: the builder's lab left the effective labs; its family is unknown, so stop (fail closed)
+        why = f"The builder's ref {job['agents'].get('builder')} is in no lab of the effective labs block"
+        cmd_stop(job, why)
+        raise Refused(why) from None
     chosen = dict(job["agents"]["reviewers"])
     for wanted in [CONFIG["routing"][risk]] * (risk != rated) + [CONFIG["sensitive_reviewers"]] * bool(touched):
         for name, ref in wanted.items():
