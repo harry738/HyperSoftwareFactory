@@ -224,7 +224,7 @@ def test_refused_quota():
         tmp, home, quota = homes()
         (quota / "codex.json").write_text(text, encoding="utf-8")
         assert reserve(home, quota)[1] is None
-    for used in ("Infinity", "1e999", "NaN"):  # a non-finite reading before its reset refuses
+    for used in ("Infinity", "1e999", "NaN", "-Infinity", "-1e999"):  # a non-finite reading before its reset refuses
         tmp, home, quota = homes()
         (quota / "codex.json").write_text(f'{{"5h": {{"utilization": {used}, "reset_at": "2099-01-01T00:00:00Z"}}}}',
                                           encoding="utf-8")
