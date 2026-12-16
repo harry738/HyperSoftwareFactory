@@ -113,7 +113,9 @@ def lab_headroom(entry, project_name, lab, job, n, lines, home=None, quota_dir=N
             return f"labs.{lab}.{key}: not set to a number, and a gate that is not a number is no gate"
         w = quota.get(window)
         used = w.get("utilization") if isinstance(w, dict) else None
-        if number(used) and used * 100 >= pct and isinstance(w.get("reset_at"), str) and w["reset_at"] > stamp:
+        # not `>=`: a NaN or Infinity reading (json.loads takes them) refuses, as it did before number() checked finite
+        if (isinstance(used, (int, float)) and not isinstance(used, bool) and not used * 100 < pct
+                and isinstance(w.get("reset_at"), str) and w["reset_at"] > stamp):
             return (f"labs.{lab}.{key}: the {window} window is {used:.0%} used (the gate is at {pct}%) "
                     f"until {w['reset_at']}")
     slots = list(held(lines, lab, now, life))
