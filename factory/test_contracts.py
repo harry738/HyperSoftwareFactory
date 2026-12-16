@@ -1,9 +1,11 @@
 """RM-100: every events.jsonl and usage.jsonl row the demo writes matches docs/contracts/{events,usage}-v1.md.
 RM-110: journal rows.jsonl rows written by kaizen match docs/contracts/journal-v1.md.
+RM-100: an evidence-bundle.json written by job's write_evidence() matches docs/contracts/evidence-bundle-v3.md.
 
 Run from anywhere: python factory/test_contracts.py
 The demo test needs git and bash. No GitHub access and no model calls (`factory test-drive --demo`, stand-ins only,
-throwaway home). The journal test needs no git, bash or demo.
+throwaway home). The journal test needs no git, bash or demo. The evidence test needs git and ssh-keygen (it is
+skipped without ssh-keygen, as the other evidence tests are).
 """
 
 import json
@@ -28,7 +30,7 @@ ROW = re.compile(r"^\| `(\w+)` \| ([a-z/]+) \| (yes|no) \|", re.M)
 def contract(name):
     """{kind: {field: (types, required)}} from the doc's `## Kind` sections and their tables."""
     text = (ROOT / "docs" / "contracts" / name).read_text(encoding="utf-8")
-    assert re.search(r"^Contract: \w+ v1 ", text, re.M), name
+    assert re.search(r"^Contract: \w+ v\d+ ", text, re.M), name
     return {kind: {f: (t.split("/"), req == "yes") for f, t, req in ROW.findall(body)}
             for kind, body in re.findall(r"^## Kind `([\w-]+)`\n(.*?)(?=^## |\Z)", text, re.M | re.S)}
 
@@ -222,6 +224,114 @@ def test_journal_rows_match_contract():
     good = rows[0]
     assert problems({**good, "extra": 1}, kinds, "journal-row") == ["undocumented key extra"]
     assert problems({**good, "issue": "7"}, kinds, "journal-row") == ["issue is str, not integer/null"]
+
+
+WRITE_EVIDENCE = r"""
+import importlib.machinery, importlib.util, json, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+loader = importlib.machinery.SourceFileLoader("job", sys.argv[1])
+job = importlib.util.module_from_spec(importlib.util.spec_from_loader("job", loader))
+loader.exec_module(job)
+job.CENTRAL = {**job.CENTRAL, "separation": "shadow", "labs": {
+    "claude": {"family": "anthropic", "models": {"opus": "anthropic", "sonnet": "anthropic"}, "roles": "*"},
+    "altlab": {"family": "otherco", "models": {"alt-1": "otherco"}, "ladder": ["alt-1"], "projects": ["demo"],
+               "roles": ["holdout", "reviewer-code", "reviewer-redteam"], "credential": "static"}}}
+digest, why = job.write_evidence(json.loads(Path(sys.argv[2]).read_text()))
+assert digest, why
+"""
+
+
+def git(cwd, *args):
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
+    env.update(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.test", GIT_COMMITTER_NAME="t",
+               GIT_COMMITTER_EMAIL="t@example.test")
+    res = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=env)
+    assert res.returncode == 0, f"git {args} failed: {res.stderr}"
+    return res.stdout.strip()
+
+
+def written_bundle(tmp):
+    """job's write_evidence() on a stand-in job with every optional entry on: two reviews, shadow separation,
+    holdouts, mutation, a CI override, a property ledger, usage rows. (home, job folder, bundle as written)."""
+    import hashlib
+    import ledger
+
+    home, clone = tmp / "home", tmp / "clone"
+    conf, d = home / "projects" / "demo", home / "work" / "demo" / "jobs" / "001-demo"
+    (d / "round-1").mkdir(parents=True)
+    (d / "holdouts").mkdir()
+    conf.mkdir(parents=True)
+    (conf / "config.json").write_text(json.dumps({**json.loads((ROOT / "factory" / "config.json").read_text()),
+                                                  "holdouts": True, "mutation": {"command": ["x"], "min_score": 80}}))
+    clone.mkdir()
+    git(clone, "init", "-q")
+    (clone / "t.py").write_text("assert True\n")
+    git(clone, "add", "t.py")
+    git(clone, "commit", "-q", "-m", "change")
+    sha = git(clone, "rev-parse", "HEAD")
+    lines = b'{"version": 1, "lines": {}}'
+    (d / "round-1" / "checks-mutation-lines.json").write_bytes(lines)
+    (d / "holdouts" / "round-1-holdouts.log").write_bytes(b"AC-1 held\n")
+    override = {"commit": sha, "files": ["t.py"], "runs": ["1"], "checks": ["test (ubuntu-latest)"]}
+    (d / "round-1" / "checks.md").write_text(
+        f"GATE: PASS\nCOMMIT: {sha}\nCHECKS_SHA256: {'c' * 64}\nHOLDOUTS: PASS\n"
+        f"MUTATION: 85.5 (minimum 80, command exit 0)\nMUTATION_LINES_SHA256: {hashlib.sha256(lines).hexdigest()}\n"
+        f"LOCAL_FAIL_OVERRIDDEN_BY_CI: {json.dumps(override)}\n\n")
+    (d / "spec.md").write_text("## Acceptance criteria\n\n- AC-1: t.py exists\n")
+    for r, session in (("code", "c1"), ("redteam", "r1")):
+        (d / "round-1" / f"review-{r}.md").write_text(
+            f"VERDICT: PASS\nCOMMIT: {sha}\nSESSION: {session}\n\n## Acceptance\n- AC-1: PASS t.py:1\n")
+    usage = [{"stage": a, "agent": a, "round": 1, "ok": True, "session": s, "lab": lab, "family": fam, "cost_usd": 0.1}
+             for a, s, lab, fam in (("builder", "b1", "claude", "anthropic"), ("holdout", "h1", "altlab", "otherco"),
+                                    ("reviewer-code", "c1", "altlab", "otherco"),
+                                    ("reviewer-redteam", "r1", "altlab", "otherco"))]
+    (d / "usage.jsonl").write_text("".join(json.dumps(u) + "\n" for u in usage))
+    ledger.add(d, clone, sha, "P-1", "python t.py", ["t.py"], ["t.py"], ac="AC-1")
+    (tmp / "job.json").write_text(json.dumps({
+        "id": "001-demo", "issue": 7, "branch": "job", "pr": 9, "round": 1, "worktree": str(clone),
+        "reviews": {"code": "PASS", "redteam": "PASS"},
+        "agents": {"version": 2, "builder": "opus", "holdout": "altlab:alt-1",
+                   "reviewers": {"code": "altlab:alt-1", "redteam": "altlab:alt-1"}}}))
+    env = {**os.environ, "FACTORY_HOME": str(home), "FACTORY_PROJECT": "demo", "PYTHONIOENCODING": "utf-8"}
+    env.pop("FACTORY_RUNNER", None)
+    res = subprocess.run([sys.executable, "-X", "utf8", "-c", WRITE_EVIDENCE, str(ROOT / "factory" / "bin" / "job"),
+                          str(tmp / "job.json")], env=env, capture_output=True, text=True)
+    assert res.returncode == 0, res.stdout + res.stderr
+    return home, d, json.loads((d / "evidence-bundle.json").read_text(encoding="utf-8"))
+
+
+def test_a_written_evidence_bundle_matches_contract():
+    import shutil
+    import tempfile
+    import evidence
+
+    if not shutil.which("ssh-keygen"):
+        print("skip: ssh-keygen is not installed; the evidence bundle contract test needs it")
+        return
+    kinds = contract("evidence-bundle-v3.md")
+    order = ["commit", "spec", "gate", "review", "separation", "criteria", "acceptance", "holdouts", "mutation",
+             "properties", "usage", "policy"]
+    assert set(kinds) == {"bundle", "entry", *order}, kinds
+    assert all(TYPES.keys() >= set(t) for k in kinds.values() for t, _ in k.values())
+    with tempfile.TemporaryDirectory(prefix="factory-contracts-") as tmp:
+        home, folder, bundle = written_bundle(Path(tmp))
+        assert evidence.verify(home, bundle, folder) is None, "the writer's bundle must verify"
+    assert bundle["version"] == evidence.VERSION == 3
+    assert problems(bundle, kinds, "bundle") == [], problems(bundle, kinds, "bundle")
+    seen = [e["kind"] for e in bundle["entries"]]
+    assert list(dict.fromkeys(seen)) == order, seen  # every kind written, in the documented order
+    for e in bundle["entries"]:
+        fields = {**kinds["entry"], **kinds[e["kind"]]}
+        assert problems(e, {"x": fields}, "x") == [], (e, problems(e, {"x": fields}, "x"))
+    gate = next(e for e in bundle["entries"] if e["kind"] == "gate")
+    assert "local_fail_overridden_by_ci" in gate and gate["required"] == ["holdouts", "mutation"], gate
+    assert "holdout" in next(e for e in bundle["entries"] if e["kind"] == "separation")
+    entry = {**kinds["entry"], **kinds["commit"]}
+    commit = bundle["entries"][0]
+    assert problems({**commit, "extra": 1}, {"x": entry}, "x") == ["undocumented key extra"]
+    assert problems({**commit, "pr": "9"}, {"x": entry}, "x") == ["pr is str, not integer/null"]
+    assert problems({k: v for k, v in commit.items() if k != "prev"}, {"x": entry}, "x") == ["missing prev"]
 
 
 if __name__ == "__main__":
