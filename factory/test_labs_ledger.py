@@ -104,7 +104,7 @@ def test_import_does_no_io():
             os.environ["FACTORY_HOME"] = saved
     source = (BIN / "labs.py").read_text(encoding="utf-8")
     imports = {line.split()[1] for line in source.splitlines() if line.startswith(("import ", "from "))}
-    assert imports == {"json", "os", "threading", "time", "uuid", "contextlib", "datetime", "pathlib", "proc"}
+    assert imports == {"json", "math", "os", "threading", "time", "uuid", "contextlib", "datetime", "pathlib", "proc"}
     assert b"\r\n" not in (BIN / "labs.py").read_bytes()
 
 
@@ -224,6 +224,12 @@ def test_refused_quota():
         tmp, home, quota = homes()
         (quota / "codex.json").write_text(text, encoding="utf-8")
         assert reserve(home, quota)[1] is None
+    for pct in ("90", None, float("nan")):  # a gate that is not a number refuses, with or without a reading
+        for setup in (quota_file("5h", 0.5), lambda home, quota: None):
+            tmp, home, quota = homes()
+            setup(home, quota)
+            ids, why = reserve(home, quota, c=central(quota_5h_pct=pct))
+            assert ids == [] and "quota_5h_pct" in why, why
     tmp, home, quota = homes()  # QUOTA_FILE's folder is the default
     quota_file("5h", 1.0)(home, quota)
     saved = os.environ.get("QUOTA_FILE")
@@ -309,7 +315,8 @@ def test_counts():
 
 
 def test_garbage_line_fails_closed():
-    for bad in ("{not json", "[1, 2]", '{"at": "x", "state": "used"}', '{"at": 1, "state": "gone"}'):
+    for bad in ("{not json", "[1, 2]", '{"at": "x", "state": "used"}', '{"at": 1, "state": "gone"}',
+                '{"at": NaN, "state": "used"}', '{"at": Infinity, "state": "used"}'):
         tmp, home, quota = homes()
         write_rows(home, bad)
         ids, why = reserve(home, quota, c=central(max_stages_5h=1))
