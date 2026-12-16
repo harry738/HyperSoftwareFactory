@@ -35,12 +35,14 @@ else:
 state.write_text(json.dumps(s))
 '''
 FAKE_HEALTH = r'''
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 state = Path(os.environ["FAKE_STATE"])
 s = json.loads(state.read_text())
 s.setdefault("probes", []).append(sys.argv[1:])
 state.write_text(json.dumps(s))
+if s.get("hang"):  # a server that drips bytes: the probe never returns on its own
+    time.sleep(60)
 print(json.dumps({"healthy": s["healthy"], "checks": [], "reason": "ok" if s["healthy"] else "status 503, expected 200"}))
 sys.exit(0 if s["healthy"] else 1)
 '''
@@ -52,14 +54,14 @@ def git(cwd, *args):
     return res.stdout.strip()
 
 
-def watch(tmp, runs):
+def watch(tmp, runs, **extra):
     """Run `job watch` with these check runs on the merge commit. (stdout, the stand-in's state, job.json)."""
     state = json.loads((tmp / "state.json").read_text())
     (tmp / "state.json").write_text(json.dumps({**state, "runs": runs}))
     env = dict(os.environ, FACTORY_HOME=str(tmp / "home"), FACTORY_PROJECT="demo", FAKE_STATE=str(tmp / "state.json"),
                FACTORY_GH=f'"{sys.executable}" "{tmp / "gh.py"}"',
                FACTORY_HEALTH=f'"{sys.executable}" "{tmp / "health.py"}"', GIT_AUTHOR_NAME="t", GIT_COMMITTER_NAME="t",
-               GIT_AUTHOR_EMAIL="t@example.test", GIT_COMMITTER_EMAIL="t@example.test")
+               GIT_AUTHOR_EMAIL="t@example.test", GIT_COMMITTER_EMAIL="t@example.test", **extra)
     res = subprocess.run([sys.executable, str(BIN / "job"), "watch"], capture_output=True, text=True, env=env)
     assert res.returncode == 0, res.stdout + res.stderr
     job = tmp / "home" / "work" / "demo" / "jobs" / "001-demo" / "job.json"
@@ -153,6 +155,32 @@ def test_healthy_deploy_after_green_ci_ends_the_watch_green():
         out, s, j = watch(tmp, GREEN)
         assert out == "" and s["probes"] == [[URL]] and "created" not in s and j["watch"] == "green"
         assert not events.exists()
+
+
+def test_a_probe_that_never_answers_is_unhealthy():
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        sha, _, events = setup(tmp, {"health_url": URL})
+        state = json.loads((tmp / "state.json").read_text())
+        (tmp / "state.json").write_text(json.dumps({**state, "hang": True}))
+        out, s, j = watch(tmp, GREEN, FACTORY_HEALTH_TIMEOUT="2")
+        assert j["watch"] == "red" and "revert PR" in out, out
+        rows = [json.loads(line) for line in events.read_text().splitlines()]
+        assert [r["red"] for r in rows] == [["deploy health: no result within 2s"]], rows
+
+
+def test_only_the_newest_merge_on_the_base_is_probed():
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        _, origin, events = setup(tmp, {"health_url": URL})
+        repo = tmp / "home" / "work" / "demo" / "repo"
+        (repo / "c.txt").write_text("c")  # a later merge lands before this job's CI finishes
+        git(repo, "-c", "user.name=t", "-c", "user.email=t@example.test", "add", "c.txt")
+        git(repo, "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-q", "-m", "c.txt")
+        git(repo, "push", "-q", "origin", "HEAD:main")
+        out, s, j = watch(tmp, GREEN)
+        assert "probes" not in s and "created" not in s and j["watch"] == "green", (out, s.get("probes"))
+        assert not events.exists(), "an unhealthy deploy is not blamed on an older merge"
 
 
 def test_the_deploy_block_is_validated():
