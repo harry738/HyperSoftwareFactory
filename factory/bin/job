@@ -691,6 +691,54 @@ def rows(path):
     return [json.loads(l) for l in path.read_text().splitlines() if l.strip()] if path.exists() else []
 
 
+def review_session(path):
+    """The session run stamped a review file with (RM-089): line 3 exactly, under the line 2 COMMIT: stamp, as job
+    sync reads the commit; header() would let a SESSION key the reviewer wrote win. None when there is none."""
+    lines = path.read_text().splitlines()[1:3] if path.exists() else []
+    if len(lines) < 2 or not re.fullmatch(r"COMMIT: \S+", lines[0]):
+        return None
+    m = re.fullmatch(r"SESSION: (\S+)", lines[1])
+    return m.group(1) if m else None
+
+
+def review_run(usage, r, session):
+    """A review entry's session and the lab and family of the latest usage row of reviewer r with that session; the
+    lab and family are None when there is no session, no such row or the row lacks them."""
+    found = [u for u in usage if session and u.get("session") == session and u.get("agent") == f"reviewer-{r}"]
+    return {"lab": found[-1].get("lab") if found else None, "family": found[-1].get("family") if found else None,
+            "session": session}
+
+
+def separation_entries(job, usage, rd):
+    """RM-089 design slice 8c: under shadow or required with a labs block, one separation entry recording the families
+    that ran this round's code and redteam reviews and the holdout, and what proc.separation_result() gives under
+    required (under shadow: whether required would have passed). A record only: nothing is refused on it."""
+    mode = proc.effective_separation(CENTRAL, CONFIG) if "labs" in CENTRAL else "off"
+    if mode not in ("shadow", "required"):
+        return []
+    agents = job.get("agents") or {}
+    builder = proc.ref_family(agents.get("builder"), proc.effective_labs(CENTRAL, CONFIG))
+    reviewers, checked = [], []
+    for r in ("code", "redteam"):
+        ran = [u for u in usage if u.get("agent") == f"reviewer-{r}" and u.get("round") == job["round"]]
+        session = review_session(rd / f"review-{r}.md")
+        reviewers.append({"reviewer": r, "families": list(dict.fromkeys(u.get("family") for u in ran)),
+                          "session": session})
+        checked += [(f"{r} reviewer", u.get("family")) for u in ran] or [(f"{r} reviewer", None)]
+        if not any(session and u.get("session") == session for u in ran):
+            checked.append((f"{r} reviewer's stamped session {session}", None))
+    holdout = {}
+    if proc.holdouts_on(CONFIG):
+        ran = [u for u in usage if u.get("agent") == "holdout"]
+        holdout = {"holdout": {"ref": agents.get("holdout"),
+                               "families": list(dict.fromkeys(u.get("family") for u in ran))}}
+        checked += [("holdout", u.get("family")) for u in ran] or [("holdout", None)]
+    result, reason = proc.separation_result("required", builder, checked)
+    return [{"kind": "separation", "round": job["round"], "mode": mode,
+             "builder": {"ref": agents.get("builder"), "family": builder},
+             "reviewers": reviewers, **holdout, "result": result, "reason": reason}]
+
+
 def write_evidence(job):
     """RM-091: evidence-bundle.json in the job folder, a signed hash chain binding the job's head commit to the spec's
     acceptance criteria, this round's gate and reviews, the code review's per-AC verdicts, every usage row and the policy revisions. Returns
@@ -715,8 +763,10 @@ def write_evidence(job):
              **({"local_fail_overridden_by_ci": json.loads(checks["LOCAL_FAIL_OVERRIDDEN_BY_CI"])}  # #472
                 if "LOCAL_FAIL_OVERRIDDEN_BY_CI" in checks else {})},
             *({"kind": "review", "reviewer": r, "verdict": v,
-               "commit": header(rd / f"review-{r}.md").get("COMMIT") if (rd / f"review-{r}.md").exists() else None}
+               "commit": header(rd / f"review-{r}.md").get("COMMIT") if (rd / f"review-{r}.md").exists() else None,
+               **review_run(usage, r, review_session(rd / f"review-{r}.md"))}
               for r, v in (job.get("reviews") or {}).items()),
+            *separation_entries(job, usage, rd),
             {"kind": "criteria", "map": acceptance.trace(spec, {r: (rd / f"review-{r}.md").read_text()
                                                                 for r in (job.get("reviews") or {})
                                                                 if (rd / f"review-{r}.md").exists()})},
@@ -728,7 +778,7 @@ def write_evidence(job):
             *policy_entries([i for i in ids if i]),
         ]
         return evidence.write(os.environ["FACTORY_HOME"], d, entries), sha
-    except (Refused, OSError, ValueError) as e:
+    except (Refused, OSError, ValueError, KeyError) as e:  # KeyError: a builder ref whose lab the labs block dropped
         print(f"{job['id']}: could not write the evidence bundle: {e}", file=sys.stderr)
         return None, str(e)
 

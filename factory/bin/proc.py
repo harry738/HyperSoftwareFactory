@@ -837,6 +837,18 @@ def pick_ref(role, builder_family, central, project, project_name, prefer=None, 
     raise ValueError(f"no lab serves {role}{scope}" + (f" ({reasons})" if reasons else ""))
 
 
+def separation_result(sep, builder_family, checked):
+    """("pass" | "refuse", reason) for a list of (what, family) (RM-089, design 5.6): under required, the first whose
+    family is the builder's, `unverified` or unknown (None) refuses, naming it. Any other mode passes. route's
+    separate() and the evidence bundle's separation entry both ask this, so the check has one copy."""
+    if sep != "required":
+        return "pass", f"separation {sep} refuses nothing"
+    for what, family in checked:
+        if family in (builder_family, "unverified", None):
+            return "refuse", f"the {what} is {family}, not a family other than the builder's {builder_family}"
+    return "pass", f"no counted family is the builder's {builder_family}, unverified or unknown"
+
+
 def separate(agents, risk, central, project, project_name, holdouts):
     """`agents` with separation applied, as route saves them (RM-089, design 5.6), or raises ValueError naming the
     setting. Off: unchanged. Required: the code reviewer and (with holdouts on) the holdout must not be the builder's
@@ -852,12 +864,11 @@ def separate(agents, risk, central, project, project_name, holdouts):
     builder = ref_family(agents.get("builder"), eff)
     reviewers = dict(agents["reviewers"])
     if sep == "required":
-        checked = [("code reviewer", reviewers.get("code"))] + [("holdout", agents.get("holdout"))] * bool(holdouts)
-        for what, ref in checked:
-            family = ref_family(ref, eff)
-            if family in (builder, "unverified"):
-                raise ValueError(f"separation required: the {what} {ref or 'claude'} is {family}, not a family "
-                                 f"other than the builder's {builder}")
+        refs = [("code reviewer", reviewers.get("code"))] + [("holdout", agents.get("holdout"))] * bool(holdouts)
+        result, reason = separation_result(sep, builder, [(f"{what} {ref or 'claude'}", ref_family(ref, eff))
+                                                          for what, ref in refs])
+        if result == "refuse":
+            raise ValueError(f"separation required: {reason}")
     if sep == "required" or risk in ("medium", "high"):
         try:  # ponytail: the code reviewer's model first, when independent or nothing else is
             reviewers["redteam"] = pick_ref("reviewer-redteam", builder, central, project, project_name,
