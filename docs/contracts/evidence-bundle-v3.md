@@ -4,7 +4,7 @@ Contract: evidence v3 (`RM-100`, bundle from `RM-091`). Checked by `factory/test
 
 - Path: `work/<project>/jobs/<job>/evidence-bundle.json`, one JSON object, rewritten whole (temp file, then replace) each time it is written.
 - Writer: only `evidence.write`, called by `job` `write_evidence()`: after a push that opens or updates the PR (build to gate), and when a round reaches approve, before the merge stop reads it. `job` builds the entries; `evidence.write` adds `prev`, the digest and the signature.
-- Readers: `evidence.verify` (via `job` `evidence_stop` under `evidence_gate`, `factory evidence verify`, `factory issue-status`, and the dashboard badge).
+- Readers: `evidence.verify` (via `job` `evidence_stop` under `evidence_gate`, `factory evidence verify`, `factory status <project> <issue>`, and the dashboard badge).
 - Serialisation: `json.dumps` with `indent=2`, UTF-8 (`ensure_ascii=False`), one trailing `\n`. Key order is not significant.
 - Chain: an entry's hash is the sha256 of `json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=False)` in UTF-8, `prev` included. The first entry's `prev` is 64 zeros; each later one's is the hash of the entry before it. `digest` is the hash of the last entry.
 - Signature: `ssh-keygen -Y sign` of the digest with `$FACTORY_HOME/evidence-signing-key` (ed25519), namespace and principal `hsf-evidence`; checked with `ssh-keygen -Y verify` against `$FACTORY_HOME/evidence.allowed_signers`.
@@ -161,5 +161,5 @@ Zero or more, one per policy id seen in the job's usage rows, its events and the
 - `version` is 2 or 3; `entries` is a non-empty list of objects with exactly one `criteria` entry whose `map` is an object.
 - Each `prev` links, and `digest` is the last entry's hash; then the signature.
 - For each `gate` entry with `required`: one entry of each named kind, bound to the `commit` entry's commit. Pass or fail of the proof is not checked.
-- Only when given the job folder: the files `holdouts.log_sha256` and `mutation.lines_sha256` name are re-hashed. The dashboard badge passes the folder; `evidence_stop`, `factory evidence verify` and `factory issue-status` do not.
+- Only when given the job folder: the files `holdouts.log_sha256` and `mutation.lines_sha256` name are re-hashed. The dashboard badge passes the folder; `evidence_stop` and `factory evidence verify` do not. A reader that does not pass it checks the chain and signature only.
 - `verify` does not check entry fields beyond these; this contract is what the writer writes.

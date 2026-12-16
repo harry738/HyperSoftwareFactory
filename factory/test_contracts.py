@@ -301,6 +301,13 @@ def written_bundle(tmp):
     return home, d, json.loads((d / "evidence-bundle.json").read_text(encoding="utf-8"))
 
 
+def test_the_evidence_contract_names_only_real_commands():
+    usage = (ROOT / "factory" / "bin" / "factory").read_text(encoding="utf-8").split('"""')[1]
+    text = (ROOT / "docs" / "contracts" / "evidence-bundle-v3.md").read_text(encoding="utf-8")
+    named = re.findall(r"`factory ([a-z-]+)", text)
+    assert named and all(f"  factory {c} " in usage for c in named), named
+
+
 def test_a_written_evidence_bundle_matches_contract():
     import shutil
     import tempfile
