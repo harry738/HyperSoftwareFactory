@@ -43,6 +43,10 @@ One JSON object per line in `bench/<suite>/tasks.jsonl`. Field names are SWE-ben
 | `FAIL_TO_PASS` | Test IDs that fail at `base_commit` with `test_patch` and pass at the fix |
 | `PASS_TO_PASS` | Test IDs that pass at both |
 | `source_pr`, `fix_sha` | HSF extras, for the record. The factory never sees them |
+| `title` | Optional HSF extra: the linked issue's title, else the PR's. The factory never sees it |
+| `tags` | Optional HSF extra: a list, empty at import, that the operator may edit before freezing. The factory never sees it |
+
+Rows without `title` or `tags` (suites imported before them) load and run unchanged.
 
 `bench/<suite>/suite.json` holds the suite version, the test command and `frozen: true|false`. A frozen suite is never edited. A change means a new suite version.
 
