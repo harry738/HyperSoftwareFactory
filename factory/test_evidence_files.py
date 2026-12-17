@@ -15,6 +15,7 @@ import json
 import os
 import pathlib
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -39,9 +40,9 @@ def entries(rnd=1, log=LOG, lines=LINES):
              "min_score": 80, "lines_sha256": sha(lines)}]
 
 
-def job(name, e=None, files=True):
+def job(name, e=None, files=True, folder=None):
     """A job folder with the holdouts log and mutation lines on disk and a signed bundle; (folder, bundle)."""
-    folder = TMP / "jobs" / name
+    folder = folder or TMP / "jobs" / name
     (folder / "holdouts").mkdir(parents=True)
     (folder / "round-1").mkdir()
     if files:
@@ -102,6 +103,27 @@ def test_bundles_without_proof_entries_and_version_2_bundles_verify_as_before():
     v2 = {"version": 2, "entries": chained, "digest": prev, "signature": hmac.new(k, prev.encode(), "sha256").hexdigest()}
     assert evidence.verify(HOME, v2, folder) is None
     assert evidence.verify(HOME, v2) is None
+
+
+def factory(*args):
+    res = subprocess.run([sys.executable, str(ROOT / "factory" / "bin" / "factory"), *args], capture_output=True,
+                         text=True, env={**os.environ, "FACTORY_HOME": str(HOME)})
+    return res.returncode, res.stdout + res.stderr
+
+
+def test_factory_evidence_verify_rehashes_the_named_files():  # #521
+    folder, _ = job("cli-ok", folder=HOME / "work" / "proj" / "jobs" / "cli-ok")
+    code, out = factory("evidence", "verify", "cli-ok")
+    assert code == 0 and "OK" in out, out
+    folder, _ = job("cli-edited", folder=HOME / "work" / "proj" / "jobs" / "cli-edited")
+    with open(folder / "holdouts" / "round-1-holdouts.log", "ab") as f:
+        f.write(b"x")
+    code, out = factory("evidence", "verify", "cli-edited")
+    assert code != 0 and "round-1-holdouts.log" in out and "changed" in out, out
+    folder, _ = job("cli-deleted", folder=HOME / "work" / "proj" / "jobs" / "cli-deleted")
+    (folder / "round-1" / "checks-mutation-lines.json").unlink()
+    code, out = factory("evidence", "verify", "proj/cli-deleted")
+    assert code != 0 and "checks-mutation-lines.json" in out and "missing" in out, out
 
 
 def test_the_dashboard_badge_turns_red_after_a_cached_pass():
