@@ -365,7 +365,7 @@ def evidence_stop(job):
         # only version 3 (SSH-signed): approve writes nothing else, and the v2 HMAC key would let its reader forge one
         problem = (f"it is not a version {evidence.VERSION} (SSH-signed) bundle"
                    if not isinstance(bundle, dict) or bundle.get("version") != evidence.VERSION
-                   else evidence.verify(os.environ["FACTORY_HOME"], bundle))
+                   else evidence.verify(os.environ["FACTORY_HOME"], bundle, job_dir(job["id"])))
         if not problem:
             found = {k: [e for e in bundle["entries"] if e.get("kind") == k] for k in ("commit", "gate")}
             bad = [k for k, v in found.items() if len(v) != 1]

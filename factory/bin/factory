@@ -707,7 +707,7 @@ def verify_evidence(name):
         bundle = json.loads(found[0].read_text(encoding="utf-8"))
     except ValueError as e:
         die(f"{found[0]} is not valid JSON ({e})")
-    if problem := evidence.verify(HOME, bundle):
+    if problem := evidence.verify(HOME, bundle, found[0].parent):
         die(f"{found[0]}: {problem}")
     print(f"{found[0]}: OK, {len(bundle['entries'])} entries for commit {bundle['entries'][0].get('commit')}, "
           f"digest {bundle['digest']}")
