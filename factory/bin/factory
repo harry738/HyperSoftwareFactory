@@ -71,6 +71,10 @@
                                                                      or a project's, recorded by `factory run`
   factory config rollback <rev>                                      write revision <rev>'s content back to its file,
                                                                      recorded as a new revision; history is kept
+  factory council-report <project> [--last N] [--json]               shadow council agreement with what the operator did
+                                                                     over the last N decided councils (default 20), per
+                                                                     seat and tally, from events.jsonl and council
+                                                                     records (factory/bin/council.py); report only
   factory grade <project>                                            grade the factory's merges 14 days on: reverted,
                                                                      hot-fixed or clean, into jobs/grading.jsonl
                                                                      (factory/bin/grade); report only
@@ -114,6 +118,7 @@ from urllib.parse import quote
 import archive  # factory/bin/archive.py: RM-109 archives, and their removal
 import acceptance  # factory/bin/acceptance.py: the issue's acceptance criteria, as the spec gate reads them
 import bench  # factory/bin/bench.py: the replay benchmark (RM-099)
+import council  # factory/bin/council.py: the shadow council's agreement report (RM-066)
 import evidence  # factory/bin/evidence.py: the signed evidence bundle, written by job
 import harness  # factory/bin/harness.py: the lab's readiness rows (RM-088)
 import kaizen  # factory/bin/kaizen.py: the weekly Kaizen report (RM-068)
@@ -983,6 +988,16 @@ def main(argv):
         print(f"{file} is revision {argv[2]} again ({digest[:12]}), recorded as a new revision")
     elif argv[:1] == ["grade"] and len(argv) == 2:
         sys.exit(in_project(argv[1], "grade"))
+    elif argv[:1] == ["council-report"] and len(argv) >= 2 and (opts := council.options(argv[2:])) is not None:
+        if argv[1] not in projects():
+            die(f"no project {argv[1]!r} in {HOME / 'projects'}; onboard it first")
+        try:
+            c = proc.central_config(HOME).get("council")
+            rep = council.report(HOME / "work" / argv[1] / "jobs", opts["--last"],
+                                 c.get("decision_days", 14) if isinstance(c, dict) else 14)
+        except (OSError, ValueError) as e:
+            die(str(e))
+        print(json.dumps(rep, indent=2) if opts["--json"] else council.text(rep))
     elif argv[:2] == ["evidence", "verify"] and len(argv) == 3:
         verify_evidence(argv[2])
     elif argv[:1] == ["test-drive"] and (len(argv) == 1 or (len(argv) == 3 and argv[1] == "--pace"
