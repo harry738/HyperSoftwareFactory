@@ -7,6 +7,7 @@ Uses the real ssh-keygen in a temporary home; prints a skip line and exits 0 whe
 No network or model.
 """
 
+import hashlib
 import importlib.machinery
 import importlib.util
 import json
@@ -66,6 +67,31 @@ def bundle(mod, j, commit=SHA, round_=None, result="PASS", gate_commit=None):
     evidence.write(os.environ["FACTORY_HOME"], mod.JOBS / j["id"], entries)
 
 
+LOG, LINES = b"AC-1 held\n", b'{"version": 1, "lines": {}}'
+
+
+def proof_bundle(mod, j, rnd=None, log=LOG, lines=LINES):
+    """A signed bundle with holdouts and mutation entries; the files they name are written when their hash is set."""
+    rnd = j["round"] if rnd is None else rnd
+    d = mod.JOBS / j["id"]
+    sha = lambda b: None if b is None else hashlib.sha256(b).hexdigest()  # noqa: E731
+    if log is not None:
+        (d / "holdouts").mkdir(exist_ok=True)
+        (d / "holdouts" / f"round-{rnd}-holdouts.log").write_bytes(log)
+    if lines is not None:
+        (d / f"round-{rnd}").mkdir(exist_ok=True)
+        (d / f"round-{rnd}" / "checks-mutation-lines.json").write_bytes(lines)
+    entries = [{"kind": "commit", "job": j["id"], "round": j["round"], "commit": SHA},
+               {"kind": "gate", "round": j["round"], "result": "PASS", "commit": SHA,
+                "required": ["holdouts", "mutation"]},
+               {"kind": "criteria", "map": {"AC-1": {"criterion": "works", "reviews": {}}}},
+               {"kind": "holdouts", "round": rnd, "commit": SHA, "result": "PASS", "log_sha256": sha(log)},
+               {"kind": "mutation", "round": rnd, "commit": SHA, "result": "85.0 (minimum 80)", "score": 85.0,
+                "min_score": 80, "lines_sha256": sha(lines)}]
+    evidence.write(os.environ["FACTORY_HOME"], d, entries)
+    return d
+
+
 def one_reason(stops):
     assert len(stops) == 1 and stops[0].startswith("evidence bundle:"), stops
     return stops[0]
@@ -112,6 +138,55 @@ def test_valid_bundle_passes_and_each_fault_is_one_reason():
         j["reviewed_head"] = None
         assert "reviewed head" in one_reason(mod.evidence_stop(j))
         assert one_reason(mod.always_stop(j))
+
+
+def test_untouched_proof_files_pass():  # #521
+    with tempfile.TemporaryDirectory(prefix="factory-rm012-") as td:
+        mod = load_job(Path(td))
+        j = make_job(mod, Path(td))
+        proof_bundle(mod, j)
+        assert mod.evidence_stop(j) == [] and mod.always_stop(j) == []
+
+
+def test_an_edited_holdouts_log_stops_the_merge():  # #521
+    with tempfile.TemporaryDirectory(prefix="factory-rm012-") as td:
+        mod = load_job(Path(td))
+        j = make_job(mod, Path(td))
+        d = proof_bundle(mod, j)
+        with open(d / "holdouts" / "round-1-holdouts.log", "ab") as f:
+            f.write(b"x")
+        reason = one_reason(mod.evidence_stop(j))
+        assert "holdouts/round-1-holdouts.log" in reason and "changed" in reason, reason
+        one_reason(mod.always_stop(j))
+
+
+def test_a_deleted_mutation_lines_file_stops_the_merge():  # #521
+    with tempfile.TemporaryDirectory(prefix="factory-rm012-") as td:
+        mod = load_job(Path(td))
+        j = make_job(mod, Path(td))
+        d = proof_bundle(mod, j)
+        (d / "round-1" / "checks-mutation-lines.json").unlink()
+        reason = one_reason(mod.evidence_stop(j))
+        assert "checks-mutation-lines.json" in reason and "missing" in reason, reason
+
+
+def test_proof_round_nulls_and_gate_off():  # #521
+    with tempfile.TemporaryDirectory(prefix="factory-rm012-") as td:
+        mod = load_job(Path(td))
+        j = make_job(mod, Path(td))
+        proof_bundle(mod, j, rnd=0)  # a round that is not a positive int
+        one_reason(mod.evidence_stop(j))
+        d = mod.JOBS / j["id"]
+        shutil.rmtree(d / "holdouts")
+        shutil.rmtree(d / "round-0")
+        proof_bundle(mod, j, log=None, lines=None)  # null hashes name no file
+        assert not (d / "holdouts").exists() and mod.evidence_stop(j) == []
+        proof_bundle(mod, j)
+        with open(d / "holdouts" / "round-1-holdouts.log", "ab") as f:
+            f.write(b"x")
+        one_reason(mod.evidence_stop(j))
+        mod.CONFIG = {**mod.CONFIG, "evidence_gate": False}
+        assert mod.evidence_stop(j) == []
 
 
 def drive_review_to_approve(mod, j, sha, post=None):

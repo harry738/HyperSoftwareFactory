@@ -42,9 +42,8 @@ reads during checks; the approval binds whether it exists. POST /<slug>/sync {["
 the last `factory roadmap <project> sync` wrote to roadmap.status.json, for the Roadmap view. Read-only.
 
 /<slug>/evidence.json maps each of a central project's jobs to its evidence bundle's state (RM-091): pass, fail
-with the problem, or missing (no bundle, or one from an earlier round), from `evidence.verify()`. Unlike `factory
-evidence verify` (which does not re-hash yet; that follows after #429), the badge, like `factory status`, also re-hashes
-the holdouts log and mutation lines the bundle names. Read-only; verify needs only evidence.allowed_signers, never the
+with the problem, or missing (no bundle, or one from an earlier round), from `evidence.verify()`. The badge re-hashes
+the holdouts log and mutation lines the bundle names, as `factory evidence verify` and `factory status` do. Read-only; verify needs only evidence.allowed_signers, never the
 signing key.
 
 config/projects.yaml is gitignored: this repo is public, and the registry names
