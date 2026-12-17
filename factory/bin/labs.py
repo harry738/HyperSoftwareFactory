@@ -14,6 +14,7 @@ ledger refuses the reservation, and a lab or limit that is not configured is nev
 """
 
 import json
+import math
 import os
 import threading
 import time
@@ -41,7 +42,8 @@ def folder(home):
 
 
 def number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    """A real, finite number: json.loads takes NaN and Infinity, and a NaN `at` would hold no slot."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 @contextmanager
@@ -107,9 +109,14 @@ def lab_headroom(entry, project_name, lab, job, n, lines, home=None, quota_dir=N
     for window in WINDOWS:
         key = f"quota_{window}_pct"
         pct = entry.get(key, proc.LAB_DEFAULTS[key])
+        if not number(pct):
+            return f"labs.{lab}.{key}: not set to a number, and a gate that is not a number is no gate"
         w = quota.get(window)
         used = w.get("utilization") if isinstance(w, dict) else None
-        if number(used) and used * 100 >= pct and isinstance(w.get("reset_at"), str) and w["reset_at"] > stamp:
+        # a NaN or +/-Infinity reading (json.loads takes them) refuses, as it did before number() checked finite
+        if (isinstance(used, (int, float)) and not isinstance(used, bool)
+                and (not math.isfinite(used) or not used * 100 < pct)
+                and isinstance(w.get("reset_at"), str) and w["reset_at"] > stamp):
             return (f"labs.{lab}.{key}: the {window} window is {used:.0%} used (the gate is at {pct}%) "
                     f"until {w['reset_at']}")
     slots = list(held(lines, lab, now, life))
