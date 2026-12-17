@@ -213,6 +213,8 @@ A project's `config.json` may hold `schedule`, `tests` and `merge` blocks beside
 
 An approved job merges without a person only when `unattended_merge` is the JSON boolean `true`, the run profile is valid and, if the project has a `merge` block, its `mode` is `"unattended"`. A `merge` block without `mode` counts as `"supervised"`, so adding the block keeps a person merging until `mode` says otherwise; `"unattended"` on its own allows nothing that `unattended_merge` does not. Always-stop rules, `sensitive_paths` and the `human-merge` label still send a job to a person whatever the profile says.
 
+A project may also hold a `deploy` block (`RM-062`), checked the same way. Its one key, `deploy.health_url`, is an http or https URL without credentials. Once base CI is green on a factory merge commit that is still the base branch's newest commit, `factory/bin/job watch` probes the URL with `factory/bin/health.py`; an unhealthy result, or no answer within 180 seconds, opens the same revert PR for a person as red CI does. Default: absent, so nothing is probed.
+
 ## Central container limits
 
 `$FACTORY_HOME/config.json` is the factory-wide configuration, next to `projects/` and `work/`. Besides `runner`, it has a `containers` block that states the most any project's job containers may do. Only the operator edits it: no job container mounts the factory home, and a project's `config.json` can only choose at or below each limit. A missing file or block, or a missing key, takes the default.

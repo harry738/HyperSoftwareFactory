@@ -28,7 +28,8 @@ Usage:
   job merge-main <job>           a PR that conflicts with the base: start a round that merges it
   job split <job>                file a NEEDS-SPLIT spec's `## Children` list as issues, blocked_by linked (RM-092)
   job line                       recount the checks that stopped the line and clear the ones that recovered
-  job watch                      RM-062: base CI on each factory merge commit; red opens a revert PR for the operator
+  job watch                      RM-062: base CI (then deploy.health_url) on each factory merge commit; red opens a
+                                 revert PR for the operator
   job agents <job> <json>        record the routed agent set (called by factory/bin/route); the JSON must pass
                                  proc.agents_problem() as version 1 or 2, else it is refused and nothing is saved
   job sync <job>                 refresh reviews, gate and cost from the job's files
@@ -88,6 +89,9 @@ REPO, JOBS, WORKTREES = LAYOUT["repo"], LAYOUT["jobs"], LAYOUT["worktrees"]
 BIN = Path(__file__).resolve().parent
 CONFIG = json.loads(LAYOUT["config"].read_text())
 GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))  # tests point this at a stand-in
+HEALTH = shlex.split(os.environ["FACTORY_HEALTH"]) if "FACTORY_HEALTH" in os.environ else [
+    sys.executable, str(BIN / "health.py")]  # RM-062 deploy probe; tests point this at a stand-in
+HEALTH_TIMEOUT = float(os.environ.get("FACTORY_HEALTH_TIMEOUT", 180))  # whole probe; its own window is ~80 s
 LABELS = CONFIG["labels"]
 BASE = CONFIG["base_branch"]
 MARKER = "<!-- factory -->"
@@ -2102,7 +2106,14 @@ def cmd_watch():
     """RM-062: for each job the factory merged, read the base's CI on its merge commit. Green, once every check has
     finished with a passing outcome, ends the watch; unreadable, empty, unfinished or cancelled waits for a later run.
     Red opens a revert PR labelled human-merge, which the factory never merges, and logs a `post-merge-red` row in
-    events.jsonl."""
+    events.jsonl. With config.json deploy.health_url, green CI then runs factory/bin/health.py once on that URL, and
+    an unhealthy deploy, or a probe with no answer within HEALTH_TIMEOUT, is red too. Only a merge commit that is still
+    the base's newest commit is probed, read just before the probe and again after an unhealthy result: a deploy
+    failure is never blamed on an older merge."""
+    url = (CONFIG.get("deploy") or {}).get("health_url")
+
+    def tip():
+        return run(["git", "ls-remote", "origin", f"refs/heads/{BASE}"], check=False).stdout.split()[:1]
     for listed in all_jobs():
         if listed.get("watch") != "pending":
             continue
@@ -2119,6 +2130,23 @@ def cmd_watch():
             red = sorted({name for name, _, outcome in checks if outcome in RED})
             if not red and any(status != "completed" or outcome not in PASSED for _, status, outcome in checks):
                 continue  # unfinished, or cancelled or never run (unproven): a rerun can still decide it
+            newest = tip() if not red and url else None
+            if not red and url and not newest:
+                continue  # the base's tip is unreadable: a later run decides
+            if not red and url and newest == [sha]:  # an older merge: green on CI alone, now and on later runs
+                # ponytail: assumes base CI green means the deploy is done; the probe retries for its bounded window
+                try:  # under watch.lock: a server that drips bytes must not hold the loop
+                    res = subprocess.run([*HEALTH, url], cwd=REPO, capture_output=True, text=True,
+                                         timeout=HEALTH_TIMEOUT)
+                    got = json_or_none(res.stdout) if res.returncode else None
+                    reason = None if not res.returncode else isinstance(got, dict) and got.get("reason") or "no result"
+                except subprocess.TimeoutExpired:  # fail closed
+                    reason = f"no result within {HEALTH_TIMEOUT:g}s"
+                newest = tip() if reason else newest  # a merge that landed during the probe may own the failure
+                if not newest:
+                    continue  # unreadable: a later run probes again
+                if reason and newest == [sha]:
+                    red = ["deploy health: " + reason]
             j["watch"] = "red" if red else "green"
             if red:
                 try:
@@ -2146,9 +2174,9 @@ def open_revert(job, sha, red):
         run(["git", "push", "origin", f"HEAD:refs/heads/{branch}"], cwd=tmp)
     finally:
         run(["git", "worktree", "remove", "--force", str(tmp)], check=False)
-    body = (f"{MARKER}\n{BASE} CI failed on {sha}, the merge commit of #{job['pr']}: {', '.join(red)}.\n\n"
+    body = (f"{MARKER}\n{BASE} failed after {sha}, the merge commit of #{job['pr']}: {', '.join(red)}.\n\n"
             "This reverts it. The factory never merges this PR; the operator decides.")
-    return gh("pr", "create", "--base", BASE, "--head", branch, "--title", f"Revert #{job['pr']}: {BASE} CI is red",
+    return gh("pr", "create", "--base", BASE, "--head", branch, "--title", f"Revert #{job['pr']}: {BASE} is red",
               "--body", proc.footer(body, current_policy()), "--label", LABELS["human_merge"]).strip()
 
 

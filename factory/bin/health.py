@@ -1,4 +1,4 @@
-"""Post-deploy health probe (RM-071, first slice). Not wired into run or job yet.
+"""Post-deploy health probe (RM-071, first slice). `job watch` runs it on config.json deploy.health_url (RM-062).
 
 Usage: python factory/bin/health.py <url> [--expect-status 200] [--contains TEXT] [--need 3]
            [--attempts 10] [--interval 3] [--timeout 5]
