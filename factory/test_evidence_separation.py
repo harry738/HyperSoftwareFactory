@@ -275,9 +275,18 @@ def test_old_usage_rows_and_a_job_without_agents_still_write():
     assert entry["builder"] == {"ref": None, "family": "anthropic"} and entry["result"] == "refuse", entry
     assert by_reviewer(b)["code"]["family"] is None
     assert evidence.verify(home, b) is None
-    # A builder ref whose lab the labs block no longer has: no bundle, and write_evidence() does not raise.
-    home, why = write_evidence("lost-lab", builder="gonelab:x")
-    assert home is None and "gonelab" in why, why
+    # A builder ref whose lab the labs block no longer has (#506): the bundle is written with the builder's family
+    # None, and the separation entry refuses even though every reviewer is another family.
+    home, b = write_evidence("lost-lab", builder="gonelab:x", separation="required")
+    entry = separation(b)
+    assert entry["builder"] == {"ref": "gonelab:x", "family": None} and entry["result"] == "refuse", entry
+    assert evidence.verify(home, b) is None
+
+
+def test_a_review_entry_ignores_a_matching_session_from_another_round():  # #506
+    _, b = write_evidence("other-round", separation="off", stamps={"code": "c0", "redteam": "r1"})
+    code = by_reviewer(b)["code"]
+    assert (code["lab"], code["family"], code["session"]) == (None, None, "c0"), code
 
 
 def test_no_council_entry_even_with_a_council_folder():
