@@ -177,6 +177,31 @@ def test_forged_review_stamp_is_not_recorded():
         assert mod.sync(j)["review_commits"] == {"code": None}  # only the line run writes counts
 
 
+def test_stale_review_is_refused_whatever_the_reviewer_wrote_under_the_stamp():
+    with tempfile.TemporaryDirectory(prefix="factory-rm091-stale-") as td:
+        tmp = Path(td)
+        mod = load_job(tmp)
+        wt, reviewed = setup(tmp, ("app.py", "x = 3\n"))
+        j = make_job(mod, wt, reviewed)
+        head = sh(wt, "rev-parse", "HEAD")
+        rv = mod.JOBS / j["id"] / "round-1" / "review-code.md"
+        body = rv.read_text().split("\n", 2)[2]
+
+        def refused(stamp):
+            rv.write_text(f"VERDICT: PASS\n{stamp}\n{body}")
+            try:
+                mod.check_reviews_done(j)
+            except mod.Refused as e:
+                assert "written for another commit" in str(e), e
+                return True
+            return False
+
+        assert refused(f"COMMIT: {reviewed}")
+        assert refused(f"COMMIT: {reviewed}\ncommit: {head}")  # the engine's line wins over a later key
+        assert refused("COMMIT: a")  # a malformed stamp is not an unstamped review
+        assert not refused(f"COMMIT: {head}")
+
+
 def test_code_change_goes_back_to_review():
     td, mod, wt, reviewed, merged, saved = run_case(("app.py", "x = 3\n"))
     with td:
