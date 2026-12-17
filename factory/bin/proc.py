@@ -734,9 +734,9 @@ def _council_problem(council, central):
         except ValueError as e:
             return f"{where}: {e}"
         if lab != "claude":
-            return f"{where}: {ref} is on lab {lab}; seats are claude-only for now"
+            return f"{where}: {json.dumps(ref)} is on lab {lab}; seats are claude-only for now"
         if ":" in ref:
-            return f"{where}: write bare model names for claude ({ref})"
+            return f"{where}: write bare model names for claude ({json.dumps(ref)})"
         if isinstance(listed, dict) and model not in listed:
             return f"{where}: {model} is not a model claude lists in the central labs.claude.models"
     if not _limit(council.get("max_jobs_per_day"), "max_jobs_per_day"):

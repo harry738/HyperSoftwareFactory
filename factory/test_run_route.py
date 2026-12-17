@@ -53,6 +53,10 @@ def refused(n, field, agents):
 def test_set_up():
     tr.set_up()
     tr.test_onboard_registers_clones_and_reports()
+    # a version 2 job needs the central labs block (proc.agents_problem), which run checks again at use (#503)
+    models = {m: "anthropic" for m in ("fable", "opus", "sonnet", "haiku")}
+    (tr.HOME / "config.json").write_text(json.dumps({"labs": {"claude": {"family": "anthropic", "models": models,
+                                                                          "roles": "*"}}}))
 
 
 def test_v1_job_runs_the_agent_files_model():
@@ -97,7 +101,12 @@ def test_a_holdout_ref_with_no_adapter_stops_the_job():
         why = refused(7, "holdout", v2(holdout="codex:gpt-x"))
     finally:
         tr.config(holdouts=False)
-    assert "no adapter for lab codex" in why, why
+    assert "lab codex" in why, why  # caught by the whole-object check before the builder runs
+
+
+def test_a_hand_edited_model_the_lab_does_not_list_stops_the_job():
+    why = refused(8, "builder", v2(builder="claude:mythos"))  # #503: job.json edited after `job agents` saved it
+    assert "lab claude does not list mythos" in why, why
 
 
 if __name__ == "__main__":

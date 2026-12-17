@@ -7,6 +7,7 @@ In-memory dicts only: no FACTORY_HOME, no subprocess, no model, no network.
 """
 
 import copy
+import json
 import sys
 from pathlib import Path
 
@@ -416,6 +417,13 @@ def test_shadow_council_seat_refs():
         assert "codex:gpt-x" in why and "claude-only" in why, why
     refused({"council": shadow(seats={"risk": "claude:fable"})}, PROJECT_CONFIG,
             "central council.seats.risk: write bare model names for claude")
+
+
+def test_shadow_council_seat_refs_are_quoted():
+    """#492: a seat ref goes into the refusal escaped, so a newline in it cannot forge a log line."""
+    for ref in ("codex:gpt\nINJECTED", "claude:x\nINJECTED"):
+        why = proc.labs_problem({"council": shadow(seats={"risk": ref})}, PROJECT_CONFIG, PROJECT)
+        assert json.dumps(ref) in why and "\n" not in why, why
 
 
 def test_shadow_council_seat_models_checked_against_labs():

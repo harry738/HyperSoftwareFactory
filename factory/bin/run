@@ -1059,6 +1059,9 @@ def recorded_model(j, role):
         return None, f"agents.{role}: {e}"
     if lab not in proc.LAB_ADAPTERS:
         return None, f"agents.{role}: no adapter for lab {lab} in this HSF version"
+    # #503: job.json may be hand-edited after `job agents` saved it; check the whole object again, as at save
+    if why := proc.agents_problem(agents, CENTRAL, CONFIG, os.environ["FACTORY_PROJECT"]):
+        return None, f"agents.{why}"
     return model, None
 
 
