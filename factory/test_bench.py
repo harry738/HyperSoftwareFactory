@@ -122,6 +122,8 @@ def test_import_keeps_validated_changes_and_drops_the_rest():
     assert bench.patch_files(feature["test_patch"]) == ["tests/test_feature.py"], feature["test_patch"]
     assert feature["problem_statement"] == "Add feature.txt\n\nWe need feature.txt.\n\nThanks.", feature["problem_statement"]
     assert kept[0]["problem_statement"] == "Add other.txt\n\nOther please.", kept[0]
+    assert feature["title"] == "Add feature.txt" and kept[0]["title"] == "Add other.txt", kept  # issue's, else PR's
+    assert all(t["tags"] == [] for t in kept), kept
     suite = json.loads((bench.bench_dir("bench-demo") / "demo-v1" / "suite.json").read_text())
     assert suite["frozen"] is False and suite["smoke"] == [] and suite["test_cmd"] == TEST_CMD, suite
     assert bench.read_rows(bench.bench_dir("bench-demo") / "demo-v1" / "tasks.jsonl") == kept
@@ -283,6 +285,14 @@ def test_setup_onboards_the_bench_project_with_the_offline_gh():
 
 
 def test_run_scores_each_task_and_resumes():
+    # demo-v1-1 loses the optional title and tags, as a row imported before them; demo-v1-2 keeps both.
+    tasks_file = bench.bench_dir("bench-demo") / "demo-v1" / "tasks.jsonl"
+    stripped = [{k: v for k, v in t.items() if t["instance_id"] != "demo-v1-1" or k not in ("title", "tags")}
+                for t in bench.read_rows(tasks_file)]
+    bench.write_rows(tasks_file, stripped)
+    tasks = {t["instance_id"]: t for t in bench.load_suite("bench-demo", "demo-v1")[1]}
+    assert "title" not in tasks["demo-v1-1"] and "tags" not in tasks["demo-v1-1"], tasks
+    assert tasks["demo-v1-2"]["title"] == "Add feature.txt" and tasks["demo-v1-2"]["tags"] == [], tasks
     run_dir = bench.run_suite("bench-demo", "demo-v1")
     rows = {r["instance_id"]: r for r in bench.read_rows(run_dir / "results.jsonl")}
     feature, other = rows["demo-v1-2"], rows["demo-v1-1"]
@@ -291,6 +301,7 @@ def test_run_scores_each_task_and_resumes():
     assert other["status"] == "unresolved" and other["reason"] == "hidden tests failed", other
     brief = json.loads((run_dir / "demo-v1-2" / "brief.json").read_text())
     assert sorted(brief) == ["instance_id", "problem_statement"], brief  # the hidden tests never reach the job
+    assert {"title", "tags"} <= set(tasks["demo-v1-2"]), tasks  # nor do the row's title and tags
     assert (run_dir / "demo-v1-2" / "branch.bundle").exists() and (run_dir / "demo-v1-2" / "jobs" / "events.jsonl").exists()
     assert not (HOME / "work" / "bench-demo" / "jobs").exists()
     # The hidden tests never reach the job: not as a file in its checkout, not as an object in the engine's clone

@@ -340,10 +340,10 @@ def validate(mirror, suite, base, fix, test_patch, work):
 
 
 def brief(source, pr):
-    """The linked issue's title and body when the PR closes one, else the PR's; code removed."""
+    """(title, title and body with code removed) of the linked issue when the PR closes one, else of the PR."""
     refs = pr.get("closingIssuesReferences") or []
     item = gh_json("issue", "view", str(refs[0]["number"]), "-R", source, "--json", "title,body") if refs else pr
-    return f"{item['title']}\n\n{clean_brief(item.get('body'))}".strip()
+    return item["title"], f"{item['title']}\n\n{clean_brief(item.get('body'))}".strip()
 
 
 def import_suite(project, source, name, limit=20, clone_from=None, test_cmd=None):
@@ -379,13 +379,14 @@ def import_suite(project, source, name, limit=20, clone_from=None, test_cmd=None
                 base = git("rev-parse", f"{fix}^1", cwd=mirror).strip()
                 test_patch = split_change(mirror, base, fix, suite["test_globs"])
                 f2p, p2p = validate(mirror, suite, base, fix, test_patch, Path(tmp) / str(pr["number"]))
-                text = brief(source, pr)
+                title, text = brief(source, pr)
             except BenchError as e:
                 dropped.append({"source_pr": pr["number"], "reason": str(e)})
                 continue
             kept.append({"instance_id": f"{name}-{len(kept) + 1}", "repo": str(mirror), "base_commit": base,
                          "problem_statement": text, "test_patch": test_patch, "FAIL_TO_PASS": f2p,
-                         "PASS_TO_PASS": p2p, "source_pr": pr["number"], "fix_sha": fix})
+                         "PASS_TO_PASS": p2p, "source_pr": pr["number"], "fix_sha": fix,
+                         "title": title, "tags": []})
     folder.mkdir(exist_ok=True)
     write_rows(folder / "tasks.jsonl", kept)
     write_rows(folder / "dropped.jsonl", dropped)
