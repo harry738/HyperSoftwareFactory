@@ -235,6 +235,13 @@ def test_a_session_line_not_on_line_3_under_the_commit_stamp_is_not_used():
     assert job.review_session(d / "absent.md") is None
 
 
+def test_a_review_entry_names_the_commit_on_line_2_not_a_later_key():
+    _, b = write_evidence("later-key", separation="off", stamps={"code": f"c1\ncommit: {'d' * 40}", "redteam": "r1"})
+    reviews = by_reviewer(b)
+    assert (reviews["code"]["commit"], reviews["code"]["session"]) == (SHA, "c1"), reviews["code"]
+    assert reviews["redteam"]["commit"] == SHA, reviews["redteam"]
+
+
 def test_shadow_and_required_add_one_separation_entry_after_the_reviews():
     for sep in ("shadow", "required"):
         home, b = write_evidence(f"sep-{sep}", separation=sep)

@@ -70,7 +70,7 @@ Zero or more, one per reviewer in the job's `reviews`.
 |---|---|---|---|
 | `reviewer` | string | yes | reviewer name, e.g. `code`, `redteam` |
 | `verdict` | string | yes | the job's recorded verdict for it, e.g. `PASS`, `CHANGES`, `pending` |
-| `commit` | string/null | yes | the review file's `COMMIT:`; null when there is no review file |
+| `commit` | string/null | yes | the review file's `COMMIT:` stamp, line 2, a full 40-character hash; null when there is none |
 | `lab` | string/null | yes | lab of the latest usage row of that reviewer with `session` (`RM-089`) |
 | `family` | string/null | yes | family of that row |
 | `session` | string/null | yes | the review file's `SESSION:` stamp, line 3 |
