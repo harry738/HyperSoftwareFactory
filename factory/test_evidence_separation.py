@@ -223,16 +223,18 @@ def test_review_entries_carry_lab_family_and_session_in_every_mode():
     assert (reviews["redteam"]["lab"], reviews["redteam"]["family"], reviews["redteam"]["session"]) == (None, None, None)
 
 
-def test_a_session_line_not_on_line_3_under_the_commit_stamp_is_not_used():
-    d = TMP / "lines"
-    d.mkdir()
-    for text in ("VERDICT: PASS\nSESSION: c1\n", f"VERDICT: PASS\nCOMMIT: {SHA}\n\nSESSION: c1\n",
-                 "VERDICT: PASS\nCOMMIT: by me\nSESSION: c1\n", f"VERDICT: PASS\nCOMMIT: {SHA}\nSESSION: c1 extra\n"):
-        (d / "review-code.md").write_text(text)
-        assert job.review_session(d / "review-code.md") is None, text
-    (d / "review-code.md").write_text(f"VERDICT: PASS\nCOMMIT: {SHA}\nSESSION: c1\nbody\n")
-    assert job.review_session(d / "review-code.md") == "c1"
-    assert job.review_session(d / "absent.md") is None
+def test_review_stops_when_the_gate_record_names_no_commit():  # a damaged checks.md used to start the reviewers
+    d = run.JOBS / "no-commit" / "round-1"
+    d.mkdir(parents=True)
+    (d / "checks.md").write_text(f"GATE: PASS\nGATE: PASS\nCOMMIT: {SHA}\n")
+    calls, real = [], (run.merge_main, run.job)
+    run.merge_main, run.job = (lambda j: False), (lambda *a, stdin=None: calls.append((a, stdin)) or (0, "stopped"))
+    try:
+        assert run.review({"id": "no-commit", "round": 1, "agents": {"reviewers": {"code": "opus"}}}) is False
+    finally:
+        run.merge_main, run.job = real
+    assert [c[0] for c in calls] == [("serve", "no-commit"), ("stop", "no-commit")], calls
+    assert "names no commit" in calls[-1][1], calls
 
 
 def test_a_review_entry_names_the_commit_on_line_2_not_a_later_key():

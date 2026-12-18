@@ -125,6 +125,7 @@ import harness
 import labs
 import pins
 import proc
+import round_record
 
 proc.setup()
 
@@ -835,18 +836,17 @@ def council_packet(j):
     """The engine-built packet every seat reads: eight fenced parts, cut to PACKET_LIMIT characters in all."""
     d, n = JOBS / j["id"], j["round"]
     rd = d / f"round-{n}"
-    checks = (rd / "checks.md").read_text() if (rd / "checks.md").exists() else ""
-    commit = re.search(r"^COMMIT: (\w+)", checks, re.M)
+    gate = round_record.read_gate(rd / "checks.md")
     stat = ""
-    if commit:
-        stat = subprocess.run(["git", "diff", "--stat", f"origin/{CONFIG['base_branch']}...{commit.group(1)}"],
+    if gate.get("COMMIT"):
+        stat = subprocess.run(["git", "diff", "--stat", f"origin/{CONFIG['base_branch']}...{gate['COMMIT']}"],
                               cwd=REPO if DOCKER else j["worktree"], capture_output=True, text=True).stdout.strip()
     reviews = [f"{f.name}\n{first_line(f)}\n{section(f.read_text(), 'Evidence')}" for f in sorted(rd.glob("review-*.md"))]
     stops = j.get("always_stop") or []
     texts = {"Issue title": j["title"],
              "Spec acceptance criteria": section((d / "spec.md").read_text(), "Acceptance criteria")
              if (d / "spec.md").exists() else "",
-             "Gate result and COMMIT": "\n".join(re.findall(r"^(?:GATE|COMMIT):.*$", checks, re.M)),
+             "Gate result and COMMIT": "\n".join(f"{k}: {gate[k]}" for k in ("GATE", "COMMIT") if k in gate),
              "Reviews": "\n\n".join(reviews),
              "Decision": first_line(d / "decision.md") or "",
              "Always-stop reasons": "\n".join(stops) if isinstance(stops, list) else str(stops),
@@ -1103,7 +1103,7 @@ def build(j):
         newest = max((p.stat().st_mtime for p in prev.glob("*")), default=0)
         if feedback and feedback.stat().st_mtime > newest:
             message += f" Feedback came in: read {feedback.name} and address it, commit, and update build.md for round {n}."
-        elif first_line(prev / "checks.md") == "GATE: FAIL":
+        elif round_record.read_gate(prev / "checks.md").get("GATE") == "FAIL":
             message += f" The gate failed: read round-{n - 1}/checks.md and checks.log, fix it, commit, and update build.md."
         else:
             message += f" Round {n - 1} reviews are in round-{n - 1}/. Address every VERDICT: CHANGES, commit, and update build.md for round {n}."
@@ -1152,7 +1152,9 @@ def review(j):
     rd = JOBS / j["id"] / f"round-{n}"
     job("serve", j["id"])  # starts the shared review dev server again if it died
     reviewers = j["agents"]["reviewers"]
-    commit = re.search(r"^COMMIT: (\w+)", (rd / "checks.md").read_text(), re.M).group(1)  # what the gate passed
+    commit = round_record.read_gate(rd / "checks.md").get("COMMIT")  # what the gate passed
+    if not commit:
+        return stop(j, f"round-{n}/checks.md names no commit; the reviewers do not start")
 
     here = REPO if DOCKER else j["worktree"]  # docker mode: the engine's clone, never the job's
 
