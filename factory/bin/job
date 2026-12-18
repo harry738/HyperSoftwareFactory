@@ -81,6 +81,7 @@ import evidence  # the signed evidence bundle, factory/bin/evidence.py
 import kaizen  # RM-110 per-job journal rows, factory/bin/kaizen.py
 import ledger  # RM-111 property ledger, factory/bin/ledger.py
 import proc  # helpers shared by the factory scripts, factory/bin/proc.py
+import round_record  # the one reader of gate and review records, factory/bin/round_record.py
 
 proc.setup()
 
@@ -589,20 +590,18 @@ def sync(job):
         }
     if job["round"]:
         rd = round_dir(job)
-        gate = header(rd / "checks.md").get("GATE") if (rd / "checks.md").exists() else None
-        job["gate"] = gate
+        job["gate"] = round_record.read_gate(rd / "checks.md").get("GATE")
         if job["agents"] and job["stage"] in {"review", "approve", "merging", "merged", "needs-human"}:
             job["reviews"], job["review_commits"] = {}, {}
             for r in reviewers(job):
-                line = first_line(rd / f"review-{r}.md")
-                m = re.fullmatch(r"VERDICT:\s*(PASS|CHANGES|BLOCKED)", line or "")
-                verdict = m.group(1) if m else ("pending" if line is None else "invalid")
+                record = round_record.read_review(rd / f"review-{r}.md")
+                verdict = record.verdict or ("invalid" if (rd / f"review-{r}.md").exists() else "pending")
                 if verdict in {"PASS", "CHANGES"} and not has_evidence(rd / f"review-{r}.md"):
                     verdict = "no-evidence"  # a review that cites nothing wasn't done
                 if r == "code" and verdict == "PASS" and ac_problems(d, rd / "review-code.md"):
                     verdict = "CHANGES"  # RM-079: a FAIL or a missing AC verdict never approves
                 job["reviews"][r] = verdict
-                job["review_commits"][r] = review_commit(rd / f"review-{r}.md")  # RM-003; none for an in-session review
+                job["review_commits"][r] = record.commit  # RM-003; none for an in-session review
     job["cost_usd"] = cost_usd(job)
     return job
 
@@ -696,24 +695,6 @@ def rows(path):
     return [json.loads(l) for l in path.read_text().splitlines() if l.strip()] if path.exists() else []
 
 
-def review_commit(path):
-    """The commit run stamped a review file with: line 2 exactly, the line run writes; header() would let a later
-    COMMIT key the reviewer wrote win. None when there is none."""
-    stamp = path.read_text().splitlines()[1:2] if path.exists() else []
-    m = re.fullmatch(r"COMMIT: ([0-9a-f]{40})", stamp[0]) if stamp else None
-    return m.group(1) if m else None
-
-
-def review_session(path):
-    """The session run stamped a review file with (RM-089): line 3 exactly, under the line 2 COMMIT: stamp, as job
-    sync reads the commit; header() would let a SESSION key the reviewer wrote win. None when there is none."""
-    lines = path.read_text().splitlines()[1:3] if path.exists() else []
-    if len(lines) < 2 or not re.fullmatch(r"COMMIT: \S+", lines[0]):
-        return None
-    m = re.fullmatch(r"SESSION: (\S+)", lines[1])
-    return m.group(1) if m else None
-
-
 def review_run(usage, r, session, rnd):
     """A review entry's session and the lab and family of the latest usage row of reviewer r with that session in
     round rnd; the lab and family are None when there is no session, no such row or the row lacks them."""
@@ -739,7 +720,7 @@ def separation_entries(job, usage, rd):
     reviewers, checked = [], ([] if builder else [("builder", None)])
     for r in ("code", "redteam"):
         ran = [u for u in usage if u.get("agent") == f"reviewer-{r}" and u.get("round") == job["round"]]
-        session = review_session(rd / f"review-{r}.md")
+        session = round_record.read_review(rd / f"review-{r}.md").session  # RM-089: the engine's stamp, line 3
         reviewers.append({"reviewer": r, "families": list(dict.fromkeys(u.get("family") for u in ran)),
                           "session": session})
         checked += [(f"{r} reviewer", u.get("family")) for u in ran] or [(f"{r} reviewer", None)]
@@ -766,7 +747,7 @@ def write_evidence(job):
     d, rd = job_dir(job["id"]), round_dir(job)
     try:
         sha = git(job, "rev-parse", head(job)).stdout.strip()
-        checks = header(rd / "checks.md") if (rd / "checks.md").exists() else {}
+        checks = round_record.read_gate(rd / "checks.md")
         usage = rows(d / "usage.jsonl")
         logged = [e.get("policy_id") for e in rows(JOBS / "events.jsonl") if e.get("job") == job["id"]]
         ids = dict.fromkeys([*(r.get("policy_id") for r in usage), *logged, current_policy()])
@@ -780,10 +761,10 @@ def write_evidence(job):
              "required": sorted(e["kind"] for e in proofs),
              **({"local_fail_overridden_by_ci": json.loads(checks["LOCAL_FAIL_OVERRIDDEN_BY_CI"])}  # #472
                 if "LOCAL_FAIL_OVERRIDDEN_BY_CI" in checks else {})},
-            *({"kind": "review", "reviewer": r, "verdict": v,
-               "commit": review_commit(rd / f"review-{r}.md"),
-               **review_run(usage, r, review_session(rd / f"review-{r}.md"), job["round"])}
-              for r, v in (job.get("reviews") or {}).items()),
+            *({"kind": "review", "reviewer": r, "verdict": v, "commit": record.commit,
+               **review_run(usage, r, record.session, job["round"])}
+              for r, v in (job.get("reviews") or {}).items()
+              for record in [round_record.read_review(rd / f"review-{r}.md")]),
             *separation_entries(job, usage, rd),
             {"kind": "criteria", "map": acceptance.trace(spec, {r: (rd / f"review-{r}.md").read_text()
                                                                 for r in (job.get("reviews") or {})
@@ -1097,7 +1078,8 @@ def check_reviews_done(job):
     require(not missing, f"round {job['round']} is missing reviews from: {', '.join(missing)}")
     # `run` stamps each review with the commit it read. A review from the in-session skill has no stamp.
     # The stamp wins over any later COMMIT key; with no valid stamp, a COMMIT key still has to name the head.
-    stamps = {r: review_commit(p) or header(p).get("COMMIT") for r in reviewers(job) for p in [rd / f"review-{r}.md"]}
+    stamps = {r: round_record.read_review(p).commit or header(p).get("COMMIT")
+              for r in reviewers(job) for p in [rd / f"review-{r}.md"]}
     stale = [r for r, c in stamps.items() if c and c != git(job, "rev-parse", head(job)).stdout.strip()]
     require(not stale, f"review-{stale[0]}.md was written for another commit" if stale else "")
     blocked = "BLOCKED" in job["reviews"].values()  # a blocked job goes to a human anyway
@@ -1285,7 +1267,7 @@ def advance(job, stage, disposition=None):
     elif old == "gate":
         checks = round_dir(job) / "checks.md"
         require(checks.exists(), f"run the gate first: factory/bin/gate {job['id']}")
-        h = header(checks)
+        h = round_record.read_gate(checks)
         file_flake_issue()  # the gate may have logged a flake
         require(h.get("COMMIT") == git(job, "rev-parse", head(job)).stdout.strip(),
                 "checks.md was written for another commit; run the gate again")
@@ -1317,8 +1299,7 @@ def advance(job, stage, disposition=None):
             # RM-003: what the reviews passed: the commit the round's checks.md (and changes.diff) is for, and only
             # while it is still the head. Anything else: none, and job merge sends the job back to review
             got = git(job, "rev-parse", "--verify", "-q", f"{head(job)}^{{commit}}", check=False)
-            checks = round_dir(job) / "checks.md"
-            c = header(checks).get("COMMIT") if checks.exists() else None
+            c = round_record.read_gate(round_dir(job) / "checks.md").get("COMMIT")
             job["reviewed_head"] = c if c and got.returncode == 0 and c == got.stdout.strip() else None
             written = write_evidence(job)  # RM-012: this round's bundle, before evidence_stop reads it
             job["always_stop"] = always_stop(job)
@@ -1340,7 +1321,7 @@ def advance(job, stage, disposition=None):
     elif old == "merging" and stage == "review":  # RM-003: the head moved past the reviewed one
         require(job.get("why"), "say why the job goes back to review")
         gated, sha = round_dir(job) / "merge-checks.md", git(job, "rev-parse", head(job)).stdout.strip()
-        h = header(gated) if gated.exists() else {}
+        h = round_record.read_gate(gated)
         require(h.get("GATE") == "PASS" and h.get("COMMIT") == sha, "the merge gate has not passed the branch head")
         route_reviewers(job)  # before next_round: a job it stops keeps its round (RM-089)
         reviews = job["reviews"]
@@ -1782,7 +1763,7 @@ def merge_alone(job):
         if gate.returncode != 0:
             return fail(f"The gate failed after syncing with {BASE}. "
                         f"See round-{job['round']}/merge-checks.md.\n\n{gate.stdout.strip()}")
-        gated = header(round_dir(job) / "merge-checks.md").get("COMMIT")  # GitHub merges this commit or nothing
+        gated = round_record.read_gate(round_dir(job) / "merge-checks.md").get("COMMIT")  # GitHub merges this commit or nothing
         tip = git(job, "rev-parse", head(job)).stdout.strip()
         if not gated or gated != tip:
             return fail(f"The merge gate passed commit {gated or '(none recorded)'}, but the branch head is {tip}, "

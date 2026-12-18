@@ -126,7 +126,8 @@ def test_merge_alone_keeps_post_ci_always_stop_recheck():
         mod.file_flake_issue = lambda: None
         mod.merge_when_allowed = lambda job, sha: merged_called.append(sha)
         mod.subprocess.run = lambda *a, **kw: SimpleNamespace(returncode=0, stdout="", stderr="")
-        mod.header = lambda p: {"COMMIT": "abc123"}
+        mod.round_record = SimpleNamespace(read_review=mod.round_record.read_review,
+                                           read_gate=lambda p: {"COMMIT": "abc123"})  # what merge-checks.md names
 
         def fake_git(job, *args, **kwargs):
             if args and args[0] == "push":
