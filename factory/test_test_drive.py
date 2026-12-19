@@ -306,14 +306,16 @@ def test_demo_drives_six_scenarios_and_serves_the_dashboard():
         projects = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/projects.json", timeout=10).read())
         assert [p["slug"] for p in projects] == ["demo"], projects  # the throwaway home only: no registry, no real home
         rounds = lambda n: (made / "home" / "work" / "demo" / "jobs" / jobs[n]["id"])
-        assert jobs[1]["stage"] == "merged" and jobs[1]["round"] == 1, jobs[1]  # clean APPROVE, merged
-        assert jobs[2]["stage"] == "merged" and jobs[2]["round"] == 2, jobs[2]
+        # RM-002: unattended merge needs the docker runner, so on the demo's local runner an approved job waits for a person
+        assert jobs[1]["stage"] == "needs-human" and jobs[1]["round"] == 1 and not jobs[1]["always_stop"], jobs[1]
+        assert jobs[2]["stage"] == "needs-human" and jobs[2]["round"] == 2, jobs[2]
         assert (rounds(2) / "round-1" / "checks.md").read_text().startswith("GATE: FAIL")  # the builder fixed it in round 2
-        assert jobs[3]["stage"] == "merged" and jobs[3]["round"] == 2, jobs[3]
+        assert jobs[3]["stage"] == "needs-human" and jobs[3]["round"] == 2, jobs[3]
         assert (rounds(3) / "round-1" / "review-code.md").read_text().startswith("VERDICT: CHANGES")
         assert jobs[4]["stage"] == "needs-human", jobs[4]
         assert "CLAUDE.md" in (rounds(4) / f"round-{jobs[4]['round']}" / "checks.md").read_text()  # a protected path
-        assert jobs[5]["stage"] == "merged", jobs[5]
+        assert jobs[5]["stage"] == "needs-human", jobs[5]
+        assert 'approved, but unattended merge needs runner "docker"' in out, out
         usage = [json.loads(line) for line in (rounds(5) / "usage.jsonl").read_text().splitlines()]
         assert [r["class"] for r in usage if r["agent"] == "builder"] == ["quota", "ok"], usage  # held, then resumed
         assert "usage limit" in out, out

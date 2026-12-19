@@ -1314,9 +1314,12 @@ def step(j):
             return advance(j, "needs-human")
         if not run_agent(j, "approver", f"PR: #{j['pr']}. Final round: {j['round']}."):
             return False
-        if first_line(d / "decision.md") == "APPROVE" and proc.unattended_merge(CONFIG) and not j.get("held"):
+        approved, blocked = first_line(d / "decision.md") == "APPROVE", proc.merge_problem(CONFIG, CENTRAL)
+        if approved and blocked is None and not j.get("held"):
             stage = "merging"
-        else:  # ESCALATE, or approved with unattended merge off: a person merges
+        else:  # ESCALATE, or approved with unattended merge refused: a person merges
+            if approved and blocked:
+                say(j, f"approved, but {blocked}: a person merges")
             return advance(j, "needs-human")
     if stage == "council":  # RM-066: the shadow council records its verdict; the job always goes on to a person
         try:

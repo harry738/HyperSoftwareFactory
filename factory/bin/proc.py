@@ -13,7 +13,8 @@
   schedule_open(...)      whether a run may start or resume a job now, under the project's schedule windows (RM-015)
   schema_problem(...)     a config.json schema_version this engine cannot read, named (RM-108)
   file_sha256(path)       the sha256 of a file, or None when it cannot be read (RM-108)
-  unattended_merge(...)   whether an approved job may merge without a person: unattended_merge, tightened by merge.mode
+  unattended_merge(...)   whether an approved job may merge without a person: unattended_merge, tightened by merge.mode,
+                          the docker runner and the evidence gate (merge_problem says why not)
   record_policy(...)      record a change to the central or project config.json as a policy revision; the policy id
   rollback_policy(...)    write an old policy revision back to its file, recorded as a new revision
   run_hosts(...)          docker mode: the names a run reaches on its private network, its test services and dev server
@@ -326,15 +327,27 @@ def evidence_gate_on(config):
     return v is not None and v is not False  # identity, not ==: 0 == False would turn it off
 
 
-def unattended_merge(config):
-    """Whether an approved job may merge without a person: only when unattended_merge is the JSON boolean true and a
-    merge block, if the project has one, sets mode "unattended" (a block without mode is supervised), and the run
-    profile is valid. The block only tightens: nothing in it lets a job merge that unattended_merge alone would not.
-    job and run both ask this."""
+def merge_problem(config, central):
+    """Why an approved job may not merge without a person, or None when it may: unattended_merge must be the JSON
+    boolean true, a merge block, if the project has one, must set mode "unattended" (a block without mode is
+    supervised), the run profile must be valid, the central runner must be "docker" (a missing runner is local) and
+    the project's evidence gate must be on. Each check only tightens."""
     merge = config.get("merge")
-    if "merge" in config and not (isinstance(merge, dict) and merge.get("mode") == "unattended"):
-        return False
-    return config.get("unattended_merge") is True and profile_problem(config) is None
+    if config.get("unattended_merge") is not True or (
+            "merge" in config and not (isinstance(merge, dict) and merge.get("mode") == "unattended")):
+        return "unattended merge is off in config.json (unattended_merge, merge.mode)"
+    if profile_problem(config) is not None:
+        return "the run profile is invalid"
+    if (central or {}).get("runner") != "docker":
+        return "unattended merge needs runner \"docker\" in the central config.json"
+    if not evidence_gate_on(config):
+        return "unattended merge needs the evidence gate on (evidence_gate in config.json)"
+    return None
+
+
+def unattended_merge(config, central):
+    """Whether an approved job may merge without a person: merge_problem finds nothing. job, run and policy ask this."""
+    return merge_problem(config, central) is None
 
 
 def setup():

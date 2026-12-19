@@ -28,7 +28,8 @@ def load_job(tmp):
     jobs_dir = tmp / "jobs"
     jobs_dir.mkdir(parents=True, exist_ok=True)
     mod.JOBS = jobs_dir
-    mod.CONFIG = {"unattended_merge": True, "sensitive_paths": [], "risk_tiers": {}}
+    mod.CONFIG = {"unattended_merge": True, "sensitive_paths": [], "risk_tiers": {}, "evidence_gate": True}
+    mod.CENTRAL = {**mod.CENTRAL, "runner": "docker"}  # unattended merge needs both
     mod.LABELS = {"human_merge": "human-merge", "needs_human": "needs-human"}
     mod.BASE = "main"
     mod.DOCKER = False
@@ -182,6 +183,26 @@ def test_merge_alone_stops_when_config_changes_during_ci_wait():
         assert not merged_called, f"merge_when_allowed should not be called: {merged_called}"
         saved = json.loads((mod.JOBS / j["id"] / "job.json").read_text(encoding="utf-8"))
         assert saved["stage"] == "needs-human", saved
+
+
+def test_approve_to_merging_is_refused_naming_why_without_the_docker_runner_or_the_evidence_gate():
+    """RM-002: job refuses approve -> merging, naming merge_problem's reason, on the local runner or with the gate off."""
+    with tempfile.TemporaryDirectory(prefix="factory-i323-refuse-") as td:
+        tmp = Path(td)
+        mod = load_job(tmp)
+        docker = mod.CENTRAL
+        for central, config, why in [({**docker, "runner": "local"}, mod.CONFIG, 'needs runner "docker"'),
+                                     ({k: v for k, v in docker.items() if k != "runner"}, mod.CONFIG, 'needs runner "docker"'),
+                                     (docker, {**mod.CONFIG, "evidence_gate": False}, "needs the evidence gate on")]:
+            mod.CENTRAL, mod.CONFIG = central, config
+            j = make_approved_job(mod, tmp)
+            try:
+                mod.advance(dict(j), "merging")
+                raise AssertionError(f"approve -> merging was allowed: {central}, {config}")
+            except mod.Refused as e:
+                assert why in str(e) and str(e).endswith(": go to needs-human"), e
+        mod.CENTRAL, mod.CONFIG = docker, {**mod.CONFIG, "evidence_gate": True}
+        assert mod.advance(dict(make_approved_job(mod, tmp)), "merging")["stage"] == "merging"
 
 
 if __name__ == "__main__":

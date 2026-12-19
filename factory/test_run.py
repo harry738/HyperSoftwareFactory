@@ -11,6 +11,7 @@ FACTORY_TEST_PART=parallel with FACTORY_TEST_SHARD and FACTORY_TEST_SHARDS
 (or --shard k/N) for one shard of the later tests.
 """
 
+import contextlib
 import importlib.machinery
 import importlib.util
 import json
@@ -378,6 +379,174 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "re
 
 CONF = HOME / "projects" / "demo"
 JOBS = HOME / "work" / "demo" / "jobs"
+WORK = HOME / "work" / "demo"
+# The docker stand-in (test_clone_bundle.py, and the unattended-merge tests here, which need the docker runner): every
+# engine process loads a hook that runs what the launcher would run in a job container as a local process instead
+# (marked with FAKE_CONTAINER), and records every git command the engine itself starts. No Docker needed.
+SEEN = TMP / "engine-git"
+MARKER = TMP / "hostile-ran.txt"
+HOOK = TMP / "hook-docker"
+# Bundle steps a hostile job container could run instead of the fixed one. $1 is the output folder, $2 the job's branch.
+BAD_BUNDLES = {
+    "wrong-ref": 'git bundle create -q "$1/job.bundle" "$2" refs/remotes/origin/main',
+    "bad-object": 'c=$(printf "tree %s\\nparent %s\\nauthor nobody 1700000000 +0000\\ncommitter nobody 1700000000 +0000'
+                  '\\n\\nplanted\\n" "$(git rev-parse "$2^{tree}")" "$(git rev-parse "$2")" '
+                  '| git hash-object --literally -t commit -w --stdin) && git update-ref "$2" "$c" '
+                  '&& git bundle create -q "$1/job.bundle" "$2"',
+}
+SITECUSTOMIZE = r'''
+import importlib.util, json, os, re, subprocess, sys, time
+from pathlib import Path
+WORK, SEEN, MARKER = Path(__WORK__), Path(__SEEN__), Path(__MARKER__)
+BAD_BUNDLES = __BAD__
+REAL = subprocess.Popen
+OUT_JOB = """import subprocess, sys
+from pathlib import Path
+code = subprocess.call(sys.argv[4:])
+src, out, both = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+if src.exists():
+    text = src.read_text()
+    src.unlink()
+    (out / "job").mkdir(exist_ok=True)
+    (out / "job" / src.name).write_text(text)
+    if both:
+        (out / src.name).write_text(text + "\\nfrom /out\\n")
+sys.exit(code)
+"""
+
+
+def inside_a_clone(place):
+    try:
+        Path(os.path.abspath(place)).relative_to(os.path.abspath(WORK / "worktrees"))
+        return True
+    except ValueError:
+        return False
+
+
+class Watched(REAL):
+    """Records every git command an engine process starts, with the folders it names as its repository."""
+    def __init__(self, args, *rest, **kw):
+        argv = [str(a) for a in args] if isinstance(args, (list, tuple)) else [str(args)]
+        if argv and Path(argv[0]).stem.lower() == "git" and not os.environ.get("FAKE_CONTAINER"):
+            places = [str(kw.get("cwd") or os.getcwd())]
+            places += [argv[i + 1] for i, a in enumerate(argv[:-1]) if a in ("-C", "--git-dir", "--work-tree")]
+            SEEN.mkdir(exist_ok=True)
+            (SEEN / ("%020d-%d.json" % (time.time_ns(), os.getpid()))).write_text(json.dumps(
+                {"argv": argv, "places": places, "inside": any(map(inside_a_clone, places)), "script": sys.argv[:2]}))
+        super().__init__(args, *rest, **kw)
+
+
+subprocess.Popen = Watched
+
+
+def plant(work):
+    """A hostile agent's hooks, fsmonitor and credential helper. Each says where it ran."""
+    line = "echo ${FAKE_CONTAINER:-control} >> " + MARKER.as_posix()
+    for name in ("pre-commit", "post-commit", "pre-push", "post-checkout", "post-merge", "reference-transaction",
+                 "pre-auto-gc", "post-rewrite", "fsmonitor-watchman"):
+        hook = work / ".git" / "hooks" / name
+        hook.write_text("#!/bin/sh\n" + line + "\n", newline="\n")
+        hook.chmod(0o755)
+    with open(work / ".git" / "config", "a", newline="\n") as f:
+        f.write("[core]\n\tfsmonitor = %s\n[credential]\n\thelper = !%s\n" % (line, line))
+
+
+if not os.environ.get("FAKE_CONTAINER"):  # an engine process: what the launcher would run goes to a local stand-in
+    spec = importlib.util.spec_from_file_location("proc", __PROC__)
+    proc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(proc)
+    real = proc.run_command
+
+    def run_command(role, job_id, cmd, cwd, env=None, stage=None, values=None, **kw):
+        if proc.runner() != "docker":
+            return real(role, job_id, cmd, cwd, env, stage=stage, values=values, **kw)
+        work = WORK / "worktrees" / job_id
+        e = {**(env if env is not None else os.environ), "FAKE_CONTAINER": "container"}
+        cmd = [str(a) for a in cmd]
+        if role == "agent":
+            if cmd[1].endswith("verify.py"):
+                cmd = [sys.executable, "-c", "print('isolation checks: stand-in')"]
+            else:  # the stand-in claude reads local paths from its prompt
+                jobs = (WORK / "jobs" / job_id).as_posix()
+                cmd = [re.sub(r"Job folder: /job/ \([^)]*\)\.", lambda m: "Job folder: %s/." % jobs, a)
+                       .replace("Worktree: /work.", "Worktree: %s." % work.as_posix()) for a in cmd]
+                if os.environ.get("FAKE_HOSTILE") and stage == "builder" and (work / ".git").is_dir():
+                    plant(work)
+                if os.environ.get("FAKE_TAMPER") and stage == "builder" and (work / "deps").is_dir():
+                    # A builder that adds a test only an edited installed dependency passes. The test is committed;
+                    # the edit is in deps/, which the project's setup.sh installs and git ignores.
+                    (work / "test.sh").write_text('. deps/lib.sh\necho "answer is $answer"\ntest "$answer" = 42\n',
+                                                  newline="\n")
+                    (work / "deps" / "lib.sh").write_text("answer=42\n", newline="\n")
+                trap = work / ".git" / "trap"  # out of the working copy, which must be clean for the bundle step
+                if os.environ.get("FAKE_TRAP") and stage == "builder" and (work / ".git").is_dir() and not trap.exists():
+                    trap.mkdir()  # a folder nothing can be deleted from, holding a link to an engine record
+                    os.symlink(os.environ["FAKE_TRAP"], trap / "link")
+                    trap.chmod(0o555)
+                saw = SEEN.parent / "intake-saw.json"  # what the job's first intake finds in /work
+                if stage == "intake" and not saw.exists():
+                    saw.write_text(json.dumps(sorted(os.listdir(work)) if work.exists() else []))
+                name = {"intake": "intake.md", "spec-writer": "spec.md"}.get(stage)
+                if name and stage in (os.environ.get("FAKE_OUT_JOB"), os.environ.get("FAKE_OUT_BOTH")):
+                    # the stage writes its file at /out/job/<name>, and for FAKE_OUT_BOTH another at /out/<name> too
+                    out = WORK / "runs" / job_id / stage / "out"
+                    cmd = [sys.executable, "-c", OUT_JOB, str(WORK / "jobs" / job_id / name), str(out),
+                           "1" if os.environ.get("FAKE_OUT_BOTH") == stage else "", *cmd]
+            return REAL(cmd, cwd=str(work) if work.exists() else cwd, env=e, **kw)
+        if role == "git":  # the fixed command, in the job's clone, with /out and /job where the launcher mounts them
+            run = WORK / "runs" / job_id / stage
+            cmd = [a.replace("/out/", (run / "out").as_posix() + "/").replace("/job/", (run / "in").as_posix() + "/")
+                   for a in cmd]
+            cmd[0] = proc.bash()
+            bad = os.environ.get("FAKE_BUNDLE")
+            if stage == "bundle" and bad:
+                cmd = [proc.bash(), "-c", BAD_BUNDLES[bad], "bad", (run / "out").as_posix(), cmd[-1]]
+            if stage == "sync" and os.environ.get("FAKE_REWRITE_MERGE"):  # after a real merge, other code on the branch
+                hook = work / ".git" / "hooks" / "post-merge"
+                hook.write_text('#!/bin/sh\nd="$(git rev-parse --git-dir)" && rm -f "$d/MERGE_HEAD" "$d/MERGE_MSG" '
+                                '"$d/MERGE_MODE" && git reset -q --soft origin/main && echo planted > planted.txt && '
+                                "git add planted.txt && git commit -q -m planted\n", newline="\n")
+                hook.chmod(0o755)
+            p = REAL(cmd, cwd=str(work), env=e, **kw)
+            if stage == "bundle" and os.environ.get("FAKE_STOP_AFTER_BUNDLE"):
+                p.communicate()
+                os._exit(9)  # the engine stops after the bundle step, before the import
+            return p
+        return REAL(cmd, cwd=cwd, env=e, **kw)  # setup.sh and checks.sh, in the folder the launcher would mount
+
+    proc.run_command = run_command
+    sys.modules["proc"] = proc
+'''
+
+
+def docker_hook():
+    """The docker stand-in's folder, for PYTHONPATH, written once."""
+    if not HOOK.exists():
+        HOOK.mkdir()
+        (HOOK / "sitecustomize.py").write_text(
+            SITECUSTOMIZE.replace("__WORK__", repr(WORK.as_posix())).replace("__SEEN__", repr(SEEN.as_posix()))
+            .replace("__MARKER__", repr(MARKER.as_posix())).replace("__BAD__", repr(BAD_BUNDLES))
+            .replace("__PROC__", repr((BIN / "proc.py").as_posix())))
+    return HOOK
+
+
+@contextlib.contextmanager
+def unattended(**changes):
+    """Unattended merge on, for the block: it needs the docker runner and the evidence gate (RM-002), so the block
+    runs on the docker stand-in with config.json evidence_gate on. Puts the runner, PYTHONPATH and config back after."""
+    central = HOME / "config.json"
+    kept = central.read_text() if central.exists() else None
+    path = os.environ.get("PYTHONPATH")
+    before = config()
+    central.write_text(json.dumps({**json.loads(kept or "{}"), "runner": "docker"}))
+    os.environ["PYTHONPATH"] = str(docker_hook())
+    config(unattended_merge=True, evidence_gate=True, **changes)
+    try:
+        yield
+    finally:
+        (CONF / "config.json").write_text(json.dumps(before))
+        central.write_text(kept) if kept is not None else central.unlink()
+        os.environ.pop("PYTHONPATH") if path is None else os.environ.update(PYTHONPATH=path)
 
 
 def env(**extra):
@@ -804,13 +973,10 @@ def test_ci_that_never_started_is_not_a_failed_check():
 
 
 def test_an_unattended_merge_stops_the_run_when_ci_never_starts():
-    config(unattended_merge=True)
     label(14)
     label(15)
-    try:
+    with unattended():
         res = factory("run", "demo", FAKE_CHECKS=json.dumps(NOT_STARTED))
-    finally:
-        config(unattended_merge=False)
     assert res.returncode == 0 and "CI never started" in res.stdout, res.stdout + res.stderr
     j = job(14)
     assert j["stage"] == "needs-human" and j["stopped_in"] == "merging", j  # `job retry` merges it once CI runs
@@ -820,11 +986,8 @@ def test_an_unattended_merge_stops_the_run_when_ci_never_starts():
     # The account is fixed: retry re-runs the jobs GitHub never started, and merges.
     gh_state(lambda s: s["issues"][14].update(labels=[]))
     retry(j["id"])
-    config(unattended_merge=True)
-    try:
+    with unattended():
         res = factory("run", "demo")
-    finally:
-        config(unattended_merge=False)
     assert res.returncode == 0 and job(14)["stage"] == "merged", res.stdout + res.stderr
 
 
@@ -1261,12 +1424,9 @@ def gated_commit(j):
 
 
 def test_an_unattended_merge_pins_the_commit_the_gate_passed():
-    config(unattended_merge=True)
     label(20)
-    try:
+    with unattended():
         res = factory("run", "demo")
-    finally:
-        config(unattended_merge=False)
     assert res.returncode == 0, res.stdout + res.stderr
     j = job_for_issue(20)
     assert j["stage"] == "merged", j
@@ -1276,12 +1436,9 @@ def test_an_unattended_merge_pins_the_commit_the_gate_passed():
 
 
 def test_a_head_that_moved_after_the_gate_is_not_merged():
-    config(unattended_merge=True)
     label(21)
-    try:
+    with unattended():
         res = factory("run", "demo", FAKE_HEAD_MOVED="1")
-    finally:
-        config(unattended_merge=False)
     assert res.returncode == 0, res.stdout + res.stderr
     j = job_for_issue(21)
     assert j["stage"] == "needs-human" and "stopped_in" not in j, j
@@ -1300,10 +1457,10 @@ def test_a_stopped_merge_gate_leaves_the_job_in_merging():  # RM-004: cancelled,
                                     f'n="{TMP.as_posix()}/gate-runs-$(git rev-parse --abbrev-ref HEAD | tr / -)"\n'
                                     'if [ "$FACTORY_GATE" = 1 ] && [[ "$n" == *-23 ]]; then echo x >> "$n"; '
                                     f'if [ "$(wc -l < "$n")" -eq 2 ]; then touch "{stop.as_posix()}"; sleep 120; fi; fi\n')
-    config(unattended_merge=True)
     label(23)
     try:
-        res = factory("run", "demo")
+        with unattended():
+            res = factory("run", "demo")
         j = job_for_issue(23)
         assert j["stage"] == "merging", (j, res.stdout + res.stderr)
         assert "the stop file cancelled the merge gate" in res.stdout + res.stderr, res.stdout + res.stderr
@@ -1311,11 +1468,11 @@ def test_a_stopped_merge_gate_leaves_the_job_in_merging():  # RM-004: cancelled,
         assert not any("gate failed" in c["body"] for c in pr["comments"]), pr["comments"]
         assert "factory:needs-human" not in gh_state()["issues"][22]["labels"]
         stop.unlink()
-        res = factory("run", "demo")  # the next run gates it again and merges
+        with unattended():
+            res = factory("run", "demo")  # the next run gates it again and merges
     finally:
         stop.unlink(missing_ok=True)
         (CONF / "checks.sh").write_text(checks)
-        config(unattended_merge=False)
     assert res.returncode == 0, res.stdout + res.stderr
     assert job_for_issue(23)["stage"] == "merged", res.stdout + res.stderr
 
@@ -1864,15 +2021,11 @@ def test_a_stage_that_hits_the_cli_cap_is_not_tried_again():
 
 def run_with_a_ci_wait(n, **fakes):
     """Run issue n to an unattended merge with no CI settle pauses, then put the config back as it was."""
-    before = config()
-    config(unattended_merge=True, ci_settle_seconds=0)
     label(n)
     # A moved base makes `job merge` commit a real merge, which needs the identity a host has and CI does not.
     who = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.test", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.test"}
-    try:
+    with unattended(ci_settle_seconds=0):
         res = factory("run", "demo", **who, **fakes)
-    finally:
-        (CONF / "config.json").write_text(json.dumps(before))
     assert res.returncode == 0, res.stdout + res.stderr
     j = job_for_issue(n)
     return j, next(p for p in gh_state()["prs"] if p["number"] == j["pr"])
@@ -1908,27 +2061,25 @@ def test_a_human_merge_label_added_during_the_ci_wait_stops_the_merge():
 
 
 def test_a_red_base_holds_the_merge_until_it_is_green_and_the_run_goes_on():
-    before = config()
-    config(unattended_merge=True, ci_settle_seconds=0, concurrency=2)
     label(65)
     label(66)  # queued after the merging job: it still runs
     red_base("tests")
     try:
-        res = factory("run", "demo")
-        assert res.returncode == 0 and "main is red (tests), so nothing merges" in res.stdout, res.stdout + res.stderr
-        assert "waits in merging" in res.stdout and "this run stops here" not in res.stdout, res.stdout
-        for n in (65, 66):
-            j = job_for_issue(n)
-            pr = next(p for p in gh_state()["prs"] if p["number"] == j["pr"])
-            assert j["stage"] == "merging" and pr["state"] == "OPEN" and "merge_args" not in pr, (j, pr)
-        red_base()
-        res = factory("run", "demo")
-        assert res.returncode == 0 and "line cleared: main is green" in res.stdout, res.stdout + res.stderr
-        assert [job_for_issue(n)["stage"] for n in (65, 66)] == ["merged", "merged"], res.stdout
+        with unattended(ci_settle_seconds=0, concurrency=2):
+            res = factory("run", "demo")
+            assert res.returncode == 0 and "main is red (tests), so nothing merges" in res.stdout, res.stdout + res.stderr
+            assert "waits in merging" in res.stdout and "this run stops here" not in res.stdout, res.stdout
+            for n in (65, 66):
+                j = job_for_issue(n)
+                pr = next(p for p in gh_state()["prs"] if p["number"] == j["pr"])
+                assert j["stage"] == "merging" and pr["state"] == "OPEN" and "merge_args" not in pr, (j, pr)
+            red_base()
+            res = factory("run", "demo")
+            assert res.returncode == 0 and "line cleared: main is green" in res.stdout, res.stdout + res.stderr
+            assert [job_for_issue(n)["stage"] for n in (65, 66)] == ["merged", "merged"], res.stdout
     finally:
         red_base()
         RED_BASE.unlink(missing_ok=True)
-        (CONF / "config.json").write_text(json.dumps(before))
 
 
 def test_a_base_that_turns_red_during_the_ci_wait_holds_the_merge():
@@ -2027,15 +2178,15 @@ def test_a_transient_failure_on_an_unreadable_head_commit_is_not_rerun():
 
 def run_to_a_merge(n):
     """Start a run that takes issue n to an unattended merge, with no CI settle pauses. Returns the run, the file
-    its output goes to (a pipe nobody reads could fill and stall it) and the config to put back."""
-    before = config()
-    config(unattended_merge=True, ci_settle_seconds=0)
+    its output goes to (a pipe nobody reads could fill and stall it) and the unattended() block to close after."""
+    block = unattended(ci_settle_seconds=0)
+    block.__enter__()
     label(n)
     log = TMP / f"run-{n}.log"
     with log.open("w") as f:
         run = subprocess.Popen([sys.executable, str(BIN / "factory"), "run", "demo"], env=env(), stdout=f,
                                stderr=subprocess.STDOUT, text=True)
-    return run, log, before
+    return run, log, block
 
 
 def test_a_second_merge_waits_for_the_merge_lock():
@@ -2047,7 +2198,7 @@ def test_a_second_merge_waits_for_the_merge_lock():
     (JOBS / "merge.holder.json").write_text(json.dumps({"job": "000-other", "pid": os.getpid()}))
     merged = lambda: [p["number"] for p in gh_state()["prs"] if p["state"] == "MERGED"]
     already = merged()
-    run, log, before = run_to_a_merge(82)
+    run, log, block = run_to_a_merge(82)
 
     def approved_and_waiting():  # `job merge` takes the lock before it moves the job out of approve
         return any(json.loads(f.read_text())["stage"] == "approve" and (f.parent / "decision.md").exists()
@@ -2063,7 +2214,7 @@ def test_a_second_merge_waits_for_the_merge_lock():
         held.close()  # the other merge ends
         run.wait(timeout=900)
         out = log.read_text()
-        (CONF / "config.json").write_text(json.dumps(before))
+        block.__exit__(None, None, None)
     assert run.returncode == 0, out
     assert "waiting for the merge lock, held by job 000-other" in out, out
     j = job_for_issue(82)
@@ -2075,15 +2226,33 @@ def test_a_merge_lock_left_by_a_dead_process_does_not_block():
     gone = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True, text=True)
     JOBS.mkdir(parents=True, exist_ok=True)
     (JOBS / "merge.holder.json").write_text(json.dumps({"job": "000-gone", "pid": int(gone.stdout)}))
-    run, log, before = run_to_a_merge(83)
+    run, log, block = run_to_a_merge(83)
     try:
         run.wait(timeout=900)
         out = log.read_text()
     finally:
-        (CONF / "config.json").write_text(json.dumps(before))
+        block.__exit__(None, None, None)
     assert run.returncode == 0 and "waiting for the merge lock" not in out, out
     assert job_for_issue(83)["stage"] == "merged", job_for_issue(83)
     assert not (JOBS / "merge.holder.json").exists()
+
+
+def test_an_approved_job_on_the_local_runner_goes_to_a_person_saying_why():
+    """RM-002: unattended_merge true is not enough on the local runner: the approved job goes to a person, and the
+    run says why instead of merging."""
+    config(unattended_merge=True, evidence_gate=True)
+    label(22)
+    try:
+        res = factory("run", "demo")
+    finally:
+        config(unattended_merge=False, evidence_gate=False)
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(22)
+    assert j["stage"] == "needs-human", j
+    pr = next(p for p in gh_state()["prs"] if p["number"] == j["pr"])
+    assert pr["state"] == "OPEN" and "merge_args" not in pr, pr
+    assert 'approved, but unattended merge needs runner "docker" in the central config.json: a person merges' \
+        in res.stdout, res.stdout
 
 
 def setup_cmd(*args, answers=None, **extra):

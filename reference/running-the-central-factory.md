@@ -34,14 +34,14 @@ Run it from the factory's checkout as `python factory/bin/factory ...`.
 
 | Issue | What the board shows |
 |---|---|
-| #1 | One round, the approver says APPROVE, the PR merges |
+| #1 | One round, the approver says APPROVE; the PR waits for you (the demo runs on the local runner) |
 | #2 | The gate fails in round 1; the builder fixes it in round 2 |
 | #3 | The code reviewer asks for CHANGES in round 1; round 2 passes |
 | #4 | The builder edits `CLAUDE.md`, a protected path: the gate fails every round and the job goes to needs-human |
 | #5 | The builder hits the subscription's usage limit: the run halts, every job waits, and the job resumes from its stage after the stand-in's reset (10 stages' worth of pace, at least 10 seconds) |
 | #6 | Labelled `human-merge`: every review passes, no approver is asked, and the PR waits for you to merge |
 
-The demo's project turns `unattended_merge` on, so an approved job merges into the stand-in GitHub and #6 shows the difference. Each stage takes `--pace` seconds (0 to 60, default 3). It starts the dashboard on `--port` (default 8030, so a dashboard on 8020 is left alone), reading only the throwaway home and no `config/projects.yaml`, and runs `factory loop demo --every <pace>` (at least 1) until you stop it.
+The demo's project turns `unattended_merge` on, but unattended merge needs the docker runner and the evidence gate (RM-002), so on the demo's local runner an approved job waits for you and the run prints `approved, but unattended merge needs runner "docker" ...: a person merges`; #6 waits because of its label instead. Each stage takes `--pace` seconds (0 to 60, default 3). It starts the dashboard on `--port` (default 8030, so a dashboard on 8020 is left alone), reading only the throwaway home and no `config/projects.yaml`, and runs `factory loop demo --every <pace>` (at least 1) until you stop it.
 
 Runbook:
 

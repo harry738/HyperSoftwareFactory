@@ -223,6 +223,8 @@ def test_fresh_ledger_covering_every_ac_gives_no_reason():
     prove(d, repo, "AC-2", "AC-2", covers=("src/b.py",))
     assert job_mod.always_stop(job) == []
     job["always_stop"] = []
+    job_mod.CONFIG["evidence_gate"] = True  # unattended merge needs the gate on and the docker runner
+    job_mod.CENTRAL = {**job_mod.CENTRAL, "runner": "docker"}
     assert job_mod.advance(dict(job), "merging")["stage"] == "merging"
 
 
