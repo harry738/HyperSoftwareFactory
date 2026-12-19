@@ -1,0 +1,29 @@
+# Weekly pin updates: one grouped pull request per ecosystem, at most two open at a time.
+# ponytail: the docker ecosystem updates only the FROM lines it can read; the python and node bases use
+# ${..._VERSION} and ${..._DIGEST} build args, so their digests are updated by hand (docker buildx imagetools inspect).
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    groups:
+      pip:
+        patterns: ["*"]
+  - package-ecosystem: docker
+    directory: /deploy
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    groups:
+      docker:
+        patterns: ["*"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    groups:
+      github-actions:
+        patterns: ["*"]
