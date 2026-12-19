@@ -2241,13 +2241,13 @@ def test_an_approved_job_on_the_local_runner_goes_to_a_person_saying_why():
     """RM-002: unattended_merge true is not enough on the local runner: the approved job goes to a person, and the
     run says why instead of merging."""
     config(unattended_merge=True, evidence_gate=True)
-    label(72)
+    label(22)
     try:
         res = factory("run", "demo")
     finally:
         config(unattended_merge=False, evidence_gate=False)
     assert res.returncode == 0, res.stdout + res.stderr
-    j = job_for_issue(72)
+    j = job_for_issue(22)
     assert j["stage"] == "needs-human", j
     pr = next(p for p in gh_state()["prs"] if p["number"] == j["pr"])
     assert pr["state"] == "OPEN" and "merge_args" not in pr, pr
