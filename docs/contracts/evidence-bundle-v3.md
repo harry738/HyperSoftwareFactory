@@ -57,7 +57,7 @@ Exactly one. Values come from the round's `checks.md` header; before the round's
 | Field | Type | Required | Meaning |
 |---|---|---|---|
 | `round` | integer | yes | the job's round |
-| `result` | string/null | yes | `GATE:` (`PASS`, `FAIL`, ...) |
+| `result` | string/null | yes | `GATE:` (`PASS`, `FAIL`, ...); `UNREADABLE` for a damaged header, with `commit` null |
 | `commit` | string/null | yes | `COMMIT:`, the commit the gate checked |
 | `required` | array | yes | sorted proof kinds this bundle carries (`holdouts`, `mutation`); `verify` needs exactly one entry of each, with `commit` equal to the `commit` entry's |
 | `local_fail_overridden_by_ci` | object | no | `LOCAL_FAIL_OVERRIDDEN_BY_CI:` parsed: `commit`, `files`, `runs`, `checks` (#472); only on a gate PASS that CI overrode |
