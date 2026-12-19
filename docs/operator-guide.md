@@ -4,6 +4,8 @@ The detailed operating notes for the central factory. They were in the README un
 
 Links in this file are relative to `docs/`.
 
+Runbooks: [emergency stop](runbooks/emergency-stop.md) and [rotating the evidence signer](runbooks/signer-rotation.md).
+
 ## Test drive
 
 `factory test-drive` needs only Python 3, Git 2.28 or newer and bash: no network, tokens, Docker or signed-in Claude. It makes a throwaway factory home in a new temporary folder (printed first and kept afterwards; delete it when done), seeds a tiny demo project with a local bare repo as its origin, and runs one issue through intake, spec, build, gate, review and approval to a PR waiting for you, using the same stand-ins for `gh` and `claude` as `factory/test_run.py`. It starts no service and writes no cron entry. It refuses to run while `FACTORY_HOME` points at a factory home, so it never touches yours. Before the job runs, and again at the end, it prints the dashboard command for that home; `--pace <seconds>` (0-60) makes each stand-in stage wait that long, so the board shows the job move. `factory test-drive --demo` seeds six issues instead (a clean approval, a gate fix, a CHANGES round, a protected-path escalation, a usage-limit hold and a `human-merge` wait) and runs them on the dashboard until you stop it; see [the demo runbook](../reference/running-the-central-factory.md#the-test-drive-demo).
