@@ -1,0 +1,30 @@
+name: Bug report
+description: Something in the factory does not work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Security problems go to the Security tab, not here. Leave out secrets, private project names and local paths.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you saw, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Commands run, mode (local or docker), and the relevant log or event lines.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: Contents of VERSION, or the commit SHA.
+  - type: input
+    id: os
+    attributes:
+      label: Operating system

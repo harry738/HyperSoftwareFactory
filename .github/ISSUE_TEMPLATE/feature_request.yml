@@ -1,0 +1,23 @@
+name: Feature request
+description: Propose a change or a new capability.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What is hard or impossible today, and who it affects.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: The smallest change that solves it, and how a test would prove it.
+    validations:
+      required: true
+  - type: input
+    id: rm
+    attributes:
+      label: Roadmap number
+      description: The RM-NNN row in the build plan, if there is one.
