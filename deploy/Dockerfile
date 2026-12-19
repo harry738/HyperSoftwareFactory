@@ -24,12 +24,12 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
  && case "$(node --version)." in "v$NODE_VERSION".*) ;; \
       *) echo "node is not $NODE_VERSION: clear NODE_DIGEST to build another version" >&2; exit 1;; esac
 
-# git, lsof (proc.py), openssh-client (ssh-keygen signs and verifies evidence bundles), and gh and Claude Code from their signed apt repositories.
+# git, lsof (proc.py), procps (ps: test suites that signal process groups), openssh-client (ssh-keygen signs and verifies evidence bundles), and gh and Claude Code from their signed apt repositories.
 # CLAUDE_VERSION is the apt version of Claude Code. An empty one takes the current stable release, unpinned.
 ARG CLAUDE_VERSION=2.1.352-1
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates curl gnupg git lsof openssh-client; \
+    apt-get install -y --no-install-recommends ca-certificates curl gnupg git lsof openssh-client procps; \
     install -d -m 0755 /etc/apt/keyrings; \
     curl -fsSL https://downloads.claude.ai/keys/claude-code.asc -o /etc/apt/keyrings/claude-code.asc; \
     gpg --show-keys --with-colons /etc/apt/keyrings/claude-code.asc \
