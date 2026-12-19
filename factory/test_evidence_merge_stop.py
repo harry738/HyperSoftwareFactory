@@ -222,6 +222,33 @@ def test_a_policy_change_between_sign_and_merge_is_refused():
         assert "runner" in one_reason(mod.evidence_stop(j))
 
 
+def test_every_merge_and_review_requirement_key_is_bound():
+    """The keys always_stop, route_reviewers, route and the merge gate read: changing one after signing is refused."""
+    with tempfile.TemporaryDirectory(prefix="factory-rm012-") as td:
+        mod = load_job(Path(td))
+        j = make_job(mod, Path(td))
+        signed, labels, base = dict(mod.CONFIG), dict(mod.LABELS), mod.BASE
+        for change, key in (({"risk_paths": {"low": ["*"], "high": []}}, "risk_paths"),
+                            ({"routing": {"low": {}, "medium": {}, "high": {}}}, "routing"),
+                            ({"sensitive_reviewers": {}}, "sensitive_reviewers"),
+                            ({"surface_reviewers": {}}, "surface_reviewers"),
+                            ({"flaky_policy": "pass"}, "flaky_policy"),
+                            ({"ci_override_wait_minutes": 0}, "ci_override_wait_minutes"),
+                            ("label", "human_merge"), ("base", "base_branch")):
+            mod.CONFIG, mod.LABELS, mod.BASE = signed, labels, base
+            bundle(mod, j)
+            assert mod.evidence_stop(j) == [], key
+            if change == "label":  # renamed between approve and merge: always_stop would look for another label
+                mod.LABELS = {**labels, "human_merge": "renamed"}
+            elif change == "base":
+                mod.BASE = "release"
+            else:
+                mod.CONFIG = {**signed, **change}
+            reason = one_reason(mod.evidence_stop(j))
+            assert "not the policy in force" in reason and key in reason, (key, reason)
+        mod.CONFIG, mod.LABELS, mod.BASE = signed, labels, base
+
+
 def test_a_bundle_without_a_policy_hash_is_refused():
     with tempfile.TemporaryDirectory(prefix="factory-rm012-") as td:
         mod = load_job(Path(td))

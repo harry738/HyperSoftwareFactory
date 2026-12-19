@@ -158,7 +158,7 @@ Zero or more, one per policy id seen in the job's usage rows, its events and the
 
 ## Kind `policy-hash`
 
-Exactly one, last (`RM-012`). Binds the bundle to the policy `job` enforced when it wrote it: `policy_snapshot()`, the effective `protected_paths`, `merge.mode`, `unattended_merge`, `evidence_gate`, central `runner`, `holdouts`, `mutation`, `property_ledger`, central and project `separation`, `sensitive_paths` and `risk_tiers`.
+Exactly one, last (`RM-012`). Binds the bundle to the policy `job` enforced when it wrote it: `policy_snapshot()`, the effective `protected_paths`, `merge.mode`, `unattended_merge`, `evidence_gate`, central `runner`, `holdouts`, `mutation`, `property_ledger`, central and project `separation`, `sensitive_paths`, `risk_tiers`, the effective `labels.human_merge` (default `human-merge`), `base_branch`, `risk_paths`, `routing`, `sensitive_reviewers`, `surface_reviewers`, the effective `flaky_policy` (default `fail`) and the effective `ci_override_wait_minutes` (default 45). Required CI checks are GitHub's ruleset, not config, and `pr.rules` only starts `job merge`, which keeps its own checks; neither is hashed.
 
 | Field | Type | Required | Meaning |
 |---|---|---|---|

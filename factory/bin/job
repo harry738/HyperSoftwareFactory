@@ -362,7 +362,11 @@ def always_stop(job):
 def policy_snapshot():
     """RM-012: the policy an evidence bundle is bound to, as this process enforces it: the effective values of
     protected_paths, the merge mode, unattended_merge, evidence_gate, the central runner, and the gate and review
-    requirements (holdouts, mutation, property_ledger, separation, sensitive_paths, risk_tiers)."""
+    requirements (holdouts, mutation, property_ledger, separation, sensitive_paths, risk_tiers, the human_merge label
+    always_stop looks for, the base branch job merge targets, the reviewer requirements route_reviewers and route read
+    (risk_paths, routing, sensitive_reviewers, surface_reviewers) and the merge gate's flaky_policy and
+    ci_override_wait_minutes). ponytail: required CI checks are GitHub's ruleset, not config, so nothing here names
+    them; pr.rules only triggers job merge, which keeps its own checks, so it is left out."""
     merge = CONFIG.get("merge")
     return {"protected_paths": CONFIG.get("protected_paths"),
             "merge_mode": merge.get("mode") if isinstance(merge, dict) else merge,
@@ -370,7 +374,12 @@ def policy_snapshot():
             "runner": CENTRAL.get("runner", "local"), "holdouts": proc.holdouts_on(CONFIG),
             "mutation": CONFIG.get("mutation"), "property_ledger": proc.property_ledger_on(CONFIG),
             "separation": [CENTRAL.get("separation"), CONFIG.get("separation")],  # raw: both bind, either may tighten
-            "sensitive_paths": CONFIG.get("sensitive_paths"), "risk_tiers": CONFIG.get("risk_tiers")}
+            "sensitive_paths": CONFIG.get("sensitive_paths"), "risk_tiers": CONFIG.get("risk_tiers"),
+            "human_merge": LABELS.get("human_merge", "human-merge"), "base_branch": BASE,
+            "risk_paths": CONFIG.get("risk_paths"), "routing": CONFIG.get("routing"),
+            "sensitive_reviewers": CONFIG.get("sensitive_reviewers"), "surface_reviewers": CONFIG.get("surface_reviewers"),
+            "flaky_policy": CONFIG.get("flaky_policy", "fail"),
+            "ci_override_wait_minutes": CONFIG.get("ci_override_wait_minutes", 45)}
 
 
 def evidence_stop(job):

@@ -22,8 +22,8 @@ With a folder, verify also re-hashes the files a proof entry's hash names (FILES
 missing; an entry whose hash is null names no file. Without a folder nothing is re-hashed.
 
 A "policy-hash" entry (RM-012) binds the bundle to the policy in force when it was written: "sha256" is policy_hash()
-of the policy job reads (protected_paths, merge mode, unattended_merge, evidence_gate, runner and the gate and review
-requirements), and "policy" is that policy as hashed. Verify does not read it; job evidence_stop refuses a bundle with
+of the policy job reads (protected_paths, merge mode, unattended_merge, evidence_gate, runner, the human_merge label,
+the base branch and the gate and review requirements; the list is job policy_snapshot()), and "policy" is that policy as hashed. Verify does not read it; job evidence_stop refuses a bundle with
 none, or with a hash that is not the policy in force at merge time (policy_problem).
 
 Version 2 bundles (HMAC-SHA256 of the digest with $FACTORY_HOME/evidence.key) still verify, read-only: nothing
