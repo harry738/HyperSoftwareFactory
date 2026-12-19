@@ -27,6 +27,18 @@ def test_a_test_file_covers_its_own_path_and_files_named_as_a_word():
     assert covering(["scripts/factory-onboard.py"], tests) == ["scripts/test_factory_onboard.py"]  # a hyphen is a _
 
 
+def test_a_test_file_that_imports_or_names_a_changed_bin_module_covers_it():
+    text = {"factory/test_i323.py": 'SourceFileLoader("job_mod", str(BIN / "job"))\nmod.header = lambda: 0\n',
+            "factory/test_doc.py": "import proc  # noqa\n", "factory/test_config_doc.py": "import json\n",
+            "factory/test_other.py": 'job = {"id": 1}  # job, not the module\n', "factory/test_run.py": "import proc\n"}
+    tests = sorted(text)
+    assert covering(["factory/bin/job"], tests, text.get) == ["factory/test_i323.py"]  # row 63
+    assert covering(["factory/bin/job"], tests) == []  # without the text, names only
+    assert covering(["factory/bin/proc.py"], tests, text.get) == ["factory/test_config_doc.py", "factory/test_doc.py"]
+    assert covering(["factory/config.json"], tests, text.get) == ["factory/test_config_doc.py"]  # row 62
+    assert covering(["scripts/bin/job"], tests, text.get) == []  # only factory/bin
+
+
 def test_the_builders_run_covers_only_what_the_branch_changed():
     tmp = sc.tree({"factory/test_gate_x.py": "raise SystemExit(1)\n", "factory/test_widget.py": sc.PASSING,
                    "factory/bin/widget": "x\n"})
