@@ -185,6 +185,26 @@ def test_merge_alone_stops_when_config_changes_during_ci_wait():
         assert saved["stage"] == "needs-human", saved
 
 
+def test_approve_to_merging_is_refused_naming_why_without_the_docker_runner_or_the_evidence_gate():
+    """RM-002: job refuses approve -> merging, naming merge_problem's reason, on the local runner or with the gate off."""
+    with tempfile.TemporaryDirectory(prefix="factory-i323-refuse-") as td:
+        tmp = Path(td)
+        mod = load_job(tmp)
+        docker = mod.CENTRAL
+        for central, config, why in [({**docker, "runner": "local"}, mod.CONFIG, 'needs runner "docker"'),
+                                     ({k: v for k, v in docker.items() if k != "runner"}, mod.CONFIG, 'needs runner "docker"'),
+                                     (docker, {**mod.CONFIG, "evidence_gate": False}, "needs the evidence gate on")]:
+            mod.CENTRAL, mod.CONFIG = central, config
+            j = make_approved_job(mod, tmp)
+            try:
+                mod.advance(dict(j), "merging")
+                raise AssertionError(f"approve -> merging was allowed: {central}, {config}")
+            except mod.Refused as e:
+                assert why in str(e) and str(e).endswith(": go to needs-human"), e
+        mod.CENTRAL, mod.CONFIG = docker, {**mod.CONFIG, "evidence_gate": True}
+        assert mod.advance(dict(make_approved_job(mod, tmp)), "merging")["stage"] == "merging"
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
