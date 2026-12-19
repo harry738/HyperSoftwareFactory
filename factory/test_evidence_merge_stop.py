@@ -205,6 +205,7 @@ def test_a_policy_change_between_sign_and_merge_is_refused():
     with tempfile.TemporaryDirectory(prefix="factory-rm012-") as td:
         mod = load_job(Path(td))
         j = make_job(mod, Path(td))
+        mod.CENTRAL = {**mod.CENTRAL, "runner": "docker"}  # RM-002: unattended_merge only takes effect on docker
         signed = dict(mod.CONFIG, protected_paths=["factory/bin/*"], unattended_merge=False)
         for change in ({"protected_paths": []}, {"unattended_merge": True}, {"holdouts": True},
                        {"mutation": {"command": ["x"], "min_score": 80}}, {"merge": {"mode": "supervised"}}):
@@ -218,7 +219,7 @@ def test_a_policy_change_between_sign_and_merge_is_refused():
         bundle(mod, j)
         mod.CONFIG = {**signed, "evidence_gate": "yes"}  # still on, but another value: the effective one binds
         assert mod.evidence_stop(j) == []
-        mod.CENTRAL = {**mod.CENTRAL, "runner": "docker"}
+        mod.CENTRAL = {**mod.CENTRAL, "runner": "local"}
         assert "runner" in one_reason(mod.evidence_stop(j))
 
 

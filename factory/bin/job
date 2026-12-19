@@ -388,7 +388,7 @@ def policy_snapshot():
     merge = CONFIG.get("merge")
     return {"protected_paths": CONFIG.get("protected_paths"),
             "merge_mode": merge.get("mode") if isinstance(merge, dict) else merge,
-            "unattended_merge": proc.unattended_merge(CONFIG), "evidence_gate": proc.evidence_gate_on(CONFIG),
+            "unattended_merge": proc.unattended_merge(CONFIG, CENTRAL), "evidence_gate": proc.evidence_gate_on(CONFIG),
             "runner": CENTRAL.get("runner", "local"), "holdouts": proc.holdouts_on(CONFIG),
             "mutation": CONFIG.get("mutation"), "property_ledger": proc.property_ledger_on(CONFIG),
             "separation": [CENTRAL.get("separation"), CONFIG.get("separation")],  # raw: both bind, either may tighten
