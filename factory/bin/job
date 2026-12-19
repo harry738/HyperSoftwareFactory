@@ -1380,12 +1380,13 @@ def advance(job, stage, disposition=None):
 
     elif old == "approve":
         line = first_line(d / "decision.md")
-        unattended = proc.unattended_merge(CONFIG)  # fails closed: only an explicit true, untightened by merge.mode
+        blocked = proc.merge_problem(CONFIG, CENTRAL)  # fails closed: true, untightened, docker runner, evidence gate on
+        unattended = blocked is None
         stops = job.get("always_stop") or []
         if stage == "merging":
             require(not stops, f"an always-stop rule applies ({'; '.join(stops)}): go to needs-human")
             require(line == "APPROVE", f"decision.md starts with {line!r}, not APPROVE")
-            require(unattended, "unattended merge is off in config.json (unattended_merge, merge.mode): go to needs-human")
+            require(unattended, f"{blocked}: go to needs-human")
             require(not job.get("held"), "the job was waiting for a person before it merged the base: go to needs-human")
         elif stops:
             if not decided_this_round(job):  # no approver was asked: the rule is the decision

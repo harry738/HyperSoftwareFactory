@@ -155,6 +155,10 @@ def main(argv):
     if argv:
         sys.exit(__doc__.strip())
     config = json.loads(LAYOUT["config"].read_text())
+    try:
+        central = proc.central_config()
+    except ValueError:
+        central = {}  # fails closed: no runner is not docker, so nothing merges unattended
     pr = config.get("pr")
     problem = proc.pr_rules_problem(pr)
     if problem:
@@ -246,8 +250,7 @@ def main(argv):
             except (OSError, ValueError):
                 job = {}  # fails closed: an unreadable job is in no stage
             refused = ("not a factory PR (a same-repo PR on a real job's branch)" if not job_id else
-                       "unattended_merge is not the JSON true, or a merge block's mode is not unattended, or the run "
-                       "profile is invalid: a person merges" if not proc.unattended_merge(config) else
+                       f"{blocked}: a person merges" if (blocked := proc.merge_problem(config, central)) else
                        f"job {job_id} is held for a person" if job.get("held") else
                        f"job {job_id} is in {job.get('stage') or '(unreadable)'}, not merging" if job.get("stage") != "merging" else
                        "outside the project's run windows (schedule)" if not proc.schedule_open(config) else
