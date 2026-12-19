@@ -87,6 +87,52 @@ def test_tests_see_no_factory_variables():
         shutil.rmtree(tmp)
 
 
+# Holds a lock file for a second and fails if another *_docker.py holds it: the docker files run one at a time.
+DOCKER = ("import os, time, pathlib\n"
+          "lock = pathlib.Path(__file__).with_name('docker.lock')\n"
+          "fd = os.open(lock, os.O_CREAT | os.O_EXCL)\n"
+          "time.sleep(1); os.close(fd); lock.unlink()\n"
+          "pathlib.Path(__file__).with_suffix('.ran').write_text('ran')\n")
+
+
+def test_parallel_others_runs_every_file_and_docker_files_one_at_a_time():
+    extra = {f"factory/test_{i}_docker.py": DOCKER for i in range(3)}
+    extra.update({f"scripts/test_p{i}.py": PASSING for i in range(6)})
+    tmp = tree(extra)
+    try:
+        r = checks(tmp, FACTORY_TEST_JOBS="4")
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert all((tmp / "factory" / f"test_{i}_docker.ran").exists() for i in range(3)), r.stdout + r.stderr
+        for name in [*extra, "scripts/test_fine.py", "factory/test_env.py"]:
+            assert r.stdout.count(f"== {name}\n") == 1, (name, r.stdout)
+        assert not (tmp / "factory" / "test_run.ran").exists(), "checks.sh ran factory/test_run.py"
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_a_failure_fails_closed_and_is_named_last_serial_or_parallel():
+    for jobs in ("1", "4"):
+        tmp = tree({"scripts/test_bad.py": "print('bad says why')\nraise SystemExit(3)\n",
+                    **{f"scripts/test_p{i}.py": PASSING for i in range(4)}})
+        try:
+            r = checks(tmp, FACTORY_TEST_JOBS=jobs)
+            assert r.returncode == 3, (jobs, r.stdout + r.stderr)
+            assert r.stderr.rstrip().splitlines()[-1] == "test.sh: FAILED scripts/test_bad.py (exit 3)", (jobs, r.stderr)
+            assert "== scripts/test_bad.py\nbad says why" in r.stdout, (jobs, r.stdout)
+            assert "all test files passed" not in r.stdout, (jobs, r.stdout)
+        finally:
+            shutil.rmtree(tmp)
+
+
+def test_a_bad_job_count_is_refused():
+    tmp = tree()
+    try:
+        r = checks(tmp, FACTORY_TEST_JOBS="many")
+        assert r.returncode == 2 and "FACTORY_TEST_JOBS" in r.stderr, r.stdout + r.stderr
+    finally:
+        shutil.rmtree(tmp)
+
+
 if __name__ == "__main__":
     for name, test in list(globals().items()):
         if name.startswith("test_"):
