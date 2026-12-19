@@ -91,23 +91,10 @@ jobs:
             echo "docs-only ($count paths)" >&2
             result=docs
           }
-          # Docs-only means every changed path is non-code.
-          # Exceptions are files the suite reads:
-          #   reference/config.md          factory/test_config_doc.py
-          #   config/README.template.md    scripts/factory-onboard.py
-          #   .claude/agents/*.md          the engine loads these
-          #   CHANGELOG.md                 factory/test_version.py
-          #   changelog.d/*                factory/test_version.py
-          # Brand/ is images, video and a zip. LICENSE text is not executed.
+          # Docs-only means every changed path may skip the suite: see
+          # scripts/ci_is_docs.sh (root README.md, docs/**/*.md, images).
           is_docs() {
-            case "$1" in
-              reference/config.md|config/README.template.md|.claude/agents/*|CHANGELOG.md|changelog.d/*)
-                return 1 ;;
-              docs/*|reference/*|Brand/*|*.md|LICENSE|*/LICENSE)
-                return 0 ;;
-              *)
-                return 1 ;;
-            esac
+            bash scripts/ci_is_docs.sh "$1"
           }
           if classify; then
             :

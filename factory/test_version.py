@@ -154,7 +154,7 @@ def test_ci_runs_the_suite_when_only_the_changelog_changes():
     bash = proc.bash()
     script = func + 'for p in "$@"; do if is_docs "$p"; then echo "$p docs"; else echo "$p code"; fi; done\n'
     out = subprocess.run([bash, "-c", script, "is_docs", "CHANGELOG.md", "README.md", "factory/VERSION"],
-                         capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                         cwd=REPO, capture_output=True, text=True, stdin=subprocess.DEVNULL)
     assert out.returncode == 0, out.stderr
     assert out.stdout.splitlines()[:3] == ["CHANGELOG.md code", "README.md docs", "factory/VERSION code"], out.stdout
 
