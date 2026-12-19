@@ -1,6 +1,6 @@
 """The worked example in reference/example-pilot/ is synthetic and matches what the factory reads: its config.json
 uses only keys the template factory/config.json has, and the template factory/checks.sh points at its checks.sh.
-The tracked tree names the first pilot project only in the old Windows-patch code-comment marker (the name and a colon).
+The tracked tree does not name the first pilot project anywhere.
 
 Run from anywhere: python scripts/test_example_pilot.py
 Needs Python and git. No GitHub access and no model calls.
@@ -32,7 +32,7 @@ def test_template_checks_points_at_the_example():
     assert (EXAMPLE / "checks.sh").is_file()
 
 
-def test_old_pilot_name_only_in_the_marker():
+def test_old_pilot_name_is_gone():
     files = run_git(["git", "ls-files", "-z"], cwd=ROOT).stdout
     hits = []
     for name in filter(None, files.split("\0")):
@@ -44,9 +44,9 @@ def test_old_pilot_name_only_in_the_marker():
         except (UnicodeDecodeError, OSError):
             continue
         for n, line in enumerate(text.splitlines(), 1):
-            if re.search(OLD + r"(?!:)", line, re.I):
+            if re.search(OLD, line, re.I):
                 hits.append(f"{name}:{n}")
-    assert not hits, f"the old pilot name outside the `{OLD}:` marker: {hits}"
+    assert not hits, f"the old pilot name is still in: {hits}"
 
 
 if __name__ == "__main__":
