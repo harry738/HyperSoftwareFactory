@@ -88,7 +88,16 @@ proc.setup()
 LAYOUT = proc.layout()  # <home>/projects/<project>/ and <home>/work/<project>/
 REPO, JOBS, WORKTREES = LAYOUT["repo"], LAYOUT["jobs"], LAYOUT["worktrees"]
 BIN = Path(__file__).resolve().parent
-CONFIG = json.loads(LAYOUT["config"].read_text())
+def policy_files():
+    """The text of config.json and the central <FACTORY_HOME>/config.json (None when missing), as policy_moved compares
+    them. #543 review: CONFIG and CENTRAL are read once at startup, so job merge cannot see a change made during its
+    CI wait without looking at the files again."""
+    central = Path(os.environ["FACTORY_HOME"]) / "config.json"
+    return LAYOUT["config"].read_text(), central.read_text() if central.exists() else None
+
+
+POLICY_FILES = policy_files()
+CONFIG = json.loads(POLICY_FILES[0])
 GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))  # tests point this at a stand-in
 HEALTH = shlex.split(os.environ["FACTORY_HEALTH"]) if "FACTORY_HEALTH" in os.environ else [
     sys.executable, str(BIN / "health.py")]  # RM-062 deploy probe; tests point this at a stand-in
@@ -359,9 +368,42 @@ def always_stop(job):
         ["it changes risk tier 2 paths: " + ", ".join(tier_2)] if tier_2 else []) + property_stop(job) + evidence_stop(job)
 
 
+def policy_moved():
+    """True when either config file differs from what this process loaded, or cannot be read (fail closed).
+    ponytail: any edit stops the merge, even one that leaves the policy the same; diff the snapshot if that bites."""
+    try:
+        return policy_files() != POLICY_FILES
+    except OSError:
+        return True
+
+
+def policy_snapshot():
+    """RM-012: the policy an evidence bundle is bound to, as this process enforces it: the effective values of
+    protected_paths, the merge mode, unattended_merge, evidence_gate, the central runner, and the gate and review
+    requirements (holdouts, mutation, property_ledger, separation, sensitive_paths, risk_tiers, the human_merge label
+    always_stop looks for, the base branch job merge targets, the reviewer requirements route_reviewers and route read
+    (risk_paths, routing, sensitive_reviewers, surface_reviewers) and the merge gate's flaky_policy and
+    ci_override_wait_minutes). ponytail: required CI checks are GitHub's ruleset, not config, so nothing here names
+    them; pr.rules only triggers job merge, which keeps its own checks, so it is left out."""
+    merge = CONFIG.get("merge")
+    return {"protected_paths": CONFIG.get("protected_paths"),
+            "merge_mode": merge.get("mode") if isinstance(merge, dict) else merge,
+            "unattended_merge": proc.unattended_merge(CONFIG), "evidence_gate": proc.evidence_gate_on(CONFIG),
+            "runner": CENTRAL.get("runner", "local"), "holdouts": proc.holdouts_on(CONFIG),
+            "mutation": CONFIG.get("mutation"), "property_ledger": proc.property_ledger_on(CONFIG),
+            "separation": [CENTRAL.get("separation"), CONFIG.get("separation")],  # raw: both bind, either may tighten
+            "sensitive_paths": CONFIG.get("sensitive_paths"), "risk_tiers": CONFIG.get("risk_tiers"),
+            "human_merge": LABELS.get("human_merge", "human-merge"), "base_branch": BASE,
+            "risk_paths": CONFIG.get("risk_paths"), "routing": CONFIG.get("routing"),
+            "sensitive_reviewers": CONFIG.get("sensitive_reviewers"), "surface_reviewers": CONFIG.get("surface_reviewers"),
+            "flaky_policy": CONFIG.get("flaky_policy", "fail"),
+            "ci_override_wait_minutes": CONFIG.get("ci_override_wait_minutes", 45)}
+
+
 def evidence_stop(job):
     """RM-012: with config.json evidence_gate on, one reason when the job folder's evidence bundle does not verify, or
-    is not this round's bundle for the reviewed head with a gate that passed that head. Fails closed: a missing or
+    is not this round's bundle for the reviewed head with a gate that passed that head, or was signed under another
+    policy than policy_snapshot() (or names none). Fails closed: a missing or
     unreadable bundle, or anything that raises, is itself the reason. The reason is publishable(): it is posted to the PR."""
     if not proc.evidence_gate_on(CONFIG):
         return []
@@ -390,7 +432,8 @@ def evidence_stop(job):
                        else f"it is for job {commit.get('job')}, not {job['id']}" if commit.get("job") != job["id"]
                        else f"its gate result is {gate.get('result')}, not PASS" if gate.get("result") != "PASS"
                        else f"its gate passed commit {gate.get('commit')}, not the reviewed head {reviewed}"
-                       if gate.get("commit") != reviewed else None)
+                       if gate.get("commit") != reviewed
+                       else evidence.policy_problem(bundle["entries"], policy_snapshot()))
     except Exception as e:  # noqa: BLE001 - anything at all stops the merge, never drops the check
         problem = f"unreadable ({type(e).__name__}: {e})"
     return [publishable(job, f"evidence bundle: {problem}", 2000)] if problem else []
@@ -757,6 +800,7 @@ def write_evidence(job):
         ids = dict.fromkeys([*(r.get("policy_id") for r in usage), *logged, current_policy()])
         spec = (d / "spec.md").read_text() if (d / "spec.md").exists() else ""
         proofs = proof_entries(job, checks) if checks else []
+        policy = policy_snapshot()
         entries = [
             {"kind": "commit", "job": job["id"], "issue": job["issue"], "branch": job["branch"], "pr": job["pr"],
              "round": job["round"], "commit": sha},
@@ -779,6 +823,7 @@ def write_evidence(job):
             *property_entries(job, sha, checks),
             *({"kind": "usage", "row": r} for r in usage),
             *policy_entries([i for i in ids if i]),
+            {"kind": evidence.POLICY, "sha256": evidence.policy_hash(policy), "policy": policy},
         ]
         return evidence.write(os.environ["FACTORY_HOME"], d, entries), sha
     except (Refused, OSError, ValueError, KeyError) as e:  # KeyError: a backstop only
@@ -1792,6 +1837,9 @@ def merge_alone(job):
                 # Checked again after the CI wait, the window in which the base and the labels change.
                 # ponytail: nothing re-checks during merge_when_allowed's retries (about 5 minutes), so a base
                 # move or a new label in that window is not caught.
+                if policy_moved():
+                    return fail("config.json or the factory config.json changed during the CI wait, so nothing was "
+                                "merged: this process checked the old policy. Run `job merge` again to check the new one.")
                 stops = always_stop(job)
                 if stops:  # outranks a moved base: another cycle would end in the same stop
                     job["always_stop"] = stops

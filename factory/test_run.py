@@ -530,7 +530,8 @@ def test_the_pr_carries_the_digest_of_a_signed_evidence_bundle():
     head = subprocess.run(["git", "-C", j["worktree"], "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     assert entries[0]["kind"] == "commit" and entries[0]["commit"] == head and entries[0]["prev"] == "0" * 64, entries[0]
     kinds = [e["kind"] for e in entries]
-    assert kinds[:4] == ["commit", "spec", "gate", "review"] and "usage" in kinds and kinds[-1] == "policy", kinds
+    assert kinds[:4] == ["commit", "spec", "gate", "review"] and "usage" in kinds, kinds
+    assert kinds[-2:] == ["policy", "policy-hash"], kinds  # RM-012: the policy hash is last
     assert entries[2]["result"] == "PASS" and entries[2]["commit"] == head, entries[2]
     assert entries[3]["reviewer"] == "code" and entries[3]["verdict"] == "PASS", entries[3]
     ac = [e for e in entries if e["kind"] == "acceptance"]  # RM-091 slice 2: the code review's per-AC verdicts
