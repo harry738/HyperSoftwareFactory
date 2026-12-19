@@ -267,15 +267,30 @@ def test_a_run_profile_is_validated_naming_the_bad_setting():
 
 
 def test_a_merge_profile_only_tightens_unattended_merge():
-    assert proc.unattended_merge({"unattended_merge": True}) is True  # no profile: as before
+    on, docker = {"unattended_merge": True, "evidence_gate": True}, {"runner": "docker"}
+    assert proc.unattended_merge(on, docker) is True  # no profile: as before
     for config in [{}, {"unattended_merge": "true"}, {"unattended_merge": False, "merge": {"mode": "unattended"}},
-                   {"unattended_merge": True, "merge": {}},  # a merge block's mode defaults to supervised
-                   {"unattended_merge": True, "merge": {"mode": "supervised"}},
-                   {"unattended_merge": True, "merge": {"mode": "full_auto"}},
-                   {"unattended_merge": True, "merge": None}, {"unattended_merge": True, "merge": "unattended"},
-                   {"unattended_merge": True, "merge": {"mode": "unattended", "ceiling": "BOGUS"}}]:  # invalid: a person merges
-        assert proc.unattended_merge(config) is False, config
-    assert proc.unattended_merge({"unattended_merge": True, "merge": {"mode": "unattended"}}) is True
+                   {**on, "merge": {}},  # a merge block's mode defaults to supervised
+                   {**on, "merge": {"mode": "supervised"}},
+                   {**on, "merge": {"mode": "full_auto"}},
+                   {**on, "merge": None}, {**on, "merge": "unattended"},
+                   {**on, "merge": {"mode": "unattended", "ceiling": "BOGUS"}}]:  # invalid: a person merges
+        assert proc.unattended_merge(config, docker) is False, config
+    assert proc.unattended_merge({**on, "merge": {"mode": "unattended"}}, docker) is True
+
+
+def test_unattended_merge_needs_the_docker_runner_and_the_evidence_gate():
+    """Only runner docker with the evidence gate on may merge unattended; a missing or None runner is local."""
+    on = {"unattended_merge": True, "merge": {"mode": "unattended"}}
+    for central in ({"runner": "local"}, {"runner": "docker"}, {}, {"runner": None}, None):
+        for gate in (True, False, None):
+            config = {**on, "evidence_gate": gate} if gate is not None else on
+            want = central == {"runner": "docker"} and gate is True
+            assert proc.unattended_merge(config, central) is want, (central, gate)
+            why = proc.merge_problem(config, central)
+            assert (why is None) == want and (want or "runner" in why or "evidence gate" in why), (central, gate, why)
+    assert "runner" in proc.merge_problem({**on, "evidence_gate": True}, {"runner": "local"})
+    assert "evidence gate" in proc.merge_problem({**on, "evidence_gate": False}, {"runner": "docker"})
 
 
 def test_a_run_refuses_an_invalid_run_profile_naming_the_setting():

@@ -1,7 +1,7 @@
 """The PR policy's `update` and `merge` actions (RM-007). `update` brings a BEHIND same-repo PR of a trusted author up
 to its base with `gh pr update-branch`, once per head commit, and never touches a job's branch or a fork. `merge` runs
-`job merge <job-id>` for a factory PR whose job is in merging, and only when unattended_merge is the JSON true (RM-002);
-otherwise, and for a held or needs-human job, it writes a refused pr-policy row and runs nothing.
+`job merge <job-id>` for a factory PR whose job is in merging, and only when unattended merge is on (RM-002): that needs
+the docker runner, which merges in run instead, so policy now always writes a refused pr-policy row and runs nothing.
 
 Run from anywhere: python factory/test_policy_update_merge.py
 Uses stand-ins for gh and for factory/bin/job; needs no git, Docker, network or model.
@@ -161,13 +161,17 @@ def test_merge_is_refused_unless_unattended_merge_is_json_true():
     assert job_calls() == [] and events()[0]["outcome"] == "refused" and "unattended_merge" in events()[0]["why"]
 
 
+DOCKER = {"runner": "docker"}
+ON = {**MERGE, "unattended_merge": True, "evidence_gate": True}
+
+
 def test_merge_is_refused_for_a_needs_human_or_held_job_and_a_non_factory_pr():
-    config = {"pr": {"rules": [{"then": "merge", "why": "it passed"}]}, "unattended_merge": True}
+    config = {"pr": {"rules": [{"then": "merge", "why": "it passed"}]}, "unattended_merge": True, "evidence_gate": True}
     policy({}, [])
     job("j1", stage="needs-human")
     job("j2", stage="merging", held=True)
     res = policy(config, [pr(1, "factory/j1"), pr(2, "factory/j2"), pr(3, "feature/three"),
-                          pr(4, "factory/j2", fork=True)], fresh=False)
+                          pr(4, "factory/j2", fork=True)], fresh=False, central=DOCKER)
     assert res.returncode == 0, res.stdout + res.stderr
     assert job_calls() == [], job_calls()
     rows = {e["pr"]: e for e in events()}
@@ -176,49 +180,32 @@ def test_merge_is_refused_for_a_needs_human_or_held_job_and_a_non_factory_pr():
     assert "not a factory PR" in rows[3]["why"] and "not a factory PR" in rows[4]["why"], rows
 
 
-def test_merge_runs_job_merge_once_when_unattended_and_merging():
-    policy({}, [])
-    job("j1", stage="merging")
-    res = policy({**MERGE, "unattended_merge": True}, [pr(1, "factory/j1")], fresh=False)
-    assert res.returncode == 0, res.stdout + res.stderr
-    assert job_calls() == [["merge", "j1"]], job_calls()
-    [row] = events()
-    assert (row["type"], row["action"], row["outcome"]) == ("pr-policy", "merge", "done"), row
-    assert not (JOBS / "claims" / "j1.json").exists(), "the claim is released after job merge"
-
-
-def test_merge_that_exits_0_without_merging_is_failed():
-    policy({}, [])
-    job("j1", stage="merging", escalate=True)
-    res = policy({**MERGE, "unattended_merge": True}, [pr(1, "factory/j1")], fresh=False)
-    assert res.returncode == 0, res.stdout + res.stderr
-    assert job_calls() == [["merge", "j1"]], job_calls()
-    [row] = events()
-    assert (row["action"], row["outcome"]) == ("merge", "failed") and "needs-human" in row["why"], row
-
-
-def test_merge_is_refused_outside_the_schedule_on_docker_and_when_claimed():
-    on = {**MERGE, "unattended_merge": True}
-    window = {"windows": [{"start_day": "sat", "start": "22:00", "end_day": "sun", "end": "05:00"}]}
-    cases = [({**on, "schedule": window}, None, {"FACTORY_NOW": "mon 12:00"}, "run windows"),
-             (on, {"runner": "docker"}, None, "docker"),
-             (on, None, None, "claimed by run-1-abc")]
-    for config, central, env, why in cases:
+def test_merge_is_refused_without_the_docker_runner_and_the_evidence_gate():
+    """Unattended merge needs runner docker and the evidence gate on; docker merges in run, so policy never merges."""
+    runner, gate = 'runner "docker"', "evidence gate"
+    cases = [(None, ON, runner), ({"runner": "local"}, ON, runner), ({"runner": None}, ON, runner),
+             ({"runner": "local"}, {**ON, "evidence_gate": False}, runner),
+             (DOCKER, {**ON, "evidence_gate": False}, gate), (DOCKER, {**MERGE, "unattended_merge": True}, gate),
+             (DOCKER, ON, "docker runner merges in run")]
+    for central, config, why in cases:
         policy({}, [])
         job("j1", stage="merging")
-        if why.startswith("claimed"):
-            (JOBS / "claims").mkdir(parents=True)
-            (JOBS / "claims" / "j1.json").write_text(json.dumps(
-                {"job": "j1", "owner": "run-1-abc", "at": 0, "expires_at": 4e9}))
-        res = policy(config, [pr(1, "factory/j1")], fresh=False, central=central, env=env)
+        res = policy(config, [pr(1, "factory/j1")], fresh=False, central=central)
         assert res.returncode == 0, res.stdout + res.stderr
-        assert job_calls() == [], (why, job_calls())
+        assert job_calls() == [], (central, config, job_calls())
         [row] = events()
-        assert (row["action"], row["outcome"]) == ("merge", "refused") and why in row["why"], (why, row)
-    policy({}, [])  # inside the window it merges
+        assert (row["action"], row["outcome"]) == ("merge", "refused") and why in row["why"], (central, config, row)
+
+
+def test_merge_is_refused_outside_the_schedule():
+    window = {"windows": [{"start_day": "sat", "start": "22:00", "end_day": "sun", "end": "05:00"}]}
+    policy({}, [])
     job("j1", stage="merging")
-    policy({**on, "schedule": window}, [pr(1, "factory/j1")], fresh=False, env={"FACTORY_NOW": "sat 23:00"})
-    assert job_calls() == [["merge", "j1"]] and events()[0]["outcome"] == "done", events()
+    res = policy({**ON, "schedule": window}, [pr(1, "factory/j1")], fresh=False, central=DOCKER,
+                 env={"FACTORY_NOW": "mon 12:00"})
+    assert res.returncode == 0, res.stdout + res.stderr
+    [row] = events()
+    assert job_calls() == [] and row["outcome"] == "refused" and "run windows" in row["why"], row
 
 
 if __name__ == "__main__":

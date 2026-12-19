@@ -28,7 +28,8 @@ def load_job(tmp):
     jobs_dir = tmp / "jobs"
     jobs_dir.mkdir(parents=True, exist_ok=True)
     mod.JOBS = jobs_dir
-    mod.CONFIG = {"unattended_merge": True, "sensitive_paths": [], "risk_tiers": {}}
+    mod.CONFIG = {"unattended_merge": True, "sensitive_paths": [], "risk_tiers": {}, "evidence_gate": True}
+    mod.CENTRAL = {**mod.CENTRAL, "runner": "docker"}  # unattended merge needs both
     mod.LABELS = {"human_merge": "human-merge", "needs_human": "needs-human"}
     mod.BASE = "main"
     mod.DOCKER = False
