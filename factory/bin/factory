@@ -831,8 +831,8 @@ def test_drive(pace=0, demo=None):
         die(f"test-drive: onboarding failed; the home is in {tmp}")
     config = json.loads((conf / "config.json").read_text())
     config.pop("dev_server", None)  # the demo has no pages to review
-    # The demo merges an approved job without a person, as a project that turns unattended_merge on would, so the
-    # human-merge issue shows the difference. Only the stand-in GitHub in this home is merged into.
+    # The demo turns unattended_merge on, as a project would. On its local runner RM-002 still refuses the merge, so
+    # an approved job waits for a person and the run says why. Only the stand-in GitHub in this home is touched.
     (conf / "config.json").write_text(json.dumps({**config, "stage_timeout_minutes": 2, "retry_waits_seconds": [0],
                                                   **({"unattended_merge": True} if demo else {})}, indent=2))
     if demo:
