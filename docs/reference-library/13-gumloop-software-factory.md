@@ -23,13 +23,15 @@ Local reference-library notes only. Not in pull request #47. Not pushed from thi
 
 ## Summary
 
-Gumloop built an internal factory of **lines** (latency, slow APIs, platform, QA), each with a **human line owner**. A trigger (schedule, telemetry, or a ping) opens a Linear issue. A Gumloop workflow acts as engineering manager, starts a coding agent (**Cursor and/or Devin** today; they want Codex or Claude Code later), and opens a PR **with proof** (typically a fail-then-pass test). Quote:
+Gumloop's internal factory, in our own words and ordered by what matters to HSF:
 
-> "An engineer reviews it and merges it. The Factory never merges its own work."
+- **The factory never merges.** Every PR it opens is reviewed and merged by an engineer; they state this as a rule. It matches HSF's operator-merges rule, and it sets Gumloop apart from entries 09 and 12.
+- **Every PR carries proof**, usually a test that fails before the change and passes after.
+- **Written-down judgement pays off.** Decisions people make in chat are recorded as skills and reused. They report 94 skills in five weeks, and the share of PRs merged without a human edit rising from 57% to 89% as skills built up. Cutting AGENTS.md by 44% came with a 20% fall in median agent run cost (their association, not a controlled test).
+- **Work is split into lines, each owned by a person** (for example latency, slow APIs, platform, QA). A schedule, a telemetry signal or a message opens a ticket; a Gumloop workflow plays manager and hands the ticket to a coding agent (Cursor or Devin now; they plan to add others).
+- **Start with one process you already repeat**, write it down, make it a line, then delegate it.
 
-Judgment calls made in Slack are written down and reused. They report writing **94 skills in five weeks**, and that the share of PRs merged with no human code edits rose from **57% to 89%** as skills accumulated. Trimming **AGENTS.md by 44%** was followed by a **20%** drop in median cloud-agent run cost (author-reported association, not a controlled study).
-
-Author-reported metrics (vendor self-report, not independently audited): **571** agent-written PRs in six weeks; **83%** of closed agent PRs had no human code changes (335 clean plus 128 automated review-bot fixes, of 556 closed); **90%** of finished jobs ended with a merged PR; line owners saw about **2.5×** PRs/week; P99 time-to-agent-start fell **24.9s → 4.5s**; they cite about **40%** of database query CPU from the factory. Their advice at the end: find a process you already repeat, write it down, make it a line, and delegate.
+Their other figures are self-reported and not audited: 571 agent PRs in six weeks; 83% of closed agent PRs with no human code change (335 untouched plus 128 fixed by a review bot, out of 556); 90% of finished jobs ending in a merged PR; about 2.5 times more PRs a week per line owner; agent start time at P99 down from 24.9 s to 4.5 s; and fixes to a few expensive queries that they say cut daily database query CPU by about 40%.
 
 ## What applies (review bar)
 

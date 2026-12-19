@@ -7,7 +7,7 @@ Local reference-library notes only. Not in pull request #47. Not pushed from thi
 - **Author:** Piotr Mińkowski ([@piotr_minkowski](https://x.com/piotr_minkowski)), software architect and blogger.
 - **Posted:** 20 November 2026, 08:39 UTC (08:39 UK time, Europe/London)
 - **X post:** https://x.com/piotr_minkowski/status/2123697657936007565
-- **Post text:** "I built an AI software factory that runs on Kubernetes. Open an issue or review a PR. Then, a GitHub webhook hits Tekton. Tekton pulls the context and starts an agent in a pipeline. The agent talks to a vLLM model in the same cluster."
+- **Post text:** describes a factory on Kubernetes: an issue or PR review fires a GitHub webhook into Tekton, which gathers context and runs an agent in a pipeline against a vLLM model in the same cluster.
 - **Video:** about 39 seconds. **Not watched.** The linked repo README was used instead.
 - **Repo:** https://github.com/piomin/ai-software-factory — "AI Software Factory running on Kubernetes / OpenShift with Tekton and vLLM." GitHub API on 25 November 2026: default branch `master`, 210 stars, last push 24 November 2026, 21:57 UTC (21:57 UK). Licence field was empty in the API (`None`); do not invent a licence.
 - **README** fetched from `master` (the `main` raw URL 404'd). Related earlier blog posts exist (Tekton + Claude Code on OpenShift, 29 October 2026; OpenCode on Kubernetes, 7 October 2026); this entry relies on the post and the repo README.
@@ -25,7 +25,7 @@ Local reference-library notes only. Not in pull request #47. Not pushed from thi
 
 ## Summary
 
-A self-hosted factory: GitHub issues, comments and PR reviews (HMAC-checked webhooks, CEL filters) start **Tekton PipelineRuns**. Stages: print-event → fetch-skills → prepare → plan → agent → verify → publish. The coding agent is **OpenCode**, talking to an open model (Qwen) served by **vLLM on GPU nodes in the same cluster**. "Nothing leaves the cluster except the calls to GitHub."
+A self-hosted factory: GitHub issues, comments and PR reviews (HMAC-checked webhooks, CEL filters) start **Tekton PipelineRuns**. Stages: print-event → fetch-skills → prepare → plan → agent → verify → publish. The coding agent is **OpenCode**, talking to an open model (Qwen) served by **vLLM on GPU nodes in the same cluster**. The only traffic out of the cluster is to GitHub.
 
 Pipelines include `issue-agent`, `@ai` comment handling, PR-comment follow-up, and an hourly `requirements-agent` that breaks down `requirements`-labelled issues and keeps at most three tasks open. Triggers only accept `OWNER`, `MEMBER` or `COLLABORATOR` (and the app's own task issues). Forks and strangers' issues on a public repo do nothing.
 

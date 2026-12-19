@@ -20,25 +20,15 @@ Local reference-library notes only. Not in pull request #47. Not pushed from thi
 
 **Dedupe:** Complements entry 01 (Horthy learnings in-repo) and planned F3. Not a duplicate of 01. Later overlap with Gumloop "remember the judgment call" and Itamar's organizational knowledge (entries 13 and 11).
 
-## Summary
+## Summary (our own words, ordered by what matters to HSF)
 
-Chase argues that making AI work inside a company is less about better models or "just more context" and more about **knowledge**: how the company works, its operating standards, where data lives, and how it is accessed. That knowledge is often tacit and scattered. A **knowledge factory** is the system that collects, curates and maintains a representation of it for agents.
+Chase's point is that agents at work fail less for lack of a better model than for lack of written-down know-how about how the organisation works. For the factory that turns into three rules:
 
-He distinguishes context (what an agent has for one task) from knowledge (reusable understanding that can become context later). He maps this onto software factories: the best engineers should build the factory; agents do more of the work. For general knowledge work, the scarce resource is the same kind of factory for tacit knowledge.
+- **The builder must not keep the knowledge store.** Agents doing tasks should only report a gap or an error they hit. A separate curator, run on a schedule, reads those reports and the run traces and updates the store; when every working agent edits it, it ends up contradicting itself. In HSF terms the curator opens a PR and the operator merges it.
+- **Start from one repeated job, not a documentation drive.** Running the work shows what is missing; each fix makes the next run better.
+- **Point at live data instead of copying it.** Write down how to reach a system of record, not a snapshot of fast-changing data. Slow-changing facts and step-by-step procedures (skills) are what belongs in the store.
 
-Three kinds of knowledge: **skills** (procedures), **domain knowledge** (slow-changing facts and policies), and **data access guidance** (how to query systems of record — do not keep a separate stale copy of quickly changing data).
-
-Three factory pieces: (1) agents **flag** missing or wrong knowledge; (2) a separate **curator** agent, on a cadence, updates the store from raw sources, traces, and flags — the doing-agents should not maintain it themselves, or it becomes contradictory; (3) **storage** can be skills in GitHub, a wiki, OKF / Context Hub, or a graph — do not be overly prescriptive about format yet.
-
-The goal is not to document everything first. Start with one recurring workflow; doing the work reveals gaps; closing them improves the next run. Figures about LangChain's own GTM / LangSmith Engine use are the author's account of their internal systems, not a product we must adopt.
-
-## Key learnings (quotes from the X Article)
-
-> "In order to make AI work for your company, the missing bit is not better models, it’s not just more context - it’s better knowledge."
-
-> "Asking agents - who are mainly trying to accomplish their own goals - to properly update and maintain this knowledge will cause it to become unruly and full of contradictions. Rather - you will want a curator agent that runs in the background, on some cadence, to update this knowledge."
-
-> "The goal isn’t to document everything before agents can start working. It’s to build a system where doing the work reveals what knowledge is missing, and resolving those gaps makes future work better. Start with one recurring workflow."
+He separates context (what one task is given) from knowledge (what can be reused across tasks), and leaves the storage format open: skills in a repo, a wiki or a graph all work. The LangChain examples describe the author's own internal setup, not a product we need.
 
 ## What applies to HyperSoftwareFactory (review bar)
 
