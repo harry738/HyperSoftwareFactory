@@ -110,6 +110,13 @@ def udp_dns(server):
         return False
 
 
+def tls_context():
+    """A verifying client context that never offers TLS below 1.2, whatever the local OpenSSL default."""
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
 def proxy(request, tls=None, at=PROXY):
     """The proxy's status code for a request; with tls, also complete a handshake through the tunnel."""
     try:
@@ -123,7 +130,7 @@ def proxy(request, tls=None, at=PROXY):
                 head += data
             status = head.split()[1].decode() if len(head.split()) > 1 else "none"
             if tls and status == "200":
-                ssl.create_default_context().wrap_socket(s, server_hostname=tls).close()
+                tls_context().wrap_socket(s, server_hostname=tls).close()
             return status
     except OSError as e:
         return type(e).__name__
