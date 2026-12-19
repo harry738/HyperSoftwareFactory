@@ -318,7 +318,7 @@ def test_a_written_evidence_bundle_matches_contract():
         return
     kinds = contract("evidence-bundle-v3.md")
     order = ["commit", "spec", "gate", "review", "separation", "criteria", "acceptance", "holdouts", "mutation",
-             "properties", "usage", "policy"]
+             "properties", "usage", "policy", "policy-hash"]
     assert set(kinds) == {"bundle", "entry", *order}, kinds
     assert all(TYPES.keys() >= set(t) for k in kinds.values() for t, _ in k.values())
     with tempfile.TemporaryDirectory(prefix="factory-contracts-") as tmp:
