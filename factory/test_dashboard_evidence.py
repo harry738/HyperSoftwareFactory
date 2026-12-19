@@ -8,7 +8,6 @@ installed. Serves the dashboard on a free localhost port. No git, Docker, model 
 
 import importlib.util
 import json
-import re
 import shutil
 import subprocess
 import sys
@@ -21,6 +20,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PAGE = ROOT / "factory" / "dashboard-pixel.html"
+
+
+def load_chips():
+    spec = importlib.util.spec_from_file_location("chips", ROOT / "scripts" / "test_dashboard_ac_chips.py")
+    chips = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(chips)
+    return chips
 
 
 def load_dashboard():
@@ -124,7 +130,7 @@ def main():
 
     # The page script still parses (as scripts/test_dashboard_ac_chips.py checks it).
     if shutil.which("node"):
-        for js in re.findall(r"<script>(.*?)</script>", PAGE.read_text(encoding="utf-8"), re.S):
+        for js in load_chips().inline_scripts(PAGE.read_text(encoding="utf-8")):
             f = tmp / "page.js"
             f.write_text(js, encoding="utf-8")
             res = subprocess.run(["node", "--check", str(f)], capture_output=True, text=True)

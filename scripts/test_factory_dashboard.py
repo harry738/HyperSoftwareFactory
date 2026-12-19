@@ -318,4 +318,10 @@ with tempfile.TemporaryDirectory() as tmp:
         assert "private" not in get(escape)[1], f"{escape} left the jobs directory"
     server.shutdown()
 
+# A job id is checked without a backtracking regex; the accepted set is the old [0-9]+-[a-z0-9-]{1,80}.
+for good in ("001-good", "7-x", "12-a-b-", "3--", "0-" + "a" * 80):
+    assert fd.job_id_ok(good), good
+for bad in ("--all", "001", "-x", "a1-x", "1-X", "1-" + "a" * 81, "1-x\n", "\u00b2-x", "\u0661-x", 7, None, "0" * 50000):
+    assert not fd.job_id_ok(bad), bad
+
 print("ok")
