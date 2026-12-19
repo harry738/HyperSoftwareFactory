@@ -359,9 +359,24 @@ def always_stop(job):
         ["it changes risk tier 2 paths: " + ", ".join(tier_2)] if tier_2 else []) + property_stop(job) + evidence_stop(job)
 
 
+def policy_snapshot():
+    """RM-012: the policy an evidence bundle is bound to, as this process enforces it: the effective values of
+    protected_paths, the merge mode, unattended_merge, evidence_gate, the central runner, and the gate and review
+    requirements (holdouts, mutation, property_ledger, separation, sensitive_paths, risk_tiers)."""
+    merge = CONFIG.get("merge")
+    return {"protected_paths": CONFIG.get("protected_paths"),
+            "merge_mode": merge.get("mode") if isinstance(merge, dict) else merge,
+            "unattended_merge": proc.unattended_merge(CONFIG), "evidence_gate": proc.evidence_gate_on(CONFIG),
+            "runner": CENTRAL.get("runner", "local"), "holdouts": proc.holdouts_on(CONFIG),
+            "mutation": CONFIG.get("mutation"), "property_ledger": proc.property_ledger_on(CONFIG),
+            "separation": [CENTRAL.get("separation"), CONFIG.get("separation")],  # raw: both bind, either may tighten
+            "sensitive_paths": CONFIG.get("sensitive_paths"), "risk_tiers": CONFIG.get("risk_tiers")}
+
+
 def evidence_stop(job):
     """RM-012: with config.json evidence_gate on, one reason when the job folder's evidence bundle does not verify, or
-    is not this round's bundle for the reviewed head with a gate that passed that head. Fails closed: a missing or
+    is not this round's bundle for the reviewed head with a gate that passed that head, or was signed under another
+    policy than policy_snapshot() (or names none). Fails closed: a missing or
     unreadable bundle, or anything that raises, is itself the reason. The reason is publishable(): it is posted to the PR."""
     if not proc.evidence_gate_on(CONFIG):
         return []
@@ -390,7 +405,8 @@ def evidence_stop(job):
                        else f"it is for job {commit.get('job')}, not {job['id']}" if commit.get("job") != job["id"]
                        else f"its gate result is {gate.get('result')}, not PASS" if gate.get("result") != "PASS"
                        else f"its gate passed commit {gate.get('commit')}, not the reviewed head {reviewed}"
-                       if gate.get("commit") != reviewed else None)
+                       if gate.get("commit") != reviewed
+                       else evidence.policy_problem(bundle["entries"], policy_snapshot()))
     except Exception as e:  # noqa: BLE001 - anything at all stops the merge, never drops the check
         problem = f"unreadable ({type(e).__name__}: {e})"
     return [publishable(job, f"evidence bundle: {problem}", 2000)] if problem else []
@@ -757,6 +773,7 @@ def write_evidence(job):
         ids = dict.fromkeys([*(r.get("policy_id") for r in usage), *logged, current_policy()])
         spec = (d / "spec.md").read_text() if (d / "spec.md").exists() else ""
         proofs = proof_entries(job, checks) if checks else []
+        policy = policy_snapshot()
         entries = [
             {"kind": "commit", "job": job["id"], "issue": job["issue"], "branch": job["branch"], "pr": job["pr"],
              "round": job["round"], "commit": sha},
@@ -779,6 +796,7 @@ def write_evidence(job):
             *property_entries(job, sha, checks),
             *({"kind": "usage", "row": r} for r in usage),
             *policy_entries([i for i in ids if i]),
+            {"kind": evidence.POLICY, "sha256": evidence.policy_hash(policy), "policy": policy},
         ]
         return evidence.write(os.environ["FACTORY_HOME"], d, entries), sha
     except (Refused, OSError, ValueError, KeyError) as e:  # KeyError: a backstop only

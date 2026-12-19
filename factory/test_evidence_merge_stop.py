@@ -1,6 +1,6 @@
 """RM-012 slice 1: with config.json evidence_gate on, always_stop holds a merge unless the job's signed evidence bundle
 verifies and is for this round's reviewed head with a passing gate. review -> approve writes the round's bundle before
-always_stop reads it.
+always_stop reads it. The bundle's policy-hash entry must be the policy in force when the stop reads it.
 
 Run from anywhere: python factory/test_evidence_merge_stop.py
 Uses the real ssh-keygen in a temporary home; prints a skip line and exits 0 when it has no -Y sign.
@@ -63,8 +63,13 @@ def make_job(mod, tmp, round_=1):
 def bundle(mod, j, commit=SHA, round_=None, result="PASS", gate_commit=None):
     entries = [{"kind": "commit", "job": j["id"], "round": round_ or j["round"], "commit": commit},
                {"kind": "gate", "round": round_ or j["round"], "result": result, "commit": gate_commit or commit},
-               {"kind": "criteria", "map": {"AC-1": {"criterion": "works", "reviews": {}}}}]
+               {"kind": "criteria", "map": {"AC-1": {"criterion": "works", "reviews": {}}}}, *policy_entry(mod)]
     evidence.write(os.environ["FACTORY_HOME"], mod.JOBS / j["id"], entries)
+
+
+def policy_entry(mod, policy=None):
+    policy = mod.policy_snapshot() if policy is None else policy
+    return [{"kind": evidence.POLICY, "sha256": evidence.policy_hash(policy), "policy": policy}]
 
 
 LOG, LINES = b"AC-1 held\n", b'{"version": 1, "lines": {}}'
@@ -87,7 +92,7 @@ def proof_bundle(mod, j, rnd=None, log=LOG, lines=LINES):
                {"kind": "criteria", "map": {"AC-1": {"criterion": "works", "reviews": {}}}},
                {"kind": "holdouts", "round": rnd, "commit": SHA, "result": "PASS", "log_sha256": sha(log)},
                {"kind": "mutation", "round": rnd, "commit": SHA, "result": "85.0 (minimum 80)", "score": 85.0,
-                "min_score": 80, "lines_sha256": sha(lines)}]
+                "min_score": 80, "lines_sha256": sha(lines)}, *policy_entry(mod)]
     evidence.write(os.environ["FACTORY_HOME"], d, entries)
     return d
 
@@ -187,6 +192,46 @@ def test_proof_round_nulls_and_gate_off():  # #521
         one_reason(mod.evidence_stop(j))
         mod.CONFIG = {**mod.CONFIG, "evidence_gate": False}
         assert mod.evidence_stop(j) == []
+
+
+def test_policy_hash_is_stable_across_key_order():
+    a = {"protected_paths": ["x/*"], "unattended_merge": False, "merge_mode": None}
+    b = dict(reversed(list(a.items())))
+    assert list(a) != list(b) and evidence.policy_hash(a) == evidence.policy_hash(b)
+    assert len(evidence.policy_hash(a)) == 64 and evidence.policy_hash(a) != evidence.policy_hash({**a, "x": 1})
+
+
+def test_a_policy_change_between_sign_and_merge_is_refused():
+    with tempfile.TemporaryDirectory(prefix="factory-rm012-") as td:
+        mod = load_job(Path(td))
+        j = make_job(mod, Path(td))
+        signed = dict(mod.CONFIG, protected_paths=["factory/bin/*"], unattended_merge=False)
+        for change in ({"protected_paths": []}, {"unattended_merge": True}, {"holdouts": True},
+                       {"mutation": {"command": ["x"], "min_score": 80}}, {"merge": {"mode": "supervised"}}):
+            mod.CONFIG = signed
+            bundle(mod, j)
+            assert mod.evidence_stop(j) == [], change  # the policy it was signed under: passes
+            mod.CONFIG = {**signed, **change}
+            reason = one_reason(mod.evidence_stop(j))
+            assert "not the policy in force" in reason and "changed:" in reason, (change, reason)
+        mod.CONFIG = signed
+        bundle(mod, j)
+        mod.CONFIG = {**signed, "evidence_gate": "yes"}  # still on, but another value: the effective one binds
+        assert mod.evidence_stop(j) == []
+        mod.CENTRAL = {**mod.CENTRAL, "runner": "docker"}
+        assert "runner" in one_reason(mod.evidence_stop(j))
+
+
+def test_a_bundle_without_a_policy_hash_is_refused():
+    with tempfile.TemporaryDirectory(prefix="factory-rm012-") as td:
+        mod = load_job(Path(td))
+        j = make_job(mod, Path(td))
+        entries = [{"kind": "commit", "job": j["id"], "round": 1, "commit": SHA},
+                   {"kind": "gate", "round": 1, "result": "PASS", "commit": SHA},
+                   {"kind": "criteria", "map": {"AC-1": {"criterion": "works", "reviews": {}}}}]
+        for extra in ([], policy_entry(mod) * 2):
+            evidence.write(os.environ["FACTORY_HOME"], mod.JOBS / j["id"], entries + extra)
+            assert evidence.POLICY in one_reason(mod.evidence_stop(j)), extra
 
 
 def drive_review_to_approve(mod, j, sha, post=None):
