@@ -21,7 +21,8 @@ import sys
 from pathlib import Path, PurePosixPath
 
 ENGINE = "factory/test_run.py"
-ALSO = {"factory/bin/proc.py": ["factory/test_config_doc.py"], "factory/config.json": ["factory/test_config_doc.py"]}
+ALSO = {"factory/bin/proc.py": ["factory/test_config_doc.py"], "factory/config.json": ["factory/test_config_doc.py"],
+        "factory/run_harness.py": ["factory/test_bench.py"]}  # it reads FAKE_CLAUDE; test_run_harness.py by name
 
 
 def git(*args):
