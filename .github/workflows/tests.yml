@@ -31,7 +31,7 @@ jobs:
     outputs:
       docs_only: ${{ steps.detect.outputs.docs_only }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         if: github.event_name == 'pull_request'
         with:
           # The merge commit and the base commit both need to be present.
@@ -135,19 +135,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.x"
           cache: pip
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install --require-hashes -r requirements.txt
       - name: Ordered prefix of factory/test_run.py
         shell: bash
         env:
           FACTORY_TEST_LIST_OUT: test-run-names.txt
         run: bash scripts/test.sh engine-ordered
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: test-run-ordered-ubuntu-latest
           path: test-run-names.txt
@@ -162,19 +162,19 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.x"
           cache: pip
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install --require-hashes -r requirements.txt
       - name: Ordered prefix of factory/test_run.py
         shell: bash
         env:
           FACTORY_TEST_LIST_OUT: test-run-names.txt
         run: bash scripts/test.sh engine-ordered
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: test-run-ordered-windows-latest
           path: test-run-names.txt
@@ -193,19 +193,19 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.x"
           cache: pip
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install --require-hashes -r requirements.txt
       - name: Parallel shard of factory/test_run.py
         shell: bash
         env:
           FACTORY_TEST_LIST_OUT: test-run-names.txt
         run: bash scripts/test.sh engine-shard ${{ matrix.shard }}/${{ env.FACTORY_TEST_SHARDS }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: test-run-shard-ubuntu-latest-${{ matrix.shard }}
           path: test-run-names.txt
@@ -224,19 +224,19 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.x"
           cache: pip
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install --require-hashes -r requirements.txt
       - name: Parallel shard of factory/test_run.py
         shell: bash
         env:
           FACTORY_TEST_LIST_OUT: test-run-names.txt
         run: bash scripts/test.sh engine-shard ${{ matrix.shard }}/${{ env.FACTORY_TEST_SHARDS }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: test-run-shard-windows-latest-${{ matrix.shard }}
           path: test-run-names.txt
@@ -251,13 +251,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.x"
           cache: pip
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install --require-hashes -r requirements.txt
       - name: Every test file except factory/test_run.py
         shell: bash
         run: bash scripts/test.sh others
@@ -269,13 +269,13 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.x"
           cache: pip
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install --require-hashes -r requirements.txt
       - name: Every test file except factory/test_run.py
         shell: bash
         run: bash scripts/test.sh others
@@ -327,18 +327,18 @@ jobs:
           test "$SHARDS" = success
           test "$OTHER" = success
           echo "skip_coverage=false" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
         with:
           python-version: "3.x"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
         with:
           pattern: test-run-ordered-ubuntu-latest
           path: got/ordered
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
         with:
           pattern: test-run-shard-ubuntu-latest-*
@@ -400,18 +400,18 @@ jobs:
           test "$SHARDS" = success
           test "$OTHER" = success
           echo "skip_coverage=false" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
         with:
           python-version: "3.x"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
         with:
           pattern: test-run-ordered-windows-latest
           path: got/ordered
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
         with:
           pattern: test-run-shard-windows-latest-*

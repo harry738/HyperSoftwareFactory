@@ -204,7 +204,8 @@ def test_the_image_installs_requirements_txt_as_root_and_names_no_package_itself
     assert install, "the Dockerfile runs pip install -r on requirements.txt"
     assert install[0] < lines.index("USER factory"), "the install runs as root, before USER factory"
     names = [re.split(r"[\s<>=!~;\[]", l.split("#")[0].strip())[0]
-             for l in (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines() if l.split("#")[0].strip()]
+             for l in (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+             if l.split("#")[0].strip() and not l.strip().startswith("-")]
     assert names, "requirements.txt names packages"
     for name in names:
         assert name.lower() not in dockerfile.lower(), f"{name} comes from requirements.txt, not the Dockerfile"
