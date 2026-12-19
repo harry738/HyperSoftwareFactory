@@ -12,7 +12,8 @@ a clean checkout of its commit), so a branch can't change the checks it is
 judged by. It also fails when the
 branch adds, modifies, deletes or renames a file matching config.json
 `protected_paths` or `risk_tiers` "1" (fnmatch patterns, where `*` also matches
-`/`); an invalid `risk_tiers` block stops the gate with exit 2. A new file
+`/`, matched case-insensitively with `\\` read as `/` and `.`/`..` collapsed; a symlink
+or file at a protected folder's own path counts too); an invalid `risk_tiers` block stops the gate with exit 2. A new file
 counts: a new CI workflow or agent definition changes what runs as much as an
 edited one.
 

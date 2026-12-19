@@ -163,7 +163,7 @@ def test_unprotected_lookalikes_still_pass():
 
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
-        if name.startswith("test_") and (len(sys.argv) < 2 or name in sys.argv[1:]):
+        if name.startswith("test_"):
             fn()
             print("ok", name)
     print("all passed")
