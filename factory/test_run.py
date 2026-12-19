@@ -973,13 +973,10 @@ def test_ci_that_never_started_is_not_a_failed_check():
 
 
 def test_an_unattended_merge_stops_the_run_when_ci_never_starts():
-    config(unattended_merge=True)
     label(14)
     label(15)
-    try:
+    with unattended():
         res = factory("run", "demo", FAKE_CHECKS=json.dumps(NOT_STARTED))
-    finally:
-        config(unattended_merge=False)
     assert res.returncode == 0 and "CI never started" in res.stdout, res.stdout + res.stderr
     j = job(14)
     assert j["stage"] == "needs-human" and j["stopped_in"] == "merging", j  # `job retry` merges it once CI runs
@@ -989,11 +986,8 @@ def test_an_unattended_merge_stops_the_run_when_ci_never_starts():
     # The account is fixed: retry re-runs the jobs GitHub never started, and merges.
     gh_state(lambda s: s["issues"][14].update(labels=[]))
     retry(j["id"])
-    config(unattended_merge=True)
-    try:
+    with unattended():
         res = factory("run", "demo")
-    finally:
-        config(unattended_merge=False)
     assert res.returncode == 0 and job(14)["stage"] == "merged", res.stdout + res.stderr
 
 
@@ -1442,12 +1436,9 @@ def test_an_unattended_merge_pins_the_commit_the_gate_passed():
 
 
 def test_a_head_that_moved_after_the_gate_is_not_merged():
-    config(unattended_merge=True)
     label(21)
-    try:
+    with unattended():
         res = factory("run", "demo", FAKE_HEAD_MOVED="1")
-    finally:
-        config(unattended_merge=False)
     assert res.returncode == 0, res.stdout + res.stderr
     j = job_for_issue(21)
     assert j["stage"] == "needs-human" and "stopped_in" not in j, j
@@ -1466,10 +1457,10 @@ def test_a_stopped_merge_gate_leaves_the_job_in_merging():  # RM-004: cancelled,
                                     f'n="{TMP.as_posix()}/gate-runs-$(git rev-parse --abbrev-ref HEAD | tr / -)"\n'
                                     'if [ "$FACTORY_GATE" = 1 ] && [[ "$n" == *-23 ]]; then echo x >> "$n"; '
                                     f'if [ "$(wc -l < "$n")" -eq 2 ]; then touch "{stop.as_posix()}"; sleep 120; fi; fi\n')
-    config(unattended_merge=True)
     label(23)
     try:
-        res = factory("run", "demo")
+        with unattended():
+            res = factory("run", "demo")
         j = job_for_issue(23)
         assert j["stage"] == "merging", (j, res.stdout + res.stderr)
         assert "the stop file cancelled the merge gate" in res.stdout + res.stderr, res.stdout + res.stderr
@@ -1477,11 +1468,11 @@ def test_a_stopped_merge_gate_leaves_the_job_in_merging():  # RM-004: cancelled,
         assert not any("gate failed" in c["body"] for c in pr["comments"]), pr["comments"]
         assert "factory:needs-human" not in gh_state()["issues"][22]["labels"]
         stop.unlink()
-        res = factory("run", "demo")  # the next run gates it again and merges
+        with unattended():
+            res = factory("run", "demo")  # the next run gates it again and merges
     finally:
         stop.unlink(missing_ok=True)
         (CONF / "checks.sh").write_text(checks)
-        config(unattended_merge=False)
     assert res.returncode == 0, res.stdout + res.stderr
     assert job_for_issue(23)["stage"] == "merged", res.stdout + res.stderr
 
@@ -2030,15 +2021,11 @@ def test_a_stage_that_hits_the_cli_cap_is_not_tried_again():
 
 def run_with_a_ci_wait(n, **fakes):
     """Run issue n to an unattended merge with no CI settle pauses, then put the config back as it was."""
-    before = config()
-    config(unattended_merge=True, ci_settle_seconds=0)
     label(n)
     # A moved base makes `job merge` commit a real merge, which needs the identity a host has and CI does not.
     who = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.test", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.test"}
-    try:
+    with unattended(ci_settle_seconds=0):
         res = factory("run", "demo", **who, **fakes)
-    finally:
-        (CONF / "config.json").write_text(json.dumps(before))
     assert res.returncode == 0, res.stdout + res.stderr
     j = job_for_issue(n)
     return j, next(p for p in gh_state()["prs"] if p["number"] == j["pr"])
@@ -2074,27 +2061,25 @@ def test_a_human_merge_label_added_during_the_ci_wait_stops_the_merge():
 
 
 def test_a_red_base_holds_the_merge_until_it_is_green_and_the_run_goes_on():
-    before = config()
-    config(unattended_merge=True, ci_settle_seconds=0, concurrency=2)
     label(65)
     label(66)  # queued after the merging job: it still runs
     red_base("tests")
     try:
-        res = factory("run", "demo")
-        assert res.returncode == 0 and "main is red (tests), so nothing merges" in res.stdout, res.stdout + res.stderr
-        assert "waits in merging" in res.stdout and "this run stops here" not in res.stdout, res.stdout
-        for n in (65, 66):
-            j = job_for_issue(n)
-            pr = next(p for p in gh_state()["prs"] if p["number"] == j["pr"])
-            assert j["stage"] == "merging" and pr["state"] == "OPEN" and "merge_args" not in pr, (j, pr)
-        red_base()
-        res = factory("run", "demo")
-        assert res.returncode == 0 and "line cleared: main is green" in res.stdout, res.stdout + res.stderr
-        assert [job_for_issue(n)["stage"] for n in (65, 66)] == ["merged", "merged"], res.stdout
+        with unattended(ci_settle_seconds=0, concurrency=2):
+            res = factory("run", "demo")
+            assert res.returncode == 0 and "main is red (tests), so nothing merges" in res.stdout, res.stdout + res.stderr
+            assert "waits in merging" in res.stdout and "this run stops here" not in res.stdout, res.stdout
+            for n in (65, 66):
+                j = job_for_issue(n)
+                pr = next(p for p in gh_state()["prs"] if p["number"] == j["pr"])
+                assert j["stage"] == "merging" and pr["state"] == "OPEN" and "merge_args" not in pr, (j, pr)
+            red_base()
+            res = factory("run", "demo")
+            assert res.returncode == 0 and "line cleared: main is green" in res.stdout, res.stdout + res.stderr
+            assert [job_for_issue(n)["stage"] for n in (65, 66)] == ["merged", "merged"], res.stdout
     finally:
         red_base()
         RED_BASE.unlink(missing_ok=True)
-        (CONF / "config.json").write_text(json.dumps(before))
 
 
 def test_a_base_that_turns_red_during_the_ci_wait_holds_the_merge():
@@ -2193,15 +2178,15 @@ def test_a_transient_failure_on_an_unreadable_head_commit_is_not_rerun():
 
 def run_to_a_merge(n):
     """Start a run that takes issue n to an unattended merge, with no CI settle pauses. Returns the run, the file
-    its output goes to (a pipe nobody reads could fill and stall it) and the config to put back."""
-    before = config()
-    config(unattended_merge=True, ci_settle_seconds=0)
+    its output goes to (a pipe nobody reads could fill and stall it) and the unattended() block to close after."""
+    block = unattended(ci_settle_seconds=0)
+    block.__enter__()
     label(n)
     log = TMP / f"run-{n}.log"
     with log.open("w") as f:
         run = subprocess.Popen([sys.executable, str(BIN / "factory"), "run", "demo"], env=env(), stdout=f,
                                stderr=subprocess.STDOUT, text=True)
-    return run, log, before
+    return run, log, block
 
 
 def test_a_second_merge_waits_for_the_merge_lock():
@@ -2213,7 +2198,7 @@ def test_a_second_merge_waits_for_the_merge_lock():
     (JOBS / "merge.holder.json").write_text(json.dumps({"job": "000-other", "pid": os.getpid()}))
     merged = lambda: [p["number"] for p in gh_state()["prs"] if p["state"] == "MERGED"]
     already = merged()
-    run, log, before = run_to_a_merge(82)
+    run, log, block = run_to_a_merge(82)
 
     def approved_and_waiting():  # `job merge` takes the lock before it moves the job out of approve
         return any(json.loads(f.read_text())["stage"] == "approve" and (f.parent / "decision.md").exists()
@@ -2229,7 +2214,7 @@ def test_a_second_merge_waits_for_the_merge_lock():
         held.close()  # the other merge ends
         run.wait(timeout=900)
         out = log.read_text()
-        (CONF / "config.json").write_text(json.dumps(before))
+        block.__exit__(None, None, None)
     assert run.returncode == 0, out
     assert "waiting for the merge lock, held by job 000-other" in out, out
     j = job_for_issue(82)
@@ -2241,15 +2226,33 @@ def test_a_merge_lock_left_by_a_dead_process_does_not_block():
     gone = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True, text=True)
     JOBS.mkdir(parents=True, exist_ok=True)
     (JOBS / "merge.holder.json").write_text(json.dumps({"job": "000-gone", "pid": int(gone.stdout)}))
-    run, log, before = run_to_a_merge(83)
+    run, log, block = run_to_a_merge(83)
     try:
         run.wait(timeout=900)
         out = log.read_text()
     finally:
-        (CONF / "config.json").write_text(json.dumps(before))
+        block.__exit__(None, None, None)
     assert run.returncode == 0 and "waiting for the merge lock" not in out, out
     assert job_for_issue(83)["stage"] == "merged", job_for_issue(83)
     assert not (JOBS / "merge.holder.json").exists()
+
+
+def test_an_approved_job_on_the_local_runner_goes_to_a_person_saying_why():
+    """RM-002: unattended_merge true is not enough on the local runner: the approved job goes to a person, and the
+    run says why instead of merging."""
+    config(unattended_merge=True, evidence_gate=True)
+    label(72)
+    try:
+        res = factory("run", "demo")
+    finally:
+        config(unattended_merge=False, evidence_gate=False)
+    assert res.returncode == 0, res.stdout + res.stderr
+    j = job_for_issue(72)
+    assert j["stage"] == "needs-human", j
+    pr = next(p for p in gh_state()["prs"] if p["number"] == j["pr"])
+    assert pr["state"] == "OPEN" and "merge_args" not in pr, pr
+    assert 'approved, but unattended merge needs runner "docker" in the central config.json: a person merges' \
+        in res.stdout, res.stdout
 
 
 def setup_cmd(*args, answers=None, **extra):
