@@ -124,6 +124,7 @@ import acceptance  # RM-010 spec contract: the AC ids a PROPERTIES line counts a
 import ledger  # RM-111 property ledger, factory/bin/ledger.py
 import mutate  # RM-090: touched_lines, factory/bin/mutate.py
 import proc  # helpers shared by the factory scripts, factory/bin/proc.py
+import round_record  # the gate record's header, factory/bin/round_record.py
 
 proc.setup()
 
@@ -860,13 +861,12 @@ def gate(job_id, merge):
             summary.append(f"Test services: {names}, started fresh for each container on a network private to it, "
                            "and removed with it")
     again = f", then exit {retry[0]} in {retry[2]}s on the second attempt" if retry else ""
-    (round_dir / f"{name}.md").write_text(
-        f"GATE: {verdict}\n" + ("FLAKY: yes\n" if flaky else "") + f"COMMIT: {commit}\n"
-        f"CHECKS_SHA256: {checks_sha256}\n" + (f"{holdouts_line}\n" if holdouts_line else "")
-        + (f"LOCAL_FAIL_OVERRIDDEN_BY_CI: {json.dumps(overridden)}\n" if overridden and verdict == "PASS" else "")
-        + (f"{properties}\n" if properties else "")
-        + (f"{mutation_line}\n{lines_line}\n" if mutation_line else "") + "\n"
-        "## Summary\n" + "\n".join(f"- {s}" for s in summary) + "\n\n"
+    header = [f"GATE: {verdict}", flaky and "FLAKY: yes", f"COMMIT: {commit}", f"CHECKS_SHA256: {checks_sha256}", holdouts_line,
+              overridden and verdict == "PASS" and f"LOCAL_FAIL_OVERRIDDEN_BY_CI: {json.dumps(overridden)}",
+              properties, mutation_line, *(lines_line.split("\n") if mutation_line else [])]
+    (round_dir / f"{name}.md").write_text(  # gate_header refuses a value that would read as a line of its own
+        round_record.gate_header(dict(line.split(": ", 1) for line in header if line))
+        + "## Summary\n" + "\n".join(f"- {s}" for s in summary) + "\n\n"
         "## Protected paths\n"
         + ("\n".join(f"- {p}" for p in protected) if protected else "None changed.")
         + (f"\n\n## setup.sh\nExit {code} in {seconds}s on the clean checkout; checks.sh did not run. "
