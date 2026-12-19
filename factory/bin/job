@@ -88,7 +88,16 @@ proc.setup()
 LAYOUT = proc.layout()  # <home>/projects/<project>/ and <home>/work/<project>/
 REPO, JOBS, WORKTREES = LAYOUT["repo"], LAYOUT["jobs"], LAYOUT["worktrees"]
 BIN = Path(__file__).resolve().parent
-CONFIG = json.loads(LAYOUT["config"].read_text())
+def policy_files():
+    """The text of config.json and the central <FACTORY_HOME>/config.json (None when missing), as policy_moved compares
+    them. #543 review: CONFIG and CENTRAL are read once at startup, so job merge cannot see a change made during its
+    CI wait without looking at the files again."""
+    central = Path(os.environ["FACTORY_HOME"]) / "config.json"
+    return LAYOUT["config"].read_text(), central.read_text() if central.exists() else None
+
+
+POLICY_FILES = policy_files()
+CONFIG = json.loads(POLICY_FILES[0])
 GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))  # tests point this at a stand-in
 HEALTH = shlex.split(os.environ["FACTORY_HEALTH"]) if "FACTORY_HEALTH" in os.environ else [
     sys.executable, str(BIN / "health.py")]  # RM-062 deploy probe; tests point this at a stand-in
@@ -357,6 +366,15 @@ def always_stop(job):
         ["it changes sensitive paths: " + ", ".join(touched)] if touched else []) + (
         [f"config.json {problem}"] if problem else []) + (
         ["it changes risk tier 2 paths: " + ", ".join(tier_2)] if tier_2 else []) + property_stop(job) + evidence_stop(job)
+
+
+def policy_moved():
+    """True when either config file differs from what this process loaded, or cannot be read (fail closed).
+    ponytail: any edit stops the merge, even one that leaves the policy the same; diff the snapshot if that bites."""
+    try:
+        return policy_files() != POLICY_FILES
+    except OSError:
+        return True
 
 
 def policy_snapshot():
@@ -1819,6 +1837,9 @@ def merge_alone(job):
                 # Checked again after the CI wait, the window in which the base and the labels change.
                 # ponytail: nothing re-checks during merge_when_allowed's retries (about 5 minutes), so a base
                 # move or a new label in that window is not caught.
+                if policy_moved():
+                    return fail("config.json or the factory config.json changed during the CI wait, so nothing was "
+                                "merged: this process checked the old policy. Run `job merge` again to check the new one.")
                 stops = always_stop(job)
                 if stops:  # outranks a moved base: another cycle would end in the same stop
                     job["always_stop"] = stops
