@@ -1210,14 +1210,19 @@ def publish_guard(text, home=None):
     denylist the text goes out: the operator opts in, and the first such call is logged as a warning row."""
     home = Path(home or os.environ.get("FACTORY_HOME") or Path.home() / "factory-home")
     try:
-        lines = (home / "denylist.txt").read_text(encoding="utf-8").splitlines()
+        # utf-8-sig: a BOM (Notepad, PowerShell 5.1 -Encoding utf8) must not hide the first term
+        lines = (home / "denylist.txt").read_text(encoding="utf-8-sig").splitlines()
     except FileNotFoundError:
         log = home / "publish-guard.jsonl"
         if home.is_dir() and '"no-denylist"' not in (log.read_text(encoding="utf-8") if log.exists() else ""):
             _guard_row(home, {"publish_guard": "no-denylist"})
             print(f"factory: no {home / 'denylist.txt'}, so nothing published to GitHub is checked", file=sys.stderr)
         return
-    low = text.casefold()  # any other read error (a folder, bad UTF-8) raises: an unreadable denylist fails closed
+    except (OSError, UnicodeDecodeError) as e:  # a folder, no permission, bad UTF-8: fail closed, as a refusal
+        _guard_row(home, {"publish_guard": "unreadable"})
+        raise PublishRefused(f"publish refused: {home / 'denylist.txt'} cannot be read ({type(e).__name__}); "
+                             "fix or remove it and run again") from None
+    low = text.casefold()
     for n, line in enumerate(lines, 1):
         term = line.strip()
         if term and not term.startswith("#") and term.casefold() in low:
@@ -1235,17 +1240,34 @@ def _guard_row(home, row):
 PUBLISH = {(k, v) for k in ("pr", "issue") for v in ("create", "comment", "edit", "review")}
 
 
-def guard_gh(args, data=None, home=None):
+def guard_gh(args, data=None, home=None, cwd=None):
     """publish_guard on a gh call (its arguments after `gh`) that puts text on GitHub: a PR or issue create,
     comment, edit or review, or an `api` call that writes. The text is every argument but the --repo value,
-    and data, the call's standard input."""
+    data (the call's standard input), and every file the call sends: --body-file/-F <path>, api --input <path>
+    and api -F/--field key=@path, read from cwd. A file that cannot be read is refused."""
     args = [str(a) for a in args]
-    writes = args[:1] == ["api"] and any(a in {"-f", "-F", "--field", "--raw-field", "--input"} or
+    writes = args[:1] == ["api"] and any(a.split("=")[0] in {"-f", "-F", "--field", "--raw-field", "--input"} or
                                          a.upper() in {"POST", "PATCH", "PUT"} for a in args)
     if tuple(args[:2]) not in PUBLISH and not writes:
         return
     shown = [a for i, a in enumerate(args) if a not in {"--repo", "-R"} and args[i - 1:i] not in (["--repo"], ["-R"])]
-    publish_guard("\n".join(shown + [data or ""]), home)
+    files = []
+    for i, a in enumerate(args):
+        flag, eq, val = a.partition("=") if a.startswith("--") else (a, "", "")
+        val = val if eq else (args[i + 1] if i + 1 < len(args) else "")
+        if args[0] == "api" and flag in {"-F", "--field"} and "=@" in val:
+            files.append(val.split("=@", 1)[1])
+        elif flag in ({"--input"} if args[0] == "api" else {"--body-file", "-F"}):
+            files.append(val)
+    sent = []
+    for f in files:
+        if f in {"", "-"}:  # standard input: that is data
+            continue
+        try:
+            sent.append((Path(cwd or ".") / f).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError) as e:
+            raise PublishRefused(f"publish refused: {f} cannot be read to check it ({type(e).__name__})") from None
+    publish_guard("\n".join(shown + [data or ""] + sent), home)
 
 
 def without_footer(body):

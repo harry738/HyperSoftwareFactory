@@ -147,7 +147,7 @@ def run(cmd, cwd=REPO, check=True):
 
 def gh(*args):
     try:
-        proc.guard_gh(args)  # RM-011: nothing the engine posts carries a denylist term
+        proc.guard_gh(args, cwd=REPO)  # RM-011: nothing the engine posts carries a denylist term
     except proc.PublishRefused as e:
         raise Refused(str(e)) from None
     return run([*GH, *args]).stdout

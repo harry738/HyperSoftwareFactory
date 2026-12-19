@@ -32,7 +32,7 @@ ADMIN = "run `factory setup {name}` under a gh login with Administration: read a
 def gh(repo, *args, data=None):
     """(ok, stdout, stderr) of one gh call in the clone, so {owner}/{repo} is the clone's origin."""
     try:
-        proc.guard_gh(args, data)  # RM-011: the onboarding PR and settings writes
+        proc.guard_gh(args, data, cwd=repo)  # RM-011: the onboarding PR and settings writes
         done = subprocess.run([*GH, *args], cwd=repo, input=data, capture_output=True, text=True,
                               encoding="utf-8", errors="replace", timeout=60)
     except (OSError, subprocess.SubprocessError, proc.PublishRefused) as e:

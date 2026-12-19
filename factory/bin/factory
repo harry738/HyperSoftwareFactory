@@ -639,7 +639,7 @@ def submit(name, task_file):
         die(f"{task_file}: the spec gate would not read back these acceptance criteria from the issue")
     args = ["issue", "create", "--title", task["title"].strip(), "--body", body, "--label", label]
     try:
-        proc.guard_gh(args, home=HOME)  # RM-011
+        proc.guard_gh(args, home=HOME, cwd=repo)  # RM-011
         done = subprocess.run([*GH, *args], cwd=repo, capture_output=True, text=True, timeout=120)
     except proc.PublishRefused as e:
         die(str(e))

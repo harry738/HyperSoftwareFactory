@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import shlex
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -86,16 +87,44 @@ def test_a_missing_denylist_allows_and_warns_once():
     assert [r["publish_guard"] for r in rows(h)] == ["no-denylist"]
 
 
-def test_an_unreadable_denylist_fails_closed():
+def test_an_unreadable_denylist_fails_closed_as_a_refusal():
     h = home("unreadable")
     (h / "denylist.txt").mkdir()  # a folder where the file should be
-    try:
-        proc.publish_guard("text", h)
-    except proc.PublishRefused:
-        raise AssertionError("a read error is not a refusal")
-    except OSError:
-        return
-    raise AssertionError("an unreadable denylist must not let the text through")
+    why = refused("text", h)
+    assert why and "cannot be read" in why, why
+    h = home("bad-utf8")
+    (h / "denylist.txt").write_bytes(b"\xff\xfe" + TERM.encode("utf-16-le"))  # UTF-16, not UTF-8
+    why = refused("text", h)
+    assert why and "cannot be read" in why and rows(h)[-1]["publish_guard"] == "unreadable", why
+
+
+def test_a_bom_or_crlf_does_not_hide_a_term():
+    h = home("bom")
+    (h / "denylist.txt").write_bytes(b"\xef\xbb\xbf" + TERM.encode() + b"\r\nother\r\n")  # Notepad, PowerShell 5.1
+    assert refused(f"about {TERM}", h) and refused("about other", h)
+
+
+def test_guard_gh_reads_the_files_a_call_sends():
+    h = home("files", f"{TERM}\n")
+    body = TMP / "body.md"
+    body.write_text(f"a body naming {TERM}", encoding="utf-8")
+    for args in (["pr", "create", "--title", "t", "--body-file", str(body)], ["issue", "comment", "3", "-F", str(body)],
+                 ["pr", "review", "4", "--body-file=" + str(body)], ["api", "-X", "PATCH", "x", "--input", str(body)],
+                 ["api", "x", "-F", f"body=@{body}"], ["api", "x", f"--field=body=@{body}"],
+                 ["issue", "create", "--title", "t", "--body-file", "body.md"]):
+        why = None
+        try:
+            proc.guard_gh(args, None, h, cwd=TMP)
+        except proc.PublishRefused as e:
+            why = str(e)
+        assert why and "denylist" in why, (args, why)
+    for args in (["pr", "create", "--body-file", str(TMP / "missing.md")], ["api", "x", "-F", "body=@missing.md"]):
+        try:
+            proc.guard_gh(args, None, h, cwd=TMP)
+            raise AssertionError(f"an unreadable file went out: {args}")
+        except proc.PublishRefused as e:
+            assert "cannot be read" in str(e), e
+    proc.guard_gh(["api", "x", "-F", "n=3", "-f", "body=@someone"], None, h, cwd=TMP)  # -f is literal in gh
 
 
 def test_guard_gh_checks_what_gh_publishes():
@@ -134,6 +163,49 @@ def test_the_engine_and_setup_route_through_the_guard():
         ok, _, err = setup.gh(TMP, "pr", "create", "--title", f"Onboarding {TERM}", "--body", "b")
     assert not ok and "denylist" in err and not ran.called
     assert [c[:2] for c in map(json.loads, GH_CALLS.read_text().splitlines())] == [["issue", "comment"]]
+
+
+def test_factory_submit_routes_through_the_guard():
+    (HOME / "denylist.txt").write_text(f"{TERM}\n", encoding="utf-8")
+    GH_CALLS.write_text("")
+    task = TMP / "task.json"
+    task.write_text(json.dumps({"title": f"Add {TERM}", "acceptance_criteria": ["it works"]}))
+    res = subprocess.run([sys.executable, str(BIN / "factory"), "submit", "p", str(task)],
+                         capture_output=True, text=True)
+    assert res.returncode != 0 and "denylist" in res.stderr and TERM not in res.stderr, res.stderr
+    assert GH_CALLS.read_text() == "", "gh ran"
+
+
+def test_intake_routes_through_the_guard_and_clears_its_marker():
+    h = TMP / "intake-home"
+    (h / "projects" / "demo").mkdir(parents=True)
+    (h / "projects" / "demo" / "config.json").write_text(json.dumps({"repo": "example/demo"}))
+    drop = TMP / "drop"
+    drop.mkdir()
+    (drop / "a.txt").write_text("disk full")
+    stub = TMP / "intake_stub.py"
+    stub.write_text(f"""import json, sys
+sys.stdin.read()
+if sys.argv[1] == "claude":
+    print(json.dumps({{"result": "Disk full on {TERM}\\n\\nThe disk is full.", "total_cost_usd": 0.01}}))
+else:
+    open({GH_CALLS.as_posix()!r}, "a").write(json.dumps(sys.argv[2:]) + chr(10))
+    print("https://github.com/example/demo/issues/1")
+""")
+    stand = lambda who: shlex.join([Path(sys.executable).as_posix(), stub.as_posix(), who])  # noqa: E731
+    env = {**os.environ, "FACTORY_HOME": str(h), "FACTORY_PROJECT": "demo", "FACTORY_CLAUDE": stand("claude"),
+           "FACTORY_GH": stand("gh"), "PYTHONUTF8": "1"}
+    for denylist in (f"{TERM}\n", None):  # a term, then an unreadable denylist: both refuse the same way
+        if denylist:
+            (h / "denylist.txt").write_text(denylist, encoding="utf-8")
+        else:
+            (h / "denylist.txt").unlink()
+            (h / "denylist.txt").mkdir()
+        GH_CALLS.write_text("")
+        res = subprocess.run([sys.executable, str(BIN / "intake"), str(drop)], env=env, capture_output=True, text=True)
+        assert res.returncode != 0 and "publish refused" in res.stderr, res.stdout + res.stderr
+        assert GH_CALLS.read_text() == "", "gh ran"
+        assert not any((h / "work" / "demo" / "intake-pending").iterdir()), "the marker must not block a rerun"
 
 
 if __name__ == "__main__":
