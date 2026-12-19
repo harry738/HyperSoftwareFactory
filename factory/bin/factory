@@ -637,9 +637,12 @@ def submit(name, task_file):
         die(f"{conf / 'config.json'} has no labels.queue, so nothing would pick the issue up")
     if not (body := task_body(task)):
         die(f"{task_file}: the spec gate would not read back these acceptance criteria from the issue")
+    args = ["issue", "create", "--title", task["title"].strip(), "--body", body, "--label", label]
     try:
-        done = subprocess.run([*GH, "issue", "create", "--title", task["title"].strip(), "--body", body, "--label", label],
-                              cwd=repo, capture_output=True, text=True, timeout=120)
+        proc.guard_gh(args, home=HOME)  # RM-011
+        done = subprocess.run([*GH, *args], cwd=repo, capture_output=True, text=True, timeout=120)
+    except proc.PublishRefused as e:
+        die(str(e))
     except (OSError, subprocess.SubprocessError) as e:
         die(f"gh issue create failed: {e}")
     url = (done.stdout.strip().splitlines() or [""])[-1].strip()

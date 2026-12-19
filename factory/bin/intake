@@ -207,8 +207,13 @@ def main(argv):
                 f"- Intake: {at}\n- Summariser: {MODEL}\n")
         pending.mkdir(exist_ok=True)
         (pending / digest).touch()  # until the ledger has it: a run that dies in between must not open it twice
-        res = subprocess.run([*GH, "issue", "create", "--repo", CONFIG["repo"], "--title", got[0],
-                              "--body-file", "-"], input=body, capture_output=True, text=True)
+        args = ["issue", "create", "--repo", CONFIG["repo"], "--title", got[0], "--body-file", "-"]
+        try:
+            proc.guard_gh(args, body)  # RM-011
+        except proc.PublishRefused as e:
+            (pending / digest).unlink()
+            sys.exit(f"intake: {path.name}: {e}")
+        res = subprocess.run([*GH, *args], input=body, capture_output=True, text=True)
         if res.returncode != 0:
             (pending / digest).unlink()
             sys.exit(f"intake: {path.name}: `gh issue create` failed: {res.stderr.strip()}")

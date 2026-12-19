@@ -34,6 +34,8 @@
   try_lock(f)             take that lock only if nobody holds it; whether it was taken
   approval(...)           the hash of an action, its target and exactly what the operator was shown
   approved(...)           whether an approval still matches what it was for; appended to the events log either way
+  publish_guard(text)     refuse text for GitHub that holds a term from <home>/denylist.txt (RM-011)
+  guard_gh(args, data)    publish_guard on a gh call's text when it creates, comments, edits or writes through the API
   spawn_detached(...)     start a process that outlives the script (the review dev server)
   listening(port)         PIDs listening on a TCP port
   stop_port(port)         stop whatever listens on a port, with its child processes
@@ -1196,6 +1198,54 @@ def hsf():
 def footer(body, policy):
     """body with the line every PR body and comment the engine posts ends with: HSF <identity> · policy <id>."""
     return f"{body.rstrip()}\n\nHSF {hsf()} · policy {policy}"
+
+
+class PublishRefused(Exception):
+    """publish_guard found a denylist term. The message names the term's line and length, never the term."""
+
+
+def publish_guard(text, home=None):
+    """Refuse to publish text that holds a term from <home>/denylist.txt (RM-011): one literal per line, any case,
+    `#` starts a comment line. A refusal is a row in <home>/publish-guard.jsonl and raises PublishRefused. With no
+    denylist the text goes out: the operator opts in, and the first such call is logged as a warning row."""
+    home = Path(home or os.environ.get("FACTORY_HOME") or Path.home() / "factory-home")
+    try:
+        lines = (home / "denylist.txt").read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        log = home / "publish-guard.jsonl"
+        if home.is_dir() and '"no-denylist"' not in (log.read_text(encoding="utf-8") if log.exists() else ""):
+            _guard_row(home, {"publish_guard": "no-denylist"})
+            print(f"factory: no {home / 'denylist.txt'}, so nothing published to GitHub is checked", file=sys.stderr)
+        return
+    low = text.casefold()  # any other read error (a folder, bad UTF-8) raises: an unreadable denylist fails closed
+    for n, line in enumerate(lines, 1):
+        term = line.strip()
+        if term and not term.startswith("#") and term.casefold() in low:
+            _guard_row(home, {"publish_guard": "refused", "line": n, "length": len(term)})
+            raise PublishRefused(f"publish refused: the text holds the term on line {n} of the denylist "
+                                 f"({len(term)} characters); take it out and run again")
+
+
+def _guard_row(home, row):
+    # ponytail: an unlocked append; rows are rare and short, and a lost one loses a log line, not the refusal
+    with (home / "publish-guard.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **row}) + "\n")
+
+
+PUBLISH = {(k, v) for k in ("pr", "issue") for v in ("create", "comment", "edit", "review")}
+
+
+def guard_gh(args, data=None, home=None):
+    """publish_guard on a gh call (its arguments after `gh`) that puts text on GitHub: a PR or issue create,
+    comment, edit or review, or an `api` call that writes. The text is every argument but the --repo value,
+    and data, the call's standard input."""
+    args = [str(a) for a in args]
+    writes = args[:1] == ["api"] and any(a in {"-f", "-F", "--field", "--raw-field", "--input"} or
+                                         a.upper() in {"POST", "PATCH", "PUT"} for a in args)
+    if tuple(args[:2]) not in PUBLISH and not writes:
+        return
+    shown = [a for i, a in enumerate(args) if a not in {"--repo", "-R"} and args[i - 1:i] not in (["--repo"], ["-R"])]
+    publish_guard("\n".join(shown + [data or ""]), home)
 
 
 def without_footer(body):
