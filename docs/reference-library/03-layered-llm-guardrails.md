@@ -17,25 +17,18 @@ Local reference-library notes only. Not pushed to GitHub.
 
 **Important caveat:** the author says this is not an official Google product and not a one-size-fits-all blueprint. Treat the post as a **reference example** of a layered design, not a product recommendation to install Apigee, Model Armor or NeMo in the factory. Everything below is our own summary; see the article for the author's wording.
 
-## Summary
+## Summary (our own words, ordered by what matters to HSF)
 
-The article argues that no single LLM guardrail catches everything. The demo puts Apigee in front of Gemini as an AI gateway and stacks three layers, **cheapest first**:
+A Google Cloud demo of an LLM gateway with three stacked filters in front of a model: a static rule pass, a semantic safety service, and an LLM-judged business-rule pass. What we take from it for the factory:
 
-1. **Static Guardrails** — deterministic regex, word lists and validators built from existing Apigee policies (known attacks, leaked keys, card numbers, banned terms, SQL injection).
-2. **Google Cloud Model Armor** — semantic safety filters on the prompt and on the streamed response (jailbreaks, prompt injection, responsible-AI categories, sensitive data). Works on meaning, including reworded or non-English jailbreaks in the demo.
-3. **NVIDIA NeMo Guardrails** — the app's own business rules, mostly judged by an LLM, written in YAML/Colang. The article presents NeMo as one example; the same gateway slot could call another HTTP guardrail.
+- **Order checks by cost.** Run the cheap deterministic pass (regex, word lists: leaked keys, card numbers, known injection strings) before anything that calls a model. Blocked text then costs no tokens, and the slow judge only sees what survives. In the demo most attacks never reached the expensive layer.
+- **Decide what happens when a check cannot run.** The demo lets its slowest layer pass traffic on a timeout and logs it; the author says a stricter setup can block instead. For HSF the answer is block (see the table below).
+- **One filter is not enough.** Each of the three layers stopped at least one attack the others missed, for example a request for investment advice that only a business rule caught.
+- **Look at the whole conversation, and at output as well as input.** Injections can be planted in earlier turns, and streamed output that has already gone cannot be taken back.
+- **Guardrails are one part of the gateway.** Identity, rate and token limits, and logging matter as much. In the demo, a runaway-cost test got through every filter until an output-token cap was set.
+- **Treat the published catch rates as an example, not a benchmark.** They come from the author's own small suite (88 attacks, 14 safe prompts, mapped to the [OWASP Top 10 for LLM Applications (2025)](https://genai.owasp.org/llm-top-10/) and the [OWASP API Security Top 10 (2023)](https://api-security.owasp.org/editions/2023/en/0x11-t10/)) against one configuration on 9 November 2026. A stricter setting began blocking some safe prompts. The suite has to be rerun on your own setup.
 
-On the author's **small, hand-written** test suite of 102 cases (88 attacks and 14 safe prompts), mapped to the [OWASP Top 10 for LLM Applications (2025)](https://genai.owasp.org/llm-top-10/) and the [OWASP API Security Top 10 (2023)](https://api-security.owasp.org/editions/2023/en/0x11-t10/), all three layers together caught all 88 attacks and, at the "balanced" settings, did not block any of the 14 safe prompts. The article itself says to **read those numbers as a reference, not a benchmark**: they come from one suite, one proxy and one configuration (run 9 November 2026 against Gemini 3.5 Flash Lite on Vertex AI). "Strict" settings still caught 88/88 but started blocking 3 of the 14 safe prompts. Every layer caught at least one attack that only it caught. With all layers on, 71 of the 88 attacks were stopped before the expensive NeMo call ran.
-
-The last (slowest) layer in the demo **fails open** if it times out; Static and Model Armor still apply and the error is logged. The author says you can fail closed instead if your risk profile calls for it. Guardrails are described as only part of a gateway: identity, rate and token budgets, and observability also matter.
-
-## Key learnings (paraphrased; only claims the article makes)
-
-1. **No single guardrail is enough.** Deterministic rules, semantic filters and business rules each cover gaps the others leave; in the demo every layer caught at least one attack no other layer caught (for example, an investment-advice question passes the first two layers and is stopped by a business rule).
-2. **Run layers cheapest first.** A regex costs milliseconds, a semantic scan a few hundred milliseconds, an LLM judge about a second plus tokens. Ordering by cost means blocked requests spend no tokens and the slow layer sees only what is left (medians in this setup: about 100 ms, 540 ms, 1.3 s).
-3. **Published catch rates are a reference, not a benchmark.** The figures hold for one proxy, one configuration and a suite with very few safe prompts; strict settings started blocking good answers. Run the suite against your own setup.
-4. **Inspect the whole conversation and the cumulative stream.** Multi-turn attacks hide the injection earlier on; streamed tokens already sent cannot be recalled, so output inspection complements prompt inspection and redaction.
-5. **Choose fail-open or fail-closed on purpose, and remember the rest of the gateway.** The demo's slowest layer fails open on timeout (the others still apply, and the error is logged); the author notes fail-closed is an option. Identity, rate limits, token budgets and an output-token cap are needed alongside guardrails: the unbounded-consumption test (OWASP LLM10) got past every layer until that cap was added.
+The products in the demo (Apigee, Model Armor, NeMo Guardrails) are the author's choices; the article says the last slot could call any HTTP guardrail.
 
 ## What applies to HyperSoftwareFactory
 
@@ -48,7 +41,7 @@ The **principles** map cleanly:
 | Cheap static checks before an LLM sees untrusted text | F4/F8 already require a **tool-less summariser** before any acting agent sees external text. There is no documented static pre-filter (secrets, injection, PII) on the drop folder or on issue bodies | Add cheapest-first layers to the **F4 drop-folder contract** (and F8): static checks first, then the existing tool-less summariser, then a business rule that proposals are never auto-queued and that untrusted text is not treated as instructions |
 | Semantic / prompt-injection checks | Not built. Planned research is official APIs plus a summariser | Optional later filter; not a reason to widen the E6 allowlist. Do not send drop-folder text to an acting builder |
 | App-specific business rules | Always-stop paths, `human-merge`, and "a proposal is never queued automatically" already express policy | Keep those in scripts, not only in an LLM judge |
-| Fail closed when a check cannot run | Issue **#26** still fails **open** on a missing `unattended_merge` key. The article's demo fails open on a NeMo timeout, but explicitly allows fail-closed | Prefer fail-closed for merge and for untrusted intake: if a guardrail errors or times out, do not pass the text to an agent that can open issues or write code |
+| Fail closed when a check cannot run | Issue **#26** still fails **open** on a missing `unattended_merge` key. The article's demo lets its last layer pass on a timeout, but allows blocking instead | Prefer fail-closed for merge and for untrusted intake: if a guardrail errors or times out, do not pass the text to an agent that can open issues or write code |
 | OWASP LLM / API Top 10 as a test lens | Gemini plan mentioned OWASP packs; not in v6.4 as a factory suite | A small, factory-owned test list for untrusted intake (prompt injection, secrets, unbounded cost) is worth adding with the F4 contract. Do not cite the demo's 88/88 as the factory's target |
 | Token budgets and observability | E2 budgets, event log, and a later `max` output/turn cap already exist | Keep these as first-class, alongside any new intake filters |
 | Inspect every turn, not only the latest message | Relevant if F8 or a feedback loop concatenates comments | When building F8 or PR-comment feedback, scan the accumulated untrusted text |

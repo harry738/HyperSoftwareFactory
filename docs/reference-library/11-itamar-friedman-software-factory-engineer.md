@@ -21,26 +21,22 @@ Local reference-library notes only. Not in pull request #47. Not pushed from thi
 
 ## Summary
 
-Friedman describes a **Software Factory Engineer** at "L4 Autonomous Software Factory": a factory that delivers whole **classes of change on its own, inside set limits**, and hands back to people when the risk or uncertainty goes past what it was trusted with. The primary artefact is **the factory itself** — designed, tested, observed and maintained.
+Friedman writes a job description for someone whose product is the factory itself: a system trusted to ship certain kinds of change alone, within limits, that hands work back to a person when risk or doubt goes beyond those limits. He calls that end state L4; for HSF it is a direction, not a claim.
 
-Six areas of ownership:
+What the role means for the factory, in our own words and HSF's order of priority:
 
-1. **Architecture and orchestration** — how work is classified, routed, planned, executed, verified, integrated, documented.
-2. **Context and organizational knowledge** — skills, conventions, system context, operational knowledge, with **provenance and owner authority** (maps cleanly to Chase's curator, not the builder).
-3. **Independent verification** — static analysis, tests, security, policy, review. Quote: **"The author should not self-approve."**
-4. **Autonomy boundaries as executable policies** — what may proceed automatically, what needs human approval, what is forbidden. Written so they can be inspected and updated.
-5. **Production feedback** — "The factory’s responsibility does not end at merge." Observability, incidents, user feedback should return as work and (when appropriate) as knowledge updates.
-6. **Factory performance and economics** — cost per accepted change, escaped defects, time-to-fix, human burden. Output volume is not success.
+- **Whoever wrote a change does not approve it.** Checks, tests, security and review sit apart from the author. This is already the factory's builder/reviewer/merger split.
+- **Autonomy limits are policy the scripts enforce**, readable and changeable: what may go ahead alone, what needs a person, what is never allowed. HSF's risk tiers and always-stop paths are this.
+- **Measure accepted work, not output.** Cost per merged change, defects that escape, time to fix, and how much human attention it took. A count of PRs is not success.
+- **Knowledge has a source and an owner.** Conventions and skills are maintained deliberately, not appended by whichever agent is running (the same point as Chase's curator, entry 05).
+- **The job continues after merge.** Incidents, monitoring and user reports come back as new work, and sometimes as knowledge updates (F6).
+- **Routing and planning are designed, not ad hoc:** how work is sorted, planned, built, checked and landed.
 
-The article also describes the engineer as a partner to leadership on risk appetite, and has a tongue-in-cheek "bonus" section (e.g. DeepSeek Harness). Do not treat jokes as requirements.
+The article also casts the role as advising leadership on risk appetite, and ends with a joking "bonus" list that is not a requirement. It is a role and a bar, not a toolchain pitch.
 
-This is a role and bar, not a toolchain pitch. L4 in the article is a destination, not something HyperSoftwareFactory should claim now.
-
-## Key learnings (quotes)
+## Key learnings (short quotes)
 
 > "The author should not self-approve."
-
-> "The factory’s responsibility does not end at merge."
 
 > "output volume is not a success metric."
 

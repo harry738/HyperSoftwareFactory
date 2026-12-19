@@ -25,7 +25,7 @@ Local reference-library notes only. Not in pull request #47. Not pushed from thi
 
 ## Summary
 
-A self-hosted factory: GitHub issues, comments and PR reviews (HMAC-checked webhooks, CEL filters) start **Tekton PipelineRuns**. Stages: print-event → fetch-skills → prepare → plan → agent → verify → publish. The coding agent is **OpenCode**, talking to an open model (Qwen) served by **vLLM on GPU nodes in the same cluster**. "Nothing leaves the cluster except the calls to GitHub."
+A self-hosted factory: GitHub issues, comments and PR reviews (HMAC-checked webhooks, CEL filters) start **Tekton PipelineRuns**. Stages: print-event → fetch-skills → prepare → plan → agent → verify → publish. The coding agent is **OpenCode**, talking to an open model (Qwen) served by **vLLM on GPU nodes in the same cluster**. The only traffic out of the cluster is to GitHub.
 
 Pipelines include `issue-agent`, `@ai` comment handling, PR-comment follow-up, and an hourly `requirements-agent` that breaks down `requirements`-labelled issues and keeps at most three tasks open. Triggers only accept `OWNER`, `MEMBER` or `COLLABORATOR` (and the app's own task issues). Forks and strangers' issues on a public repo do nothing.
 
