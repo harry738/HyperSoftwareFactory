@@ -43,7 +43,7 @@ Read them with `dc exec control tail -n 20 <path>` or `dc exec control cat <path
    ```
 
 2. The project stays supervised: `unattended_merge` is `false` (the template's default) in `factory-home/projects/<project>/config.json`, so every job ends with a person.
-3. Run one job at a time, by hand. Leave the project out of `FACTORY_LOOP_PROJECTS` and restart `control`, so no loop holds the run lock. Do not park the loop with the stop file instead: while `work/<project>/stop` exists, the gate cancels every `checks.sh` run, including a hand run's.
+3. Run one job at a time, by hand. Take the project out of `FACTORY_LOOP_PROJECTS` in `deploy/.env` and recreate `control` with `dc up -d --force-recreate control`, so no loop holds the run lock. A plain `dc restart control` keeps the old environment and the loop starts again. Check with `dc exec control printenv FACTORY_LOOP_PROJECTS`: the project must not be in it. Do not park the loop with the stop file instead: while `work/<project>/stop` exists, the gate cancels every `checks.sh` run, including a hand run's.
 4. Pick a low-risk issue: a small change on `risk_paths.low` paths (docs, by default), with a short acceptance list. Label it with the queue label (`factory` by default).
 5. Start the run and keep its output:
 
