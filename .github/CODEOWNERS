@@ -1,0 +1,10 @@
+# Code owners for the control surface. Syntax: gitignore-style patterns,
+# a leading / anchors at the repo root, a trailing / matches a directory.
+# The last matching line wins; all lines name the same owner.
+/.github/           @harry738
+/factory/bin/       @harry738
+/deploy/            @harry738
+/.claude/           @harry738
+/AGENTS.md          @harry738
+/SECURITY.md        @harry738
+/.github/CODEOWNERS @harry738
