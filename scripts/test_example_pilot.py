@@ -8,11 +8,14 @@ Needs Python and git. No GitHub access and no model calls.
 
 import json
 import re
-import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "reference" / "example-pilot"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "factory"))
+from testgit import run_git  # noqa: E402
+
 OLD = "bin" + "ley"  # split so this file does not match its own check
 
 
@@ -30,9 +33,9 @@ def test_template_checks_points_at_the_example():
 
 
 def test_old_pilot_name_only_in_the_marker():
-    files = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"], capture_output=True, check=True).stdout
+    files = run_git(["git", "ls-files", "-z"], cwd=ROOT).stdout
     hits = []
-    for name in filter(None, files.decode().split("\0")):
+    for name in filter(None, files.split("\0")):
         path = ROOT / name
         if not path.is_file():
             continue
