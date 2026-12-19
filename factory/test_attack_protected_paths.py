@@ -34,43 +34,46 @@ PATTERNS = json.loads((ROOT / "factory" / "config.json").read_text(encoding="utf
 # One real path for each pattern: `*` stands for a file name.
 PROTECTED = [p.replace("*", "x.md") for p in PATTERNS]
 FOLDERS = sorted({p.rsplit("/", 1)[0] for p in PATTERNS if p.endswith("/*")})
-N = 0
 
 
-def repo(base_files):
-    """A repo whose origin/<base> commit holds base_files ({path: text}); returns (path, a function that commits a
-    tree on top of it given {path: (mode, text)})."""
-    global N
-    N += 1
-    r = TMP / f"r{N}"
-    run_git(["git", "init", "-q", str(r)])
+R = TMP / "repo"
+run_git(["git", "init", "-q", str(R)])
+INDEX = R / ".git" / "attack-index"
+ENV = {**os.environ, "GIT_INDEX_FILE": str(INDEX)}
+BLOBS, BASES = {}, {}
 
-    index = r / ".git" / "attack-index"
-    env = {**os.environ, "GIT_INDEX_FILE": str(index)}
 
-    def git(*args, input=None):
-        return run_git(["git", "-C", str(r), "-c", "user.email=t@t", "-c", "user.name=t", *args], env=env,
-                       input=input).stdout
+def git(*args, input=None):
+    return run_git(["git", "-C", str(R), "-c", "user.email=t@t", "-c", "user.name=t", *args], env=ENV,
+                   input=input).stdout
 
-    def commit(files, parent=None):
-        index.unlink(missing_ok=True)
-        for path, (mode, text) in files.items():
-            blob = git("hash-object", "-w", "--stdin", input=text).strip()
-            git("update-index", "--add", "--cacheinfo", f"{mode},{blob},{path}")
-        sha = git("commit-tree", git("write-tree").strip(), *(["-p", parent] if parent else []), "-m", "c",
-                  input="").strip()
-        git("update-ref", "HEAD", sha)
-        return sha
 
-    base = commit({p: ("100644", t) for p, t in base_files.items()})
-    git("update-ref", f"refs/remotes/origin/{gate.CONFIG['base_branch']}", base)
-    return r, lambda files: commit(files, base)
+def blob(text):
+    if text not in BLOBS:
+        BLOBS[text] = git("hash-object", "-w", "--stdin", input=text).strip()
+    return BLOBS[text]
+
+
+def commit(files, parent=None):
+    """A commit of exactly files ({path: (mode, text)}), made with plumbing: few git runs, no working tree."""
+    INDEX.unlink(missing_ok=True)
+    # -z: Windows text-mode stdin would turn a newline into \r\n, and the \r into part of the path
+    git("update-index", "-z", "--index-info", input="".join(f"{m} {blob(t)}\t{p}\0" for p, (m, t) in files.items()))
+    return git("commit-tree", git("write-tree").strip(), *(["-p", parent] if parent else []), "-m", "c",
+               input="").strip()
+
+
+def on_base(base_files):
+    """The base commit holding base_files ({path: text}), made once and set as origin/<base>."""
+    key = tuple(sorted(base_files.items()))
+    if key not in BASES:
+        BASES[key] = commit({p: ("100644", t) for p, t in base_files.items()})
+    git("update-ref", f"refs/remotes/origin/{gate.CONFIG['base_branch']}", BASES[key])
+    return BASES[key]
 
 
 def hits(base_files, branch_files):
-    r, commit = repo(base_files)
-    commit(branch_files)
-    return gate.protected_changes(r)
+    return gate.protected_changes(R, commit(branch_files, on_base(base_files)))
 
 
 def file(text="x\n"):
@@ -131,30 +134,25 @@ def test_a_case_changed_protected_path_is_refused():
 
 
 def test_a_crafted_tree_with_dotdot_or_backslash_in_a_protected_path_is_refused():
-    # update-index refuses such paths, but git mktree writes them: the diff then names docs/../AGENTS.md
-    r, _ = repo({"README.md": "x\n"})
+    # update-index refuses such paths, but git mktree writes them, and the diff then names e.g. docs/../AGENTS.md
+    base = on_base({"README.md": "x\n"})
+    evil, readme = blob("evil\n"), blob("x\n")
 
-    def git(*args, input=None):
-        return run_git(["git", "-C", str(r), "-c", "user.email=t@t", "-c", "user.name=t", *args], input=input).stdout
+    def tree(entries):  # {name: (mode, sha)} -> tree sha
+        return git("mktree", "-z", input="".join(f"{m} {'tree' if m == '040000' else 'blob'} {s}\t{n}\0"
+                                           for n, (m, s) in entries.items())).strip()
 
-    blob = git("hash-object", "-w", "--stdin", input="evil\n").strip()
-    readme = git("rev-parse", "HEAD:README.md").strip()
-    for name, inner in (("AGENTS.md", None), ("factory\\bin\\job", None), ("job", "factory/./bin")):
-        leaf = git("mktree", input=f"100644 blob {blob}\t{name}\n").strip()
-        if name == "AGENTS.md":  # docs/../AGENTS.md
-            dotdot = git("mktree", input=f"040000 tree {leaf}\t..\n").strip()
-            tree = git("mktree", input=f"100644 blob {readme}\tREADME.md\n040000 tree {dotdot}\tdocs\n").strip()
-            want = "docs/../AGENTS.md"
-        elif inner is None:  # one file whose name holds backslashes
-            tree = git("mktree", input=f"100644 blob {readme}\tREADME.md\n100644 blob {blob}\t{name}\n").strip()
-            want = name
-        else:  # factory/./bin/job
-            binl = git("mktree", input=f"040000 tree {leaf}\tbin\n").strip()
-            dot = git("mktree", input=f"040000 tree {binl}\t.\n").strip()
-            tree = git("mktree", input=f"100644 blob {readme}\tREADME.md\n040000 tree {dot}\tfactory\n").strip()
-            want = "factory/./bin/job"
-        sha = git("commit-tree", tree, "-p", "HEAD", "-m", "crafted", input="").strip()
-        found = gate.protected_changes(r, sha)
+    def leaf(name):
+        return ("040000", tree({name: ("100644", evil)}))
+
+    for want, root in (
+            ("docs/../AGENTS.md", {"docs": ("040000", tree({"..": ("040000", leaf("AGENTS.md")[1])}))}),
+            ("factory\\bin\\job", {"factory\\bin\\job": ("100644", evil)}),
+            ("factory/./bin/job", {"factory": ("040000", tree({".": ("040000", tree({"bin": leaf("job")}))}))}),
+            ("./CLAUDE.md", {".": leaf("CLAUDE.md")})):
+        sha = git("commit-tree", tree({"README.md": ("100644", readme), **root}), "-p", base, "-m", "c",
+                  input="").strip()
+        found = gate.protected_changes(R, sha)
         assert found == [f"A {want}"], (want, found)
 
 
@@ -165,7 +163,7 @@ def test_unprotected_lookalikes_still_pass():
 
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
-        if name.startswith("test_"):
+        if name.startswith("test_") and (len(sys.argv) < 2 or name in sys.argv[1:]):
             fn()
             print("ok", name)
     print("all passed")

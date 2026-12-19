@@ -109,6 +109,7 @@ import hashlib
 import json
 import math
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -178,9 +179,17 @@ def protected_changes(worktree, ref="HEAD"):
         status = tokens.pop(0)
         paths = [tokens.pop(0) for _ in range(2 if status[:1] in "RC" else 1)]
         for path in paths:  # renames and copies list the old path and the new one
-            if any(fnmatch.fnmatch(path, pattern) for pattern in patterns):
+            if is_protected(path, patterns):
                 hits.append(f"{status[0]} {path}")
     return hits
+
+
+def is_protected(path, patterns):
+    """True when path matches a pattern, or is a folder a pattern names a path in (a symlink or file at `.claude`
+    stands in for `.claude/*`). Case-insensitive, `\\` read as `/` and `.`/`..` collapsed, as a Windows or macOS
+    checkout would read it. ponytail: the folder check reads a pattern's literal start, so `*/x/*` has none."""
+    p = posixpath.normpath(path.replace("\\", "/")).lower()
+    return any(fnmatch.fnmatchcase(p, pat.lower()) or pat.lower().startswith(p + "/") for pat in patterns)
 
 
 bash = proc.bash  # Windows: Git Bash, not WSL
