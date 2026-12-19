@@ -13,7 +13,8 @@
   schedule_open(...)      whether a run may start or resume a job now, under the project's schedule windows (RM-015)
   schema_problem(...)     a config.json schema_version this engine cannot read, named (RM-108)
   file_sha256(path)       the sha256 of a file, or None when it cannot be read (RM-108)
-  unattended_merge(...)   whether an approved job may merge without a person: unattended_merge, tightened by merge.mode
+  unattended_merge(...)   whether an approved job may merge without a person: unattended_merge, tightened by merge.mode,
+                          the docker runner and the evidence gate (merge_problem says why not)
   record_policy(...)      record a change to the central or project config.json as a policy revision; the policy id
   rollback_policy(...)    write an old policy revision back to its file, recorded as a new revision
   run_hosts(...)          docker mode: the names a run reaches on its private network, its test services and dev server
@@ -34,6 +35,8 @@
   try_lock(f)             take that lock only if nobody holds it; whether it was taken
   approval(...)           the hash of an action, its target and exactly what the operator was shown
   approved(...)           whether an approval still matches what it was for; appended to the events log either way
+  publish_guard(text)     refuse text for GitHub that holds a term from <home>/denylist.txt (RM-011)
+  guard_gh(args, data)    publish_guard on a gh call's text when it creates, comments, edits or writes through the API
   spawn_detached(...)     start a process that outlives the script (the review dev server)
   listening(port)         PIDs listening on a TCP port
   stop_port(port)         stop whatever listens on a port, with its child processes
@@ -324,15 +327,27 @@ def evidence_gate_on(config):
     return v is not None and v is not False  # identity, not ==: 0 == False would turn it off
 
 
-def unattended_merge(config):
-    """Whether an approved job may merge without a person: only when unattended_merge is the JSON boolean true and a
-    merge block, if the project has one, sets mode "unattended" (a block without mode is supervised), and the run
-    profile is valid. The block only tightens: nothing in it lets a job merge that unattended_merge alone would not.
-    job and run both ask this."""
+def merge_problem(config, central):
+    """Why an approved job may not merge without a person, or None when it may: unattended_merge must be the JSON
+    boolean true, a merge block, if the project has one, must set mode "unattended" (a block without mode is
+    supervised), the run profile must be valid, the central runner must be "docker" (a missing runner is local) and
+    the project's evidence gate must be on. Each check only tightens."""
     merge = config.get("merge")
-    if "merge" in config and not (isinstance(merge, dict) and merge.get("mode") == "unattended"):
-        return False
-    return config.get("unattended_merge") is True and profile_problem(config) is None
+    if config.get("unattended_merge") is not True or (
+            "merge" in config and not (isinstance(merge, dict) and merge.get("mode") == "unattended")):
+        return "unattended merge is off in config.json (unattended_merge, merge.mode)"
+    if profile_problem(config) is not None:
+        return "the run profile is invalid"
+    if (central or {}).get("runner") != "docker":
+        return "unattended merge needs runner \"docker\" in the central config.json"
+    if not evidence_gate_on(config):
+        return "unattended merge needs the evidence gate on (evidence_gate in config.json)"
+    return None
+
+
+def unattended_merge(config, central):
+    """Whether an approved job may merge without a person: merge_problem finds nothing. job, run and policy ask this."""
+    return merge_problem(config, central) is None
 
 
 def setup():
@@ -1196,6 +1211,76 @@ def hsf():
 def footer(body, policy):
     """body with the line every PR body and comment the engine posts ends with: HSF <identity> · policy <id>."""
     return f"{body.rstrip()}\n\nHSF {hsf()} · policy {policy}"
+
+
+class PublishRefused(Exception):
+    """publish_guard found a denylist term. The message names the term's line and length, never the term."""
+
+
+def publish_guard(text, home=None):
+    """Refuse to publish text that holds a term from <home>/denylist.txt (RM-011): one literal per line, any case,
+    `#` starts a comment line. A refusal is a row in <home>/publish-guard.jsonl and raises PublishRefused. With no
+    denylist the text goes out: the operator opts in, and the first such call is logged as a warning row."""
+    home = Path(home or os.environ.get("FACTORY_HOME") or Path.home() / "factory-home")
+    try:
+        # utf-8-sig: a BOM (Notepad, PowerShell 5.1 -Encoding utf8) must not hide the first term
+        lines = (home / "denylist.txt").read_text(encoding="utf-8-sig").splitlines()
+    except FileNotFoundError:
+        log = home / "publish-guard.jsonl"
+        if home.is_dir() and '"no-denylist"' not in (log.read_text(encoding="utf-8") if log.exists() else ""):
+            _guard_row(home, {"publish_guard": "no-denylist"})
+            print(f"factory: no {home / 'denylist.txt'}, so nothing published to GitHub is checked", file=sys.stderr)
+        return
+    except (OSError, UnicodeDecodeError) as e:  # a folder, no permission, bad UTF-8: fail closed, as a refusal
+        _guard_row(home, {"publish_guard": "unreadable"})
+        raise PublishRefused(f"publish refused: {home / 'denylist.txt'} cannot be read ({type(e).__name__}); "
+                             "fix or remove it and run again") from None
+    low = text.casefold()
+    for n, line in enumerate(lines, 1):
+        term = line.strip()
+        if term and not term.startswith("#") and term.casefold() in low:
+            _guard_row(home, {"publish_guard": "refused", "line": n, "length": len(term)})
+            raise PublishRefused(f"publish refused: the text holds the term on line {n} of the denylist "
+                                 f"({len(term)} characters); take it out and run again")
+
+
+def _guard_row(home, row):
+    # ponytail: an unlocked append; rows are rare and short, and a lost one loses a log line, not the refusal
+    with (home / "publish-guard.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **row}) + "\n")
+
+
+PUBLISH = {(k, v) for k in ("pr", "issue") for v in ("create", "comment", "edit", "review")}
+
+
+def guard_gh(args, data=None, home=None, cwd=None):
+    """publish_guard on a gh call (its arguments after `gh`) that puts text on GitHub: a PR or issue create,
+    comment, edit or review, or an `api` call that writes. The text is every argument but the --repo value,
+    data (the call's standard input), and every file the call sends: --body-file/-F <path>, api --input <path>
+    and api -F/--field key=@path, read from cwd. A file that cannot be read is refused."""
+    args = [str(a) for a in args]
+    writes = args[:1] == ["api"] and any(a.split("=")[0] in {"-f", "-F", "--field", "--raw-field", "--input"} or
+                                         a.upper() in {"POST", "PATCH", "PUT"} for a in args)
+    if tuple(args[:2]) not in PUBLISH and not writes:
+        return
+    shown = [a for i, a in enumerate(args) if a not in {"--repo", "-R"} and args[i - 1:i] not in (["--repo"], ["-R"])]
+    files = []
+    for i, a in enumerate(args):
+        flag, eq, val = a.partition("=") if a.startswith("--") else (a, "", "")
+        val = val if eq else (args[i + 1] if i + 1 < len(args) else "")
+        if args[0] == "api" and flag in {"-F", "--field"} and "=@" in val:
+            files.append(val.split("=@", 1)[1])
+        elif flag in ({"--input"} if args[0] == "api" else {"--body-file", "-F"}):
+            files.append(val)
+    sent = []
+    for f in files:
+        if f in {"", "-"}:  # standard input: that is data
+            continue
+        try:
+            sent.append((Path(cwd or ".") / f).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError) as e:
+            raise PublishRefused(f"publish refused: {f} cannot be read to check it ({type(e).__name__})") from None
+    publish_guard("\n".join(shown + [data or ""] + sent), home)
 
 
 def without_footer(body):

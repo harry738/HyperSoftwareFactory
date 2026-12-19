@@ -1,25 +1,35 @@
 # One image for every container: control, the launcher, egress, and the job container of each stage run.
 # Build context is the repo root; Dockerfile.dockerignore limits what goes in.
 # PYTHON_VERSION and NODE_VERSION build a job image at a project's CI pins (`factory check` names the command).
+# Each base is pinned by digest. PYTHON_DIGEST and NODE_DIGEST are the digests of the default tags, so a build at
+# another version clears them (`--build-arg PYTHON_DIGEST=`), and the version checks below fail a build that does not.
 ARG PYTHON_VERSION=3.14
+ARG PYTHON_DIGEST=@sha256:4d84f2ac464feeb211ba2fdc3e8766446938404b01ab71b16171404119d20b85
 ARG NODE_VERSION=24
-FROM node:${NODE_VERSION}-bookworm-slim AS node
-FROM docker:29-cli AS docker
+ARG NODE_DIGEST=@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
+FROM node:${NODE_VERSION}-bookworm-slim${NODE_DIGEST} AS node
+FROM docker:29-cli@sha256:cc8dfc3346c62e18fef4a763004e6a4a09edbe23c2796b5a531bc416fea27439 AS docker
 
-FROM python:${PYTHON_VERSION}-slim-bookworm
+FROM python:${PYTHON_VERSION}-slim-bookworm${PYTHON_DIGEST}
+ARG PYTHON_VERSION
+ARG NODE_VERSION
 
 # Node and npm for the projects the factory builds.
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
- && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
+ && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+ && case "$(python -c 'import platform; print(platform.python_version())')." in "$PYTHON_VERSION".*) ;; \
+      *) echo "python is not $PYTHON_VERSION: clear PYTHON_DIGEST to build another version" >&2; exit 1;; esac \
+ && case "$(node --version)." in "v$NODE_VERSION".*) ;; \
+      *) echo "node is not $NODE_VERSION: clear NODE_DIGEST to build another version" >&2; exit 1;; esac
 
-# git, lsof (proc.py), openssh-client (ssh-keygen signs and verifies evidence bundles), and gh and Claude Code from their signed apt repositories.
-# Empty CLAUDE_VERSION takes the current stable release; to pin, give the apt version (e.g. 2.1.323-1).
-ARG CLAUDE_VERSION=
+# git, lsof (proc.py), procps (ps: test suites that signal process groups), openssh-client (ssh-keygen signs and verifies evidence bundles), and gh and Claude Code from their signed apt repositories.
+# CLAUDE_VERSION is the apt version of Claude Code. An empty one takes the current stable release, unpinned.
+ARG CLAUDE_VERSION=2.1.352-1
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates curl gnupg git lsof openssh-client; \
+    apt-get install -y --no-install-recommends ca-certificates curl gnupg git lsof openssh-client procps; \
     install -d -m 0755 /etc/apt/keyrings; \
     curl -fsSL https://downloads.claude.ai/keys/claude-code.asc -o /etc/apt/keyrings/claude-code.asc; \
     gpg --show-keys --with-colons /etc/apt/keyrings/claude-code.asc \
@@ -82,7 +92,7 @@ COPY --from=docker /usr/local/bin/docker /usr/local/bin/docker
 
 # The factory's own Python requirements, root-owned in the system site-packages, so its checks run in a job container.
 COPY requirements.txt /tmp/requirements.txt
-RUN pip install --no-cache-dir -r /tmp/requirements.txt && rm /tmp/requirements.txt
+RUN pip install --no-cache-dir --require-hashes -r /tmp/requirements.txt && rm /tmp/requirements.txt
 
 # Named volumes mounted on these folders take their owner, so the factory user can write in them.
 RUN groupadd -g 10001 factory \

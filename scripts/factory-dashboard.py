@@ -220,6 +220,14 @@ def keep_ready():
         time.sleep(CHECK_TTL / 4)
 
 
+def job_id_ok(job_id):
+    """A job id: ASCII digits, a dash, then 1-80 of [a-z0-9-]. String ops for the digits, so no regex can backtrack."""
+    if not isinstance(job_id, str):
+        return False
+    num, dash, rest = job_id.partition("-")
+    return bool(dash) and num.isascii() and num.isdigit() and re.fullmatch(r"[a-z0-9-]{1,80}", rest) is not None
+
+
 def run_factory(args, timeout, stdin=None):
     """Run `factory <args>`, with `stdin` as its input: {"ok", "output"}. On timeout the process tree is stopped."""
     try:
@@ -575,7 +583,7 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(run_sync(project, approval) if leaf == "sync" else run_loop(project, leaf, approval))
         if leaf != "fix":
             job_id, jobs = parsed.get("job"), self.projects[slug]["jobs"]
-            if not isinstance(job_id, str) or not re.fullmatch(r"[0-9]+-[a-z0-9-]{1,80}", job_id):
+            if not job_id_ok(job_id):
                 return self.send_error(400)  # a job id, never an issue number or an option
             if approval is not None and not (isinstance(approval, str) and re.fullmatch(r"[0-9a-f]{16}", approval)):
                 return self.send_error(400)

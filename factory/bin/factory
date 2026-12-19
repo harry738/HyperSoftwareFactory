@@ -275,7 +275,8 @@ def pins_row(repo, name, central, config):
                        for k, v in wanted.items())
     if not differ:
         return {**row, "what": f"CI pins match the job image: {listed}"}
-    args = " ".join(f"--build-arg {k}={v}" for k, v in wanted.items())
+    # The Dockerfile pins each default base by digest: another version needs its digest cleared.
+    args = " ".join(f"--build-arg {k}={v} --build-arg {k.split('_')[0]}_DIGEST=" for k, v in wanted.items())
     return {**row, "ok": False, "what": f"CI pins differ from the job image: {listed}",
             "fix": f"run `docker build {args} -f deploy/Dockerfile -t software-factory:{name} .`, then add "
                    f"software-factory:{name} to the central containers.images and set the project's containers.image to it"}
@@ -637,9 +638,12 @@ def submit(name, task_file):
         die(f"{conf / 'config.json'} has no labels.queue, so nothing would pick the issue up")
     if not (body := task_body(task)):
         die(f"{task_file}: the spec gate would not read back these acceptance criteria from the issue")
+    args = ["issue", "create", "--title", task["title"].strip(), "--body", body, "--label", label]
     try:
-        done = subprocess.run([*GH, "issue", "create", "--title", task["title"].strip(), "--body", body, "--label", label],
-                              cwd=repo, capture_output=True, text=True, timeout=120)
+        proc.guard_gh(args, home=HOME, cwd=repo)  # RM-011
+        done = subprocess.run([*GH, *args], cwd=repo, capture_output=True, text=True, timeout=120)
+    except proc.PublishRefused as e:
+        die(str(e))
     except (OSError, subprocess.SubprocessError) as e:
         die(f"gh issue create failed: {e}")
     url = (done.stdout.strip().splitlines() or [""])[-1].strip()
@@ -827,8 +831,8 @@ def test_drive(pace=0, demo=None):
         die(f"test-drive: onboarding failed; the home is in {tmp}")
     config = json.loads((conf / "config.json").read_text())
     config.pop("dev_server", None)  # the demo has no pages to review
-    # The demo merges an approved job without a person, as a project that turns unattended_merge on would, so the
-    # human-merge issue shows the difference. Only the stand-in GitHub in this home is merged into.
+    # The demo turns unattended_merge on, as a project would. On its local runner RM-002 still refuses the merge, so
+    # an approved job waits for a person and the run says why. Only the stand-in GitHub in this home is touched.
     (conf / "config.json").write_text(json.dumps({**config, "stage_timeout_minutes": 2, "retry_waits_seconds": [0],
                                                   **({"unattended_merge": True} if demo else {})}, indent=2))
     if demo:

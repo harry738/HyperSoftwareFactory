@@ -24,7 +24,7 @@ Martin Fowler's 16 October 2025 article, still widely cited on HN, compares Kiro
 
 ### Keep the control loop deterministic; do not throw more agents at every step
 
-Eliseo (Elvis) Saravia wrote on X (15 November 2026): "The best agentic systems I have built and seen other top engineers build involve lots of boring deterministic steps. You can't just throw more LLM agents at every problem and expect reliability to improve." ([post](https://x.com/omarsar0/status/2122035455793188980), 523 likes at fetch)
+Eliseo (Elvis) Saravia wrote on X (15 November 2026) that the best agentic systems he has seen rely on many boring deterministic steps, and that adding more LLM agents does not by itself make a system more reliable. ([post](https://x.com/omarsar0/status/2122035455793188980), 523 likes at fetch)
 
 Peter Scheffer, on LinkedIn, describes a pre-spec gate with **no AI**: schema validity, an operational envelope (retries, timeouts, failure behaviour), and a policy tier (T0–T3, path globs, T3 needs human sign-off). "The agents can be unreliable. The gate is the fixed point." ([post](https://www.linkedin.com/posts/peterscheffer_buildinpublic-softwarefactory-agenticharness-activity-7509009071593676800-Hcjz))
 
@@ -36,7 +36,7 @@ This matches Dex Horthy's earlier talk (forward and back pressure; the official 
 
 Firecrawl's 11 September 2026 survey of published accounts (Stripe, Spotify, Shopify, Uber, Ramp, and others — **Firecrawl's retelling, not independently re-measured here**) defines a factory as five stages with a gate at each: intake, isolation, tools, verification, and a merge gate. "Every company that made this work built the gates before the fleet." It quotes Stephen Toub on review becoming the bottleneck, and gives Faire as requiring two human reviews on agent-authored PRs. ([Firecrawl](https://www.firecrawl.dev/blog/ai-software-factory), also on [HN](https://news.ycombinator.com/item?id=49666960), 31 points)
 
-Cursor's official Cloud Agent security docs: each run gets an isolated VM; the agent "pushes its branch and opens a pull request for a human to review before anything merges." "Nothing merges until a person reviews the change." They also document prompt-injection risk for unattended cloud agents, egress allowlists, and signed commits. ([Cursor: security](https://cursor.com/docs/cloud-agent/security), [overview](https://cursor.com/docs/cloud-agent))
+Cursor's official Cloud Agent security docs: each run gets an isolated VM; the agent pushes a branch and opens a pull request, and nothing merges until a person reviews it. They also document prompt-injection risk for unattended cloud agents, egress allowlists, and signed commits. ([Cursor: security](https://cursor.com/docs/cloud-agent/security), [overview](https://cursor.com/docs/cloud-agent))
 
 On Reddit, several builders describe the same skeleton (issue or board → isolated git worktree or Docker → tests → PR → human, with auto-merge off or tightly gated). Examples: [bunker](https://www.reddit.com/r/ClaudeAI/comments/1xagj87/sandboxed_claude_agents_wrote_159_of_my_188_prs/) (required CI; human wait on CI/config/agent-instruction changes), [Night Watch](https://www.reddit.com/r/ClaudeAI/comments/1rzkef8/i_built_a_cli_that_runs_my_agents_on_a_schedule/) (author recommends leaving auto-merge off), [o8](https://www.reddit.com/r/ClaudeAI/comments/1vdtnhv/ive_been_running_claude_code_as_the_orchestrator/) (worktrees; "nothing merges until I approve it"). These are author reports, not audits.
 

@@ -20,21 +20,13 @@ Local reference-library notes only. Not in pull request #47. Not pushed from thi
 
 **Dedupe:** Overlaps Holmes (merge risk, review bottleneck), Gumloop (telemetry-driven fixes, human merge), Agent Baseline / Sevbot (propose, don't execute). Not a duplicate.
 
-## Summary (from the public portion only)
+## Summary (public portion only; our own words, ordered by what matters to HSF)
 
-Orosz reports that Codex (and ChatGPT Work) became the backbone of work at OpenAI from about January 2026, including among non-engineers, without a top-down mandate. He warns that OpenAI's **internal** Codex is more advanced than the external product.
-
-Section 2, "Death of the IDE & pull requests," is about IDE usage falling and **PR and CI load growing very fast** (an interviewed VP describes roughly a 10x load increase on some systems in about six months). PRs and reviews "need to be rethought." That is a report of strain and a call to reimagine review, not a recommendation that HyperSoftwareFactory drop pull requests.
-
-Section 3 describes OpenAI's "software factory" as agentic feedback loops. Code changes are classified by risk. Some areas may opt in to an agent that auto-approves low-risk PRs — reported as OpenAI practice, **not** recommended here. After a **human** approves a change for production, a deploy agent "handholds" rollout and may build per-change dashboards. **Perf Factory** sifts alerts, de-duplicates, root-causes, and **proposes** fixes. **Sevbot** collects incident context and possible mitigations "**but never executes any**" until an engineer tells it to apply a specific mitigation. Autonomous out-of-hours mitigation is a goal, not the current state.
-
-## Key learnings (quotes from the fetched text)
-
-> "Determines possible mitigations (but never executes any)"
-
-> "After a human approves a change to go to production, it is assigned its own agent"
-
-> "The number of pull requests (PRs) per engineer is growing like a hockey stick"
+- **Helpers propose, people apply.** OpenAI's incident helper gathers context and lists possible mitigations but applies none until an engineer picks one; a performance helper triages alerts and suggests fixes. Unattended out-of-hours mitigation is described as an aim, not current practice. This is the closest match to the factory's Release/Ops rule.
+- **A human approves before production; an agent handles the rollout after that.** Once a change is approved, a deploy agent watches it out and can build a dashboard for that change.
+- **Changes are sorted by risk.** Some teams let an agent approve low-risk PRs. That is reported OpenAI practice and is **not** recommended here.
+- **Review load is the bottleneck.** PR and CI volume per engineer has climbed steeply (one leader describes about ten times the load on some systems within roughly six months), and the article says review needs rethinking. We read that as a warning to plan for load, not as a reason to drop PRs.
+- **Context only:** Codex spread across the company, non-engineers included, from about January 2026 without a mandate, and the internal tool is ahead of the public one.
 
 ## What applies (review bar)
 

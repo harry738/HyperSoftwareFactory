@@ -21,6 +21,11 @@ bundle whose gate entry has no "required" key (written before slice 5) verifies 
 With a folder, verify also re-hashes the files a proof entry's hash names (FILES) and fails when one changed or is
 missing; an entry whose hash is null names no file. Without a folder nothing is re-hashed.
 
+A "policy-hash" entry (RM-012) binds the bundle to the policy in force when it was written: "sha256" is policy_hash()
+of the policy job reads (protected_paths, merge mode, unattended_merge, evidence_gate, runner, the human_merge label,
+the base branch and the gate and review requirements; the list is job policy_snapshot()), and "policy" is that policy as hashed. Verify does not read it; job evidence_stop refuses a bundle with
+none, or with a hash that is not the policy in force at merge time (policy_problem).
+
 Version 2 bundles (HMAC-SHA256 of the digest with $FACTORY_HOME/evidence.key) still verify, read-only: nothing
 writes version 2 or makes evidence.key any more.
 """
@@ -42,6 +47,7 @@ NAMESPACE = "hsf-evidence"  # the -n namespace, the -I principal and the key com
 BUNDLE = "evidence-bundle.json"
 VERSION = 3
 START = "0" * 64
+POLICY = "policy-hash"  # the kind of the entry policy_problem reads
 PROOFS = ("holdouts", "mutation")  # the kinds a gate entry's "required" may name
 # The file each proof entry's hash names, relative to the job folder that holds the bundle. The writers: the gate
 # writes holdouts/round-N-holdouts.log and round-N/checks-mutation-lines.json (factory/bin/gate, near lines 585 and
@@ -55,6 +61,26 @@ NEEDS = "evidence signing needs OpenSSH ssh-keygen 8.1 or later (-Y sign/verify)
 def entry_hash(entry):
     return hashlib.sha256(json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
                           .encode("utf-8")).hexdigest()
+
+
+def policy_hash(policy):
+    """sha256 hex of the policy's canonical JSON (sorted keys, no whitespace, UTF-8), so key order does not matter."""
+    return entry_hash(policy)
+
+
+def policy_problem(entries, policy):
+    """What is wrong with the bundle's binding to policy, the policy in force now, or None. Fails closed: no
+    policy-hash entry (a bundle written before RM-012 bound it) or more than one is itself the problem."""
+    found = [e for e in entries if e.get("kind") == POLICY]
+    if len(found) != 1:
+        return f"it needs one {POLICY} entry, and has {len(found)}"
+    signed, want = found[0].get("sha256"), policy_hash(policy)
+    if signed == want:
+        return None
+    old = found[0].get("policy") if isinstance(found[0].get("policy"), dict) else {}
+    changed = sorted(k for k in {*old, *policy} if old.get(k) != policy.get(k))
+    return (f"it was signed under policy {signed}, not the policy in force {want}"
+            + (f" (changed: {', '.join(changed)})" if changed else ""))
 
 
 def key(home):

@@ -11,6 +11,7 @@ import io
 import json
 import os
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -247,6 +248,12 @@ def test_the_model_login_scan_takes_the_same_manifest():
     assert verify.notes == ["exempt: k.txt matches the Anthropic token pattern, identical to its blob at the base commit"]
     assert ANTHROPIC_KEY not in out.getvalue()
 
+
+
+def test_the_tls_check_never_allows_below_tls_1_2():
+    ctx = load_verify().tls_context()
+    assert ctx.minimum_version == ssl.TLSVersion.TLSv1_2, ctx.minimum_version
+    assert ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname, "still a verifying context"
 
 if __name__ == "__main__":
     try:

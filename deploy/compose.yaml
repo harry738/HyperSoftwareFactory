@@ -24,7 +24,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       args:
-        CLAUDE_VERSION: ${CLAUDE_VERSION:-}
+        CLAUDE_VERSION:
         PLAYWRIGHT_VERSION: ${PLAYWRIGHT_VERSION:-}
         # RM-108: the image's version and commit labels, and the commit factory --version reports without .git.
         HSF_VERSION: ${HSF_VERSION:-}

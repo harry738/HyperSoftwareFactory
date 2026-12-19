@@ -6,7 +6,7 @@ Local reference-library notes only. Not in pull request #47. Not pushed from thi
 
 - **Author:** Matt Pocock ([@mattpocockuk](https://x.com/mattpocockuk)), AI Hero / Total TypeScript. Verified account.
 - **X post:** 29 April 2026, 15:10 UTC (16:10 UK time, BST). https://x.com/mattpocockuk/status/2049506712801935611
-- **Post text:** "I built my own software factory, and I open-sourced it. It's called Sandcastle. Here's how to use it:" plus a video. The `t.co` link only redirects back to the same video; there was no separate docs URL on the post.
+- **Post text:** announces that he built and open-sourced his own software factory, Sandcastle, with a how-to video. The `t.co` link only redirects back to the same video; there was no separate docs URL on the post.
 - **Video:** about 11 minutes 25 seconds (6,848,00 ms). **Not watched** in this review. Claims about current behaviour are taken from official docs and the GitHub README as fetched on 25 November 2026, which may have moved on since the April video.
 - **Official docs:** https://www.aihero.dev/sandcastle
 - **Repo:** https://github.com/mattpocock/sandcastle — MIT, TypeScript, `sandcastle.run()`. API snapshot 25 November 2026 was not re-polled for stars here; use the docs/README as the feature source.

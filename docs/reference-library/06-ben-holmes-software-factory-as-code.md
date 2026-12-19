@@ -21,21 +21,16 @@ Local reference-library notes only. Not in pull request #47. Not pushed from thi
 
 **Dedupe:** Overlaps entry 04 (Cursor artefacts, Spec Kit, review bottleneck), the Gemini/deployable plan (triage, specs, plan gate), and later Gumloop (proof on the PR, human merges). Not a duplicate; this is the clearest "factory as code + human gates + verification + merge risk" write-up in the set.
 
-## Summary
+## Summary (our own words, ordered by what matters to HSF)
 
-Holmes says teams often start with a backlog-to-PR loop and end up with a "slop cannon." A factory he would actually use focuses on centralized knowledge of how agents should work, and a step-by-step workflow the team can measure and improve.
+Holmes's warning is that a bare backlog-to-PR loop produces a stream of PRs nobody trusts or reads. What he says fixes it, grouped by the factory's stages:
 
-He encodes the pipeline as a **YAML blueprint** with named stages, structured inputs/outputs, and separate **workers** (sandboxes / context windows): a foreman at the front door and a builder that writes code. Then he adds **triage** and **spec** stages before implementation so product decisions are made with a human, not "vibe'd" by the implementer. Specs can be committed as code. He teaches agents to **verify with computer use** (screenshots, recordings, a Visual proof section on the PR) because reviewers should not have to pull a branch the author never tested. Finally, a **merge-risk** skill scores Alignment, Impact, Verification, Rollback cost, and Error detection, and asks the implementer to mitigate before opening the PR.
+- **Before the build: a human decides.** Triage and a written spec come before the implementing agent runs, so product choices are made with a person rather than guessed by the builder. Specs can live in the repo.
+- **During the build: the workflow is code.** Stages, their inputs and outputs, and which worker runs each are declared in a file (YAML in his case). The worker at the front door is separate from the one that writes code, each with its own sandbox and context.
+- **Before the PR: the author proves it works.** The agent checks its own change in a real environment and attaches screenshots or recordings, so a reviewer never has to pull an untested branch.
+- **On the PR: state the merge risk.** A short scored section (fit with the request, impact, how it was verified, cost of rollback, how a failure would be noticed), with the builder asked to reduce the risk before opening the PR.
 
-The article is also a Warp Factories / Learn-course pitch. Treat Warp-specific YAML and "under a dollar per issue" as author examples, not factory requirements. Course screenshots are labelled as course examples.
-
-## Key learnings (quotes from the article)
-
-> "many teams end up with a black box they don’t trust, or a “slop cannon” producing PRs no one reads."
-
-> "This is how you end up with a slop cannon: agents pumping out changes without human judgment. We need a way to “gate” our implementation agent before it runs wild."
-
-> "As long as you cover a) structured workflows, b) human judgement, and c) verification, you’ll have all the tools you need."
+The article doubles as a pitch for Warp's own product and course. Its YAML format and cost-per-issue figure are the author's examples, not factory requirements.
 
 ## What applies (review bar)
 

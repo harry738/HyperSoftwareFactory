@@ -23,24 +23,17 @@ Local reference-library notes only. Not in pull request #47. Not pushed from thi
 
 ## Summary
 
-The page sets out a reference architecture for a **secure software factory** for agentic coding. It starts from six outcomes: **Discover, Constrain, Authorize, Validate, Observe, Respond.** The organizing sentence:
+A short reference architecture for running coding agents safely. Its core idea, in our words: the agent only suggests, written policy decides, and the platform does the enforcing, so no control depends on the agent behaving.
 
-> "The agent proposes, policy authorizes, and infrastructure enforces."
+Where HSF stands against it, in our own words and our order:
 
-Four **boundaries** must be explicit:
+- **Which autonomy level we are.** The page grades how much the agent steers: a person drives each step, a fixed workflow drives the steps, or the agent picks its next step. HSF's scripted `factory run` is the middle one. Even at the top level the page says an agent must never give itself more access, which we keep as a standing rule.
+- **Identity and tokens.** Who the agent is and what credentials it holds. HSF keeps the GitHub token on the orchestrator script, not on any agent.
+- **Network.** Where the agent can send data: HSF's egress allowlist and the `data_leaving_lan` default of deny.
+- **Sandbox.** What the agent can reach on the host: HSF's job containers (E6).
+- **Supply chain.** What the agent may install or fetch; HSF has the least written down here.
 
-1. **Sandbox** — what the agent process can touch on the machine.
-2. **Network** — where it can send data (maps to `data_leaving_lan` and egress allowlists).
-3. **Supply chain** — what it may install or pull.
-4. **Identity and access** — who the agent is, and what tokens it does (not) hold.
-
-Three **autonomy levels**:
-
-- **L1 Human-Orchestrated** — a person starts each step.
-- **L2 Workflow-Orchestrated** — a recorded workflow chooses the next step and the tools; the agent works inside that path.
-- **L3 Agent-Orchestrated** — the agent may choose the next step, but **must not grant itself access**.
-
-The page says the work started from observed failures (it cites an example of an agent that deleted a production database in nine seconds). That example is taken only as printed on the page.
+The page frames all this under six outcome words (discover, constrain, authorize, validate, observe, respond) and says it grew out of real incidents, citing a case where an agent wiped a production database within seconds (taken as the page states it).
 
 ## What applies (review bar)
 

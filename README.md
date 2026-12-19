@@ -114,7 +114,7 @@ Diagrams show what the code does today. Anything off by default is labelled opt-
 
 ![Trust boundaries with runner docker. The trusted control, launcher and factory home sit at the top; control holds the GitHub token and the model login it is given. Untrusted agent and script/git containers sit in the middle with a placeholder token only, and job commits return to control only as a checked git bundle. Four egress proxies sit below: egress (control's proxy) leads to GitHub, egress-jobs only to project registries, egress-model injects the real model token, and the opt-in codex/gemini proxies hold their own lab tokens.](docs/assets/diagrams/trust-boundaries.svg)
 
-GitHub tokens stay in `control`. The real model token is held by `egress-model`, and by `control` for local mode; job containers never get it. Project rules and checks are not mounted into job containers. Job commits come back as a git bundle the engine checks before it takes them.
+GitHub tokens stay in `control`. The real model credential, which the operator supplies, is held by `egress-model` (an operator-run proxy), and by `control` for local mode; job containers never get it. Project rules and checks are not mounted into job containers. Job commits come back as a git bundle the engine checks before it takes them.
 
 ### Quality-gate pipeline
 
@@ -169,7 +169,7 @@ Each gate below names where it lives. "Project-defined" means HSF runs it but th
 | Spec contract | `factory/bin/acceptance.py` | Build starts | Narrowed criteria stop the job for a person |
 | Required CI | GitHub checks read by the engine; merge pinned to the gate's head commit | Merge allowed by policy | CI round once per pushed commit; red base branch or a check failing on three or more PRs stops the line |
 | Merge protection | `unattended_merge` must be `true`; `.claude/hooks/no-hand-merge.py` blocks hand merges | Engine merges with `--match-head-commit` | Person merges |
-| Budgets and limits | Stage, job and daily USD budgets; turn, time, command and stall limits; subscription quota thresholds | Stage continues | Stage stopped; job held or sent to a person. A builder at its time limit with a READY `build.md` and its commits goes to the gate; a retried stage that stops again with nothing changed says so in `decision.md` |
+| Budgets and limits | Stage, job and daily USD budgets; turn, time, command and stall limits; model usage-window quota thresholds | Stage continues | Stage stopped; job held or sent to a person. A builder at its time limit with a READY `build.md` and its commits goes to the gate; a retried stage that stops again with nothing changed says so in `decision.md` |
 
 **This repository's own CI** ([tests.yml](.github/workflows/tests.yml)) runs `bash scripts/test.sh` on Ubuntu and Windows for every PR and every push to `main`, split into an engine leg and an others leg. A docs-only PR skips the suite, and the classifier fails closed: anything it cannot classify runs the suite. Pull requests are also reviewed by CodeRabbit and Codex against the rules in [AGENTS.md](AGENTS.md#code-review-rules).
 
@@ -190,7 +190,7 @@ HSF is a supervised pilot, not a certified security boundary. [SECURITY.md](SECU
 | Audit logging | Append-only events, usage and policy revisions with build identity; evidence bundle per job |
 | Controls governance | Central config sets ceilings; projects can only tighten |
 
-**Residual risks, stated plainly:** compromised code in an agent stage can still spend subscription quota through `egress-model` until the stage times out. An allowed package registry could carry data out. Some UI and UX reviewer tools can write outside the worktree in local mode.
+**Residual risks, stated plainly:** compromised code in an agent stage can still spend model quota through `egress-model` until the stage times out. An allowed package registry could carry data out. Some UI and UX reviewer tools can write outside the worktree in local mode.
 
 **Threat modelling:** no formal threat model is published yet. The controls above address risks named in the [OWASP Top 10 for LLM Applications](https://genai.owasp.org/llm-top-10/): excessive agency (per-stage grants, no tokens in stages), supply chain (egress allowlist, trusted cache) and prompt injection (read-only reviewers; a tool-less summariser for external content is planned, `RM-022`). Mapping to NIST CSF 2.0 and MITRE ATT&CK is not done. No certification or compliance is claimed.
 
@@ -213,7 +213,7 @@ HSF is a supervised pilot, not a certified security boundary. [SECURITY.md](SECU
 | Stop the line | Partial | Cross-PR failures and red base branch | `RM-008` |
 | Container isolation | Partial | Slices 1–10 done; job containers still share one network | `factory/test_launcher_docker.py`, `deploy/verify.py` (`RM-005`) |
 | Zero-credential model proxy | Implemented | Real token never enters job containers | `deploy/proxy.py`, `scripts/test_egress_proxy.py` (`RM-087`) |
-| Budgets and quota gate | Implemented | Stage, job, daily and subscription limits | `RM-033`, `RM-050`, `RM-101` |
+| Budgets and quota gate | Implemented | Stage, job, daily and model usage-window limits | `RM-033`, `RM-050`, `RM-101` |
 | Policy revisions and rollback | Implemented | Append-only config history | `factory/test_policy_revisions.py` (`RM-102`) |
 | Hash-bound approvals | Implemented | An approval binds the exact change shown | `RM-103` |
 | Evidence bundle | Partial | Hash-chained, HMAC-signed first slice | `factory/test_evidence.py` (`RM-091`) |
@@ -236,7 +236,7 @@ HSF is a supervised pilot, not a certified security boundary. [SECURITY.md](SECU
 
 ## 11 / Getting started
 
-**Prerequisites:** Python 3, Git 2.28 or newer, bash (Git Bash on Windows), `lsof` on Linux. For real runs: an authenticated GitHub CLI, signed-in Claude Code (`claude auth status`) and a project with meaningful tests and required CI. Model execution uses your Claude subscription. Docker Desktop for container mode.
+**Prerequisites:** Python 3, Git 2.28 or newer, bash (Git Bash on Windows), `lsof` on Linux. For real runs: an authenticated GitHub CLI, signed-in Claude Code (`claude auth status`) and a project with meaningful tests and required CI. The factory runs Claude Code headless with a model credential you supply; you are responsible for complying with your model provider's terms for that use. Docker Desktop for container mode.
 
 **Try it without signing in to anything:**
 
@@ -303,7 +303,7 @@ The local dashboard shows a Kanban board per project (a column per stage, cost a
 
 <img src="docs/assets/dashboard-test-drive.png" width="100%" alt="The local dashboard during factory test-drive --demo: a TEST DRIVE banner, a YOUR CALL banner for job 004 that edits CLAUDE.md, counters for 6 jobs, 1 running, 1 needing you and 4 merged, and a Kanban board with job 006 in REVIEW, job 004 in NEEDS HUMAN after three failed gate rounds, and merged jobs with their cost and round badges." />
 
-A real capture of `factory test-drive --demo` on 2026-12-06, with stand-ins for GitHub and Claude, so no model calls and links point at `example.test`. Run that command to see the board yourself. A capture of a real issue-to-PR run is still planned ([capture plan](docs/demo-capture-plan.md)). The [illustrative animation](docs/assets/factory-flow.gif) is conceptual, not a recording.
+A real capture of `factory test-drive --demo` on 2026-12-06, with stand-ins for GitHub and Claude, so no model calls and links point at `example.test`. The capture predates the RM-002 rule that unattended merge needs the docker runner: today the demo runs on the local runner, so its approved jobs wait for a person instead of merging. A capture of a real issue-to-PR run is still planned ([capture plan](docs/demo-capture-plan.md)). The [illustrative animation](docs/assets/factory-flow.gif) is conceptual, not a recording.
 
 ## 13 / Roadmap
 
@@ -315,7 +315,7 @@ The [build plan](reference/build-plan.md) (v7.1) is the single roadmap. It numbe
 
 | Horizon | Phase | Focus | Exit criterion |
 |---|---|---|---|
-| **Now** | 1 · Zero-trust kernel and first live proof | Container slice 10 (`RM-005`), CI classification (`RM-003`), PR policy (`RM-007`), serial merge (`RM-009`), roadmap dry-run (`RM-023`), zero-lost-work archival (`RM-109`), ten real jobs (`RM-001`, `RM-032`) | Ten supervised real-project jobs from isolated containers, including a seeded gate failure, a `CHANGES` round, an escalation, a runaway-stage kill and restart recovery. 4 of 10 done |
+| **Now** | 1 · Zero-trust kernel and first live proof | Container slice 10 (`RM-005`), CI classification (`RM-003`), PR policy (`RM-007`), serial merge (`RM-009`), roadmap dry-run (`RM-023`), zero-lost-work archival (`RM-109`), ten real jobs (`RM-001`, `RM-032`) | Ten supervised real-project jobs from isolated containers, including a seeded gate failure, a `CHANGES` round, an escalation, a runaway-stage kill and restart recovery. 4 of 10 done; how to stage the rest: [Phase 1 live-proof runbook](reference/phase1-live-proof.md) |
 | **Near term** | 2 · Multi-lab proof-carrying delivery | CLI harness (`RM-088`), cross-lab verification (`RM-089`), holdouts (`RM-070`), mutation and preview (`RM-090`), signed evidence (`RM-091`), structured journal (`RM-110`), guardrail ratchet & property ledger (`RM-111`), shadow Dev council (`RM-066`) | Every accepted PR carries a signed evidence bundle with `builder_lab != verifier_lab` |
 | **Medium term** | 3 · Parallel work, multi-project, mission control | Durable scheduler (`RM-014`), parallel DAGs (`RM-092`), run profiles (`RM-015`), second project (`RM-072`), localhost console (`RM-094`) | Three concurrent jobs across two real projects without state corruption |
 | | 4 · Delivery, SRE and remote operations | Staging deploy and rollback (`RM-016`, `RM-071`), incident-to-fix loop (`RM-095`), authenticated remote actions (`RM-096`) | One issue reaches healthy staging with rehearsed rollback |
@@ -336,7 +336,7 @@ The build plan's [roadmap decisions](reference/build-plan.md#roadmap-decisions) 
 | Tighten-only controls | Projects free to relax vs central ceilings | One project must not weaken the factory | Central config sets limits; a looser project is refused |
 | Solo operator first, clean contracts | Multi-tenant SaaS vs own portfolio first | Avoids premature platform weight | Versioned contracts (`RM-100`) keep later adoption open |
 
-**Lessons from the fictional demonstrator pilot** (29 jobs over two runs, November 2026; [pilot report](reference/binley/pilot-report-2026-11-21.md)):
+**Lessons from the fictional demonstrator pilot** (29 jobs over two runs, November 2026; the job report's shape is in the synthetic [example pilot](reference/example-pilot/)):
 
 - Every escalation came from an always-stop rule, not doubt about quality, so those rules moved into scripts (`RM-039`).
 - Acceptance criteria were narrowed or skipped in 3 of 11 jobs. That led to the spec contract and the narrowing rule (`RM-010`, `RM-079`).
@@ -344,7 +344,7 @@ The build plan's [roadmap decisions](reference/build-plan.md#roadmap-decisions) 
 - Reviewers sometimes replied without writing their review file (4 of 18 jobs). The engine now reads only the file and retries once (`RM-048`).
 - In docker mode, intake once saw an empty workspace and held a job. The clone is now made when the job is created.
 
-The full list is in [what the pilot validated](reference/build-plan.md#what-binley-validated). Demonstrator jobs do not count toward autonomy.
+The full list is in [what the pilot validated](reference/build-plan.md#what-the-pilot-project-validated). Demonstrator jobs do not count toward autonomy.
 
 ## 15 / Contributing
 

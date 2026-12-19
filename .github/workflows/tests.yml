@@ -31,7 +31,7 @@ jobs:
     outputs:
       docs_only: ${{ steps.detect.outputs.docs_only }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'pull_request'
         with:
           # The merge commit and the base commit both need to be present.
@@ -91,23 +91,10 @@ jobs:
             echo "docs-only ($count paths)" >&2
             result=docs
           }
-          # Docs-only means every changed path is non-code.
-          # Exceptions are files the suite reads:
-          #   reference/config.md          factory/test_config_doc.py
-          #   config/README.template.md    scripts/factory-onboard.py
-          #   .claude/agents/*.md          the engine loads these
-          #   CHANGELOG.md                 factory/test_version.py
-          #   changelog.d/*                factory/test_version.py
-          # Brand/ is images, video and a zip. LICENSE text is not executed.
+          # Docs-only means every changed path may skip the suite: see
+          # scripts/ci_is_docs.sh (root README.md, docs/**/*.md, images).
           is_docs() {
-            case "$1" in
-              reference/config.md|config/README.template.md|.claude/agents/*|CHANGELOG.md|changelog.d/*)
-                return 1 ;;
-              docs/*|reference/*|Brand/*|*.md|LICENSE|*/LICENSE)
-                return 0 ;;
-              *)
-                return 1 ;;
-            esac
+            bash scripts/ci_is_docs.sh "$1"
           }
           if classify; then
             :
@@ -135,19 +122,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.x"
           cache: pip
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install --require-hashes -r requirements.txt
       - name: Ordered prefix of factory/test_run.py
         shell: bash
         env:
           FACTORY_TEST_LIST_OUT: test-run-names.txt
         run: bash scripts/test.sh engine-ordered
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-run-ordered-ubuntu-latest
           path: test-run-names.txt
@@ -162,19 +149,19 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.x"
           cache: pip
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install --require-hashes -r requirements.txt
       - name: Ordered prefix of factory/test_run.py
         shell: bash
         env:
           FACTORY_TEST_LIST_OUT: test-run-names.txt
         run: bash scripts/test.sh engine-ordered
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-run-ordered-windows-latest
           path: test-run-names.txt
@@ -193,19 +180,19 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.x"
           cache: pip
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install --require-hashes -r requirements.txt
       - name: Parallel shard of factory/test_run.py
         shell: bash
         env:
           FACTORY_TEST_LIST_OUT: test-run-names.txt
         run: bash scripts/test.sh engine-shard ${{ matrix.shard }}/${{ env.FACTORY_TEST_SHARDS }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-run-shard-ubuntu-latest-${{ matrix.shard }}
           path: test-run-names.txt
@@ -224,19 +211,19 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.x"
           cache: pip
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install --require-hashes -r requirements.txt
       - name: Parallel shard of factory/test_run.py
         shell: bash
         env:
           FACTORY_TEST_LIST_OUT: test-run-names.txt
         run: bash scripts/test.sh engine-shard ${{ matrix.shard }}/${{ env.FACTORY_TEST_SHARDS }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-run-shard-windows-latest-${{ matrix.shard }}
           path: test-run-names.txt
@@ -251,13 +238,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.x"
           cache: pip
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install --require-hashes -r requirements.txt
       - name: Every test file except factory/test_run.py
         shell: bash
         run: bash scripts/test.sh others
@@ -269,13 +256,13 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.x"
           cache: pip
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install --require-hashes -r requirements.txt
       - name: Every test file except factory/test_run.py
         shell: bash
         run: bash scripts/test.sh others
@@ -327,18 +314,18 @@ jobs:
           test "$SHARDS" = success
           test "$OTHER" = success
           echo "skip_coverage=false" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
         with:
           python-version: "3.x"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
         with:
           pattern: test-run-ordered-ubuntu-latest
           path: got/ordered
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
         with:
           pattern: test-run-shard-ubuntu-latest-*
@@ -400,18 +387,18 @@ jobs:
           test "$SHARDS" = success
           test "$OTHER" = success
           echo "skip_coverage=false" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
         with:
           python-version: "3.x"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
         with:
           pattern: test-run-ordered-windows-latest
           path: got/ordered
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ success() && steps.gate.outputs.skip_coverage != 'true' }}
         with:
           pattern: test-run-shard-windows-latest-*

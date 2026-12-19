@@ -49,7 +49,8 @@ def load_job(tmp):
     mod.JOBS.mkdir()
     mod.BASE = "main"
     mod.DOCKER = False
-    mod.CONFIG["unattended_merge"] = True
+    mod.CONFIG["unattended_merge"] = mod.CONFIG["evidence_gate"] = True
+    mod.CENTRAL = {**mod.CENTRAL, "runner": "docker"}  # unattended merge needs both
     mod.CONFIG.pop("merge", None)
     return mod
 

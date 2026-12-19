@@ -28,7 +28,8 @@ def load_job(tmp):
     jobs_dir = tmp / "jobs"
     jobs_dir.mkdir(parents=True, exist_ok=True)
     mod.JOBS = jobs_dir
-    mod.CONFIG = {"unattended_merge": True, "sensitive_paths": [], "risk_tiers": {}}
+    mod.CONFIG = {"unattended_merge": True, "sensitive_paths": [], "risk_tiers": {}, "evidence_gate": True}
+    mod.CENTRAL = {**mod.CENTRAL, "runner": "docker"}  # unattended merge needs both
     mod.LABELS = {"human_merge": "human-merge", "needs_human": "needs-human"}
     mod.BASE = "main"
     mod.DOCKER = False
@@ -148,6 +149,60 @@ def test_merge_alone_keeps_post_ci_always_stop_recheck():
         saved = json.loads((mod.JOBS / j["id"] / "job.json").read_text(encoding="utf-8"))
         assert saved["stage"] == "needs-human", saved
         assert saved["always_stop"] == ["the issue is labelled `human-merge`"], saved
+
+
+def test_merge_alone_stops_when_config_changes_during_ci_wait():
+    """#543 review: an edit to config.json during the CI wait stops the merge, since CONFIG is the old policy."""
+    with tempfile.TemporaryDirectory(prefix="factory-i323-moved-") as td:
+        tmp = Path(td)
+        mod = load_job(tmp)
+        j = make_approved_job(mod, tmp, "323-moved")
+        merged_called = []
+        mod.cost_usd = lambda job: 0.0
+        mod.always_stop = lambda job: []
+        mod.pr_state = lambda job: "OPEN"
+        mod.held_by_red_base = lambda job: False
+        mod.hand_to_human = lambda job: None
+        mod.file_flake_issue = lambda: None
+        mod.merge_when_allowed = lambda job, sha: merged_called.append(sha)
+        mod.subprocess.run = lambda *a, **kw: SimpleNamespace(returncode=0, stdout="", stderr="")
+        mod.round_record = SimpleNamespace(read_review=mod.round_record.read_review,
+                                           read_gate=lambda p: {"COMMIT": "abc123"})
+        conf = tmp / "home" / "projects" / "test" / "config.json"
+
+        def ci_wait_with_edit(job):  # the operator switches to supervised while CI runs
+            conf.write_text(conf.read_text().replace("{", '{"merge": {"mode": "supervised"},', 1))
+
+        mod.wait_for_ci = ci_wait_with_edit
+        mod.git = lambda job, *a, **kw: SimpleNamespace(returncode=0, stdout="abc123\n" if a[:1] == ("rev-parse",) else "", stderr="")
+        mod.gh = lambda *args, **kwargs: ""
+        mod.gh_json = lambda *args, **kwargs: {"isDraft": False, "baseRefName": "main", "mergeable": "MERGEABLE"}
+
+        mod.merge_alone(j)
+
+        assert not merged_called, f"merge_when_allowed should not be called: {merged_called}"
+        saved = json.loads((mod.JOBS / j["id"] / "job.json").read_text(encoding="utf-8"))
+        assert saved["stage"] == "needs-human", saved
+
+
+def test_approve_to_merging_is_refused_naming_why_without_the_docker_runner_or_the_evidence_gate():
+    """RM-002: job refuses approve -> merging, naming merge_problem's reason, on the local runner or with the gate off."""
+    with tempfile.TemporaryDirectory(prefix="factory-i323-refuse-") as td:
+        tmp = Path(td)
+        mod = load_job(tmp)
+        docker = mod.CENTRAL
+        for central, config, why in [({**docker, "runner": "local"}, mod.CONFIG, 'needs runner "docker"'),
+                                     ({k: v for k, v in docker.items() if k != "runner"}, mod.CONFIG, 'needs runner "docker"'),
+                                     (docker, {**mod.CONFIG, "evidence_gate": False}, "needs the evidence gate on")]:
+            mod.CENTRAL, mod.CONFIG = central, config
+            j = make_approved_job(mod, tmp)
+            try:
+                mod.advance(dict(j), "merging")
+                raise AssertionError(f"approve -> merging was allowed: {central}, {config}")
+            except mod.Refused as e:
+                assert why in str(e) and str(e).endswith(": go to needs-human"), e
+        mod.CENTRAL, mod.CONFIG = docker, {**mod.CONFIG, "evidence_gate": True}
+        assert mod.advance(dict(make_approved_job(mod, tmp)), "merging")["stage"] == "merging"
 
 
 if __name__ == "__main__":

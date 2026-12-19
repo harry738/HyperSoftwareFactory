@@ -2,7 +2,7 @@
 
 > **Archived 25 Nov 2026.** Superseded: the one roadmap is [reference/build-plan.md](../../reference/build-plan.md) (v6.6). This snapshot of v6.4 is kept for history, and its status and priorities are not current.
 
-**Version:** v6.4 (2026-11-24) — adds four engine tasks from Binley's 24 Nov run (E2.5, E2.6, E3.5, E5.5). v6.3 (2026-11-24) adds FullAuto mode: an option the operator selects for a job, a run or a project, under which no job waits for a person, inside a policy the operator writes. v6.2 (2026-11-24) adds the lessons from Binley's second overnight run (23 Nov) to the engine track. v6.1 (2026-11-23) sets the operating model (a central factory, deployed as a container), puts the core engine first on a three-week timebox, and orders the features that follow. It was checked against thirteen comparable systems ([feature comparison](../../reference/feature-comparison.md)). v5 closed Binley as the idea validation.
+**Version:** v6.4 (2026-11-24) — adds four engine tasks from the pilot project's 24 Nov run (E2.5, E2.6, E3.5, E5.5). v6.3 (2026-11-24) adds FullAuto mode: an option the operator selects for a job, a run or a project, under which no job waits for a person, inside a policy the operator writes. v6.2 (2026-11-24) adds the lessons from the pilot project's second overnight run (23 Nov) to the engine track. v6.1 (2026-11-23) sets the operating model (a central factory, deployed as a container), puts the core engine first on a three-week timebox, and orders the features that follow. It was checked against thirteen comparable systems ([feature comparison](../../reference/feature-comparison.md)). v5 closed the pilot project as the idea validation.
 
 This repo is public. Nothing here names a real project, a private repo or a local path; those live in the factory's private home (see below).
 
@@ -45,13 +45,13 @@ One factory that takes signals (issues, bugs, requirements, market changes) to d
 
 All state stays in the factory and GitHub, so a Hermes outage loses nothing.
 
-## What Binley validated
+## What the pilot project validated
 
-Binley Building Society is a fictional demonstrator. The factory ran 11 jobs on it by 22 Nov 2026 (about $2.50 a job in agent cost): ten merged, one rejected at intake. The factory merged one PR itself; a person merged the other nine, eight of them because the approver escalated under the project's always-stop rules. One job went through a CHANGES round, five ran the security reviewer, and none failed the gate. Only the first job has a written report ([pilot report](../../reference/binley/pilot-report-2026-11-21.md)).
+The pilot project is a fictional demonstrator. The factory ran 11 jobs on it by 22 Nov 2026 (about $2.50 a job in agent cost): ten merged, one rejected at intake. The factory merged one PR itself; a person merged the other nine, eight of them because the approver escalated under the project's always-stop rules. One job went through a CHANGES round, five ran the security reviewer, and none failed the gate. Only the first job has a written report, kept with the pilot project ([an example report](../../reference/example-pilot/pilot-report.md) shows its shape).
 
 A second overnight run on 23 Nov put 18 more jobs through for $90.15, at `concurrency` 1. A job took between 15 minutes and 1.5 hours, mostly waiting on agents. Learnings 8 to 13 come from it.
 
-Binley has no production, no users and no deploy. Its numbers show the mechanism works, not that it can be trusted, and its jobs do not count toward any autonomy level.
+The pilot project has no production, no users and no deploy. Its numbers show the mechanism works, not that it can be trusted, and its jobs do not count toward any autonomy level.
 
 | # | Learning | What we do |
 |---|---|---|
@@ -264,7 +264,7 @@ Three items from the 23 Nov run need no work:
 
 - **Hand merges are detected.** `factory run` asks `job queue` at the start of every run and between jobs, and that moves a job whose PR was merged by hand to `merged`.
 - **A machine-readable "label only" line from the approver.** The always-stop rule is now checked by a script, and each event-log row records the rule that fired (E3.1).
-- **Porting Binley's later factory changes back.** Checked on 24 Nov: since the harvest, Binley's factory files changed once, for a rule that belongs to that project.
+- **Porting the pilot project's later factory changes back.** Checked on 24 Nov: since the harvest, the pilot project's factory files changed once, for a rule that belongs to that project.
 
 ---
 

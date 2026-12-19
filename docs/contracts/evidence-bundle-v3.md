@@ -156,6 +156,15 @@ Zero or more, one per policy id seen in the job's usage rows, its events and the
 | `policy_id` | string | yes | `<central>.<project>` config hash prefixes |
 | `revisions` | array | yes | revision numbers in the policy log whose hashes the id names |
 
+## Kind `policy-hash`
+
+Exactly one, last (`RM-012`). Binds the bundle to the policy `job` enforced when it wrote it: `policy_snapshot()`, the effective `protected_paths`, `merge.mode`, `unattended_merge`, `evidence_gate`, central `runner`, `holdouts`, `mutation`, `property_ledger`, central and project `separation`, `sensitive_paths`, `risk_tiers`, the effective `labels.human_merge` (default `human-merge`), `base_branch`, `risk_paths`, `routing`, `sensitive_reviewers`, `surface_reviewers`, the effective `flaky_policy` (default `fail`) and the effective `ci_override_wait_minutes` (default 45). Required CI checks are GitHub's ruleset, not config, and `pr.rules` only starts `job merge`, which keeps its own checks; neither is hashed.
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `sha256` | string | yes | sha256 hex of the policy's canonical JSON (sorted keys, no whitespace, UTF-8): `evidence.policy_hash` |
+| `policy` | object | yes | the policy as hashed, so a refusal can name the keys that changed |
+
 ## What verify checks
 
 - `version` is 2 or 3; `entries` is a non-empty list of objects with exactly one `criteria` entry whose `map` is an object.
@@ -163,3 +172,4 @@ Zero or more, one per policy id seen in the job's usage rows, its events and the
 - For each `gate` entry with `required`: one entry of each named kind, bound to the `commit` entry's commit. Pass or fail of the proof is not checked.
 - Only when given the job folder: the files `holdouts.log_sha256` and `mutation.lines_sha256` name are re-hashed. Every reader in the repo passes the folder: `evidence_stop`, `factory evidence verify`, `factory status` and the dashboard badge. A caller of `evidence.verify` that does not pass it still checks the version, the criteria entry, the chain, the signature and the proofs; only the file re-hash is skipped.
 - `verify` does not check entry fields beyond these; this contract is what the writer writes.
+- `verify` does not read `policy-hash`. `evidence_stop` does: it refuses a bundle with no `policy-hash` entry or more than one, and one whose `sha256` is not the hash of the policy in force when the stop runs (at approve, and again in `job merge` before and after the CI wait). A bundle written before this entry existed has none and is refused, not grandfathered: bundles are per round and rewritten at each approve, so the next round's bundle carries it.
