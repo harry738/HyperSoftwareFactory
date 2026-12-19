@@ -186,7 +186,7 @@ Expect:
 
 Evidence: the usage row, the two event rows, the PR or issue comment, and `docker ps` showing no job container of the job left running.
 
-The stop file is the other kill, and only for a gate's checks: it never stops an agent stage. While `checks.sh` or `setup.sh` runs in the gate, `dc exec control touch factory-home/work/<project>/stop` makes the gate kill it, print `... was cancelled; no verdict` and exit 2. The job stays in `gate`, with no stage-change row and no `checks.md` verdict for that run. Remove the file and run again; the gate runs from the start. This is `RM-004`, proved in docker mode on stand-ins; it is optional for Phase 1 and needs a `checks.sh` slow enough to catch.
+The stop file is the other kill, and only for a gate's checks: it never stops an agent stage. While `checks.sh` or `setup.sh` runs in the gate, `dc exec control touch factory-home/work/<project>/stop` makes the gate kill it, say `the stop file ... appeared, so checks.sh was cancelled` and exit 2 with no verdict. The job stays in `gate`, with no stage-change row and no `checks.md` verdict for that run. Remove the file and run again; the gate runs from the start. This is `RM-004`, proved in docker mode on stand-ins; it is optional for Phase 1 and needs a `checks.sh` slow enough to catch.
 
 ## Scenario: restart recovery
 
