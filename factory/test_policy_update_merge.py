@@ -1,7 +1,7 @@
 """The PR policy's `update` and `merge` actions (RM-007). `update` brings a BEHIND same-repo PR of a trusted author up
-to its base with `gh pr update-branch`, once per head commit, and never touches a job's branch or a fork. `merge` runs
-`job merge <job-id>` for a factory PR whose job is in merging, and only when unattended merge is on (RM-002): that needs
-the docker runner, which merges in run instead, so policy now always writes a refused pr-policy row and runs nothing.
+to its base with `gh pr update-branch`, once per head commit, and never touches a job's branch or a fork. `merge` never runs
+`job merge`: unattended merge needs the docker runner (RM-002), which merges in run, so policy always writes a refused
+pr-policy row naming why and runs nothing.
 
 Run from anywhere: python factory/test_policy_update_merge.py
 Uses stand-ins for gh and for factory/bin/job; needs no git, Docker, network or model.

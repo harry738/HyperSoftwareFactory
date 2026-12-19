@@ -303,7 +303,7 @@ The local dashboard shows a Kanban board per project (a column per stage, cost a
 
 <img src="docs/assets/dashboard-test-drive.png" width="100%" alt="The local dashboard during factory test-drive --demo: a TEST DRIVE banner, a YOUR CALL banner for job 004 that edits CLAUDE.md, counters for 6 jobs, 1 running, 1 needing you and 4 merged, and a Kanban board with job 006 in REVIEW, job 004 in NEEDS HUMAN after three failed gate rounds, and merged jobs with their cost and round badges." />
 
-A real capture of `factory test-drive --demo` on 2026-12-06, with stand-ins for GitHub and Claude, so no model calls and links point at `example.test`. Run that command to see the board yourself. A capture of a real issue-to-PR run is still planned ([capture plan](docs/demo-capture-plan.md)). The [illustrative animation](docs/assets/factory-flow.gif) is conceptual, not a recording.
+A real capture of `factory test-drive --demo` on 2026-12-06, with stand-ins for GitHub and Claude, so no model calls and links point at `example.test`. The capture predates the RM-002 rule that unattended merge needs the docker runner: today the demo runs on the local runner, so its approved jobs wait for a person instead of merging. A capture of a real issue-to-PR run is still planned ([capture plan](docs/demo-capture-plan.md)). The [illustrative animation](docs/assets/factory-flow.gif) is conceptual, not a recording.
 
 ## 13 / Roadmap
 
