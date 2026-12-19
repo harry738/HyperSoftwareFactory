@@ -38,6 +38,9 @@ def review_job(mod, tmp, job_id, issue_labels=(), changed=(), fail_label=False):
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     mod.gh = fake_gh
+    # #544 turned the evidence gate on in the shared load_job; these tests are about the label, and
+    # test_evidence_merge_stop covers the evidence stop, so leave it out of always_stop here.
+    mod.CONFIG = {**mod.CONFIG, "evidence_gate": False}
     mod.git = fake_git
     mod.gh_json = lambda *args, **kwargs: {"labels": [{"name": n} for n in issue_labels]}
     mod.check_reviews_done = lambda job: None
