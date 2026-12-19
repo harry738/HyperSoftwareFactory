@@ -1261,6 +1261,7 @@ def test_the_pr_policy_reports_a_rule_for_every_open_pr():
               {"number": 803, "head": job(1)["branch"], "isDraft": False, "isCrossRepository": True}]
     gh_state(lambda s: s["prs"].extend({"url": "https://example.test/pull/%d" % p["number"], "state": "OPEN", "comments": [], **p}
                                        for p in seeded))
+    gh_state(lambda s: s.update(pr_edits=[]))  # earlier jobs' human-merge PR labels (RM-082) are not this policy's
     lines = ["policy: PR #802 rule 2 (notify): a draft PR no job owns", "policy: PR #803 rule 1 (label): a ready PR no job owns"]
     try:
         out = factory("onboard", (TMP / "origin.git").as_posix(), "--name", "demo").stdout
@@ -1270,7 +1271,8 @@ def test_the_pr_policy_reports_a_rule_for_every_open_pr():
         assert "policy: PR #801 rule 1 (label): a ready PR no job owns" in res.stdout, res.stdout
         assert "policy: PR #801 could not add label needs-triage" in res.stdout, res.stdout
         assert all(line in res.stdout for line in lines), res.stdout
-        assert not gh_state().get("pr_edits") and not any(p.get("labels") for p in gh_state()["prs"]), "no label is added"
+        assert not gh_state().get("pr_edits") and not any("needs-triage" in p.get("labels", []) for p in gh_state()["prs"]), \
+            "no label is added"
         res = policy(FAKE_GH_FAIL="pr list")
         assert res.returncode == 0 and "policy: could not list open PRs:" in res.stdout, res.stdout + res.stderr
         branches = {json.loads(f.read_text())["branch"] for f in JOBS.glob("*/job.json")}
