@@ -169,7 +169,7 @@ def test_a_clear_reading_with_a_far_reset_still_holds_and_a_near_one_waits_for_i
     starts = builder_starts(94)[n_calls:]
     print(f"   cut {near - starts[0]:.1f} s before the reset", flush=True)
     assert len(starts) >= 2 and starts[0] < near, starts  # the cut came before the reset, so the wait is real
-    assert starts[1] >= near - 0.1, (starts, near)  # binley: a little slack for the Windows clock
+    assert starts[1] >= near - 0.1, (starts, near)  # Windows: a little slack for the Windows clock
 
 
 if __name__ == "__main__":

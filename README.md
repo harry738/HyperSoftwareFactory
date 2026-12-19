@@ -336,7 +336,7 @@ The build plan's [roadmap decisions](reference/build-plan.md#roadmap-decisions) 
 | Tighten-only controls | Projects free to relax vs central ceilings | One project must not weaken the factory | Central config sets limits; a looser project is refused |
 | Solo operator first, clean contracts | Multi-tenant SaaS vs own portfolio first | Avoids premature platform weight | Versioned contracts (`RM-100`) keep later adoption open |
 
-**Lessons from the fictional demonstrator pilot** (29 jobs over two runs, November 2026; [pilot report](reference/binley/pilot-report-2026-11-21.md)):
+**Lessons from the fictional demonstrator pilot** (29 jobs over two runs, November 2026; the job report's shape is in the synthetic [example pilot](reference/example-pilot/)):
 
 - Every escalation came from an always-stop rule, not doubt about quality, so those rules moved into scripts (`RM-039`).
 - Acceptance criteria were narrowed or skipped in 3 of 11 jobs. That led to the spec contract and the narrowing rule (`RM-010`, `RM-079`).
@@ -344,7 +344,7 @@ The build plan's [roadmap decisions](reference/build-plan.md#roadmap-decisions) 
 - Reviewers sometimes replied without writing their review file (4 of 18 jobs). The engine now reads only the file and retries once (`RM-048`).
 - In docker mode, intake once saw an empty workspace and held a job. The clone is now made when the job is created.
 
-The full list is in [what the pilot validated](reference/build-plan.md#what-binley-validated). Demonstrator jobs do not count toward autonomy.
+The full list is in [what the pilot validated](reference/build-plan.md#what-the-pilot-project-validated). Demonstrator jobs do not count toward autonomy.
 
 ## 15 / Contributing
 

@@ -167,7 +167,7 @@ Slice 10 of the design, now done: the factory's own repo runs from `control`, an
 1. Stop the Windows loop with its own stop file and let its current run finish. Never run it and a loop in `control` for the same project at once: they use different homes, so the run lock cannot see across them.
 2. Onboard the factory's own repo in `control` with `runner: docker` (steps 1 to 6 above) and run real issues on it from there.
 3. Record in the slice 10 PR, or a comment on its issue, which jobs completed from containers and that `verify.py job` passed before each one's first stage.
-4. Only then, in a separate PR: retire the Windows loop's patches. For the factory this is done: the `# binley:` tags are gone, the fixes that apply everywhere are plain code, the Windows code the tests and local mode still need is marked `# Windows:`, and `factory/test_factory.py` became `factory/test_engine_fixes.py`, which runs on every system.
+4. Only then, in a separate PR: retire the Windows loop's patches. For the factory this is done: the old Windows-patch tags are gone, the fixes that apply everywhere are plain code, the Windows code the tests and local mode still need is marked `# Windows:`, and `factory/test_factory.py` became `factory/test_engine_fixes.py`, which runs on every system.
 
 ## Checked on Docker Desktop for Windows
 
