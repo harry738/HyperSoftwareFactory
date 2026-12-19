@@ -114,7 +114,7 @@ Diagrams show what the code does today. Anything off by default is labelled opt-
 
 ![Trust boundaries with runner docker. The trusted control, launcher and factory home sit at the top; control holds the GitHub token and the model login it is given. Untrusted agent and script/git containers sit in the middle with a placeholder token only, and job commits return to control only as a checked git bundle. Four egress proxies sit below: egress (control's proxy) leads to GitHub, egress-jobs only to project registries, egress-model injects the real model token, and the opt-in codex/gemini proxies hold their own lab tokens.](docs/assets/diagrams/trust-boundaries.svg)
 
-GitHub tokens stay in `control`. The real model token is held by `egress-model`, and by `control` for local mode; job containers never get it. Project rules and checks are not mounted into job containers. Job commits come back as a git bundle the engine checks before it takes them.
+GitHub tokens stay in `control`. The real model credential, which the operator supplies, is held by `egress-model` (an operator-run proxy), and by `control` for local mode; job containers never get it. Project rules and checks are not mounted into job containers. Job commits come back as a git bundle the engine checks before it takes them.
 
 ### Quality-gate pipeline
 
@@ -169,7 +169,7 @@ Each gate below names where it lives. "Project-defined" means HSF runs it but th
 | Spec contract | `factory/bin/acceptance.py` | Build starts | Narrowed criteria stop the job for a person |
 | Required CI | GitHub checks read by the engine; merge pinned to the gate's head commit | Merge allowed by policy | CI round once per pushed commit; red base branch or a check failing on three or more PRs stops the line |
 | Merge protection | `unattended_merge` must be `true`; `.claude/hooks/no-hand-merge.py` blocks hand merges | Engine merges with `--match-head-commit` | Person merges |
-| Budgets and limits | Stage, job and daily USD budgets; turn, time, command and stall limits; subscription quota thresholds | Stage continues | Stage stopped; job held or sent to a person. A builder at its time limit with a READY `build.md` and its commits goes to the gate; a retried stage that stops again with nothing changed says so in `decision.md` |
+| Budgets and limits | Stage, job and daily USD budgets; turn, time, command and stall limits; model usage-window quota thresholds | Stage continues | Stage stopped; job held or sent to a person. A builder at its time limit with a READY `build.md` and its commits goes to the gate; a retried stage that stops again with nothing changed says so in `decision.md` |
 
 **This repository's own CI** ([tests.yml](.github/workflows/tests.yml)) runs `bash scripts/test.sh` on Ubuntu and Windows for every PR and every push to `main`, split into an engine leg and an others leg. A docs-only PR skips the suite, and the classifier fails closed: anything it cannot classify runs the suite. Pull requests are also reviewed by CodeRabbit and Codex against the rules in [AGENTS.md](AGENTS.md#code-review-rules).
 
@@ -190,7 +190,7 @@ HSF is a supervised pilot, not a certified security boundary. [SECURITY.md](SECU
 | Audit logging | Append-only events, usage and policy revisions with build identity; evidence bundle per job |
 | Controls governance | Central config sets ceilings; projects can only tighten |
 
-**Residual risks, stated plainly:** compromised code in an agent stage can still spend subscription quota through `egress-model` until the stage times out. An allowed package registry could carry data out. Some UI and UX reviewer tools can write outside the worktree in local mode.
+**Residual risks, stated plainly:** compromised code in an agent stage can still spend model quota through `egress-model` until the stage times out. An allowed package registry could carry data out. Some UI and UX reviewer tools can write outside the worktree in local mode.
 
 **Threat modelling:** no formal threat model is published yet. The controls above address risks named in the [OWASP Top 10 for LLM Applications](https://genai.owasp.org/llm-top-10/): excessive agency (per-stage grants, no tokens in stages), supply chain (egress allowlist, trusted cache) and prompt injection (read-only reviewers; a tool-less summariser for external content is planned, `RM-022`). Mapping to NIST CSF 2.0 and MITRE ATT&CK is not done. No certification or compliance is claimed.
 
@@ -213,7 +213,7 @@ HSF is a supervised pilot, not a certified security boundary. [SECURITY.md](SECU
 | Stop the line | Partial | Cross-PR failures and red base branch | `RM-008` |
 | Container isolation | Partial | Slices 1–10 done; job containers still share one network | `factory/test_launcher_docker.py`, `deploy/verify.py` (`RM-005`) |
 | Zero-credential model proxy | Implemented | Real token never enters job containers | `deploy/proxy.py`, `scripts/test_egress_proxy.py` (`RM-087`) |
-| Budgets and quota gate | Implemented | Stage, job, daily and subscription limits | `RM-033`, `RM-050`, `RM-101` |
+| Budgets and quota gate | Implemented | Stage, job, daily and model usage-window limits | `RM-033`, `RM-050`, `RM-101` |
 | Policy revisions and rollback | Implemented | Append-only config history | `factory/test_policy_revisions.py` (`RM-102`) |
 | Hash-bound approvals | Implemented | An approval binds the exact change shown | `RM-103` |
 | Evidence bundle | Partial | Hash-chained, HMAC-signed first slice | `factory/test_evidence.py` (`RM-091`) |
@@ -236,7 +236,7 @@ HSF is a supervised pilot, not a certified security boundary. [SECURITY.md](SECU
 
 ## 11 / Getting started
 
-**Prerequisites:** Python 3, Git 2.28 or newer, bash (Git Bash on Windows), `lsof` on Linux. For real runs: an authenticated GitHub CLI, signed-in Claude Code (`claude auth status`) and a project with meaningful tests and required CI. Model execution uses your Claude subscription. Docker Desktop for container mode.
+**Prerequisites:** Python 3, Git 2.28 or newer, bash (Git Bash on Windows), `lsof` on Linux. For real runs: an authenticated GitHub CLI, signed-in Claude Code (`claude auth status`) and a project with meaningful tests and required CI. The factory runs Claude Code headless with a model credential you supply; you are responsible for complying with your model provider's terms for that use. Docker Desktop for container mode.
 
 **Try it without signing in to anything:**
 
