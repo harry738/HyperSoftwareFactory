@@ -1,0 +1,43 @@
+{
+  "concurrency": 1,
+  "max_rounds": 3,
+  "base_branch": "main",
+  "merge_method": "merge",
+  "labels": {
+    "queue": "factory",
+    "needs_info": "factory:needs-info",
+    "needs_human": "factory:needs-human",
+    "ready": "ready-for-agent",
+    "human_merge": "human-merge"
+  },
+  "routing": {
+    "low": {"code": "haiku"},
+    "medium": {"code": "sonnet"},
+    "high": {"code": "sonnet"}
+  },
+  "surface_reviewers": {
+    "ui": {"ux": "sonnet", "ui": "haiku"},
+    "security": {"security": "opus"}
+  },
+  "protected_paths": [
+    "e2e/walkthrough.e2e.ts",
+    "CLAUDE.md",
+    "docs/project-brief.md",
+    "GLOSSARY.md",
+    ".github/workflows/*",
+    ".claude/*"
+  ],
+  "sensitive_paths": [
+    "src/lib/bookings.ts",
+    "src/lib/payments.ts",
+    "src/lib/auth.ts",
+    "src/lib/audit.ts",
+    "src/app/actions.ts",
+    "package.json",
+    "package-lock.json",
+    ".env*"
+  ],
+  "sensitive_reviewers": {"code": "sonnet", "security": "opus"},
+  "ports": {"base": 5100, "step": 10},
+  "dev_server": ["node", "node_modules/next/dist/bin/next", "dev", "-p", "{port}"]
+}

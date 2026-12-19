@@ -25,7 +25,7 @@ Convert labelled GitHub issues into scoped changes, independently reviewed pull 
 </div>
 
 > [!IMPORTANT]
-> **Working pilot, not a production-autonomy claim.** The central runner has passed end-to-end tests using GitHub and model stand-ins, but its first run on a real project remains open. Binley is a fictional demonstrator. Container isolation, Dev council, deploy/rollback and external signal intake are planned. [Current implementation status](../../reference/build-plan.md).
+> **Working pilot, not a production-autonomy claim.** The central runner has passed end-to-end tests using GitHub and model stand-ins, but its first run on a real project remains open. The pilot project is a fictional demonstrator. Container isolation, Dev council, deploy/rollback and external signal intake are planned. [Current implementation status](../../reference/build-plan.md).
 
 ## Overview
 
@@ -135,7 +135,7 @@ python -m http.server --bind 127.0.0.1 8000
 
 ## Roadmap
 
-The objective is one factory that takes signals to deployed, verified, monitored software across the operator's own projects, with the operator setting policy. Binley tested whether the idea works; it does, and it is closed.
+The objective is one factory that takes signals to deployed, verified, monitored software across the operator's own projects, with the operator setting policy. The pilot project tested whether the idea works; it does, and it is closed.
 
 The [build plan](../../reference/build-plan.md) sets how it gets there: a central factory, deployed as a container on local Docker Desktop, with Claude Code as the development engine and a script, not a model, in charge of the loop. The core engine is built first on a three-week timebox; features follow one at a time. What the factory may do without the operator is earned separately, on measured jobs on a real project.
 
@@ -176,7 +176,7 @@ Steering a run mid-flight, other models for the builder or reviewers, a merge qu
 | [`factory/`](../../factory/) | The working factory: `bin/job` (state machine), `bin/gate`, `bin/route`, `bin/frontier`, `checks.sh`, `config.json`, `settings.example.json`, live `dashboard.html` |
 | [`.claude/agents/`](../../.claude/agents/), [`.claude/hooks/`](../../.claude/hooks/) | Factory agents: intake, spec-writer, builder, code/security/UI/UX reviewers, approver; a hook that blocks hand merges |
 | [`.claude/skills/`](../../.claude/skills/) | `factory` skill (`/factory run`) plus vetted, pinned skills (to-spec, to-tickets, tdd, deslop, ...) |
-| [`reference/binley/`](../../reference/binley/) | The idea validation, now closed: pilot report, bootstrap prompt, how to run it on Windows |
+| [`reference/example-pilot/`](../../reference/example-pilot/) | A synthetic example of a project's factory files: config, checks and a job report (invented data) |
 | [`reference/`](../../reference/) | Build plan, [feature comparison](../../reference/feature-comparison.md) against other systems, [competitor list](../../reference/competitors.md), the vision architecture, planned integrations |
 | [`config/`](../../config/), [`scripts/`](../../scripts/) | Project registry (`projects.yaml`, local and gitignored; `projects.example.yaml` shows its shape) and its onboarding script |
 
@@ -284,7 +284,7 @@ flowchart LR
 | **L3** | Merge for the LOW tier, defined by path | The Dev council agreeing with you over twenty jobs, then twenty LOW-tier merges with no escape |
 | **L4** | Signal to deploy for the LOW tier; you set policy | L3 sustained for four weeks |
 
-Levels are per project and earned on a real one, so none is earned yet: Binley showed the mechanism works, including one unattended merge, but no real project has run a job. Always-stop rules by label and path outrank every level. Levels are the default, supervised mode; FullAuto mode is the operator's switch to skip the wait. The [build plan](../../reference/build-plan.md) has the full criteria.
+Levels are per project and earned on a real one, so none is earned yet: the pilot project showed the mechanism works, including one unattended merge, but no real project has run a job. Always-stop rules by label and path outrank every level. Levels are the default, supervised mode; FullAuto mode is the operator's switch to skip the wait. The [build plan](../../reference/build-plan.md) has the full criteria.
 
 ## Planned Integrations
 

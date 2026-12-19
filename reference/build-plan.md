@@ -621,9 +621,9 @@ Baseline code review reference: [aa8fe5e](https://github.com/harry738/HyperSoftw
 
 ---
 
-## What Binley validated
+## What the pilot project validated
 
-Binley Building Society is a fictional demonstrator with no production deployment or users. Two early runs (11 jobs by 22 Nov 2026 at ~$2.50/job, 10 merged, 1 rejected at intake; 18 jobs overnight on 23 Nov for $90.15 at concurrency 1, 15–90 min/job) proved the orchestration mechanism worked, not that it is production-trusted. Binley jobs do not count toward L1–L4 autonomy. Pilot report: [pilot-report-2026-11-21.md](binley/pilot-report-2026-11-21.md).
+The pilot project is a fictional demonstrator with no production deployment or users. Two early runs (11 jobs by 22 Nov 2026 at ~$2.50/job, 10 merged, 1 rejected at intake; 18 jobs overnight on 23 Nov for $90.15 at concurrency 1, 15–90 min/job) proved the orchestration mechanism worked, not that it is production-trusted. The pilot project's jobs do not count toward L1–L4 autonomy. Its pilot report is kept with the pilot project; [example-pilot/](example-pilot/) shows a project's factory files and a job report with invented data.
 
 | # | Learning | Action in engine / roadmap |
 |---|---|---|
@@ -691,8 +691,8 @@ Binley Building Society is a fictional demonstrator with no production deploymen
 - **v6.7 (2026-11-28)** — added `RM-015` (R3.2) project run profiles.
 - **v6.6 (2026-11-25)** — consolidated v6.5 release sequence, deployable roadmap, agent roster, feature list, provider spec and Gemini plans; archived proposal docs under `docs/archive/roadmap-proposals-2026-11-25/`.
 - **v6.5 (2026-11-25)** — six evidence-gated releases prioritising assurance, isolation, scale and delivery engineering.
-- **v6.4 (2026-11-24)** — added four engine tasks from Binley's 24 Nov run (`RM-037`, `RM-038`, `RM-043`, `RM-053`).
+- **v6.4 (2026-11-24)** — added four engine tasks from the pilot project's 24 Nov run (`RM-037`, `RM-038`, `RM-043`, `RM-053`).
 - **v6.3 (2026-11-24)** — added FullAuto mode (`RM-058`–`RM-065`).
-- **v6.2 (2026-11-24)** — added lessons from Binley's overnight run (23 Nov).
+- **v6.2 (2026-11-24)** — added lessons from the pilot project's overnight run (23 Nov).
 - **v6.1 (2026-11-23)** — set central container operating model checked against 13 comparable systems ([feature comparison](feature-comparison.md)).
-- **v5** — closed Binley as initial mechanism validation.
+- **v5** — closed the pilot project as initial mechanism validation.

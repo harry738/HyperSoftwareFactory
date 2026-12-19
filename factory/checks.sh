@@ -12,7 +12,7 @@
 #
 # Replace the block below with this project's checks. A worked example for a
 # Next.js app (lint, typecheck, unit tests, build, Playwright walkthrough) is in
-# reference/binley/checks.sh.
+# reference/example-pilot/checks.sh.
 set -euo pipefail
 
 # A port per job, for anything that starts a server: 5103 + 10n in job n's
