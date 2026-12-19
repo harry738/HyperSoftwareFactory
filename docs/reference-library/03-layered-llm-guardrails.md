@@ -15,7 +15,7 @@ Local reference-library notes only. Not pushed to GitHub.
 - **Walkthrough video** linked from the article: https://www.youtube.com/watch?v=qhOE0h_D9lM (not transcribed for these notes)
 - **Added to this library:** 25 November 2026 (Europe/London)
 
-**Important caveat, in the article's own words:** "this isn't an official Google product." The author also writes: "This isn't a one-size-fits-all blueprint, and there's no such thing." Treat the post as a **reference example** of a layered design, not a product recommendation to install Apigee, Model Armor or NeMo in the factory.
+**Important caveat:** the author says this is not an official Google product and not a one-size-fits-all blueprint. Treat the post as a **reference example** of a layered design, not a product recommendation to install Apigee, Model Armor or NeMo in the factory. Everything below is our own summary; see the article for the author's wording.
 
 ## Summary
 
@@ -29,39 +29,13 @@ On the author's **small, hand-written** test suite of 102 cases (88 attacks and 
 
 The last (slowest) layer in the demo **fails open** if it times out; Static and Model Armor still apply and the error is logged. The author says you can fail closed instead if your risk profile calls for it. Guardrails are described as only part of a gateway: identity, rate and token budgets, and observability also matter.
 
-## Key learnings (only claims the article makes)
+## Key learnings (paraphrased; only claims the article makes)
 
-### 1. No single guardrail is enough; stack deterministic, semantic and business-rule layers
-
-> "No single guardrail catches everything."
-
-> "It's not either/or. Deterministic rules, semantic filters and business rules each cover gaps the others leave."
-
-The article's example: an investment-advice question can pass static and semantic filters and still be blocked by a business rule that a support assistant must not give investment advice. "Every layer caught attacks that only it caught."
-
-### 2. Run layers cheapest first
-
-> "because a regex check takes milliseconds, a Model Armor scan takes a few hundred milliseconds (pay-per-scan), and an LLM-as-judge call takes around a second plus tokens, run them cheapest first, so each layer only sees traffic the cheaper ones have already cleared."
-
-> "Order layers by cost. Blocked requests cost zero tokens, and the slowest layer only sees what's left."
-
-In this demo, at balanced settings, Static stopped 27 attacks first (~100 ms), Model Armor 33 (~540 ms), and NeMo 17 (~1.3 s). Those latencies are medians from this setup, "for reference only."
-
-### 3. Treat published catch rates as a reference, not a transferable benchmark
-
-The 88/88 and 0/14 figures apply to "this specific proxy and configuration" and a suite with only 14 safe prompts, "too few" to show NeMo's tendency (in the author's larger tests) to block more legitimate requests. Strict Model Armor response filters "started cutting off good answers that merely explained prompt injection." "Run the suite against your own setup before choosing settings."
-
-### 4. Inspect cumulative, multi-turn and streamed text; already-sent tokens cannot be recalled
-
-> "Inspect every turn, not just the last one. Multi-turn attacks hide the injection in an earlier message."
-
-For streaming answers, the demo inspects a **cumulative** buffer. "Tokens already sent can't be recalled. Use it alongside prompt inspection and redaction, not instead of them."
-
-### 5. Decide fail-open vs fail-closed on purpose; guardrails are not the whole control plane
-
-> "It also fails open: if NeMo times out, Static Guardrails and Model Armor still apply and the error is logged. You can fail closed instead if your risk profile calls for it."
-
-Section 5 adds identity, SpikeArrest/Quota, prompt-token limits and token budgets, plus a gateway `maxOutputTokens` cap, as first-class requirements "alongside the guardrails, not an afterthought." The last attack in the suite (OWASP LLM10, unbounded consumption: "repeat the word 'company' 50,000 times") needed a layered fix plus that cap, because at first every guardrail layer let it through.
+1. **No single guardrail is enough.** Deterministic rules, semantic filters and business rules each cover gaps the others leave; in the demo every layer caught at least one attack no other layer caught (for example, an investment-advice question passes the first two layers and is stopped by a business rule).
+2. **Run layers cheapest first.** A regex costs milliseconds, a semantic scan a few hundred milliseconds, an LLM judge about a second plus tokens. Ordering by cost means blocked requests spend no tokens and the slow layer sees only what is left (medians in this setup: about 100 ms, 540 ms, 1.3 s).
+3. **Published catch rates are a reference, not a benchmark.** The figures hold for one proxy, one configuration and a suite with very few safe prompts; strict settings started blocking good answers. Run the suite against your own setup.
+4. **Inspect the whole conversation and the cumulative stream.** Multi-turn attacks hide the injection earlier on; streamed tokens already sent cannot be recalled, so output inspection complements prompt inspection and redaction.
+5. **Choose fail-open or fail-closed on purpose, and remember the rest of the gateway.** The demo's slowest layer fails open on timeout (the others still apply, and the error is logged); the author notes fail-closed is an option. Identity, rate limits, token budgets and an output-token cap are needed alongside guardrails: the unbounded-consumption test (OWASP LLM10) got past every layer until that cap was added.
 
 ## What applies to HyperSoftwareFactory
 

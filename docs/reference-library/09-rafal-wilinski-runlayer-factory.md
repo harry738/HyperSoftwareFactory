@@ -10,7 +10,7 @@ Local reference-library notes only. Not in pull request #47. Not pushed from thi
 - **Full text:** in the post's `note_tweet` (the 280-character preview is truncated mid-sentence).
 - **Video:** about 41 seconds. **Not watched.** Notes below use the long post text, public replies, and the linked Agentation site.
 - **Linked product:** https://www.agentation.com/ — "Visual feedback for agents." Pins on UI elements become structured context (selectors, source paths, notes). Free for internal use; commercial licence if redistributed in a product you sell.
-- **Public replies read (not engaged with):** 18 replies in the conversation, including the author's own reply. The author wrote: "some paths have strict codeowners, nothing gets merged without their signoff. review agent is also tuned to know which paths are critical/hot/risky + which features are beta or GA or prototype." Other replies asked about rollback ownership, automerge drift, and enablement lag; those are questions, not facts.
+- **Public replies read (not engaged with):** 18 replies in the conversation, including the author's own reply. In his reply the author said some paths have strict codeowners whose sign-off is required before merge, and that the review agent knows which paths are critical or risky and which features are beta, GA or prototype. Other replies asked about rollback ownership, automerge drift, and enablement lag; those are questions, not facts.
 - **Added:** 25 November 2026. Nothing was posted or replied to on X.
 
 **Review date:** 25 November 2026 (Europe/London)

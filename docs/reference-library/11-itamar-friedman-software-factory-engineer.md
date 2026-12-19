@@ -21,7 +21,7 @@ Local reference-library notes only. Not in pull request #47. Not pushed from thi
 
 ## Summary
 
-Friedman describes a **Software Factory Engineer** at "L4 Autonomous Software Factory": the factory can independently execute, verify and deliver **defined classes of changes within boundaries**, and must escalate when stakes or uncertainty exceed delegated authority. The primary artefact is **the factory itself** — designed, tested, observed and maintained.
+Friedman describes a **Software Factory Engineer** at "L4 Autonomous Software Factory": a factory that delivers whole **classes of change on its own, inside set limits**, and hands back to people when the risk or uncertainty goes past what it was trusted with. The primary artefact is **the factory itself** — designed, tested, observed and maintained.
 
 Six areas of ownership:
 

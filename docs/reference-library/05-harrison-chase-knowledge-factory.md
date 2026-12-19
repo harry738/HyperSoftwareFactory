@@ -32,13 +32,11 @@ Three factory pieces: (1) agents **flag** missing or wrong knowledge; (2) a sepa
 
 The goal is not to document everything first. Start with one recurring workflow; doing the work reveals gaps; closing them improves the next run. Figures about LangChain's own GTM / LangSmith Engine use are the author's account of their internal systems, not a product we must adopt.
 
-## Key learnings (quotes from the X Article)
+## Key learnings (paraphrased from the X Article)
 
-> "In order to make AI work for your company, the missing bit is not better models, it’s not just more context - it’s better knowledge."
-
-> "Asking agents - who are mainly trying to accomplish their own goals - to properly update and maintain this knowledge will cause it to become unruly and full of contradictions. Rather - you will want a curator agent that runs in the background, on some cadence, to update this knowledge."
-
-> "The goal isn’t to document everything before agents can start working. It’s to build a system where doing the work reveals what knowledge is missing, and resolving those gaps makes future work better. Start with one recurring workflow."
+- The missing piece for AI at work is better knowledge, not better models or simply more context.
+- Agents busy with their own tasks make poor maintainers of shared knowledge; it drifts into contradictions. A background curator on a cadence should own updates.
+- Do not try to document everything first. Pick one recurring workflow, let the work expose missing knowledge, and fold the fixes back in.
 
 ## What applies to HyperSoftwareFactory (review bar)
 

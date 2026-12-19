@@ -22,17 +22,17 @@ Local reference-library notes only. Not in pull request #47. Not pushed from thi
 
 ## Summary (from the public portion only)
 
-Orosz reports that Codex (and ChatGPT Work) became the backbone of work at OpenAI from about January 2026, including among non-engineers, without a top-down mandate. He warns that OpenAI's **internal** Codex is more advanced than the external product.
+Orosz reports that Codex (and related internal tools) became the backbone of work at OpenAI from about January 2026, including among non-engineers, without a top-down mandate. He warns that OpenAI's **internal** Codex is more advanced than the external product.
 
 Section 2, "Death of the IDE & pull requests," is about IDE usage falling and **PR and CI load growing very fast** (an interviewed VP describes roughly a 10x load increase on some systems in about six months). PRs and reviews "need to be rethought." That is a report of strain and a call to reimagine review, not a recommendation that HyperSoftwareFactory drop pull requests.
 
 Section 3 describes OpenAI's "software factory" as agentic feedback loops. Code changes are classified by risk. Some areas may opt in to an agent that auto-approves low-risk PRs — reported as OpenAI practice, **not** recommended here. After a **human** approves a change for production, a deploy agent "handholds" rollout and may build per-change dashboards. **Perf Factory** sifts alerts, de-duplicates, root-causes, and **proposes** fixes. **Sevbot** collects incident context and possible mitigations "**but never executes any**" until an engineer tells it to apply a specific mitigation. Autonomous out-of-hours mitigation is a goal, not the current state.
 
-## Key learnings (quotes from the fetched text)
+## Key learnings (short quotes from the fetched text)
 
 > "Determines possible mitigations (but never executes any)"
 
-> "After a human approves a change to go to production, it is assigned its own agent"
+> Once a human approves a change for production, it gets "its own agent" (paraphrase plus short quote)
 
 > "The number of pull requests (PRs) per engineer is growing like a hockey stick"
 

@@ -7,7 +7,7 @@ Local reference-library notes only. Not in pull request #47. Not pushed from thi
 - **Author:** Codez ([@0xCodez](https://x.com/0xCodez))
 - **Posted:** 15 November 2026, 22:08 UTC (22:08 UK time, Europe/London)
 - **X post:** https://x.com/0xCodez/status/2122089481373421966
-- **Visible post text (truncated at 280 characters; no `note_tweet` was returned on re-fetch):** quotes Lauren Tan, described by the poster as a SpaceXAI engineer: "I've gotten to a point where i essentially have my agents merge their own pull requests." The rest of the visible caption is a chaptered promo for a recorded masterclass ("...10% → 3:36 - giving bots real jobs: own logins, budget 30%").
+- **Visible post text (truncated at 280 characters; no `note_tweet` was returned on re-fetch):** quotes Lauren Tan, described by the poster as a SpaceXAI engineer, saying her agents now essentially merge their own pull requests. The rest of the visible caption is a chaptered promo for a recorded masterclass ("...10% → 3:36 - giving bots real jobs: own logins, budget 30%").
 - **Attached video:** about 54 minutes 56 seconds (~3,296 seconds). **Not watched.** This note does **not** invent talk content. Claims below come only from the visible post text and from Codez's earlier X Article, which the post points back to.
 - **Earlier X Article (18 August 2026, full text previously retrieved):** "Grok Bot Agents: how to automate your life in 10 Steps" — https://x.com/i/article/1957461361905770552
 - **Added:** 25 November 2026. Nothing was posted or replied to on X.

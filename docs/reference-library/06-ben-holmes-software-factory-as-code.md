@@ -29,13 +29,11 @@ He encodes the pipeline as a **YAML blueprint** with named stages, structured in
 
 The article is also a Warp Factories / Learn-course pitch. Treat Warp-specific YAML and "under a dollar per issue" as author examples, not factory requirements. Course screenshots are labelled as course examples.
 
-## Key learnings (quotes from the article)
+## Key learnings (paraphrased from the article)
 
-> "many teams end up with a black box they don’t trust, or a “slop cannon” producing PRs no one reads."
-
-> "This is how you end up with a slop cannon: agents pumping out changes without human judgment. We need a way to “gate” our implementation agent before it runs wild."
-
-> "As long as you cover a) structured workflows, b) human judgement, and c) verification, you’ll have all the tools you need."
+- A plain backlog-to-PR loop tends to become an untrusted black box, or a "slop cannon" whose PRs nobody reads.
+- The implementation agent needs a gate before it runs, so human judgement shapes the change rather than the agent improvising it.
+- Three things are enough to build on: structured workflows, human judgement, and verification.
 
 ## What applies (review bar)
 
