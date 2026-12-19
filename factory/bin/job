@@ -58,6 +58,7 @@ import fnmatch
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shlex
@@ -664,6 +665,25 @@ def require(cond, msg):
 def escalate(job, why):
     """Write decision.md for an escalation the approver didn't make."""
     (job_dir(job["id"]) / "decision.md").write_text(f"ESCALATE\n\n## Why\n{why}\n")
+
+
+def gate_timeout(h):
+    """The TIMEOUT header of a failed checks.md as {"limit_minutes", "seconds"} when the gate's time limit was its only
+    failure, else None: anything not exactly that (not JSON, not an object, a field missing, not a finite number of zero
+    or more, a bool) fails closed into an ordinary failed gate."""
+    if h.get("GATE") != "FAIL":
+        return None
+    try:
+        value = json.loads(h.get("TIMEOUT") or "null")
+    except ValueError:
+        return None
+    if not isinstance(value, dict):
+        return None
+    for key in ("limit_minutes", "seconds"):
+        n = value.get(key)
+        if isinstance(n, bool) or not isinstance(n, (int, float)) or not math.isfinite(n) or n < 0:
+            return None
+    return value
 
 
 def hand_to_human(job):
@@ -1325,14 +1345,25 @@ def advance(job, stage, disposition=None):
             route_reviewers(job)
         else:
             require(h.get("GATE") == "FAIL", "the gate passed")
+            timeout = gate_timeout(h)
             last = job["round"] >= job["round_limit"]
-            require(last == (stage == "needs-human"),
-                    f"round {job['round']} of {job['round_limit']}: go to {'needs-human' if last else 'build'}")
-            if last:
-                escalate(job, f"The gate failed in round {job['round']}, the last allowed round. "
-                              f"See round-{job['round']}/checks.md.")
+            if timeout:  # a build round cannot make a slow suite finish: a person decides, and no round is used
+                require(stage == "needs-human", "the gate timed out: go to needs-human")
+                escalate(job, f"The gate timed out in round {job['round']}: checks.sh ran past the "
+                              f"{timeout['limit_minutes']:g} minute limit (stage_timeout_minutes) and was stopped after "
+                              f"{int(timeout['seconds'])}s, with no other failure. See round-{job['round']}/checks.md. "
+                              f"No build round was started. Run `job retry {job['id']}` to run the gate again, raise "
+                              "stage_timeout_minutes in config.json first if the suite needs longer, or merge the PR "
+                              "once its required CI is green.")
+                job["stopped_in"] = "gate"  # so `job retry` puts it back in the gate, at the same round
             else:
-                next_round(job)
+                require(last == (stage == "needs-human"),
+                        f"round {job['round']} of {job['round_limit']}: go to {'needs-human' if last else 'build'}")
+                if last:
+                    escalate(job, f"The gate failed in round {job['round']}, the last allowed round. "
+                                  f"See round-{job['round']}/checks.md.")
+                else:
+                    next_round(job)
 
     elif old == "review":
         check_reviews_done(job)

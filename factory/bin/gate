@@ -73,7 +73,12 @@ only its exit code. A failing or missing holdouts.sh fails the gate. No builder 
 Each checks.sh, setup.sh and holdouts.sh run is cancelled when the project's stop file (work/<project>/stop) appears or when it
 runs past `stage_timeout_minutes`: its whole process tree is killed and the checks lock released. A stop ends the
 gate with exit 2 and no verdict, so the job stays in its stage (gate, or merging for `job merge`'s gate) for the
-next run. A run past the time limit is a failed check (exit 124 in checks.md), not run a second time.
+next run. A run past the time limit is a failed check (exit 124 in checks.md), not run a second time. When the
+gate stopped the first checks.sh run at the limit, no protected path changed and setup.sh did not fail, the timeout is
+the only failure: checks.md (not merge-checks.md) gets a header line
+`TIMEOUT: {"limit_minutes": <stage_timeout_minutes>, "seconds": <the run's duration>}`, and `job advance` then stops
+the job for a person, stopped in gate, instead of starting a build round. A checks.sh that exits 124 by itself gets
+no TIMEOUT line.
 
 With config.json `mutation` ({"command": [argv], "min_score": n}, RM-090; off when missing), the gate runs that
 command in the job's working copy once checks.sh has passed, under the same checks lock, takes the score from its
@@ -144,6 +149,11 @@ TIMED_OUT = 124
 
 class Stopped(Exception):
     """The stop file appeared while a check ran: it was cancelled."""
+
+
+class Late(int):
+    """TIMED_OUT as finish() returns it when the gate itself stopped a run at the time limit, so a script that
+    exits 124 by itself is told apart."""
 
 
 def die(msg):
@@ -221,7 +231,7 @@ def finish(p, name):
             if stopped:
                 raise Stopped(f"the stop file {STOP} appeared, so {name} was cancelled")
             late = f"\ngate: {name} ran past {TIMEOUT // 60} minutes and was stopped\n"
-            return TIMED_OUT, (out or "") + (err or "") + late
+            return Late(TIMED_OUT), (out or "") + (err or "") + late
 
 
 def run_mutation(worktree, env, command, commit):
@@ -870,9 +880,13 @@ def gate(job_id, merge):
             summary.append(f"Test services: {names}, started fresh for each container on a network private to it, "
                            "and removed with it")
     again = f", then exit {retry[0]} in {retry[2]}s on the second attempt" if retry else ""
+    # the gate's own stop at the time limit is the only failure: job advance stops the job instead of a build round
+    timeout = (not merge and isinstance(code, Late) and not protected and not setup_failed
+               and {"limit_minutes": CONFIG.get("stage_timeout_minutes", 60), "seconds": seconds})
     (round_dir / f"{name}.md").write_text(
         f"GATE: {verdict}\n" + ("FLAKY: yes\n" if flaky else "") + f"COMMIT: {commit}\n"
-        f"CHECKS_SHA256: {checks_sha256}\n" + (f"{holdouts_line}\n" if holdouts_line else "")
+        f"CHECKS_SHA256: {checks_sha256}\n" + (f"TIMEOUT: {json.dumps(timeout)}\n" if timeout else "")
+        + (f"{holdouts_line}\n" if holdouts_line else "")
         + (f"LOCAL_FAIL_OVERRIDDEN_BY_CI: {json.dumps(overridden)}\n" if overridden and verdict == "PASS" else "")
         + (f"{properties}\n" if properties else "")
         + (f"{mutation_line}\n{lines_line}\n" if mutation_line else "") + "\n"
