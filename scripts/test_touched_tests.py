@@ -25,8 +25,8 @@ def test_a_test_file_covers_its_own_path_and_files_named_as_a_word():
     assert covering(["factory/bin/run", "factory/test_run.py"], tests) == []  # CI runs the engine suite
     assert covering(["scripts/test_touched_tests.py", "README.md"], tests) == ["scripts/test_touched_tests.py"]
     assert covering(["scripts/factory-onboard.py"], tests) == ["scripts/test_factory_onboard.py"]  # a hyphen is a _
-    harness = ["factory/test_bench.py", "factory/test_run.py", "factory/test_run_harness.py"]
-    assert covering(["factory/run_harness.py"], harness) == ["factory/test_bench.py", "factory/test_run_harness.py"]
+    harness = ["factory/test_bench.py", "factory/test_run.py", "factory/test_run_harness.py", "factory/test_test_drive.py"]
+    assert covering(["factory/run_harness.py"], harness) == [t for t in harness if t != "factory/test_run.py"]
 
 
 def test_a_test_file_that_imports_or_names_a_changed_bin_module_covers_it():
