@@ -42,6 +42,7 @@ def load_job(tmp):
     mod.LABELS = {"human_merge": "human-merge", "needs_human": "needs-human"}
     mod.BASE, mod.DOCKER = "main", False
     mod.gh_json = lambda *a, **kw: {"labels": []}  # no labels: only the evidence stop can apply
+    mod.gh = lambda *a, **kw: ""  # the human-merge PR label an always-stop adds (RM-082)
     mod.sensitive_changes = mod.changed_files = lambda job: []
     mod.current_policy = lambda: "c" * 12 + "." + "d" * 12
     return mod

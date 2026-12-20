@@ -246,7 +246,7 @@ Status values: `planned`, `proposed`, `in progress`, `blocked`, `implemented`, `
 | RM-079 | — | P2 | Script-checkable rule detecting narrowed acceptance criteria | Implemented | stand-in tested |
 | RM-080 | — | P1 | CI parity: spec-writer checks environment pins; builder is informed where CI differs | In progress | stand-in tested (slice 1: `factory/bin/pins.py` puts python/node pins in the spec and build prompts, `factory/test_pins.py`; slice 2: job images built at the CI pins and a `ci-pins` row in `factory check`, PR `#400`) |
 | RM-081 | — | P2 | SQL/RLS security checklist in project-owned rules (kept out of project-neutral agents) | Implemented | tested (`factory/test_agents_neutral.py`) |
-| RM-082 | — | P1 | Copy route label from issue to PR (opt-in `pr.route_labels`, for a project whose GitHub merge rule reads PR labels) | Implemented | stand-in tested |
+| RM-082 | — | P1 | Copy route label from issue to PR (opt-in `pr.route_labels`, for a project whose GitHub merge rule reads PR labels); the PR also gets the human-merge label whenever an always-stop rule applies | Implemented | stand-in tested |
 | RM-083 | — | P1 | Remove merged job working copy/worktree in the background | Implemented | stand-in tested |
 | **RM-084** | — | **P3** | **Roadmap view in the dashboard** (Issue #163: shows each item's status, rank and readiness from the last sync's `roadmap.status.json` on the local dashboard) | Implemented | stand-in tested |
 | **RM-085** | — | **P2** | **Advisory Claude Security scan of each job's diff** (merged in v6.11 / PR #162: runs in job container after gate, before reviewers; advisory reviewer evidence only; trial first) | Proposed | documented |

@@ -128,6 +128,8 @@ The block may also hold three [run profile](#run-profiles) keys. `pr.draft` may 
 
 `pr.route_labels` (`RM-082`) is read: a list of distinct label names, each without commas or edge spaces. When `factory/bin/job` opens a job's PR, it adds each listed label the job's issue carries, for a project whose GitHub merge rule reads PR labels. Default: absent, so no label is copied. An invalid list refuses the run, and the move to the gate, naming `pr.route_labels`.
 
+Whatever `route_labels` lists, the human-merge label (`labels.human_merge`) is added to the job's PR whenever an always-stop rule applies: at review pass and when `job merge` stops on one. The engine never removes it.
+
 ### `trusted_logins`
 
 GitHub logins, besides the operator's, whose `/factory` comments and changes-requested reviews on a waiting job's PR start its next round, and whose PRs the `pr` rules `rerun` and `round` act on. Default: `[]`. Read by `factory/bin/job`.
