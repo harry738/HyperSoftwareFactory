@@ -1,10 +1,16 @@
 #!/usr/bin/env python
-"""Check the project's roadmap file, compute each item's status and rank, and print the roadmap (RA-1, slices 1 to 5).
+"""Check, sync, print and edit the project's roadmap file (RA-1, slices 1 to 5; edits RM-112).
 
 Usage: roadmap check
        roadmap sync [--run]
        roadmap view [--table]
        roadmap streak
+       roadmap add <id> <title> [field=value ...]
+       roadmap set <id> field=value [field=value ...]
+       roadmap pin|unpin|block|unblock|reopen <id>
+       roadmap close <id> done
+       roadmap close <id> superseded --reason <text>
+       roadmap evidence <id> <level> <ref>
 
 check reads <home>/projects/<project>/roadmap.json and checks it against the
 format in reference/roadmap.md. Prints `ok: <path>` and exits 0 when the file is
@@ -52,8 +58,24 @@ mismatch, or a line that is not a JSON object) ends the count. It prints
 `streak: <n> of 20 clean run syncs`, then `broken at <time>: <why>` when a line
 ended it, and exits 0; a missing or unreadable file is one line and exit 1. It
 only reads: no process, no network, no file written.
+
+The edit commands are the only writers of roadmap.json, all through one path.
+Each takes roadmap.lock (a sync or another edit waits), reads roadmap.json once
+and refuses it as check does, makes its change in memory, and runs check on the
+result. It then opens roadmap.edits.jsonl beside it, writes roadmap.json as
+2-space JSON through a temp file and one rename, and appends one line: the time,
+the origin (`cli`), the command, the item ID and the sha256 of the file before
+and after. It prints `edited: <path>: <command> <id>` and exits 0. add appends
+an item with value 3, confidence 0.5, effort 5, source operator and the rest
+empty or false; set takes JSON values, or the string as typed when one does not
+parse, and refuses id, status, score and any other name not an item field. An
+edit that leaves an item superseded with no reason, an unknown ID (except for
+add) or any problem check finds prints one line per problem and exits 1 with
+nothing written: no file changed, no log line. There is no delete. An edit runs
+no gh or git and writes no other file. An unexpected error exits 3, as sync.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -73,7 +95,8 @@ ROADMAP = LAYOUT["config"].parent / "roadmap.json"
 STATUS = LAYOUT["config"].parent / "roadmap.status.json"
 VIEW = LAYOUT["config"].parent / "ROADMAP.md"
 RUNS = LAYOUT["config"].parent / "roadmap.runs.jsonl"
-LOCK = LAYOUT["config"].parent / "roadmap.lock"  # held by a sync from load to its run-log line, across processes
+LOCK = LAYOUT["config"].parent / "roadmap.lock"  # held by a sync from load to its run-log line, and by an edit
+EDIT_LOG = LAYOUT["config"].parent / "roadmap.edits.jsonl"  # one line per edit; the sync never reads it
 ORIGIN = None  # "run" or "manual" while a sync runs: only a sync writes the run log
 GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))  # tests point this at a stand-in
 LIMIT = 1000  # ponytail: one list call per kind, so a project with this many issues or PRs cannot be synced
@@ -89,6 +112,7 @@ SOURCES = ("operator", "import", "review-followup", "failed-job", "ci", "externa
 EFFORTS = (1, 2, 3, 5, 8, 13)
 LEVELS = ("real-project verified", "release gate met")
 ID = re.compile(r"[A-Z][A-Za-z0-9.-]*")
+EDITS = ("add", "set", "pin", "unpin", "block", "unblock", "close", "reopen", "evidence")
 
 
 def is_int(v):
@@ -320,17 +344,29 @@ def log_run(outcome, reason=None, out=None):
         f.write(json.dumps(line, ensure_ascii=False) + "\n")
 
 
-def load():
-    """roadmap.json, valid; or the lines check prints, and exit 1."""
-    deep = False
+def read():
+    """roadmap.json's bytes; or one line with its path, and exit 1."""
     try:
-        doc = json.loads(ROADMAP.read_text(encoding="utf-8"), parse_constant=not_json, object_pairs_hook=no_duplicates)
+        return ROADMAP.read_bytes()
     except FileNotFoundError:
         print(f"missing: {ROADMAP} does not exist")
         sys.exit(1)  # no roadmap: nothing to sync, so no line in the run log
+    except OSError as e:
+        print(f"unparsable: {ROADMAP} is not readable JSON ({e})")
+        log_run("invalid", f"{ROADMAP.name} is not readable JSON")
+        sys.exit(1)
+
+
+def load(raw=None):
+    """roadmap.json, valid, parsed from raw when given (bytes already read); or the lines check prints, and exit 1."""
+    raw = read() if raw is None else raw
+    deep = False
+    try:
+        text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")  # as read_text, so errors point alike
+        doc = json.loads(text, parse_constant=not_json, object_pairs_hook=no_duplicates)
     except RecursionError:  # deeper than this Python can parse: deeper than MAX_DEPTH too
         deep = True
-    except (OSError, ValueError) as e:
+    except ValueError as e:
         print(f"unparsable: {ROADMAP} is not readable JSON ({e})")
         log_run("invalid", f"{ROADMAP.name} is not readable JSON")
         sys.exit(1)
@@ -722,8 +758,120 @@ def streak():
         print("".join(c if c.isprintable() else " " for c in f"broken at {when}: {why}"))
 
 
+def value_of(text):
+    """A set value: JSON under the loader's strict rules when it parses, otherwise the string as typed."""
+    try:
+        return json.loads(text, parse_constant=not_json, object_pairs_hook=no_duplicates)
+    except (ValueError, RecursionError):
+        return text
+
+
+def setter(id, pairs):
+    """The change for `set` and for `add`'s pairs: refuse id, status, score and any name not an item field, else set
+    each pair in order, so the last of two equal names wins."""
+    def apply(item):
+        problems = [f"{id}: id: cannot be changed" if k == "id" else f"{id}: {k}: not an item field"
+                    for k, _ in pairs if k == "id" or k not in FIELDS]
+        if not problems:
+            item.update((k, value_of(v)) for k, v in pairs)
+        return problems
+    return apply
+
+
+def assign(field, value):
+    def apply(item):
+        item[field] = value
+        return []
+    return apply
+
+
+def add_evidence(level, ref):
+    def apply(item):
+        item["evidence"].append({"level": level, "ref": ref})
+        return []
+    return apply
+
+
+def change_of(argv):
+    """(command, id, change to the item) for an edit argv, or None when it matches no edit's shape."""
+    command, id, rest = argv[0], argv[1] if len(argv) > 1 else None, argv[2:]
+    pairs = [tuple(a.split("=", 1)) for a in rest]
+    if command == "add" and rest and all(len(p) == 2 and p[0] for p in pairs[1:]):
+        return command, id, setter(id, [("title", rest[0]), *pairs[1:]])
+    if command == "set" and rest and all(len(p) == 2 and p[0] for p in pairs):
+        return command, id, setter(id, pairs)
+    flags = {"pin": ("pinned", True), "unpin": ("pinned", False), "block": ("never_queue", True),
+             "unblock": ("never_queue", False), "reopen": ("closed", None)}
+    if command in flags and len(argv) == 2:
+        return command, id, assign(*flags[command])
+    if command == "close" and rest == ["done"]:
+        return command, id, assign("closed", {"as": "done"})
+    if command == "close" and (rest == ["superseded"] or (len(rest) == 3 and rest[:2] == ["superseded", "--reason"])):
+        return command, id, assign("closed", {"as": "superseded", **({"reason": rest[2]} if rest[1:] else {})})
+    if command == "evidence" and len(rest) == 2:
+        return command, id, add_evidence(*rest)
+    return None
+
+
+def unexplained(closed):
+    """True for a superseded `closed` with a missing, non-string, empty or whitespace-only reason."""
+    return (isinstance(closed, dict) and closed.get("as") == "superseded"
+            and not (isinstance(closed.get("reason"), str) and closed["reason"].strip()))
+
+
+def edit(project, change, origin):
+    """Apply one change to roadmap.json: under roadmap.lock, load strictly, change it in memory, check the result,
+    then write it through a temp file and append one line to roadmap.edits.jsonl. Any refusal prints one line per
+    problem and exits 1 with nothing written."""
+    command, id, apply = change
+    folder = LAYOUT["config"].parent.parent / project
+    with open(folder / LOCK.name, "w") as held:  # a sync and a second edit wait
+        proc.lock(held)
+        raw = read()
+        doc = load(raw)
+        if command == "add":
+            item = {"id": id, "title": "", "value": 3, "confidence": 0.5, "effort": 5, "depends_on": [],
+                    "blocker": False, "pinned": False, "never_queue": False, "source": "operator", "closed": None,
+                    "evidence": [], "notes": ""}
+            doc["items"].append(item)
+            before = ()  # a new item had no closed, so a reasonless superseded one is refused
+        else:
+            item = next((i for i in doc["items"] if i["id"] == id), None)
+            if item is None:
+                print(f"{id}: not an item in this file")
+                sys.exit(1)
+            before = json.loads(json.dumps(item["closed"]))
+        problems = apply(item) or check(doc)
+        if not problems and too_deep(doc):
+            problems = [f"{id}: nested more than {MAX_DEPTH} levels deep"]
+        if not problems and item["closed"] != before and unexplained(item["closed"]):
+            problems = [f'{id}: closed: {{"as": "superseded"}} needs a non-empty reason']
+        for line in problems:
+            print(line)
+        if problems:
+            sys.exit(1)
+        text = json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
+        line = {"time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "origin": origin,
+                "command": command, "id": id, "before_sha256": hashlib.sha256(raw).hexdigest(),
+                "after_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
+        with open(folder / EDIT_LOG.name, "a", encoding="utf-8", newline="\n") as log:  # opened first: no edit unlogged
+            write(folder / ROADMAP.name, text)
+            log.write(json.dumps(line, ensure_ascii=False) + "\n")
+    print(f"edited: {folder / ROADMAP.name}: {command} {id}")
+
+
 def main(argv):
     global ORIGIN
+    if argv[:1] and argv[0] in EDITS:
+        change = change_of(argv)
+        if change is None:
+            sys.exit(__doc__.strip())
+        try:
+            return edit(LAYOUT["config"].parent.name, change, "cli")
+        except Exception as e:  # a refusal exits through sys.exit, which is not caught here
+            print(f"roadmap: unexpected error: {type(e).__name__}: {e}", file=sys.stderr)
+            traceback.print_exc()
+            sys.exit(3)
     if argv not in (["check"], ["sync"], ["sync", "--run"], ["view"], ["view", "--table"], ["streak"]):
         sys.exit(__doc__.strip())
     if argv == ["streak"]:

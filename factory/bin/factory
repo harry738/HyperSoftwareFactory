@@ -67,6 +67,16 @@
   factory roadmap <project> view [--table]                           print ROADMAP.md, or with --table the roadmap as one
                                                                      Markdown table for a published snapshot; reads only
   factory roadmap <project> streak                                   count clean run syncs in a row toward 20; reads only
+  factory roadmap <project> add <id> <title> [field=value ...]       add an item with the default fields, then the pairs
+  factory roadmap <project> set <id> field=value [field=value ...]   set item fields; each value is JSON, else plain text
+  factory roadmap <project> pin|unpin|block|unblock <id>             set or clear the item's pinned or never_queue flag
+  factory roadmap <project> close <id> done                          close the item as done
+  factory roadmap <project> close <id> superseded --reason <text>    close the item as superseded; the reason is required
+  factory roadmap <project> reopen <id>                              set the item's closed back to null
+  factory roadmap <project> evidence <id> <level> <ref>              append one evidence entry to the item
+                                                                     every edit holds roadmap.lock, checks the result before
+                                                                     it writes roadmap.json and appends one line to
+                                                                     roadmap.edits.jsonl; a refusal exits 1, nothing written
   factory config history                                             every policy revision: each change to config.json
                                                                      or a project's, recorded by `factory run`
   factory config rollback <rev>                                      write revision <rev>'s content back to its file,
@@ -978,7 +988,9 @@ def main(argv):
         wizard(argv[1], *argv[3:4], *argv[5:6])
     elif argv[:1] == ["check"] and (len(argv) == 2 or argv[2:] == ["--json"]):
         check(argv[1], len(argv) == 3)
-    elif argv[:1] == ["roadmap"] and argv[2:] in (["check"], ["sync"], ["view"], ["view", "--table"], ["streak"]):
+    elif argv[:1] == ["roadmap"] and (argv[2:] in (["check"], ["sync"], ["view"], ["view", "--table"], ["streak"])
+                                      or argv[2:3] in (["add"], ["set"], ["pin"], ["unpin"], ["block"], ["unblock"],
+                                                       ["close"], ["reopen"], ["evidence"])):
         sys.exit(in_project(argv[1], "roadmap", *argv[2:]))
     elif argv == ["config", "history"]:
         for r in proc.policy_revisions(HOME):
