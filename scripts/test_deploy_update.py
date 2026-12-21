@@ -113,7 +113,7 @@ class Case:
         self.state.write_text(json.dumps(cfg))
 
     def env(self):
-        env = {k: v for k, v in os.environ.items() if not k.startswith("HSF_")}
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HSF_") and k != "FACTORY_HOME"}
         env.update(FACTORY_DOCKER=f"{Path(sys.executable).as_posix()} {FAKE.as_posix()}", FAKE_STATE=str(self.state),
                    FAKE_RECORD=str(self.record), FAKE_HOME=str(self.home), FAKE_BIN=str(BIN))
         return env

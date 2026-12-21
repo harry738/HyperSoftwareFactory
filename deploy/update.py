@@ -9,6 +9,11 @@ no new `factory run` or loop run starts, and one in progress finishes first), wa
 recreates the services on it and checks that control reports the new identity. It never stops a run: if a run is
 still going after --wait seconds, it gives up and builds nothing.
 
+A loop on the host is covered too: when FACTORY_HOME is set and is a folder, it first takes the run.lock of every
+project there the way `factory run` does, within the same --wait, and keeps them until it ends. Only one update runs
+per checkout: a lock in its git directory (hsf-update.lock, the holder's PID in hsf-update.pid) makes a second one
+refuse at once, naming that PID. Every lock goes when it ends, however it ends.
+
 FACTORY_DOCKER replaces the docker command (tests use a stand-in). Host-side only: not copied into the image.
 """
 
@@ -21,6 +26,9 @@ import sys
 import threading
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "factory" / "bin"))
+import proc  # noqa: E402  this checkout's lock code, imported before the checkout moves
 
 DOCKER = shlex.split(os.environ.get("FACTORY_DOCKER", "docker"))
 COMPOSE = [*DOCKER, "compose", "-f", "deploy/compose.yaml"]
@@ -109,13 +117,74 @@ def release(holder):
         holder.kill()
 
 
+def single_instance(keep):
+    """Take this checkout's update lock, in its git directory, or refuse naming the update that holds it."""
+    res = git("rev-parse", "--git-path", "hsf-update.lock")
+    if res.returncode != 0:
+        refuse("the checkout is not a git repository")
+    path = Path(res.stdout.strip())
+    f = path.open("a+")  # never "w": that would truncate a file another update holds
+    keep.append(f)
+    f.seek(0)  # Windows: msvcrt locks the byte at the position, so every update must lock the same one
+    pid = path.with_name("hsf-update.pid")
+    if proc.try_lock(f):
+        pid.write_text(f"{os.getpid()}\n", encoding="utf-8")
+        return
+    for _ in range(10):  # the holder writes its PID just after it takes the lock
+        try:
+            holder = pid.read_text(encoding="utf-8").strip()
+        except OSError:
+            holder = ""
+        if holder:
+            break
+        time.sleep(0.1)
+    refuse(f"another update is already running (pid {holder or 'unknown'}); nothing was changed")
+
+
+def host_locks(end, wait, keep):
+    """Take the run.lock of every project in the host's FACTORY_HOME the way `factory run` does, keeping each one while
+    it retries the rest until `end`. No FACTORY_HOME, or one that is not a folder: nothing to take."""
+    home = os.environ.get("FACTORY_HOME")
+    if not home or not Path(home).is_dir():
+        return
+    files = {}
+    for p in sorted((Path(home) / "projects").glob("*")):
+        if (p / "config.json").exists():
+            try:
+                folder = Path(home) / "work" / p.name
+                folder.mkdir(parents=True, exist_ok=True)
+                files[p.name] = (folder / "run.lock").open("w")
+            except OSError as e:
+                refuse(f"cannot open the host run lock for {p.name} ({e}); nothing was built or restarted")
+            keep.append(files[p.name])
+    held = set()
+    while True:
+        held |= {n for n, f in files.items() if n not in held and proc.try_lock(f)}
+        left = sorted(set(files) - held)
+        if not left:
+            return
+        if time.monotonic() > end:
+            refuse(f"a run on the host is still in progress for {left[0]} after {wait}s; "
+                   "nothing was built or restarted")
+        time.sleep(1)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="deploy/update.py")
     ap.add_argument("--wait", type=int, default=3600, help="seconds to wait for runs in progress (default 3600)")
     wait = ap.parse_args(argv).wait
     if not Path("deploy/compose.yaml").is_file():  # compose, VERSION and git all act on the cwd
         refuse("run it from the repo root (deploy/compose.yaml not found here)")
+    keep = []  # every lock file and the control holder; released here on every way out, refuse included
+    try:
+        single_instance(keep)
+        return update(wait, keep)
+    finally:
+        for item in reversed(keep):  # the holder first, the single-instance lock last
+            release(item) if isinstance(item, subprocess.Popen) else item.close()
 
+
+def update(wait, keep):
     if tree_moved():
         refuse(tree_moved())
     if git("fetch", "origin", "main").returncode != 0:
@@ -131,46 +200,44 @@ def main(argv=None):
         print(f"already at {old}")
         return 0
 
+    # One --wait deadline covers the host locks and the holder's: a host run is waited for before control is asked.
+    end = time.monotonic() + wait
+    host_locks(end, wait, keep)
     # Hold every project's run lock in control before anything moves: a run in progress finishes, none starts.
     holder = subprocess.Popen([*COMPOSE, "exec", "-T", "control", "python", "-c", HOLDER, IMAGE_BIN,
                                str(wait + BUILD_SECONDS)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    keep.append(holder)
     lines = queue.Queue()
     threading.Thread(target=lambda: [lines.put(l.strip()) for l in holder.stdout] + [lines.put(None)],
                      daemon=True).start()
-    end, busy, ok = time.monotonic() + wait, "a project", False
+    busy, ok = "a project", False
     while not ok:
         try:
             line = lines.get(timeout=max(0.0, end - time.monotonic()))
         except queue.Empty:
             break
         if line is None:  # the holder ended without taking the locks: not a run in progress
-            release(holder)
+            holder.wait(timeout=60)
             refuse(f"the lock holder in control ended without taking the locks (exit {holder.returncode}); "
                    "nothing was built or restarted")
         if line.startswith("waiting "):
             busy = line.split()[1]
         ok = line == "held"
     if not ok:
-        release(holder)
         refuse(f"a run is still in progress for {busy} after {wait}s; nothing was built or restarted")
 
     # The wait can be long: the tree that is built must still be the clean main the RM-108 stamp claims.
     if tree_moved():
-        release(holder)
         refuse("the checkout changed while waiting; nothing was built or restarted")
     if git("merge", "--ff-only", "origin/main").returncode != 0:
-        release(holder)
         refuse("git merge --ff-only origin/main failed; nothing was built or restarted")
     if tree_moved():
-        release(holder)
         refuse("the checkout changed while waiting; nothing was built or restarted")
     version, head = expected()
     env = {**os.environ, "HSF_VERSION": version, "HSF_REVISION": head}
     if subprocess.run([*COMPOSE, "build"], env=env, stdin=subprocess.DEVNULL).returncode != 0:
-        release(holder)
         refuse(f"build failed; control still runs {old}")
     if holder.poll() is not None:  # past its deadline, or control restarted: a run may have started since
-        release(holder)
         refuse(f"the run locks were released before the restart (holder ended); image built but nothing "
                f"restarted, control still runs {old}")
     # Recreating control ends the holder with the old container, and with it every lock it held.

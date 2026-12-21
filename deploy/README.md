@@ -104,6 +104,20 @@ python deploy/update.py [--wait <seconds>]   # --wait defaults to 3600
 
 It refuses, exits 1 and changes nothing when the checkout has uncommitted or untracked files, is not on branch `main`, cannot fast-forward to `origin/main`, or `control` is not running. When `control` already runs `origin/main`, it prints `already at <identity>` and stops. Otherwise it takes every project's `run.lock` inside `control`, so a `factory run` or loop run in progress finishes and no new one starts; it never stops a run. If a run is still going after `--wait` seconds, it gives up with nothing built or restarted. It also gives up without a restart if the checkout changed while it waited, or if the lock holder in `control` ended before the restart (past its deadline, or `control` restarted). Once it holds every lock it fast-forwards the checkout, builds the image with `HSF_VERSION` and `HSF_REVISION`, recreates the services with `up -d --no-build --force-recreate`, and checks that `factory --version` in `control` reports the new commit.
 
+A loop run on the host is protected too: when `FACTORY_HOME` is set and is an existing folder, the update first takes the `run.lock` of every project in it (`FACTORY_HOME/work/<name>/run.lock`, the lock `factory run` takes), within the same `--wait`, and keeps them until it ends. If a host run is still going when the wait ends, it gives up with nothing built or restarted:
+
+```text
+update: a run on the host is still in progress for <name> after <wait>s; nothing was built or restarted
+```
+
+Only one update runs at a time per checkout. A lock in its git directory (`hsf-update.lock`, with the holder's PID in `hsf-update.pid`; neither shows in `git status`) makes a second update refuse at once, with nothing changed:
+
+```text
+update: another update is already running (pid <pid>); nothing was changed
+```
+
+Every lock is released when the update ends, however it ends; a lock file left by a killed update does not block the next one.
+
 Recreating `control` ends anything else running in it: do not run an update while a manual `factory job`, `grade` or `roadmap sync` is running. The opt-in `console` is not recreated: run `dc --profile console up -d --force-recreate console` after an update. Loops listed in `FACTORY_LOOP_PROJECTS` start again with the new `control` (step 7); a loop started by hand with `dc exec -d` has ended and has to be started again.
 
 ## Job containers
