@@ -1,0 +1,160 @@
+"""Check scripts/test.sh's overall time limit, FACTORY_TEST_TIMEOUT_MINUTES (RM-004): past it the running test file
+and every process it started are killed, the last stderr line names the limit and the file, and the script exits
+124; a run inside the limit gives the same output and exit code as before; a value that is not a whole number of
+minutes is refused with exit 2 before any test runs. Runs copies of the real scripts/test.sh against stand-in test
+files in a temporary tree. The two timeout cases wait a real minute each, side by side.
+
+Run from anywhere: python scripts/test_test_timeout.py
+"""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "factory" / "bin"))
+import proc  # noqa: E402
+
+TIMEOUT_LINE = "test.sh: TIMEOUT after 1 min (FACTORY_TEST_TIMEOUT_MINUTES) while running {}"
+# Starts two children that keep writing a counter, one Python and one through bash, then sleeps far past the limit.
+SLEEPER = (
+    "import os, subprocess, sys, time\n"
+    "from pathlib import Path\n"
+    "here = Path(__file__).resolve().parent\n"
+    "tick = 'import sys, time\\nfrom pathlib import Path\\ni = 0\\nwhile True:\\n"
+    "    i += 1\\n    Path(sys.argv[1]).write_text(str(i))\\n    time.sleep(0.1)\\n'\n"
+    "subprocess.Popen([sys.executable, '-c', tick, str(here / 'py.tick')])\n"
+    "subprocess.Popen([os.environ['TEST_BASH'], '-c', 'i=0; while :; do i=$((i+1)); echo $i > \"$1\"; sleep 0.1; done',"
+    " 'tick', (here / 'sh.tick').as_posix()])\n"
+    "time.sleep(600)\n"
+)
+MARKER = "from pathlib import Path\nPath(__file__).with_suffix('.ran').write_text('ran')\nprint('ran')\n"
+
+
+def tree(files):
+    tmp = Path(tempfile.mkdtemp(prefix="test-timeout-"))
+    (tmp / "scripts").mkdir()
+    (tmp / "factory").mkdir()
+    shutil.copy(ROOT / "scripts" / "test.sh", tmp / "scripts" / "test.sh")
+    for name, body in files.items():
+        (tmp / name).write_text(body, encoding="utf-8", newline="\n")
+    return tmp
+
+
+def run_sh(tmp, *args, limit=None, **env):
+    base = {k: v for k, v in os.environ.items() if k not in ("FACTORY_TEST_PART", "FACTORY_TEST_TIMEOUT_MINUTES")}
+    env = {**base, "TEST_BASH": proc.bash(), **env, **({} if limit is None else {"FACTORY_TEST_TIMEOUT_MINUTES": limit})}
+    return subprocess.run([proc.bash(), "scripts/test.sh", *args], cwd=tmp, capture_output=True, text=True,
+                          stdin=subprocess.DEVNULL, env=env, timeout=300)
+
+
+def assert_timed_out(r, tmp, file):
+    assert r.returncode == 124, (r.returncode, r.stdout, r.stderr)
+    assert r.stderr.splitlines()[-1] == TIMEOUT_LINE.format(file), r.stderr
+    assert "test.sh: FAILED" not in r.stderr + r.stdout, r.stderr
+    assert "all test files passed" not in r.stdout, r.stdout
+    folder = tmp / Path(file).parent
+    started = {n: (folder / n).read_text().strip() for n in ("py.tick", "sh.tick")}
+    assert all(started.values()), f"the stand-in's children never ran: {started}"
+    time.sleep(2)
+    after = {n: (folder / n).read_text().strip() for n in ("py.tick", "sh.tick")}
+    assert after == started, f"a child of {file} outlived the timeout: {started} -> {after}"
+
+
+def test_a_run_past_the_limit_is_stopped_in_the_loop_and_on_the_engine_path():
+    loop = tree({"scripts/test_a_sleeps.py": SLEEPER, "scripts/test_b_later.py": MARKER})
+    engine = tree({"factory/test_run.py": SLEEPER})
+    results = {}
+    runs = {"loop": lambda: run_sh(loop, "others", limit="1"),
+            "engine": lambda: run_sh(engine, limit="1", FACTORY_TEST_PART="ordered")}
+    threads = [threading.Thread(target=lambda k=k, f=f: results.__setitem__(k, f())) for k, f in runs.items()]
+    try:
+        print("waiting about a minute for two runs to pass a 1-minute FACTORY_TEST_TIMEOUT_MINUTES", flush=True)
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert set(results) == set(runs), results
+        assert_timed_out(results["loop"], loop, "scripts/test_a_sleeps.py")
+        assert results["loop"].stdout.startswith("== scripts/test_a_sleeps.py\n"), results["loop"].stdout
+        assert "== scripts/test_b_later.py" not in results["loop"].stdout, results["loop"].stdout
+        assert not (loop / "scripts" / "test_b_later.ran").exists(), "a test file started after the timeout"
+        assert_timed_out(results["engine"], engine, "factory/test_run.py")
+        assert results["engine"].stdout == "== factory/test_run.py (ordered)\n", results["engine"].stdout
+    finally:
+        shutil.rmtree(loop, ignore_errors=True)
+        shutil.rmtree(engine, ignore_errors=True)
+
+
+def test_a_fast_passing_run_is_unchanged_and_returns_at_once():
+    tmp = tree({"scripts/test_a.py": "print('a')\n", "factory/test_b.py": "print('b')\n", "factory/test_run.py": MARKER})
+    try:
+        start = time.monotonic()
+        r = run_sh(tmp, "others")
+        took = time.monotonic() - start
+        # as scripts/test.sh on origin/main prints for this tree
+        assert (r.returncode, r.stdout, r.stderr) == (
+            0, "== scripts/test_a.py\na\n== factory/test_b.py\nb\nall test files passed (others)\n", ""), r
+        assert took < 20, f"the captured run took {took:.1f}s: something held its pipes open"
+        assert not (tmp / "factory" / "test_run.ran").exists()
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_a_failing_file_inside_the_limit_keeps_its_exit_code_and_failed_line():
+    tmp = tree({"scripts/test_a.py": "print('a')\n", "scripts/test_b.py": "import sys\nprint('b')\nsys.exit(3)\n",
+                "scripts/test_c.py": MARKER})
+    try:
+        r = run_sh(tmp)
+        assert (r.returncode, r.stdout, r.stderr) == (
+            3, "== scripts/test_a.py\na\n== scripts/test_b.py\nb\n", "test.sh: FAILED scripts/test_b.py (exit 3)\n"), r
+        assert not (tmp / "scripts" / "test_c.ran").exists()
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_no_limit_with_zero():
+    tmp = tree({"scripts/test_a.py": "print('a')\n", "factory/test_run.py": "print('engine')\n"})
+    try:
+        r = run_sh(tmp, limit="0")
+        assert (r.returncode, r.stdout, r.stderr) == (
+            0, "== scripts/test_a.py\na\n== factory/test_run.py\nengine\nall test files passed (all)\n", ""), r
+        r = run_sh(tmp, "engine-shard", "1/4", limit="0")
+        assert (r.returncode, r.stdout) == (0, "== factory/test_run.py (shard 1/4)\nengine\nall test files passed "
+                                               "(engine-shard 1/4)\n"), r
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_a_bad_limit_is_refused_before_any_test():
+    tmp = tree({"scripts/test_a.py": MARKER, "factory/test_run.py": MARKER})
+    try:
+        for bad in ("-1", "abc", "1.5"):
+            for args, env in (((), {}), (("others",), {}), (("engine-ordered",), {}), ((), {"FACTORY_TEST_PART": "ordered"})):
+                r = run_sh(tmp, *args, limit=bad, **env)
+                assert r.returncode == 2, (bad, args, env, r)
+                assert "FACTORY_TEST_TIMEOUT_MINUTES" in r.stderr and bad in r.stderr, r.stderr
+                assert "== " not in r.stdout, r.stdout
+        assert not list(tmp.rglob("*.ran")), "a test file ran with a bad limit"
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_the_timeout_line_is_not_a_failed_line():
+    line = TIMEOUT_LINE.format("scripts/test_a.py")
+    assert not re.search(r"test\.sh: FAILED (\S+\.py) \(exit (\d+)\)", line)  # factory/bin/gate's FAILED
+    assert not re.search(r"test\.sh: FAILED (\S+)", line)  # factory/bin/job's FAILED_FILE
+
+
+if __name__ == "__main__":
+    for name, test in list(globals().items()):
+        if name.startswith("test_"):
+            test()
+            print(f"ok  {name}", flush=True)
+    print("all passed")

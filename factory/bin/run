@@ -345,14 +345,9 @@ def round_session(j, agent, n):
 
 
 def stamp_review(j, path, r, n, commit):
-    """Rewrite reviewer r's review file with the engine's stamp under the verdict: COMMIT: <commit>, then SESSION: <id>
-    when round n has a finished session for it. Every COMMIT: or SESSION: line right after the verdict goes first, so
-    a rerun replaces the stamp and a reviewer cannot leave its own there. Returns the rest of the file, unstamped."""
-    verdict, _, rest = path.read_text().partition("\n")
-    rest = re.sub(r"\A(?:(?:COMMIT|SESSION):[^\n]*(?:\n|\Z))+", "", rest)  # a last line may have no newline
-    session = round_session(j, f"reviewer-{r}", n)
-    path.write_text(f"{verdict}\nCOMMIT: {commit}\n" + (f"SESSION: {session}\n" if session else "") + rest)
-    return rest
+    """Stamp reviewer r's review file (round_record.stamp) with the commit, and with the session when round n has a
+    finished one for it. Returns the rest of the file, unstamped."""
+    return round_record.stamp(path, commit, round_session(j, f"reviewer-{r}", n))
 
 
 def watch(job_id, cmd, cwd, env, stage, stall=None, unruled=None, lines=None):

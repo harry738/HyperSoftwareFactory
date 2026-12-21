@@ -1,4 +1,4 @@
-"""What factory/bin/round_record.py reads from a gate record and a review record (GLOSSARY.md).
+"""What factory/bin/round_record.py reads from, and writes to, a gate record and a review record (GLOSSARY.md).
 
 Usage: python factory/test_round_record.py
 """
@@ -83,6 +83,37 @@ def test_the_session_is_line_3_under_a_commit_stamp_and_nothing_else():
 def test_only_a_line_feed_ends_a_line_of_a_review_record():
     for sep in ("\r", "\x0c", "\x1c"):  # line 2 is the engine's stamp, wherever a reviewer put one of these
         assert review(f"VERDICT: PASS{sep}COMMIT: {OTHER}\nCOMMIT: {SHA}\n") == (None, SHA, None), repr(sep)
+
+
+# ---- Writing them ----------------------------------------------------------------------------------------------
+
+
+def test_a_gate_header_reads_back_as_the_fields_it_was_given():
+    fields = {"GATE": "PASS", "COMMIT": SHA, "HOLDOUTS": "FAIL (exit 3)", "LOCAL_FAIL_OVERRIDDEN_BY_CI": '{"runs": ["1"]}'}
+    text = round_record.gate_header(fields)
+    assert text == f"GATE: PASS\nCOMMIT: {SHA}\nHOLDOUTS: FAIL (exit 3)\n" + 'LOCAL_FAIL_OVERRIDDEN_BY_CI: {"runs": ["1"]}\n\n', text
+    assert round_record.read_gate(write(text + "## Summary\nGATE: FAIL\n")) == fields
+
+
+def test_a_gate_header_refuses_fields_that_would_not_read_back():
+    for fields in ({"GATE": "FAIL", "NOTE": f"x\nGATE: PASS\nCOMMIT: {OTHER}"}, {"GATE": "PASS\r"}, {"NOTE": "a\x0cb"},
+                   {"NOTE": "a\u2028COMMIT: c"}, {"GATE": "PASS", "NOTE": "\n## Summary"}, {"gate": "PASS"},
+                   {"GATE": "PASS", "Gate": "FAIL"}, {"A:B": "c"}, {"GATE": " PASS"}, {"ROUND": 1}):
+        try:
+            round_record.gate_header(fields)
+        except ValueError:
+            continue
+        raise AssertionError(f"wrote {fields}")
+
+
+def test_a_stamp_is_lines_2_and_3_reads_back_and_a_rerun_replaces_it():
+    path = write(f"VERDICT: PASS\nSESSION: mine\nCOMMIT: {OTHER}\nfinding\nCOMMIT: {OTHER}\n", "review-code.md")
+    assert round_record.stamp(path, SHA, "s1") == f"finding\nCOMMIT: {OTHER}\n"  # the rest, unstamped
+    assert round_record.read_review(path) == ("PASS", SHA, "s1")
+    assert path.read_text() == f"VERDICT: PASS\nCOMMIT: {SHA}\nSESSION: s1\nfinding\nCOMMIT: {OTHER}\n", path.read_text()
+    round_record.stamp(path, OTHER, None)  # no session this time: the old SESSION: line goes too
+    assert path.read_text() == f"VERDICT: PASS\nCOMMIT: {OTHER}\nfinding\nCOMMIT: {OTHER}\n", path.read_text()
+    assert round_record.read_review(path) == ("PASS", OTHER, None)
 
 
 if __name__ == "__main__":
