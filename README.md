@@ -281,7 +281,7 @@ python factory/bin/factory roadmap project-alpha streak  # clean run syncs in a 
 
 **Dashboard:** `python scripts/factory-dashboard.py`, then open `http://localhost:8020/`. On `127.0.0.1` only, confirmed actions POST to `/pause`, `/resume` and `/sync` (the loop's stop file and a roadmap sync), beside FIX, RETRY, STOP and FEEDBACK.
 
-**Tests:** `bash scripts/test.sh` (the command CI runs). `bash scripts/test.sh engine` and `bash scripts/test.sh others` run the two halves. No GitHub access or model calls.
+**Tests:** `bash scripts/test.sh` (the command CI runs). `bash scripts/test.sh engine` and `bash scripts/test.sh others` run the two halves. A run past `FACTORY_TEST_TIMEOUT_MINUTES` (default 180, `0` for none) is killed with its process tree and exits 124. No GitHub access or model calls.
 
 **Container mode:** set `"runner": "docker"` in `$FACTORY_HOME/config.json` and follow [deploy/README.md](deploy/README.md).
 

@@ -22,7 +22,7 @@ bash scripts/test.sh
 
 A factory job does not run the full `bash scripts/test.sh` during a stage: see [Factory jobs: leave the engine suite out](#factory-jobs-leave-the-engine-suite-out).
 
-`scripts/test.sh` runs every `test_*.py` under `scripts/` and `factory/` and stops at the first failure. `scripts/test.sh engine` runs only `factory/test_run.py`, and `scripts/test.sh others` runs the rest; CI runs those two side by side on each OS, and one `test (<os>)` check per OS passes only when all four pass. It needs Python 3, git and bash, and `lsof` on Linux. It needs no GitHub access and makes no model calls.
+`scripts/test.sh` runs every `test_*.py` under `scripts/` and `factory/` and stops at the first failure. `scripts/test.sh engine` runs only `factory/test_run.py`, and `scripts/test.sh others` runs the rest; CI runs those two side by side on each OS, and one `test (<os>)` check per OS passes only when all four pass. It needs Python 3, git and bash, and `lsof` on Linux. It needs no GitHub access and makes no model calls. One run has an overall limit, `FACTORY_TEST_TIMEOUT_MINUTES` (default 180, `0` for none): past it the script kills the running test file's whole process tree, prints a `test.sh: TIMEOUT` line naming the limit and the file, and exits 124. The gate's own stage limit (`stage_timeout_minutes`) still applies; this is only a backstop.
 
 - Tests are plain Python scripts: `test_*` functions with bare `assert`, run from `__main__`. There is no test framework.
 - `factory/test_run.py` runs the central layout end to end, with stand-ins for `gh` and `claude`.
