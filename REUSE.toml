@@ -1,0 +1,46 @@
+# Machine-readable licensing (REUSE 3.3). See LICENSING.md.
+# Later annotations win over earlier ones for the same file.
+version = 1
+
+# Default: everything is MIT.
+[[annotations]]
+path = "**"
+SPDX-FileCopyrightText = "2026 HyperSoftwareFactory contributors"
+SPDX-License-Identifier = "MIT"
+
+# The engine and the stage agents are GPL-3.0, derived from
+# zazencodes-season-3 src/software-factory-claude-code-v2.
+[[annotations]]
+path = ["factory/**", ".claude/agents/**"]
+SPDX-FileCopyrightText = [
+  "2026 HyperSoftwareFactory contributors",
+  "zazencodes-season-3 authors",
+]
+SPDX-License-Identifier = "GPL-3.0-only"
+
+# Vendored skills keep their own MIT licences (.claude/skills/README.md).
+[[annotations]]
+path = ".claude/skills/*/**"
+SPDX-FileCopyrightText = "2026 Matt Pocock"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = ".claude/skills/deslop/**"
+SPDX-FileCopyrightText = "2026 Cursor"
+SPDX-License-Identifier = "MIT"
+
+# Diagrams made with Archify embed its runtime (Apache-2.0) and the
+# JetBrains Mono font (OFL-1.1); each SVG carries the full notices.
+[[annotations]]
+path = [
+  "docs/assets/architecture-overview.svg",
+  "docs/assets/diagrams/*.svg",
+]
+precedence = "override"
+SPDX-FileCopyrightText = [
+  "2026 HyperSoftwareFactory contributors",
+  "2026 tt-a1i (Archify)",
+  "2025 Cocoon AI",
+  "2020 The JetBrains Mono Project Authors",
+]
+SPDX-License-Identifier = "MIT AND Apache-2.0 AND OFL-1.1"
