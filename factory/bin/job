@@ -552,6 +552,13 @@ def label(kind, number, add=None, remove=None):
     gh(*args)
 
 
+def label_human_merge(job, stops):
+    """RM-082: the human-merge label on the job's PR when an always-stop rule applies, so what reads PR labels sees
+    it. Only ever added: the engine decides from always_stop(), never from the PR's labels."""
+    if stops and job["pr"]:
+        label("pr", job["pr"], add=LABELS.get("human_merge", "human-merge"))
+
+
 # ---- Cost from Claude Code transcripts -------------------------------------
 
 
@@ -1354,6 +1361,7 @@ def advance(job, stage, disposition=None):
             job["always_stop"] = always_stop(job)
             if job["always_stop"]:
                 print(f"{job['id']}: always-stop: {'; '.join(job['always_stop'])}")
+            label_human_merge(job, job["always_stop"])  # a failed call refuses the move, so the next try labels again
         else:
             require(changes, "every review passed")
             last = job["round"] >= job["round_limit"]
@@ -1766,9 +1774,16 @@ def merge_alone(job):
         save(advance(sync(job), "needs-human"))
         print(f"{job['id']}: needs-human: {why.splitlines()[0]}")
 
+    def label_stop(stops):  # a failed label call never weakens the stop: warn, and escalate all the same
+        try:
+            label_human_merge(job, stops)
+        except Refused as e:
+            print(f"{job['id']}: warning: could not add the human-merge label to PR #{job['pr']}: {e}")
+
     stops = always_stop(job)
     job["always_stop"] = stops
     if stops:
+        label_stop(stops)
         return fail("An always-stop rule applies, so nothing was merged:\n\n"
                     + "\n".join(f"- {s}" for s in stops))
     if job["stage"] == "approve":
@@ -1844,6 +1859,7 @@ def merge_alone(job):
                 stops = always_stop(job)
                 if stops:  # outranks a moved base: another cycle would end in the same stop
                     job["always_stop"] = stops
+                    label_stop(stops)
                     return fail("An always-stop rule applies, so nothing was merged:\n\n"
                                 + "\n".join(f"- {s}" for s in stops))
                 if held_by_red_base(job):  # the base's own CI turned red during the CI wait
