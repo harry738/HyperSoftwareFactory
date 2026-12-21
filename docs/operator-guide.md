@@ -36,6 +36,17 @@ Replace 42 with your issue number. Every run first fast-forwards the project's c
 
 On each loop pass, `job superseded` ends a job waiting at needs-human or needs-info whose issue was closed elsewhere: with no open PR of its own it is rejected through the same path as `job reject` (archived first, one stage row, one issue comment naming the closing PR); with an open PR it stays, and its `decision.md` gets a line saying the issue is closed. A PR found on the job's branch counts even if `job.json` never recorded it (a merged one also keeps the job for you). When its PR was closed unmerged, the disposition is `archived` (the archive holds the branch head) or `ported` (the branch is already on the base); if the remote branch has a commit the archive lacks, the job stays and `decision.md` names both SHAs. These dispositions are recorded `by: factory`, and only merged PRs are named as the closer.
 
+## When the gate times out
+
+A `checks.sh` run past `stage_timeout_minutes` is stopped with its process tree and recorded as `GATE: FAIL` with exit 124 in the round's `checks.md`. When that is the only failure, `checks.md` also gets a `TIMEOUT:` header line, and the job stops at `needs-human`, stopped in `gate`: no build round starts and no round is used, since a build round cannot make a slow suite finish. `decision.md` and the PR comment name the limit and how long the run took. A timeout together with a failed test (the first run fails and its retry is stopped) or a changed protected path goes back to build as any failed gate does.
+
+Your options, with the `job` commands in [Running the central factory](../reference/running-the-central-factory.md#running-job-commands-for-one-project):
+
+- `job retry <issue>`, then `job retry <issue> <approval>`: the job goes back to `gate` at the same round, and the next run runs the gate again.
+- Raise `stage_timeout_minutes` in the project's `config.json` when the suite needs longer, then `job retry` as above.
+- Merge the PR by hand once its required CI is green on its head commit; the next run records the job as merged.
+- `job feedback` asks for a build round on purpose, when the slow suite is the change's fault.
+
 ## Replay benchmark
 
 `factory bench` (RM-099) replays a project's merged changes through the factory, offline, and scores each run. Everything lives in `$FACTORY_HOME/projects/<bench project>/bench/`, never in this repo.

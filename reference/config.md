@@ -72,7 +72,7 @@ The turn cap for one stage. Default: `300` (also `run`'s fallback). Read by `fac
 
 ### `stage_timeout_minutes`
 
-The wall-clock limit for one stage, in minutes, and for each `checks.sh` and `setup.sh` run of the gate: one that runs past it is killed with its whole process tree and fails the gate with exit 124, without the flake retry. Default: `60` (also `run`'s fallback). Read by `factory/bin/run` and `factory/bin/gate`.
+The wall-clock limit for one stage, in minutes, and for each `checks.sh` and `setup.sh` run of the gate: one that runs past it is killed with its whole process tree and fails the gate with exit 124, without the flake retry. When the gate stopped the first `checks.sh` run and nothing else failed (no protected path changed, `setup.sh` passed), `checks.md` gets a `TIMEOUT:` header line and the job stops at needs-human, stopped in `gate`, with no build round and no round used; `job retry` runs the gate again ([operator guide](../docs/operator-guide.md#when-the-gate-times-out)). Default: `60` (also `run`'s fallback). Read by `factory/bin/run` and `factory/bin/gate`.
 
 ### `stage_command_timeout_minutes`
 
