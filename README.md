@@ -281,7 +281,7 @@ python factory/bin/factory roadmap project-alpha streak  # clean run syncs in a 
 
 **Dashboard:** `python scripts/factory-dashboard.py`, then open `http://localhost:8020/`. On `127.0.0.1` only, confirmed actions POST to `/pause`, `/resume` and `/sync` (the loop's stop file and a roadmap sync), beside FIX, RETRY, STOP and FEEDBACK.
 
-**Tests:** `bash scripts/test.sh` (the command CI runs). `bash scripts/test.sh engine` and `bash scripts/test.sh others` run the two halves. No GitHub access or model calls.
+**Tests:** `bash scripts/test.sh` (the command CI runs). `bash scripts/test.sh engine` and `bash scripts/test.sh others` run the two halves. A run past `FACTORY_TEST_TIMEOUT_MINUTES` (default 180, `0` for none) is killed with its process tree and exits 124. No GitHub access or model calls.
 
 **Container mode:** set `"runner": "docker"` in `$FACTORY_HOME/config.json` and follow [deploy/README.md](deploy/README.md).
 
@@ -379,6 +379,6 @@ This repository is public: never name a private project, a private repository, a
 
 Synthesised from public work on agentic software development, including Factory.ai, Claude Code, Islo, Matt Pocock's skills, Lauren Tan's Poteto Mode and Dexter Horthy's software-factory talk.
 
-**Licence:** [MIT](LICENSE), except `factory/` and `.claude/agents/`, which are GPLv3 (see [factory/LICENSE](factory/LICENSE); from zazencodes-season-3 `src/software-factory-claude-code-v2`, with local patches). Vendored skills keep their own MIT licences.
+**Licence:** [MIT](LICENSE), except `factory/` and `.claude/agents/`, which are GPLv3 (see [factory/LICENSE](factory/LICENSE); from zazencodes-season-3 `src/software-factory-claude-code-v2`, with local patches). Vendored skills keep their own MIT licences. Per-file licensing is machine-readable ([REUSE 3.3](https://reuse.software/), see [LICENSING.md](LICENSING.md)).
 
 <div align="center"><b>BUILD WITH AGENTS. VERIFY WITH EVIDENCE.</b></div>
