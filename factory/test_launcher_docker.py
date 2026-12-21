@@ -123,6 +123,41 @@ def remove_containers(tag, work):
         docker("rm", "-f", "-v", *sorted(left))
 
 
+def only_upstream_failed(out):
+    """True when verify.py's only FAIL lines are in its "the proxy allows" section: TLS handshakes to real hosts
+    over the internet, which a slow or busy network can fail. A failed refusal or process check is never that."""
+    fails = [line for line in out.splitlines() if line.startswith("FAIL  ")]
+    allows = out.partition("-- the proxy allows")[2].partition("\n-- ")[0].splitlines()
+    return bool(fails) and all(line in allows for line in fails)
+
+
+def verify_from_control(tag, inside, egress):
+    """deploy/verify.py from control's network. On a failure, print the proxy's own log (its `FAIL <host>: <reason>`
+    lines say why an allowed host was not reached). Only when every failure is a live upstream check, run it
+    once more; the second run must pass in full. Refusals and process checks get no second run."""
+    for attempt in (1, 2):
+        res = docker("run", "--rm", "--name", f"factory-test-verify-{tag}-{attempt}", "--network", inside, *LOCKED,
+                     IMAGE, "python", "/opt/factory/deploy/verify.py", timeout=300)
+        print(res.stdout, end="")
+        if res.returncode == 0:
+            return res
+        print("-- the proxy's log\n" + docker("logs", "--tail", "40", egress).stdout, end="")
+        if attempt == 2 or not only_upstream_failed(res.stdout):
+            return res
+        print("note  only live upstream checks failed; running verify.py once more")
+
+
+def test_only_upstream_failures_get_a_second_run():
+    allows = "-- the proxy allows (TLS handshake through the tunnel)\nok    api.anthropic.com (200)\n"
+    upstream = allows + "FAIL  platform.claude.com (502)\n-- the process\nok    not root\n1 check(s) failed\n"
+    refusal = "-- the proxy refuses\nFAIL  CONNECT example.com:443\n" + upstream
+    process = allows + "-- the process\nFAIL  not root\n"
+    assert only_upstream_failed(upstream)
+    assert not only_upstream_failed(refusal) and not only_upstream_failed(process)
+    assert not only_upstream_failed(allows + "-- the process\nok    not root\n")  # nothing failed: no rerun
+    print("ok  only a failed live upstream check gets a second verify run")
+
+
 def stop_on_sigterm():
     # ponytail: a CI time-out or `kill` sends SIGTERM, which skips `finally`; exiting runs it. SIGKILL still leaks.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
@@ -183,10 +218,7 @@ def host():
                          " except OSError: time.sleep(0.2)\nelse: raise SystemExit(1)")
             assert res.returncode == 0, f"{other} must connect from the default network: {res.stderr}"
 
-        res = docker("run", "--rm", "--name", f"factory-test-verify-{tag}", "--network", inside, *LOCKED, IMAGE,
-                     "python", "/opt/factory/deploy/verify.py",
-                     timeout=300)
-        print(res.stdout, end="")
+        res = verify_from_control(tag, inside, egress)
         assert res.returncode == 0 and "ok    github.com (200)" in res.stdout, res.stdout + res.stderr
         assert "ok    api.github.com (200)" in res.stdout and "ok    api.anthropic.com (200)" in res.stdout, res.stdout
         print("ok  from control's network, GitHub and the model service are reachable through egress, nothing else is")
@@ -655,6 +687,7 @@ def test_a_failed_run_removes_its_containers():
 if __name__ == "__main__":
     if len(sys.argv) == 1:
         test_a_failed_run_removes_its_containers()
+        test_only_upstream_failures_get_a_second_run()
     {"control": control, "stage": stage, "offline": offline, "outbound": outbound, "upstream": upstream}.get(
         sys.argv[1] if len(sys.argv) > 1 else "", host)()
     if len(sys.argv) == 1:
