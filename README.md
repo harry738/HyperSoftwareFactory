@@ -89,7 +89,7 @@ A failed gate or a `CHANGES` verdict sends the job back to the builder with the 
 | Observability | Local dashboard: Kanban, roadmap view, job evidence trail | Implemented, localhost |
 | GitHub integration | Engine-only `gh` calls: issues, PRs, CI status, merges | Implemented |
 | Container runtime | [`deploy/`](deploy/README.md): launcher, egress proxies, job containers | Implemented; the factory's own jobs run from it (`RM-005`) |
-| Roadmap autopilot | `factory/bin/roadmap`: check, sync, view (read-only) | Dry-run (`RM-023`) |
+| Roadmap autopilot | `factory/bin/roadmap`: check, sync, view, and edit commands checked before every write (`RM-112`) | Dry-run (`RM-023`) |
 | Cross-lab verification, Dev council, deploy and rollback | | Planned |
 
 ## 06 / Architecture
@@ -220,7 +220,7 @@ HSF is a supervised pilot, not a certified security boundary. [SECURITY.md](SECU
 | Dashboard | Implemented | Kanban, roadmap view, evidence trail, localhost actions | `scripts/factory-dashboard.py`, `scripts/test_dashboard_browser.py` |
 | Concurrency | Partial | Two jobs on disjoint declared paths | `factory/test_concurrency.py` (`RM-049`) |
 | Durable claims | Partial | Atomic claim with lease and reclaim; a reclaim is a `claim-reclaimed` row in `events.jsonl` | `factory/test_claims.py` (`RM-014`) |
-| Roadmap autopilot | Partial | Read-only check, sync and view | `factory/test_roadmap*.py` (`RM-023`) |
+| Roadmap autopilot | Partial | Check, sync and view, and edit commands (add, set, pin, block, close, reopen, evidence) checked before every write | `factory/test_roadmap*.py` (`RM-023`, `RM-112`) |
 | Post-merge grading | Partial | Report-only, 14 days on | `factory/test_grade.py` (`RM-063`) |
 | Versioning and build identity | Implemented | SemVer, identity stamped on every record | `factory/test_version*.py` (`RM-108`) |
 | Zero-lost-work job & branch archival | Planned | Archive unmerged diffs/bundles before cleanup; explicit closed-PR disposition | `RM-109` |

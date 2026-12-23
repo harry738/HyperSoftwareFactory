@@ -1,6 +1,6 @@
 # The roadmap file
 
-A project's roadmap is one JSON file the operator writes and keeps: the items of work, how much each is worth, what each depends on, and which are closed. `factory roadmap <project> check` checks that the file follows the format below, `factory roadmap <project> sync` computes each item's status and [rank](#rank-and-ready) into [a status file](#the-status-file) and writes [the readable roadmap](#roadmapmd), and `factory roadmap <project> view` prints it. Every sync appends a line to [the run log](#the-run-log) and checks a [published snapshot](#publishing-a-snapshot) of the table, and `factory run` [syncs at its start](#in-factory-run). The design behind it is [docs/specs/2026-11-29-roadmap-sync-design.md](../docs/specs/2026-11-29-roadmap-sync-design.md).
+A project's roadmap is one JSON file the operator writes and keeps: the items of work, how much each is worth, what each depends on, and which are closed. `factory roadmap <project> check` checks that the file follows the format below, `factory roadmap <project> sync` computes each item's status and [rank](#rank-and-ready) into [a status file](#the-status-file) and writes [the readable roadmap](#roadmapmd), and `factory roadmap <project> view` prints it. Every sync appends a line to [the run log](#the-run-log) and checks a [published snapshot](#publishing-a-snapshot) of the table, and `factory run` [syncs at its start](#in-factory-run). The operator can write the file by hand or with [the edit commands](#editing) (`add`, `set`, `pin`, `unpin`, `block`, `unblock`, `close`, `reopen`, `evidence`), which check every change before they write it and log each one in [the edit log](#the-edit-log). The design behind it is [docs/specs/2026-11-29-roadmap-sync-design.md](../docs/specs/2026-11-29-roadmap-sync-design.md).
 
 ## Where it lives
 
@@ -307,6 +307,68 @@ Any later change to an item's status, rank or fields makes the published table s
 | `reason` | What went wrong, in one line. `null` when `ok` |
 
 Counting runs in a row reads only the `run` lines, and any outcome other than `ok` breaks the count. `python factory/bin/factory roadmap project-alpha streak` does that count toward RA-1's bar of 20: walking back from the last line, it counts each `run` line with outcome `ok` and every mismatch count zero and skips each `manual` line; any other line, including one that is not a JSON object, ends the count. It prints `streak: <n> of 20 clean run syncs`, then `broken at <time>: <why>` when a line ended it, and exits 0; a missing or unreadable log is one line and exit 1. It only reads the log: no process, no network, nothing written.
+
+## Editing
+
+The edit commands are the only commands that write `roadmap.json` (RM-112, design: [docs/specs/2026-12-19-roadmap-manage-design.md](../docs/specs/2026-12-19-roadmap-manage-design.md), section 2):
+
+```bash
+python factory/bin/factory roadmap project-alpha add R9.1 "New thing" value=4 effort=3
+python factory/bin/factory roadmap project-alpha set R9.1 "notes=plain text" 'depends_on=["R1.3"]'
+python factory/bin/factory roadmap project-alpha pin R9.1
+python factory/bin/factory roadmap project-alpha unpin R9.1
+python factory/bin/factory roadmap project-alpha block R9.1
+python factory/bin/factory roadmap project-alpha unblock R9.1
+python factory/bin/factory roadmap project-alpha close R9.1 done
+python factory/bin/factory roadmap project-alpha close R9.1 superseded --reason "split into R9.2 and R9.3"
+python factory/bin/factory roadmap project-alpha reopen R9.1
+python factory/bin/factory roadmap project-alpha evidence R9.1 "release gate met" your-org/project-alpha#12
+```
+
+| Command | Change |
+|---|---|
+| `add <id> <title> [field=value ...]` | Appends a new item at the end of `items`, from the defaults below, then the title, then the pairs as `set` takes them. An ID already in the file is refused |
+| `set <id> field=value [field=value ...]` | Sets each field |
+| `pin <id>`, `unpin <id>` | Sets `pinned` to `true` or `false` |
+| `block <id>`, `unblock <id>` | Sets `never_queue` to `true` or `false` |
+| `close <id> done` | Sets `closed` to `{"as": "done"}` |
+| `close <id> superseded --reason <text>` | Sets `closed` to `{"as": "superseded", "reason": "<text>"}` |
+| `reopen <id>` | Sets `closed` to `null` |
+| `evidence <id> <level> <ref>` | Appends `{"level": <level>, "ref": <ref>}` to `evidence` |
+
+`add` starts every new item with `value` 3, `confidence` 0.5, `effort` 5, `depends_on` `[]`, `blocker`, `pinned` and `never_queue` `false`, `source` `"operator"`, `closed` `null`, `evidence` `[]` and `notes` `""`, and no `stage` unless a pair gives one.
+
+`set` splits each pair at its first `=`. The value is read as JSON under the same strict rules as the file (no `NaN` or `Infinity`, no key twice); when it is not JSON it is the string as typed, so `notes=` sets an empty string and `"notes=plain text"` (one argument) sets `plain text`. When one field is given twice, the last pair wins. `set` refuses `id`, `status`, `score` and any name that is not an item field, each with a line naming the item and the field.
+
+An edit that leaves an item's `closed` as `{"as": "superseded"}` with no reason, or an empty or whitespace-only one, is refused when that `closed` is new: `close <id> superseded` without `--reason` and `set <id> closed=...` alike. `check` still accepts such an item, so an item already in that state can still be pinned or otherwise edited. There is no delete: an item that is no longer wanted is closed as superseded.
+
+Each edit takes `roadmap.lock`, so a sync or a second edit waits, and holds it until its log line is written. It reads `roadmap.json` once and refuses it as `check` does, makes the change in memory, and runs `check` on the result. Only then does it open the edit log, write `roadmap.json` as 2-space-indented JSON with LF line endings through a temp file of its own and one rename, keeping the key and item order, and append one line to the log. The first edit of a hand-formatted file reformats all of it. An edit runs no `gh` and no `git` and writes no other file.
+
+| Exit | Output |
+|---|---|
+| 0 | `edited: <path>: <command> <id>`. An edit that changes nothing, such as `pin` on a pinned item, still writes the file and logs a line |
+| 1 | A refusal: the lines `check` prints for a missing, unparsable or invalid file or result, `<id>: not an item in this file` for an unknown ID (every command but `add`), or `<id>: <field>: <what is wrong>`. `roadmap.json` is left byte for byte as it was, and no line is logged |
+| 1 | An argument list that matches no command: the usage, before the lock is taken |
+| 3 | An unexpected error: `roadmap: unexpected error: <type>: <message>` and a traceback on stderr |
+
+## The edit log
+
+`$FACTORY_HOME/projects/<project>/roadmap.edits.jsonl`, next to `roadmap.json`. Every edit that writes `roadmap.json` appends one line to it; a refusal appends none.
+
+```json
+{"time": "2026-01-01T00:00:00Z", "origin": "cli", "command": "pin", "id": "R1.7", "before_sha256": "3b1f...", "after_sha256": "9c2e..."}
+```
+
+| Key | Holds |
+|---|---|
+| `time` | When the line was written, UTC |
+| `origin` | `cli` for `factory roadmap <project> <command>`, the only origin in this slice |
+| `command` | The command word: `add`, `set`, `pin`, `unpin`, `block`, `unblock`, `close`, `reopen` or `evidence` |
+| `id` | The item's ID |
+| `before_sha256` | The hex sha256 of `roadmap.json`'s bytes before the edit |
+| `after_sha256` | The hex sha256 of `roadmap.json`'s bytes after the edit |
+
+The sync never reads the edit log.
 
 ## In `factory run`
 
