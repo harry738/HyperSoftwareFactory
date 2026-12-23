@@ -3,11 +3,38 @@ so an intermittent failure (Windows `Permission denied`, exit 128) shows its cau
 
     from testgit import run_git   # factory/ is on sys.path when a test runs as python factory/test_x.py
     head = run_git(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+Also the shared test helpers (RM-111); factory/test_helpers_guard.py stops new local copies:
+    env = clean_env(FACTORY_HOME=str(home))   # no inherited git or factory variables
+    wait_until(lambda: marker.exists(), timeout=15, what="the child never started")
 """
 
+import os
 import subprocess
+import time
 
 _RUN = subprocess.run  # bound now: some tests stub subprocess.run but still need real git for their fixtures
+_SLEEP = time.sleep  # bound now too: some tests stub time.sleep
+_DROP = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "QUOTA_FILE"}
+
+
+def clean_env(**extra):
+    """os.environ without the caller's git repo, quota file or FACTORY_* runner and policy variables, plus extra."""
+    env = {k: v for k, v in os.environ.items() if k not in _DROP and not k.startswith("FACTORY_")}
+    env.update(extra)
+    return env
+
+
+def wait_until(cond, timeout=20, what=""):
+    """Poll cond every 0.05 s; return its first truthy value, or raise AssertionError(what) after timeout seconds.
+    what may be a callable, so the message shows the state at the timeout."""
+    deadline = time.monotonic() + timeout
+    while True:
+        if found := cond():
+            return found
+        if time.monotonic() >= deadline:
+            raise AssertionError(what() if callable(what) else what)
+        _SLEEP(0.05)
 
 
 def run_git(cmd, cwd=None, env=None, input=None):

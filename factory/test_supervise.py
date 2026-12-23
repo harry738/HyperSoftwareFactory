@@ -21,6 +21,9 @@ BIN = ROOT / "factory" / "bin"
 sys.path.insert(0, str(BIN))
 import proc  # noqa: E402
 
+sys.path.insert(0, str(ROOT / "factory"))
+from testgit import wait_until  # noqa: E402
+
 # Each call of the stub run counts itself in <tmp>/runs; STOP_ON makes call N create work/demo/stop.
 RUN = (
     "import os\n"
@@ -70,15 +73,6 @@ def runs(tmp):
     return int((tmp / "runs").read_text()) if (tmp / "runs").exists() else 0
 
 
-def wait_for(cond, timeout):
-    until = time.monotonic() + timeout
-    while time.monotonic() < until:
-        if cond():
-            return True
-        time.sleep(0.2)
-    return cond()
-
-
 def stop(child):
     """Terminate the supervisor; off Windows that is SIGTERM, which it must answer with exit 0."""
     if child.poll() is None:
@@ -110,7 +104,7 @@ def test_stop_file_ends_the_loop_and_it_is_not_restarted():
     child = None
     try:
         child = start(tmp, copy_bin, env, "demo")
-        assert wait_for(lambda: "not restarted" in output(tmp), 60), output(tmp)
+        wait_until(lambda: "not restarted" in output(tmp), 60, lambda: output(tmp))
         log = (home / "work" / "demo" / "loop.log").read_text(encoding="utf-8")
         assert "stop file found" in log, log
         time.sleep(3)
@@ -130,7 +124,7 @@ def test_stop_file_at_start_means_no_run():
     try:
         (home / "work" / "demo" / "stop").touch()
         child = start(tmp, copy_bin, env, "demo")
-        assert wait_for(lambda: "demo: work/demo/stop exists; not started" in output(tmp), 20), output(tmp)
+        wait_until(lambda: "demo: work/demo/stop exists; not started" in output(tmp), 20, lambda: output(tmp))
         time.sleep(2)
         assert runs(tmp) == 0
         assert "loop started" not in output(tmp), output(tmp)
@@ -146,7 +140,7 @@ def test_bad_names_are_skipped_and_demo_still_runs():
     child = None
     try:
         child = start(tmp, copy_bin, env, "nosuch, a/b,demo")
-        assert wait_for(lambda: "demo: loop exited 0" in output(tmp), 60), output(tmp)
+        wait_until(lambda: "demo: loop exited 0" in output(tmp), 60, lambda: output(tmp))
         out = output(tmp)
         assert "supervise: nosuch: no project in" in out and "skipped" in out, out
         assert "supervise: 'a/b': not a project name; skipped" in out, out
@@ -165,7 +159,7 @@ def test_unclean_loop_is_restarted_then_given_up_after_five():
     child = None
     try:
         child = start(tmp, copy_bin, env, "demo")
-        assert wait_for(lambda: "giving up" in output(tmp), 90), output(tmp)
+        wait_until(lambda: "giving up" in output(tmp), 90, lambda: output(tmp))
         time.sleep(2)
         out = output(tmp)
         assert "supervise: demo: loop exited 1\n" in out, out
@@ -190,7 +184,7 @@ def test_sigterm_stops_a_running_loop_and_exits_0():
     child = None
     try:
         child = start(tmp, copy_bin, env, "demo", every="600")
-        assert wait_for(lambda: runs(tmp) == 1 and (tmp / "loop.pid").exists(), 60), output(tmp)
+        wait_until(lambda: runs(tmp) == 1 and (tmp / "loop.pid").exists(), 60, lambda: output(tmp))
         pid = int((tmp / "loop.pid").read_text())
         os.kill(pid, 0)  # the loop is alive, waiting before run 2
         child.terminate()
