@@ -146,6 +146,19 @@ def test_a_bad_limit_is_refused_before_any_test():
         shutil.rmtree(tmp)
 
 
+def test_a_child_started_during_the_kill_does_not_keep_the_caller_waiting():
+    # Windows: taskkill /T missed a child forked mid-kill, which held the caller's pipes open (a CI hang). Calls the
+    # inline limiter with a 3 s deadline on a stand-in that forks all the time; survivors would hold the pipes 20 s.
+    limiter = (ROOT / "scripts" / "test.sh").read_text(encoding="utf-8").split("limiter='", 1)[1].split("\n'\n", 1)[0]
+    forker = "while :; do sleep 0.05 & bash -c 'sleep 20' & sleep 0.02; done"
+    started = time.time()
+    r = subprocess.run([sys.executable, "-I", "-c", limiter, str(int(started) + 3), proc.bash(), "-c", forker],
+                       capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
+    took = time.time() - started
+    assert r.returncode == 124, (r.returncode, r.stderr)
+    assert took < 15, f"the caller waited {took:.1f}s for EOF: a child outlived the kill"
+
+
 def test_the_timeout_line_is_not_a_failed_line():
     line = TIMEOUT_LINE.format("scripts/test_a.py")
     assert not re.search(r"test\.sh: FAILED (\S+\.py) \(exit (\d+)\)", line)  # factory/bin/gate's FAILED
