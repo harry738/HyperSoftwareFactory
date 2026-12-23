@@ -25,7 +25,7 @@ def options(args):
         a = args.pop(0)
         if a == "--json":
             opts["--json"] = True
-        elif a == "--last" and args and args[0].isdigit() and int(args[0]) > 0:
+        elif a == "--last" and args and args[0].isascii() and args[0].isdigit() and int(args[0]) > 0:
             opts["--last"] = int(args.pop(0))
         else:
             return None
