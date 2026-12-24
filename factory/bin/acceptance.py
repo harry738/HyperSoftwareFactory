@@ -27,6 +27,7 @@ ISSUE_HEADING = re.compile(r"#{1,6}\s*acceptance(?:\s+criteria)?\s*:?|(\*\*|__)a
 OTHER_HEADING = re.compile(r"#{1,6}\s|(\*\*|__)[^*_].*\1:?$")
 SCOPE_HEADING = re.compile(r"#{1,6}\s*out of scope\s*:?|(\*\*|__)out of scope[.:]?\1:?|out of scope:", re.I)
 REQ_HEADING = re.compile(r"#{1,6}\s*requirements\s*:?|(\*\*|__)requirements[.:]?\1:?|requirements:", re.I)
+REQ_SECTION = re.compile(r"# requirements$|#{2,6} .*\brequirements|## requirements")
 LABEL = re.compile(r"[A-Za-z][^:]{0,60}:")  # `Out of scope:` on a line of its own, not indented
 ENDS_ITEM = re.compile(r"[`~]{3}|>|[-_*]{3,}\s*$")  # a fence, quote or rule under a list item is not more of its text
 ITEM = re.compile(r"(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.*)")
@@ -147,19 +148,49 @@ def problems(issue_md, spec_md, rescoped=False):
     return " ".join(why + requirement_problems(issue_md, spec_md, rescoped))
 
 
+def indent_fences(text):
+    """`text` with the lines in each code fence indented, so that no heading in one counts. An indented fence is left
+    as it is: it may end with its list item, before its closing line."""
+    fence, lines = "", []
+    for line in text.split("\n"):
+        m = re.match(r"(`{3,})[^`]*$|(~{3,})", line)
+        if fence and re.fullmatch(rf" {{0,3}}{fence}{fence[0]}*\s*", line):
+            fence = ""
+        elif fence:
+            line = "    " + line
+        elif m:
+            fence = m.group(1) or m.group(2)
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def requirement_headings(spec_md):
+    """Each heading that says requirements, at any level or as a `Requirements:` label. The spec's `# Title` may use the word."""
+    heads, lines = [], spec_md.split("\n")
+    for line, after in zip(lines, lines[1:] + [""]):
+        rule = re.fullmatch(r" {0,3}(?:(=+)|-+)\s*", after)  # underlined: a heading too
+        if rule and re.match(r" {0,3}[^\s#]", line) and not ITEM.fullmatch(line.strip()):
+            line = ("# " if rule.group(1) else "## ") + line
+        if re.match(r" {0,3}\S", line) and (REQ_HEADING.fullmatch(line.strip()) or REQ_SECTION.match(norm(line))):
+            heads.append(norm(line))
+    return heads
+
+
 def requirement_problems(issue_md, spec_md, rescoped=False):
     """Why the spec does not carry the issue's requirements, one reason each: [] when it does or the issue lists none."""
     reqs = issue_criteria(issue_md, REQ_HEADING)
     if not reqs:
         return []
-    entries, twice = spec_entries(spec_md, "Requirements", REQ_ENTRY, indented=True)
     acs, own = spec_entries(spec_md)[0], issue_criteria(issue_md)
+    spec_md = indent_fences(spec_md)
+    entries, twice = spec_entries(spec_md, "Requirements", REQ_ENTRY, indented=True)
     # An ID may be given in any form (a table, a heading, `req-01`), so each may be named only once in the section.
     said, words = norm(" ".join(section(spec_md, "Requirements"))), " ".join(reqs)
     count = lambda n, text: len(re.findall(rf"\breq\W*0*{n}\b", text))
     twice += [f"REQ-{n}" for n in range(1, len(reqs) + 1) if count(n, said) > 1 + count(n, words)]
     why = [f"{i} is given twice." for i in dict.fromkeys(twice)]
-    if len(re.findall(r"^##\s+Requirements", spec_md, re.I | re.M)) > 1:  # `section` reads only the first
+    heads = requirement_headings(spec_md)
+    if len(heads) > 1:  # `section` reads only the first
         why.append("`## Requirements` is given twice.")
     for n, req in enumerate(reqs, 1):
         text = entries.get(f"REQ-{n}", "")
@@ -183,6 +214,8 @@ def requirement_problems(issue_md, spec_md, rescoped=False):
         elif not REQ_END.fullmatch(rest):
             why.append(f"REQ-{n} adds words to the issue's requirement {n}: after \"{req}\" write only the AC IDs that"
                        " cover it, like `(AC-1, AC-3)`.")
+    if len(heads) < 2 and heads != ["## requirements"]:
+        why.append("Write the heading as `## Requirements`, with no words added.")
     return why
 
 
