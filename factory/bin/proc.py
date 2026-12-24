@@ -1727,6 +1727,18 @@ def _read_no_links(root, name, limit):
             os.close(fd)
 
 
+def rescue_decision(job_folder):
+    """docker mode: what the approver wrote before its run was killed, copied from its output folder as `run` would have,
+    unless it is an APPROVE: that one is asked for again."""
+    out = Path(job_folder).parents[1] / "runs" / Path(job_folder).name / "approver" / "out"
+    for name in ("decision.md", "job/decision.md"):  # the two places `run` copies it from
+        data = read_output(out, name)
+        if data is not None:
+            if data.split(b"\n", 1)[0].strip() != b"APPROVE":
+                (Path(job_folder) / "decision.md").write_bytes(data)
+            return
+
+
 def bash():  # Windows: outside Git Bash, "bash" on PATH is WSL, which can't read E:/ paths
     git = shutil.which("git") if WINDOWS else None
     for root in (Path(git).resolve().parents[1:3] if git else ()):
