@@ -1,0 +1,111 @@
+"""Stable requirement IDs (RM-010, slice 4): the items under the issue's `Requirements` heading get IDs REQ-1, REQ-2,
+... by order, and the spec must carry each as `REQ-N: <the issue's words> (AC-1, AC-3)` under `## Requirements`,
+naming at least one AC ID it has. No heading in the issue: nothing changes.
+
+Run from anywhere: python factory/test_requirement_ids.py
+"""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "bin"))
+import acceptance
+
+HEAD = "# Issue #1: x\n\n## Body\n\n"
+AC = "> ## Acceptance\n> - feature.txt exists\n> - it says hello\n"
+ISSUE = HEAD + "> ## Requirements\n> - Users can `log in`.\n> - Sessions end after an hour\n>\n" + AC
+ACS = "## Acceptance criteria\n1. AC-1: feature.txt exists. Check: ls\n2. AC-2: it says hello. Check: cat\n"
+REQ1, REQ2 = "1. REQ-1: Users can log in (AC-1, AC-2)\n", "2. REQ-2: Sessions end after an hour (AC-2)\n"
+
+
+def spec(*lines):
+    return "## Requirements\n" + "".join(lines) + "\n" + ACS
+
+
+def problems(*lines, rescoped=False):
+    return acceptance.problems(ISSUE, spec(*lines), rescoped)
+
+
+def test_requirements_get_ids_by_order():
+    reqs = lambda issue: acceptance.issue_criteria(issue, acceptance.REQ_HEADING)
+    for heading in ("## Requirements", "**Requirements**", "Requirements:"):
+        issue = HEAD + f"> {heading}\n> - one\n>   goes on\n> 2. two\n>\n"
+        for after in ("> ## Notes\n", "> **Notes**\n", "> Notes:\n"):
+            assert reqs(issue + after + "> - not one\n") == ["one goes on", "two"], (heading, after)
+        # Neither list takes the other's items, whichever comes first.
+        scope = "> Out of scope:\n> - a page\n"
+        for whole in (issue + AC + scope, HEAD + AC + scope + issue.removeprefix(HEAD)):
+            assert reqs(whole) == ["one goes on", "two"], whole
+            assert acceptance.issue_criteria(whole) == ["feature.txt exists", "it says hello"], whole
+            assert acceptance.issue_criteria(whole, acceptance.SCOPE_HEADING) == ["a page"], whole
+    assert reqs(HEAD + "> The Requirements: see below\n> - one\n") == []
+
+
+def test_empty_requirements_label_before_acceptance_takes_no_items():
+    for after in ("Acceptance:", "Acceptance criteria:", "Out of scope:"):
+        issue = HEAD + f"> Requirements:\n>\n> {after}\n> - one\n"
+        assert acceptance.issue_criteria(issue, acceptance.REQ_HEADING) == [], after
+    issue = HEAD + "> Requirements:\n> The system must:\n> - one\n"
+    assert acceptance.issue_criteria(issue, acceptance.REQ_HEADING) == ["one"], "a lead-in label does not hide the list"
+
+
+def test_dropped_or_reworded_requirement_is_refused():
+    assert problems(REQ1, REQ2) == "", problems(REQ1, REQ2)
+    dropped = problems(REQ1)
+    assert dropped.startswith("REQ-2 must carry the issue's requirement 2 word for word"), dropped
+    assert '"sessions end after an hour"' in dropped and "REQ-1" not in dropped, dropped
+    reworded = problems(REQ1.replace("Users", "Admins"), REQ2)
+    assert reworded.startswith("REQ-1 must carry") and '"users can log in"' in reworded, reworded
+    # The words with no ID, and the entries under another heading: not carried.
+    assert "REQ-1 must carry" in problems("1. Users can log in (AC-1)\n", REQ2)
+    assert "REQ-1 must carry" in acceptance.problems(ISSUE, ACS + REQ1 + REQ2)
+
+
+def test_requirement_needs_a_real_ac_id():
+    none = problems(REQ1, "2. REQ-2: Sessions end after an hour\n")
+    assert none.startswith("REQ-2 names no acceptance criterion") and "REQ-1" not in none, none
+    unknown = problems(REQ1, "2. REQ-2: Sessions end after an hour (AC-9)\n")
+    assert unknown == "REQ-2 names AC-9, which is not under the spec's `## Acceptance criteria`.", unknown
+    mixed = problems(REQ1, "2. REQ-2: Sessions end after an hour (AC-1, AC-9)\n")
+    assert mixed == unknown, mixed
+    # Markdown marks and an indented line do not hide the mapping.
+    assert problems(REQ1, "- **REQ-2**: Sessions end after an hour\n  (`AC-1`)\n") == ""
+
+
+def test_ac_id_inside_the_quoted_words_or_a_later_plain_bullet_does_not_count():
+    issue = HEAD + "> ## Requirements\n> - keep AC-1 true\n>\n" + AC
+    said = acceptance.problems(issue, spec("1. REQ-1: keep AC-1 true\n"))
+    assert said.startswith("REQ-1 names no acceptance criterion"), said
+    assert acceptance.problems(issue, spec("1. REQ-1: keep AC-1 true (AC-1)\n")) == ""
+    for later in ("- also see AC-1\n", "3. also see AC-1\n", "\nAll of it is in AC-1.\n", "### Notes on AC-1\n"):
+        said = problems(REQ1, "2. REQ-2: Sessions end after an hour\n", later)
+        assert said.startswith("REQ-2 names no acceptance criterion"), (later, said)
+
+
+def test_duplicate_req_id_is_refused():
+    assert problems(REQ1, REQ2, REQ1) == "REQ-1 is given twice."
+
+
+def test_out_of_scope_requirement_needs_a_rescope():
+    marked = "2. REQ-2: Sessions end after an hour. Out of scope: intake left it out\n"
+    assert problems(REQ1, marked) == "REQ-2 is marked out of scope, but intake did not rescope the issue."
+    assert problems(REQ1, marked, rescoped=True) == ""
+    assert "marked out of scope" in problems(REQ1, REQ2.rstrip() + " Out of scope: later\n"), "an AC ID does not excuse the mark"
+    assert problems(REQ1, "2. REQ-2: Sessions end after an hour. Out of scope\n", rescoped=True).startswith("REQ-2 names no"), \
+        "the mark needs a reason"
+    assert "REQ-2 must carry" in problems(REQ1, rescoped=True), "a rescope does not let a requirement go missing"
+
+
+def test_no_requirements_heading_changes_nothing():
+    for plain in (HEAD + AC, HEAD + "> ## Requirements\n> As we discussed.\n>\n" + AC):
+        assert acceptance.issue_criteria(plain, acceptance.REQ_HEADING) == []
+        for text in (ACS, spec("1. A free-text requirement\n"), spec("- REQ-1: its own\n- REQ-1: twice (AC-9)\n")):
+            assert acceptance.problems(plain, text) == "", text
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print("ok", name, flush=True)
+    print("all passed")

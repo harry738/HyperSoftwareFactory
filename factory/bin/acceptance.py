@@ -14,7 +14,11 @@ line `NARROWED: AC-<n>: <why>`. Then the job stops for a person (`narrowings`): 
 
 Explicit scope constraints: the list items under the issue's `Out of scope` heading get IDs OOS-1, OOS-2, ... the
 same way. The spec carries each as `OOS-N: <the issue's words>` under `## Out of scope`, and the code review gives
-`OOS-N: RESPECTED` or `VIOLATED` under `## Scope`; a VIOLATED or missing verdict counts like a FAIL."""
+`OOS-N: RESPECTED` or `VIOLATED` under `## Scope`; a VIOLATED or missing verdict counts like a FAIL.
+
+Stable requirement IDs: the list items under the issue's `Requirements` heading get IDs REQ-1, REQ-2, ... the same
+way. The spec carries each as `REQ-N: <the issue's words> (AC-1, AC-3)` under `## Requirements`, naming at least one
+AC ID it has, so the verdicts on those ACs cover the requirement (`requirement_problems`)."""
 
 import re
 
@@ -22,10 +26,11 @@ ISSUE_HEADING = re.compile(r"#{1,6}\s*acceptance(?:\s+criteria)?\s*:?|(\*\*|__)a
                            r"|acceptance(?: criteria)?:", re.I)
 OTHER_HEADING = re.compile(r"#{1,6}\s|(\*\*|__)[^*_].*\1:?$")
 SCOPE_HEADING = re.compile(r"#{1,6}\s*out of scope\s*:?|(\*\*|__)out of scope[.:]?\1:?|out of scope:", re.I)
+REQ_HEADING = re.compile(r"#{1,6}\s*requirements\s*:?|(\*\*|__)requirements[.:]?\1:?|requirements:", re.I)
 LABEL = re.compile(r"[A-Za-z][^:]{0,60}:")  # `Out of scope:` on a line of its own, not indented
 ITEM = re.compile(r"(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.*)")
-SPEC_ENTRY, SCOPE_ENTRY = (re.compile(rf"(\s*)((?:[-*+]|\d+[.)])?)\s*[*_`]*({p}-\d+)\b[*_`]*[:.)]?\s*(.*)")
-                           for p in ("AC", "OOS"))
+SPEC_ENTRY, SCOPE_ENTRY, REQ_ENTRY = (
+    re.compile(rf"(\s*)((?:[-*+]|\d+[.)])?)\s*[*_`]*({p}-\d+)\b[*_`]*[:.)]?\s*(.*)") for p in ("AC", "OOS", "REQ"))
 NARROWED = re.compile(r"\s*(?:[-*+]\s+)?[*_`]*NARROWED:[*_`]*\s*[*_`]*(AC-\d+)\b[*_`]*\W*(.*)")
 VERDICT = re.compile(r"\b(AC-\d+)\b\W*(PASS|FAIL)\b")
 SCOPE_VERDICT = re.compile(r"\b(OOS-\d+)\b\W*(RESPECTED|VIOLATED)\b")
@@ -42,7 +47,8 @@ def issue_body(issue_md):
 
 
 def issue_criteria(issue_md, heading=ISSUE_HEADING):
-    """The issue's acceptance criteria, in order: criterion N is AC-N. With SCOPE_HEADING, item N is OOS-N."""
+    """The issue's acceptance criteria, in order: criterion N is AC-N. With SCOPE_HEADING, item N is OOS-N;
+    with REQ_HEADING, REQ-N."""
     criteria, inside = [], False
     for line in issue_body(issue_md):
         bare = line.strip()
@@ -53,6 +59,8 @@ def issue_criteria(issue_md, heading=ISSUE_HEADING):
             continue
         if OTHER_HEADING.match(bare) or (criteria and LABEL.fullmatch(line)):
             break
+        if heading is REQ_HEADING and (ISSUE_HEADING.fullmatch(bare) or SCOPE_HEADING.fullmatch(bare)):
+            break  # an empty `Requirements:` does not take the next list's items
         item = ITEM.fullmatch(line)
         if item:
             criteria.append(item.group(1))
@@ -67,8 +75,9 @@ def section(text, heading):
     return m.group(1).splitlines() if m else []
 
 
-def spec_entries(spec_md, heading="Acceptance", entry=SPEC_ENTRY):
-    """{AC-N: its text} from the spec's `## Acceptance criteria`, and any ID given twice."""
+def spec_entries(spec_md, heading="Acceptance", entry=SPEC_ENTRY, indented=False):
+    """{AC-N: its text} from the spec's `## Acceptance criteria`, and any ID given twice. With `indented`, only an
+    indented line goes on the entry before it: any other line ends that entry."""
     entries, twice, last = {}, [], None
     for line in section(spec_md, heading):
         m = entry.fullmatch(line)
@@ -77,6 +86,8 @@ def spec_entries(spec_md, heading="Acceptance", entry=SPEC_ENTRY):
             if last in entries:
                 twice.append(last)
             entries[last] = m.group(4)
+        elif indented and line[:1].strip():
+            last = None
         elif last:
             entries[last] += " " + line.strip()
     return {k: norm(v) for k, v in entries.items()}, twice
@@ -121,7 +132,33 @@ def problems(issue_md, spec_md, rescoped=False):
     why += [f"{i} is given twice." for i in dict.fromkeys(twice)]
     why += [f"OOS-{n} must carry the issue's out-of-scope item {n} word for word under `## Out of scope`: \"{item}\"."
             for n, item in enumerate(issue_criteria(issue_md, SCOPE_HEADING), 1) if item not in scope.get(f"OOS-{n}", "")]
-    return " ".join(why)
+    return " ".join(why + requirement_problems(issue_md, spec_md, rescoped))
+
+
+def requirement_problems(issue_md, spec_md, rescoped=False):
+    """Why the spec does not carry the issue's requirements, one reason each: [] when it does or the issue lists none."""
+    reqs = issue_criteria(issue_md, REQ_HEADING)
+    if not reqs:
+        return []
+    entries, twice = spec_entries(spec_md, "Requirements", REQ_ENTRY, indented=True)
+    acs = spec_entries(spec_md)[0]
+    why = [f"{i} is given twice." for i in dict.fromkeys(twice)]
+    for n, req in enumerate(reqs, 1):
+        text = entries.get(f"REQ-{n}", "")
+        if req not in text:
+            why.append(f"REQ-{n} must carry the issue's requirement {n} word for word under `## Requirements`: \"{req}\".")
+            continue
+        # ponytail: checks that the ACs named exist, not that they cover the requirement; the reviewers judge that.
+        rest = text.replace(req, " ")  # an AC ID in the issue's own words is not the mapping
+        named = [i.upper() for i in dict.fromkeys(re.findall(r"\bac-\d+\b", rest))]
+        unknown = [i for i in named if i not in acs]
+        if unknown:
+            why.append(f"REQ-{n} names {', '.join(unknown)}, which is not under the spec's `## Acceptance criteria`.")
+        if "out of scope" in rest and not rescoped:
+            why.append(f"REQ-{n} is marked out of scope, but intake did not rescope the issue.")
+        elif not named and not re.search(r"out of scope:\s*\S", rest):
+            why.append(f"REQ-{n} names no acceptance criterion: end it with the AC IDs that cover it, like `(AC-1, AC-3)`.")
+    return why
 
 
 def scope_entries(spec_md):

@@ -45,7 +45,8 @@ Where this lives in the codebase: the files, components and data involved, and
 how they work today. Cite paths.
 
 ## Requirements
-Numbered list of what must be true when the work is done.
+1. REQ-1: <the issue's requirement 1, word for word> (AC-1, AC-3)
+2. ... then your own: what else must be true when the work is done.
 
 ## Acceptance criteria
 1. AC-1: <the issue's acceptance criterion 1, word for word>. Check: <how to verify it>
@@ -86,6 +87,16 @@ The approver escalates to a human when one of these is a product decision.
   constraints: item N is `OOS-N`. Copy each word for word after its ID under
   `## Out of scope`, in the same order; the script refuses a spec that drops
   or rewords one, as it does for an AC. With no such heading, add no OOS IDs.
+- The list items under the issue's `Requirements` heading are its
+  requirements: item N is `REQ-N`. Under `## Requirements`, in the same order,
+  write each as `REQ-N: <the issue's words, exactly> (AC-1, AC-3)`, where the
+  brackets name every acceptance criterion in this spec that covers it, at
+  least one. If none does, add one. Keep an entry on one line, or indent the
+  lines it goes on over. Number your own requirements after the issue's. The
+  script refuses a spec that drops or rewords one, gives a REQ ID twice, or
+  names no AC ID or one the spec does not have. Only when intake says
+  `RESCOPED: yes` and leaves one out, write `Out of scope: <why>` in place of
+  the AC IDs. With no such heading, add nothing special: a plain numbered list.
 - Don't stop to ask. Intake already asked the author everything only they
   could answer. Make the remaining calls yourself and list them under
   Assumptions.
