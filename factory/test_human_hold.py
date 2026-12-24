@@ -529,6 +529,84 @@ def test_a_limit_whose_hand_off_failed_can_still_be_retried():
     assert step(("APPROVE", OK)) == "merging"
 
 
+def test_a_person_sees_the_escalate_before_an_answer_counts():
+    """A stop writes over the approver's ESCALATE, or is posted before it: `job feedback` answers what was posted."""
+    fresh()
+    with contextlib.suppress(Kill):
+        step(("ESCALATE", OK, kill))
+    ok("stop", ID, stdin="stopped by hand")
+    assert "stopped by hand" in W.posted[-1] and "the approver says ESCALATE" in W.posted[-1], W.posted
+    ok("feedback", ID, stdin="go on")
+    rebuild()
+    assert step(("APPROVE", OK)) == "merging", "the person answered both"
+    for answer in ("feedback", "comment"):
+        fresh()
+        ok("stop", ID, stdin="stopped by hand")
+        (job.JOBS.parent / "runs" / ID / "approver" / "out").mkdir(parents=True)
+        late_escalate()
+        W.comments = [{"createdAt": "2998-01-01T00:00:00Z", "body": "/factory go on", "author": {"login": "op"}}]
+        done, said = job_cmd(*(("feedback", ID) if answer == "feedback" else ("pr-feedback", ID)), stdin="go on")
+        assert "after the job stopped" in said and not done, said
+        assert record()["stage"] == "needs-human" and "the approver says ESCALATE" in W.posted[-1], W.posted
+        ok("feedback", ID, stdin="go on")
+        rebuild()
+        assert step(("APPROVE", OK)) == "merging", answer
+
+
+def test_feedback_is_refused_only_for_an_answer_that_came_after_the_stop():
+    fresh()
+    waits(step(("ESCALATE", OK)))
+    ok("feedback", ID, stdin="go on")
+    ok("stop", ID, stdin="stopped in build")  # round 1's answered ESCALATE is still in the output folder
+    ok("feedback", ID, stdin="go on")
+    rebuild()
+    assert step(("APPROVE", OK)) == "merging"
+    fresh()
+    waits(step((None, TIMEOUT)))
+    late_escalate()
+    W.ci_red = True
+    ok("pr-feedback", ID)  # nobody answered, so CI may start its round, and the hold stays
+    rebuild()
+    waits(step(("APPROVE", OK)))
+
+
+def test_an_answer_the_factory_cannot_read_goes_to_a_person():
+    for text, end in ((b"ESCALATE\n" + b"x" * (proc.OUTPUT_LIMIT + 1), "file"), (b"ESCALATE\n", "folder")):
+        fresh()
+        out = job.JOBS.parent / "runs" / ID / "approver" / "out" / "decision.md"
+        W.script = [(text, OK, lambda out=out, end=end: end == "folder" and (out.unlink(), out.mkdir()))]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with contextlib.suppress(run.Halt):
+                run.step(record())
+        if record()["stage"] == "approve":
+            step(("APPROVE", OK))
+        waits(record()["stage"])
+        assert W.asked == 1 and "could not be read" in W.posted[-1], (end, W.asked, W.posted)
+        ok("feedback", ID, stdin="go on")
+        rebuild()
+        assert step(("APPROVE", OK)) == "merging", "the old answer was taken for this round's"
+
+
+def test_a_rescued_approve_never_stands_for_the_next_approver():
+    for text in (b"APPROVE\rignored", b"APPROVE\r\nok", b" APPROVE \nok"):
+        fresh()
+        with contextlib.suppress(Kill):
+            step((text, OK, kill))
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.suppress(run.Halt):
+            step((None, OK))
+        assert W.asked == 2 and record()["stage"] == "approve", text
+
+
+def test_a_stop_from_before_the_update_can_still_be_retried():
+    """Its hand-off failed under the version before this one, which kept no `stopped_why`."""
+    fresh()
+    (D / "decision.md").write_text("ESCALATE\n\n## Why\nstopped: a limit\n")
+    (D / "job.json").write_text(json.dumps({**record(), "stopped_in": "approve"}))
+    waits(step(("APPROVE", OK)))
+    assert record()["stopped_in"] == "approve"
+    retry()
+
+
 # ---- E: a second attempt does not replace the ESCALATE ----------------------------
 
 
