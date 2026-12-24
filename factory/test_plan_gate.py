@@ -164,6 +164,13 @@ def test_the_gate_holds_only_the_first_build():
     assert code == 0 and (load()["stage"], load()["round"]) == ("build", 2), out
 
 
+def test_the_gate_holds_no_move_but_the_one_to_build():
+    setup(stage="intake")
+    (D / "intake.md").write_text("DECISION: NEEDS-INFO\nRISK: medium\n\nwhich one?\n")
+    code, out = job("advance", "job-5", "needs-info")
+    assert code == 0 and load()["stage"] == "needs-info", out
+
+
 def test_the_refusal_names_steps_that_work():
     """The gate turned on while a run was in spec: the run's advance is refused, and the text says how to go on."""
     setup(stage="spec")
