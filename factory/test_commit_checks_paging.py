@@ -53,6 +53,7 @@ class Github:
             if self.total is not None:
                 body["total_count"] = len(self.lists[key]) if self.total is True else self.total
             out = json.dumps(body)
+        assert not (check and code), "the real run raises here"
         return SimpleNamespace(returncode=code, stdout=out, stderr="")
 
 
@@ -199,6 +200,19 @@ def test_a_status_posted_again_between_two_pages_does_not_hide_a_failure():
     with factory(github, recorded=["late"]) as job:
         assert job.commit_checks("main")[-1] == UNREAD
         assert job.base_red() == (["late"], None) and job.red_recorded() == ["late"]
+
+
+def test_an_empty_page_ends_the_reading_and_is_not_complete():
+    github = Github(GREEN_RUNS, total=150)  # GitHub counts more than it lists
+    with factory(github) as job:
+        assert job.commit_checks("main")[-1] == UNREAD
+        assert github.urls[:3] == [RUNS_URL, RUNS_URL + "&page=2", STATUS_URL], github.urls
+
+
+def test_only_a_pending_commit_status_is_unfinished():
+    with factory(Github(statuses=[status("a", "pending"), status("b"), status("c", "failure")])) as job:
+        assert job.commit_checks("main") == [("a", "pending", "pending"), ("b", "completed", "success"),
+                                             ("c", "completed", "failure")]
 
 
 def test_every_entry_counts_with_or_without_an_id():
