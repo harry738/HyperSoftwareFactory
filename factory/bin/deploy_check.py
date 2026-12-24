@@ -123,8 +123,6 @@ def check(home, project, commit):
     if not SHA.fullmatch(commit):
         raise ValueError(f"{commit!r} is not a full lowercase commit id")
     work = Path(home) / "work" / project
-    if not is_commit(work / "repo", commit):
-        raise ValueError(f"no commit {commit} in {work / 'repo'}; fetch first")
     config = json.loads((Path(home) / "projects" / project / "config.json").read_text(encoding="utf-8"))
     base = f"origin/{config.get('base_branch', 'main')}"
     # off that line the reviewed head can bring along base commits its first parent lacks, which no review of it saw

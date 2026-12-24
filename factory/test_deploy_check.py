@@ -127,11 +127,13 @@ def test_a_merge_commit_a_squash_and_a_moved_base_pass():
 def test_only_a_changelog_fragment_may_be_added_at_the_merge():
     sign(HEAD)
     ok(merge(HEAD, BASE, {"changelog.d/x.md": "### Added\n"}))
+    ok(merge(HEAD, BASE, {"changelog.d/x.md": "### Added\n", "changelog.d/y.md": "### Fixed\n"}))
     refused(merge(HEAD, BASE, {"extra.txt": "unreviewed\n"}), NONE)
     refused(merge(HEAD, BASE, {"feature.txt": "not what was reviewed\n"}), NONE)
     refused(merge(HEAD, BASE, {"changelog.d/sub/x.md": "x\n"}), NONE)
     blob = git("rev-parse", f"{BASE}:a.txt")
     refused(merge(HEAD, BASE, index=[f"120000,{blob},changelog.d/x.md"]), NONE)
+    refused(merge(HEAD, BASE, {"changelog.d/a.md": "x\n"}, index=[f"120000,{blob},changelog.d/x.md"]), NONE)
     refused(merge(HEAD, BASE, index=[f"160000,{BASE},changelog.d/x.md"]), NONE)
 
 
@@ -246,9 +248,12 @@ def test_a_bad_bundle_is_refused_with_its_problem():
             (drop(evidence.POLICY), "one policy-hash entry"),
             (lambda e: e[-1].update(sha256="0" * 64), "policy-hash"),
             (lambda e: e[-1].pop("policy"), "policy-hash"),
+            (lambda e: e.insert(4, {"kind": "separation", "builder": None}), "no family"),
             (lambda e: e.insert(4, {"kind": "separation", "builder": {"ref": "x/y", "family": None}}), "no family")):
         sign(HEAD, change)
         refused(merged, why)
+    sign(HEAD, lambda e: e.insert(4, {"kind": "separation", "builder": {"ref": "x/y", "family": "x"}}))
+    ok(merged)
     sign(HEAD)
     (FOLDER / "holdouts" / "round-1-holdouts.log").write_bytes(b"edited\n")
     refused(merged, "changed since the bundle was signed")
