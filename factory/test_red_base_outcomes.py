@@ -61,11 +61,11 @@ def test_passing_outcomes_clear_it():
 
 def test_a_check_that_proves_nothing_does_not_stop_a_line_that_was_running():
     out, red = line(["success", "cancelled"], was=())
-    assert red == [] and "line stopped" not in out, (out, red)
+    assert (out, red) == ("line: nothing\n", []), (out, red)
 
 
 def test_a_failure_still_replaces_what_was_recorded():
-    out, red = line(["cancelled", "failure"])
+    out, red = line(["cancelled", "failure", None])
     assert red == ["check-1"], (out, red)
 
 
