@@ -146,9 +146,10 @@ def test_a_lower_risk_in_intake_md_does_not_release_the_job():
         (D / "feedback-1.md").write_text("go\n")
         refused("advance", "job-5", "build", why="job plan job-5")
         assert job("plan", "job-5")[0] == 0
-    setup(stage="spec", risk="low")  # raising it still counts
-    assert rate("high") == "high"
-    refused("advance", "job-5", "build", why="job plan job-5")
+    for was in ("medium", "low"):  # raising it still counts
+        setup(stage="spec", risk=was)
+        assert rate("high") == "high"
+        refused("advance", "job-5", "build", why="job plan job-5")
     for kw in ({"stage": "intake"}, {"stage": "spec", "gate": OFF}, {"stage": "spec", "gate": "high"}):
         setup(**kw)  # intake is still rating it, or the gate does not hold it: the file is read as ever
         assert rate("low") == "low", kw
