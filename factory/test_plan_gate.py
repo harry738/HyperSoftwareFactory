@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "factory" / "bin"
 sys.path.insert(0, str(BIN))
 import proc  # noqa: E402
+from testgit import run_git  # noqa: E402
 
 TMP = Path(tempfile.mkdtemp(prefix="factory-plan-gate-"))
 HOME, JOBS = TMP / "home", TMP / "home" / "work" / "demo" / "jobs"
@@ -252,8 +253,7 @@ def test_changed_spec_or_issue_refuses_the_approval():
 
 def test_approval_is_bound_to_the_branch_head():
     wt = TMP / "wt"
-    git = lambda *args: subprocess.run(["git", "-C", str(wt), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
-                                       check=True, capture_output=True)
+    git = lambda *args: run_git(["git", "-C", wt, "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args])
     wt.mkdir()
     git("init", "-q", "-b", "factory/job-5")
     git("commit", "-q", "--allow-empty", "-m", "one")
