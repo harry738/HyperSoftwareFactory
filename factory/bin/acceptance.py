@@ -27,7 +27,7 @@ ISSUE_HEADING = re.compile(r"#{1,6}\s*acceptance(?:\s+criteria)?\s*:?|(\*\*|__)a
 OTHER_HEADING = re.compile(r"#{1,6}\s|(\*\*|__)[^*_].*\1:?$")
 SCOPE_HEADING = re.compile(r"#{1,6}\s*out of scope\s*:?|(\*\*|__)out of scope[.:]?\1:?|out of scope:", re.I)
 REQ_HEADING = re.compile(r"#{1,6}\s*requirements\s*:?|(\*\*|__)requirements[.:]?\1:?|requirements:", re.I)
-REQ_SECTION = re.compile(r"# requirements$|#{2,6} .*\brequirements|## requirements")
+REQ_SECTION = re.compile(r"# requirements$|#{2,6} .*\brequirements")
 LABEL = re.compile(r"[A-Za-z][^:]{0,60}:")  # `Out of scope:` on a line of its own, not indented
 ENDS_ITEM = re.compile(r"[`~]{3}|>|[-_*]{3,}\s*$")  # a fence, quote or rule under a list item is not more of its text
 ITEM = re.compile(r"(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.*)")
@@ -216,6 +216,9 @@ def requirement_problems(issue_md, spec_md, rescoped=False):
                        " cover it, like `(AC-1, AC-3)`.")
     if len(heads) < 2 and heads != ["## requirements"]:
         why.append("Write the heading as `## Requirements`, with no words added.")
+    first = next((line for line in section(spec_md, "Requirements") if line.strip()), "")
+    if first and not REQ_ENTRY.match(first):
+        why.append("Write nothing between `## Requirements` and its first `REQ-N` entry.")
     return why
 
 

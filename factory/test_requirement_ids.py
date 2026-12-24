@@ -230,6 +230,13 @@ def test_requirements_heading_in_a_code_fence_is_not_a_section():
         assert "twice" in acceptance.problems(ISSUE, spec(REQ1, REQ2) + f"\n- x\n{line}\n{narrow}"), line
 
 
+def test_words_before_the_first_requirement_are_refused():
+    for first in ("These hold only for admins:\n", "\n### For admins\n", "- For admins:\n"):
+        said = problems(first, REQ1, REQ2)
+        assert said == "Write nothing between `## Requirements` and its first `REQ-N` entry.", (first, said)
+    assert problems("\n", REQ1, REQ2) == "" and "nothing between" not in problems()
+
+
 def test_no_requirements_heading_changes_nothing():
     for plain in (HEAD + AC, HEAD + "> ## Requirements\n> As we discussed.\n>\n" + AC):
         assert acceptance.issue_criteria(plain, acceptance.REQ_HEADING) == []
