@@ -135,6 +135,21 @@ def test_the_refusal_names_steps_that_work():
     assert "`job plan job-5`" in out and job("plan", "job-5")[0] == 0, out
 
 
+def test_start_refuses_a_spec_edited_after_its_approval():
+    for stage in ("build", "review"):
+        for gate, edit, ok in (("medium", False, True), ("medium", True, False), (OFF, True, True)):
+            setup(gate=gate, stage=stage, round=1)
+            save({**load(), "plan": {"spec_sha256": proc.file_sha256(D / "spec.md")}})
+            if edit:
+                (D / "spec.md").write_text(SPEC + "2. AC-2: one more. Check: ls\n")
+            if ok:
+                assert job("start", "job-5")[0] == 0, (stage, gate)
+            else:
+                refused("start", "job-5", why="not the one `job plan` approved")
+    setup(stage="build", round=1)  # past its spec when plan_gate was turned on: there is no approval to hold it to
+    assert job("start", "job-5")[0] == 0
+
+
 def test_preview_then_approve_moves_to_build_round_1():
     setup()
     before = load()
