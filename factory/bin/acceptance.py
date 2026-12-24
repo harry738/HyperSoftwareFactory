@@ -86,12 +86,14 @@ def section(text, heading):
 def spec_entries(spec_md, heading="Acceptance", entry=SPEC_ENTRY, indented=False):
     """{AC-N: its text} from the spec's `## Acceptance criteria`, and any ID given twice. With `indented`, a line
     with no indent ends the entry before it if it is a list item, a heading or follows a blank line; else, as in
-    Markdown, it goes on that entry."""
-    entries, twice, last, blank = {}, [], None, False
+    Markdown, it goes on that entry, and so does an ID nested under it."""
+    entries, twice, last, blank, depth = {}, [], None, False, 0
     for line in section(spec_md, heading):
         m = entry.fullmatch(line)
-        if m and (m.group(2) or not m.group(1)):  # an indented line with no bullet goes on the entry before it
-            last = m.group(3)
+        indent = len(m.group(1).expandtabs(4)) if m else 0
+        nested = indented and last and indent > depth + 1
+        if m and (m.group(2) or not m.group(1)) and not nested:  # an indented line with no bullet goes on the entry before it
+            last, depth = m.group(3), indent
             if last in entries:
                 twice.append(last)
             entries[last] = m.group(4)

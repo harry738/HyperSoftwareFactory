@@ -136,6 +136,14 @@ def test_second_requirements_section_is_refused():
     assert problems(REQ1, REQ2, again) == "`## Requirements` is given twice."
 
 
+def test_id_nested_under_a_requirement_is_added_words():
+    for nested in ("   - REQ-3: only for admins (AC-1)\n", "\t- REQ-3: only for admins (AC-1)\n"):
+        said = problems(REQ1, nested, REQ2)
+        assert said.startswith("REQ-1 adds words") and "REQ-2" not in said, (nested, said)
+    # An evenly indented list, or one off by a space, is still a list of entries.
+    assert problems("  " + REQ1, "  " + REQ2) == "" and problems(REQ1, " " + REQ2) == ""
+
+
 def test_duplicate_req_id_is_refused():
     assert problems(REQ1, REQ2, REQ1) == "REQ-1 is given twice."
 
