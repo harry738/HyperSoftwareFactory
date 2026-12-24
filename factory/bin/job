@@ -2094,22 +2094,23 @@ CHECK_PAGES = 10
 
 def read_pages(url, key):
     """The entries under `key` on every page of a GitHub list, and whether that is all of them. (None, False) when
-    the first page can't be read."""
-    found, total = [], 0
+    the first page can't be read. An entry read twice (the list shifted between two pages) counts once."""
+    found, total = {}, 0
     for page in range(1, CHECK_PAGES + 1):
         res = run([*GH, "api", url if page == 1 else f"{url}{'&' if '?' in url else '?'}page={page}"], check=False)
         got = json_or_none(res.stdout)
-        if res.returncode or not isinstance(got, dict):
-            return (None if page == 1 else found), False
-        entries = got.get(key, [])
+        entries = got.get(key, []) if isinstance(got, dict) else None
+        if res.returncode or not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+            return (None if page == 1 else list(found.values())), False
         if page > 1 and not entries:
-            return found, False
-        found += entries
+            break
+        for n, entry in enumerate(entries):
+            found[entry["id"] if isinstance(entry.get("id"), int) else (page, n)] = entry
         if isinstance(got.get("total_count"), int):
-            total = got["total_count"]
+            total = max(total, got["total_count"])  # a total that shrank means an entry may have moved to a read page
         if len(found) >= total:
-            return found, True
-    return found, False
+            return list(found.values()), True
+    return list(found.values()), False
 
 
 def commit_checks(ref):

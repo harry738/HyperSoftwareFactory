@@ -119,7 +119,10 @@ def test_one_page_costs_the_same_two_calls_with_or_without_a_total():
 
 
 BROKEN_PAGES = [(1, "{}"), (0, "not json"), (0, "[]"), (0, '{"total_count": 101, "check_runs": []}'),
-                (0, '{"total_count": 101}')]
+                (0, '{"total_count": 101}'), (0, '{"total_count": 101, "check_runs": null}'),
+                (0, '{"total_count": 101, "check_runs": 5}'), (0, '{"total_count": 101, "check_runs": {"name": "x"}}'),
+                (0, '{"total_count": 101, "check_runs": "late"}'), (0, '{"total_count": 101, "check_runs": ["late"]}'),
+                (0, '{"total_count": 101, "check_runs": [null]}')]
 
 
 def test_an_unreadable_page_2_keeps_the_red_from_page_1():
@@ -153,10 +156,47 @@ def test_an_unreadable_page_2_of_statuses_is_marked_too():
 
 def test_an_unreadable_page_1_is_none_and_the_record_stands():
     for key in ("check_runs", "statuses"):
-        for broken in ((1, "{}"), (0, "not json"), (0, "[]")):
+        for broken in ((1, "{}"), (0, "not json"), (0, "[]"), (0, json.dumps({key: None})), (0, json.dumps({key: [5]}))):
             with factory(Github([check_run("tests")], broken={(key, 1): broken}), recorded=["tests"]) as job:
                 assert job.commit_checks("main") is None, (key, broken)
                 assert job.base_red() == (None, None) and job.red_recorded() == ["tests"]
+
+
+def numbered(entries):
+    return [{**entry, "id": n} for n, entry in enumerate(entries, 1)]
+
+
+def page(key, entries, total):
+    return 0, json.dumps({"total_count": total, key: entries})
+
+
+def test_a_list_that_shifts_between_two_pages_is_never_complete():
+    for key, make, size in (("check_runs", check_run, 100), ("statuses", status, 30)):
+        entries = numbered([make(f"check-{n}") for n in range(2 * size + 1)])
+        first, late = entries[:size], entries[size:]
+        shifts = {
+            # one was added at the front after page 1 was read: page 2 starts with the last entry of page 1 again
+            "added": page(key, [first[-1], late[0]], size + 2),
+            # one of page 1 was removed: the first entry of page 2 moved to page 1, already read
+            "removed": page(key, late[1:], 2 * size),
+        }
+        for shift, second in shifts.items():
+            total = size + 1 if shift == "added" else 2 * size + 1
+            github = Github(broken={(key, 1): page(key, first, total), (key, 2): second})  # the other list is empty
+            with factory(github, recorded=["tests"]) as job:
+                checks = job.commit_checks("main")
+                names = [name for name, _, _ in checks]
+                assert checks[-1] == UNREAD and len(names) == len(set(names)), (key, shift, len(checks))
+                assert job.base_red() == (["tests"], None) and job.red_recorded() == ["tests"], (key, shift)
+
+
+def test_every_entry_counts_with_or_without_an_id():
+    same = [check_run("same") for _ in range(101)]  # nothing tells these apart, and all 101 are there
+    for runs in (same, numbered(same), numbered(same[:50]) + same[50:], [{**r, "id": None} for r in same]):
+        github = Github(runs)
+        with factory(github) as job:
+            assert job.commit_checks("main") == [("same", "completed", "success")] * 101
+            assert github.urls == [RUNS_URL, RUNS_URL + "&page=2", STATUS_URL], github.urls
 
 
 def test_reading_stops_after_10_pages():
@@ -174,7 +214,7 @@ if __name__ == "__main__":
             try:
                 test()
                 print(f"ok  {name}", flush=True)
-            except AssertionError as e:
+            except Exception as e:
                 failed += 1
                 print(f"FAIL  {name}: {e!r}"[:300], flush=True)
     print(f"{failed} failed" if failed else "all passed")
