@@ -121,6 +121,16 @@ def test_indented_heading_words_go_on_the_requirement():
         assert acceptance.issue_criteria(issue, acceptance.REQ_HEADING) == ["one"], end
 
 
+def test_unindented_line_right_under_an_issue_item_is_part_of_the_requirement():
+    issue = HEAD + "> ## Requirements\n> - Users can log in\n> with a passkey\n> only\n>\n> A note.\n" + AC
+    assert acceptance.issue_criteria(issue, acceptance.REQ_HEADING) == ["users can log in with a passkey only"]
+    assert acceptance.problems(issue, spec("1. REQ-1: Users can log in with a passkey only (AC-1)\n")) == ""
+    assert acceptance.problems(issue, spec(REQ1)).startswith("REQ-1 must carry"), "a dropped line narrows it"
+    for end in ("---", "```\n> code\n> ```", "> quoted"):  # Markdown ends the item at these
+        issue = HEAD + f"> ## Requirements\n> - one\n> {end}\n> - two\n>\n" + AC
+        assert acceptance.issue_criteria(issue, acceptance.REQ_HEADING) == ["one", "two"], end
+
+
 def test_duplicate_req_id_is_refused():
     assert problems(REQ1, REQ2, REQ1) == "REQ-1 is given twice."
 

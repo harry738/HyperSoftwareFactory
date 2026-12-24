@@ -28,6 +28,7 @@ OTHER_HEADING = re.compile(r"#{1,6}\s|(\*\*|__)[^*_].*\1:?$")
 SCOPE_HEADING = re.compile(r"#{1,6}\s*out of scope\s*:?|(\*\*|__)out of scope[.:]?\1:?|out of scope:", re.I)
 REQ_HEADING = re.compile(r"#{1,6}\s*requirements\s*:?|(\*\*|__)requirements[.:]?\1:?|requirements:", re.I)
 LABEL = re.compile(r"[A-Za-z][^:]{0,60}:")  # `Out of scope:` on a line of its own, not indented
+ENDS_ITEM = re.compile(r"[`~]{3}|>|[-_*]{3,}\s*$")  # a fence, quote or rule under a list item is not more of its text
 ITEM = re.compile(r"(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.*)")
 SPEC_ENTRY, SCOPE_ENTRY, REQ_ENTRY = (
     re.compile(rf"(\s*)((?:[-*+]|\d+[.)])?)\s*[*_`]*({p}-\d+)\b[*_`]*[:.)]?\s*(.*)") for p in ("AC", "OOS", "REQ"))
@@ -49,8 +50,8 @@ def issue_body(issue_md):
 
 def issue_criteria(issue_md, heading=ISSUE_HEADING):
     """The issue's acceptance criteria, in order: criterion N is AC-N. With SCOPE_HEADING, item N is OOS-N;
-    with REQ_HEADING, REQ-N."""
-    criteria, inside = [], False
+    with REQ_HEADING, REQ-N, and an unindented line right under an item is part of it, as in Markdown."""
+    criteria, inside, under = [], False, False
     for line in issue_body(issue_md):
         bare = line.strip()
         # Inside a requirement, an indented `Acceptance:` or the like is the requirement's own words, not a heading.
@@ -67,8 +68,12 @@ def issue_criteria(issue_md, heading=ISSUE_HEADING):
         item = ITEM.fullmatch(line)
         if item:
             criteria.append(item.group(1))
-        elif bare and line[0].isspace() and criteria:  # a criterion that goes on over more lines
+        elif bare and criteria and (line[0].isspace() or (under and not ENDS_ITEM.match(line))):  # it goes on over more lines
             criteria[-1] += " " + bare
+        else:
+            under = False
+            continue
+        under = heading is REQ_HEADING
     return [norm(c) for c in criteria if norm(c)]
 
 
