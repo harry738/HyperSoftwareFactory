@@ -153,6 +153,8 @@ def test_indents_around_the_lists():
     issue = HEAD + ">   ## Acceptance\n> - one\n>   **Notes**\n> - two\n"
     assert acceptance.issue_criteria(issue) == ["one"]
     assert acceptance.spec_entries("## Acceptance criteria\n1. AC-1: one\n   - AC-2: two\n")[0] == {"AC-1": "one", "AC-2": "two"}
+    assert acceptance.spec_entries("## Acceptance criteria\nAC-1: one\n  AC-2 too\n- more\n")[0] == {"AC-1": "one ac-2 too - more"}
+    assert problems("REQ-1: Users can log in (AC-1)\n", "\nREQ-2: Sessions end after an hour\n  (AC-2)\n") == "", "no bullets"
 
 
 def test_duplicate_req_id_is_refused():
