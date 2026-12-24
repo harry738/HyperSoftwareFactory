@@ -774,7 +774,7 @@ def demo_options(args):
 
 
 def test_drive(pace=0, demo=None):
-    """One job end to end in a new temporary home: test_run.py's stand-ins for gh and claude (read from its source,
+    """One job end to end in a new temporary home: run_harness.py's stand-ins for gh and claude (read from its source,
     not run), a local bare repo as origin and one queued issue. Starts no service and writes no cron entry.
     pace: seconds each stand-in stage waits, so a dashboard on this home shows the job move.
     With demo ({"--pace", "--port"}): DEMO_ISSUES instead, each stage --pace seconds long, the dashboard on --port
@@ -784,7 +784,7 @@ def test_drive(pace=0, demo=None):
         die(f"FACTORY_HOME is {real}, a factory home: test-drive makes its own, so unset FACTORY_HOME first")
     tmp = Path(tempfile.mkdtemp(prefix="factory-test-drive-"))
     print(f"test-drive: throwaway home in {tmp} (kept afterwards; delete it when done)", flush=True)
-    fakes = {n.targets[0].id: ast.literal_eval(n.value) for n in ast.parse((TEMPLATES / "test_run.py").read_text(encoding="utf-8")).body
+    fakes = {n.targets[0].id: ast.literal_eval(n.value) for n in ast.parse((TEMPLATES / "run_harness.py").read_text(encoding="utf-8")).body
              if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in ("FAKE_GH", "FAKE_CLAUDE")}
     (tmp / "fake_gh.py").write_text(fakes["FAKE_GH"], encoding="utf-8")
     (tmp / "fake_claude.py").write_text(fakes["FAKE_CLAUDE"], encoding="utf-8")

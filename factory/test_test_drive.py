@@ -229,7 +229,7 @@ def test_ignores_inherited_quota_file():
 def test_stand_in_gh_keeps_every_write_under_concurrent_reads():
     # The demo's dashboard runs `factory check` (only gh reads) while the engine writes, both through the stand-in gh.
     import ast
-    source = (BIN.parent / "test_run.py").read_text(encoding="utf-8")
+    source = (BIN.parent / "run_harness.py").read_text(encoding="utf-8")
     fake = next(ast.literal_eval(n.value) for n in ast.parse(source).body
                 if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "FAKE_GH")
     d = TMP / "gh-race"

@@ -262,8 +262,8 @@ def test_offline_gh_fails_loudly_on_an_unknown_call():
 
 
 def fake_claude():
-    """test_run.py's claude stand-in, read from its source as `factory test-drive` does: its builder writes feature.txt."""
-    tree = ast.parse((BIN.parent / "test_run.py").read_text(encoding="utf-8"))
+    """test_run.py's claude stand-in (in run_harness.py), read from its source as `factory test-drive` does: its builder writes feature.txt."""
+    tree = ast.parse((BIN.parent / "run_harness.py").read_text(encoding="utf-8"))
     return next(ast.literal_eval(n.value) for n in tree.body
                 if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "FAKE_CLAUDE")
 
