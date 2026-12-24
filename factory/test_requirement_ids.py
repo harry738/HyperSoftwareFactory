@@ -54,6 +54,7 @@ def test_dropped_or_reworded_requirement_is_refused():
     dropped = problems(REQ1)
     assert dropped.startswith("REQ-2 must carry the issue's requirement 2 word for word"), dropped
     assert '"sessions end after an hour"' in dropped and "REQ-1" not in dropped, dropped
+    assert "names no" not in dropped, "one reason per requirement"
     reworded = problems(REQ1.replace("Users", "Admins"), REQ2)
     assert reworded.startswith("REQ-1 must carry") and '"users can log in"' in reworded, reworded
     # The words with no ID, and the entries under another heading: not carried.
@@ -87,7 +88,8 @@ def test_words_added_to_a_requirement_are_refused():
                   "Users can log in (AC-1) only if they are admins", "Users can log in (AC-1, for admins only)",
                   "Users can log in (admins only) (AC-1)", "Users can log in, AC-1",
                   # Markdown shows an unindented next line as part of the same item.
-                  "Users can log in (AC-1)\nonly if they are admins", "Users can log in (AC-1)\n**only admins**"):
+                  "Users can log in (AC-1)\nonly if they are admins", "Users can log in (AC-1)\n**only admins**",
+                  "Users can log in (AC-1)\n\n   only if they are admins", "Users can log in (AC-1)\n  - REQ-3: only admins (AC-1)"):
         said = problems(f"1. REQ-1: {added}\n", REQ2)
         assert said.startswith("REQ-1 adds words to the issue's requirement 1"), (added, said)
     before = problems("1. REQ-1: Only admins, not all users can log in (AC-1)\n", REQ2)
@@ -142,6 +144,15 @@ def test_id_nested_under_a_requirement_is_added_words():
         assert said.startswith("REQ-1 adds words") and "REQ-2" not in said, (nested, said)
     # An evenly indented list, or one off by a space, is still a list of entries.
     assert problems("  " + REQ1, "  " + REQ2) == "" and problems(REQ1, " " + REQ2) == ""
+
+
+def test_indents_around_the_lists():
+    reqs = lambda text: acceptance.issue_criteria(HEAD + text, acceptance.REQ_HEADING)
+    assert reqs(">  ## Requirements\n>   for all:\n> - one\n>\n>   more\n") == ["one more"]
+    # The acceptance list is read as before: an indented heading starts or ends it, a nested ID is its own entry.
+    issue = HEAD + ">   ## Acceptance\n> - one\n>   **Notes**\n> - two\n"
+    assert acceptance.issue_criteria(issue) == ["one"]
+    assert acceptance.spec_entries("## Acceptance criteria\n1. AC-1: one\n   - AC-2: two\n")[0] == {"AC-1": "one", "AC-2": "two"}
 
 
 def test_duplicate_req_id_is_refused():
