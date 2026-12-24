@@ -94,7 +94,8 @@ covers path other than tests absent at the merge-base and the head records an in
 before or after a run records nothing. In docker mode (slice 5b) each head run, then each revert run, gets its own fresh
 checkout at runs/<job>/gate/work once the gate's is deleted, built as the gate's is but without setup.sh, with any
 revert applied by host git before its checks container starts, and deleted after it, with no host git run in it again:
-nothing checks.sh or another property check wrote is in it. With config.json `property_ledger` off (the default) the verdict never changes. With
+nothing checks.sh or another property check wrote is in it. With config.json `property_ledger` off (the default) the
+verdict never changes. With
 it on, a property that is stale, unproven, failing or did not run this time, a spec AC id with no property row (even
 with no ledger), or a ledger or spec that cannot be read fails the gate, and the line is `PROPERTIES: FAIL <id> <state>,
 ...` when nothing else failed it. A fresh ledger never turns a FAIL into a PASS.

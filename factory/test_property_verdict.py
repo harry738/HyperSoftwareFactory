@@ -18,6 +18,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,6 +37,7 @@ BOTH = [PROVEN, {**PROVEN, "id": "AC-2", "ac": "AC-2"}]
 OFF = ({}, {"property_ledger": None}, {"property_ledger": False})
 ON = {"property_ledger": True}
 SHA = "0" * 64  # a checks.sh hash for rows no gate wrote
+ONE_CASE = threading.Lock()  # gate.JOBS is one value, and the tests run side by side
 FRESH = (("revert", "fail"), ("head", "pass"))
 
 # The stand-in container marks its checkout. BREACH gets a line when a property container is given a checkout another
@@ -147,9 +150,10 @@ class Case:
 
     def verdict(self, config=ON, others_ok=True, unrun=()):
         """(PROPERTIES line or None, whether the properties fail the gate), with no run of the gate"""
-        gate.JOBS = self.d.parent
-        return gate.properties_verdict(self.job, self.repo, "HEAD", SHA, gate.proc.property_ledger_on(config),
-                                       others_ok, list(unrun))
+        with ONE_CASE:
+            gate.JOBS = self.d.parent
+            return gate.properties_verdict(self.job, self.repo, "HEAD", SHA, gate.proc.property_ledger_on(config),
+                                           others_ok, list(unrun))
 
     def append(self, line):
         with open(self.d / ledger.FILE, "a", encoding="utf-8") as f:
@@ -204,14 +208,23 @@ def assert_fails(case, *names, config=ON, args=(), checks="exit 0\n"):
 
 
 def test_each_bad_state_fails_the_verdict_only_with_the_key_on():
-    for name, results, state in (("failing", [("head", "fail")], "failing"), ("blind", [("head", "pass")], "unproven"),
-                                 ("absent", [("invalid", "fail")], "unproven"), ("never-ran", [], "unproven")):
-        case = Case(name, BOTH)
-        case.record("AC-1", *results)
-        case.record("AC-2", *FRESH)
-        assert assert_verdict(case, f"1 fresh, 1 {state} (AC-1)", f"AC-1 {state}").endswith(f"FAIL AC-1 {state}"), name
-        for value in ("off", 0, ""):  # odd values turn the key on
-            assert case.verdict({"property_ledger": value}) == (f"PROPERTIES: FAIL AC-1 {state}", True), value
+    rows = {"AC-1": FRESH, "failing": [("head", "fail")], "blind": [("head", "pass")], "absent": [("invalid", "fail")],
+            "never-ran": []}
+    case = Case("states", [{**PROVEN, "id": id} for id in rows], spec=ONE)
+    for id, results in rows.items():
+        case.record(id, *results)
+    bad = "absent unproven, blind unproven, never-ran unproven, failing failing"
+    line = assert_verdict(case, "1 fresh, 3 unproven (absent blind never-ran), 1 failing (failing)", bad)
+    assert line == f"PROPERTIES: FAIL {bad}"
+    for value in ("off", 0, ""):  # odd values turn the key on
+        assert case.verdict({"property_ledger": value}) == (line, True), value
+
+
+def test_a_stale_property_fails_the_verdict():
+    case = Case("stale", [PROVEN], spec=ONE)
+    case.record("AC-1", *FRESH)
+    commit(case.repo, "x = 3\n")  # the covered code moved past the last pass
+    assert_verdict(case, "1 stale (AC-1)", "AC-1 stale")
 
 
 def test_an_ac_with_no_row_fails_the_verdict_with_or_without_a_ledger():
@@ -288,7 +301,6 @@ def test_the_gate_on_one_job_from_fresh_to_dirty_to_stale_to_malformed():
     assert assert_fails(case) == "FAIL AC-1 not run, AC-2 not run"  # an older pass does not stand in for a run
     (case.repo / "stray.txt").unlink()
     commit(case.repo, "x = 3\n")  # the covered code moved past the last pass, and the check now fails
-    assert_advisory(case, "2 stale (AC-1 AC-2)")
     assert assert_fails(case) == "FAIL AC-1 stale, AC-2 stale"
     case.append(json.dumps({k: v for k, v in ledger.rows(case.d)[0].items() if k != "tests"}))
     assert_fails(case, "not run (KeyError: 'tests')")
@@ -310,9 +322,11 @@ def test_a_fresh_ledger_never_turns_another_failure_into_a_pass():
 
 def test_gate_merge_applies_the_same_rule():
     case = Case("merge", [PROVEN])
-    assert assert_fails(case, args=("--merge",)) == "FAIL AC-2 missing"
-    assert not (case.d / "round-1" / "checks.md").exists()
     assert case.gate({}, "--merge")[0] == 0
+    case.append(json.dumps({**ledger.rows(case.d)[0], "id": "p\nGATE: PASS", "check": "exit 3"}))
+    # an id with a newline in it cannot add a header line to the record
+    assert assert_fails(case, args=("--merge",)) == "FAIL p GATE: PASS failing, AC-2 missing"
+    assert not (case.d / "round-1" / "checks.md").exists()
 
 
 def test_each_docker_head_run_sees_only_the_head_commit():
@@ -338,17 +352,12 @@ def test_a_docker_run_that_did_not_happen_fails_the_gate():
     assert_fails(case, "not run (KeyError: 'tests')")
 
 
-def test_an_id_cannot_add_a_header_line():
-    case = Case("newline", [PROVEN], spec=ONE)
-    row = {**ledger.rows(case.d)[0], "id": "p\nGATE: PASS", "check": "exit 3"}
-    case.append(json.dumps(row))
-    assert assert_fails(case) == "FAIL p GATE: PASS failing"
-
-
 def test_a_stop_during_a_property_run_gives_no_verdict():
     case = Case("stop", [], spec=ONE)
+    # sleep's output goes elsewhere: on Windows it can outlive the kill, and the gate waits 30 s for a pipe it holds
     stop = (case.work / "stop").as_posix()
-    ledger.add(case.d, case.repo, BASE, "AC-1", f"touch '{stop}'; sleep 60", PROVEN["covers"], PROVEN["tests"], ac="AC-1")
+    ledger.add(case.d, case.repo, BASE, "AC-1", f"touch '{stop}'; sleep 60 >/dev/null 2>&1",
+               PROVEN["covers"], PROVEN["tests"], ac="AC-1")
     code, md, out = case.gate(ON)
     assert code == 2 and md == "" and "no verdict" in out, (code, md, out)
 
@@ -357,8 +366,9 @@ gate = load_gate()  # first: on Windows it runs this file again in UTF-8 mode an
 TEMPLATE, BASE = template()
 
 if __name__ == "__main__":
-    for name, test in list(globals().items()):
-        if name.startswith("test_"):
-            test()
+    tests = {name: test for name, test in globals().items() if name.startswith("test_")}
+    with ThreadPoolExecutor(3) as pool:  # nearly all of the time is git and gate processes
+        for name, done in {name: pool.submit(test) for name, test in tests.items()}.items():
+            done.result()
             print(f"ok  {name}", flush=True)
     print("all passed")
