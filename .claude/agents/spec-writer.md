@@ -95,8 +95,10 @@ The approver escalates to a human when one of these is a product decision.
   after the words and the brackets, and only AC IDs in the brackets. Keep an
   entry on one line, or indent the lines it goes on over. Number your own
   requirements after the issue's. The script refuses a spec that drops,
-  rewords or adds words to one, gives a REQ ID or this section twice, or names no AC ID or
-  one the spec does not have. Only when intake says
+  rewords or adds words to one, puts words in the heading or before `REQ-1`,
+  names a REQ ID or has a "requirements" heading twice, or names no AC ID, one
+  the spec does not have, or one of your own that is empty or out of scope.
+  Name REQ IDs again only in other sections. Only when intake says
   `RESCOPED: yes` and leaves one out, write `Out of scope: <why>` in place of
   the AC IDs. With no such heading, add nothing special: a plain numbered list.
 - Don't stop to ask. Intake already asked the author everything only they

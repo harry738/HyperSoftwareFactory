@@ -18,7 +18,8 @@ same way. The spec carries each as `OOS-N: <the issue's words>` under `## Out of
 
 Stable requirement IDs: the list items under the issue's `Requirements` heading get IDs REQ-1, REQ-2, ... the same
 way. The spec carries each as `REQ-N: <the issue's words> (AC-1, AC-3)` under `## Requirements`, with no words added,
-naming at least one AC ID it has, so the verdicts on those ACs cover the requirement (`requirement_problems`)."""
+naming at least one AC ID it has, so the verdicts on those ACs cover the requirement (`requirement_problems`). A note
+after an entry, or prose in another section, is not read: whether it narrows a requirement is the reviewers' to judge."""
 
 import re
 
