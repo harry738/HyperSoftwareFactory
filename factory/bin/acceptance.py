@@ -82,6 +82,20 @@ def spec_entries(spec_md, heading="Acceptance", entry=SPEC_ENTRY):
     return {k: norm(v) for k, v in entries.items()}, twice
 
 
+def hidden(spec_md):
+    """Why spec_entries does not show every criterion the spec gives, or "" (RM-111: the property gate asks). An id
+    that starts any line, such as a heading or a table row, must be an entry. Plain prose with no id is not seen."""
+    entries, twice = spec_entries(spec_md)
+    why = [f"{i} is given twice" for i in dict.fromkeys(twice)]
+    if len(re.findall(r"^##\s+Acceptance", spec_md, re.I | re.M)) > 1:
+        why.append("more than one Acceptance section")
+    why += [f"a criterion has no AC id: {line.strip()[:80]}" for line in section(spec_md, "Acceptance")
+            if ITEM.fullmatch(line.removeprefix(" ")) and not SPEC_ENTRY.fullmatch(line) and not NARROWED.fullmatch(line)]
+    led = re.findall(r"^[\W\d_]*(AC-\d+)\b", spec_md, re.M)
+    why += [f"{i} is not a numbered criterion under Acceptance" for i in dict.fromkeys(led) if i not in entries]
+    return "; ".join(why)
+
+
 def narrowed(spec_md):
     """{AC-N: why} from the spec's `NARROWED: AC-N: <why>` lines. A line with no reason does not count."""
     found = {}

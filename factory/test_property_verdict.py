@@ -246,6 +246,25 @@ def test_a_spec_with_no_ac_ids_fails_the_verdict():
         assert case.verdict() == ("PROPERTIES: FAIL unreadable (ValueError: no AC ids in spec.md)", True), spec
 
 
+def test_a_criterion_the_ledger_cannot_see_fails_the_verdict():
+    """Its AC ids come from spec_entries, which keeps one text per id and reads one Acceptance section."""
+    twice, no_id = "AC-1 is given twice", "a criterion has no AC id: "
+    lost, again = "AC-2 is not a numbered criterion under Acceptance", "more than one Acceptance section"
+    hidden = {"1. AC-1: another": twice, "2. The app refuses a negative amount.": no_id + "2. The app refuses a negative amount.",
+              " - refuses": no_id + "- refuses", "### AC-2: two": lost, "| 2 | AC-2 | two |": lost, "   AC-2: two": lost,
+              "\n## Error criteria\n1. AC-2: two": lost, "\n## Acceptance criteria for errors\n1. AC-1: one": again}
+    case = Case("hidden", [PROVEN], spec=ONE)
+    case.record("AC-1", *FRESH)
+    for text, why in hidden.items():
+        (case.d / "spec.md").write_text(ONE + text + "\n", encoding="utf-8")
+        assert case.verdict() == (f"PROPERTIES: FAIL unreadable (ValueError: spec.md: {why})", True), text
+        assert not case.verdict(OFF[0])[1], text
+    for text in ("   - a step\n\t- a step\n   more on AC-1", "- NARROWED: AC-2: a person decided", "Run each from the root.",
+                 "\n## Assumptions\n- AC-1 is one\n- a reason\n- as AC-7 of another issue"):
+        (case.d / "spec.md").write_text(ONE + text + "\n", encoding="utf-8")
+        assert case.verdict() == ("PROPERTIES: 1 fresh", False), text
+
+
 def test_with_the_key_off_an_empty_ledger_or_spec_says_what_it_did_before():
     case = Case("off-empty", [])
     case.append("")
