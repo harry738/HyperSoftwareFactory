@@ -107,6 +107,14 @@ jobs:
           else
             echo "docs_only=false" >> "$GITHUB_OUTPUT"
           fi
+      # RM-111: a code change needs a changelog.d fragment citing known RM ids. Last, so docs_only is already
+      # written; a red job here still runs the full suite. Dependabot PRs carry no fragment.
+      - name: Require a changelog fragment
+        if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]'
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/check_pr_fragment.py "$BASE_SHA" "$GITHUB_SHA"
       - name: Push runs the full suite
         if: github.event_name != 'pull_request'
         run: echo "Push to main. Both runners run the suite. docs_only stays unset."
