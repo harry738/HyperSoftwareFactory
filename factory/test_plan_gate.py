@@ -116,10 +116,11 @@ def test_advance_refuses_build_without_a_matching_approval():
     for plan in ({}, {"plan": {"spec_sha256": "0" * 64}}, {"plan": {"spec_sha256": None}}):
         setup(stage="spec", **plan)
         refused("advance", "job-5", "build", why="job plan job-5")
-    setup()  # stopped at the gate: a feedback file written by hand is no way round it
-    os.utime(D / "decision.md", (1, 1))
-    (D / "feedback-1.md").write_text("go\n")
-    refused("advance", "job-5", "build", why="job plan job-5")
+    for stopped in ("spec", "intake"):  # a feedback file written by hand is no way round it, wherever the job stopped
+        setup(stopped_in=stopped)
+        os.utime(D / "decision.md", (1, 1))
+        (D / "feedback-1.md").write_text("go\n")
+        refused("advance", "job-5", "build", why="job plan job-5")
     for kw in ({"gate": OFF}, {"gate": None}, {"gate": False}, {"gate": "high"}, {"gate": "medium", "risk": "low"}):
         setup(stage="spec", **kw)
         code, out = job("advance", "job-5", "build")

@@ -1231,8 +1231,8 @@ def advance(job, stage, disposition=None):
                 "--disposition ported|harvested|archived --sha <sha>`")
     if stage == "rejected":  # before any GitHub call: a failed archive leaves the PR open and the branch there
         archived = archive_first(job)
-    # RM-013: the plan gate, whoever asks; stopped_in too, or a feedback file would be a way round it
-    if stage == "build" and "spec" in (old, job.get("stopped_in")) and plan_needed(job):
+    # RM-013: the plan gate, whoever asks: every first build, or a stopped job's feedback file would be a way round it
+    if stage == "build" and not job["round"] and plan_needed(job):
         sha = proc.file_sha256(d / "spec.md")
         require(sha and (job.get("plan") or {}).get("spec_sha256") == sha,
                 f"plan_gate is on and this spec.md has no approval: stop the job, then use `job plan {job['id']}`")
