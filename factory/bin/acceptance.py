@@ -30,8 +30,10 @@ SCOPE_HEADING = re.compile(r"#{1,6}\s*out of scope\s*:?|(\*\*|__)out of scope[.:
 REQ_HEADING = re.compile(r"#{1,6}\s*requirements\s*:?|(\*\*|__)requirements[.:]?\1:?|requirements:", re.I)
 REQ_SECTION = re.compile(r"# requirements$|#{2,6} .*\brequirements")
 LABEL = re.compile(r"[A-Za-z][^:]{0,60}:")  # `Out of scope:` on a line of its own, not indented
-ENDS_ITEM = re.compile(r"[`~]{3}|>|[-_*]{3,}\s*$"  # a fence, quote, rule or HTML block under a list item is not more of its text
-                       r"|<!--|</?(?:details|summary|div|p|table|hr)(?:[\s/>]|$)", re.I)
+ENDS_ITEM = re.compile(r"[`~]{3}|>|[-_*]{3,}\s*$"  # a fence, quote or rule under a list item is not more of its text,
+                       # nor is a line with nothing but whole comments and block tags; one with other words is
+                       r"|(?:\s|<!--(?!-?>)(?:(?!--!?>).)*-->|</?(?:details|summary|div|p|table|hr)(?:[\s/][^<>]*)?>)+$", re.I)
+OUT_MARK = re.compile(r"(?:^|[^\w\s]\s*)out of scope\b|out of scope\s*:")  # not words like `a path that is out of scope`
 ITEM = re.compile(r"(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.*)")
 SPEC_ENTRY, SCOPE_ENTRY, REQ_ENTRY = (
     re.compile(rf"(\s*)((?:[-*+]|\d+[.)])?)\s*[*_`]*({p}-\d+)\b[*_`]*[:.)]?\s*(.*)") for p in ("AC", "OOS", "REQ"))
@@ -64,7 +66,9 @@ def issue_criteria(issue_md, heading=ISSUE_HEADING):
             continue
         if not inside:
             continue
-        if OTHER_HEADING.match(head) or (criteria and LABEL.fullmatch(line)):
+        # Right under a requirement, Markdown reads a bold or `label:` line as more of its words; only `#` is a heading there.
+        goes_on = under and not head.startswith("#")
+        if not goes_on and (OTHER_HEADING.match(head) or (criteria and LABEL.fullmatch(line))):
             break
         if heading is REQ_HEADING and (ISSUE_HEADING.fullmatch(head) or SCOPE_HEADING.fullmatch(head)):
             break  # an empty `Requirements:` does not take the next list's items
@@ -74,7 +78,7 @@ def issue_criteria(issue_md, heading=ISSUE_HEADING):
         elif bare and criteria and (line[0].isspace() or (under and not ENDS_ITEM.match(line))):  # it goes on over more lines
             criteria[-1] += " " + bare
         else:
-            under = False
+            under = under and bool(re.match(r"<[^!]", line))  # an HTML block runs to the next blank line, a comment does not
             continue
         under = heading is REQ_HEADING
     return [norm(c) for c in criteria if norm(c)]
@@ -208,7 +212,7 @@ def requirement_problems(issue_md, spec_md, rescoped=False):
         if unknown:
             why.append(f"REQ-{n} names {', '.join(unknown)}, which is not under the spec's `## Acceptance criteria`.")
         hollow = [i for i in named if int(i[3:]) > len(own) and i in acs  # `problems` checks the issue's own ACs
-                  and (re.match(r"\W*(check:|$)", acs[i]) or ("out of scope" in acs[i] and not rescoped))]
+                  and (re.match(r"\W*(check:|$)", acs[i]) or (OUT_MARK.search(acs[i]) and not rescoped))]
         if hollow:
             why.append(f"REQ-{n} names {', '.join(hollow)}, which has no words or is marked out of scope.")
         if "out of scope" in rest and not rescoped:

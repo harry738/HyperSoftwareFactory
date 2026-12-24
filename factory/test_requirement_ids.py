@@ -117,8 +117,8 @@ def test_indented_heading_words_go_on_the_requirement():
         issue = HEAD + f"> ## Requirements\n> - one\n>   {inner}\n>   more\n> - two\n>\n" + AC
         got = acceptance.issue_criteria(issue, acceptance.REQ_HEADING)
         assert got == [f"one {inner.strip('*').lower()} more", "two"], (inner, got)
-    # Unindented, each still ends the list, also with a space after it.
-    for end in ("Acceptance:", "Out of scope: ", "**Notes** "):
+    # Unindented, each still ends the list, also with a space after it; other words need a blank line first.
+    for end in ("Acceptance:", "Out of scope: ", "\n> **Notes** ", "\n> Notes:", "## Notes"):
         issue = HEAD + f"> Requirements:\n> - one\n> {end}\n> - not one\n"
         assert acceptance.issue_criteria(issue, acceptance.REQ_HEADING) == ["one"], end
 
@@ -244,6 +244,43 @@ def test_html_block_right_under_an_issue_item_ends_it():
     for words in ("<b>only</b> admins", "<detailed> log", "<5 times"):  # Markdown keeps these in the item
         issue = ISSUE.replace("`log in`.\n", f"`log in`\n> {words}\n")
         assert acceptance.problems(issue, spec(REQ1, REQ2)).startswith("REQ-1 must carry"), words
+
+
+def test_words_in_an_html_block_under_an_issue_item_are_kept():
+    for block in ("<div>only with a passkey</div>", "<p>only with a passkey</p>", "<!-- x --> only with a passkey",
+                  "<!-- x --> only with a passkey <!-- y -->", "<!--> only with a passkey -->", "<div>\n> only with a passkey\n> </div>",
+                  "<details><summary>only with a passkey</summary>", "<div><img alt='only with a passkey'></div>"):
+        issue = ISSUE.replace("`log in`.\n", f"`log in`\n> {block}\n")
+        said = acceptance.problems(issue, spec(REQ1, REQ2))
+        assert said.startswith("REQ-1 must carry") and "only with a passkey" in said and "REQ-2" not in said, (block, said)
+        words = acceptance.issue_criteria(issue, acceptance.REQ_HEADING)[0]
+        assert acceptance.problems(issue, spec(f"1. REQ-1: {words} (AC-1)\n", REQ2)) == "", "the spec can carry them"
+    for tags in ("<!-- a --><!-- b -->", "<div><p>", "</div> <!-- end -->", "<div>\n> </div>"):
+        issue = ISSUE.replace("`log in`.\n", f"`log in`.\n> {tags}\n")
+        assert acceptance.problems(issue, spec(REQ1, REQ2)) == "", tags
+
+
+def test_bold_or_label_line_right_under_an_issue_item_does_not_end_the_list():
+    for line in ("**only with a passkey**", "**Must** use a **passkey**", "with these factors:"):
+        issue = HEAD + f"> ## Requirements\n> - users can log in\n> {line}\n> - second requirement\n>\n" + AC
+        words = f"users can log in {line}"
+        got = acceptance.issue_criteria(issue, acceptance.REQ_HEADING)
+        assert got == [acceptance.norm(words), "second requirement"], (line, got)
+        said = acceptance.problems(issue, spec("1. REQ-1: users can log in (AC-1)\n"))
+        assert "REQ-1 must carry" in said and "REQ-2 must carry" in said, (line, said)
+        assert acceptance.problems(issue, spec(f"1. REQ-1: {words} (AC-1)\n", "2. REQ-2: second requirement (AC-2)\n")) == "", line
+        # The other lists are read as before: the line ends them.
+        for heading, regex in (("Acceptance", acceptance.ISSUE_HEADING), ("Out of scope", acceptance.SCOPE_HEADING)):
+            assert acceptance.issue_criteria(HEAD + f"> ## {heading}\n> - one\n> {line}\n> - two\n", regex) == ["one"], line
+
+
+def test_ac_that_only_mentions_out_of_scope_covers_a_requirement():
+    covered = lambda text: acceptance.problems(ISSUE, spec("1. REQ-1: Users can log in (AC-3)\n", REQ2) + f"3. AC-3: {text}\n")
+    for text in ("a path that is out of scope gets a 403", "a 403 for a path that is out of scope. Check: curl"):
+        assert covered(text) == "", text
+    for text in ("Out of scope: later", "Log in works. Out of scope: later", "Log in works out of scope: later", "Out of scope",
+                 "Log in works - **out of scope**: later", "Log in works (out of scope for now)", "Log in works.\n   Out of scope, later"):
+        assert covered(text) == "REQ-1 names AC-3, which has no words or is marked out of scope.", text
 
 
 def test_words_after_an_unusual_line_separator_are_added_words():
