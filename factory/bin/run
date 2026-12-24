@@ -235,6 +235,12 @@ def first_line(path):
     return path.read_text().split("\n", 1)[0].strip() if path.exists() else None
 
 
+def escalated(j):
+    """In approve: decision.md is an ESCALATE that a person must see before anything merges. It is this round's: `job`
+    moves an earlier decision away on the way into approve, and `job retry` removes the one it answers."""
+    return first_line(JOBS / j["id"] / "decision.md") == "ESCALATE"
+
+
 def unready(j):
     """#473: before a build, a STATUS: READY that build.md still holds from an earlier round or stop no longer counts,
     so a builder that hits the time limit goes to the gate only on a READY it wrote in this build."""
@@ -765,6 +771,8 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools, policy=No
                 raise Halt(f"{j['id']}'s {agent} stage hit the subscription's usage limit ({said}). The job stays in "
                            "its stage and resumes from its session after the reset"
                            + (f" at {row['retry_not_before']}." if row["retry_not_before"] else "."))
+            if agent == "approver" and how != "lost" and escalated(j):  # its answer stands, however its run ended
+                return True
             resume = result.get("session_id") or resume
             if row["class"] != "transient":
                 break
@@ -1306,6 +1314,8 @@ def step(j):
         return review(j)
     if stage == "approve":
         if j.get("always_stop"):  # a rule sends it to a person: no approver is asked
+            return advance(j, "needs-human")
+        if escalated(j):  # the hand-off was cut off: finish it, ask no second approver
             return advance(j, "needs-human")
         if not run_agent(j, "approver", f"PR: #{j['pr']}. Final round: {j['round']}."):
             return False

@@ -1362,6 +1362,8 @@ def advance(job, stage, disposition=None):
             if job["always_stop"]:
                 print(f"{job['id']}: always-stop: {'; '.join(job['always_stop'])}")
             label_human_merge(job, job["always_stop"])  # a failed call refuses the move, so the next try labels again
+            if (d / "decision.md").exists():  # an earlier round's: in approve, decision.md is always about this round
+                (d / "decision.md").replace(round_dir(job) / "previous-decision.md")
         else:
             require(changes, "every review passed")
             last = job["round"] >= job["round_limit"]
@@ -1395,14 +1397,14 @@ def advance(job, stage, disposition=None):
             require(not stops, f"an always-stop rule applies ({'; '.join(stops)}): go to needs-human")
             require(line == "APPROVE", f"decision.md starts with {line!r}, not APPROVE")
             require(unattended, f"{blocked}: go to needs-human")
-            require(not job.get("held"), "the job was waiting for a person before it merged the base: go to needs-human")
+            require(not job.get("held"), "the job was waiting for a person, who has not answered: go to needs-human")
         elif stops:
             if not decided_this_round(job):  # no approver was asked: the rule is the decision
                 escalate(job, "An always-stop rule applies, so this needs you whatever the reviews say:\n\n"
                          + "\n".join(f"- {s}" for s in stops)
                          + f"\n\nEvery review passed in round {job['round']}. No approver was asked.")
         else:
-            require(line == "ESCALATE" or (line == "APPROVE" and not unattended),
+            require(line == "ESCALATE" or (line == "APPROVE" and (not unattended or job.get("held"))),
                     f"decision.md starts with {line!r}, not ESCALATE")
 
     elif old == "needs-human":
@@ -2314,6 +2316,7 @@ def cmd_feedback(job, text, who=None, keep_budget=False):
     job = advance(sync(job), "build")
     if keep_budget:  # not a person's feedback, so no fresh round budget
         job["round_limit"] = limit
+        job["held"] = True  # as in cmd_merge_main: it waited for a person, so it still waits for one
     else:  # a person has spoken: their earlier hold is answered
         job.pop("held", None)
     save(job)
@@ -2331,8 +2334,13 @@ def cmd_stop(job, why):
                f"at {job['retried']['head'][:12] or 'no commit'}, and the branch is still there. A retry as it is will "
                "likely stop the same way: give feedback (`job feedback`), change the limit in config.json, or reject "
                "the job.")
+    if (job["stage"] == "approve" and not job.get("stopped_in")
+            and first_line(job_dir(job["id"]) / "decision.md") == "ESCALATE"):
+        job["held"] = True  # the approver's own, which this stop writes over: `job retry` answers only the stop
     escalate(job, why.strip())
     job["stopped_in"] = job["stage"]
+    if job["stage"] == "approve":  # if the hand-off fails, the next run finishes it, and `job retry` still works
+        save(job)
     hand_to_human(job)
     if job["stage"] == "review":
         stop_dev_server(job)
@@ -2377,6 +2385,8 @@ def cmd_retry(job, given=None):
     if CONFIG.get("job_budget_usd"):
         job["budget_usd"] = round(cost_usd(job) + CONFIG["job_budget_usd"], 2)
     save(job)
+    if back == "approve":  # the stop's ESCALATE is answered: run must not hand the job over for it again
+        (job_dir(job["id"]) / "decision.md").unlink(missing_ok=True)
     print(f"{job['id']}: back in {job['stage']} (round {job['round']})")
 
 

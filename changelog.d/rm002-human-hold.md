@@ -1,0 +1,3 @@
+### Fixed
+
+- `RM-002`: with `unattended_merge` on, a job handed to a person is no longer merged before that person answers. A round started by failed CI or the PR policy keeps the hold, as a conflict round did, so it ends with a person. An approver's ESCALATE stands however its run ended (limit, error, cut-off hand-off): the next run finishes the hand-off and asks no second approver. A held job whose new approver writes APPROVE goes to the person instead of paying for an approver on every run. An earlier round's `decision.md` moves to `round-<n>/previous-decision.md` when the job enters approve.
