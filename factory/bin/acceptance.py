@@ -82,6 +82,39 @@ def spec_entries(spec_md, heading="Acceptance", entry=SPEC_ENTRY):
     return {k: norm(v) for k, v in entries.items()}, twice
 
 
+def top_items(lines):
+    """The list items at the top level: as in Markdown, indented less than the text of the top item before them. But
+    three spaces are always a step under it: specs write that under `10. ` too, where Markdown asks for four."""
+    text_at = 3
+    for line in lines:
+        bare = line.expandtabs(4).lstrip(" ")
+        indent = len(line.expandtabs(4)) - len(bare)
+        if indent < text_at and ITEM.fullmatch(bare):
+            text_at = min(3, indent + re.match(r"\S+ *", bare).end())
+            yield line
+
+
+def hidden(spec_md):
+    """Why spec_entries does not show every criterion the spec gives, or "" (RM-111: the property gate asks). An id
+    that starts any line, such as a heading or a table row, must be an entry. Plain prose with no id is not seen."""
+    entries, twice = spec_entries(spec_md)
+    why = [f"{i} is given twice" for i in dict.fromkeys(twice)]
+    if len(re.findall(r"^##\s+Acceptance", spec_md, re.I | re.M)) > 1:
+        why.append("more than one Acceptance section")
+    why += [f"a criterion has no AC id: {line.strip()[:80]}" for line in top_items(section(spec_md, "Acceptance"))
+            if not SPEC_ENTRY.fullmatch(line) and not NARROWED.fullmatch(line)]
+    led = re.findall(r"^[\W\d_]*(AC-\d+)\b", spec_md, re.M)
+    why += [f"{i} is not a numbered criterion under Acceptance" for i in dict.fromkeys(led) if i not in entries]
+    return "; ".join(why)
+
+
+def marked_out(spec_md):
+    """The AC ids whose own lines carry the mark spec-writer.md asks for: a sentence `Out of scope: <why>`. Not the
+    bare words, and not an unindented line under the list, which spec_entries puts on the last criterion."""
+    own = "\n".join(l for l in spec_md.splitlines() if l[:1].isspace() or l.startswith("## ") or SPEC_ENTRY.fullmatch(l))
+    return {i for i, text in spec_entries(own)[0].items() if re.search(r"(?:^|[.:;!?)] )out of scope: ", text)}
+
+
 def narrowed(spec_md):
     """{AC-N: why} from the spec's `NARROWED: AC-N: <why>` lines. A line with no reason does not count."""
     found = {}
