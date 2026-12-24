@@ -41,6 +41,7 @@ def load(name):
 
 
 job, run = load("job"), load("run")
+job_save = job.save
 ID = "001-x"
 D = job.JOBS / ID
 W = SimpleNamespace()  # GitHub and the approver's script, set by fresh()
@@ -54,10 +55,13 @@ def gh_and_git(cmd, cwd=None, check=True):
     done = lambda out="", code=0, err="": SimpleNamespace(returncode=code, stdout=out, stderr=err)  # noqa: E731
     if cmd[0] == "git":
         return done(sha() + "\n" if cmd[1] == "rev-parse" else "1\n" if cmd[1] == "rev-list" else "")
+    assert not any("\0" in a or len(a.encode()) > 131000 for a in cmd), "the system refuses this argument"
     what = " ".join(cmd[1:3])
     if what == W.gh_fails:
         W.gh_fails = None
         raise job.Refused(f"`gh {what}` failed: HTTP 502")
+    if what == "pr comment":
+        W.posted.append(cmd[-1])
     if what == "pr view":
         return done(json.dumps({"state": "OPEN", "isDraft": False, "headRefOid": sha(), "baseRefName": job.BASE,
                                 "mergeable": "CONFLICTING" if W.conflict else "MERGEABLE", "reviews": [], "files": [],
@@ -93,14 +97,24 @@ def job_cmd(*args, stdin=""):
     return ok, out.getvalue()
 
 
+class Kill(BaseException):
+    """The process dies here."""
+
+
+def kill(*_):
+    raise Kill
+
+
 def approver_cli(job_id, cmd, cwd, env, stage, **_):
-    """The CLI process: what this attempt leaves in /out, and how it ends."""
-    assert stage == "approver", stage
+    """The CLI process: what this attempt leaves in /out (bytes are the whole file), what happens before the factory
+    copies that, and how it ends."""
     W.asked += 1
-    verdict, (how, result) = W.script.pop(0)
-    if verdict:
-        out = job.JOBS.parent / "runs" / ID / stage / "out"
-        (out / "decision.md").write_text(f"{verdict}\n\n## Why\nthe approver says {verdict}\n")
+    verdict, (how, result), *then = W.script.pop(0)
+    if verdict is not None:
+        text = f"{verdict}\n\n## Why\nthe approver says {verdict}\n".encode() if isinstance(verdict, str) else verdict
+        (job.JOBS.parent / "runs" / ID / stage / "out" / "decision.md").write_bytes(text)
+    for act in then:
+        act()
     return how, {"session_id": "s", "total_cost_usd": 0.1, **result}, [], True
 
 
@@ -108,6 +122,8 @@ run.job, run.watch = job_cmd, approver_cli
 OK = ("ok", {"subtype": "success", "result": "done"})
 TIMEOUT = ("timeout", {})
 ERROR = ("failed", {"is_error": True, "result": "boom"})
+LOST = ("lost", {})
+QUOTA = ("failed", {"is_error": True, "result": "API Error: 429 the usage limit is reached"})
 PASSING = ("failed", {"is_error": True, "result": "API Error: 529 overloaded"})
 
 
@@ -122,7 +138,8 @@ def reviewed(n):
 def fresh(unattended=True):
     """A job in approve, round 1 of 3, with an open PR. Being in merging stands for merged: nothing after it asks a person."""
     shutil.rmtree(D, ignore_errors=True)
-    W.__dict__.update(head=1, ci_red=False, conflict=False, comments=[], gh_fails=None, asked=0, script=[])
+    shutil.rmtree(job.JOBS.parent / "runs", ignore_errors=True)
+    W.__dict__.update(head=1, ci_red=False, conflict=False, comments=[], posted=[], gh_fails=None, asked=0, script=[])
     job.CONFIG["unattended_merge"] = run.CONFIG["unattended_merge"] = unattended
     assert (proc.merge_problem(job.CONFIG, job.CENTRAL) is None) == unattended
     D.mkdir(parents=True)
@@ -180,14 +197,39 @@ def test_a_ci_round_after_an_escalate_ends_with_a_person():
     waits(step(("ESCALATE", OK)))
     W.ci_red = True
     assert "round 2" in ok("pr-feedback", ID)
+    assert record()["held"]
     rebuild()
     waits(step(("APPROVE", OK)))
+
+
+def test_a_ci_round_after_a_stop_ends_with_a_person():
+    fresh()
+    waits(step((None, TIMEOUT)))
+    W.ci_red = True
+    ok("pr-feedback", ID)
+    assert record()["held"]
+    rebuild()
+    waits(step(("APPROVE", OK)))
+
+
+def test_a_round_that_began_before_the_hold_was_recorded_ends_with_a_person():
+    """Automatic rounds that were under way when this version was installed: no `held` in job.json."""
+    for start in ("pr-feedback", "policy-round"):
+        fresh()
+        waits(step(("ESCALATE", OK)))
+        W.ci_red = True
+        ok(start, ID, stdin="one more look")
+        (D / "job.json").write_text(json.dumps({k: v for k, v in record().items() if k != "held"}))
+        (D / "feedback-2.md").write_text("# Feedback 2\n\nFrom the factory: the pull request conflicts with main.\n")
+        rebuild()
+        waits(step(("APPROVE", OK)))
 
 
 def test_a_policy_round_after_an_escalate_ends_with_a_person():
     fresh()
     waits(step(("ESCALATE", OK)))
     assert "round 2" in ok("policy-round", ID, stdin="one more look")
+    assert record()["held"]
     rebuild()
     waits(step(("APPROVE", OK)))
 
@@ -228,6 +270,100 @@ def test_an_answered_escalate_does_not_stop_the_next_round():
     assert (D / "round-2" / "previous-decision.md").exists(), "the new approver can still read it"
 
 
+def test_an_escalate_that_was_never_copied_out_is_handed_over():
+    """The factory is killed after the approver wrote its answer and before it copied the file."""
+    for path in ("decision.md", "job/decision.md"):
+        fresh()
+        out = job.JOBS.parent / "runs" / ID / "approver" / "out"
+        with contextlib.suppress(Kill):
+            step(("ESCALATE", OK, lambda: move(out, path), kill))
+        assert record()["stage"] == "approve" and not (D / "decision.md").exists()
+        waits(step(("APPROVE", OK)))
+        assert W.asked == 1 and "the approver says ESCALATE" in (D / "decision.md").read_text(), path
+        ok("feedback", ID, stdin="go on")  # answered: the copy still in the output folder is not this round's
+        rebuild()
+        assert step(("APPROVE", OK)) == "merging"
+    fresh()
+    with contextlib.suppress(Kill):
+        step(("ESCALATE", OK, kill))
+    ok("stop", ID, stdin="stopped by hand")
+    retry()
+    waits(step(("APPROVE", OK)))
+
+
+def move(out, path):
+    (out / path).parent.mkdir(exist_ok=True)
+    (out / "decision.md").replace(out / path)
+
+
+def test_an_approve_that_was_never_copied_out_is_asked_again():
+    fresh()
+    with contextlib.suppress(Kill):
+        step(("APPROVE", OK, kill))
+    assert step(("APPROVE", OK)) == "merging" and W.asked == 2
+
+
+def test_a_run_that_lost_its_claim_leaves_the_escalate_to_the_next_run():
+    fresh()
+    assert step(("ESCALATE", LOST)) == "approve", "another run may hold the job"
+    waits(step(("APPROVE", OK)))
+    assert W.asked == 1
+
+
+def test_an_escalate_before_the_usage_limit_is_handed_over():
+    fresh()
+    W.halted = False
+    try:
+        step(("ESCALATE", QUOTA))
+    except run.Halt:
+        W.halted = True
+    assert W.halted and record()["stage"] == "approve"
+    waits(step(("APPROVE", OK)))
+    assert W.asked == 1
+
+
+def test_an_old_escalate_does_not_finish_another_stage():
+    fresh()
+    waits(step(("ESCALATE", OK)))
+    ok("feedback", ID, stdin="go on")
+    for agent in ("builder", "reviewer-code"):
+        W.script = [(None, ERROR)]
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert not run.run_agent(record(), agent, "x"), f"the {agent}'s run failed"
+
+
+# ---- An answer that is not exactly APPROVE is a person's -------------------------
+
+
+def test_only_an_exact_approve_merges():
+    for text in ("ESCALATE: payments", "escalate", "**ESCALATE**", "\nESCALATE", "\ufeffESCALATE", "# ESCALATE",
+                 "ESCALATE.", "APPROVE, but look at the refunds"):
+        fresh()
+        said = f"{text}\n\n## Why\nthe refunds\n"
+        waits(step((said.encode(), OK), ("APPROVE", OK)))
+        assert W.asked == 1, text
+        assert "needs a human" in W.posted[-1] and text.strip() in W.posted[-1], W.posted
+
+
+def test_an_answer_that_cannot_be_posted_as_it_is_still_reaches_a_person():
+    for text in (b"ESCALATE\n\n## Why\n\xff\xfe refunds\n", b"ESCALATE\n\n## Why\n\0 refunds\n", b"ESCALATE", b"",
+                 b"ESCALATE\n\n" + "\u20ac".encode() * 200000):
+        fresh()
+        W.gh_fails = "issue edit"
+        step((text, OK))
+        waits(step(("APPROVE", OK)))
+        assert W.asked == 1, text[:40]
+        job.kaizen._decision_why(job.JOBS, ID)  # the journal reads it too
+        fresh()
+        W.gh_fails = "issue edit"
+        step((text, OK))
+        ok("stop", ID, stdin="stopped by hand")
+        retry()
+        waits(step(("APPROVE", OK)))
+    fresh()
+    assert step((b"APPROVE\n\n## Why\n\xff\n", OK)) == "merging"
+
+
 # ---- C: a held job's APPROVE goes to the person ---------------------------------
 
 
@@ -237,9 +373,12 @@ def test_a_held_job_that_is_approved_goes_to_the_person_once():
     W.conflict = True
     assert "merge-main round 2" in ok("merge-main", ID)
     rebuild()
+    W.gh_fails = "issue edit"
+    assert step(("APPROVE", OK)) == "approve"
+    done, said = job_cmd("advance", ID, "merging")
+    assert not done and "has not answered" in said, said
     waits(step(("APPROVE", OK)))
-    assert W.asked == 2
-    assert not job_cmd("advance", ID, "merging")[0]
+    assert W.asked == 2, "an approver was paid for again"
 
 
 def test_an_approve_nobody_holds_cannot_be_sent_to_a_person():
@@ -270,6 +409,91 @@ def test_a_stop_over_an_unseen_escalate_keeps_the_hold_through_a_retry():
     ok("stop", ID, stdin="stopped by hand")
     retry()
     waits(step(("APPROVE", OK)))
+
+
+def test_a_stop_while_the_approver_runs_does_not_lose_its_escalate():
+    fresh()
+    waits(step(("ESCALATE", OK, lambda: ok("stop", ID, stdin="stopped by hand"))))
+    assert "the approver says ESCALATE" in (D / "decision.md").read_text()
+    retry()
+    assert "the approver says ESCALATE" in (D / "round-1" / "previous-decision.md").read_text()
+    waits(step(("APPROVE", OK)))
+
+
+def test_a_stop_and_a_retry_while_the_approver_runs_do_not_lose_its_escalate():
+    fresh()
+
+    def stop_and_retry():
+        ok("stop", ID, stdin="stopped by hand")
+        retry()
+        (job.JOBS.parent / "runs" / ID / "approver" / "out" / "decision.md").write_bytes(b"ESCALATE\n\nthe refunds\n")
+
+    waits(step((None, OK, stop_and_retry)))
+
+
+def test_a_second_stop_over_the_approvers_escalate_keeps_the_hold():
+    """The first stop's hand-off fails, and then the approver's ESCALATE is copied over the stop's text."""
+    fresh()
+
+    def failed_stop():
+        W.gh_fails = "issue edit"
+        assert not job_cmd("stop", ID, stdin="stopped by hand")[0]
+        W.gh_fails = "issue edit"
+
+    assert step(("ESCALATE", OK, failed_stop)) == "approve"
+    ok("stop", ID, stdin="stopped by hand")
+    retry()
+    waits(step(("APPROVE", OK)))
+
+
+def test_a_stop_killed_at_any_point_can_be_retried():
+    for name in ("save", "hand_to_human"):  # before and after it is recorded
+        fresh()
+        whole = getattr(job, name)
+        setattr(job, name, kill)
+        try:
+            step((None, TIMEOUT))
+            raise AssertionError("not killed")
+        except Kill:
+            pass
+        finally:
+            setattr(job, name, whole)
+        if step(("APPROVE", OK)) == "needs-human":
+            retry()
+            step(("APPROVE", OK))
+        assert record()["stage"] == "merging", name
+
+
+def test_a_retry_killed_before_it_is_saved_can_be_repeated_or_answered():
+    for verdict, answer, end in ((None, retry, "merging"), ("ESCALATE", retry, "needs-human"),
+                                 (None, lambda: (ok("feedback", ID, stdin="go on"), rebuild()), "merging")):
+        fresh()
+        waits(step((verdict, OK, lambda: ok("stop", ID, stdin="stopped by hand")) if verdict else (None, TIMEOUT)))
+        job.save = lambda j: kill() if j["stage"] == "approve" else job_save(j)
+        try:
+            retry()
+            raise AssertionError("not killed")
+        except Kill:
+            pass
+        finally:
+            job.save = job_save
+        assert record()["stage"] == "needs-human"
+        answer()
+        assert step(("APPROVE", OK)) == end
+
+
+def test_an_answer_after_a_cut_off_stop_is_not_the_stops():
+    """A stop killed before it wrote its reason: the next approver's ESCALATE needs an answer, not a retry."""
+    fresh()
+    job.escalate, whole = kill, job.escalate
+    try:
+        step((None, TIMEOUT))
+    except Kill:
+        pass
+    finally:
+        job.escalate = whole
+    waits(step(("ESCALATE", OK)))
+    assert not record().get("stopped_in") and not job_cmd("retry", ID)[0]
 
 
 def test_a_limit_with_no_verdict_can_still_be_retried():
@@ -342,9 +566,9 @@ if __name__ == "__main__":
                 try:
                     fn()
                     print("ok", name)
-                except AssertionError as e:
+                except Exception as e:  # noqa: BLE001 - a crash of the code under test is a failure too
                     failed += 1
-                    print("FAILED", name, "-", e)
+                    print("FAILED", name, "-", type(e).__name__, str(e)[:300])
     finally:
         shutil.rmtree(HOME, ignore_errors=True)
     sys.exit(1 if failed else 0)
