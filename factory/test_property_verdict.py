@@ -366,6 +366,9 @@ def test_a_docker_run_that_did_not_happen_fails_the_gate():
     case = Case("docker-unrun", BOTH, docker=True)
     code, md, out = case.gate(ON)
     assert code == 0 and header(md)["PROPERTIES"] == "2 fresh", (md, out)
+    scored = {"mutation": {"command": ["echo", "MUTATION_SCORE: 100"], "min_score": 50}}
+    code, md, out = case.gate({**ON, **scored})  # a mutation run that passed does not stop the property runs
+    assert code == 0 and header(md)["PROPERTIES"] == "2 fresh" and "Property AC-1: passed" in md, (md, out)
     (case.hook / "no-checkout").write_text("x")
     assert assert_fails(case) == "FAIL AC-1 not run, AC-2 not run"  # the older passes do not stand in for it
     case.append(json.dumps({k: v for k, v in ledger.rows(case.d)[0].items() if k != "tests"}))
