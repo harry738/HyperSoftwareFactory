@@ -131,6 +131,31 @@ def test_advance_refuses_build_without_a_matching_approval():
         assert code == 0 and load()["stage"] == "build" and load()["round"] == 1, (kw, out)
 
 
+def test_a_lower_risk_in_intake_md_does_not_release_the_job():
+    def rate(risk):
+        (D / "intake.md").write_text(f"DECISION: ACCEPT\nRISK: {risk}\n\nok\n")
+        code, out = job("sync", "job-5")
+        assert code == 0, out
+        return load()["intake"]["risk"]
+    for gate, was in (("medium", "high"), ("medium", "medium"), ("high", "odd")):
+        setup(gate=gate, stage="spec", risk=was)
+        assert rate("low") == was and rate("low") == was, (gate, was)
+        refused("advance", "job-5", "build", why="job plan job-5")
+        stop("--plan")  # and the gate's own stop with a feedback file written by hand
+        os.utime(D / "decision.md", (1, 1))
+        (D / "feedback-1.md").write_text("go\n")
+        refused("advance", "job-5", "build", why="job plan job-5")
+        assert job("plan", "job-5")[0] == 0
+    setup(stage="spec", risk="low")  # raising it still counts
+    assert rate("high") == "high"
+    refused("advance", "job-5", "build", why="job plan job-5")
+    for kw in ({"stage": "intake"}, {"stage": "spec", "gate": OFF}, {"stage": "spec", "gate": "high"}):
+        setup(**kw)  # intake is still rating it, or the gate does not hold it: the file is read as ever
+        assert rate("low") == "low", kw
+    setup(stage="spec", intake=None)  # no rating yet
+    assert rate("low") == "low"
+
+
 def test_the_gate_holds_only_the_first_build():
     setup(round=1, stopped_in=None, plan_stop=None)  # past its spec when plan_gate was turned on
     os.utime(D / "decision.md", (1, 1))

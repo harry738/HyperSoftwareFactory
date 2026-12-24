@@ -641,10 +641,14 @@ def sync(job):
     intake = d / "intake.md"
     if intake.exists():
         h = header(intake)
+        rated, risk = job.get("intake"), h.get("RISK")
+        # RM-013: once intake is done, a lower RISK written into intake.md does not release a job the plan gate holds
+        if rated and job["stage"] != "intake" and plan_needed(job) and not proc.plan_gate_needs(CONFIG, risk):
+            risk = rated.get("risk")
         job["intake"] = {
             "decision": h.get("DECISION"),
             "rescoped": h.get("RESCOPED") == "yes",
-            "risk": h.get("RISK"),
+            "risk": risk,
             "surfaces": [s.strip() for s in h.get("SURFACES", "").split(",")
                          if s.strip() and s.strip() != "none"],
             "grade": h.get("GRADE") if h.get("GRADE") in proc.GRADES else None,  # RM-074: read, not used yet
