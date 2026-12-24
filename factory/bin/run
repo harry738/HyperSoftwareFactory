@@ -256,9 +256,9 @@ def advance(j, stage, quiet=False):
     return ok
 
 
-def stop(j, why):
-    """A limit was hit: hand the job to a person, from whatever stage it is in."""
-    print(job("stop", j["id"], stdin=why)[1], flush=True)
+def stop(j, why, *flags):
+    """A limit was hit: hand the job to a person, from whatever stage it is in. flags: `job stop`'s."""
+    print(job("stop", j["id"], *flags, stdin=why)[1], flush=True)
     return False
 
 
@@ -1294,7 +1294,7 @@ def step(j):
                 return stop(j, "The plan needs your approval before the build starts (`plan_gate` in config.json).\n\n"
                                f"Read spec.md in the job folder. `job plan {j['id']}` shows the approval for exactly that "
                                f"spec, and with it starts the build. `job retry {j['id']}` (and RETRY on the dashboard) "
-                               "does not approve it: intake and the spec writer run again.")
+                               "does not approve it: intake and the spec writer run again.", "--plan")
             if not why:
                 return advance(j, "build")
             say(j, f"the spec contract refused spec.md: {why}")

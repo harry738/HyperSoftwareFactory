@@ -67,7 +67,8 @@ def setup(gate="medium", stage="needs-human", risk="medium", spec=SPEC, central=
           "branch": "factory/job-5", "worktree": str(TMP / "none"), "gate": None, "reviews": {},
           "intake": {"decision": "ACCEPT", "rescoped": False, "risk": risk, "surfaces": [], "grade": None},
           "agents": {"reviewers": {"code": "haiku"}}, "ended": None,
-          **({"stopped_in": "spec"} if stage == "needs-human" else {}), **extra})
+          **({"stopped_in": "spec", "plan_stop": proc.file_sha256(D / "spec.md")} if stage == "needs-human" else {}),
+          **extra})
 
 
 def save(j):
@@ -78,8 +79,8 @@ def load():
     return json.loads((D / "job.json").read_text())
 
 
-def job(*args):
-    res = subprocess.run([sys.executable, str(BIN / "job"), *args], capture_output=True, text=True, input="")
+def job(*args, stdin=""):
+    res = subprocess.run([sys.executable, str(BIN / "job"), *args], capture_output=True, text=True, input=stdin)
     return res.returncode, res.stdout + res.stderr
 
 
@@ -171,6 +172,68 @@ def test_retry_clears_the_plan():
     assert code == 0 and load()["stage"] == "intake" and "plan" not in load(), (out, load())
 
 
+def retry():
+    """The operator's retry, up to where the spec writer has written the next spec."""
+    code, out = job("retry", "job-5", job("retry", "job-5")[1].split()[-1])
+    assert code == 0 and load()["stage"] == "intake", out
+    intake = {"decision": "ACCEPT", "rescoped": False, "risk": "medium", "surfaces": [], "grade": None}
+    save({**load(), "stage": "spec", "intake": intake, "agents": {"reviewers": {"code": "haiku"}}})
+    (D / "intake.md").write_text("DECISION: ACCEPT\nRISK: medium\n\nok\n")
+    (D / "spec.md").write_text(SPEC)
+    (TMP / "calls.jsonl").unlink()
+
+
+def stop(*flags):
+    code, out = job("stop", "job-5", *flags, stdin="a reason\n")
+    assert code == 0 and (load()["stage"], load()["stopped_in"]) == ("needs-human", "spec"), out
+    (TMP / "calls.jsonl").unlink(missing_ok=True)
+
+
+def test_plan_refuses_a_spec_the_gate_did_not_stop():
+    setup(stage="spec")
+    stop("--plan")
+    assert load()["plan_stop"] == proc.file_sha256(D / "spec.md"), load()
+    assert job("plan", "job-5")[0] == 0
+    given = job("plan", "job-5")[1].split()[-1]
+    retry()
+    assert "plan_stop" not in load() and (D / "spec-1.md").read_text() == SPEC, load()
+    stop()  # a time limit, say, with the very spec the gate stopped before still, or again, in the folder
+    for args in ((), (given,)):
+        refused("plan", "job-5", *args, why="not waiting for")
+    # and the marker of an earlier gate stop does not outlive a later stop, retry or not
+    setup(stage="spec", plan_stop=proc.file_sha256(D / "spec.md"))
+    stop()
+    assert "plan_stop" not in load(), load()
+    refused("plan", "job-5", why="not waiting for")
+    setup(stage="build")  # the plan gate stops only the spec stage
+    refused("stop", "job-5", "--plan", why="not in spec")
+
+
+def test_plan_refuses_a_spec_edited_after_the_gate_stop():
+    setup(stage="spec")
+    stop("--plan")
+    with (D / "spec.md").open("a") as f:
+        f.write("\n## Notes\nmore\n")
+    refused("plan", "job-5", why="not the spec.md the plan gate stopped on")
+    j = load()  # with the approval for the edited spec worked out by hand too
+    shown = {"issue": 5, "risk": "medium", "spec.md": proc.file_sha256(D / "spec.md"),
+             "issue.md": proc.file_sha256(D / "issue.md"), "head": None}
+    refused("plan", "job-5", proc.approval("plan", "job-5", shown), why="not the spec.md the plan gate stopped on")
+    assert j["plan_stop"] != shown["spec.md"]
+
+
+def test_a_second_gate_stop_does_not_say_nothing_changed():
+    nothing = "Nothing changed since the last stop"
+    for flags, says in ((("--plan",), False), ((), True)):
+        setup(stage="spec")
+        stop(*flags)
+        retry()
+        stop(*flags)
+        said, shown = (D / "decision.md").read_text(), job("retry", "job-5")[1]
+        assert (nothing in said, nothing in shown) == (says, says), (flags, said, shown)
+        assert "approve exactly this" in shown, shown
+
+
 def test_run_spec_step_stops_before_any_builder():
     spec = importlib.util.spec_from_loader("run_mod", importlib.machinery.SourceFileLoader("run_mod", str(BIN / "run")))
     run = importlib.util.module_from_spec(spec)
@@ -198,6 +261,8 @@ def test_run_spec_step_stops_before_any_builder():
             said = (D / "decision.md").read_text()
             assert "spec.md" in said and "`job plan job-5`" in said and "`job retry job-5`" in said, said
             assert str(TMP) not in said, said  # it is posted to the issue
+            code, out = job("plan", "job-5")  # run told job that this is the gate's stop
+            assert code == 0 and "approve exactly this" in out, out
         else:
             assert (j["stage"], j["round"]) == ("build", 1), (gate, risk, j)
 
