@@ -2,8 +2,9 @@
 
 `factory evidence deploy-check <project> <commit>` calls check(). It reads the project's clone and job folders only: no
 network, no fetch and no writes under the factory home. A commit is covered when it is on the first-parent line of the
-clone's origin/<base_branch> and adds exactly a bundle's reviewed head to its first parent. That says nothing about older commits: each needs its own check. The policy in force today is
-not compared: job evidence_stop did that at merge, and a later, tighter policy must not block an older good commit.
+clone's origin/<base_branch> and adds exactly a bundle's reviewed head to its first parent. That says nothing about
+older commits: each needs its own check. The policy in force today is not compared: job evidence_stop did that at merge,
+and a later, tighter policy must not block an older good commit.
 """
 
 import json
