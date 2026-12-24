@@ -153,6 +153,8 @@ def requirement_problems(issue_md, spec_md, rescoped=False):
     entries, twice = spec_entries(spec_md, "Requirements", REQ_ENTRY, indented=True)
     acs = spec_entries(spec_md)[0]
     why = [f"{i} is given twice." for i in dict.fromkeys(twice)]
+    if len(re.findall(r"^##\s+Requirements", spec_md, re.I | re.M)) > 1:  # `section` reads only the first
+        why.append("`## Requirements` is given twice.")
     for n, req in enumerate(reqs, 1):
         text = entries.get(f"REQ-{n}", "")
         if not text.startswith(req):

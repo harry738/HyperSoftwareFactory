@@ -131,6 +131,11 @@ def test_unindented_line_right_under_an_issue_item_is_part_of_the_requirement():
         assert acceptance.issue_criteria(issue, acceptance.REQ_HEADING) == ["one", "two"], end
 
 
+def test_second_requirements_section_is_refused():
+    again = "\n## Requirements\n1. REQ-1: Only admins can log in (AC-1)\n"
+    assert problems(REQ1, REQ2, again) == "`## Requirements` is given twice."
+
+
 def test_duplicate_req_id_is_refused():
     assert problems(REQ1, REQ2, REQ1) == "REQ-1 is given twice."
 
