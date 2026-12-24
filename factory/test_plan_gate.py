@@ -127,6 +127,14 @@ def test_advance_refuses_build_without_a_matching_approval():
         assert code == 0 and load()["stage"] == "build" and load()["round"] == 1, (kw, out)
 
 
+def test_the_refusal_names_steps_that_work():
+    """The gate turned on while a run was in spec: the run's advance is refused, and the text says how to go on."""
+    setup(stage="spec")
+    out = refused("advance", "job-5", "build", why="`job stop job-5 --plan`")
+    stop("--plan")
+    assert "`job plan job-5`" in out and job("plan", "job-5")[0] == 0, out
+
+
 def test_preview_then_approve_moves_to_build_round_1():
     setup()
     before = load()
