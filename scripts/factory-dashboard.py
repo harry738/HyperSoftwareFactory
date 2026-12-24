@@ -561,7 +561,7 @@ class Handler(SimpleHTTPRequestHandler):
         if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
             return self.send_error(415)
         lengths = self.headers.get_all("Content-Length") or []
-        if len(lengths) != 1 or not lengths[0].strip().isdigit():
+        if len(lengths) != 1 or not (lengths[0].strip().isascii() and lengths[0].strip().isdigit()):
             return self.send_error(400)
         length = int(lengths[0].strip())
         most = FEEDBACK_BODY if leaf == "feedback" else 4096

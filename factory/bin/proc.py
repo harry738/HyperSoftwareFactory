@@ -201,9 +201,29 @@ def _one_of(*allowed):
     return lambda v: None if any(v == a and type(v) is type(a) for a in allowed) else "use " + " or ".join(map(json.dumps, allowed))
 
 
+def _range(low, high):
+    return (f" from {low} to {high}" if low is not None and high is not None else f" of at least {low}"
+            if low is not None else f" of at most {high}" if high is not None else "")
+
+
+def finite_number(value, low=None, high=None):
+    """Why a JSON value is not a number within [low, high], or None. bool, NaN, Infinity (1e400 parses as it) and
+    strings are refused; an int too big for a float is compared as an int, not converted."""
+    if (isinstance(value, bool) or not isinstance(value, (int, float)) or isinstance(value, float)
+            and not abs(value) < float("inf") or low is not None and value < low or high is not None and value > high):
+        return "give it as a finite number" + _range(low, high)
+    return None
+
+
+def whole_number(value, low, high):
+    """Why a JSON value is not a whole number from low to high, or None. bool, floats and digit strings are refused."""
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        return "give it as a whole number" + _range(low, high)
+    return None
+
+
 def _whole(low, high):
-    return lambda v: (None if isinstance(v, int) and not isinstance(v, bool) and low <= v <= high
-                      else f"give it as a whole number from {low} to {high}")
+    return lambda v: whole_number(v, low, high)
 
 
 def _windows(windows):
@@ -617,7 +637,7 @@ def login_route(names=()):
 def port(config, job_id, offset):
     """Job job_id's port from the `ports` block of a project's config.json: offset 0 for the builder, 1 for the
     reviewers' dev server. Raises ValueError for a job id that does not start with its number."""
-    if not job_id[:3].isdigit():
+    if not (job_id[:3].isascii() and job_id[:3].isdigit()):
         raise ValueError(f"job {job_id!r} does not start with its number")
     return config["ports"]["base"] + config["ports"]["step"] * int(job_id[:3]) + offset
 
@@ -1877,7 +1897,7 @@ def stop_port(port):
 if __name__ == "__main__":
     if len(sys.argv) == 5 and sys.argv[1] == "launch":
         sys.exit(launch(sys.argv[2], sys.argv[3], json.loads(sys.argv[4])))
-    if len(sys.argv) == 3 and sys.argv[1] == "stop-port" and sys.argv[2].isdigit():
+    if len(sys.argv) == 3 and sys.argv[1] == "stop-port" and sys.argv[2].isascii() and sys.argv[2].isdigit():
         stopped = stop_port(int(sys.argv[2]))
         print(f"port {sys.argv[2]}: " + (f"stopped {', '.join(map(str, sorted(stopped)))}" if stopped else "nothing listening"))
     else:
