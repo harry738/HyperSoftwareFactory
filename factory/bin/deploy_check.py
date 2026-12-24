@@ -68,7 +68,7 @@ def covers(repo, reviewed, commit):
     objects = git_out(repo, "rev-parse", "--path-format=absolute", "--git-path", "objects").strip()
     with tempfile.TemporaryDirectory(prefix="factory-deploy-check-") as tmp:  # merge-tree writes objects: not in the clone
         env = {"GIT_OBJECT_DIRECTORY": tmp, "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects}
-        merged = git(repo, "merge-tree", "--write-tree", reviewed, parent, **env)
+        merged = git(repo, "merge-tree", "--write-tree", parent, reviewed, **env)
         if merged.returncode == 1 and merged.stdout:  # a conflict: what resolved it was not reviewed
             return False
         if merged.returncode:  # 1 without a tree is no conflict: git could not read one of the commits

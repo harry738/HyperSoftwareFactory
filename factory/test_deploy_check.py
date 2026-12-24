@@ -143,6 +143,15 @@ def test_a_conflicting_merge_is_refused():
     refused(git("commit-tree", tree, "-p", other, "-p", HEAD, "-m", "resolved by hand"), NONE)
 
 
+def test_a_file_both_sides_changed_is_merged_in_the_order_a_real_merge_takes():
+    at(BASE)
+    base = commit({"log.txt": "", ".gitattributes": "log.txt merge=union\n"})
+    head = commit({"log.txt": "reviewed\n"})
+    sign(head)
+    at(base)
+    ok(merge(head, commit({"log.txt": "moved\n"})))  # union keeps both lines, the first parent's first
+
+
 def test_a_later_commit_is_not_covered_by_the_merge_below_it():
     sign(HEAD)
     for squash in (False, True):  # after a squash the reviewed head is not an ancestor, so ancestry alone cannot tell
