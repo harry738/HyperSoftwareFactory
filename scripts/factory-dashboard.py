@@ -343,7 +343,7 @@ def run_sync(project, approval):
         return {"ok": False, "output": f"cannot read {project}'s roadmap.json: {e}"}
     if not approval:
         return {"ok": True, "output": f"{project}: SYNC runs factory roadmap {project} sync, which reads GitHub and "
-                "rewrites roadmap.status.json and ROADMAP.md.", "approval": proc.approval("sync", project, shown)}
+                "rewrites roadmap.status.json, ROADMAP.md and ROADMAP.html.", "approval": proc.approval("sync", project, shown)}
     if not proc.approved(HOME / "work" / project / "jobs", "sync", project, shown, approval):
         return {"ok": False, "output": f"roadmap.json changed since approval {approval}; press SYNC again"}
     lock = sync_locks.setdefault(project, threading.Lock())

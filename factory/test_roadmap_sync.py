@@ -329,30 +329,32 @@ def test_mismatch_8_until_the_item_returns():
 
 
 # 12
-def assert_halted(h, before, view_before=None, **env):
+def assert_halted(h, before, view_before=None, page_before=None, **env):
     res = h.run(**env)
     assert res.returncode == 2, (env, res.returncode, res.stdout, res.stderr)
     assert res.stderr.startswith("roadmap: ") and len(res.stderr.splitlines()) == 1, (env, res.stderr)
-    view = h.conf / "ROADMAP.md"
+    view, page = h.conf / "ROADMAP.md", h.conf / "ROADMAP.html"
     if before is None:
-        assert not h.status.exists() and not view.exists(), env
+        assert not h.status.exists() and not view.exists() and not page.exists(), env
     else:
         assert h.status.read_bytes() == before, env
         assert (view.read_bytes() if view.exists() else None) == view_before, env
-    assert not (h.conf / "roadmap.status.json.tmp").exists() and not (h.conf / "ROADMAP.md.tmp").exists(), env
+        assert (page.read_bytes() if page.exists() else None) == page_before, env
+    assert not [p.name for p in h.conf.iterdir() if p.name.endswith(".tmp")], env
 
 
 def test_halted_reads_write_nothing():
     h = Home(roadmap(item("R1.1")), issues=[issue(12, "Thing (R1.1)")])
     h.sync()
     before, view_before = h.status.read_bytes(), (h.conf / "ROADMAP.md").read_bytes()
-    h.set_gh([issue(12, "Thing (R1.1)", "CLOSED")])  # a completed sync would change both files
+    page_before = (h.conf / "ROADMAP.html").read_bytes()
+    h.set_gh([issue(12, "Thing (R1.1)", "CLOSED")])  # a completed sync would change all three files
     for env in ({"FAKE_GH_FULL": "issue list"}, {"FAKE_GH_FULL": "pr list"}, {"FAKE_GH_FAIL": "issue list"},
                 {"FAKE_GH_FAIL": "pr list"}, {"FAKE_GH_JUNK": "issue list"}, {"FAKE_GH_JUNK": "pr list"},
                 {"FAKE_GH_BYTES": "issue list"}, {"FAKE_GH_BYTES": "pr list"}, {"FAKE_GH_ESC": "issue list"}):
-        assert_halted(h, before, view_before, **env)
+        assert_halted(h, before, view_before, page_before, **env)
     h.add_job(None, text="{not json")
-    assert_halted(h, before, view_before)
+    assert_halted(h, before, view_before, page_before)
 
 
 def test_halt_drops_control_characters():
@@ -401,6 +403,7 @@ def test_writes_only_the_status_file():
     changed = {k for k in before.keys() | after.keys() if before.get(k) != after.get(k)}
     assert changed == {str(Path("projects/project-alpha/roadmap.status.json")),
                        str(Path("projects/project-alpha/ROADMAP.md")),
+                       str(Path("projects/project-alpha/ROADMAP.html")),
                        str(Path("projects/project-alpha/roadmap.runs.jsonl")),
                        str(Path("projects/project-alpha/roadmap.lock"))}, changed  # empty: held, never written
     assert [k for k in after if k.endswith(".lock")] == [str(Path("projects/project-alpha/roadmap.lock"))]
