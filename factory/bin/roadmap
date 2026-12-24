@@ -87,7 +87,7 @@ GREEN = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 IMPLEMENTED = {"implemented", "verified", "released"}  # verified and released are implemented, with more evidence
 STATUSES = ("planned", "in progress", "blocked", "implemented", "superseded", "verified", "released")
 
-TOP = ("version", "stages", "current_stage", "scoring", "items", "snapshot")
+TOP = ("version", "stages", "current_stage", "stage_info", "scoring", "items", "snapshot")
 FIELDS = ("id", "title", "stage", "value", "confidence", "effort", "depends_on", "blocker", "pinned",
           "never_queue", "source", "closed", "evidence", "notes")
 SOURCES = ("operator", "import", "review-followup", "failed-job", "ci", "external")
@@ -130,6 +130,25 @@ def check_top(doc, problems):
             stages = s
             if "current_stage" in doc and doc["current_stage"] not in s:
                 problems.append(f"current_stage: {json.dumps(doc['current_stage'])} is not one of stages")
+    if "stage_info" in doc:
+        info = doc["stage_info"]
+        if not isinstance(info, dict):
+            problems.append("stage_info: must be an object keyed by stage")
+        elif "stages" not in doc:
+            problems.append("stage_info: the file has no stages")
+        else:
+            for key, v in info.items():
+                if stages is not None and key not in stages:
+                    problems.append(f"stage_info.{key}: not one of stages")
+                if not isinstance(v, dict):
+                    problems.append(f"stage_info.{key}: must be an object with title and outcome")
+                    continue
+                for name in ("title", "outcome"):
+                    if not (isinstance(v.get(name), str) and v[name]):
+                        problems.append(f"stage_info.{key}.{name}: must be a non-empty string")
+                for name in v:
+                    if name not in ("title", "outcome"):
+                        problems.append(f"stage_info.{key}.{name}: not a stage_info field")
     if "scoring" not in doc:
         problems.append("scoring: missing")
     elif not isinstance(doc["scoring"], dict):
@@ -652,19 +671,23 @@ def render_page(doc, out):
     p.append('</section>')
 
     if "stages" in doc:
-        groups = [(s, [x for x in joined if x[0].get("stage") == s], s == doc["current_stage"]) for s in doc["stages"]]
+        info = doc.get("stage_info", {})
+        groups = [(s, [x for x in joined if x[0].get("stage") == s], s == doc["current_stage"], info.get(s))
+                  for s in doc["stages"]]
         loose = [x for x in joined if "stage" not in x[0]]
-        groups += [("No stage", loose, False)] if loose else []
+        groups += [("No stage", loose, False, None)] if loose else []
     else:
-        groups = [("All items", joined, False)]
+        groups = [("All items", joined, False, None)]
     p += ['<section id="stations" aria-labelledby="stations-h">', '<h2 id="stations-h">Stations</h2>',
           '<ol class="stations">']
-    for name, members, current in groups:
+    for name, members, current, about in groups:
         done = sum(1 for _, e in members if e["status"] in IMPLEMENTED)
         label = ' <span class="now-label">current</span>' if current else ""
         noun = "item" if len(members) == 1 else "items"
+        about = (f'<div class="stage-title">{esc(about["title"])}</div>'
+                 f'<div class="stage-outcome meta">{esc(about["outcome"])}</div>') if about else ""
         p.append(('<li class="station" aria-current="step">' if current else '<li class="station">')
-                 + f'<div class="card{" now" if current else ""}"><div class="name">{esc(name)}{label}</div>'
+                 + f'<div class="card{" now" if current else ""}"><div class="name">{esc(name)}{label}</div>{about}'
                  + f'<div class="meta">{len(members)} {noun}, {done} implemented</div></div></li>')
     p += ['</ol>', '</section>']
 
