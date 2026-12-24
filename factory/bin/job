@@ -2088,19 +2088,43 @@ def red_recorded():
     return json.loads(RED_BASE.read_text()) if RED_BASE.exists() else []
 
 
+# ponytail: 1000 check runs and 300 commit statuses per commit; past that the rest counts as not finished, never green
+CHECK_PAGES = 10
+
+
+def read_pages(url, key):
+    """The entries under `key` on every page of a GitHub list, and whether that is all of them. (None, False) when
+    the first page can't be read."""
+    found, total = [], 0
+    for page in range(1, CHECK_PAGES + 1):
+        res = run([*GH, "api", url if page == 1 else f"{url}{'&' if '?' in url else '?'}page={page}"], check=False)
+        got = json_or_none(res.stdout)
+        if res.returncode or not isinstance(got, dict):
+            return (None if page == 1 else found), False
+        entries = got.get(key, [])
+        if page > 1 and not entries:
+            return found, False
+        found += entries
+        if isinstance(got.get("total_count"), int):
+            total = got["total_count"]
+        if len(found) >= total:
+            return found, True
+    return found, False
+
+
 def commit_checks(ref):
     """(name, status, outcome) of every check run and commit status on a branch or commit, or None when GitHub
-    can't say."""
-    # ponytail: reads the first 100 check runs, so a failure past them is missed
-    ref = url_quote(ref, safe="")
-    runs = run([*GH, "api", f"repos/{{owner}}/{{repo}}/commits/{ref}/check-runs?per_page=100"], check=False)
-    statuses = run([*GH, "api", f"repos/{{owner}}/{{repo}}/commits/{ref}/status"], check=False)
-    found, combined = json_or_none(runs.stdout), json_or_none(statuses.stdout)
-    if runs.returncode or statuses.returncode or not isinstance(found, dict) or not isinstance(combined, dict):
+    can't say. When only a later page can't be read, what was read is kept, and one unfinished entry stands for the
+    rest."""
+    commit = f"repos/{{owner}}/{{repo}}/commits/{url_quote(ref, safe='')}"
+    runs, all_runs = read_pages(f"{commit}/check-runs?per_page=100", "check_runs")
+    statuses, all_statuses = read_pages(f"{commit}/status", "statuses")
+    if runs is None or statuses is None:
         return None
-    checks = [(r["name"], r.get("status"), r.get("conclusion")) for r in found.get("check_runs", [])]
-    return checks + [(c["context"], "pending" if c.get("state") == "pending" else "completed", c.get("state"))
-                     for c in combined.get("statuses", [])]
+    checks = [(r["name"], r.get("status"), r.get("conclusion")) for r in runs]
+    checks += [(c["context"], "pending" if c.get("state") == "pending" else "completed", c.get("state"))
+               for c in statuses]
+    return checks if all_runs and all_statuses else checks + [("(checks not read)", "pending", "pending")]
 
 
 def base_red():
