@@ -273,7 +273,8 @@ def test_unknown_project():
 
 def test_other_forms_print_the_usage():
     for args in (("project-alpha", "rank"), ("project-alpha",), ("project-alpha", "check", "--json"),
-                 ("project-alpha", "view", "--json"),
+                 ("project-alpha", "view", "--json"), ("project-alpha", "view", "--html", "--table"),
+                 ("project-alpha", "view", "--table", "--html"), ("project-alpha", "view", "--html", "extra"),
                  ("project-alpha", "sync", "--json")):
         res = run(home(broken(setter(["version"], 2))), *args)
         assert res.returncode != 0, (args, res.returncode)
@@ -285,7 +286,8 @@ def test_other_forms_print_the_usage():
 def test_script_takes_only_check_sync_and_view():
     root = home(text="{not json")
     env = {**os.environ, "FACTORY_HOME": str(root), "FACTORY_PROJECT": "project-alpha", "PYTHONDONTWRITEBYTECODE": "1"}
-    for args in ([], ["rank"], ["check", "extra"], ["sync", "extra"], ["view", "extra"], ["view", "--table", "x"]):
+    for args in ([], ["rank"], ["check", "extra"], ["sync", "extra"], ["view", "extra"], ["view", "--table", "x"],
+                 ["view", "--html", "--table"], ["view", "--table", "--html"], ["view", "--html", "extra"]):
         res = subprocess.run([sys.executable, str(ROOT / "factory" / "bin" / "roadmap"), *args], env=env,
                              capture_output=True, text=True, timeout=60)
         assert res.returncode != 0 and res.stdout == "", (args, res.stdout)

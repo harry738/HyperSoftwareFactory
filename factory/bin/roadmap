@@ -3,7 +3,7 @@
 
 Usage: roadmap check
        roadmap sync [--run]
-       roadmap view [--table]
+       roadmap view [--table | --html]
        roadmap streak
 
 check reads <home>/projects/<project>/roadmap.json and checks it against the
@@ -17,8 +17,10 @@ sync refuses a file check refuses, with the same lines and exit 1. Otherwise it
 reads every issue and PR with `gh issue list` and `gh pr list` (all states), the
 job records under <home>/work/<project>/jobs/ and the previous status file, and
 writes <home>/projects/<project>/roadmap.status.json, with each item's rank and
-readiness, and then ROADMAP.md beside it, each in one step. It prints one line
-per mismatch, then `synced: <path>: ...`, and exits 0. When any read is
+readiness, then ROADMAP.md and then ROADMAP.html beside it, each in one step.
+ROADMAP.html is one self-contained page (inline style and filter script, no URL,
+no network use): status totals, a station per stage, the items in flight and a
+filterable register. It prints one line per mismatch, then `synced: <path>: ...`, and exits 0. When any read is
 incomplete it prints `roadmap: <which read failed>` to stderr, writes nothing
 and exits 2. Any other error prints `roadmap: unexpected error: ...` and a
 traceback to stderr and exits 3. It never writes roadmap.json, a job record or
@@ -39,7 +41,8 @@ Nothing else writes that file. Once roadmap.json passes check, a sync holds
 roadmap.lock beside it until that line, so a second sync (a run's and the
 dashboard's) waits; it writes each file through a temp file of its own.
 
-view prints ROADMAP.md as the last sync wrote it. view --table prints one
+view prints ROADMAP.md as the last sync wrote it, and view --html prints
+ROADMAP.html byte for byte, reading no other file. view --table prints one
 Markdown table of every item, ready items first, from roadmap.json and the status
 file, for a published snapshot. Both only read: no process, no network. Either
 exits 1 when there is nothing to print yet, or when the status file is behind
@@ -54,6 +57,7 @@ ended it, and exits 0; a missing or unreadable file is one line and exit 1. It
 only reads: no process, no network, no file written.
 """
 
+import html
 import json
 import os
 import re
@@ -72,6 +76,7 @@ LAYOUT = proc.layout()  # <home>/projects/<project>/ and <home>/work/<project>/
 ROADMAP = LAYOUT["config"].parent / "roadmap.json"
 STATUS = LAYOUT["config"].parent / "roadmap.status.json"
 VIEW = LAYOUT["config"].parent / "ROADMAP.md"
+PAGE = LAYOUT["config"].parent / "ROADMAP.html"
 RUNS = LAYOUT["config"].parent / "roadmap.runs.jsonl"
 LOCK = LAYOUT["config"].parent / "roadmap.lock"  # held by a sync from load to its run-log line, across processes
 ORIGIN = None  # "run" or "manual" while a sync runs: only a sync writes the run log
@@ -528,6 +533,180 @@ def mismatch_line(m):
     return f"mismatch 8: {m['id']} was in the last status file and is not in the roadmap"
 
 
+# The page's style and script are constants: no roadmap or GitHub text is ever put in either, and neither holds a URL
+# or a `//` comment. Status colours keep 4.5:1 against the page and panel backgrounds in both schemes.
+PAGE_STYLE = """
+:root { color-scheme: light dark; --bg: #ffffff; --panel: #f6f8fa; --text: #1f2328; --muted: #4b535d; --line: #d0d7de;
+  --s0: #57606a; --s1: #0550ae; --s2: #b42318; --s3: #1a7f37; --s4: #6e40c9; --s5: #0b6e6e; --s6: #8a4b00; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #0d1117; --panel: #161b22; --text: #e6edf3; --muted: #9da7b3; --line: #30363d;
+    --s0: #9da7b3; --s1: #6cb6ff; --s2: #ff7b72; --s3: #56d364; --s4: #c297ff; --s5: #39c5cf; --s6: #e3b341; }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; padding: 1.5rem; background: var(--bg); color: var(--text); line-height: 1.45;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+main { max-width: 72rem; margin: 0 auto; }
+h1 { font-size: 1.6rem; margin: 0 0 1rem; }
+h2 { font-size: 1.15rem; margin: 0 0 0.75rem; }
+section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 1rem;
+  margin: 0 0 1rem; }
+p { margin: 0.5rem 0; }
+ul, ol { margin: 0; padding: 0; list-style: none; }
+.st { font-weight: 600; white-space: nowrap; }
+.st::before { content: ""; display: inline-block; width: 0.7em; height: 0.7em; margin-right: 0.35em;
+  border-radius: 2px; background: currentColor; vertical-align: -0.05em; }
+.s0 { color: var(--s0); } .s1 { color: var(--s1); } .s2 { color: var(--s2); } .s3 { color: var(--s3); }
+.s4 { color: var(--s4); } .s5 { color: var(--s5); } .s6 { color: var(--s6); }
+.counts { display: flex; flex-wrap: wrap; gap: 0.5rem 1.25rem; }
+.counts .n { font-variant-numeric: tabular-nums; }
+.bar { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; height: 0.75rem; margin: 0.75rem 0;
+  border-radius: 4px; overflow: hidden; background: var(--line); }
+.bar .seg { display: contents; }
+.bar i { background: currentColor; }
+.stations { display: grid; grid-template-columns: repeat(auto-fill, minmax(12rem, 1fr)); gap: 0.75rem; }
+.card { height: 100%; border: 1px solid var(--line); border-radius: 6px; padding: 0.6rem 0.75rem; background: var(--bg); }
+.card.now { border: 3px solid var(--s1); }
+.name { font-weight: 600; overflow-wrap: anywhere; }
+.now-label, .ready { display: inline-block; font-size: 0.8rem; font-weight: 700; padding: 0 0.4rem; border-radius: 4px;
+  border: 1px solid currentColor; }
+.now-label { color: var(--s1); margin-left: 0.4rem; }
+.ready { color: var(--s3); }
+.meta { color: var(--muted); font-size: 0.9rem; }
+.inflight li { display: flex; flex-wrap: wrap; gap: 0.25rem 0.75rem; padding: 0.4rem 0; border-top: 1px solid var(--line); }
+.inflight li:first-child { border-top: 0; }
+.inflight .title { flex: 1 1 14rem; overflow-wrap: anywhere; }
+.filters { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; margin: 0 0 0.75rem; }
+.filters label { display: flex; flex-direction: column; font-size: 0.9rem; color: var(--muted); }
+select, input { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line);
+  border-radius: 4px; padding: 0.25rem 0.4rem; min-width: 12rem; }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 0.92rem; }
+th, td { text-align: left; vertical-align: top; padding: 0.35rem 0.6rem; border-bottom: 1px solid var(--line); }
+th { white-space: nowrap; }
+td.num { font-variant-numeric: tabular-nums; }
+@media (max-width: 600px) {
+  body { padding: 0.75rem; }
+  section { padding: 0.75rem; }
+  .stations { grid-template-columns: 1fr; }
+  select, input { min-width: 0; width: 100%; }
+  .filters label { flex: 1 1 100%; }
+}
+"""
+
+PAGE_SCRIPT = """
+(function () {
+  var status = document.getElementById("filter-status");
+  var search = document.getElementById("filter-text");
+  var none = document.getElementById("no-match");
+  if (!status || !search || !none) {
+    return;
+  }
+  var rows = document.querySelectorAll("#register tbody tr");
+  function apply() {
+    var want = status.value;
+    var text = search.value.toLowerCase();
+    var shown = 0;
+    rows.forEach(function (row) {
+      var id = row.querySelector(".id").textContent.toLowerCase();
+      var title = row.querySelector(".title").textContent.toLowerCase();
+      var hit = (want === "" || row.getAttribute("data-status") === want)
+        && (id.indexOf(text) !== -1 || title.indexOf(text) !== -1);
+      row.hidden = !hit;
+      if (hit) {
+        shown += 1;
+      }
+    });
+    none.hidden = shown !== 0;
+  }
+  status.addEventListener("change", apply);
+  search.addEventListener("input", apply);
+  apply();
+})();
+"""
+
+
+def esc(text):
+    """Roadmap or GitHub text as HTML text or a double-quoted attribute value: control characters become spaces,
+    then &, <, >, " and ' are escaped. The one way such text reaches the page."""
+    return html.escape("".join(c if c.isprintable() else " " for c in str(text)), quote=True)
+
+
+def badge(status):
+    return f'<span class="st s{STATUSES.index(status)}">{esc(status)}</span>'
+
+
+def render_page(doc, out):
+    """ROADMAP.html: totals, stations, in flight and the register, from the values the sync computed."""
+    joined = [(item, e) for item, e, _ in rows(doc, out)]
+    total = len(joined)
+    count = {s: sum(1 for _, e in joined if e["status"] == s) for s in STATUSES}
+    p = ['<section id="totals" aria-labelledby="totals-h">', '<h2 id="totals-h">Status totals</h2>',
+         f'<p><strong>{total}</strong> items</p>', '<ul class="counts">']
+    p += [f'<li>{badge(s)} <span class="n">{count[s]}</span></li>' for s in STATUSES]
+    p.append('</ul>')
+    if total:
+        p.append('<div class="bar" aria-hidden="true">' + "".join(
+            f'<span class="seg s{n}">' + "<i></i>" * count[s] + '</span>' for n, s in enumerate(STATUSES) if count[s])
+            + '</div>')
+    p.append('</section>')
+
+    if "stages" in doc:
+        groups = [(s, [x for x in joined if x[0].get("stage") == s], s == doc["current_stage"]) for s in doc["stages"]]
+        loose = [x for x in joined if "stage" not in x[0]]
+        groups += [("No stage", loose, False)] if loose else []
+    else:
+        groups = [("All items", joined, False)]
+    p += ['<section id="stations" aria-labelledby="stations-h">', '<h2 id="stations-h">Stations</h2>',
+          '<ol class="stations">']
+    for name, members, current in groups:
+        done = sum(1 for _, e in members if e["status"] in IMPLEMENTED)
+        label = ' <span class="now-label">current</span>' if current else ""
+        p.append(('<li class="station" aria-current="step">' if current else '<li class="station">')
+                 + f'<div class="card{" now" if current else ""}"><div class="name">{esc(name)}{label}</div>'
+                 + f'<div class="meta">{len(members)} items, {done} implemented</div></div></li>')
+    p += ['</ol>', '</section>']
+
+    flight = sorted((x for x in joined if x[1]["status"] == "in progress" or x[1]["ready"]), key=lambda x: x[1]["rank"])
+    p += ['<section id="inflight" aria-labelledby="inflight-h">', '<h2 id="inflight-h">In flight</h2>']
+    if flight:
+        p.append('<ol class="inflight">')
+        for item, e in flight:
+            mark = ' <span class="ready">ready</span>' if e["ready"] else ""
+            p.append(f'<li><span class="meta">#{e["rank"]}</span> <strong>{esc(item["id"])}</strong> '
+                     f'<span class="title">{esc(item["title"])}</span> {badge(e["status"])}{mark}</li>')
+        p.append('</ol>')
+    else:
+        p.append('<p>Nothing in flight.</p>')
+    p.append('</section>')
+
+    p += ['<section id="register" aria-labelledby="register-h">', '<h2 id="register-h">Register</h2>']
+    if joined:
+        p += ['<div class="filters">', '<label for="filter-status">Status <select id="filter-status">',
+              '<option value="">All statuses</option>']
+        p += [f'<option value="{esc(s)}">{esc(s)}</option>' for s in STATUSES]
+        p += ['</select></label>',
+              '<label for="filter-text">ID or title <input type="search" id="filter-text"></label>', '</div>',
+              '<div class="scroll">', '<table>', '<thead><tr>' + "".join(
+                  f'<th scope="col">{h}</th>' for h in HEAD + ["Ready", "Issues", "PRs"]) + '</tr></thead>', '<tbody>']
+        for item, e, cells in rows(doc, out):
+            work = [", ".join(f"#{x['number']} ({x['state']})" for x in e[k]) or "-" for k in ("issues", "prs")]
+            p.append(f'<tr data-status="{esc(e["status"])}"><td class="num">{esc(e["rank"])}</td>'
+                     f'<td class="id">{esc(item["id"])}</td><td class="title">{esc(item["title"])}</td>'
+                     f'<td>{esc(item.get("stage", "-"))}</td><td>{badge(e["status"])}</td><td>{esc(cells[5])}</td>'
+                     f'<td>{"yes" if e["ready"] else "no"}</td><td>{esc(work[0])}</td><td>{esc(work[1])}</td></tr>')
+        p += ['</tbody>', '</table>', '</div>', '<p id="no-match" hidden>No items match.</p>']
+    else:
+        p.append('<p>No items.</p>')
+    p.append('</section>')
+
+    head = ['<!doctype html>', '<html lang="en">', '<head>', '<meta charset="utf-8">',
+            '<meta name="viewport" content="width=device-width, initial-scale=1">',
+            '<meta name="color-scheme" content="light dark">', '<title>Roadmap</title>',
+            '<style>' + PAGE_STYLE + '</style>', '</head>', '<body>', '<main>', '<h1>Roadmap</h1>']
+    return "\n".join(head + p + ['</main>', '<script>' + PAGE_SCRIPT + '</script>', '</body>', '</html>']) + "\n"
+
+
 def stale_snapshot(path, table):
     """Why the published snapshot in the repo's <path> at origin/<base> is not `table`, or None when it is.
     Between its two markers it holds a date line, which is not compared, an empty line and the table."""
@@ -642,8 +821,10 @@ def sync(doc):
     counts["total"] = len(mismatches)
     out["mismatch_counts"] = counts
 
+    md, page = render_view(doc, out), render_page(doc, out)  # rendered first: an error here writes no file
     write(STATUS, json.dumps(out, indent=1, ensure_ascii=False) + "\n")
-    write(VIEW, render_view(doc, out))
+    write(VIEW, md)
+    write(PAGE, page)
 
     log_run("ok", out=out)
     for m in mismatches:
@@ -656,7 +837,15 @@ def emit(text):
     sys.stdout.buffer.write(text.encode("utf-8"))  # the same bytes as the file, with LF, on every system
 
 
-def view(table_only):
+def view(table_only, page=False):
+    if page:
+        try:
+            data = PAGE.read_bytes()
+        except FileNotFoundError:
+            print(f"missing: {PAGE} does not exist; run factory roadmap <project> sync first")
+            sys.exit(1)
+        sys.stdout.flush()
+        return sys.stdout.buffer.write(data)  # the file's bytes, unchanged
     if not table_only:
         try:
             text = VIEW.read_text(encoding="utf-8")
@@ -724,12 +913,13 @@ def streak():
 
 def main(argv):
     global ORIGIN
-    if argv not in (["check"], ["sync"], ["sync", "--run"], ["view"], ["view", "--table"], ["streak"]):
+    if argv not in (["check"], ["sync"], ["sync", "--run"], ["view"], ["view", "--table"], ["view", "--html"],
+                    ["streak"]):
         sys.exit(__doc__.strip())
     if argv == ["streak"]:
         return streak()
     if argv[0] == "view":
-        return view(argv == ["view", "--table"])
+        return view(argv == ["view", "--table"], argv == ["view", "--html"])
     if argv[0] == "check":
         load()
         return print(f"ok: {ROADMAP}")

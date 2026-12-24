@@ -62,10 +62,12 @@
   factory roadmap <project> check                                    check projects/<project>/roadmap.json; reads only
   factory roadmap <project> sync                                     compute each item's status and rank from GitHub and
                                                                      the job records into projects/<project>/
-                                                                     roadmap.status.json, write ROADMAP.md beside it and
+                                                                     roadmap.status.json, write ROADMAP.md and the
+                                                                     self-contained page ROADMAP.html beside it and
                                                                      append one line to roadmap.runs.jsonl
-  factory roadmap <project> view [--table]                           print ROADMAP.md, or with --table the roadmap as one
-                                                                     Markdown table for a published snapshot; reads only
+  factory roadmap <project> view [--table | --html]                  print ROADMAP.md, with --table the roadmap as one
+                                                                     Markdown table for a published snapshot, or with
+                                                                     --html ROADMAP.html byte for byte; reads only
   factory roadmap <project> streak                                   count clean run syncs in a row toward 20; reads only
   factory config history                                             every policy revision: each change to config.json
                                                                      or a project's, recorded by `factory run`
@@ -978,7 +980,8 @@ def main(argv):
         wizard(argv[1], *argv[3:4], *argv[5:6])
     elif argv[:1] == ["check"] and (len(argv) == 2 or argv[2:] == ["--json"]):
         check(argv[1], len(argv) == 3)
-    elif argv[:1] == ["roadmap"] and argv[2:] in (["check"], ["sync"], ["view"], ["view", "--table"], ["streak"]):
+    elif argv[:1] == ["roadmap"] and argv[2:] in (["check"], ["sync"], ["view"], ["view", "--table"],
+                                                  ["view", "--html"], ["streak"]):
         sys.exit(in_project(argv[1], "roadmap", *argv[2:]))
     elif argv == ["config", "history"]:
         for r in proc.policy_revisions(HOME):
