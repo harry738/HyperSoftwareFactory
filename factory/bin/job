@@ -2105,7 +2105,9 @@ def read_pages(url, key):
         if page > 1 and not entries:
             break
         for n, entry in enumerate(entries):
-            found[entry["id"] if isinstance(entry.get("id"), int) else (page, n)] = entry
+            # a status has one entry per context, and posting it again moves it to the last page with a new id
+            mark = entry.get("context", entry.get("id"))
+            found[mark if isinstance(mark, (int, str)) else (page, n)] = entry
         if isinstance(got.get("total_count"), int):
             total = max(total, got["total_count"])  # a total that shrank means an entry may have moved to a read page
         if len(found) >= total:

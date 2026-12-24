@@ -190,6 +190,17 @@ def test_a_list_that_shifts_between_two_pages_is_never_complete():
                 assert job.base_red() == (["tests"], None) and job.red_recorded() == ["tests"], (key, shift)
 
 
+def test_a_status_posted_again_between_two_pages_does_not_hide_a_failure():
+    # GitHub lists statuses oldest post first, one per context: posting check-0 again moves it to the end of page 2
+    # with a new id, and the failure at the front of page 2 moves to page 1, already read. The total stays the same.
+    entries = numbered([status(f"check-{n}") for n in range(30)] + [status("late", "failure")])
+    again = page("statuses", [{**entries[0], "id": 32}], 31)
+    github = Github(broken={("statuses", 1): page("statuses", entries[:30], 31), ("statuses", 2): again})
+    with factory(github, recorded=["late"]) as job:
+        assert job.commit_checks("main")[-1] == UNREAD
+        assert job.base_red() == (["late"], None) and job.red_recorded() == ["late"]
+
+
 def test_every_entry_counts_with_or_without_an_id():
     same = [check_run("same") for _ in range(101)]  # nothing tells these apart, and all 101 are there
     for runs in (same, numbered(same), numbered(same[:50]) + same[50:], [{**r, "id": None} for r in same]):
