@@ -258,7 +258,7 @@ def test_a_criterion_the_ledger_cannot_see_fails_the_verdict():
     for text, why in hidden.items():
         (case.d / "spec.md").write_text(ONE + text + "\n", encoding="utf-8")
         assert case.verdict() == (f"PROPERTIES: FAIL unreadable (ValueError: spec.md: {why})", True), text
-        assert not case.verdict(OFF[0])[1], text
+        assert case.verdict(OFF[0]) == ("PROPERTIES: 1 fresh", False), text  # the key off: as before
     for text in ("   - a step\n\t- a step\n   more on AC-1", "- NARROWED: AC-2: a person decided", "Run each from the root.",
                  "\n## Assumptions\n- AC-1 is one\n- a reason\n- as AC-7 of another issue"):
         (case.d / "spec.md").write_text(ONE + text + "\n", encoding="utf-8")
