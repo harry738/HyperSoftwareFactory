@@ -121,10 +121,22 @@ def test_advance_refuses_build_without_a_matching_approval():
         os.utime(D / "decision.md", (1, 1))
         (D / "feedback-1.md").write_text("go\n")
         refused("advance", "job-5", "build", why="job plan job-5")
+        for name in ("spec.md", "intake.md"):  # no spec and no approval do not match each other
+            (D / name).unlink()
+        save({**load(), "intake": None})
+        refused("advance", "job-5", "build", why="job plan job-5")
     for kw in ({"gate": OFF}, {"gate": None}, {"gate": False}, {"gate": "high"}, {"gate": "medium", "risk": "low"}):
         setup(stage="spec", **kw)
         code, out = job("advance", "job-5", "build")
         assert code == 0 and load()["stage"] == "build" and load()["round"] == 1, (kw, out)
+
+
+def test_the_gate_holds_only_the_first_build():
+    setup(round=1, stopped_in=None, plan_stop=None)  # past its spec when plan_gate was turned on
+    os.utime(D / "decision.md", (1, 1))
+    (D / "feedback-1.md").write_text("go\n")
+    code, out = job("advance", "job-5", "build")
+    assert code == 0 and (load()["stage"], load()["round"]) == ("build", 2), out
 
 
 def test_the_refusal_names_steps_that_work():
@@ -161,6 +173,7 @@ def test_preview_then_approve_moves_to_build_round_1():
     code, out = job("plan", "job-5", given)
     j = load()
     assert code == 0 and (j["stage"], j["round"], j["ended"]) == ("build", 1, None) and "stopped_in" not in j, (out, j)
+    assert "job-5: plan approved, build (round 1)" in out, out
     assert j["plan"]["spec_sha256"] == proc.file_sha256(D / "spec.md") and j["plan"]["approval"] == given, j["plan"]
     assert any("--remove-label" in c and "factory:needs-human" in c for c in calls()), calls()
     assert [(r["approval"], r["target"], r["hash"], r["ok"]) for r in approvals()] == [("plan", "job-5", given, True)]
@@ -178,8 +191,37 @@ def test_changed_spec_or_issue_refuses_the_approval():
         assert [(r["approval"], r["ok"]) for r in approvals()] == [("plan", False)], approvals()
 
 
+def test_approval_is_bound_to_the_branch_head():
+    wt = TMP / "wt"
+    git = lambda *args: subprocess.run(["git", "-C", str(wt), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                                       check=True, capture_output=True)
+    wt.mkdir()
+    git("init", "-q", "-b", "factory/job-5")
+    git("commit", "-q", "--allow-empty", "-m", "one")
+    setup(worktree=str(wt))
+    given = job("plan", "job-5")[1].split()[-1]
+    git("commit", "-q", "--allow-empty", "-m", "two")
+    refused("plan", "job-5", given, why="is not what approval")
+
+
+def test_plan_needs_a_slot_reads_rescoped_and_leaves_other_commands_alone():
+    setup()
+    given = job("plan", "job-5")[1].split()[-1]
+    (JOBS / "job-6").mkdir()
+    (JOBS / "job-6" / "job.json").write_text(json.dumps({**load(), "id": "job-6", "issue": 6, "stage": "build"}))
+    refused("plan", "job-5", given, why="concurrency 1 reached")
+    refused("stop", "job-5", "--plna", why="bad arguments")
+    refused("stop", why="bad arguments")
+    refused("plan", "job-5", "a", "b", why="bad arguments")
+    assert job("merge-main", "job-5") == (0, "job-5: nothing\n")
+    setup(spec=SPEC.replace("it works.", "it works. Out of scope."))  # only an issue intake rescoped may say so
+    refused("plan", "job-5", why="did not rescope")
+    save({**load(), "intake": {**load()["intake"], "rescoped": True}})
+    assert job("plan", "job-5")[0] == 0
+
+
 def test_plan_refuses_wrong_stage_status_spec_broken_contract_and_narrowed():
-    for kw, why in (({"stopped_in": "build"}, "not waiting for"), ({"stage": "spec"}, "not waiting for"),
+    for kw, why in (({"stopped_in": "build"}, "not waiting for"), ({"stage": "spec", "stopped_in": "spec", "plan_stop": "x"}, "not waiting for"),
                     ({"gate": OFF}, "not waiting for"), ({"risk": "low"}, "not waiting for"),
                     ({"spec": "STATUS: BLOCKED\n\nno\n"}, "STATUS: BLOCKED"),
                     ({"spec": SPEC.replace("it works", "it runs")}, "AC-1 must carry"),
@@ -188,9 +230,17 @@ def test_plan_refuses_wrong_stage_status_spec_broken_contract_and_narrowed():
         for args in ((), ("0" * 16,)):
             refused("plan", "job-5", *args, why=why)
         assert not approvals(), kw
+    for name in ("spec.md", "issue.md"):
+        setup()
+        (D / name).unlink()
+        refused("plan", "job-5", why="has no spec.md or no issue.md")
 
 
 def test_retry_clears_the_plan():
+    setup(plan_stop=None)  # stopped before the spec writer wrote anything
+    (D / "spec.md").unlink()
+    code, out = job("retry", "job-5", job("retry", "job-5")[1].split()[-1])
+    assert code == 0 and load()["stage"] == "intake", out
     setup(plan={"spec_sha256": proc.file_sha256(D / "spec.md")})
     code, out = job("retry", "job-5", job("retry", "job-5")[1].split()[-1])
     assert code == 0 and load()["stage"] == "intake" and "plan" not in load(), (out, load())
@@ -231,6 +281,8 @@ def test_plan_refuses_a_spec_the_gate_did_not_stop():
     refused("plan", "job-5", why="not waiting for")
     setup(stage="build")  # the plan gate stops only the spec stage
     refused("stop", "job-5", "--plan", why="not in spec")
+    code, out = job("stop", "job-5", stdin="a reason\n")  # any other stop still works there
+    assert code == 0 and (load()["stopped_in"], "plan_stop" in load()) == ("build", False), out
 
 
 def test_plan_refuses_a_spec_edited_after_the_gate_stop():
@@ -251,6 +303,7 @@ def test_a_second_gate_stop_does_not_say_nothing_changed():
     for flags, says in ((("--plan",), False), ((), True)):
         setup(stage="spec")
         stop(*flags)
+        assert nothing not in job("retry", "job-5")[1], flags
         retry()
         stop(*flags)
         said, shown = (D / "decision.md").read_text(), job("retry", "job-5")[1]
@@ -263,13 +316,18 @@ def test_run_spec_step_stops_before_any_builder():
     run = importlib.util.module_from_spec(spec)
     setup()
     spec.loader.exec_module(run)
-    ran = []
+    ran, writes = [], SPEC.replace("it works", "it runs")
 
     def agent(j, name, *a, **k):
         ran.append(name)
-        (D / "spec.md").write_text(SPEC)
+        (D / "spec.md").write_text(writes)
         return True
     run.run_agent = agent
+    setup(stage="spec")  # a spec the contract refuses goes back to the spec writer, never to the gate's own stop
+    run.CONFIG = json.loads(CONFIG.read_text())
+    run.step(load())
+    assert ran == ["spec-writer"] * 2 and load()["stage"] == "needs-human" and "plan_stop" not in load(), (ran, load())
+    writes = SPEC
     shadow = {"council": {"mode": "shadow"}}
     assert proc.council_mode(shadow, {}) == "shadow"
     for gate, risk, stops in (("medium", "medium", True), (True, "low", True), ("high", "odd", True),
