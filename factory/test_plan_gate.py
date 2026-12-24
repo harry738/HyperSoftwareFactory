@@ -172,6 +172,30 @@ def test_the_refusal_names_steps_that_work():
     assert "`job plan job-5`" in out and job("plan", "job-5")[0] == 0, out
 
 
+def start_stops(stage):
+    """`job start` refuses, and hands the job to a person, so it does not hold a slot."""
+    code, out = job("start", "job-5")
+    j = load()
+    assert code == 1 and "not the one `job plan` approved" in out and "Traceback" not in out, out
+    assert (j["stage"], j["stopped_in"]) == ("needs-human", stage) and "plan" in j, j
+    assert "approved-spec.md" in (D / "decision.md").read_text() and any("--add-label" in c for c in calls()), calls()
+
+
+def test_a_changed_spec_can_be_put_back_after_the_stop():
+    setup()
+    job("plan", "job-5", job("plan", "job-5")[1].split()[-1])
+    (D / "spec.md").write_text(SPEC + "\n")
+    start_stops("build")
+    for back, ok in ((False, False), (True, True)):  # a retry alone does not approve the changed one
+        if back:
+            shutil.copyfile(D / "approved-spec.md", D / "spec.md")
+        assert job("retry", "job-5", job("retry", "job-5")[1].split()[-1])[0] == 0 and load()["stage"] == "build"
+        if ok:
+            assert job("start", "job-5")[0] == 0 and load()["stage"] == "build"
+        else:
+            start_stops("build")
+
+
 def test_start_refuses_a_spec_edited_after_its_approval():
     for stage in ("build", "review"):
         for gate, edit, ok in (("medium", False, True), ("medium", True, False), (OFF, True, True)):
@@ -182,9 +206,9 @@ def test_start_refuses_a_spec_edited_after_its_approval():
             if ok:
                 assert job("start", "job-5")[0] == 0, (stage, gate)
             else:
-                refused("start", "job-5", why="not the one `job plan` approved")
+                start_stops(stage)
     setup(stage="build", round=1, risk="low", plan={"spec_sha256": "0" * 64})  # whatever the rating is by now
-    refused("start", "job-5", why="not the one `job plan` approved")
+    start_stops("build")
     setup(stage="build", round=1)  # past its spec when plan_gate was turned on: there is no approval to hold it to
     assert job("start", "job-5")[0] == 0
 
@@ -374,6 +398,10 @@ def test_run_spec_step_stops_before_any_builder():
             assert code == 0 and "approve exactly this" in out, out
         else:
             assert (j["stage"], j["round"]) == ("build", 1), (gate, risk, j)
+    ran.clear()
+    setup(stage="build", round=1, plan={"spec_sha256": "0" * 64})  # a changed spec: a person's turn, and no agent runs
+    run.CONFIG = json.loads(CONFIG.read_text())
+    assert run.step(load()) is False and load()["stage"] == "needs-human" and not ran, (ran, load())
 
 
 if __name__ == "__main__":

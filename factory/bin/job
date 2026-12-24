@@ -230,9 +230,12 @@ def cmd_start(job):
     """RM-108: record the running build's identity for the current stage and round before it runs."""
     require(job["stage"] not in TERMINAL | WAITING, f"{job['id']} is in {job['stage']}, not an active stage")
     # RM-013: the approval is for the exact spec every later stage reads, whatever risk intake.md gives now
-    if job.get("plan") and proc.plan_gate_needs(CONFIG, None):
-        require(proc.file_sha256(job_dir(job["id"]) / "spec.md") == job["plan"].get("spec_sha256"),
-                f"{job['id']}: spec.md is not the one `job plan` approved: put that one back, or stop and reject the job")
+    if (job.get("plan") and proc.plan_gate_needs(CONFIG, None)
+            and proc.file_sha256(job_dir(job["id"]) / "spec.md") != job["plan"].get("spec_sha256")):
+        why = ("spec.md is not the one `job plan` approved. Copy approved-spec.md over it in the job folder, then "
+               "`job retry`; or reject the job.")
+        cmd_stop(job, why)  # to a person: left in its stage it would hold a slot, and be refused again by every run
+        raise Refused(why)
     save(job)
 
 
@@ -2436,6 +2439,7 @@ def cmd_plan(job, given=None):
               f"  job plan {job['id']} {proc.approval('plan', job['id'], shown)}")
         return
     require_slot(job["id"])
+    shutil.copyfile(spec, d / "approved-spec.md")  # to put back if spec.md changes later (cmd_start)
     job["plan"] = {"spec_sha256": shown["spec.md"], "approval": given, "at": now()}
     del job["stopped_in"], job["plan_stop"]
     job["stage"] = "spec"
