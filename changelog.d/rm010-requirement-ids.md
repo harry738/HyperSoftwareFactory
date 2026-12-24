@@ -1,0 +1,3 @@
+### Added
+
+- `RM-010`: stable requirement IDs, a new format. List items under an issue's `Requirements` heading (`## Requirements`, `**Requirements**` or `Requirements:` on its own line) get IDs `REQ-1`, `REQ-2`, ... by order. The spec must carry each under `## Requirements` as `REQ-N: <the issue's words> (AC-1, AC-3)`, on one line or with the lines it goes on over indented, naming at least one AC ID from its `## Acceptance criteria`. The spec gate refuses a spec that drops or rewords a requirement, gives a REQ ID twice, or names no AC ID or an unknown one; `Out of scope: <why>` in place of the AC IDs passes only when intake said `RESCOPED: yes`. Issues without the heading are unaffected.
