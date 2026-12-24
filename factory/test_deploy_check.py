@@ -363,6 +363,23 @@ def test_a_bundle_for_an_unrelated_or_missing_head_does_not_hide_a_good_one():
             os.utime(other / evidence.BUNDLE, (2 ** 31, 2 ** 31))  # the newest, so it is tried first
             ok(merged)
             refused(merge(HEAD, BASE, {"extra.txt": "unreviewed\n"}), NONE)
+        at(BASE)
+        broken = commit({"broken.txt": "its tree is lost\n"})
+        (other / evidence.BUNDLE).write_text(json.dumps({"entries": [{"kind": "commit", "commit": broken}]}),
+                                             encoding="utf-8")
+        os.utime(other / evidence.BUNDLE, (2 ** 31, 2 ** 31))
+        lost = git("rev-parse", f"{broken}^{{tree}}")
+        obj = REPO / ".git" / "objects" / lost[:2] / lost[2:]
+        obj.rename(TMP / "lost")
+        try:
+            at(BASE)
+            ok(merged)
+            refused(BASE, NONE)  # has no parent, so git never reads that tree
+            refused(merge(HEAD, BASE, {"extra.txt": "unreviewed\n"}), lost)  # no good bundle: git's error is the reason
+            sign(HEAD, lambda e: e[1].update(result="FAIL"))
+            refused(merged, "gate result is FAIL")  # the covering bundle's own problem comes first
+        finally:
+            (TMP / "lost").rename(obj)
     finally:
         shutil.rmtree(other)
 

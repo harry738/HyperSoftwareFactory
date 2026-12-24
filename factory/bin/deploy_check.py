@@ -128,7 +128,7 @@ def check(home, project, commit):
     # off that line the reviewed head can bring along base commits its first parent lacks, which no review of it saw
     if commit not in git_out(work / "repo", "rev-list", "--first-parent", f"refs/remotes/{base}").split():
         raise ValueError(f"{commit} is not on the first-parent line of {base}; fetch first if it was just merged")
-    problem, unreadable = None, 0
+    problem, git_error, unreadable = None, None, 0
     # ponytail: tries every job's bundle, newest first, a few git calls each; index them by commit if that gets slow
     for path in sorted(work.glob(f"jobs/*/{evidence.BUNDLE}"), key=lambda p: p.lstat().st_mtime, reverse=True):
         try:
@@ -139,7 +139,12 @@ def check(home, project, commit):
         except (OSError, ValueError, LookupError, TypeError, StopIteration, RecursionError):
             unreadable += 1
             continue
-        if covers(work / "repo", reviewed, commit):
+        try:
+            covered = covers(work / "repo", reviewed, commit)
+        except ValueError as e:  # one head git cannot read hides no good bundle, and is the reason when there is none
+            git_error = git_error or str(e)
+            continue
+        if covered:
             try:
                 found = bundle_problem(home, path.parent, bundle)
             except Exception as e:  # noqa: BLE001 - as job evidence_stop: it proves nothing, and hides no good bundle
@@ -147,5 +152,5 @@ def check(home, project, commit):
             if not found:
                 return path.parent.name, reviewed, bundle["digest"]
             problem = problem or f"{path}: {found}"
-    raise ValueError((problem or f"no signed bundle covers {commit}")
+    raise ValueError((problem or git_error or f"no signed bundle covers {commit}")
                      + (f" ({unreadable} unreadable bundles skipped)" if unreadable else ""))
