@@ -810,7 +810,8 @@ def write_evidence(job):
         policy = policy_snapshot()
         entries = [
             {"kind": "commit", "job": job["id"], "issue": job["issue"], "branch": job["branch"], "pr": job["pr"],
-             "round": job["round"], "commit": sha},
+             "round": job["round"], "commit": sha,
+             "base": git(job, "merge-base", f"origin/{BASE}", sha, check=False).stdout.strip() or None},
             {"kind": "spec", "acceptance_criteria": section(d / "spec.md", "Acceptance criteria") if (d / "spec.md").exists() else None},
             {"kind": "gate", "round": job["round"], "result": checks.get("GATE"), "commit": checks.get("COMMIT"),
              "required": sorted(e["kind"] for e in proofs),

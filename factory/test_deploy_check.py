@@ -57,11 +57,11 @@ def merge(rev, onto, files=None, index=(), squash=False):
     return commit(files or {}, "merge")
 
 
-def entries(sha):
+def entries(sha, base=None):
     policy = {"evidence_gate": True, "runner": "docker"}
     (FOLDER / "holdouts").mkdir(parents=True, exist_ok=True)
     (FOLDER / "holdouts" / "round-1-holdouts.log").write_bytes(LOG)
-    return [{"kind": "commit", "job": JOB, "round": 1, "commit": sha},
+    return [{"kind": "commit", "job": JOB, "round": 1, "commit": sha, "base": base or BASE},
             {"kind": "gate", "round": 1, "result": "PASS", "commit": sha, "required": ["holdouts"]},
             {"kind": "review", "reviewer": "code", "verdict": "PASS", "commit": sha},
             {"kind": "review", "reviewer": "redteam", "verdict": "PASS", "commit": sha},
@@ -72,8 +72,8 @@ def entries(sha):
             {"kind": evidence.POLICY, "sha256": evidence.policy_hash(policy), "policy": policy}]
 
 
-def sign(sha, change=lambda e: None):
-    es = entries(sha)
+def sign(sha, change=lambda e: None, base=None):
+    es = entries(sha, base)
     change(es)
     return evidence.write(HOME, FOLDER, es)
 
@@ -175,13 +175,16 @@ def test_a_commit_off_the_base_branchs_own_line_is_refused():
     at(BASE)
     newer = commit({"newer.txt": "on main, and in no bundle\n"})
     head = commit({"feature2.txt": "reviewed\n"})
-    sign(head)
+    sign(head, base=newer)
     merged = merge(head, newer)
     at(merged)
     later = commit({"later.txt": "later\n"})
     release = merge(head, BASE)  # an older base: the reviewed head brings newer.txt along, which no review saw
     refused(release, "not on the first-parent line of origin/main", tip=later)
     refused(head, "not on the first-parent line", tip=later)  # reachable, but only through the merge
+    # pushed to main it is a fast-forward, and newer.txt is off the first-parent line where no check would report it
+    refused(release, f"its review compared with base {newer}, which is not in the commit's first parent")
+    refused(merge(head, BASE, squash=True), f"compared with base {newer}")
     ok(merged, tip=later)
     config = HOME / "projects" / "demo" / "config.json"
     config.write_text('{"base_branch": "trunk"}\n', encoding="utf-8")
@@ -240,6 +243,10 @@ def test_a_bad_bundle_is_refused_with_its_problem():
             (drop("gate"), "one gate entry"),
             (lambda e: e.insert(1, copy.deepcopy(e[0])), "one commit entry"),
             (lambda e: e[0].update(job="013-other"), "it is for job 013-other"),
+            (lambda e: e[0].pop("base"), "does not name the base"),  # a bundle from before the field
+            (lambda e: e[0].update(base=None), "does not name the base"),
+            (lambda e: e[0].update(base="--help"), "does not name the base"),
+            (lambda e: e[0].update(base="1" * 40), "it cannot be checked"),
             (lambda e: e[3].update(verdict="CHANGES"), "redteam review is CHANGES"),
             (lambda e: e[3].update(verdict="pending"), "redteam review is pending"),
             (drop("review"), "no review"),

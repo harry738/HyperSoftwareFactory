@@ -2,9 +2,9 @@
 
 `factory evidence deploy-check <project> <commit>` calls check(). It reads the project's clone and job folders only: no
 network, no fetch and no writes under the factory home. A commit is covered when it is on the first-parent line of the
-clone's origin/<base_branch> and adds exactly a bundle's reviewed head to its first parent. That says nothing about
-older commits: each needs its own check. The policy in force today is not compared: job evidence_stop did that at merge,
-and a later, tighter policy must not block an older good commit.
+clone's origin/<base_branch>, adds exactly a bundle's reviewed head to its first parent, and that parent has the base the
+review compared with. That says nothing about older commits: each needs its own check. The policy in force today is not
+compared: job evidence_stop did that at merge, and a later, tighter policy must not block an older good commit.
 """
 
 import json
@@ -90,8 +90,9 @@ def covers(repo, reviewed, commit):
         return changes(repo, parent, result, **env) and not changes(repo, result, commit, **env)
 
 
-def bundle_problem(home, folder, bundle):
-    """Why the bundle in the job folder is not proof that its commit passed, or None."""
+def bundle_problem(home, folder, bundle, repo, merged):
+    """Why the bundle in the job folder is not proof that its commit passed, or that merged, which adds that commit to
+    its first parent, adds no more than its review saw; or None."""
     if not isinstance(bundle, dict) or bundle.get("version") != evidence.VERSION:  # as job evidence_stop: no v2 HMAC
         return f"it is not a version {evidence.VERSION} (SSH-signed) bundle"
     if problem := evidence.verify(home, bundle, folder):
@@ -124,6 +125,11 @@ def bundle_problem(home, folder, bundle):
             return "its separation builder has no family (its lab is gone)"
     if not isinstance(policy.get("policy"), dict) or policy.get("sha256") != evidence.policy_hash(policy["policy"]):
         return f"its {evidence.POLICY} entry is not the hash of its policy"
+    base = commit.get("base")
+    if not isinstance(base, str) or not SHA.fullmatch(base):
+        return "its commit entry does not name the base its review compared with"
+    if git_out(repo, "merge-base", "--is-ancestor", base, f"{merged}^1", no=1) is None:
+        return f"its review compared with base {base}, which is not in the commit's first parent"
     return None
 
 
@@ -134,7 +140,7 @@ def check(home, project, commit):
     work = Path(home) / "work" / project
     config = json.loads((Path(home) / "projects" / project / "config.json").read_text(encoding="utf-8"))
     base = f"origin/{config.get('base_branch', 'main')}"
-    # off that line the reviewed head can bring along base commits its first parent lacks, which no review of it saw
+    # off that line a commit was never the branch's tip
     if commit not in git_out(work / "repo", "rev-list", "--first-parent", f"refs/remotes/{base}").split():
         raise ValueError(f"{commit} is not on the first-parent line of {base}; fetch first if it was just merged")
     problem, git_error, unreadable = None, None, 0
@@ -155,7 +161,7 @@ def check(home, project, commit):
             continue
         if covered:
             try:
-                found = bundle_problem(home, path.parent, bundle)
+                found = bundle_problem(home, path.parent, bundle, work / "repo", commit)
             except Exception as e:  # noqa: BLE001 - as job evidence_stop: it proves nothing, and hides no good bundle
                 found = f"it cannot be checked ({type(e).__name__}: {e})"
             if not found:

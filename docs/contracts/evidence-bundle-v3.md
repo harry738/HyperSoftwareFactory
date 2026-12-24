@@ -41,6 +41,7 @@ Exactly one, first.
 | `pr` | integer/null | yes | PR number; null before the PR is opened |
 | `round` | integer | yes | the job's round when written |
 | `commit` | string | yes | full SHA of the job branch head |
+| `base` | string/null | yes | full SHA of the merge-base of `origin/<base_branch>` and `commit`, the base its reviews compared with (`RM-012`); null when git finds none. A bundle written before this field existed has none: only `factory evidence deploy-check` reads it, and refuses both |
 
 ## Kind `spec`
 
