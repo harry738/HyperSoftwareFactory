@@ -72,7 +72,8 @@ def covers(repo, reviewed, commit):
         merged = git(repo, "merge-tree", "--write-tree", parent, reviewed, **env)
         if merged.returncode == 1 and merged.stdout:  # a conflict: what resolved it was not reviewed
             return False
-        if merged.returncode:  # 1 without a tree is no conflict: git could not read one of the commits
+        # 1 without a tree is no conflict: git could not read a commit. Git 2.43 exits 0 when it cannot read a tree
+        if merged.returncode or "error:" in merged.stderr:
             if git_out(repo, "merge-base", reviewed, parent, no=1) is None:  # unrelated histories
                 return False
             raise failed(merged)
