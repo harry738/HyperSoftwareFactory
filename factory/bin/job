@@ -54,6 +54,7 @@ merge, origin/<base> goes into the job's clone as a bundle and is merged there (
 the same way; merge-main sends the base the same way, for the builder to merge.
 """
 
+import contextlib
 import fnmatch
 import hashlib
 import io
@@ -290,7 +291,7 @@ def resolve(arg):
 
 
 def first_line(path):
-    return path.read_text().split("\n", 1)[0].strip() if path.exists() else None
+    return path.read_text(errors="replace").split("\n", 1)[0].strip() if path.exists() else None
 
 
 def header(path):
@@ -668,16 +669,75 @@ def require(cond, msg):
         raise Refused(msg)
 
 
+def escalation(why):
+    return f"ESCALATE\n\n## Why\n{why}\n"
+
+
 def escalate(job, why):
     """Write decision.md for an escalation the approver didn't make."""
-    (job_dir(job["id"]) / "decision.md").write_text(f"ESCALATE\n\n## Why\n{why}\n")
+    (job_dir(job["id"]) / "decision.md").write_text(escalation(why))
+
+
+def stops_own(job):
+    """decision.md is what the last `job stop` wrote, not an approver."""
+    path = job_dir(job["id"]) / "decision.md"
+    return path.exists() and path.read_text(errors="replace").startswith(escalation(job.get("stopped_why")))
+
+
+def unanswered(job):
+    """In approve, or stopped there: the approver's answer is not an APPROVE, so a person must see it before a merge."""
+    proc.rescue_decision(job_dir(job["id"]))
+    return first_line(job_dir(job["id"]) / "decision.md") not in (None, "APPROVE") and not stops_own(job)
+
+
+def as_posted(text):
+    """An approver's text as a stop quotes it: the same whichever line endings it came with."""
+    return "\n".join(text[:20000].strip().splitlines())
+
+
+def unseen(job):
+    """Stopped in approve: the approver's answer, when it came after the stop was posted. Else None."""
+    data = proc.approver_answer(job_dir(job["id"])) if job.get("stopped_in") == "approve" else None
+    if data is None:
+        return None
+    path = job_dir(job["id"]) / "decision.md"
+    posted = path.read_text(errors="replace") if path.exists() else ""
+    return data if as_posted(data.decode("utf-8", "replace")) not in "\n".join(posted.splitlines()) else None
+
+
+def set_aside(job):
+    """Move an answered decision.md into the round's folder, and drop the approver's own copy: from here on, either one
+    in approve is about what comes next. The output folder stays: an approver may still be writing there."""
+    d = job_dir(job["id"])
+    if (d / "decision.md").exists():
+        (d / "decision.md").replace(round_dir(job) / "previous-decision.md")
+    out = JOBS.parent / "runs" / job["id"] / "approver" / "out"
+    for path in (out / "decision.md", out / "job"):  # a copy left there goes to a person again
+        shutil.rmtree(path, ignore_errors=True)  # never through a link the approver made
+        with contextlib.suppress(OSError):
+            path.unlink()
+
+
+def automatic_round(job):
+    """True when failed CI or the PR policy started a round since a person's last feedback.
+    ponytail: only for rounds begun before `held` was recorded for them; it can go once no such job is left."""
+    for f in sorted(job_dir(job["id"]).glob("feedback-*.md"), key=lambda f: -int(f.stem[9:])):
+        by = "".join(f.read_text(errors="replace").split("\n")[2:3])
+        if by.startswith(("From CI on ", "From the PR policy ")):
+            return True
+        if not by.startswith("From the factory: "):
+            return False
+    return False
 
 
 def hand_to_human(job):
     """Tell a person the job is theirs: the decision goes on the PR (or the issue), and the issue is labelled."""
-    decision = (job_dir(job["id"]) / "decision.md").read_text()
-    title = "approved, waiting for you to merge" if decision.startswith("APPROVE") else "needs a human"
-    body = f"### Factory: {title}\n\n{decision.split(chr(10), 1)[1].strip()}"
+    decision = (job_dir(job["id"]) / "decision.md").read_text(errors="replace")
+    line, _, rest = decision.partition("\n")
+    title = "approved, waiting for you to merge" if line.strip() == "APPROVE" else "needs a human"
+    text = rest if line.strip() in ("APPROVE", "ESCALATE") else decision
+    # a NUL, or more than 128 KB, cannot go in a command-line argument, and the hand-off would fail on every run
+    body = f"### Factory: {title}\n\n{CONTROL.sub('', text)[:30000].strip()}"
     if job["pr"]:
         if gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
             gh("pr", "ready", str(job["pr"]))
@@ -1362,6 +1422,9 @@ def advance(job, stage, disposition=None):
             if job["always_stop"]:
                 print(f"{job['id']}: always-stop: {'; '.join(job['always_stop'])}")
             label_human_merge(job, job["always_stop"])  # a failed call refuses the move, so the next try labels again
+            set_aside(job)  # an earlier round's: in approve, decision.md is always about this round
+            if automatic_round(job):
+                job["held"] = True
         else:
             require(changes, "every review passed")
             last = job["round"] >= job["round_limit"]
@@ -1391,23 +1454,26 @@ def advance(job, stage, disposition=None):
         blocked = proc.merge_problem(CONFIG, CENTRAL)  # fails closed: true, untightened, docker runner, evidence gate on
         unattended = blocked is None
         stops = job.get("always_stop") or []
+        if job.get("stopped_why") is not None and not stops_own(job):  # the approver's or a rule's: `job retry` does not answer it
+            job.pop("stopped_in", None)
         if stage == "merging":
             require(not stops, f"an always-stop rule applies ({'; '.join(stops)}): go to needs-human")
             require(line == "APPROVE", f"decision.md starts with {line!r}, not APPROVE")
             require(unattended, f"{blocked}: go to needs-human")
-            require(not job.get("held"), "the job was waiting for a person before it merged the base: go to needs-human")
+            require(not job.get("held"), "the job was waiting for a person, who has not answered: go to needs-human")
         elif stops:
             if not decided_this_round(job):  # no approver was asked: the rule is the decision
                 escalate(job, "An always-stop rule applies, so this needs you whatever the reviews say:\n\n"
                          + "\n".join(f"- {s}" for s in stops)
                          + f"\n\nEvery review passed in round {job['round']}. No approver was asked.")
         else:
-            require(line == "ESCALATE" or (line == "APPROVE" and not unattended),
+            require(line is not None and (line != "APPROVE" or not unattended or job.get("held")),
                     f"decision.md starts with {line!r}, not ESCALATE")
 
     elif old == "needs-human":
         feedback = max(d.glob("feedback-*.md"), key=lambda f: int(f.stem[9:]), default=None)  # feedback-10 after feedback-9
-        require(feedback and feedback.stat().st_mtime > (d / "decision.md").stat().st_mtime,
+        decision = d / "decision.md"  # none when a `job retry` was killed half way
+        require(feedback and (not decision.exists() or feedback.stat().st_mtime > decision.stat().st_mtime),
                 "use `job feedback` to send a job back to the builder")
         job["round_limit"] = job["round"] + CONFIG["max_rounds"]
         next_round(job)
@@ -2307,6 +2373,13 @@ def cmd_feedback(job, text, who=None, keep_budget=False):
     # RM-070: run refuses to write holdouts.sh after round 1, so a new round without one could only stop again
     if proc.holdouts_on(CONFIG) and not (d / "holdouts.sh").exists():
         die(f"{job['id']} has no holdouts.sh and holdouts are on; use `job retry` to run the holdout stage again")
+    if not keep_budget and (late := unseen(job)) is not None:
+        (d / "decision.md").write_bytes(late)
+        hand_to_human(job)
+        job["ended"] = now()
+        save(job)
+        die(f"{job['id']}: the approver answered after the job stopped. Its answer is now posted; read it, then give "
+            "feedback again")
     k = len(list(d.glob("feedback-*.md"))) + 1
     (d / f"feedback-{k}.md").write_text(f"# Feedback {k}\n\nFrom {who or '@' + operator()} after the job stopped for a person.\n\n{text.strip()}\n")
     limit = job["round_limit"]
@@ -2314,6 +2387,7 @@ def cmd_feedback(job, text, who=None, keep_budget=False):
     job = advance(sync(job), "build")
     if keep_budget:  # not a person's feedback, so no fresh round budget
         job["round_limit"] = limit
+        job["held"] = True  # as in cmd_merge_main: it waited for a person, so it still waits for one
     else:  # a person has spoken: their earlier hold is answered
         job.pop("held", None)
     save(job)
@@ -2331,8 +2405,15 @@ def cmd_stop(job, why):
                f"at {job['retried']['head'][:12] or 'no commit'}, and the branch is still there. A retry as it is will "
                "likely stop the same way: give feedback (`job feedback`), change the limit in config.json, or reject "
                "the job.")
-    escalate(job, why.strip())
-    job["stopped_in"] = job["stage"]
+    why = "\n".join(why.strip().splitlines())  # as it reads back, for stops_own
+    if job["stage"] == "approve" and unanswered(job):
+        job["held"] = True  # the approver's own, which this stop writes over: `job retry` answers only the stop
+        said = as_posted((job_dir(job["id"]) / "decision.md").read_text(errors="replace"))
+        why += f"\n\nThe approver had already answered:\n\n{said}"
+    job["stopped_in"], job["stopped_why"] = job["stage"], why
+    if job["stage"] == "approve":  # if the hand-off fails, the next run finishes it, and `job retry` still works
+        save(job)
+    escalate(job, why)
     hand_to_human(job)
     if job["stage"] == "review":
         stop_dev_server(job)
@@ -2363,6 +2444,9 @@ def cmd_retry(job, given=None):
     if not proc.approved(JOBS, "retry", job["id"], shown, given):
         die(f"{job['id']} is not what approval {given} was for (now: {said}); run `job retry {job['id']}` again")
     require_slot(job["id"])
+    if back == "approve" and unanswered(job):  # the approver's, copied out after the stop: this answers only the stop
+        job["held"] = True
+        save(job)
     # #473: a stop with no change says so. The stage that stopped, not the one it goes back to: a spec stop restarts
     # in intake, and cmd_stop compares the stage that stops again.
     job["retried"] = {"stage": job["stopped_in"], "round": job["round"], "head": tip}
@@ -2376,6 +2460,8 @@ def cmd_retry(job, given=None):
     job["stage"], job["ended"] = back, None
     if CONFIG.get("job_budget_usd"):
         job["budget_usd"] = round(cost_usd(job) + CONFIG["job_budget_usd"], 2)
+    if back == "approve":  # the stop's ESCALATE is answered: run must not hand the job over for it again
+        set_aside(job)
     save(job)
     print(f"{job['id']}: back in {job['stage']} (round {job['round']})")
 
@@ -2617,7 +2703,7 @@ def cmd_superseded():
                     why = f" (its branch is at {tip or 'nothing'}, the archive at {head or 'nothing'})"
             if state in ("OPEN", "MERGED") or (state and not given):
                 note, d = f"{closed}; this job is kept for a person{why}.", job_dir(j["id"]) / "decision.md"
-                if note not in (d.read_text() if d.exists() else ""):
+                if note not in (d.read_text(errors="replace") if d.exists() else ""):
                     with d.open("a") as f:
                         f.write(f"\n{note}\n")
                     print(f"{j['id']}: {note}")
