@@ -1,8 +1,8 @@
 """Does a signed, passing evidence bundle cover a merged commit? (RM-012, RM-091)
 
 `factory evidence deploy-check <project> <commit>` calls check(). It reads the project's clone and job folders only: no
-network, no fetch and no writes under the factory home. A commit is covered when it adds exactly a bundle's reviewed
-head to its first parent. That says nothing about older commits: each needs its own check. The policy in force today is
+network, no fetch and no writes under the factory home. A commit is covered when it is on the first-parent line of the
+clone's origin/<base_branch> and adds exactly a bundle's reviewed head to its first parent. That says nothing about older commits: each needs its own check. The policy in force today is
 not compared: job evidence_stop did that at merge, and a later, tighter policy must not block an older good commit.
 """
 
@@ -123,6 +123,11 @@ def check(home, project, commit):
     work = Path(home) / "work" / project
     if not is_commit(work / "repo", commit):
         raise ValueError(f"no commit {commit} in {work / 'repo'}; fetch first")
+    config = json.loads((Path(home) / "projects" / project / "config.json").read_text(encoding="utf-8"))
+    base = f"origin/{config.get('base_branch', 'main')}"
+    # off that line the reviewed head can bring along base commits its first parent lacks, which no review of it saw
+    if commit not in git_out(work / "repo", "rev-list", "--first-parent", f"refs/remotes/{base}").split():
+        raise ValueError(f"{commit} is not on the first-parent line of {base}; fetch first if it was just merged")
     problem, unreadable = None, 0
     # ponytail: tries every job's bundle, newest first, a few git calls each; index them by commit if that gets slow
     for path in sorted(work.glob(f"jobs/*/{evidence.BUNDLE}"), key=lambda p: p.lstat().st_mtime, reverse=True):

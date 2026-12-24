@@ -78,7 +78,12 @@ def sign(sha, change=lambda e: None):
     return evidence.write(HOME, FOLDER, es)
 
 
-def check(sha, project="demo", env=None):
+def check(sha, project="demo", env=None, tip=None):
+    """deploy-check of sha with origin/main at tip, or at sha itself when it is a commit there is."""
+    tip, ref = tip or sha, "refs/remotes/origin/main"
+    if len(tip) == 40 and tip != git("for-each-ref", "--format=%(objectname)", ref) and subprocess.run(
+            ["git", "cat-file", "-e", f"{tip}^{{commit}}"], cwd=REPO, capture_output=True).returncode == 0:
+        git("update-ref", ref, tip)
     return subprocess.run([sys.executable, str(FACTORY), "evidence", "deploy-check", project, sha], capture_output=True,
                           text=True, env={**os.environ, "FACTORY_HOME": str(HOME),
                                           "FACTORY_GH": f'"{Path(sys.executable).as_posix()}" "{GH.as_posix()}"',
@@ -159,6 +164,26 @@ def test_a_later_commit_is_not_covered_by_the_merge_below_it():
         refused(commit({}, "empty"), NONE)
         refused(commit({"changelog.d/y.md": "### Added\n"}), NONE)
         refused(commit({"later.txt": "unreviewed\n"}), NONE)
+
+
+def test_a_commit_off_the_base_branchs_own_line_is_refused():
+    at(BASE)
+    newer = commit({"newer.txt": "on main, and in no bundle\n"})
+    head = commit({"feature2.txt": "reviewed\n"})
+    sign(head)
+    merged = merge(head, newer)
+    at(merged)
+    later = commit({"later.txt": "later\n"})
+    release = merge(head, BASE)  # an older base: the reviewed head brings newer.txt along, which no review saw
+    refused(release, "not on the first-parent line of origin/main", tip=later)
+    refused(head, "not on the first-parent line", tip=later)  # reachable, but only through the merge
+    ok(merged, tip=later)
+    config = HOME / "projects" / "demo" / "config.json"
+    config.write_text('{"base_branch": "trunk"}\n', encoding="utf-8")
+    try:
+        refused(merged, "origin/trunk")
+    finally:
+        config.write_text("{}\n", encoding="utf-8")
 
 
 def test_a_rebase_merge_covers_no_commit_but_the_one_that_completes_the_reviewed_change():
@@ -342,9 +367,10 @@ def test_it_writes_nothing_and_never_starts_gh():
     sign(both)
     merged = merge(both, moved, {"changelog.d/x.md": "### Added\n"})
     git("prune", "--expire=now")  # the merge without its changelog fragment is in no commit: the check has to make it
+    git("update-ref", "refs/remotes/origin/main", merged)
     before = snapshot()
     ok(merged)
-    refused(BASE, NONE)
+    refused(BASE, NONE, tip=merged)
     after = snapshot()
     assert after == before, sorted(k for k in {*before, *after} if before.get(k) != after.get(k))
     assert not CALLED.exists(), "gh was started"
