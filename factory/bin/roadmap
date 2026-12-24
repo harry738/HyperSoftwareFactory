@@ -642,7 +642,7 @@ def render_page(doc, out):
     total = len(joined)
     count = {s: sum(1 for _, e in joined if e["status"] == s) for s in STATUSES}
     p = ['<section id="totals" aria-labelledby="totals-h">', '<h2 id="totals-h">Status totals</h2>',
-         f'<p><strong>{total}</strong> items</p>', '<ul class="counts">']
+         f'<p><strong>{total}</strong> {"item" if total == 1 else "items"}</p>', '<ul class="counts">']
     p += [f'<li>{badge(s)} <span class="n">{count[s]}</span></li>' for s in STATUSES]
     p.append('</ul>')
     if total:
@@ -662,9 +662,10 @@ def render_page(doc, out):
     for name, members, current in groups:
         done = sum(1 for _, e in members if e["status"] in IMPLEMENTED)
         label = ' <span class="now-label">current</span>' if current else ""
+        noun = "item" if len(members) == 1 else "items"
         p.append(('<li class="station" aria-current="step">' if current else '<li class="station">')
                  + f'<div class="card{" now" if current else ""}"><div class="name">{esc(name)}{label}</div>'
-                 + f'<div class="meta">{len(members)} items, {done} implemented</div></div></li>')
+                 + f'<div class="meta">{len(members)} {noun}, {done} implemented</div></div></li>')
     p += ['</ol>', '</section>']
 
     flight = sorted((x for x in joined if x[1]["status"] == "in progress" or x[1]["ready"]), key=lambda x: x[1]["rank"])

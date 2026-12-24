@@ -159,7 +159,7 @@ def test_items_with_no_stage_get_a_last_station():
     text = section(synced(busy(), **BUSY_GH)[1], "stations")
     names = [n.strip() for n in re.findall(r'class="name">([^<]*)', text)]
     assert names == ["R1", "R2", "R3", "No stage"], names
-    assert "1 items, 1 implemented" in text and "2 items, 0 implemented" in text
+    assert "1 item, 1 implemented" in text and "2 items, 0 implemented" in text
 
 
 # AC-6
