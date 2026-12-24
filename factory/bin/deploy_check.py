@@ -21,7 +21,8 @@ SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 def git(repo, *args, **env):
     """git in repo, whatever git environment the caller has. Replace refs and grafts are off: a deploy that checks the
-    commit out from the remote would not see them. A missing object is never fetched."""
+    commit out from the remote would not see them. The rest of the clone's .git is trusted: git does not check the hash
+    of a loose object, and runs the merge drivers its config names. A missing object is never fetched."""
     drop = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_OBJECT_DIRECTORY",
             "GIT_ALTERNATE_OBJECT_DIRECTORIES")
     return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, encoding="utf-8", errors="replace",
