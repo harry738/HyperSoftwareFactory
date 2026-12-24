@@ -229,7 +229,8 @@ def stamp(job):
 def cmd_start(job):
     """RM-108: record the running build's identity for the current stage and round before it runs."""
     require(job["stage"] not in TERMINAL | WAITING, f"{job['id']} is in {job['stage']}, not an active stage")
-    if job.get("plan") and plan_needed(job):  # RM-013: the approval is for the exact spec every later stage reads
+    # RM-013: the approval is for the exact spec every later stage reads, whatever risk intake.md gives now
+    if job.get("plan") and proc.plan_gate_needs(CONFIG, None):
         require(proc.file_sha256(job_dir(job["id"]) / "spec.md") == job["plan"].get("spec_sha256"),
                 f"{job['id']}: spec.md is not the one `job plan` approved: put that one back, or stop and reject the job")
     save(job)

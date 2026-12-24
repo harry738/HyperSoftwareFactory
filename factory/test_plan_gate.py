@@ -158,6 +158,8 @@ def test_start_refuses_a_spec_edited_after_its_approval():
                 assert job("start", "job-5")[0] == 0, (stage, gate)
             else:
                 refused("start", "job-5", why="not the one `job plan` approved")
+    setup(stage="build", round=1, risk="low", plan={"spec_sha256": "0" * 64})  # whatever the rating is by now
+    refused("start", "job-5", why="not the one `job plan` approved")
     setup(stage="build", round=1)  # past its spec when plan_gate was turned on: there is no approval to hold it to
     assert job("start", "job-5")[0] == 0
 
