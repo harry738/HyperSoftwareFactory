@@ -173,6 +173,23 @@ CASES = [
     ("misspelt pinned on an item", setter([0, "pined"], True), "R1.1", "pined"),
     ("item with no usable id", setter([1, "id"], 7), "items[1]", "id"),
     ("item not an object", setter([1], "R1.2"), "items[1]", None),
+    ("stage_info not an object", setter(["stage_info"], ["R1"]), None, "stage_info"),
+    ("stage_info with no stages", lambda d: (no_stages(d), d.update(stage_info={})), None, "stage_info"),
+    ("stage_info key not a stage", setter(["stage_info"], {"R9": {"title": "t", "outcome": "o"}}), None,
+     "stage_info.R9"),
+    ("stage_info value not an object", setter(["stage_info"], {"R1": "Foundations"}), None, "stage_info.R1"),
+    ("stage_info title missing", setter(["stage_info"], {"R1": {"outcome": "o"}}), None, "stage_info.R1.title"),
+    ("stage_info title empty", setter(["stage_info"], {"R1": {"title": "", "outcome": "o"}}), None,
+     "stage_info.R1.title"),
+    ("stage_info title not a string", setter(["stage_info"], {"R1": {"title": 1, "outcome": "o"}}), None,
+     "stage_info.R1.title"),
+    ("stage_info outcome missing", setter(["stage_info"], {"R1": {"title": "t"}}), None, "stage_info.R1.outcome"),
+    ("stage_info outcome empty", setter(["stage_info"], {"R1": {"title": "t", "outcome": ""}}), None,
+     "stage_info.R1.outcome"),
+    ("stage_info outcome not a string", setter(["stage_info"], {"R1": {"title": "t", "outcome": None}}), None,
+     "stage_info.R1.outcome"),
+    ("stage_info unknown key", setter(["stage_info"], {"R1": {"title": "t", "outcome": "o", "owner": "x"}}), None,
+     "stage_info.R1.owner"),
 ]
 
 
@@ -191,6 +208,13 @@ def test_valid_file_without_stages():
 def test_valid_empty_items_and_snapshot():
     res = check(broken(lambda d: d.update(items=[], snapshot="ROADMAP.md")))
     assert res.returncode == 0 and res.stdout.startswith("ok: "), (res.stdout, res.stderr)
+
+
+def test_valid_stage_info_for_all_some_or_no_stages():
+    both = {"R1": {"title": "Foundations", "outcome": "The loop runs"}, "R2": {"title": "Scale", "outcome": "More"}}
+    for info in (both, {"R2": both["R2"]}, {}):
+        res = check(broken(setter(["stage_info"], info)))
+        assert res.returncode == 0 and res.stdout.startswith("ok: "), (info, res.stdout, res.stderr)
 
 
 def test_superseded_without_reason_is_valid():
