@@ -237,6 +237,15 @@ def test_words_before_the_first_requirement_are_refused():
     assert problems("\n", REQ1, REQ2) == "" and "nothing between" not in problems()
 
 
+def test_html_block_right_under_an_issue_item_ends_it():
+    for tag in ("<!-- keep short -->", "</details>", "<details>", "<div align=x>", "<hr/>"):
+        issue = ISSUE.replace("`log in`.\n", f"`log in`.\n> {tag}\n")
+        assert acceptance.problems(issue, spec(REQ1, REQ2)) == "", tag
+    for words in ("<b>only</b> admins", "<detailed> log", "<5 times"):  # Markdown keeps these in the item
+        issue = ISSUE.replace("`log in`.\n", f"`log in`\n> {words}\n")
+        assert acceptance.problems(issue, spec(REQ1, REQ2)).startswith("REQ-1 must carry"), words
+
+
 def test_no_requirements_heading_changes_nothing():
     for plain in (HEAD + AC, HEAD + "> ## Requirements\n> As we discussed.\n>\n" + AC):
         assert acceptance.issue_criteria(plain, acceptance.REQ_HEADING) == []

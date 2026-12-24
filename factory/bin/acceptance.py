@@ -29,7 +29,8 @@ SCOPE_HEADING = re.compile(r"#{1,6}\s*out of scope\s*:?|(\*\*|__)out of scope[.:
 REQ_HEADING = re.compile(r"#{1,6}\s*requirements\s*:?|(\*\*|__)requirements[.:]?\1:?|requirements:", re.I)
 REQ_SECTION = re.compile(r"# requirements$|#{2,6} .*\brequirements")
 LABEL = re.compile(r"[A-Za-z][^:]{0,60}:")  # `Out of scope:` on a line of its own, not indented
-ENDS_ITEM = re.compile(r"[`~]{3}|>|[-_*]{3,}\s*$")  # a fence, quote or rule under a list item is not more of its text
+ENDS_ITEM = re.compile(r"[`~]{3}|>|[-_*]{3,}\s*$"  # a fence, quote, rule or HTML block under a list item is not more of its text
+                       r"|<!--|</?(?:details|summary|div|p|table|hr)(?:[\s/>]|$)", re.I)
 ITEM = re.compile(r"(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.*)")
 SPEC_ENTRY, SCOPE_ENTRY, REQ_ENTRY = (
     re.compile(rf"(\s*)((?:[-*+]|\d+[.)])?)\s*[*_`]*({p}-\d+)\b[*_`]*[:.)]?\s*(.*)") for p in ("AC", "OOS", "REQ"))
