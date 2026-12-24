@@ -29,16 +29,37 @@ BOTH = [PROVEN, {**PROVEN, "id": "AC-2", "ac": "AC-2"}]
 OFF = ({}, {"property_ledger": None}, {"property_ledger": False})
 ON = {"property_ledger": True}
 
+# The stand-in container marks its checkout. BREACH gets a line when a property container is given a checkout another
+# container has seen, or when host git runs in one. With the file no-checkout beside this hook, only the gate's own
+# checkout, the first `git init`, can be made.
 HOOK = r'''
 import importlib.util, subprocess, sys
 from pathlib import Path
 spec = importlib.util.spec_from_file_location("proc", %r)
 proc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(proc)
+HERE, MARK = Path(__file__).parent, "container-was-here"
+def breach(what):
+    with (HERE / "breach").open("a") as f:
+        f.write(what + "\n")
 def run_command(role, job_id, cmd, cwd, env=None, stage=None, values=None, **kwargs):
+    if Path(cmd[-1]).name == "property.sh" and (Path(cwd) / MARK).exists():
+        breach("a property run on a used checkout")
+    (Path(cwd) / MARK).write_text("x")
     return subprocess.Popen([proc.bash(), Path(cmd[-1]).as_posix()], cwd=cwd, env=env, **kwargs)
 proc.run_command = run_command
 sys.modules["proc"] = proc
+real_run, inits = subprocess.run, []
+def run(args, *a, **kw):
+    if isinstance(args, (list, tuple)) and args and args[0] == "git":
+        if (Path(kw.get("cwd") or ".") / MARK).exists():
+            breach(f"host git after a container: {args}")
+        if args[1] == "init":
+            inits.append(1)
+            if len(inits) > 1 and (HERE / "no-checkout").exists():
+                return subprocess.CompletedProcess(args, 1, b"", b"no space left")
+    return real_run(args, *a, **kw)
+subprocess.run = run
 '''
 
 
@@ -107,6 +128,8 @@ class Case:
         if self.hook:
             env["PYTHONPATH"] = str(self.hook)
         res = subprocess.run([sys.executable, str(BIN / "gate"), "j1", *args], env=env, capture_output=True, text=True)
+        if self.hook and (self.hook / "breach").exists():
+            raise AssertionError((self.hook / "breach").read_text())
         return res.returncode, md.read_text() if md.exists() else "", res.stdout + res.stderr
 
 
@@ -122,8 +145,8 @@ def assert_advisory(case, line, configs=OFF[:1]):
         assert "properties: FAIL" not in out and "Properties fail the gate" not in md, (config, md, out)
 
 
-def assert_fails(case, *names, config=ON, args=()):
-    code, md, out = case.gate(config, *args)
+def assert_fails(case, *names, config=ON, args=(), checks="exit 0\n"):
+    code, md, out = case.gate(config, *args, checks=checks)
     assert code == 1 and md.startswith("GATE: FAIL"), (config, md, out)
     line = header(md)["PROPERTIES"]
     assert line.startswith("FAIL ") and all(n in line for n in names), (names, line)
@@ -235,6 +258,26 @@ def test_docker_mode_gives_the_same_verdicts():
     assert assert_fails(bad) == "FAIL AC-2 unproven, AC-1 failing"
     case.append(json.dumps({k: v for k, v in ledger.rows(case.d)[0].items() if k != "tests"}))
     assert_fails(case, "not run (KeyError: 'tests')")
+
+
+def test_each_docker_head_run_sees_only_the_head_commit():
+    """The second check passes only on what the first one wrote, the third only on what checks.sh left. Local mode
+    refuses all three: its one worktree is no longer clean."""
+    props = [{**PROVEN, "check": f"bash {CHECK} && echo 'x = 3' > src/app.py"},
+             {**BOTH[1], "check": "grep -q 'x = 3' src/app.py"},
+             {**PROVEN, "id": "AC-3", "ac": "AC-3", "check": "test -e left.txt"}]
+    spec, checks = SPEC + "3. AC-3: three\n", "echo x > left.txt\n"
+    docker = Case("docker-isolated", props, spec=spec, docker=True)
+    assert assert_fails(docker, checks=checks) == "FAIL AC-2 failing, AC-3 failing"
+    local = assert_fails(Case("local-shared", props, spec=spec), checks=checks)
+    assert all(f"AC-{n} not run" in local for n in (1, 2, 3)), local
+
+
+def test_a_docker_checkout_that_cannot_be_made_is_a_run_that_did_not_happen():
+    case = Case("docker-no-checkout", BOTH, docker=True)
+    assert case.gate(ON)[0] == 0
+    (case.hook / "no-checkout").write_text("x")
+    assert assert_fails(case) == "FAIL AC-1 not run, AC-2 not run"  # the older passes do not stand in for it
 
 
 def test_an_id_cannot_add_a_header_line():
