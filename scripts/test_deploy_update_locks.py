@@ -119,6 +119,12 @@ def test_a_second_update_refuses_at_once_naming_the_first():
         pid = pid_file.read_text().strip()
         if not WINDOWS:  # a Windows venv launcher can put another process between Popen and python
             assert pid == str(first.pid), (pid, first.pid)
+        # The first update asks control for its version after it writes the PID, then waits on alpha's lock: let that
+        # one call land before counting, or it is blamed on the second update.
+        while case.verbs() != ["version"]:
+            assert time.monotonic() < deadline and first.poll() is None, ("the first update made no version call",
+                                                                          case.verbs())
+            time.sleep(0.1)
         before = case.calls()
         started = time.monotonic()
         res = run(case, home, "--wait", "120")
