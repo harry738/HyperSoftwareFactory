@@ -85,7 +85,9 @@ def test_ac_id_inside_the_quoted_words_or_a_later_plain_bullet_does_not_count():
 def test_words_added_to_a_requirement_are_refused():
     for added in ("Users can log in only if they are admins (AC-1)", "Users can log into the admin page (AC-1)",
                   "Users can log in (AC-1) only if they are admins", "Users can log in (AC-1, for admins only)",
-                  "Users can log in (admins only) (AC-1)", "Users can log in, AC-1"):
+                  "Users can log in (admins only) (AC-1)", "Users can log in, AC-1",
+                  # Markdown shows an unindented next line as part of the same item.
+                  "Users can log in (AC-1)\nonly if they are admins", "Users can log in (AC-1)\n**only admins**"):
         said = problems(f"1. REQ-1: {added}\n", REQ2)
         assert said.startswith("REQ-1 adds words to the issue's requirement 1"), (added, said)
     before = problems("1. REQ-1: Only admins, not all users can log in (AC-1)\n", REQ2)
@@ -93,7 +95,8 @@ def test_words_added_to_a_requirement_are_refused():
     for mark in ("only for admins. Out of scope: the rest", "(AC-1) Out of scope: the rest"):
         said = problems(f"1. REQ-1: Users can log in {mark}\n", REQ2, rescoped=True)
         assert said.startswith("REQ-1 adds words"), (mark, said)
-    for kept in ("Users can log in. (AC-1)", "Users can `log in` (`AC-1`, AC-2).", "Users can log in: (AC-1 and AC-2)"):
+    for kept in ("Users can log in\n(AC-1)", "Users can log in (AC-1)\n\nA note.", "Users can log in (AC-1)\n### Notes\nA note.",
+                 "Users can log in (AC-1)\n- a note", "Users can log in. (AC-1)", "Users can `log in` (`AC-1`, AC-2).", "Users can log in: (AC-1 and AC-2)"):
         assert problems(f"1. REQ-1: {kept}\n", REQ2) == "", kept
     assert problems("1. REQ-1: Users can log in (out of scope: later)\n", REQ2, rescoped=True) == ""
 

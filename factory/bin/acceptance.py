@@ -79,9 +79,10 @@ def section(text, heading):
 
 
 def spec_entries(spec_md, heading="Acceptance", entry=SPEC_ENTRY, indented=False):
-    """{AC-N: its text} from the spec's `## Acceptance criteria`, and any ID given twice. With `indented`, only an
-    indented line goes on the entry before it: any other line ends that entry."""
-    entries, twice, last = {}, [], None
+    """{AC-N: its text} from the spec's `## Acceptance criteria`, and any ID given twice. With `indented`, a line
+    with no indent ends the entry before it if it is a list item, a heading or follows a blank line; else, as in
+    Markdown, it goes on that entry."""
+    entries, twice, last, blank = {}, [], None, False
     for line in section(spec_md, heading):
         m = entry.fullmatch(line)
         if m and (m.group(2) or not m.group(1)):  # an indented line with no bullet goes on the entry before it
@@ -89,10 +90,11 @@ def spec_entries(spec_md, heading="Acceptance", entry=SPEC_ENTRY, indented=False
             if last in entries:
                 twice.append(last)
             entries[last] = m.group(4)
-        elif indented and line[:1].strip():
+        elif indented and line[:1].strip() and (blank or ITEM.fullmatch(line) or re.match(r"#{1,6}\s", line)):
             last = None
         elif last:
             entries[last] += " " + line.strip()
+        blank = not line.strip()
     return {k: norm(v) for k, v in entries.items()}, twice
 
 
