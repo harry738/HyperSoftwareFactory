@@ -7,6 +7,7 @@ Needs Python only. `gh` is a stand-in; no GitHub access and no model calls.
 """
 
 import hashlib
+import html
 import json
 import os
 import re
@@ -292,6 +293,76 @@ def test_stage_info_leaves_the_view_and_table_alone():
     info = {"R1": {"title": "Foundations", "outcome": "The loop runs"}, "R3": {"title": "Later", "outcome": "More"}}
     plain, titled = outputs(busy()), outputs(with_info(busy(), info))
     assert plain[0] and plain[1] and plain == titled
+
+
+# changes (Issue #585)
+def changed(title="Item R1.1", issue_title="Thing"):
+    """The AC-1 kind of home: a status change, an evidence change, an added item and an unchanged one."""
+    a = dict(item("R1.1"), title=title)
+    h = Home(roadmap(a, item("R1.2", {"as": "done"}), item("R1.4")),
+             issues=[issue(13, "Done (R1.2)", "CLOSED")], prs=[pr(31, "MERGED", closes=[13])])
+    h.sync()
+    first = page(h).decode("utf-8")
+    h.set_roadmap(roadmap(a, item("R1.2", {"as": "done"}), item("R1.3"), item("R1.4")))
+    h.set_gh([issue(12, issue_title + " (R1.1)"), issue(13, "Done (R1.2)", "CLOSED")],
+             [pr(30, closes=[12]), pr(31, "MERGED", closes=[13], checks=GREEN)])
+    h.sync()
+    return h, first, page(h).decode("utf-8")
+
+
+def test_changes_section_only_when_something_changed():
+    h, first, text = changed()
+    for gone in ('id="changes"', "Changed since the last sync"):
+        assert gone not in first, gone
+    assert '<h2 id="changes-h">Changed since the last sync</h2>' in text
+    start = text.index('<section id="changes" aria-labelledby="changes-h">')
+    flight = text.index('<section id="inflight"')
+    assert flight < start and text.index("</section>", flight) < start
+    assert section(text, "changes") + "\n" + '<section id="register"' in text
+    assert 'class="station"' not in section(text, "changes")
+    h.sync()
+    text = page(h).decode("utf-8")
+    for gone in ('id="changes"', "Changed since the last sync"):
+        assert gone not in text, gone
+    assert json.loads(h.status.read_text(encoding="utf-8"))["changes"] == []
+
+
+def test_changes_lines_show_was_now_and_work():
+    h, _, text = changed()
+    out = json.loads(h.status.read_text(encoding="utf-8"))
+    lines = re.findall(r"<li>.*?</li>", section(text, "changes"))
+    assert len(lines) == len(out["changes"]) == 3
+    assert [re.search(r"<strong>([^<]*)</strong>", x).group(1) for x in lines] == [c["id"] for c in out["changes"]]
+    status, evidence, added = lines
+    assert "Item R1.1" in status and "Item R1.3" in added
+    assert re.search('was <span class="st s0">planned</span>.*now <span class="st s1">in progress</span>', status)
+    assert status.index("evidence none") < status.index("now")
+    assert evidence.index("evidence none") < evidence.index("evidence stand-in tested")
+    assert "new <span" in added and "was " not in added
+    assert "Issues: #12 (OPEN)" in status and "PRs: #30 (OPEN)" in status
+    assert "Issues: #13 (CLOSED)" in evidence and "PRs: #31 (MERGED)" in evidence
+    assert "Issues: -" in added and "PRs: -" in added
+
+
+def test_changes_section_is_escaped_without_urls_and_deterministic():
+    h, first, text = changed(HOSTILE, HOSTILE)
+    assert HOSTILE not in section(text, "changes") and "&lt;/script&gt;" in section(text, "changes")
+    # HOSTILE itself holds src= and onerror as text: outside its escaped copies, nothing may
+    shown = html.escape("".join(c if c.isprintable() else " " for c in HOSTILE), quote=True)
+    assert shown in text
+    low = text.replace(shown, "").lower()
+    for bad in ("http:", "https:", "//", "href=", "src=", "srcset=", "url(", "@import", "<link", "<img", "<iframe",
+                "<object", "<base", "xmlns", "fetch(", "xmlhttprequest", "websocket", "sendbeacon", "innerhtml",
+                "document.write", "eval(", "import ", "style=", "onclick", "onload", "onerror"):
+        assert bad not in low, bad
+    assert text.count("<script") == 1 and text.count("</script>") == 1, text
+    for raw in ("<img", "<!--", "<img src=x onerror=alert(1)>", '" onmouseover="', "\u0000", "‮"):
+        assert raw not in text, raw
+    plain = synced(roadmap(item("R1.1")))[1]
+    for tag in ("script", "style"):
+        assert block(plain, tag) == block(text, tag), tag
+    again = changed(HOSTILE, HOSTILE)[0]
+    assert page(again) == page(h) and again.status.read_bytes() == h.status.read_bytes()
 
 
 if __name__ == "__main__":

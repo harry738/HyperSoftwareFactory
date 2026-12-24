@@ -17,11 +17,14 @@ sync refuses a file check refuses, with the same lines and exit 1. Otherwise it
 reads every issue and PR with `gh issue list` and `gh pr list` (all states), the
 job records under <home>/work/<project>/jobs/ and the previous status file, and
 writes <home>/projects/<project>/roadmap.status.json, with each item's rank and
-readiness, then ROADMAP.md and then ROADMAP.html beside it, each in one step.
-ROADMAP.html is one self-contained page (inline style and filter script, no URL,
-no network use): status totals, a station per stage, the items in flight and a
-filterable register. It prints one line per mismatch, then `synced: <path>: ...`, and exits 0. When any read is
-incomplete it prints `roadmap: <which read failed>` to stderr, writes nothing
+readiness, and `changes`, each item whose status or evidence differs from the
+previous status file or that file did not list, then ROADMAP.md and then
+ROADMAP.html beside it, each in one step. ROADMAP.html is one self-contained page
+(inline style and filter script, no URL, no network use): status totals, a
+station per stage, the items in flight, what changed since the last sync (when
+anything did) and a filterable register. It prints one line per mismatch, then `synced: <path>: ...`, and exits 0. When any read is
+incomplete, or the previous status file is not one a sync writes, it prints
+`roadmap: <which read failed>` to stderr, writes nothing
 and exits 2. Any other error prints `roadmap: unexpected error: ...` and a
 traceback to stderr and exits 3. It never writes roadmap.json, a job record or
 anything on GitHub.
@@ -416,18 +419,22 @@ def read_jobs():
 
 
 def read_previous():
-    """The IDs the previous status file knew: its items and its missing list."""
+    """The IDs the previous status file knew (its items and its missing list), and each item's status and evidence
+    there, or None when there is no previous file."""
     try:
         prev = json.loads(STATUS.read_text(encoding="utf-8"), parse_constant=not_json)
     except FileNotFoundError:
-        return set()
+        return set(), None
     except (OSError, ValueError) as e:
         halt(f"{STATUS} is not readable JSON ({e})")
     if not (isinstance(prev, dict) and isinstance(prev.get("items"), list) and isinstance(prev.get("missing"), list)
             and all(isinstance(i, dict) and isinstance(i.get("id"), str) for i in prev["items"])
+            and all(isinstance(i.get("status"), str) and i["status"] in STATUSES
+                    and i.get("evidence") in ("none", "stand-in tested") for i in prev["items"])
             and all(isinstance(m, str) for m in prev["missing"])):
         halt(f"{STATUS} is not a roadmap status file")
-    return {i["id"] for i in prev["items"]} | set(prev["missing"])
+    states = {i["id"]: {"status": i["status"], "evidence": i["evidence"]} for i in prev["items"]}  # the last one wins
+    return {i["id"] for i in prev["items"]} | set(prev["missing"]), states
 
 
 def citation(title):
@@ -656,7 +663,7 @@ def badge(status):
 
 
 def render_page(doc, out):
-    """ROADMAP.html: totals, stations, in flight and the register, from the values the sync computed."""
+    """ROADMAP.html: totals, stations, in flight, what changed and the register, from the values the sync computed."""
     joined = [(item, e) for item, e, _ in rows(doc, out)]
     total = len(joined)
     count = {s: sum(1 for _, e in joined if e["status"] == s) for s in STATUSES}
@@ -703,6 +710,21 @@ def render_page(doc, out):
     else:
         p.append('<p>Nothing in flight.</p>')
     p.append('</section>')
+
+    if out["changes"]:
+        found = {item["id"]: (item, e) for item, e in joined}
+        p += ['<section id="changes" aria-labelledby="changes-h">',
+              '<h2 id="changes-h">Changed since the last sync</h2>', '<ul class="inflight">']  # the in-flight list's style
+        for c in out["changes"]:
+            item, e = found[c["id"]]
+            was = (f'<span>was {badge(c["from"]["status"])} evidence {esc(c["from"]["evidence"])}</span> '
+                   if c["from"] else "")
+            now = f'{"now" if c["from"] else "new"} {badge(c["to"]["status"])} evidence {esc(c["to"]["evidence"])}'
+            work = [", ".join(f"#{x['number']} ({x['state']})" for x in e[k]) or "-" for k in ("issues", "prs")]
+            p.append(f'<li><strong>{esc(item["id"])}</strong> <span class="title">{esc(item["title"])}</span> '
+                     f'{was}<span>{now}</span> <span class="meta">Issues: {esc(work[0])}</span> '
+                     f'<span class="meta">PRs: {esc(work[1])}</span></li>')
+        p += ['</ul>', '</section>']
 
     p += ['<section id="register" aria-labelledby="register-h">', '<h2 id="register-h">Register</h2>']
     if joined:
@@ -780,7 +802,7 @@ def sync(doc):
     issues = gh_list("issue", "number,title,state,updatedAt")
     prs = gh_list("pr", "number,title,state,updatedAt,closingIssuesReferences,statusCheckRollup")
     jobs = read_jobs()
-    known = read_previous()
+    known, before = read_previous()
 
     ids = [i["id"] for i in doc["items"]]
     linked = {i: [] for i in ids}  # item ID -> linked issues
@@ -844,6 +866,12 @@ def sync(doc):
     counts = {k: sum(1 for m in mismatches if str(m["kind"]) == k) for k in ("4", "5", "6", "7", "8")}
     counts["total"] = len(mismatches)
     out["mismatch_counts"] = counts
+    changes = []
+    for e in items:
+        now = {"status": e["status"], "evidence": e["evidence"]}
+        if before is not None and before.get(e["id"]) != now:
+            changes.append({"id": e["id"], "from": before.get(e["id"]), "to": now})
+    out["changes"] = sorted(changes, key=lambda c: id_key(c["id"]))
 
     md, page = render_view(doc, out), render_page(doc, out)  # rendered first: an error here writes no file
     write(STATUS, json.dumps(out, indent=1, ensure_ascii=False) + "\n")
