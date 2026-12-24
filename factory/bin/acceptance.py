@@ -31,8 +31,8 @@ REQ_HEADING = re.compile(r"#{1,6}\s*requirements\s*:?|(\*\*|__)requirements[.:]?
 REQ_SECTION = re.compile(r"# requirements$|#{2,6} .*\brequirements")
 LABEL = re.compile(r"[A-Za-z][^:]{0,60}:")  # `Out of scope:` on a line of its own, not indented
 ENDS_ITEM = re.compile(r"[`~]{3}|>|[-_*]{3,}\s*$"  # a fence, quote or rule under a list item is not more of its text,
-                       # nor is a line with nothing but whole comments and block tags; one with other words is
-                       r"|(?:\s|<!--(?!-?>)(?:(?!--!?>).)*-->|</?(?:details|summary|div|p|table|hr)(?:[\s/][^<>]*)?>)+$", re.I)
+                       # nor is a line with nothing but block tags (and whole comments: see ends_item)
+                       r"|(?:\s|</?(?:details|summary|div|p|table|hr)(?:[\s/][^<>]*)?>)+$", re.I)
 OUT_MARK = re.compile(r"(?:^|[^\w\s]\s*)out of scope\b|out of scope\s*:")  # not words like `a path that is out of scope`
 ITEM = re.compile(r"(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.*)")
 SPEC_ENTRY, SCOPE_ENTRY, REQ_ENTRY = (
@@ -51,6 +51,18 @@ def issue_body(issue_md):
     """The issue's own text from issue.md: the quoted `## Body`, not the comments."""
     body = issue_md.split("\n## Body\n", 1)[-1].split("\n## Comments\n", 1)[0]
     return [re.sub(r"^> ?", "", line) for line in body.splitlines()]
+
+
+def ends_item(line):
+    """Whether a line right under a list item is not more of its text. Whole comments do not count as words."""
+    words, end = "", 0
+    while line[0] == "<" and (start := line.find("<!--", end)) >= 0:
+        close = line.find("-->", start + 4)
+        comment = line[start + 4:close]
+        if close < 0 or comment.startswith((">", "->")) or "--!>" in comment:  # these end a comment early: words follow
+            return False
+        words, end = words + line[end:start] + " ", close + 3
+    return bool(ENDS_ITEM.match(words + line[end:]))
 
 
 def issue_criteria(issue_md, heading=ISSUE_HEADING):
@@ -75,7 +87,7 @@ def issue_criteria(issue_md, heading=ISSUE_HEADING):
         item = ITEM.fullmatch(line)
         if item:
             criteria.append(item.group(1))
-        elif bare and criteria and (line[0].isspace() or (under and not ENDS_ITEM.match(line))):  # it goes on over more lines
+        elif bare and criteria and (line[0].isspace() or (under and not ends_item(line))):  # it goes on over more lines
             criteria[-1] += " " + bare
         else:
             under = under and bool(re.match(r"<[^!]", line))  # an HTML block runs to the next blank line, a comment does not
