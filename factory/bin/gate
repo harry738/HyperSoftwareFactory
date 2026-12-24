@@ -96,8 +96,9 @@ checkout at runs/<job>/gate/work once the gate's is deleted, built as the gate's
 revert applied by host git before its checks container starts, and deleted after it, with no host git run in it again:
 nothing checks.sh or another property check wrote is in it. With config.json `property_ledger` off (the default) the
 verdict never changes. With it on, a property that is stale, unproven, failing or did not run this time, a spec AC id
-with no property row (even with no ledger), a spec with no AC ids, or a ledger or spec that cannot be read fails the gate; the line is
-`PROPERTIES: FAIL <id> <state>, ...` when nothing else failed it. A fresh ledger never turns a FAIL into a PASS.
+with no property row (even with no ledger), a spec with no AC ids, or a ledger or spec that cannot be read fails the
+gate; the line is `PROPERTIES: FAIL <id> <state>, ...` when nothing else failed it. A fresh ledger never turns a FAIL
+into a PASS.
 
 In docker mode the command runs on the gate's clean checkout, before it is deleted, under the same conditions, as a
 generated mutation.sh in a checks container: the same launcher role, values, limits, test services and empty

@@ -246,6 +246,15 @@ def test_a_spec_with_no_ac_ids_fails_the_verdict():
         assert case.verdict() == ("PROPERTIES: FAIL unreadable (ValueError: no AC ids in spec.md)", True), spec
 
 
+def test_with_the_key_off_an_empty_ledger_or_spec_says_what_it_did_before():
+    case = Case("off-empty", [], spec="")
+    case.append("")
+    assert case.verdict(OFF[0]) == (None, False)
+    ledger.add(case.d, case.repo, BASE, "AC-1", PROVEN["check"], PROVEN["covers"], PROVEN["tests"], ac="AC-1")
+    case.record("AC-1", *FRESH)
+    assert case.verdict(OFF[0]) == ("PROPERTIES: 1 fresh", False)
+
+
 def test_a_rescoped_job_keeps_its_out_of_scope_exemption():
     spec = "## Acceptance criteria\n1. AC-1: one\n2. AC-2: out of scope: another slice\n"
     case = Case("rescoped", [PROVEN], spec=spec, intake={"rescoped": True})
@@ -253,6 +262,9 @@ def test_a_rescoped_job_keeps_its_out_of_scope_exemption():
     assert case.verdict() == ("PROPERTIES: 1 fresh", False)
     case.job.pop("intake")
     assert case.verdict() == ("PROPERTIES: FAIL AC-2 missing", True)
+    exempt = Case("all-exempt", [], spec="## Acceptance criteria\n1. AC-1: out of scope: another slice\n",
+                  intake={"rescoped": True})
+    assert exempt.verdict() == (None, False)  # no empty PROPERTIES line
 
 
 def test_what_cannot_be_read_fails_the_verdict():
