@@ -82,6 +82,10 @@
                                                                      (factory/bin/grade); report only
   factory evidence verify <job | project/job>                        check a job's evidence-bundle.json: its hash chain
                                                                      and its signature with the factory's evidence key
+  factory evidence deploy-check <project> <commit>                   RM-012: exit 0 only when a signed, passing bundle
+                                                                     covers this merged commit (its full id), that is
+                                                                     its own change and not older commits; reads the
+                                                                     project's clone and jobs only, so fetch first
   factory test-drive [--pace <seconds>]                              one job end to end in a new throwaway home, with
                                                                      the tests' stand-ins for gh and claude: no network,
                                                                      tokens, Docker or Claude sign-in; the home is kept.
@@ -121,6 +125,7 @@ import archive  # factory/bin/archive.py: RM-109 archives, and their removal
 import acceptance  # factory/bin/acceptance.py: the issue's acceptance criteria, as the spec gate reads them
 import bench  # factory/bin/bench.py: the replay benchmark (RM-099)
 import council  # factory/bin/council.py: the shadow council's agreement report (RM-066)
+import deploy_check  # factory/bin/deploy_check.py: does a signed bundle cover a merged commit (RM-012)
 import evidence  # factory/bin/evidence.py: the signed evidence bundle, written by job
 import harness  # factory/bin/harness.py: the lab's readiness rows (RM-088)
 import kaizen  # factory/bin/kaizen.py: the weekly Kaizen report (RM-068)
@@ -1007,6 +1012,15 @@ def main(argv):
         print(json.dumps(rep, indent=2) if opts["--json"] else council.text(rep))
     elif argv[:2] == ["evidence", "verify"] and len(argv) == 3:
         verify_evidence(argv[2])
+    elif argv[:2] == ["evidence", "deploy-check"] and len(argv) == 4:
+        if argv[2] not in projects():
+            die(f"no project {argv[2]!r} in {HOME / 'projects'}; onboard it first")
+        try:
+            job, reviewed, digest = deploy_check.check(HOME, argv[2], argv[3])
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            die(f"deploy-check: {e}")
+        print(f"{argv[2]}/{job}: OK, commit {argv[3]} adds only the reviewed head {reviewed}, bundle digest {digest}; "
+              "this covers that commit's own change, not older commits")
     elif argv[:1] == ["test-drive"] and (len(argv) == 1 or (len(argv) == 3 and argv[1] == "--pace"
                                                           and re.fullmatch(r"[0-9]+", argv[2]) and int(argv[2]) <= 60)):
         test_drive(int(argv[2]) if len(argv) == 3 else 0)

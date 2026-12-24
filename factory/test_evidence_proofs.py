@@ -147,6 +147,7 @@ def test_write_evidence_adds_the_proof_entries_in_order_and_lists_them_as_requir
     assert [e["kind"] for e in b["entries"] if e["kind"] in ("holdouts", "mutation")] == []
     assert next(e for e in b["entries"] if e["kind"] == "gate")["required"] == []
     assert evidence.verify(home, b) is None
+    assert b["entries"][0]["base"] is None, "no origin/main here: the bundle is still written, and names no base"
 
 
 def test_before_the_gate_runs_the_bundle_requires_no_proofs_and_verifies():

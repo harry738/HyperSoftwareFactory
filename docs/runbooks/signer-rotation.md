@@ -10,8 +10,8 @@ Commands assume the container deploy, run from the repo root with `dc` short for
 |---|---|---|
 | `evidence-signing-key` | ed25519 private key, no passphrase, owner-only. Made on the first bundle write if missing | `evidence.write` signs with it (`ssh-keygen -Y sign -n hsf-evidence`) |
 | `evidence-signing-key.pub` | its public key, `<type> <key> hsf-evidence` | `ssh-keygen` 8.1 and 8.2 need it beside the key to sign |
-| `evidence.allowed_signers` | the trusted public keys, one per line: `hsf-evidence namespaces="hsf-evidence" <type> <key>` | `evidence.verify` (`ssh-keygen -Y verify -I hsf-evidence -n hsf-evidence`): `factory evidence verify`, `factory status <project> <issue>`, the `evidence_gate` merge stop, the dashboard badge |
-| `evidence.key` | version 2 HMAC key, if the home is old. Never made any more | verify of version 2 bundles only; the merge stop refuses version 2 |
+| `evidence.allowed_signers` | the trusted public keys, one per line: `hsf-evidence namespaces="hsf-evidence" <type> <key>` | `evidence.verify` (`ssh-keygen -Y verify -I hsf-evidence -n hsf-evidence`): `factory evidence verify`, `factory status <project> <issue>`, `factory evidence deploy-check`, the `evidence_gate` merge stop, the dashboard badge |
+| `evidence.key` | version 2 HMAC key, if the home is old. Never made any more | verify of version 2 bundles only; the merge stop and `factory evidence deploy-check` refuse version 2 |
 
 Rules from the code that shape every step below:
 
@@ -75,7 +75,7 @@ Rules from the code that shape every step below:
 
 8. **In-flight jobs.** A job's bundle is written again when its PR is opened or updated and at review -> approve. So an active job moves to the new key at its next push or approval. A job that waits (`needs-human`, `merging`, a held job) keeps its old-key bundle. While the old line is trusted nothing changes for it. Once you remove the line, with `evidence_gate` on, `job merge` stops it with `evidence bundle: the signature does not match ...` and it goes to `needs-human`; `job feedback` (or a `/factory` PR comment) starts a round that writes a new bundle. There is no command that only re-signs a bundle (see [Gap](#gap)).
 
-9. **Retire the old key.** When step 7 lists no bundle you still need to merge, move the old line out of the trust file into a retired file that nothing in the engine reads, and delete the old private key:
+9. **Retire the old key.** Keep the old line while any commit whose bundle it signed may still be deployed or rolled back to: without the line, `factory evidence deploy-check` refuses that commit, and there is no command that re-signs its bundle. When step 7 lists no bundle you still need to merge, deploy or roll back to, move the old line out of the trust file into a retired file that nothing in the engine reads, and delete the old private key:
 
    ```sh
    dc exec control sh -c 'cd factory-home && mkdir -p retired-signers && head -n 1 evidence.allowed_signers >> retired-signers/evidence.allowed_signers && sed -i 1d evidence.allowed_signers && cat evidence.allowed_signers'
@@ -93,7 +93,7 @@ Treat a signing key as compromised when anything other than `control` (or the ho
 1. **Stop everything** with [emergency-stop.md](emergency-stop.md). Freeze merging there too.
 2. **Distrust the key at once.** Remove its line from `evidence.allowed_signers` (edit the file; keep a copy of the line in your private notes, not in a file the engine reads). With no line left, every verify fails closed with `the signature does not match` until step 3.
 3. **Make and trust a new key:** steps 3 to 5 of [Rotate](#rotate-planned), then delete the compromised `evidence-signing-key.old` and `.old.pub`. Do not keep the old line, and do not move it to `retired-signers/`.
-4. **Delete `evidence.key`** if it exists. Whoever read the signing key could read it too, and it would let them make version 2 bundles that `factory evidence verify` accepts (the merge stop refuses version 2, but the other readers do not).
+4. **Delete `evidence.key`** if it exists. Whoever read the signing key could read it too, and it would let them make version 2 bundles that `factory evidence verify` accepts (the merge stop and `factory evidence deploy-check` refuse version 2, but the other readers do not).
 5. **Treat every bundle that key signed as unverified,** including honest ones. A signature carries no trusted time, so a bundle signed before the compromise cannot be told from a forged one. For merged PRs, review the merge commit on GitHub. For waiting jobs, start a new round (`job feedback`) so they get a new bundle.
 6. **Restart the dashboard** (step 10 above).
 7. A stolen signing key means the factory home was read. In the container deploy `control` also holds `GH_TOKEN`, and `CLAUDE_CODE_OAUTH_TOKEN` when it is set for `control`: replace those in `deploy/.env` and revoke the old ones where they were issued.
