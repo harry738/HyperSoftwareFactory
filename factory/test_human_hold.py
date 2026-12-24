@@ -407,13 +407,20 @@ def test_a_stop_over_an_unseen_escalate_keeps_the_hold_through_a_retry():
     W.gh_fails = "issue edit"
     step(("ESCALATE", OK))
     ok("stop", ID, stdin="stopped by hand")
+    shutil.rmtree(job.JOBS.parent / "runs")  # the hold is in job.json: it does not need the approver's own copy
     retry()
     waits(step(("APPROVE", OK)))
 
 
+def late_escalate():
+    (job.JOBS.parent / "runs" / ID / "approver" / "out" / "decision.md").write_bytes(
+        b"ESCALATE\n\n## Why\nthe approver says ESCALATE\n")
+
+
 def test_a_stop_while_the_approver_runs_does_not_lose_its_escalate():
     fresh()
-    waits(step(("ESCALATE", OK, lambda: ok("stop", ID, stdin="stopped by hand"))))
+    waits(step((None, OK, lambda: ok("stop", ID, stdin="stopped by hand"), late_escalate)))
+    assert not record().get("held")
     assert "the approver says ESCALATE" in (D / "decision.md").read_text()
     retry()
     assert "the approver says ESCALATE" in (D / "round-1" / "previous-decision.md").read_text()
@@ -426,9 +433,8 @@ def test_a_stop_and_a_retry_while_the_approver_runs_do_not_lose_its_escalate():
     def stop_and_retry():
         ok("stop", ID, stdin="stopped by hand")
         retry()
-        (job.JOBS.parent / "runs" / ID / "approver" / "out" / "decision.md").write_bytes(b"ESCALATE\n\nthe refunds\n")
 
-    waits(step((None, OK, stop_and_retry)))
+    waits(step((None, OK, stop_and_retry, late_escalate)))
 
 
 def test_a_second_stop_over_the_approvers_escalate_keeps_the_hold():
@@ -450,7 +456,7 @@ def test_a_stop_killed_at_any_point_can_be_retried():
     for name in ("save", "hand_to_human"):  # before and after it is recorded
         fresh()
         whole = getattr(job, name)
-        setattr(job, name, kill)
+        setattr(job, name, lambda j, whole=whole: kill() if j.get("stopped_in") else whole(j))
         try:
             step((None, TIMEOUT))
             raise AssertionError("not killed")
@@ -458,6 +464,7 @@ def test_a_stop_killed_at_any_point_can_be_retried():
             pass
         finally:
             setattr(job, name, whole)
+        assert W.asked == 1
         if step(("APPROVE", OK)) == "needs-human":
             retry()
             step(("APPROVE", OK))
@@ -468,7 +475,8 @@ def test_a_retry_killed_before_it_is_saved_can_be_repeated_or_answered():
     for verdict, answer, end in ((None, retry, "merging"), ("ESCALATE", retry, "needs-human"),
                                  (None, lambda: (ok("feedback", ID, stdin="go on"), rebuild()), "merging")):
         fresh()
-        waits(step((verdict, OK, lambda: ok("stop", ID, stdin="stopped by hand")) if verdict else (None, TIMEOUT)))
+        waits(step((None, OK, lambda: ok("stop", ID, stdin="stopped by hand"), late_escalate) if verdict
+                   else (None, TIMEOUT)))
         job.save = lambda j: kill() if j["stage"] == "approve" else job_save(j)
         try:
             retry()
@@ -503,13 +511,17 @@ def test_a_limit_with_no_verdict_can_still_be_retried():
     retry()
     assert record()["stage"] == "approve"
     assert step(("APPROVE", OK)) == "merging", "the person answered the stop"
+    fresh()
+    ok("stop", ID, stdin="stopped by hand\r\nfor a look\r\n")
+    retry()
+    assert step(("APPROVE", OK)) == "merging", "the stop's own text was taken for the approver's"
 
 
 def test_a_limit_whose_hand_off_failed_can_still_be_retried():
     fresh()
     W.gh_fails = "issue edit"
     with contextlib.suppress(run.Halt):
-        step((None, TIMEOUT))
+        step(("APPROVE", TIMEOUT))  # an APPROVE from a run that hit its limit does not undo the stop
     assert record()["stage"] == "approve"
     waits(step(("APPROVE", OK)))
     assert W.asked == 1
