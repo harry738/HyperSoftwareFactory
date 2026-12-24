@@ -1825,10 +1825,11 @@ def approval(action, target, shown):
     return hashlib.sha256(json.dumps([action, target, shown], sort_keys=True).encode()).hexdigest()[:16]
 
 
-def approved(jobs, action, target, shown, given):
+def approved(jobs, action, target, shown, given, allowed=True):
     """Whether `given` approves what `shown` is now. Re-hashed at the moment of acting, so an approval of
-    something that has since changed is refused. Each check is a row in the jobs folder's events.jsonl."""
-    ok = given == approval(action, target, shown)
+    something that has since changed is refused. Each check is a row in the jobs folder's events.jsonl.
+    allowed: False when the caller refuses it for another reason, so the row does not say ok."""
+    ok = allowed and given == approval(action, target, shown)
     jobs.mkdir(parents=True, exist_ok=True)
     with (jobs / "events.lock").open("w") as held:  # as job's log_event: a run may be logging too
         lock(held)

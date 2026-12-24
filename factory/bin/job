@@ -2430,21 +2430,28 @@ def cmd_plan(job, given=None):
     why = acceptance.problems(*texts, (job.get("intake") or {}).get("rescoped")) or acceptance.narrowings(*texts)
     require(not why, f"spec.md cannot be approved: {why} Use `job retry`")
     said = ", ".join(f"{k} {v}" for k, v in shown.items())
-    if given is not None and not proc.approved(JOBS, "plan", job["id"], shown, given):  # first, so every refused approval is logged
-        die(f"{job['id']} is not what approval {given} was for (now: {said}); run `job plan {job['id']}` again")
-    require(shown["spec.md"] == job["plan_stop"],
-            f"{job['id']}: this is not the spec.md the plan gate stopped on; use `job retry` to have it written again")
+    same = shown["spec.md"] == job["plan_stop"]
+    edited = f"{job['id']}: this is not the spec.md the plan gate stopped on; use `job retry` to have it written again"
     if given is None:  # a preview, not a failure
+        require(same, edited)
         print(f"{job['id']}: {said}.\nRead {spec}\nTo start the build from it, approve exactly this:\n"
               f"  job plan {job['id']} {proc.approval('plan', job['id'], shown)}")
         return
-    require_slot(job["id"])
-    shutil.copyfile(spec, d / "approved-spec.md")  # to put back if spec.md changes later (cmd_start)
-    job["plan"] = {"spec_sha256": shown["spec.md"], "approval": given, "at": now()}
-    del job["stopped_in"], job["plan_stop"]
-    job["stage"] = "spec"
-    job = advance(job, "build")
-    label("issue", job["issue"], remove=LABELS["needs_human"])  # before the save: a failed call can be repeated
+    try:
+        require(given == proc.approval("plan", job["id"], shown),
+                f"{job['id']} is not what approval {given} was for (now: {said}); run `job plan {job['id']}` again")
+        require(same, edited)
+        require_slot(job["id"])
+        shutil.copyfile(spec, d / "approved-spec.md")  # to put back if spec.md changes later (cmd_start)
+        job["plan"] = {"spec_sha256": shown["spec.md"], "approval": given, "at": now()}
+        del job["stopped_in"], job["plan_stop"]
+        job["stage"] = "spec"
+        job = advance(job, "build")
+        label("issue", job["issue"], remove=LABELS["needs_human"])  # before the save: a failed call can be repeated
+    except Refused:  # every refused approval is logged, and only one that starts the build is logged as ok
+        proc.approved(JOBS, "plan", job["id"], shown, given, allowed=False)
+        raise
+    proc.approved(JOBS, "plan", job["id"], shown, given)
     save(job)
     print(f"{job['id']}: plan approved, {job['stage']} (round {job['round']})")
 

@@ -268,6 +268,7 @@ def test_plan_needs_a_slot_reads_rescoped_and_leaves_other_commands_alone():
     (JOBS / "job-6").mkdir()
     (JOBS / "job-6" / "job.json").write_text(json.dumps({**load(), "id": "job-6", "issue": 6, "stage": "build"}))
     refused("plan", "job-5", given, why="concurrency 1 reached")
+    assert [(r["hash"], r["ok"]) for r in approvals()] == [(given, False)], approvals()  # it started nothing
     refused("stop", "job-5", "--plna", why="bad arguments")
     refused("stop", why="bad arguments")
     refused("plan", "job-5", "a", "b", why="bad arguments")
@@ -353,6 +354,7 @@ def test_plan_refuses_a_spec_edited_after_the_gate_stop():
     shown = {"issue": 5, "risk": "medium", "spec.md": proc.file_sha256(D / "spec.md"),
              "issue.md": proc.file_sha256(D / "issue.md"), "head": None}
     refused("plan", "job-5", proc.approval("plan", "job-5", shown), why="not the spec.md the plan gate stopped on")
+    assert [r["ok"] for r in approvals()] == [False], approvals()
     assert j["plan_stop"] != shown["spec.md"]
 
 
