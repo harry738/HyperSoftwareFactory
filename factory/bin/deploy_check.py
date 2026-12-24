@@ -73,7 +73,7 @@ def covers(repo, reviewed, commit):
         tree = Path(tmp, "work-tree")
         tree.mkdir()
         env = {"GIT_OBJECT_DIRECTORY": tmp, "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects, "GIT_DIR": git_dir,
-               "GIT_WORK_TREE": str(tree), "GIT_INDEX_FILE": str(tree / "index")}
+               "GIT_WORK_TREE": str(tree), "GIT_INDEX_FILE": str(Path(tmp, "index"))}  # beside the tree, not in it
         # a merge takes its drivers from the .gitattributes in the work tree: the first parent's, not what the clone has
         # checked out. GIT_ATTR_SOURCE would do, but git 2.39, the image's, ignores it
         git_out(tree, "read-tree", parent, **env)

@@ -152,14 +152,17 @@ def test_a_conflicting_merge_is_refused():
 
 def test_a_file_both_sides_changed_is_merged_in_the_order_a_real_merge_takes():
     at(BASE)
-    base = commit({"log.txt": "", ".gitattributes": "log.txt merge=union\n"})
+    base = commit({"log.txt": "", ".gitattributes": "log.txt merge=union\n",
+                   "index/.gitattributes": "log.txt merge=union\n"})  # a folder with the name of git's own file
     head = commit({"log.txt": "reviewed\n"})
     sign(head)
     at(base)
-    merged = merge(head, commit({"log.txt": "moved\n"}))
+    moved = commit({"log.txt": "moved\n"})
+    merged = merge(head, moved)
     ok(merged)  # union keeps both lines, the first parent's first
     at(BASE)  # no .gitattributes here: what the clone has checked out decides nothing
     ok(merged)
+    refused(merge(head, moved, {"index/extra.txt": "unreviewed\n"}), NONE)
 
 
 def test_a_later_commit_is_not_covered_by_the_merge_below_it():
