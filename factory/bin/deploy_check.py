@@ -66,10 +66,19 @@ def covers(repo, reviewed, commit):
     parent = (git_out(repo, "rev-parse", "--verify", "-q", f"{commit}^1", no=1) or "").strip()
     if not parent or not is_commit(repo, reviewed):
         return False
-    objects = git_out(repo, "rev-parse", "--path-format=absolute", "--git-path", "objects").strip()
+    git_dir, objects = git_out(repo, "rev-parse", "--absolute-git-dir", "--path-format=absolute", "--git-path",
+                               "objects").splitlines()
     with tempfile.TemporaryDirectory(prefix="factory-deploy-check-") as tmp:  # merge-tree writes objects: not in the clone
-        env = {"GIT_OBJECT_DIRECTORY": tmp, "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects}
-        merged = git(repo, "merge-tree", "--write-tree", parent, reviewed, **env)
+        tree = Path(tmp, "work-tree")
+        tree.mkdir()
+        env = {"GIT_OBJECT_DIRECTORY": tmp, "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects, "GIT_DIR": git_dir,
+               "GIT_WORK_TREE": str(tree), "GIT_INDEX_FILE": str(tree / "index")}
+        # a merge takes its drivers from the .gitattributes in the work tree: the first parent's, not what the clone has
+        # checked out. GIT_ATTR_SOURCE would do, but git 2.39, the image's, ignores it
+        git_out(tree, "read-tree", parent, **env)
+        names = git_out(tree, "ls-files", "-z", "--", ":(glob)**/.gitattributes", **env).split("\0")[:-1]
+        git_out(tree, "checkout-index", "--", *names, **env)
+        merged = git(tree, "merge-tree", "--write-tree", parent, reviewed, **env)
         if merged.returncode == 1 and merged.stdout:  # a conflict: what resolved it was not reviewed
             return False
         # 1 without a tree is no conflict: git could not read a commit. Git 2.43 exits 0 when it cannot read a tree
@@ -77,8 +86,8 @@ def covers(repo, reviewed, commit):
             if git_out(repo, "merge-base", reviewed, parent, no=1) is None:  # unrelated histories
                 return False
             raise failed(merged)
-        tree = merged.stdout.split()[0]
-        return changes(repo, parent, tree, **env) and not changes(repo, tree, commit, **env)
+        result = merged.stdout.split()[0]
+        return changes(repo, parent, result, **env) and not changes(repo, result, commit, **env)
 
 
 def bundle_problem(home, folder, bundle):

@@ -156,7 +156,10 @@ def test_a_file_both_sides_changed_is_merged_in_the_order_a_real_merge_takes():
     head = commit({"log.txt": "reviewed\n"})
     sign(head)
     at(base)
-    ok(merge(head, commit({"log.txt": "moved\n"})))  # union keeps both lines, the first parent's first
+    merged = merge(head, commit({"log.txt": "moved\n"}))
+    ok(merged)  # union keeps both lines, the first parent's first
+    at(BASE)  # no .gitattributes here: what the clone has checked out decides nothing
+    ok(merged)
 
 
 def test_a_later_commit_is_not_covered_by_the_merge_below_it():
