@@ -47,6 +47,13 @@ def test_a_finished_check_that_did_not_pass_does_not_clear_a_red_base():
         assert red == ["tests"] and "line cleared" not in out, (outcome, out, red)
 
 
+def test_the_message_names_the_check_that_keeps_it_red_and_the_way_out():
+    out, _ = line(["success", "cancelled", "stale"])
+    assert "check-1, check-2 finished without passing" in out and "rerun" in out and "check-0" not in out, out
+    for outcomes in (["success", "cancelled", None], []):  # still running or not started: it may yet decide by itself
+        assert line(outcomes) == ("line: nothing\n", ["tests"]), outcomes
+
+
 def test_passing_outcomes_clear_it():
     out, red = line(["success", "neutral", "skipped"])
     assert red == [] and "line cleared: main is green" in out, (out, red)
