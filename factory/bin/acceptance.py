@@ -61,7 +61,7 @@ def ends_item(line):
         comment = line[start + 4:close]
         if close < 0 or comment.startswith((">", "->")) or "--!>" in comment:  # these end a comment early: words follow
             return False
-        words, end = words + line[end:start] + " ", close + 3
+        words, end = words + line[end:start] + "<p>", close + 3  # a whole tag, so the text around it cannot join up
     return bool(ENDS_ITEM.match(words + line[end:]))
 
 

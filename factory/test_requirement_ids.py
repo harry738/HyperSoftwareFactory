@@ -249,13 +249,15 @@ def test_html_block_right_under_an_issue_item_ends_it():
 def test_words_in_an_html_block_under_an_issue_item_are_kept():
     for block in ("<div>only with a passkey</div>", "<p>only with a passkey</p>", "<!-- x --> only with a passkey",
                   "<!-- x --> only with a passkey <!-- y -->", "<!--> only with a passkey -->", "<div>\n> only with a passkey\n> </div>",
-                  "<details><summary>only with a passkey</summary>", "<div><img alt='only with a passkey'></div>"):
+                  "<details><summary>only with a passkey</summary>", "<div><img alt='only with a passkey'></div>",
+                  "<!-- x --!> only with a passkey -->", "<!-- only with a passkey", "<p<!-- only with a passkey -->>",
+                  "***<!-- only with a passkey -->"):
         issue = ISSUE.replace("`log in`.\n", f"`log in`\n> {block}\n")
         said = acceptance.problems(issue, spec(REQ1, REQ2))
         assert said.startswith("REQ-1 must carry") and "only with a passkey" in said and "REQ-2" not in said, (block, said)
         words = acceptance.issue_criteria(issue, acceptance.REQ_HEADING)[0]
         assert acceptance.problems(issue, spec(f"1. REQ-1: {words} (AC-1)\n", REQ2)) == "", "the spec can carry them"
-    for tags in ("<!-- a --><!-- b -->", "<div><p>", "</div> <!-- end -->", "<div>\n> </div>"):
+    for tags in ("<!-- a --><!-- b -->", "<!---->", "<div><p>", "</div> <!-- end -->", "<div>\n> </div>"):
         issue = ISSUE.replace("`log in`.\n", f"`log in`.\n> {tags}\n")
         assert acceptance.problems(issue, spec(REQ1, REQ2)) == "", tags
 
