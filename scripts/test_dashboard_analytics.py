@@ -10,14 +10,16 @@ spec = importlib.util.spec_from_file_location("dash", Path(__file__).with_name("
 fd = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fd)
 
-VIEWS = ("summary", "quality", "time", "knowledge", "trends", "checks", "details", "usage", "errors", "security")
+VIEWS = ("triage", "learnings", "jobs-summary", "jobs-quality", "jobs-time", "jobs-knowledge", "jobs-trends", "jobs-checks",
+         "jobs-details", "prs-summary", "prs-quality", "prs-time", "prs-trends", "prs-checks", "prs-details", "usage-agents",
+         "usage-models", "usage-labs", "secure-factory", "secure-prs", "errors-summary")
 GH = """import json, sys
 from pathlib import Path
 here = Path(__file__)
 with open(here.with_name("calls.txt"), "a") as f: f.write(sys.argv[2] + "\\n")
 if here.with_name("down").exists(): sys.exit("gh: HTTP 502")
 path = sys.argv[2]
-rows = json.loads(here.with_name("prs.json").read_text()) if "/pulls?" in path else []
+rows = json.loads(here.with_name("comments.json" if "/comments?" in path else "prs.json").read_text())
 print(json.dumps({"workflow_runs": []} if "/actions/" in path else rows))
 """
 
@@ -37,6 +39,11 @@ def serve(tmp):
     (tmp / "prs.json").write_text(json.dumps([{
         "number": 7, "title": "=1+1 <img src=x onerror=document.title='owned'>", "html_url": "javascript:alert(1)", "state": "open",
         "draft": False, "user": {"login": "op", "type": "User"}, "created_at": at(5), "updated_at": at(2), "merged_at": None}]))
+    bot = lambda i, login, body: {"id": i, "user": {"login": login, "type": "Bot"}, "body": body, "path": "a.py",
+                                  "pull_request_url": "x/pulls/7", "created_at": at(4), "updated_at": at(4)}
+    (tmp / "comments.json").write_text(json.dumps([
+        bot(1, "coderabbitai[bot]", "**Major** · **Security & Privacy**\n\nAddressed in commit abc1234"),
+        bot(2, "codex[bot]", "![P1 Badge](https://example.test/p1)")]))
     fd.GH = [sys.executable, str(tmp / "gh.py")]
     fd.Handler.projects = fd.load_projects()
     server = ThreadingHTTPServer(("127.0.0.1", 0), fd.Handler)
@@ -72,6 +79,11 @@ def test_routes():
             calls = len((tmp / "calls.txt").read_text().splitlines())
             get("/gamma/analytics-github.json")
             assert len((tmp / "calls.txt").read_text().splitlines()) == calls, "a second read within the TTL asked GitHub again"
+            ask = lambda who: get(f"/gamma/analytics-github.json?author={who}")
+            assert json.loads(ask("op")[1])["summary"]["created"] == 1 and json.loads(ask("peer")[1])["summary"]["created"] == 0
+            assert json.loads(ask("peer")[1])["everyone"] == ["op"], "a filter hid the other authors from the list"
+            assert ask("dependabot%5Bbot%5D")[0] == 200 and ask("a%20b")[0] == 400 and ask("%3Cimg%3E")[0] == 400
+            assert len((tmp / "calls.txt").read_text().splitlines()) == calls, "a filter asked GitHub again"
             assert get("/analytics.html")[0] == 200
         finally:
             server.shutdown()
@@ -90,18 +102,30 @@ def test_page():
                 page.on("pageerror", lambda e: problems.append(str(e)))
                 page.goto(f"{base}/")
                 page.click("#analytics")
-                page.wait_for_selector("text=PRS MERGED")
+                page.wait_for_selector("text=Merged jobs")
                 for view in VIEWS:
-                    page.click(f'nav a[href="#gamma--{view}"]')
-                    page.wait_for_selector(f'nav a[href="#gamma--{view}"][aria-current=page]')
+                    page.goto(f"{base}/analytics.html#gamma--{view}")
+                    page.wait_for_selector("main .card h3, main .lane")
+                    page.wait_for_function("!document.querySelector('.skel')")
                     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), f"{view} is wider than {width}px"
-                page.goto(f"{base}/analytics.html#gamma--details")
+                    assert not page.query_selector("main .note"), f"{view}: {page.inner_text('main')}"
+                page.goto(f"{base}/analytics.html#gamma--prs-quality")
+                page.wait_for_selector("text=Fixed rate by severity")
+                rate = page.inner_text(".card:has-text('Fixed rate by severity')")
+                assert "100.0%" in rate, f"a bot that never reports fixes was counted as not fixed: {rate}"
+                page.goto(f"{base}/analytics.html#gamma--prs-details")
                 page.wait_for_selector("text=#7")
                 assert not page.query_selector("main img, main a[href^=javascript]"), "a PR title or link became markup"
                 page.click('[data-sort=prs][data-key=title]')
                 assert page.evaluate("document.activeElement.dataset.key") == "title", "sorting dropped the keyboard focus"
+                page.click("main .def summary")
+                assert page.is_visible("main .def p")
+                page.keyboard.press("Escape")
+                assert not page.is_visible("main .def p"), "Escape left the definition open"
+                page.select_option("#author", "op")
+                page.wait_for_function("document.querySelector('#author').value === 'op'")
                 with page.expect_download() as got:
-                    page.click("[data-csv=prs]")
+                    page.click("#export")
                 assert "\"'=1+1" in Path(got.value.path()).read_text(encoding="utf-8"), "a title would run as a formula"
                 assert not problems, problems
                 page.close()

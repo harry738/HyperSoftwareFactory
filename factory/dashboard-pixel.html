@@ -791,7 +791,7 @@ function pickProject() {
   if (jobsSlug !== current.slug) { jobs = []; jobsSlug = null; render() } // another project's jobs never stay on the board
   if (roadSlug !== current.slug) { road = null; roadSlug = null; roadFilter = 'all'; renderRoadmap() } // nor its roadmap
   $('analytics').hidden = !current.slug // analytics.json comes from scripts/factory-dashboard.py
-  $('analytics').href = `analytics.html#${encodeURIComponent(current.slug)}--summary`
+  $('analytics').href = `analytics.html#${encodeURIComponent(current.slug)}--jobs-summary`
   document.title = current.name ? `${current.name} · HyperSoftwareFactory` : 'HyperSoftwareFactory'
 }
 

@@ -47,8 +47,8 @@ the holdouts log and mutation lines the bundle names, as `factory evidence verif
 signing key.
 
 /analytics.html is the Analytics view (RM-068). It reads /<slug>/analytics.json?days=7|30|90, from the project's job files,
-and /<slug>/analytics-github.json?days=..., from GitHub with `gh api` (pull requests, review comments, CI runs; kept for
-ANALYTICS_TTL seconds). Read-only.
+and /<slug>/analytics-github.json?days=...[&author=<login>], from GitHub with `gh api` (pull requests, review comments, CI runs;
+kept for ANALYTICS_TTL seconds; the author filters the PRs and their comments, not the CI runs). Read-only.
 
 config/projects.yaml is gitignored: this repo is public, and the registry names
 real projects and paths on your machine. config/projects.example.yaml shows its shape.
@@ -86,7 +86,7 @@ FEEDBACK_BODY = 16384  # JSON escapes a non-ASCII character as 6 bytes
 CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")  # feedback is text: newlines and tabs only
 WAITING = {"merged", "rejected", "needs-info", "needs-human"}  # as factory/bin/job: `job stop` refuses these
 ANALYTICS_TTL = 600  # seconds; one read is up to 30 GitHub calls
-analytics_cache = {}  # (repo, days) -> (fetched at, payload)
+analytics_cache = {}  # (repo, days) -> (fetched at, what analytics.fetch read)
 analytics_lock = threading.Lock()  # one read of GitHub at a time
 check_cache = {}  # project -> (fetched at, rows or {"error": ...})
 check_locks = {}  # project -> Lock: one factory check at a time, so requests during a slow one wait for it
@@ -167,20 +167,19 @@ def pull_requests(repo):
     return payload
 
 
-def github_analytics(repo, days):
+def github_analytics(repo, days, author=None):
     """The GitHub half of the Analytics view, or {"error": ...}. An error is not kept, so a reload asks again."""
     if not repo:
         return {"error": "this project names no GitHub repo"}
-    with analytics_lock:
-        at, payload = analytics_cache.get((repo, days), (0, None))
-        if payload and time.time() - at < ANALYTICS_TTL:
-            return payload
-        try:
-            payload = analytics.github(analytics.fetch(repo, days, GH), days)
-        except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as e:
-            return {"error": f"GitHub could not be read: {e}"}
-        analytics_cache[(repo, days)] = (time.time(), payload)
-        return payload
+    try:
+        with analytics_lock:
+            at, raw = analytics_cache.get((repo, days), (0, None))
+            if raw is None or time.time() - at >= ANALYTICS_TTL:
+                raw = analytics.fetch(repo, days, GH)
+                analytics_cache[(repo, days)] = (time.time(), raw)
+        return analytics.github(raw, days, author=author)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as e:
+        return {"error": f"GitHub could not be read: {e}"}
 
 
 def redact(value):
@@ -560,12 +559,13 @@ class Handler(SimpleHTTPRequestHandler):
         if leaf == "evidence.json":
             return self.send_json(evidence_status(self.projects[slug])) if slug in self.projects else self.send_error(404)
         if leaf in ("analytics.json", "analytics-github.json") and slug in self.projects:
-            asked = parse_qs(urlsplit(self.path).query).get("days", ["30"])[-1]
-            if asked not in map(str, analytics.DAYS):
+            query = parse_qs(urlsplit(self.path).query)
+            asked, author = query.get("days", ["30"])[-1], query.get("author", [None])[-1]
+            if asked not in map(str, analytics.DAYS) or author and not re.fullmatch(r"[A-Za-z0-9-]{1,39}(\[bot\])?", author):
                 return self.send_error(400)
             p = self.projects[slug]
             if leaf == "analytics-github.json":
-                return self.send_json(github_analytics(p["repo"], int(asked)))
+                return self.send_json(github_analytics(p["repo"], int(asked), author))
             return self.send_json(analytics.local(p["jobs"], int(asked)) if p["jobs"] else
                                   {"error": "this project has no local checkout with factory/ in it"})
         if self.mcp_file(path):

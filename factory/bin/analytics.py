@@ -5,7 +5,7 @@ numbers over a window, from files the engine already writes. No model calls, no 
                                                jobs/flakes.jsonl, jobs/ratchet.jsonl, jobs/*/properties.jsonl and
                                                journal/rows.jsonl
   fetch(repo, days, gh, now=None) -> dict      the repo's PRs, inline review comments and CI runs, over GitHub's REST API
-  github(raw, days, now=None) -> dict          the same shape of numbers from what fetch() read
+  github(raw, days, now=None, author=None)     the same shape of numbers from what fetch() read, for one PR author or all
 
 Every group keeps "no rows" apart from zero: a statistic with no samples is None, never 0. Weeks start on Monday, UTC,
 and every week of the window is listed, so a week with nothing in it is a visible zero and not a line drawn across it.
@@ -333,7 +333,7 @@ def finding(comment):
     return severity.group(1).lower() if severity else None, category, "Addressed in commit" in body
 
 
-def github(raw, days, now=None):
+def github(raw, days, now=None, author=None):
     now = now or datetime.now(timezone.utc)
     since = now - timedelta(days=days)
     axis = weeks(since, now)
@@ -341,7 +341,8 @@ def github(raw, days, now=None):
     inside = lambda s: (d := t(s)) is not None and since <= d <= now  # noqa: E731
     who = lambda x: (x.get("user") or {}).get("login") or "ghost"  # noqa: E731
     bot = lambda x: (x.get("user") or {}).get("type") == "Bot"  # noqa: E731
-    prs = {p["number"]: p for p in raw["prs"]}
+    everyone = sorted({who(p) for p in raw["prs"]})
+    prs = {p["number"]: p for p in raw["prs"] if author in (None, who(p))}
     created = [p for p in prs.values() if inside(p["created_at"])]
     merged = [p for p in prs.values() if p.get("merged_at") and inside(p["merged_at"])]
     lead = lambda ps: stats(hours(t(p["created_at"]), t(p["merged_at"])) for p in ps)  # noqa: E731
@@ -350,6 +351,8 @@ def github(raw, days, now=None):
         if not inside(c["created_at"]) or c.get("in_reply_to_id"):
             continue  # a reply is a conversation, not another finding
         number = int(c["pull_request_url"].rsplit("/", 1)[1])
+        if author and number not in prs:
+            continue
         if bot(c):
             severity, category, fixed = finding(c)
             posted.append({"pr": number, "by": who(c), "severity": severity, "category": category, "addressed": fixed,
@@ -376,14 +379,24 @@ def github(raw, days, now=None):
     per_pr = Counter(f["pr"] for f in posted)
     pr_rows = [{"pr": p["number"], "title": p["title"], "url": p["html_url"], "author": who(p),
                 "state": "merged" if p.get("merged_at") else "draft" if p.get("draft") and p["state"] == "open" else p["state"],
-                "created": p["created_at"], "merged": p.get("merged_at"),
+                "created": p["created_at"], "merged": p.get("merged_at"), "updated": p["updated_at"],
                 "hours": round(hours(t(p["created_at"]), t(p["merged_at"])), 2) if p.get("merged_at") else None,
                 "findings": per_pr[p["number"]],
                 "serious": sum(f["pr"] == p["number"] and f["severity"] in ("critical", "major") for f in posted),
                 "addressed": sum(f["pr"] == p["number"] and f["addressed"] is True for f in posted),
                 "human": sum(h["pr"] == p["number"] for h in human)} for p in prs.values()]
+    people = []
+    for login in sorted({who(p) for p in prs.values()}):
+        mine = {n for n, p in prs.items() if who(p) == login}
+        got = [f for f in posted if f["pr"] in mine]
+        known = [f for f in got if f["addressed"] is not None]
+        people.append({"author": login, "created": sum(p["number"] in mine for p in created),
+                       "merged": sum(p["number"] in mine for p in merged),
+                       "median": (lead([p for p in merged if p["number"] in mine]) or {}).get("median"),
+                       "findings": len(got), "serious": sum(f["severity"] in ("critical", "major") for f in got),
+                       "fixed_rate": ratio(sum(f["addressed"] for f in known), len(known))})
     return {
-        "days": days, "truncated": raw["truncated"],
+        "days": days, "truncated": raw["truncated"], "author": author, "everyone": everyone, "people": people,
         "summary": {"created": len(created), "merged": len(merged), "open": sum(p["state"] == "open" for p in prs.values()),
                     "lead": lead(merged), "findings": len(posted), "per_pr": ratio(len(posted), len(per_pr)),
                     "reviewed_prs": len(per_pr), "marked": len(marked), "addressed": sum(f["addressed"] for f in marked),
@@ -399,7 +412,8 @@ def github(raw, days, now=None):
         "weekly": [{"week": w, "created": sum(week(t(p["created_at"])) == w for p in created),
                     "merged": sum(week(t(p["merged_at"])) == w for p in merged),
                     "lead": lead([p for p in merged if week(t(p["merged_at"])) == w]),
-                    "findings": sum(f["week"] == w for f in posted), "human": sum(h["week"] == w for h in human),
+                    "findings": sum(f["week"] == w for f in posted), "reviewed": len({f["pr"] for f in posted if f["week"] == w}),
+                    "addressed": sum(f["week"] == w and f["addressed"] is True for f in posted), "human": sum(h["week"] == w for h in human),
                     "ci_failed": sum(week(t(r["created_at"])) == w for r in bad) if w > ci_from or not ci_from else None}
                    for w in axis],
         "prs": sorted(pr_rows, key=lambda r: r["created"], reverse=True),

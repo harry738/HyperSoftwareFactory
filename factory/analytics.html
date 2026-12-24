@@ -5,88 +5,126 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Analytics · HyperSoftwareFactory</title>
 <style>
-  /* Tokens as in dashboard-pixel.html. No red, gradients or glow; colour always has a text label. */
+  /* Colours are dashboard-pixel.html's. No red, gradients or glow; colour always has a text label. */
   :root {
     color-scheme: dark;
-    --bg: #0b1220; --raised: #142238; --panel: #1c3048; --line: #31415b; --connector: #466080;
-    --mint: #54e0b1; --peri: #8eabff; --amber: #f5b14c; --text: #edf3fc; --text2: #b8c6d9; --muted: #91abc7;
+    --bg: #0b1220; --side: #0b1220; --page: #101b2e; --card: #142238; --hover: #1c3048; --line: #2a3a54; --grid: #24334c;
+    --mint: #54e0b1; --peri: #8eabff; --amber: #f5b14c; --lilac: #c7a6f0; --sky: #6cc3e0; --grey: #91abc7;
+    --text: #edf3fc; --text2: #b8c6d9; --muted: #91abc7;
     --px: "Press Start 2P", "Pixelify Sans", "Lucida Console", Consolas, monospace;
-    --mono: Consolas, "Lucida Console", ui-monospace, monospace;
   }
   * { box-sizing: border-box; min-width: 0; }
-  body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--text); font: 14px/1.5 Arial, Helvetica, sans-serif; }
-  button, select { font: inherit; color: inherit; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/20px Inter, "Segoe UI", system-ui, Arial, sans-serif; }
+  button, select, input { font: inherit; color: inherit; }
+  a { color: inherit; }
   :focus-visible { outline: 2px solid var(--mint); outline-offset: 2px; }
   [hidden] { display: none !important; }
-  h1, h2, h3 { margin: 0; font-weight: 400; font-family: var(--px); letter-spacing: .04em; line-height: 1.5; }
-  h1 { font-size: 14px; } h1 a { color: inherit; text-decoration: none; } h1 span { color: var(--mint); }
-  h2 { font-size: 15px; } h3 { font-size: 11px; color: var(--text2); }
-  header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; padding: 18px 32px; border-bottom: 1px solid var(--line); }
-  header h1 { margin-right: auto; }
-  select, .btn { height: 44px; padding: 0 14px; background: var(--raised); border: 1px solid var(--line); color: var(--text); cursor: pointer; }
-  select { font-family: var(--mono); font-size: 13px; max-width: 100%; }
-  .btn { font-family: var(--px); font-size: 10px; border-color: var(--peri); }
-  .btn:hover, select:hover { border-color: var(--text); }
-  .btn:disabled { color: var(--muted); border-color: var(--line); cursor: default; }
-  .shell { display: grid; grid-template-columns: 210px minmax(0, 1fr); }
-  nav { padding: 24px 12px; border-right: 1px solid var(--line); display: flex; flex-direction: column; gap: 4px; }
-  nav a { padding: 11px 12px; color: var(--text2); text-decoration: none; border-left: 2px solid transparent; }
-  nav a:hover { background: var(--raised); color: var(--text); }
-  nav a[aria-current] { background: var(--panel); color: var(--text); border-left-color: var(--mint); }
-  main { padding: 28px 32px 48px; display: grid; gap: 20px; align-content: start; }
-  .lead { margin: 6px 0 0; color: var(--muted); }
-  .part { margin-top: 12px; padding-top: 20px; border-top: 1px solid var(--line); }
-  .grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
-  .grid.wide { grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); }
-  .card { background: var(--raised); border: 1px solid var(--line); padding: 16px 18px; }
-  .card.alert { border-color: var(--amber); }
-  .how { margin: 4px 0 14px; color: var(--muted); font-size: 12px; }
-  .tile b { display: block; margin-top: 8px; font: 400 26px/1.2 var(--mono); }
-  .tile p { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
-  .none { color: var(--muted); }
-  .plot { display: flex; gap: 10px; height: 168px; align-items: stretch; overflow-x: auto; }
-  .slot { flex: 1 0 44px; display: grid; grid-template-rows: 1fr auto; gap: 6px; text-align: center; font: 11px var(--mono); color: var(--muted); }
-  .cols { display: flex; gap: 3px; align-items: flex-end; justify-content: center; border-bottom: 1px solid var(--connector); }
-  .cols span { flex: 0 1 34px; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; color: var(--text2); }
-  .cols i, .bar i { display: block; background: var(--c); }
-  .plot.daily .slot { flex-basis: 8px; } .plot.daily { gap: 2px; }
-  .key { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 10px 0 0; padding: 0; list-style: none; font-size: 12px; color: var(--text2); }
-  .key i { display: inline-block; width: 10px; height: 10px; margin-right: 6px; background: var(--c); }
-  .c0 { --c: var(--peri); } .c1 { --c: var(--mint); } .c2 { --c: var(--amber); } .c3 { --c: var(--muted); }
-  .hb { display: grid; gap: 9px; }
-  .hb > div { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; font-size: 13px; }
-  .hb em { font: 12px var(--mono); color: var(--text2); }
-  .hb span { overflow-wrap: anywhere; }
-  .bar { grid-column: 1 / -1; height: 8px; background: var(--bg); border: 1px solid var(--line); }
-  .bar i { height: 100%; }
-  .scroll { overflow-x: auto; }
+  h1, h2, h3, p, ol, ul { margin: 0; padding: 0; list-style: none; }
+
+  .app { display: grid; grid-template-columns: 264px minmax(0, 1fr); height: 100vh; }
+  .side { display: flex; flex-direction: column; gap: 2px; padding: 14px 8px; overflow-y: auto; }
+  .logo { display: flex; align-items: center; gap: 10px; padding: 4px 8px 14px; font: 11px/1.5 var(--px); text-decoration: none; }
+  .logo b { color: var(--mint); font-weight: 400; }
+  .side select { margin: 0 0 12px; }
+  .side > a:not(.logo) { display: flex; align-items: center; gap: 10px; height: 34px; padding: 0 10px; border-radius: 10px; text-decoration: none; }
+  .side > a:not(.logo):hover { background: var(--card); }
+  .side > a[aria-current] { background: var(--hover); }
+  .side hr { width: 100%; border: 0; border-top: 1px solid var(--line); margin: 10px 0; }
+  .side em { margin-left: auto; font-style: normal; color: var(--amber); }
+  svg.ic { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; flex: none; }
+
+  .pane { display: grid; grid-template-rows: 48px minmax(0, 1fr); margin: 8px 6px 8px 0; background: var(--page); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
+  .top { display: flex; align-items: stretch; gap: 12px; padding: 0 16px; border-bottom: 1px solid var(--line); }
+  .tabs { display: flex; gap: 16px; overflow-x: auto; margin-right: auto; }
+  .tabs a { flex: none; display: flex; align-items: center; gap: 8px; padding: 0 8px; color: var(--muted); text-decoration: none; white-space: nowrap; border-bottom: 2px solid transparent; }
+  .tabs a:hover { color: var(--text); }
+  .tabs a[aria-current] { color: var(--text); border-bottom-color: var(--mint); }
+  .btn, select, .search { height: 34px; padding: 0 12px; background: var(--card); border: 1px solid var(--line); border-radius: 10px; }
+  .btn, select { cursor: pointer; }
+  .btn:hover, select:hover { border-color: var(--peri); }
+  .btn:disabled { color: var(--muted); cursor: default; border-color: var(--line); }
+  .btn.main { align-self: center; background: var(--mint); border-color: var(--mint); color: #062119; font-weight: 600; white-space: nowrap; }
+  .body { display: grid; grid-template-columns: 250px minmax(0, 1fr); min-height: 0; }
+  .body.solo { grid-template-columns: minmax(0, 1fr); }
+  .sub { padding: 16px; border-right: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; overflow-y: auto; }
+  .sub a { flex: none; padding: 8px; border-radius: 6px; color: var(--muted); text-decoration: none; white-space: nowrap; }
+  .sub a:hover { color: var(--text); }
+  .sub a[aria-current] { background: var(--hover); color: var(--text); }
+  main { padding: 16px; overflow-y: auto; }
+  h2 { font-size: 16px; line-height: 24px; font-weight: 600; }
+  .lead { color: var(--muted); }
+  .bar { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin: 14px 0; }
+  .bar > div { display: flex; flex-wrap: wrap; gap: 8px; }
+
+  /* 24 columns: the source's rows are 6/10/8, 8/10/6, 8/8/8, 12/12 and 9/15. */
+  .grid { display: grid; grid-template-columns: repeat(24, minmax(0, 1fr)); gap: 15px; }
+  .card { grid-column: span var(--w); display: flex; flex-direction: column; background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 16px; min-height: 124px; }
+  .card.warn { border-color: var(--amber); }
+  .stack { grid-column: span var(--w); display: grid; gap: 15px; }
+  .card header { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+  h3 { font-size: 14px; font-weight: 600; }
+  .def { position: relative; flex: none; }
+  .def summary { list-style: none; cursor: pointer; width: 20px; height: 20px; display: grid; place-items: center; border-radius: 50%; color: var(--muted); }
+  .def summary::-webkit-details-marker { display: none; }
+  .def summary:hover { color: var(--text); background: var(--hover); }
+  .def p { position: absolute; right: 0; top: 26px; z-index: 5; width: min(290px, 70vw); padding: 12px; background: var(--bg); border: 1px solid var(--peri); border-radius: 10px; color: var(--text2); font-size: 13px; }
+  .fill { flex: 1; display: flex; flex-direction: column; justify-content: center; }
+  .nums { display: flex; flex-wrap: wrap; justify-content: space-evenly; gap: 14px 20px; text-align: center; }
+  .nums span { display: block; font-size: 12px; color: var(--muted); }
+  .nums b { font-size: 20px; line-height: 30px; font-weight: 600; }
+  .none { text-align: center; color: var(--muted); }
+  .chart { height: 240px; } .chart.tall { height: 340px; }
+  .chart svg { display: block; width: 100%; height: 100%; overflow: visible; }
+  .chart text, .radar text { font-size: 12px; fill: var(--muted); } .chart text.v { fill: var(--text2); }
+  .key { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 16px; margin-top: 10px; font-size: 12px; color: var(--text2); }
+  .key i, .leg i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 8px; }
+  .donut { display: block; width: 210px; max-width: 100%; margin: 0 auto 18px; }
+  .leg { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); gap: 6px 16px; font-size: 12px; }
+  .leg li { display: flex; align-items: baseline; } .leg span { color: var(--text2); overflow-wrap: anywhere; } .leg b { margin-left: auto; padding-left: 8px; font-weight: 400; white-space: nowrap; }
+  .radar { display: block; width: 230px; max-width: 100%; margin: 0 auto 8px; overflow: visible; }
+  .ranks { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: 10px 16px; margin-top: 12px; font-size: 12px; }
+  .ranks span { color: var(--muted); margin-right: 10px; } .ranks b { font-weight: 400; color: var(--text); }
+  .scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th, td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
-  td { font-family: var(--mono); font-size: 12px; white-space: nowrap; } td.wrap { min-width: 220px; white-space: normal; font: 13px/1.4 Arial, Helvetica, sans-serif; overflow-wrap: anywhere; }
-  th { color: var(--muted); font-weight: 400; white-space: nowrap; } td.n, th.n { text-align: right; }
-  th button { background: none; border: 0; padding: 4px 0; cursor: pointer; color: inherit; } th button:hover { color: var(--text); }
-  td a { color: var(--peri); }
-  .pager { display: flex; align-items: center; gap: 12px; margin-top: 12px; font: 12px var(--mono); color: var(--muted); }
-  .banner { padding: 12px 16px; border: 1px solid var(--peri); background: var(--raised); overflow-wrap: anywhere; }
-  .banner.demo { border-color: var(--mint); }
-  @media (max-width: 760px) {
-    header { padding: 14px 16px; } header h1 { flex-basis: 100%; }
-    .shell { grid-template-columns: minmax(0, 1fr); }
-    nav { flex-direction: row; overflow-x: auto; padding: 8px 12px; border-right: 0; border-bottom: 1px solid var(--line); }
-    nav a { white-space: nowrap; border-left: 0; } main { padding: 20px 16px 40px; }
+  th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  tbody tr:last-child td { border-bottom: 0; }
+  thead { background: var(--hover); } th { font-size: 12px; font-weight: 400; color: var(--text2); }
+  th button { background: none; border: 0; padding: 0; cursor: pointer; } th.n, td.n { text-align: right; }
+  td.wrap { white-space: normal; min-width: 260px; overflow-wrap: anywhere; } td.path { min-width: 0; } td a { color: var(--peri); }
+  .pager { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 12px; font-size: 13px; color: var(--muted); }
+  .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); gap: 15px; align-items: start; }
+  .lane { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px; display: grid; gap: 10px; }
+  .lane > p { color: var(--muted); font-size: 12px; } .lane h3 em { float: right; font-style: normal; color: var(--muted); }
+  .lane li { padding: 10px 12px; background: var(--page); border: 1px solid var(--line); border-radius: 8px; overflow-wrap: anywhere; } .lane ul { display: grid; gap: 8px; }
+  .lane small { display: block; color: var(--muted); }
+  .skel { flex: 1; min-height: 44px; border-radius: 8px; background: var(--hover); }
+  .note { grid-column: 1 / -1; padding: 12px 16px; border: 1px solid var(--peri); border-radius: 10px; background: var(--card); overflow-wrap: anywhere; }
+  .note.demo { border-color: var(--mint); margin-bottom: 14px; }
+  @media (max-width: 1250px) {
+    .body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); } .body.solo { grid-template-rows: minmax(0, 1fr); }
+    .sub { flex-direction: row; padding: 8px 16px; border-right: 0; border-bottom: 1px solid var(--line); overflow-x: auto; }
+  }
+  @media (max-width: 900px) {
+    .app { display: block; height: auto; } .pane { display: block; margin: 0; border-radius: 0; border-width: 1px 0 0; overflow: visible; }
+    .side { flex-direction: row; align-items: center; overflow-x: auto; } .side .logo span, .side hr { display: none; }
+    .side .logo { padding: 0 4px; } .side select { margin: 0; flex: 0 0 150px; } .side > a:not(.logo) { flex: none; }
+    .top { flex-wrap: wrap; } .tabs { height: 48px; flex: 1 1 100%; } .btn.main { margin-bottom: 10px; } .body { display: block; } main { overflow: visible; }
+    .grid { grid-template-columns: minmax(0, 1fr); } .card, .stack { grid-column: 1 / -1; }
   }
 </style>
 </head>
 <body>
-<header>
-  <h1><a href="./"><span>HYPER</span> SOFTWARE FACTORY</a></h1>
-  <select id="project" aria-label="Project"></select>
-  <select id="days" aria-label="Window"><option value="7">Last 7 days</option><option value="30" selected>Last 30 days</option><option value="90">Last 90 days</option></select>
-  <button type="button" class="btn" id="refresh">REFRESH</button>
-</header>
-<div class="shell">
-  <nav id="nav" aria-label="Analytics views"></nav>
-  <main id="main" aria-live="off"></main>
+<div class="app">
+  <nav class="side" id="side" aria-label="Areas">
+    <a class="logo" id="home" href="./" aria-label="Hyper Software Factory: the board">
+      <svg width="28" height="28" viewBox="0 0 16 16" shape-rendering="crispEdges" aria-hidden="true"><g fill="#54e0b1"><path d="M3 3h10v1H3zM3 12h10v1H3zM3 3h1v10H3zM12 3h1v10h-1zM5 1h1v1H5zM8 1h1v1H8zM11 1h1v1h-1zM5 14h1v1H5zM8 14h1v1H8zM11 14h1v1h-1zM1 5h1v1H1zM1 8h1v1H1zM1 11h1v1H1zM14 5h1v1h-1zM14 8h1v1h-1zM14 11h1v1h-1zM5 8h1v1H5zM6 9h1v1H6zM7 8h1v1H7zM8 7h1v1H8zM9 6h1v1H9zM10 5h1v1h-1z"/></g></svg>
+      <span><b>HYPER</b> SOFTWARE FACTORY</span></a>
+    <select id="project" aria-label="Project"></select>
+  </nav>
+  <div class="pane">
+    <div class="top"><nav class="tabs" id="tabs" aria-label="Sections"></nav><button type="button" class="btn main" id="export">Export data</button></div>
+    <div class="body" id="body"><nav class="sub" id="sub" aria-label="Views"></nav><main id="main"></main></div>
+  </div>
 </div>
 <script>
 // Read-only. scripts/factory-dashboard.py serves <slug>/analytics.json from the project's job files and
@@ -95,94 +133,160 @@ const $ = (id) => document.getElementById(id)
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
 let projects = []
 let current = null
-let view = 'summary'
-let data = null // the factory's numbers; null while they load
-let hub = null // GitHub's
+let view = 'jobs-summary'
+let jobs = null // the factory's numbers; null while they load
+let prs = null // GitHub's
 let gen = 0
-const sorts = {} // table id -> {key, down, page}
-const tables = {} // table id -> {cols, rows}: what the last render put on the page
+let days = '30'
+let author = ''
+let query = ''
+const sorts = {} // table id -> {key, down, page, size}
+let tables = {} // table id -> {cols, rows}: what the last render put on the page
+let charts = [] // what to draw once the page has a width
 
 // ---- Numbers -------------------------------------------------------------
-const NONE = '<span class="none">No data</span>'
 const has = (v) => v !== null && v !== undefined
-const int = (v) => has(v) ? Number(v).toLocaleString('en-GB') : null
+const int = (v) => has(v) ? Number(v).toLocaleString('en-GB', { maximumFractionDigits: 2 }) : null
 const pct = (v) => has(v) ? `${(v * 100).toFixed(1)}%` : null
 const usd = (v) => has(v) ? `$${Number(v).toFixed(2)}` : null
-const dur = (h) => !has(h) ? null : h < 1 ? `${Math.round(h * 60)}m` : h < 48 ? `${h.toFixed(1)}h` : `${(h / 24).toFixed(1)}d`
+const dur = (h) => !has(h) ? null : h === 0 ? '0' : h < 1 ? `${Math.round(h * 60)} min` : h < 48 ? `${h.toFixed(2)} hours` : `${(h / 24).toFixed(2)} days`
 const stamp = (s) => has(s) ? String(s).slice(0, 16).replace('T', ' ') : null // UTC, as the logs write it
-const day = (s) => String(s).slice(5, 10)
-const total = (o) => Object.values(o).reduce((a, b) => a + b, 0)
+const sum = (o) => Object.values(o).reduce((a, b) => a + b, 0)
+const md = (s) => String(s).slice(5, 10).replace('-', '/')
+const C = ['var(--peri)', 'var(--mint)', 'var(--amber)', 'var(--lilac)', 'var(--sky)', 'var(--grey)']
+const HUES = { critical: C[3], major: C[1], minor: C[2], trivial: C[5], PASS: C[1], FAIL: C[2], MISSING: C[5] }
 
-// ---- Parts ---------------------------------------------------------------
-const tile = (label, value, sub = '', alert = false) => `<section class="card tile ${alert ? 'alert' : ''}"><h3>${esc(label)}</h3>
-  <b>${has(value) ? esc(value) : NONE}</b>${sub ? `<p>${esc(sub)}</p>` : ''}</section>`
-const card = (title, how, body) => `<section class="card"><h3>${esc(title)}</h3><p class="how">${esc(how)}</p>${body}</section>`
-const grid = (parts, cls = '') => `<div class="grid ${cls}">${parts.join('')}</div>`
-const part = (title, how) => `<div class="part"><h2>${esc(title)}</h2><p class="lead">${esc(how)}</p></div>`
+// ---- Cards ---------------------------------------------------------------
+const NONE = (what = 'No data') => `<div class="fill none">${what}</div>`
+const card = (w, title, def, body, cls = '') => `<section class="card ${cls}" style="--w:${w}"><header><h3>${esc(title)}</h3>
+  <details class="def"><summary aria-label="About ${esc(title)}"><svg class="ic" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 7.3v3.4M8 5v.6"/></svg></summary><p>${esc(def)}</p></details></header>${body}</section>`
+// [label, text] pairs; a missing number says so and is never shown as 0
+const nums = (...list) => `<div class="fill"><div class="nums">${list.map(([k, v]) => `<div>${k ? `<span>${esc(k)}</span>` : ''}<b>${has(v) ? esc(v) : 'No data'}</b></div>`).join('')}</div></div>`
+const stack = (w, ...cards) => `<div class="stack" style="--w:${w}">${cards.join('')}</div>`
+const four = (s) => s ? nums(['Average', dur(s.avg)], ['Median', dur(s.median)], ['P75', dur(s.p75)], ['P90', dur(s.p90)]) : NONE()
+const key = (series) => `<ul class="key">${series.map((s, i) => `<li><i style="background:${s.c || C[i]}"></i>${esc(s.label)}</li>`).join('')}</ul>`
 
-// Columns per week. A null value is a gap marked "?", since it was not measured; zero is a zero.
-function weekly(rows, series, show = int) {
-  const max = Math.max(...rows.flatMap((r) => series.map((s) => s.of(r) ?? 0)), 0)
-  if (!max) return NONE
-  const slot = (r) => `<div class="slot"><div class="cols">${series.map((s, i) => {
-    const v = s.of(r)
-    return `<span title="${esc(`${s.label}, week of ${r.week}: ${has(v) ? show(v) : 'not known'}`)}">${has(v) ? esc(show(v)) : '?'}<i class="c${s.c ?? i}" style="height:${(v ?? 0) / max * 100 * .85}%"></i></span>`
-  }).join('')}</div>${day(r.week)}</div>`
-  return `<div class="plot" tabindex="0" role="group" aria-label="${esc(series.map((s) => s.label).join(' and '))} by week">${rows.map(slot).join('')}</div>${key(series)}`
+function donut(counts, hues = {}) {
+  const list = Object.entries(counts).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1])
+  if (!list.length) return NONE()
+  const all = sum(Object.fromEntries(list))
+  const hue = ([k], i) => hues[k] || C[i % C.length]
+  let at = 0
+  const at2 = (f, r) => `${(100 + r * Math.sin(f * 2 * Math.PI)).toFixed(2)} ${(100 - r * Math.cos(f * 2 * Math.PI)).toFixed(2)}`
+  const arcs = list.map((row, i) => {
+    const [from, to] = [at, at += row[1] / all]
+    if (list.length === 1) return `<circle cx="100" cy="100" r="76" fill="none" stroke="${hue(row, i)}" stroke-width="28"/>` // an arc cannot close on itself
+    const big = to - from > .5 ? 1 : 0
+    return `<path d="M${at2(from, 90)}A90 90 0 ${big} 1 ${at2(to, 90)}L${at2(to, 62)}A62 62 0 ${big} 0 ${at2(from, 62)}Z" fill="${hue(row, i)}" stroke="var(--card)" stroke-width="1.5"><title>${esc(row[0])}: ${int(row[1])}</title></path>`
+  }).join('')
+  return `<div class="fill"><svg class="donut" viewBox="0 0 200 200" aria-hidden="true">${arcs}</svg><ul class="leg">${list.map((row, i) =>
+    `<li><i style="background:${hue(row, i)}"></i><span>${esc(row[0])}</span><b>${int(row[1])} (${(row[1] / all * 100).toFixed(2)}%)</b></li>`).join('')}</ul></div>`
 }
-const key = (series) => `<ul class="key">${series.map((s, i) => `<li><i class="c${s.c ?? i}"></i>${esc(s.label)}</li>`).join('')}</ul>`
 
-function daily(rows) {
-  const max = Math.max(...rows.map((r) => r.runs), 0)
-  if (!max) return NONE
-  const every = Math.ceil(rows.length / 6)
-  return `<div class="plot daily" tabindex="0" role="group" aria-label="Stage runs by day">${rows.map((r, i) => `<div class="slot" title="${r.day}: ${r.runs} runs, ${r.held} held by quota">
-    <div class="cols"><span><i class="c2" style="height:${r.held / max * 100}%"></i><i class="c0" style="height:${(r.runs - r.held) / max * 100}%"></i></span></div>
-    ${i % every ? '&nbsp;' : day(r.day)}</div>`).join('')}</div>${key([{ label: 'Ran' }, { label: 'Held by quota', c: 2 }])}`
+// rows: {name, posted, done}; done is null when nobody reports it. The numbered list carries the values.
+function radar(rows, doneLabel) {
+  rows = rows.filter((r) => r.posted).slice(0, 8)
+  if (!rows.length) return NONE()
+  const max = Math.max(...rows.map((r) => r.posted))
+  const n = rows.length
+  const pt = (i, f) => `${(110 + 90 * f * Math.sin(i / n * 2 * Math.PI)).toFixed(1)},${(110 - 90 * f * Math.cos(i / n * 2 * Math.PI)).toFixed(1)}`
+  const ring = (f) => rows.map((_, i) => pt(i, f)).join(' ')
+  const shape = (of, c) => `<polygon points="${rows.map((r, i) => pt(i, of(r) / max)).join(' ')}" fill="${c}" fill-opacity=".28" stroke="${c}" stroke-width="1.5"/>`
+  const web = n < 3 ? '' : `<svg class="radar" viewBox="0 0 220 220" aria-hidden="true"><g fill="none" stroke="var(--line)">${[.25, .5, .75, 1].map((f) => `<polygon points="${ring(f)}"/>`).join('')}
+    ${rows.map((_, i) => `<path d="M110,110L${pt(i, 1)}"/>`).join('')}</g>${shape((r) => r.posted, C[0])}${shape((r) => r.done ?? 0, C[1])}
+    ${rows.map((_, i) => { const [x, y] = pt(i, 1.13).split(','); return `<text x="${x}" y="${+y + 4}" text-anchor="middle">${i + 1}</text>` }).join('')}</svg>${key([{ label: 'Posted' }, { label: doneLabel }])}`
+  return `<div class="fill">${web}<ol class="ranks">${rows.map((r, i) => `<li>${i + 1}. ${esc(r.name)}<br><span>Posted <b>${int(r.posted)}</b></span><span>${doneLabel} <b>${has(r.done) ? int(r.done) : 'not reported'}</b></span></li>`).join('')}</ol></div>`
 }
 
-// Rows of [label, value, text shown], longest first.
-function bars(rows, cls = 'c0') {
-  const list = rows.filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1])
-  if (!list.length) return NONE
-  return `<div class="hb">${list.map(([k, v, said]) => `<div><span>${esc(k)}</span><em>${esc(said ?? int(v))}</em>
-    <div class="bar ${cls}"><i style="width:${v / list[0][1] * 100}%"></i></div></div>`).join('')}</div>`
+// Drawn after the page has a width. rows: x positions; series: {label, of(row), c}. A null is a gap, not a zero.
+function plot(kind, rows, series, { x = (r) => md(r.week), show = int, tall = false } = {}) {
+  if (!rows.some((r) => series.some((s) => (s.of(r) ?? 0) > 0))) return NONE()
+  charts.push({ kind, rows, series, x, show })
+  return `<div class="chart ${tall ? 'tall' : ''}" data-chart="${charts.length - 1}" role="img" aria-label="${esc(rows.map((r) => `${x(r)}: ${series.map((s) => `${s.label} ${show(s.of(r)) ?? 'not known'}`).join(', ')}`).join('; '))}"></div>${series.length > 1 || kind === 'area' ? key(series) : ''}`
 }
-const count = (o, cls) => bars(Object.entries(o).map(([k, v]) => [k, v, `${int(v)} · ${pct(v / total(o))}`]), cls)
-const fixed = (o) => bars(Object.entries(o).map(([k, g]) => [k, g.posted,
-  `${int(g.posted)} posted · ${g.marked ? `${pct(g.addressed / g.marked)} fixed` : 'fix not reported'}`]))
+const area = (rows, series, o) => plot('area', rows, series, o)
+const bars = (rows, series, o) => plot('bars', rows, series, o)
 
-const COL = {
-  text: (key, label) => ({ key, label }), wrap: (key, label) => ({ key, label, cls: 'wrap' }),
-  num: (key, label, show = int) => ({ key, label, cls: 'n', show }),
+function nice(max) {
+  const step = 10 ** Math.floor(Math.log10(max / 4))
+  return [1, 2, 2.5, 5, 10].map((m) => m * step).find((s) => s * 4 >= max)
 }
-function table(id, cols, rows) {
-  tables[id] = { cols, rows }
+function draw() {
+  for (const el of document.querySelectorAll('[data-chart]')) {
+    const { kind, rows, series, x, show } = charts[el.dataset.chart]
+    const [W, H] = [el.clientWidth, el.clientHeight]
+    const values = rows.flatMap((r) => series.map((s) => s.of(r) ?? 0))
+    const step = Math.max(nice(Math.max(...values)), values.every(Number.isInteger) ? 1 : 0) // no half jobs on the axis
+    const ticks = [0, 1, 2, 3, 4].map((i) => i * step)
+    const left = Math.max(...ticks.map((t) => show(t).length)) * 6.6 + 12
+    const long = kind === 'bars' && rows.some((r) => x(r).length * 6.6 > (W - left) / rows.length - 6)
+    const foot = long ? 92 : 24
+    const y = (v) => 16 + (H - 16 - foot) * (1 - v / ticks[4])
+    const band = (W - left - 12) / (kind === 'area' ? Math.max(rows.length - 1, 1) : rows.length)
+    const cx = (i) => left + 4 + band * (kind === 'area' ? i : i + .5)
+    const every = Math.ceil(rows.length / Math.max(2, Math.floor((W - left) / 58)))
+    let out = ticks.map((t) => `<path d="M${left} ${y(t)}H${W}" stroke="var(--grid)"/><text x="${left - 8}" y="${y(t) + 4}" text-anchor="end">${esc(show(t))}</text>`).join('')
+    out += rows.map((r, i) => long ? `<text transform="translate(${cx(i) + 4} ${H - foot + 16}) rotate(-38)" text-anchor="end">${esc(x(r).length > 18 ? `${x(r).slice(0, 17)}…` : x(r))}</text>`
+      : i % every ? '' : `<text x="${cx(i)}" y="${H - 4}" text-anchor="${kind === 'area' && i === rows.length - 1 && i ? 'end' : kind === 'area' && !i ? 'start' : 'middle'}">${esc(x(r))}</text>`).join('')
+    series.forEach((s, k) => {
+      const c = s.c || C[k]
+      const tip = (r) => `<title>${esc(x(r))} · ${esc(s.label)}: ${esc(show(s.of(r)))}</title>`
+      if (kind === 'bars') {
+        const w = Math.min(56, band * .8 / series.length)
+        rows.forEach((r, i) => {
+          const v = s.of(r)
+          if (!has(v)) return
+          const X = cx(i) + (k - series.length / 2) * (w + 2)
+          out += `<rect x="${X}" y="${y(v)}" width="${w}" height="${y(0) - y(v)}" fill="${c}" fill-opacity=".35" stroke="${c}">${tip(r)}</rect>${w > 15 ? `<text class="v" x="${X + w / 2}" y="${y(v) - 5}" text-anchor="middle">${esc(show(v))}</text>` : ''}`
+        })
+        return
+      }
+      let run = []
+      const flush = () => {
+        if (run.length > 1) out += `<path d="M${run.map(([i, v]) => `${cx(i)} ${y(v)}`).join('L')}L${cx(run.at(-1)[0])} ${y(0)}L${cx(run[0][0])} ${y(0)}Z" fill="${c}" fill-opacity=".12"/><path d="M${run.map(([i, v]) => `${cx(i)} ${y(v)}`).join('L')}" fill="none" stroke="${c}" stroke-width="2"/>`
+        run = []
+      }
+      rows.forEach((r, i) => { const v = s.of(r); if (has(v)) run.push([i, v]); else flush() })
+      flush()
+      out += rows.map((r, i) => has(s.of(r)) ? `<circle cx="${cx(i)}" cy="${y(s.of(r))}" r="3.5" fill="${c}">${tip(r)}</circle>` : '').join('')
+    })
+    el.innerHTML = `<svg viewBox="0 0 ${W} ${H}">${out}</svg>`
+  }
+}
+
+// ---- Tables --------------------------------------------------------------
+const col = (key, label, o = {}) => ({ key, label, ...o })
+const num = (key, label, show = int) => ({ key, label, show, cls: 'n' })
+function table(id, cols, rows, search = false) {
+  tables[id] = { cols, rows, search }
   return `<div id="t-${id}">${tableHtml(id)}</div>`
 }
 function tableHtml(id) {
-  const { cols, rows } = tables[id]
-  if (!rows.length) return NONE
-  const s = sorts[id] ??= { key: null, down: true, page: 0 }
+  const { cols, search } = tables[id]
+  const q = search ? query.trim().toLowerCase() : ''
+  const rows = tables[id].rows.filter((r) => !q || cols.some((c) => String(r[c.key] ?? '').toLowerCase().includes(q)))
+  if (!rows.length) return NONE(q ? 'Nothing matches the search' : undefined)
+  const s = sorts[id] ??= { key: null, down: true, page: 0, size: 10 }
   const sorted = s.key ? [...rows].sort((a, b) => {
     const [x, y] = [a[s.key], b[s.key]]
     if (!has(x) || !has(y)) return has(x) ? -1 : has(y) ? 1 : 0 // unknown values go last either way
     return (typeof x === 'number' ? x - y : String(x).localeCompare(String(y))) * (s.down ? -1 : 1)
   }) : rows
-  const last = Math.ceil(rows.length / 10) - 1
+  const last = Math.ceil(rows.length / s.size) - 1
   s.page = Math.min(s.page, last)
   const cell = (r, c) => {
     const v = c.show ? c.show(r[c.key]) : r[c.key]
-    const text = has(v) && v !== '' ? esc(v) : '<span class="none">–</span>'
+    const text = has(v) && v !== '' ? esc(v) : 'No data'
     return `<td class="${c.cls || ''}">${c.link && /^https:\/\//.test(r[c.link] || '') ? `<a href="${esc(r[c.link])}" target="_blank" rel="noopener">${text}</a>` : text}</td>`
   }
   return `<div class="scroll" tabindex="0" role="region" aria-label="Table"><table><thead><tr>${cols.map((c) => `<th class="${c.cls || ''}" aria-sort="${s.key === c.key ? s.down ? 'descending' : 'ascending' : 'none'}">
-      <button type="button" data-sort="${id}" data-key="${c.key}">${esc(c.label)}${s.key === c.key ? s.down ? ' ▼' : ' ▲' : ''}</button></th>`).join('')}</tr></thead>
-    <tbody>${sorted.slice(s.page * 10, s.page * 10 + 10).map((r) => `<tr>${cols.map((c) => cell(r, c)).join('')}</tr>`).join('')}</tbody></table></div>
-    <div class="pager">${last ? `<button type="button" class="btn" data-page="${id}" data-by="-1" ${s.page ? '' : 'disabled'}>PREV</button>
-      <span>${s.page + 1} of ${last + 1} · ${int(rows.length)} rows</span>
-      <button type="button" class="btn" data-page="${id}" data-by="1" ${s.page < last ? '' : 'disabled'}>NEXT</button>` : ''}
-      <button type="button" class="btn" data-csv="${id}">CSV</button></div>`
+      <button type="button" data-sort="${id}" data-key="${c.key}">${esc(c.label)}${s.key === c.key ? s.down ? ' ↓' : ' ↑' : ''}</button></th>`).join('')}</tr></thead>
+    <tbody>${sorted.slice(s.page * s.size, (s.page + 1) * s.size).map((r) => `<tr>${cols.map((c) => cell(r, c)).join('')}</tr>`).join('')}</tbody></table></div>
+    <div class="pager"><select data-size="${id}" aria-label="Rows per page">${[10, 25, 50].map((n) => `<option ${n === s.size ? 'selected' : ''}>${n}</option>`).join('')}</select> per page
+      <button type="button" class="btn" data-page="${id}" data-by="-1" ${s.page ? '' : 'disabled'}>Previous</button>
+      <span>${s.page + 1} of ${last + 1}</span>
+      <button type="button" class="btn" data-page="${id}" data-by="1" ${s.page < last ? '' : 'disabled'}>Next</button>
+      <span>${int(rows.length)} rows</span></div>`
 }
 
 // Titles come from GitHub: a cell a spreadsheet would run as a formula is written as text.
@@ -191,190 +295,256 @@ const csvCell = (v) => {
   if (typeof v !== 'number' && /^[=+\-@\t\r]/.test(s)) s = `'${s}`
   return `"${s.replace(/"/g, '""')}"`
 }
-function csv(id) {
-  const { cols, rows } = tables[id]
-  const text = [cols.map((c) => csvCell(c.label)), ...rows.map((r) => cols.map((c) => csvCell(r[c.key])))].map((r) => r.join(',')).join('\r\n')
-  const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(new Blob([text], { type: 'text/csv' })), download: `${current.slug}-${id}-${$('days').value}d.csv` })
+function exportCsv(name, rows) {
+  const cols = Object.keys(rows[0])
+  const text = [cols, ...rows.map((r) => cols.map((c) => r[c]))].map((r) => r.map(csvCell).join(',')).join('\r\n')
+  const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(new Blob([text], { type: 'text/csv' })), download: `${current.slug}-${name}-${days}d.csv` })
   a.click()
   setTimeout(() => URL.revokeObjectURL(a.href), 1000)
 }
 
-const timeRow = (name, s) => ({ name, n: s?.n ?? 0, avg: s?.avg ?? null, median: s?.median ?? null, p75: s?.p75 ?? null, p90: s?.p90 ?? null })
-const TIME = [COL.text('name', 'Time'), COL.num('n', 'Samples'), COL.num('avg', 'Average', dur), COL.num('median', 'Median', dur), COL.num('p75', 'P75', dur), COL.num('p90', 'P90', dur)]
-const USAGE = (what) => [COL.text('name', what), COL.num('runs', 'Runs'), COL.num('failed', 'Failed'), COL.num('held', 'Quota held'), COL.num('minutes', 'Minutes'), COL.num('cost_usd', 'API-equivalent', usd), COL.text('last', 'Last run')]
-const leadChart = (rows) => weekly(rows, [{ label: 'Median', of: (r) => r.lead ? r.lead.median : null }, { label: 'P90', of: (r) => r.lead ? r.lead.p90 : null }], dur)
+// ---- Views: id -> [area, section, name, how, source, body] ----------------
+const pick = (o) => Object.entries(o).map(([k, g]) => ({ name: k, posted: g.posted, done: g.marked ? g.addressed : null, known: g.marked }))
+const reviewers = (d) => Object.entries(d.reviewers).map(([k, q]) => ({ name: k, posted: q.findings, done: q.addressed, known: q.findings }))
+const rateNums = (rows) => rows.length ? nums(...rows.map((r) => [r.name, r.known ? pct(r.done / r.known) : r.posted ? 'Not reported' : null])) : NONE()
+const PAIR = (label) => [{ label: 'Posted', of: (r) => r.posted }, { label, of: (r) => r.done }]
+const LEAD = [{ label: 'Average', of: (r) => r.lead ? r.lead.avg : null }, { label: 'Median', of: (r) => r.lead ? r.lead.median : null }, { label: 'P75', of: (r) => r.lead ? r.lead.p75 : null }, { label: 'P90', of: (r) => r.lead ? r.lead.p90 : null }]
+const one = (label, of, c) => [{ label, of, c }]
+const most = (o) => Object.entries(o).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([name, v]) => ({ name, v }))
+const byName = { x: (r) => r.name }
+const FIXED = 'Fixed counts only comments the bot itself marked as addressed. Codex does not report fixes, so its comments are left out of the rate.'
+const ADDRESSED = 'Numbered findings in factory reviews that asked for changes. A finding is addressed when the same reviewer passes a later round of the job.'
 
-// The GitHub half of a view: loading, refused, or its numbers.
-function fromGitHub(title, how, body, lists = ['pull requests', 'review comments']) {
-  const said = !hub ? '<p class="none">Reading GitHub. The first read of a busy repo can take a minute.</p>'
-    : hub.error ? `<div class="banner">${esc(hub.error)}</div>` : body(hub)
-  const short = (hub?.truncated ?? []).filter((x) => lists.includes(x)) // only the lists this part shows
-  const cut = short.length ? ` Only the newest 1,000 ${short.join(' and ')} were read, so older weeks are low, or "?" for CI.` : ''
-  return part(title, how + cut) + said
-}
-
-const ALL = ['pull requests', 'review comments', 'CI runs']
-
-// ---- Views ---------------------------------------------------------------
 const VIEWS = {
-  summary: ['Summary', 'What the factory delivered, what it cost and what reviewers found.', (d) => {
-    const s = d.summary
-    return grid([
-      tile('JOBS MERGED', int(s.merged), `${int(s.started)} started, ${int(s.rejected)} rejected`),
-      tile('ISSUE TO MERGE', dur(s.lead?.median), s.lead ? `median; P90 ${dur(s.lead.p90)}` : 'median'),
-      tile('NEEDED YOU', int(s.stopped), `of ${int(s.active)} active jobs`, s.stopped > 0),
-      tile('GATE PASS RATE', pct(d.checks.gate_pass_rate), `${int(total(d.checks.gate))} gate runs`),
-      tile('ROUNDS PER JOB', s.rounds, 'finished jobs'),
-      tile('FINDINGS', int(s.findings), s.findings ? `${pct(s.addressed_rate)} addressed` : 'from factory reviewers'),
-      tile('SPEND', usd(s.cost_usd), s.cost_per_merge_usd ? `API-equivalent; ${usd(s.cost_per_merge_usd)} per merge` : 'API-equivalent'),
-      tile('ERRORS', int(d.errors.total), 'see Errors', d.errors.total > 0),
-    ]) + grid([
-      card('JOBS BY WEEK', 'First and last stage change of each job.', weekly(d.weekly, [{ label: 'Started', of: (r) => r.started }, { label: 'Merged', of: (r) => r.merged }, { label: 'Stopped for a person', of: (r) => r.stopped }])),
-      card('GATE BY WEEK', 'Every round’s gate result.', weekly(d.weekly, [{ label: 'Pass', of: (r) => r.gate_pass }, { label: 'Fail', c: 2, of: (r) => r.gate_fail }])),
-    ], 'wide') + fromGitHub('Pull requests', 'Every pull request in the repo, not only the factory’s.', (g) => grid([
-      tile('PRS MERGED', int(g.summary.merged), `${int(g.summary.created)} opened, ${int(g.summary.open)} open`),
-      tile('OPEN TO MERGE', dur(g.summary.lead?.median), g.summary.lead ? `median; P90 ${dur(g.summary.lead.p90)}` : 'median'),
-      tile('BOT FINDINGS', int(g.summary.findings), `${g.summary.per_pr?.toFixed(2) ?? '–'} per reviewed PR`),
-      tile('CONFIRMED FIXED', pct(g.summary.addressed_rate), `of ${int(g.summary.marked)} from bots that report fixes`),
-      tile('HUMAN COMMENTS', int(g.summary.human), 'by someone other than the author'),
-      tile('CI FAILURES', int(g.summary.ci_failed), `${pct(g.summary.ci_failed_rate) ?? '–'} of ${int(g.summary.ci_runs)} runs`),
-    ]), ALL)
+  triage: ['triage', '', 'Triage', 'What is waiting, and on whom.', 'both', () => {
+    const open = (prs.prs || []).filter((p) => p.state === 'open' || p.state === 'draft')
+    const quiet = (p) => Date.now() - new Date(p.updated) > 14 * 864e5
+    const lane = (title, how, rows) => `<section class="lane"><h3>${title}<em>${rows.length}</em></h3><p>${how}</p>${rows.length ? `<ul>${rows.join('')}</ul>` : '<p>Nothing here.</p>'}</section>`
+    const item = (p) => `<li>${/^https:\/\//.test(p.url) ? `<a href="${esc(p.url)}" target="_blank" rel="noopener">#${p.pr}</a>` : `#${p.pr}`} ${esc(p.title)}<small>${esc(p.author)} · ${int(p.findings)} bot findings, ${int(p.serious)} serious · updated ${stamp(p.updated)}</small></li>`
+    return `${prs.error ? `<div class="note">${esc(prs.error)}</div>` : ''}<div class="cols" style="grid-column:1/-1">
+      ${lane('Needs you', 'Factory jobs stopped for a person.', (jobs.jobs || []).filter((j) => j.stage === 'needs-human').map((j) => `<li>${esc(j.job)}<small>${esc(j.risk || 'no')} risk · round ${j.rounds} · ${usd(j.cost_usd)}</small></li>`))}
+      ${lane('Ready', 'Open pull requests out of draft.', open.filter((p) => p.state === 'open' && !quiet(p)).map(item))}
+      ${lane('Drafts', 'Still being worked on.', open.filter((p) => p.state === 'draft' && !quiet(p)).map(item))}
+      ${lane('Close candidates', 'Open, and quiet for 14 days.', open.filter(quiet).map(item))}</div>`
   }],
-  quality: ['Quality', 'What reviewers raised and what was fixed.', (d) => grid([
-    card('FINDINGS BY REVIEWER', 'Numbered findings in reviews that asked for changes. Addressed: the same reviewer passed a later round.', bars(Object.entries(d.reviewers).map(([k, q]) => [k, q.findings, `${q.findings} posted · ${q.findings ? pct(q.addressed / q.findings) : '–'} addressed`]))),
-    card('VERDICTS BY REVIEWER', 'One row per review file.', table('reviewers', [COL.text('name', 'Reviewer'), COL.num('reviews', 'Reviews'), COL.num('pass', 'Pass'), COL.num('changes', 'Changes'), COL.num('invalid', 'Invalid'), COL.num('findings', 'Findings')], Object.entries(d.reviewers).map(([name, q]) => ({ name, ...q })))),
-    card('FINDINGS BY WEEK', 'From the factory’s own reviewers.', weekly(d.weekly, [{ label: 'Findings', of: (r) => r.findings }])),
-    card('ACCEPTANCE CRITERIA', 'Reviewer answers to each AC in the spec.', count(d.checks.acceptance)),
-  ], 'wide') + fromGitHub('Review bots', 'Inline comments by bots, with the severity and category each bot wrote. Fixed counts only what the bot itself marked as addressed; Codex never says.', (g) => grid([
-    card('BY SEVERITY', 'Codex P0 to P3 are read as critical to trivial.', fixed(g.severity)),
-    card('BY CATEGORY', 'CodeRabbit’s categories. Other bots state none.', fixed(g.category)),
-    card('BY BOT', 'Inline comments, replies left out.', fixed(g.bots)),
-    card('MOST COMMENTED FILES', 'Top ten.', bars(Object.entries(g.files))),
-  ], 'wide'))],
-  time: ['Time', 'How long work takes, and where it waits.', (d) => grid([
-    card('ISSUE TO MERGE', 'From a job’s first stage to its merge.', table('lead', TIME, [timeRow('Issue to merge', d.summary.lead)])),
-    card('ISSUE TO MERGE BY WEEK', 'By the week of the merge. "?" is a week with no merge.', leadChart(d.weekly)),
-    card('TIME IN EACH STAGE', 'Counted when the job leaves the stage. needs-human is time waiting for you.', table('stages', TIME, Object.entries(d.stage_time).map(([k, s]) => timeRow(k, s)))),
-    card('WHERE THE TIME GOES', 'Average hours in a stage, times how often jobs were in it.', bars(Object.entries(d.stage_time).map(([k, s]) => [k, s.avg * s.n, dur(s.avg * s.n)]), 'c2')),
-  ], 'wide') + fromGitHub('Pull requests', 'From a pull request being opened to its merge.', (g) => grid([
-    card('OPEN TO MERGE', 'Merged in the window.', table('prlead', TIME, [timeRow('Open to merge', g.summary.lead)])),
-    card('OPEN TO MERGE BY WEEK', 'By the week of the merge.', leadChart(g.weekly)),
-  ], 'wide'))],
-  knowledge: ['Knowledge', 'What the factory learned and whether it is being used.', (d) => {
+  learnings: ['learnings', '', 'Learnings', 'What the factory wrote down when jobs closed, and which mistakes now have a guard.', 'jobs', (d) => {
     const k = d.knowledge
-    return grid([
-      tile('JOURNAL ROWS', int(k.rows.length ? total(k.journal) : 0), 'worked, didn’t work, do better'),
-      tile('GUARDS IN PLACE', int(k.guards), 'incidents linked to a guard and a test'),
-      tile('GUARD GAPS', int(k.gaps.length), 'incidents with no guard yet', k.gaps.length > 0),
-      tile('CONTEXT PACK USED', pct(k.context_rate), `${int(k.context_runs)} stage runs`),
-      tile('PROPERTIES PASSING', int(k.properties.passing || 0), `of ${int(total(k.properties))} recorded`),
-    ]) + grid([
-      card('JOURNAL BY KIND', 'Written when a job closes.', count(k.kinds)),
-      card('MCP SERVERS', 'Stage runs given each server.', bars(Object.entries(k.mcp_runs))),
-      card('GUARD GAPS', 'Each stays listed until a guard and a test are linked.', table('gaps', [COL.text('ref', 'Incident'), COL.text('kind', 'Kind'), { ...COL.text('at', 'When, UTC'), show: stamp }], k.gaps)),
-      card('PROPERTY LEDGER', 'Latest result of every recorded property, all time.', count(k.properties)),
-    ], 'wide') + card('JOURNAL', 'Newest 100 rows.', table('journal', [COL.text('day', 'Day'), COL.text('heading', 'Heading'), COL.text('kind', 'Kind'), COL.text('job', 'Job'), COL.wrap('text', 'What')], k.rows))
+    return card(6, 'Journal rows', 'Rows written when jobs closed in the window.', nums(['', int(sum(k.journal))]))
+      + card(6, 'Do better', 'Journal rows under Do better.', nums(['', int(k.journal.do_better || 0)]))
+      + card(6, 'Guards in place', 'Incidents linked to both a guard and a test, all time.', nums(['', int(k.guards)]))
+      + card(6, 'Guard gaps', 'Incidents with no guard and test yet, all time.', nums(['', int(k.gaps.length)]), k.gaps.length ? 'warn' : '')
+      + card(24, 'Journal', 'The newest 100 rows in the window.', `<div class="bar"><input id="search" class="search" type="search" placeholder="Search learnings" aria-label="Search learnings" value="${esc(query)}"></div>${table('journal', [col('text', 'Learning', { cls: 'wrap' }), col('heading', 'Heading'), col('kind', 'Kind'), col('job', 'Job'), col('day', 'Day')], k.rows, true)}`)
+      + card(24, 'Guard gaps to close', 'Each stays listed until a guard and a test are linked.', table('gaps', [col('ref', 'Incident'), col('kind', 'Kind'), col('at', 'When, UTC', { show: stamp })], k.gaps))
   }],
-  trends: ['Trends', 'Week by week. Weeks start on Monday, UTC; the first and last are partial.', (d) => grid([
-    card('SPEND', 'API-equivalent.', weekly(d.weekly, [{ label: 'Spend', of: (r) => r.cost_usd }], usd)),
-    card('STAGE RUNS', 'Agent stages that ended.', weekly(d.weekly, [{ label: 'All', of: (r) => r.stage_runs }, { label: 'Failed', c: 2, of: (r) => r.failed_runs }])),
-  ], 'wide') + fromGitHub('Pull requests', 'Every pull request in the repo.', (g) => grid([
-    card('OPENED AND MERGED', 'Pull requests.', weekly(g.weekly, [{ label: 'Opened', of: (r) => r.created }, { label: 'Merged', of: (r) => r.merged }])),
-    card('REVIEW COMMENTS', 'Inline comments, replies left out.', weekly(g.weekly, [{ label: 'Bots', of: (r) => r.findings }, { label: 'People', of: (r) => r.human }])),
-    card('CI FAILURES', 'Failed, timed out or never started. Cancelled runs are not failures.', weekly(g.weekly, [{ label: 'Failed runs', c: 2, of: (r) => r.ci_failed }])),
-    card('MOST ACTIVE AUTHORS', 'By merged pull requests.', bars(Object.entries(g.authors))),
-    card('MOST ACTIVE REVIEWERS', 'Pull requests each left an inline comment on.', bars(Object.entries(g.reviewers))),
-  ], 'wide'), ALL)],
-  checks: ['Checks', 'What stood between a change and the base branch.', (d) => {
+
+  'jobs-summary': ['analytics', 'Factory jobs', 'Summary', 'Jobs, reviews and spend for this project.', 'jobs', (d) => {
+    const s = d.summary
+    return card(6, 'Active jobs', 'Jobs that changed stage in the window.', nums(['', int(s.active)]))
+      + card(10, 'Merged jobs', 'Jobs whose first or merging stage change falls in the window.', nums(['Total merged', int(s.merged)], ['Started', int(s.started)]))
+      + card(8, 'Needed you', 'Jobs stopped for a person, not counting a plain approval; and jobs rejected.', nums(['Stopped', int(s.stopped)], ['Rejected', int(s.rejected)]))
+      + card(8, 'Stage runs', 'Agent stages that ended, and those held by the subscription limit.', nums(['Total runs', int(d.usage.runs)], ['Held by quota', int(d.usage.held)]))
+      + card(10, 'Median time', 'From the first stage to the merge; and each wait in needs-human.', nums(['Issue to merge', dur(s.lead?.median)], ['Waiting for you', dur(d.stage_time['needs-human']?.median)]))
+      + card(6, 'Spend', 'What the tokens would cost on the API. The subscription pays; nothing is billed per token.', nums(['', usd(s.cost_usd)]))
+      + stack(8, card(24, 'Reviewer findings', ADDRESSED, nums(['Posted', int(s.findings)], ['Addressed', pct(s.addressed_rate)])),
+        card(24, 'Average per job', 'Findings over active jobs; rounds over finished jobs.', nums(['Findings', s.active ? int(s.findings / s.active) : null], ['Rounds', int(s.rounds)])))
+      + card(8, 'Findings by reviewer', ADDRESSED, donut(Object.fromEntries(reviewers(d).map((r) => [r.name, r.posted]))))
+      + card(8, 'Reviewer distribution', ADDRESSED, radar(reviewers(d), 'Addressed'))
+      + card(12, 'Gate results', 'checks.sh, once per round.', donut(d.checks.gate, HUES))
+      + card(12, 'Acceptance criteria', 'Reviewer answers to each criterion in the spec. Missing means not answered.', donut(d.checks.acceptance, HUES))
+      + card(6, 'Cost per merge', 'Spend in the window over jobs merged in it.', nums(['', usd(s.cost_per_merge_usd)]))
+      + card(12, 'Gate runs', 'checks.sh, once per round.', nums(['Pass', int(d.checks.gate.PASS || 0)], ['Fail', int(d.checks.gate.FAIL || 0)], ['Pass rate', pct(d.checks.gate_pass_rate)]))
+      + card(6, 'Errors', 'Failed stage runs, stopped jobs, CI failures, red merges and dead runs.', nums(['', int(d.errors.total)]), d.errors.total ? 'warn' : '')
+  }],
+  'jobs-quality': ['analytics', 'Factory jobs', 'Quality metrics', 'What the factory’s own reviewers raised, and what was addressed.', 'jobs', (d) =>
+    card(12, 'Finding count by reviewer', ADDRESSED, bars(reviewers(d), PAIR('Addressed'), byName))
+    + card(12, 'Addressed rate by reviewer', ADDRESSED, rateNums(reviewers(d)))
+    + card(24, 'Verdicts by reviewer', 'One verdict per review file.', bars(Object.entries(d.reviewers).map(([name, q]) => ({ name, ...q })), [{ label: 'Pass', of: (r) => r.pass, c: C[1] }, { label: 'Changes', of: (r) => r.changes, c: C[2] }, { label: 'Invalid', of: (r) => r.invalid, c: C[5] }], byName))],
+  'jobs-time': ['analytics', 'Factory jobs', 'Time metrics', 'How long a job takes, and where it waits.', 'jobs', (d) =>
+    card(9, 'Issue to merge', 'From a job’s first stage to its merge.', four(d.summary.lead))
+    + card(15, 'Weekly issue to merge', 'By the week of the merge. A week with no merge is a gap.', area(d.weekly, LEAD, { show: dur }))
+    + card(9, 'Waiting for you', 'Each time a job left needs-human.', four(d.stage_time['needs-human']))
+    + card(15, 'Hours spent in each stage', 'Total over all jobs, counted when a job leaves the stage.', bars(Object.entries(d.stage_time).map(([name, s]) => ({ name, v: s.avg * s.n })), one('Hours', (r) => r.v, C[0]), byName))
+    + card(24, 'Time in each stage', 'Counted when a job leaves the stage.', table('stages', [col('name', 'Stage'), num('n', 'Samples'), num('avg', 'Average', dur), num('median', 'Median', dur), num('p75', 'P75', dur), num('p90', 'P90', dur)], Object.entries(d.stage_time).map(([name, s]) => ({ name, ...s }))))],
+  'jobs-knowledge': ['analytics', 'Factory jobs', 'Knowledge base', 'Context packs, journal, guards and MCP servers.', 'jobs', (d) => {
+    const k = d.knowledge
+    return card(8, 'Context pack usage', 'Stage runs that were given the project’s context pack.', nums(['Run coverage', pct(k.context_rate)], ['Times applied', int(k.context_runs)]))
+      + card(8, 'Journal rows', 'Written when a job closes.', nums(['Worked', int(k.journal.worked || 0)], ['Didn’t work', int(k.journal.didnt_work || 0)], ['Do better', int(k.journal.do_better || 0)]))
+      + card(8, 'Guards', 'Incidents linked to a guard and a test, and those still open. All time.', nums(['In place', int(k.guards)], ['Gaps', int(k.gaps.length)]), k.gaps.length ? 'warn' : '')
+      + card(12, 'Runs by MCP server', 'Stage runs given each server.', bars(most(k.mcp_runs), one('Runs', (r) => r.v, C[0]), byName))
+      + card(12, 'Tools quarantined', 'New tools a server offered, held until someone lists them.', bars(most(k.quarantined), one('Tools', (r) => r.v, C[2]), byName))
+      + card(12, 'Journal by kind', 'Rows in the window.', donut(k.kinds))
+      + card(12, 'Property ledger', 'The latest result of every recorded property, all time.', donut(k.properties, { passing: C[1], failing: C[2], unproven: C[5] }))
+  }],
+  'jobs-trends': ['analytics', 'Factory jobs', 'Trends', 'Week by week. Weeks start on Monday, UTC; the first and last are partial.', 'jobs', (d) =>
+    card(12, 'Weekly jobs: started and merged', 'By first and merging stage change.', area(d.weekly, [{ label: 'Started', of: (r) => r.started }, { label: 'Merged', of: (r) => r.merged }]))
+    + card(12, 'Weekly jobs stopped for a person', 'Not counting a plain approval.', area(d.weekly, one('Stopped', (r) => r.stopped, C[2])))
+    + card(12, 'Weekly spend', 'API-equivalent.', area(d.weekly, one('Spend', (r) => r.cost_usd), { show: usd }))
+    + card(12, 'Weekly findings', 'From the factory’s own reviewers.', area(d.weekly, one('Findings', (r) => r.findings)))
+    + card(12, 'Weekly stage runs', 'Agent stages that ended.', area(d.weekly, [{ label: 'All', of: (r) => r.stage_runs }, { label: 'Did not finish', of: (r) => r.failed_runs, c: C[2] }]))
+    + card(12, 'Busiest agents', 'By stage runs.', bars(d.usage.agents.slice(0, 8), one('Runs', (r) => r.runs), byName))],
+  'jobs-checks': ['analytics', 'Factory jobs', 'Pre-merge checks', 'What stood between a change and the base branch.', 'jobs', (d) => {
     const c = d.checks
-    return grid([
-      card('GATE', 'checks.sh per round.', count(c.gate)),
-      card('CI FAILURE CLASS', 'Why required checks sent a job back.', count(c.ci, 'c2')),
-      card('FLAKY CHECKS', 'Failed once, passed on the rerun.', bars(Object.entries(c.flakes), 'c2')),
-      card('PR POLICY', 'Rules that acted.', table('policy', [COL.text('rule', 'Rule'), COL.num('done', 'Done'), COL.num('refused', 'Refused'), COL.num('failed', 'Failed')], Object.entries(c.policy).map(([rule, o]) => ({ rule, done: o.done || 0, refused: o.refused || 0, failed: o.failed || 0 })))),
-    ], 'wide') + fromGitHub('CI workflows', 'The repo’s own workflow files.', (g) => card('WORKFLOWS', 'Completed runs.', table('workflows', [COL.text('name', 'Workflow'), COL.num('runs', 'Runs'), COL.num('failed', 'Failed'), COL.num('rate', 'Failure rate', pct)], Object.entries(g.workflows).map(([name, w]) => ({ name, ...w, rate: w.failed / w.runs })))), ['CI runs'])
+    return stack(9, card(24, 'Flaky checks', 'Failed once and passed on the rerun.', nums(['', int(sum(c.flakes))]), sum(c.flakes) ? 'warn' : ''),
+      card(24, 'Gate runs', 'checks.sh, once per round.', nums(['Pass', int(c.gate.PASS || 0)], ['Fail', int(c.gate.FAIL || 0)])))
+      + card(15, 'Weekly gate runs', 'By the week the gate ended.', area(d.weekly, [{ label: 'Pass', of: (r) => r.gate_pass, c: C[1] }, { label: 'Fail', of: (r) => r.gate_fail, c: C[2] }]))
+      + card(24, 'PR policy results', 'Rules that acted on a factory pull request.', bars(Object.entries(c.policy).map(([name, o]) => ({ name, ...o })), [{ label: 'Done', of: (r) => r.done || 0, c: C[1] }, { label: 'Refused', of: (r) => r.refused || 0, c: C[2] }, { label: 'Failed', of: (r) => r.failed || 0, c: C[5] }], byName))
+      + card(12, 'CI failure class', 'Why required checks sent a job back.', donut(c.ci))
+      + card(12, 'Flaky checks by name', 'Failed once and passed on the rerun.', bars(most(c.flakes), one('Flakes', (r) => r.v, C[2]), byName))
   }],
-  details: ['Details', 'The rows behind the numbers. Sort by any column.', (d) => card('JOBS', 'Every job that moved in the window.', table('jobs', [
-    COL.text('job', 'Job'), COL.num('pr', 'PR', (v) => v), COL.text('stage', 'Stage'), COL.text('risk', 'Risk'), { ...COL.text('started', 'Started, UTC'), show: stamp }, COL.num('hours', 'Took', dur), COL.num('rounds', 'Rounds'),
-    COL.num('findings', 'Findings'), COL.num('stage_runs', 'Stage runs'), COL.num('failed_runs', 'Failed runs'), COL.num('cost_usd', 'API-equivalent', usd)], d.jobs))
-    + fromGitHub('Pull requests', 'Updated in the window.', (g) => card('PULL REQUESTS', 'Serious is critical or major.', table('prs', [
-      { ...COL.num('pr', 'PR', (v) => `#${v}`), link: 'url' }, COL.wrap('title', 'Title'), COL.text('author', 'Author'), COL.text('state', 'State'), { ...COL.text('created', 'Opened, UTC'), show: stamp }, COL.num('hours', 'Took', dur),
-      COL.num('findings', 'Bot findings'), COL.num('serious', 'Serious'), COL.num('addressed', 'Confirmed fixed'), COL.num('human', 'Human comments')], g.prs)))],
-  usage: ['Usage', 'Stage runs, models and the subscription limit.', (d) => {
-    const u = d.usage
-    return grid([
-      tile('STAGE RUNS', int(u.runs), `${int(u.failed)} did not finish (${pct(u.failed_rate) ?? '–'})`),
-      tile('HELD BY QUOTA', int(u.held), u.held ? `${int(u.held_jobs)} jobs waited` : 'no run hit the limit', u.held > 0),
-      tile('SPEND', usd(d.summary.cost_usd), 'API-equivalent; the subscription pays'),
-      tile('ESTIMATED COSTS', int(u.estimated), 'runs that reported none, counted at their cap'),
-    ]) + card('DAILY ACTIVITY', 'Stage runs that ended each day, UTC.', daily(u.daily))
-      + card('BY AGENT', 'Highest spend first.', table('agents', USAGE('Agent'), u.agents))
-      + grid([card('BY MODEL', 'Highest spend first.', table('models', USAGE('Model'), u.models)), card('BY LAB', 'Which CLI ran it.', table('labs', USAGE('Lab'), u.labs))], 'wide')
+  'jobs-details': ['analytics', 'Factory jobs', 'Job details', 'The rows behind the numbers.', 'jobs', (d) =>
+    card(24, 'Job details', 'Every job that changed stage in the window. Cost is over the whole job.', table('jobs', [col('job', 'Job'), num('pr', 'PR', (v) => v), col('stage', 'Stage'), col('risk', 'Risk'), col('started', 'Started, UTC', { show: stamp }), num('hours', 'Took', dur), num('rounds', 'Rounds'), num('findings', 'Findings'), num('stage_runs', 'Stage runs'), num('failed_runs', 'Did not finish'), num('cost_usd', 'API-equivalent', usd)], d.jobs))],
+
+  'prs-summary': ['analytics', 'PR reviews', 'Summary', 'Pull requests, review bots and CI for the whole repository.', 'prs', (g) => {
+    const s = g.summary, sev = g.severity
+    return card(6, 'Open pull requests', 'Open now, among those updated in the window.', nums(['', int(s.open)]))
+      + card(10, 'Merged pull requests', 'Merged and opened in the window.', nums(['Total merged', int(s.merged)], ['Opened', int(s.created)]))
+      + card(8, 'Active people', 'Authors who merged, and everyone who left an inline comment.', nums(['Authors', int(Object.keys(g.authors).length)], ['Reviewers', int(Object.keys(g.reviewers).length)]))
+      + card(8, 'Review coverage', 'Pull requests with at least one inline bot comment, and comments by people other than the author.', nums(['PRs with findings', int(s.reviewed_prs)], ['Human comments', int(s.human)]))
+      + card(10, 'Time to merge', 'From opening to merge.', nums(['Median', dur(s.lead?.median)], ['P90', dur(s.lead?.p90)]))
+      + card(6, 'CI failures', 'Runs of this repo’s workflows that failed, timed out or never started. Cancelled runs are not failures.', nums(['', int(s.ci_failed)]), s.ci_failed ? 'warn' : '')
+      + stack(8, card(24, 'Review bot comments', FIXED, nums(['Posted', int(s.findings)], ['Confirmed fixed', pct(s.addressed_rate)])),
+        card(24, 'Average comments per pull request', 'Over pull requests with at least one.', nums(['By bots', int(s.per_pr)], ['By people', s.reviewed_prs ? int(s.human / s.reviewed_prs) : null])))
+      + card(8, 'Review comments by severity', 'As the bot wrote it. Codex P0 to P3 are read as critical to trivial.', donut(Object.fromEntries(pick(sev).map((r) => [r.name, r.posted])), HUES))
+      + card(8, 'Severity distribution', FIXED, radar(pick(sev), 'Fixed'))
+      + card(12, 'Review comments by category', 'CodeRabbit’s categories. Other bots state none.', donut(Object.fromEntries(pick(g.category).map((r) => [r.name, r.posted]))))
+      + card(12, 'Category distribution', FIXED, radar(pick(g.category), 'Fixed'))
+      + card(6, 'Serious findings', 'Critical and major.', nums(['', int((sev.critical?.posted || 0) + (sev.major?.posted || 0))]))
+      + card(12, 'CI runs', 'Completed runs of this repo’s own workflows.', nums(['Completed', int(s.ci_runs)], ['Failed', int(s.ci_failed)], ['Failure rate', pct(s.ci_failed_rate)]))
+      + card(6, 'Bots at work', 'Bots that left an inline comment.', nums(['', int(Object.keys(g.bots).length)]))
   }],
-  errors: ['Errors', 'Everything that failed or stopped, in one list.', (d) => grid([
-    card('BY CLASS', 'Why it ended.', count(d.errors.classes, 'c2')),
-    card('BY KIND', 'Where it happened.', count(d.errors.kinds, 'c2')),
-  ], 'wide') + card('LOG', d.errors.total > d.errors.rows.length ? `Newest ${d.errors.rows.length} of ${d.errors.total}.` : 'Newest first.', table('errors', [
-    { ...COL.text('at', 'When, UTC'), show: stamp }, COL.text('kind', 'Kind'), COL.text('what', 'What'), COL.text('class', 'Class'), COL.text('job', 'Job'), COL.wrap('why', 'Why')], d.errors.rows))],
-  security: ['Security', 'Security review, protected paths and approvals.', (d) => {
-    const s = d.security, q = d.reviewers.security, red = d.reviewers.redteam
-    return grid([
-      tile('SECURITY REVIEWS', int(q?.reviews ?? 0), q ? `${int(q.changes)} asked for changes` : 'none routed'),
-      tile('RED TEAM', int(red?.reviews ?? 0), red ? `${int(red.changes)} asked for changes` : 'none routed'),
-      tile('APPROVALS REFUSED', int(s.approvals.refused), `${int(s.approvals.ok)} accepted`, s.approvals.refused > 0),
-      tile('MCP TOOLS QUARANTINED', int(s.quarantined), 'held until listed', s.quarantined > 0),
-    ]) + grid([
-      card('ALWAYS-STOP REASONS', 'Why a job had to stop for a person.', bars(Object.entries(s.always_stop), 'c2')),
-      card('JOBS BY RISK', 'Risk tier from intake.', count(s.risk)),
-    ], 'wide') + fromGitHub('Review bots', 'Comments a bot put in a security category.', (g) => card('SECURITY FINDINGS BY SEVERITY', 'Confirmed fixed by the bot.', fixed(g.security)))
+  'prs-quality': ['analytics', 'PR reviews', 'Quality metrics', 'Review bot comments by severity and category, and how many were confirmed fixed.', 'prs', (g) =>
+    card(12, 'Comment count by severity', FIXED, bars(pick(g.severity), PAIR('Fixed'), byName))
+    + card(12, 'Fixed rate by severity', FIXED, rateNums(pick(g.severity)))
+    + card(24, 'Comment count by category', FIXED, bars(pick(g.category), PAIR('Fixed'), { ...byName, tall: true }))
+    + card(24, 'Fixed rate by category', FIXED, rateNums(pick(g.category)))
+    + card(12, 'Comments by bot', FIXED, bars(pick(g.bots), PAIR('Fixed'), byName))
+    + card(12, 'Most commented files', 'Top ten by bot comments.', table('files', [col('name', 'File', { cls: 'wrap path' }), num('v', 'Comments')], Object.entries(g.files).map(([name, v]) => ({ name, v }))))],
+  'prs-time': ['analytics', 'PR reviews', 'Time metrics', 'From a pull request being opened to its merge.', 'prs', (g) =>
+    card(9, 'Time to merge', 'Pull requests merged in the window.', four(g.summary.lead))
+    + card(15, 'Weekly time to merge', 'By the week of the merge. A week with no merge is a gap.', area(g.weekly, LEAD, { show: dur }))],
+  'prs-trends': ['analytics', 'PR reviews', 'Organization trends', 'Week by week. Weeks start on Monday, UTC; the first and last are partial.', 'prs', (g) =>
+    card(12, 'Weekly pull requests: opened and merged', 'All pull requests in the repo.', area(g.weekly, [{ label: 'Opened', of: (r) => r.created }, { label: 'Merged', of: (r) => r.merged }]))
+    + card(12, 'Weekly average comments per pull request', 'Over pull requests that got a bot comment that week.', area(g.weekly, [{ label: 'Bots', of: (r) => r.reviewed ? r.findings / r.reviewed : null }, { label: 'People', of: (r) => r.reviewed ? r.human / r.reviewed : null }]))
+    + card(12, 'Weekly review comments', FIXED, area(g.weekly, [{ label: 'Posted', of: (r) => r.findings }, { label: 'Fixed', of: (r) => r.addressed }]))
+    + card(12, 'Weekly CI failures', 'A week GitHub’s 1,000-run limit cut short is a gap, not a zero.', area(g.weekly, one('Failed runs', (r) => r.ci_failed, C[2])))
+    + card(12, 'Most active authors', 'By merged pull requests.', bars(most(g.authors), one('PRs merged', (r) => r.v), byName))
+    + card(12, 'Most active reviewers', 'Pull requests each left an inline comment on.', bars(most(g.reviewers), one('PRs reviewed', (r) => r.v), byName))],
+  'prs-checks': ['analytics', 'PR reviews', 'CI checks', 'The repo’s own workflows. The author filter does not apply here.', 'prs', (g) =>
+    card(9, 'CI runs', 'Completed runs.', nums(['Completed', int(g.summary.ci_runs)], ['Failed', int(g.summary.ci_failed)]))
+    + card(15, 'Weekly CI failures', 'A week GitHub’s 1,000-run limit cut short is a gap, not a zero.', area(g.weekly, one('Failed runs', (r) => r.ci_failed, C[2])))
+    + card(24, 'Workflows', 'Failed, timed out or never started, over completed runs.', table('workflows', [col('name', 'Workflow'), num('runs', 'Runs'), num('failed', 'Failed'), num('rate', 'Failure rate', pct)], Object.entries(g.workflows).map(([name, w]) => ({ name, ...w, rate: w.runs ? w.failed / w.runs : null }))))],
+  'prs-details': ['analytics', 'PR reviews', 'Review details', 'Per author and per pull request.', 'prs', (g) =>
+    card(24, 'Author details', 'Pull requests updated in the window.', table('people', [col('author', 'Author'), num('created', 'PRs opened'), num('merged', 'PRs merged'), num('median', 'Time to merge (median)', dur), num('findings', 'Bot comments'), num('serious', 'Critical and major'), num('fixed_rate', 'Confirmed fixed', pct)], g.people))
+    + card(24, 'Pull request details', 'Updated in the window. Serious is critical or major.', table('prs', [col('pr', 'Pull request', { show: (v) => `#${v}`, link: 'url' }), col('title', 'Title', { cls: 'wrap' }), col('author', 'Author'), col('state', 'State'), col('created', 'Opened, UTC', { show: stamp }), col('merged', 'Merged, UTC', { show: stamp }), num('hours', 'Took', dur), num('findings', 'Bot comments'), num('serious', 'Serious'), num('addressed', 'Confirmed fixed'), num('human', 'Human comments')], g.prs))],
+
+  'usage-agents': ['analytics', 'Usage', 'By agent', 'Stage runs, and the subscription limit’s impact.', 'jobs', (d) => usage(d, 'agents', 'Agent')],
+  'usage-models': ['analytics', 'Usage', 'By model', 'Stage runs, and the subscription limit’s impact.', 'jobs', (d) => usage(d, 'models', 'Model')],
+  'usage-labs': ['analytics', 'Usage', 'By lab', 'Which command-line tool ran each stage.', 'jobs', (d) => usage(d, 'labs', 'Lab')],
+  'secure-factory': ['analytics', 'Secure', 'Factory', 'Security review, protected paths and approvals.', 'jobs', (d) => {
+    const s = d.security, q = d.reviewers.security, r = d.reviewers.redteam
+    return card(8, 'Security reviews', 'Reviews by the security reviewer.', nums(['Reviews', int(q?.reviews ?? 0)], ['Asked for changes', int(q?.changes ?? 0)]))
+      + card(8, 'Red team', 'Reviews by the red-team reviewer.', nums(['Reviews', int(r?.reviews ?? 0)], ['Asked for changes', int(r?.changes ?? 0)]))
+      + card(8, 'Operator approvals', 'Hash-bound approvals checked. Refused means what was shown had changed.', nums(['Accepted', int(s.approvals.ok)], ['Refused', int(s.approvals.refused)]), s.approvals.refused ? 'warn' : '')
+      + card(12, 'Always-stop reasons', 'Why a job had to stop for a person.', bars(most(s.always_stop), one('Jobs', (x) => x.v, C[2]), byName))
+      + card(12, 'Jobs by risk', 'Risk tier from intake.', donut(s.risk, { low: C[1], medium: C[0], high: C[2] }))
   }],
+  'secure-prs': ['analytics', 'Secure', 'PR security reviews', 'Comments a review bot filed under a security category.', 'prs', (g) => {
+    const rows = pick(g.security), n = rows.reduce((a, r) => a + r.posted, 0), done = rows.reduce((a, r) => a + (r.done || 0), 0), known = rows.reduce((a, r) => a + r.known, 0)
+    return card(6, 'PRs with findings', 'Any category.', nums(['', int(g.summary.reviewed_prs)])) + card(6, 'Security findings', 'In a security category.', nums(['', int(n)]))
+      + card(6, 'Fix rate', FIXED, nums(['', known ? pct(done / known) : null])) + card(6, 'Critical and major', 'Security findings.', nums(['', int((g.security.critical?.posted || 0) + (g.security.major?.posted || 0))]))
+      + card(12, 'Findings by severity', FIXED, donut(Object.fromEntries(rows.map((r) => [r.name, r.posted])), HUES)) + card(12, 'Raised and fixed', FIXED, bars(rows, PAIR('Fixed'), byName))
+  }],
+  'errors-summary': ['analytics', 'Errors', 'Summary', 'Everything that failed or stopped, in one place.', 'jobs', (d) =>
+    card(12, 'Errors by class', 'Why it ended.', donut(d.errors.classes)) + card(12, 'Errors by kind', 'Where it happened.', donut(d.errors.kinds))
+    + card(24, 'Error log', `The newest ${d.errors.rows.length} of ${d.errors.total}.`, table('errors', [col('at', 'When, UTC', { show: stamp }), col('kind', 'Kind'), col('what', 'What'), col('class', 'Class'), col('job', 'Job'), col('why', 'Why', { cls: 'wrap' })], d.errors.rows))],
+}
+function usage(d, by, label) {
+  const u = d.usage
+  return card(8, 'Stage runs', 'Agent stages that ended in the window.', nums(['Runs', int(u.runs)], ['Did not finish', pct(u.failed_rate)]))
+    + card(8, 'Held by quota', 'Runs the subscription limit cut short. The job waits for the reset.', nums(['Runs', int(u.held)], ['Jobs affected', int(u.held_jobs)]), u.held ? 'warn' : '')
+    + card(8, 'Spend', 'API-equivalent. An estimated run reported no cost and counts at its cap.', nums(['Total', usd(d.summary.cost_usd)], ['Estimated runs', int(u.estimated)]))
+    + card(24, 'Daily activity', 'Stage runs that ended each day, UTC.', area(u.daily, [{ label: 'Runs', of: (r) => r.runs }, { label: 'Held by quota', of: (r) => r.held, c: C[2] }], { x: (r) => md(r.day) }))
+    + card(24, `Usage by ${label.toLowerCase()}`, 'Highest spend first.', table(by, [col('name', label), num('runs', 'Runs'), num('failed', 'Did not finish'), num('held', 'Held by quota'), num('minutes', 'Minutes'), num('cost_usd', 'API-equivalent', usd), col('last', 'Last run')], u[by]))
 }
 
 // ---- Page ----------------------------------------------------------------
+const ICON = { board: 'M2 3h4v10H2zM10 3h4v6h-4z', triage: 'M2 9l2-6h8l2 6v4H2zM2 9h4l1 2h2l1-2h4', learnings: 'M8 4v9M8 4C6 3 4 3 2 3v9c2 0 4 0 6 1 2-1 4-1 6-1V3c-2 0-4 0-6 1z', analytics: 'M2 14h12M4 14V8M8 14V3M12 14V6' }
+const icon = (k) => `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="${ICON[k]}"/></svg>`
+const at = (v) => `#${encodeURIComponent(current.slug)}--${v}`
+
 function render() {
-  $('nav').innerHTML = Object.entries(VIEWS).map(([k, [name]]) => `<a href="#${encodeURIComponent(current.slug)}--${k}" ${k === view ? 'aria-current="page"' : ''}>${name}</a>`).join('')
-  const [name, how, body] = VIEWS[view]
+  const [where, section, name, how, source, body] = VIEWS[view]
+  const all = Object.entries(VIEWS)
+  const data = source === 'both' ? jobs && prs && (jobs.error ? jobs : {}) : source === 'jobs' ? jobs : prs
+  const waiting = (jobs?.jobs || []).filter((j) => j.stage === 'needs-human').length
   document.title = `${name} · ${current.name} · HyperSoftwareFactory`
-  $('main').innerHTML = `${current.test_drive ? '<div class="banner demo">Test drive: these numbers come from stand-ins for GitHub and Claude.</div>' : ''}
-    <div><h2>${name.toUpperCase()}</h2><p class="lead">${esc(how)}</p></div>
-    ${!data ? '<p class="none">Reading the job files.</p>' : data.error ? `<div class="banner">${esc(data.error)}</div>` : body(data)}`
+  $('home').href = `./#${encodeURIComponent(current.slug)}`
+  for (const old of $('side').querySelectorAll('[data-nav]')) old.remove()
+  $('side').insertAdjacentHTML('beforeend', `<a data-nav href="./#${encodeURIComponent(current.slug)}">${icon('board')}Board</a>`
+    + [['triage', 'Triage'], ['learnings', 'Learnings'], ['analytics', 'Analytics']].map(([k, label]) => `<a data-nav href="${at(k === 'analytics' ? 'jobs-summary' : k)}" ${k === where ? 'aria-current="page"' : ''}>${icon(k)}${label}${k === 'triage' && waiting ? `<em>${waiting}</em>` : ''}</a>`).join(''))
+  const same = all.filter(([, v]) => v[0] === where)
+  $('tabs').innerHTML = where === 'analytics' ? [...new Set(same.map(([, v]) => v[1]))].map((s) => {
+    // the matching view of the other section, when it has one
+    const [first] = same.find(([, v]) => v[1] === s)
+    const twin = view.replace(/^(jobs|prs)-/, s === 'PR reviews' ? 'prs-' : 'jobs-')
+    return `<a href="${at(/^(jobs|prs)-/.test(view) && VIEWS[twin]?.[1] === s ? twin : first)}" ${s === section ? 'aria-current="true"' : ''}>${s}</a>`
+  }).join('') : `<a href="${at(view)}" aria-current="true">${name}</a>`
+  const views = same.filter(([, v]) => v[1] === section)
+  $('sub').hidden = where !== 'analytics'
+  $('body').classList.toggle('solo', where !== 'analytics')
+  $('sub').innerHTML = views.map(([k, v]) => `<a href="${at(k)}" ${k === view ? 'aria-current="page"' : ''}>${v[2]}</a>`).join('')
+  tables = {}
+  charts = []
+  const short = source === 'prs' ? (prs?.truncated || []).filter((x) => x !== 'CI runs' || ['prs-summary', 'prs-trends', 'prs-checks'].includes(view)) : []
+  const cut = short.length ? `<div class="note">Only the newest 1,000 ${short.join(' and ')} were read, so counts of those are low.</div>` : ''
+  const cards = !data ? `${source !== 'jobs' ? '<div class="note" role="status">Reading GitHub. The first read of a busy repo can take a minute.</div>' : ''}${[6, 10, 8, 8, 8, 8].map((w) => `<div class="card" style="--w:${w}"><div class="skel"></div></div>`).join('')}`
+    : data.error ? `<div class="note">${esc(data.error)}</div>` : cut + body(data)
+  const people = prs?.everyone || (author ? [author] : [])
+  $('main').innerHTML = `${current.test_drive ? '<div class="note demo">Test drive: these numbers come from stand-ins for GitHub and Claude.</div>' : ''}
+    <h2>${name}</h2><p class="lead">${esc(how)}</p>
+    <div class="bar"><div><select id="days" aria-label="Date window">${['7', '30', '90'].map((n) => `<option value="${n}" ${n === days ? 'selected' : ''}>Last ${n} days</option>`).join('')}</select>
+      <button type="button" class="btn" id="refresh">Refresh</button></div>
+      <div>${source === 'prs' ? `<select id="author" aria-label="Filter by author"><option value="">All authors</option>${people.map((p) => `<option ${p === author ? 'selected' : ''}>${esc(p)}</option>`).join('')}</select>` : ''}</div></div>
+    <div class="grid">${cards}</div>`
+  $('export').disabled = !(source === 'prs' ? prs?.prs : jobs?.jobs)?.length
+  draw()
 }
 
-async function load() {
+async function read(leaf, extra = '') {
+  try {
+    const res = await fetch(`${encodeURIComponent(current.slug)}/${leaf}?days=${days}${extra}`, { cache: 'no-store' })
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    return await res.json()
+  } catch (err) { return { error: `${leaf} could not be read: ${err.message}` } }
+}
+// GitHub is slower than the job files: show those first. A newer load drops this one's answers.
+async function load(only) {
   const mine = ++gen
-  const { slug } = current
-  const days = $('days').value
-  data = hub = null
-  render()
-  const read = async (leaf) => {
-    try {
-      const res = await fetch(`${encodeURIComponent(slug)}/${leaf}?days=${days}`, { cache: 'no-store' })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      return await res.json()
-    } catch (err) { return { error: `${leaf} could not be read: ${err.message}` } }
-  }
-  // GitHub is slower than the job files: show those first. A newer load drops this one's answers.
-  await Promise.all([
-    read('analytics.json').then((r) => { if (mine === gen) { data = r; render() } }),
-    read('analytics-github.json').then((r) => { if (mine === gen) { hub = r; render() } }),
-  ])
+  const github = read('analytics-github.json', author ? `&author=${encodeURIComponent(author)}` : '').then((r) => { if (mine === gen) { prs = r; render() } })
+  prs = only === 'github' ? prs && { ...prs, error: undefined } : null
+  if (only !== 'github') jobs = null
+  if (only !== 'github' || !prs) render()
+  if (only !== 'github') await read('analytics.json').then((r) => { if (mine === gen) { jobs = r; render() } })
+  await github
 }
 
 function route() {
   const hash = decodeURIComponent(location.hash.slice(1))
-  const at = hash.lastIndexOf('--')
-  const [slug, want] = at < 0 ? [hash, ''] : [hash.slice(0, at), hash.slice(at + 2)]
+  const cut = hash.lastIndexOf('--')
+  const [slug, want] = cut < 0 ? [hash, ''] : [hash.slice(0, cut), hash.slice(cut + 2)]
   const before = current
   current = projects.find((p) => p.slug === slug) || projects[0]
-  view = Object.hasOwn(VIEWS, want) ? want : 'summary'
+  view = Object.hasOwn(VIEWS, want) ? want : 'jobs-summary'
   $('project').value = current.slug
-  if (before === current) { render(); scrollTo(0, 0) } else load()
+  if (before !== current) { author = ''; load() } else { render(); $('main').scrollTop = 0 }
 }
 
 document.addEventListener('click', (e) => {
-  const b = e.target.closest('[data-sort], [data-page], [data-csv]')
+  for (const d of document.querySelectorAll('.def[open]')) if (!d.contains(e.target)) d.open = false
+  if (e.target.id === 'refresh') return load()
+  if (e.target.id === 'export') return VIEWS[view][4] === 'prs' ? exportCsv('pull-requests', prs.prs) : exportCsv('jobs', jobs.jobs)
+  const b = e.target.closest('[data-sort], [data-page]')
   if (!b) return
-  if (b.dataset.csv) return csv(b.dataset.csv)
   const id = b.dataset.sort || b.dataset.page
   const s = sorts[id]
   if (b.dataset.sort) Object.assign(s, { down: s.key === b.dataset.key ? !s.down : true, key: b.dataset.key, page: 0 })
@@ -383,17 +553,25 @@ document.addEventListener('click', (e) => {
   // the button was redrawn: keep the keyboard where it was
   $(`t-${id}`).querySelector(b.dataset.sort ? `[data-key="${b.dataset.key}"]` : `[data-by="${b.dataset.by}"]:not(:disabled), [data-page]:not(:disabled)`)?.focus()
 })
-$('project').addEventListener('change', (e) => { location.hash = `${encodeURIComponent(e.target.value)}--${view}` })
-$('days').addEventListener('change', load)
-$('refresh').addEventListener('click', load)
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') for (const d of document.querySelectorAll('.def[open]')) { d.open = false; d.firstElementChild.focus() } })
+document.addEventListener('change', (e) => {
+  const t = e.target
+  if (t.id === 'project') location.hash = `${encodeURIComponent(t.value)}--${view}`
+  if (t.id === 'days') { days = t.value; load() }
+  if (t.id === 'author') { author = t.value; load('github') }
+  if (t.dataset.size) { Object.assign(sorts[t.dataset.size], { size: Number(t.value), page: 0 }); $(`t-${t.dataset.size}`).innerHTML = tableHtml(t.dataset.size) }
+})
+document.addEventListener('input', (e) => { if (e.target.id === 'search') { query = e.target.value; $('t-journal').innerHTML = tableHtml('journal') } })
 window.addEventListener('hashchange', route)
+let drawn = 0
+new ResizeObserver(() => { if ($('main').clientWidth !== drawn) { drawn = $('main').clientWidth; draw() } }).observe($('main'))
 
 async function start() {
   try {
     projects = await (await fetch('projects.json', { cache: 'no-store' })).json()
     if (!projects.length) throw new Error('no projects yet')
   } catch (err) {
-    $('main').innerHTML = `<div class="banner">Analytics needs scripts/factory-dashboard.py: ${esc(err.message)}.</div>`
+    $('main').innerHTML = `<div class="note">Analytics needs scripts/factory-dashboard.py: ${esc(err.message)}.</div>`
     return
   }
   $('project').innerHTML = projects.map((p) => `<option value="${esc(p.slug)}">${esc(p.name)}</option>`).join('')

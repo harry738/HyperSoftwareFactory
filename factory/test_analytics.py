@@ -117,6 +117,9 @@ def test_github_numbers():
     g = analytics.github(raw, 30, NOW)
     s = g["summary"]
     assert (s["merged"], s["findings"], s["human"], s["ci_failed"], s["ci_runs"]) == (1, 1, 1, 1, 2), s
+    assert g["people"][0]["fixed_rate"] == 0 and g["everyone"] == ["op"] and g["weekly"][-1]["reviewed"] == 1, g
+    other = analytics.github(raw, 30, NOW, author="peer")
+    assert other["summary"]["findings"] == other["summary"]["merged"] == 0 and other["everyone"] == ["op"], other
     assert s["lead"]["median"] == 4 and s["addressed_rate"] == 0 and g["security"]["major"]["posted"] == 1, g
     raw["truncated"] = ["CI runs"]
     assert {w["ci_failed"] for w in analytics.github(raw, 30, NOW)["weekly"]} == {None}, "a week not fully read showed a count"
