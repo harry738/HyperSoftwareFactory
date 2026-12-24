@@ -184,6 +184,20 @@ def test_ac_with_no_words_or_out_of_scope_does_not_cover_a_requirement():
     assert acceptance.problems(issue, spec(REQ1, REQ2).replace("it says hello", "Out of scope: is a heading")) == ""
 
 
+def test_requirement_id_repeated_in_any_form_is_refused():
+    only = "Only admins can log in"
+    for again in (f"3. REQ-3: Own thing (AC-1)\n   - REQ-1: {only} (AC-1)\n", f"- [ ] REQ-1: {only} (AC-1)\n", f"3. req-1: {only}\n",
+                  f"### REQ-1: {only}\n", f"\n| REQ-1 | {only} | AC-1 |\n", f"3. [REQ-1] {only}\n", f"3. <b>REQ-1</b>: {only}\n",
+                  f"3. REQ-01: {only}\n", f"3. REQ-**1**: {only}\n", f"3. REQ\u20111: {only}\n"):
+        assert problems(REQ1, REQ2, again) == "REQ-1 is given twice.", again
+    assert problems(REQ1, REQ2, "3. REQ-3: Own thing (AC-1)\n", "4. REQ-10: Own too (AC-1)\n") == ""
+    # An ID in the issue's own words is not a repeat; one more than that is.
+    issue = ISSUE.replace("an hour", "an hour, as REQ-1")
+    said = lambda *more: acceptance.problems(issue, spec(REQ1, REQ2.replace("an hour", "an hour, as REQ-1"), *more))
+    assert said() == "", said()
+    assert said(f"\nAgain, REQ-1: {only}\n") == "REQ-1 is given twice."
+
+
 def test_no_requirements_heading_changes_nothing():
     for plain in (HEAD + AC, HEAD + "> ## Requirements\n> As we discussed.\n>\n" + AC):
         assert acceptance.issue_criteria(plain, acceptance.REQ_HEADING) == []

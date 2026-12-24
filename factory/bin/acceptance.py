@@ -154,6 +154,10 @@ def requirement_problems(issue_md, spec_md, rescoped=False):
         return []
     entries, twice = spec_entries(spec_md, "Requirements", REQ_ENTRY, indented=True)
     acs, own = spec_entries(spec_md)[0], issue_criteria(issue_md)
+    # An ID may be given in any form (a table, a heading, `req-01`), so each may be named only once in the section.
+    said, words = norm(" ".join(section(spec_md, "Requirements"))), " ".join(reqs)
+    count = lambda n, text: len(re.findall(rf"\breq\W*0*{n}\b", text))
+    twice += [f"REQ-{n}" for n in range(1, len(reqs) + 1) if count(n, said) > 1 + count(n, words)]
     why = [f"{i} is given twice." for i in dict.fromkeys(twice)]
     if len(re.findall(r"^##\s+Requirements", spec_md, re.I | re.M)) > 1:  # `section` reads only the first
         why.append("`## Requirements` is given twice.")
