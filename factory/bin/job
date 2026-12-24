@@ -2107,16 +2107,17 @@ def base_red():
     """Read the checks and commit statuses on the base's newest commit and record the failing ones. Any failing
     check counts, required or not. Returns their names, empty when the base is green and None when GitHub can't
     say (what was recorded then stands), and the `line stopped` or `line cleared` line to print, if any. A recorded
-    red base stays red until every check and status on the newest commit has finished, so a commit whose CI is still
-    running, or has not started, is not green."""
+    red base stays red until every check and status on the newest commit has passed, so a commit whose CI is still
+    running, was cancelled, or has not started, is not green."""
     was = red_recorded()
     checks = commit_checks(BASE)
     if checks is None:
         print(f"could not read the checks on {BASE}; the line stays as it was", file=sys.stderr)
         return None, None
     red = sorted({name for name, _, outcome in checks if outcome in RED})
-    if not red and was and (not checks or any(status != "completed" for _, status, _ in checks)):
-        return was, None  # not finished, so not green yet
+    if not red and was and (not checks or any(status != "completed" or outcome not in PASSED
+                                              for _, status, outcome in checks)):
+        return was, None  # unfinished, or cancelled or never run (unproven), so not green yet
     if not red:
         RED_BASE.unlink(missing_ok=True)
         return red, f"line cleared: {BASE} is green" if was else None
