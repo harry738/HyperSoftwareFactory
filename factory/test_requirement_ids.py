@@ -190,7 +190,7 @@ def test_requirement_id_repeated_in_any_form_is_refused():
                   f"### REQ-1: {only}\n", f"\n| REQ-1 | {only} | AC-1 |\n", f"3. [REQ-1] {only}\n", f"3. <b>REQ-1</b>: {only}\n",
                   f"3. REQ-01: {only}\n", f"3. REQ-**1**: {only}\n", f"3. REQ\u20111: {only}\n"):
         assert problems(REQ1, REQ2, again) == "REQ-1 is given twice.", again
-    assert problems(REQ1, REQ2, "3. REQ-3: Own thing (AC-1)\n", "4. REQ-10: Own too (AC-1)\n") == ""
+    assert problems(REQ1, REQ2, "3. REQ-3: Own thing (AC-1)\n", "4. REQ-10: Own too, as REQ-3 (AC-1)\n") == ""
     # An ID in the issue's own words is not a repeat; one more than that is.
     issue = ISSUE.replace("an hour", "an hour, as REQ-1")
     said = lambda *more: acceptance.problems(issue, spec(REQ1, REQ2.replace("an hour", "an hour, as REQ-1"), *more))
@@ -201,11 +201,11 @@ def test_requirement_id_repeated_in_any_form_is_refused():
 def test_second_requirements_heading_in_any_form_is_refused():
     again = "1. REQ-1: Only admins can log in (AC-1)\n"
     for heading in (" ## Requirements", "   ## Requirements", "### Requirements", "# Requirements", "# **Requirements**", "## **Requirements**",
-                    "Requirements\n---", "Requirements\n  ===", "## Functional requirements", "**Requirements**", "Requirements:"):
+                    "Requirements\n---", "Requirements\n  ===", "Functional requirements\n---", "## Functional requirements", "**Requirements**", "Requirements:"):
         for text in (spec(REQ1, REQ2) + f"\n{heading}\n{again}", f"{heading}\n{again}\n" + spec(REQ1, REQ2)):
             assert acceptance.problems(ISSUE, text) == "`## Requirements` is given twice.", text
     for other in ("# Export the requirements\n", "Export the requirements\n===\n", "- the requirements\n---\n", "    ## Requirements\n",
-                  "Meets the requirements\n\n---\n", "## Notes\n---\n"):
+                  "Meets the requirements\n\n---\n", "# Meets the requirements\n---\n", "## Notes\n---\n"):
         assert acceptance.problems(ISSUE, other + spec(REQ1, REQ2)) == "", other
 
 
@@ -225,8 +225,8 @@ def test_requirements_heading_in_a_code_fence_is_not_a_section():
         # The section after the fence is real, and a fence does not carry the requirements.
         assert "twice" in acceptance.problems(ISSUE, spec(REQ1, REQ2) + "\n" + fence + narrow), fence
         assert "REQ-1 must carry" in acceptance.problems(ISSUE, fence.replace(narrow, spec(REQ1, REQ2)) + ACS), fence
-    # Not a fence: a code span on one line, or an indented one, which ends with the list item it is in.
-    for line in ("```a``` b", "   ```"):
+    # Not a fence: a code span on one line, one in a comment, or the closing line of an indented one.
+    for line in ("```a``` b", "   ```", "   ```\n   x\n````", "~~~\n~~~\n  ~~~\nx\n~~~", "<!--\n```\n-->"):
         assert "twice" in acceptance.problems(ISSUE, spec(REQ1, REQ2) + f"\n- x\n{line}\n{narrow}"), line
 
 

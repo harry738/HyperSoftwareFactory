@@ -151,16 +151,18 @@ def problems(issue_md, spec_md, rescoped=False):
 
 
 def indent_fences(text):
-    """`text` with the lines in each code fence indented, so that no heading in one counts. An indented fence is left
-    as it is: it may end with its list item, before its closing line."""
-    fence, lines = "", []
+    """`text` with the lines in each code fence indented, so that no heading in one counts. From an indented fence or
+    an HTML line on, nothing changes: which later lines open or close a fence is no longer sure."""
+    fence, lines, unsure = "", [], False
     for line in text.split("\n"):
         m = re.match(r"(`{3,})[^`]*$|(~{3,})", line)
         if fence and re.fullmatch(rf" {{0,3}}{fence}{fence[0]}*\s*", line):
             fence = ""
         elif fence:
             line = "    " + line
-        elif m:
+        elif re.match(r"\s+(?:`{3}|~{3})|\s*<", line):
+            unsure = True
+        elif m and not unsure:
             fence = m.group(1) or m.group(2)
         lines.append(line)
     return "\n".join(lines)
