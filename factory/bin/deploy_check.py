@@ -28,17 +28,31 @@ def git(repo, *args, **env):
                                "GIT_GRAFT_FILE": os.devnull, "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0", **env})
 
 
+def failed(res):
+    """The error for a git call that failed, in git's own words."""
+    return ValueError(f"git {res.args[1]} failed ({res.returncode}): {res.stderr.strip()}")
+
+
+def git_out(repo, *args, no=None, **env):
+    """What git prints, or None when it exits with no: the code that means a plain no. Raises ValueError on any other."""
+    res = git(repo, *args, **env)
+    if res.returncode and res.returncode != no:
+        raise failed(res)
+    return None if res.returncode else res.stdout
+
+
 def is_commit(repo, sha):
-    return git(repo, "cat-file", "-t", sha).stdout.strip() == "commit"
+    """False when git has no such object or it is not a commit. Raises ValueError when git cannot tell."""
+    if git_out(repo, "cat-file", "-e", sha, no=1) is None:
+        return False
+    return git_out(repo, "cat-file", "-t", sha).strip() == "commit"
 
 
 def changes(repo, old, new, **env):
     """True when new differs from old by more than changelog.d/ fragments: the rule of job unreviewed_files(). Submodule
     changes always count, whatever .gitmodules or the clone's config says to ignore. Raises ValueError when git fails."""
-    res = git(repo, "diff-tree", "-r", "-z", "--raw", "--no-renames", "--ignore-submodules=none", old, new, **env)
-    if res.returncode:
-        raise ValueError(f"git diff-tree failed: {res.stderr.strip()}")
-    out = res.stdout.split("\0")
+    out = git_out(repo, "diff-tree", "-r", "-z", "--raw", "--no-renames", "--ignore-submodules=none", old, new,
+                  **env).split("\0")
     return any(not re.fullmatch(r"changelog\.d/[^/]+\.md", path)
                or {"120000", "160000"} & set(meta.lstrip(":").split()[:2]) for meta, path in zip(out[0::2], out[1::2]))
 
@@ -46,16 +60,21 @@ def changes(repo, old, new, **env):
 def covers(repo, reviewed, commit):
     """True when commit adds exactly the reviewed head to its first parent, as a merge commit or a squash. False when it
     has no parent, the reviewed head is gone or conflicts, or its parent already has all of the reviewed change (a later
-    commit on top of the merge); so a change of changelog.d/ fragments alone is never covered."""
-    parent = git(repo, "rev-parse", "--verify", "-q", f"{commit}^1").stdout.strip()
+    commit on top of the merge); so a change of changelog.d/ fragments alone is never covered. Raises ValueError when git
+    fails."""
+    parent = (git_out(repo, "rev-parse", "--verify", "-q", f"{commit}^1", no=1) or "").strip()
     if not parent or not is_commit(repo, reviewed):
         return False
-    objects = git(repo, "rev-parse", "--path-format=absolute", "--git-path", "objects").stdout.strip()
+    objects = git_out(repo, "rev-parse", "--path-format=absolute", "--git-path", "objects").strip()
     with tempfile.TemporaryDirectory(prefix="factory-deploy-check-") as tmp:  # merge-tree writes objects: not in the clone
         env = {"GIT_OBJECT_DIRECTORY": tmp, "GIT_ALTERNATE_OBJECT_DIRECTORIES": objects}
         merged = git(repo, "merge-tree", "--write-tree", reviewed, parent, **env)
-        if merged.returncode:  # 1 is a conflict: what resolved it was not reviewed
+        if merged.returncode == 1 and merged.stdout:  # a conflict: what resolved it was not reviewed
             return False
+        if merged.returncode:  # 1 without a tree is no conflict: git could not read one of the commits
+            if git_out(repo, "merge-base", reviewed, parent, no=1) is None:  # unrelated histories
+                return False
+            raise failed(merged)
         tree = merged.stdout.split()[0]
         return changes(repo, parent, tree, **env) and not changes(repo, tree, commit, **env)
 

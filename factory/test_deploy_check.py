@@ -260,6 +260,49 @@ def test_replace_refs_and_the_callers_git_environment_change_nothing():
     ok(merged, env={"GIT_DIR": str(TMP / "nowhere"), "GIT_INDEX_FILE": str(TMP / "nowhere")})
 
 
+def test_a_git_failure_is_reported_as_git_says_it():
+    sign(HEAD)
+    at(BASE)
+    moved = commit({"other.txt": "moved\n"})
+    merged = merge(HEAD, moved)
+    ok(merged)
+
+    def fails(why, **kw):
+        refused(merged, why, **kw)
+        err = check(merged, **kw).stderr
+        assert "fetch first" not in err and NONE not in err, err
+
+    fails("dubious ownership", env={"GIT_TEST_ASSUME_DIFFERENT_OWNER": "1", "GIT_CONFIG_NOSYSTEM": "1",
+                                    "GIT_CONFIG_GLOBAL": str(TMP / "no-config")})  # no safe.directory of the caller's
+    # merge-tree also exits 1, as for a conflict, when a commit is missing: here the parent
+    for rev in (f"{HEAD}^{{tree}}", moved):
+        sha = git("rev-parse", rev)
+        obj = REPO / ".git" / "objects" / sha[:2] / sha[2:]
+        obj.rename(TMP / "lost")
+        try:
+            fails(sha)
+        finally:
+            (TMP / "lost").rename(obj)
+    ok(merged)
+
+
+def test_a_bundle_for_an_unrelated_or_missing_head_does_not_hide_a_good_one():
+    sign(HEAD)
+    merged = merge(HEAD, BASE)
+    unrelated = git("commit-tree", f"{BASE}^{{tree}}", "-m", "no shared history")
+    other = FOLDER.parent / "013-other"
+    other.mkdir()
+    try:
+        for sha in (unrelated, "1" * 40):
+            (other / evidence.BUNDLE).write_text(json.dumps({"entries": [{"kind": "commit", "commit": sha}]}),
+                                                 encoding="utf-8")
+            os.utime(other / evidence.BUNDLE, (2 ** 31, 2 ** 31))  # the newest, so it is tried first
+            ok(merged)
+            refused(merge(HEAD, BASE, {"extra.txt": "unreviewed\n"}), NONE)
+    finally:
+        shutil.rmtree(other)
+
+
 def test_it_writes_nothing_and_never_starts_gh():
     sign(HEAD)
     at(BASE)
