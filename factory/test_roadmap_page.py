@@ -6,6 +6,7 @@ Run from anywhere: python factory/test_roadmap_page.py
 Needs Python only. `gh` is a stand-in; no GitHub access and no model calls.
 """
 
+import hashlib
 import html
 import json
 import os
@@ -245,6 +246,53 @@ def test_page_holds_no_time_path_or_version():
     h, text = synced(busy(), **BUSY_GH)
     for bad in (str(h.root), h.root.as_posix(), "project-alpha", "2026", "hsf", "version"):
         assert bad not in text.lower(), bad
+
+
+# Issue #584: stage titles and outcomes on the stations
+def with_info(doc, info):
+    return {**doc, "stage_info": info}
+
+
+def stations(text):
+    return re.findall(r'<li class="station"[^>]*>.*?</li>', section(text, "stations"))
+
+
+def test_stage_info_shows_on_its_station_only():
+    info = {"R1": {"title": "Foundations", "outcome": "The loop runs end to end"}}
+    found = stations(synced(with_info(busy(), info), **BUSY_GH)[1])
+    assert len(found) == 4, found
+    assert ('<div class="stage-title">Foundations</div>'
+            '<div class="stage-outcome meta">The loop runs end to end</div><div class="meta">') in found[0], found[0]
+    for s in found[1:]:
+        assert "stage-title" not in s and "stage-outcome" not in s, s
+    assert "No stage" in found[3]
+
+
+def test_stage_info_text_is_escaped():
+    doc = with_info(busy(), {"R1": {"title": HOSTILE, "outcome": HOSTILE}, "R2": {"title": "x", "outcome": HOSTILE}})
+    text = synced(doc, **BUSY_GH)[1]
+    assert text.count("<script") == 1 and text.count("</script>") == 1, text
+    for raw in ("<img", "<!--", "<img src=x onerror=alert(1)>", '" onmouseover="', "\u0000", "‮"):
+        assert raw not in text, raw
+    part = section(text, "stations")
+    for escaped in ("&lt;/script&gt;", "&lt;img src=x onerror=alert(1)&gt;", "&quot; onmouseover=&quot;", "&amp;amp;"):
+        assert escaped in part, escaped
+
+
+def test_page_without_stage_info_keeps_its_bytes():
+    want = "30bd3b2fdf68d0cd3abe3ed4f52a9bd34a51670128d93a3fc92fca36450b162a"
+    data = page(synced(busy(), **BUSY_GH)[0])
+    assert len(data) == 9006 and hashlib.sha256(data).hexdigest() == want, (len(data), hashlib.sha256(data).hexdigest())
+    assert page(synced(with_info(busy(), {}), **BUSY_GH)[0]) == data
+
+
+def test_stage_info_leaves_the_view_and_table_alone():
+    def outputs(doc):
+        h = synced(doc, **BUSY_GH)[0]
+        return (h.conf / "ROADMAP.md").read_bytes(), run_bytes(h, "view", "--table").stdout
+    info = {"R1": {"title": "Foundations", "outcome": "The loop runs"}, "R3": {"title": "Later", "outcome": "More"}}
+    plain, titled = outputs(busy()), outputs(with_info(busy(), info))
+    assert plain[0] and plain[1] and plain == titled
 
 
 # changes (Issue #585)

@@ -90,7 +90,7 @@ GREEN = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 IMPLEMENTED = {"implemented", "verified", "released"}  # verified and released are implemented, with more evidence
 STATUSES = ("planned", "in progress", "blocked", "implemented", "superseded", "verified", "released")
 
-TOP = ("version", "stages", "current_stage", "scoring", "items", "snapshot")
+TOP = ("version", "stages", "current_stage", "stage_info", "scoring", "items", "snapshot")
 FIELDS = ("id", "title", "stage", "value", "confidence", "effort", "depends_on", "blocker", "pinned",
           "never_queue", "source", "closed", "evidence", "notes")
 SOURCES = ("operator", "import", "review-followup", "failed-job", "ci", "external")
@@ -133,6 +133,25 @@ def check_top(doc, problems):
             stages = s
             if "current_stage" in doc and doc["current_stage"] not in s:
                 problems.append(f"current_stage: {json.dumps(doc['current_stage'])} is not one of stages")
+    if "stage_info" in doc:
+        info = doc["stage_info"]
+        if not isinstance(info, dict):
+            problems.append("stage_info: must be an object keyed by stage")
+        elif "stages" not in doc:
+            problems.append("stage_info: the file has no stages")
+        else:
+            for key, v in info.items():
+                if stages is not None and key not in stages:
+                    problems.append(f"stage_info.{key}: not one of stages")
+                if not isinstance(v, dict):
+                    problems.append(f"stage_info.{key}: must be an object with title and outcome")
+                    continue
+                for name in ("title", "outcome"):
+                    if not (isinstance(v.get(name), str) and v[name]):
+                        problems.append(f"stage_info.{key}.{name}: must be a non-empty string")
+                for name in v:
+                    if name not in ("title", "outcome"):
+                        problems.append(f"stage_info.{key}.{name}: not a stage_info field")
     if "scoring" not in doc:
         problems.append("scoring: missing")
     elif not isinstance(doc["scoring"], dict):
@@ -580,10 +599,9 @@ ul, ol { margin: 0; padding: 0; list-style: none; }
 .now-label { color: var(--s1); margin-left: 0.4rem; }
 .ready { color: var(--s3); }
 .meta { color: var(--muted); font-size: 0.9rem; }
-.inflight li, .changes li { display: flex; flex-wrap: wrap; gap: 0.25rem 0.75rem; padding: 0.4rem 0;
-  border-top: 1px solid var(--line); }
-.inflight li:first-child, .changes li:first-child { border-top: 0; }
-.inflight .title, .changes .title { flex: 1 1 14rem; overflow-wrap: anywhere; }
+.inflight li { display: flex; flex-wrap: wrap; gap: 0.25rem 0.75rem; padding: 0.4rem 0; border-top: 1px solid var(--line); }
+.inflight li:first-child { border-top: 0; }
+.inflight .title { flex: 1 1 14rem; overflow-wrap: anywhere; }
 .filters { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; margin: 0 0 0.75rem; }
 .filters label { display: flex; flex-direction: column; font-size: 0.9rem; color: var(--muted); }
 select, input { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line);
@@ -660,19 +678,23 @@ def render_page(doc, out):
     p.append('</section>')
 
     if "stages" in doc:
-        groups = [(s, [x for x in joined if x[0].get("stage") == s], s == doc["current_stage"]) for s in doc["stages"]]
+        info = doc.get("stage_info", {})
+        groups = [(s, [x for x in joined if x[0].get("stage") == s], s == doc["current_stage"], info.get(s))
+                  for s in doc["stages"]]
         loose = [x for x in joined if "stage" not in x[0]]
-        groups += [("No stage", loose, False)] if loose else []
+        groups += [("No stage", loose, False, None)] if loose else []
     else:
-        groups = [("All items", joined, False)]
+        groups = [("All items", joined, False, None)]
     p += ['<section id="stations" aria-labelledby="stations-h">', '<h2 id="stations-h">Stations</h2>',
           '<ol class="stations">']
-    for name, members, current in groups:
+    for name, members, current, about in groups:
         done = sum(1 for _, e in members if e["status"] in IMPLEMENTED)
         label = ' <span class="now-label">current</span>' if current else ""
         noun = "item" if len(members) == 1 else "items"
+        about = (f'<div class="stage-title">{esc(about["title"])}</div>'
+                 f'<div class="stage-outcome meta">{esc(about["outcome"])}</div>') if about else ""
         p.append(('<li class="station" aria-current="step">' if current else '<li class="station">')
-                 + f'<div class="card{" now" if current else ""}"><div class="name">{esc(name)}{label}</div>'
+                 + f'<div class="card{" now" if current else ""}"><div class="name">{esc(name)}{label}</div>{about}'
                  + f'<div class="meta">{len(members)} {noun}, {done} implemented</div></div></li>')
     p += ['</ol>', '</section>']
 
@@ -692,7 +714,7 @@ def render_page(doc, out):
     if out["changes"]:
         found = {item["id"]: (item, e) for item, e in joined}
         p += ['<section id="changes" aria-labelledby="changes-h">',
-              '<h2 id="changes-h">Changed since the last sync</h2>', '<ul class="changes">']
+              '<h2 id="changes-h">Changed since the last sync</h2>', '<ul class="inflight">']  # the in-flight list's style
         for c in out["changes"]:
             item, e = found[c["id"]]
             was = (f'<span>was {badge(c["from"]["status"])} evidence {esc(c["from"]["evidence"])}</span> '
