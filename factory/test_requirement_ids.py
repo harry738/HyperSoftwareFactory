@@ -171,6 +171,19 @@ def test_out_of_scope_requirement_needs_a_rescope():
     assert "REQ-2 must carry" in problems(REQ1, rescoped=True), "a rescope does not let a requirement go missing"
 
 
+def test_ac_with_no_words_or_out_of_scope_does_not_cover_a_requirement():
+    covered = lambda text, **kw: acceptance.problems(ISSUE, spec("1. REQ-1: Users can log in (AC-3)\n", REQ2) + text, **kw)
+    assert covered("3. AC-3: The log-in page answers. Check: curl\n") == ""
+    for text in ("3. AC-3: Out of scope: later\n", "3. AC-3: Log in works. Out of scope: later\n", "3. AC-3:\n", "3. AC-3: Check: ls\n"):
+        said = covered(text)
+        assert said == "REQ-1 names AC-3, which has no words or is marked out of scope.", (text, said)
+    assert covered("3. AC-3: Out of scope: later\n", rescoped=True) == ""
+    assert "no words" in covered("3. AC-3:\n", rescoped=True), "a rescope does not excuse an empty AC"
+    # The issue's own words may say it, and an explicit narrowing is a person's to decide.
+    issue = ISSUE.replace("it says hello", "Out of scope: is a heading")
+    assert acceptance.problems(issue, spec(REQ1, REQ2).replace("it says hello", "Out of scope: is a heading")) == ""
+
+
 def test_no_requirements_heading_changes_nothing():
     for plain in (HEAD + AC, HEAD + "> ## Requirements\n> As we discussed.\n>\n" + AC):
         assert acceptance.issue_criteria(plain, acceptance.REQ_HEADING) == []

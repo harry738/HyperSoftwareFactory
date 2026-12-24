@@ -153,7 +153,7 @@ def requirement_problems(issue_md, spec_md, rescoped=False):
     if not reqs:
         return []
     entries, twice = spec_entries(spec_md, "Requirements", REQ_ENTRY, indented=True)
-    acs = spec_entries(spec_md)[0]
+    acs, own = spec_entries(spec_md)[0], issue_criteria(issue_md)
     why = [f"{i} is given twice." for i in dict.fromkeys(twice)]
     if len(re.findall(r"^##\s+Requirements", spec_md, re.I | re.M)) > 1:  # `section` reads only the first
         why.append("`## Requirements` is given twice.")
@@ -168,6 +168,10 @@ def requirement_problems(issue_md, spec_md, rescoped=False):
         unknown = [i for i in named if i not in acs]
         if unknown:
             why.append(f"REQ-{n} names {', '.join(unknown)}, which is not under the spec's `## Acceptance criteria`.")
+        hollow = [i for i in named if int(i[3:]) > len(own) and i in acs  # `problems` checks the issue's own ACs
+                  and (re.match(r"\W*(check:|$)", acs[i]) or ("out of scope" in acs[i] and not rescoped))]
+        if hollow:
+            why.append(f"REQ-{n} names {', '.join(hollow)}, which has no words or is marked out of scope.")
         if "out of scope" in rest and not rescoped:
             why.append(f"REQ-{n} is marked out of scope, but intake did not rescope the issue.")
         elif not named and not re.search(r"out of scope:\s*\S", rest):
