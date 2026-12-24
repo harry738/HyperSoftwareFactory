@@ -2,13 +2,19 @@
 missing, unreadable or not run fails the gate, and checks.md says `PROPERTIES: FAIL <ids and states>`. With the key off
 the property runs stay advisory. A fresh ledger never turns a FAIL into a PASS.
 
+The table of ledger states goes to the gate's verdict function, properties_verdict, in this process; a few runs of the
+whole gate prove what feeds it and what it writes, in local and docker mode.
+
 Run from anywhere: python factory/test_property_verdict.py
 No model calls, no network, no Docker: a temporary FACTORY_HOME and git repos, and in docker mode a sitecustomize
 stand-in for proc.run_command.
 """
 
+import importlib.machinery
+import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -28,6 +34,8 @@ PROVEN = {"id": "AC-1", "ac": "AC-1", "check": f"bash {CHECK}", "covers": ["src/
 BOTH = [PROVEN, {**PROVEN, "id": "AC-2", "ac": "AC-2"}]
 OFF = ({}, {"property_ledger": None}, {"property_ledger": False})
 ON = {"property_ledger": True}
+SHA = "0" * 64  # a checks.sh hash for rows no gate wrote
+FRESH = (("revert", "fail"), ("head", "pass"))
 
 # The stand-in container marks its checkout. BREACH gets a line when a property container is given a checkout another
 # container has seen, or when host git runs in one. With the file no-checkout beside this hook, only the gate's own
@@ -72,33 +80,59 @@ def git(cwd, *args):
     return res.stdout.strip()
 
 
+def commit(repo, app):
+    (repo / "src").mkdir(exist_ok=True)
+    (repo / "src" / "app.py").write_text(app, newline="\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "change")
+
+
+def template():
+    """The repo every case starts from: branch `job` (x = 2 plus tests/check.sh), and x = 1 at the merge-base."""
+    repo, bare = TMP / "template", TMP / "origin.git"
+    run_git(["git", "init", "-q", "--bare", "-b", "main", str(bare)])
+    run_git(["git", "clone", "-q", str(bare), str(repo)])
+    commit(repo, "x = 1\n")
+    git(repo, "push", "-q", "origin", "HEAD:main")
+    git(repo, "fetch", "-q", "origin")
+    base = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "-b", "job")
+    (repo / "tests").mkdir()
+    (repo / CHECK).write_text("grep -q 'x = 2' src/app.py\n", newline="\n")
+    commit(repo, "x = 2\n")
+    return repo, base
+
+
+def load_gate():
+    """factory/bin/gate as a module, for properties_verdict; each case puts its own job folder in gate.JOBS."""
+    conf = TMP / "module-home" / "projects" / "demo"
+    conf.mkdir(parents=True)
+    (conf / "config.json").write_text(json.dumps({"base_branch": "main"}))
+    os.environ.update(FACTORY_HOME=str(TMP / "module-home"), FACTORY_PROJECT="demo")
+    loader = importlib.machinery.SourceFileLoader("gate", str(BIN / "gate"))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("gate", loader))
+    loader.exec_module(module)
+    return module
+
+
 class Case:
-    """One job on branch `job` (x = 2 plus tests/check.sh; x = 1 at the merge-base) with `props` in its ledger. The
-    gate can run on it more than once, each time with another project config."""
+    """One job on a copy of the template repo with `props` in its ledger. The gate can run on it more than once, each
+    time with another project config."""
 
     def __init__(self, name, props, spec=SPEC, docker=False, **job):
         tmp = TMP / name
         self.home = tmp / "home"
         self.conf, self.work = self.home / "projects" / "demo", self.home / "work" / "demo"
-        self.d, self.repo, bare = self.work / "jobs" / "j1", self.work / "repo", tmp / "origin.git"
+        self.d, self.repo = self.work / "jobs" / "j1", self.work / "repo"
         (self.d / "round-1").mkdir(parents=True)
         self.conf.mkdir(parents=True)
-        run_git(["git", "init", "-q", "--bare", "-b", "main", str(bare)])
-        run_git(["git", "clone", "-q", str(bare), str(self.repo)])
-        self.commit("x = 1\n")
-        git(self.repo, "push", "-q", "origin", "HEAD:main")
-        git(self.repo, "fetch", "-q", "origin")
-        base = git(self.repo, "rev-parse", "HEAD")
-        git(self.repo, "checkout", "-q", "-b", "job")
-        (self.repo / "tests").mkdir()
-        (self.repo / CHECK).write_text("grep -q 'x = 2' src/app.py\n", newline="\n")
-        self.commit("x = 2\n")
+        shutil.copytree(TEMPLATE, self.repo)
         if spec is not None:
             (self.d / "spec.md").write_text(spec, encoding="utf-8")
-        (self.d / "job.json").write_text(json.dumps({"id": "j1", "worktree": str(self.repo), "round": 1,
-                                                     "branch": "job", **job}))
+        self.job = {"id": "j1", "worktree": str(self.repo), "round": 1, "branch": "job", **job}
+        (self.d / "job.json").write_text(json.dumps(self.job))
         for p in props:
-            ledger.add(self.d, self.repo, base, p["id"], p["check"], p["covers"], p["tests"], ac=p["ac"])
+            ledger.add(self.d, self.repo, BASE, p["id"], p["check"], p["covers"], p["tests"], ac=p["ac"])
         self.hook = None
         if docker:
             (self.home / "config.json").write_text(json.dumps({"runner": "docker"}))
@@ -106,11 +140,16 @@ class Case:
             self.hook.mkdir()
             (self.hook / "sitecustomize.py").write_text(HOOK % (BIN / "proc.py").as_posix())
 
-    def commit(self, app):
-        (self.repo / "src").mkdir(exist_ok=True)
-        (self.repo / "src" / "app.py").write_text(app, newline="\n")
-        git(self.repo, "add", "-A")
-        git(self.repo, "commit", "-q", "-m", "change")
+    def record(self, id, *results):
+        """Result rows at the head, as the gate's runs write them: (mode, result) each."""
+        for mode, result in results:
+            ledger.result(self.d, id, "HEAD", result, repo=self.repo, mode=mode, checks_sha256=SHA)
+
+    def verdict(self, config=ON, others_ok=True, unrun=()):
+        """(PROPERTIES line or None, whether the properties fail the gate), with no run of the gate"""
+        gate.JOBS = self.d.parent
+        return gate.properties_verdict(self.job, self.repo, "HEAD", SHA, gate.proc.property_ledger_on(config),
+                                       others_ok, list(unrun))
 
     def append(self, line):
         with open(self.d / ledger.FILE, "a", encoding="utf-8") as f:
@@ -137,12 +176,21 @@ def header(md):
     return dict(line.split(": ", 1) for line in md.split("\n\n", 1)[0].splitlines())
 
 
-def assert_advisory(case, line, configs=OFF[:1]):
-    for config in configs:
-        code, md, out = case.gate(config)
-        assert code == 0 and md.startswith("GATE: PASS"), (config, md, out)
-        assert header(md)["PROPERTIES"].startswith(line), (config, md)
-        assert "properties: FAIL" not in out and "Properties fail the gate" not in md, (config, md, out)
+def assert_advisory(case, line, config=OFF[0]):
+    code, md, out = case.gate(config)
+    assert code == 0 and md.startswith("GATE: PASS"), (config, md, out)
+    assert header(md)["PROPERTIES"] == line, (config, md)
+    assert "properties: FAIL" not in out and "Properties fail the gate" not in md, (config, md, out)
+
+
+def assert_verdict(case, advisory, enforced):
+    """Off: the phase 1 line (None: no line) and never a failure. On: `FAIL <enforced>`."""
+    for config in OFF:
+        line, fails = case.verdict(config)
+        assert not fails and (line is None if advisory is None else line.startswith(f"PROPERTIES: {advisory}")), line
+    line, fails = case.verdict()
+    assert fails and line.startswith(f"PROPERTIES: FAIL {enforced}"), line
+    return line
 
 
 def assert_fails(case, *names, config=ON, args=(), checks="exit 0\n"):
@@ -155,80 +203,99 @@ def assert_fails(case, *names, config=ON, args=(), checks="exit 0\n"):
     return line
 
 
-def test_a_failing_property_fails_the_gate_for_any_value_that_is_not_off():
-    case = Case("failing", [{**PROVEN, "check": "exit 3"}, BOTH[1]])
-    assert_advisory(case, "1 fresh, 1 failing (AC-1)", OFF)
-    for value in (True, "off", 0, ""):
-        assert assert_fails(case, config={"property_ledger": value}) == "FAIL AC-1 failing", value
+def test_each_bad_state_fails_the_verdict_only_with_the_key_on():
+    for name, results, state in (("failing", [("head", "fail")], "failing"), ("blind", [("head", "pass")], "unproven"),
+                                 ("absent", [("invalid", "fail")], "unproven"), ("never-ran", [], "unproven")):
+        case = Case(name, BOTH)
+        case.record("AC-1", *results)
+        case.record("AC-2", *FRESH)
+        assert assert_verdict(case, f"1 fresh, 1 {state} (AC-1)", f"AC-1 {state}").endswith(f"FAIL AC-1 {state}"), name
+        for value in ("off", 0, ""):  # odd values turn the key on
+            assert case.verdict({"property_ledger": value}) == (f"PROPERTIES: FAIL AC-1 {state}", True), value
 
 
-def test_an_unproven_property_fails_the_gate():
-    blind = Case("blind", [{**PROVEN, "check": "test -f src/app.py"}, BOTH[1]])  # passes with the code reverted too
-    assert_advisory(blind, "1 fresh, 1 unproven (AC-1)")
-    assert assert_fails(blind) == "FAIL AC-1 unproven"
-    absent = Case("absent", [{**PROVEN, "covers": ["src/gone.py", *PROVEN["covers"]]}, BOTH[1]])
-    assert assert_fails(absent) == "FAIL AC-1 unproven"
-
-
-def test_a_stale_property_fails_the_gate():
-    case = Case("stale", BOTH)
-    assert case.gate(ON)[0] == 0
-    case.commit("x = 3\n")  # the covered code moved past the last pass, and the check now fails
-    assert_advisory(case, "2 stale (AC-1 AC-2)")
-    assert assert_fails(case) == "FAIL AC-1 stale, AC-2 stale"
-
-
-def test_an_ac_with_no_row_fails_the_gate_with_or_without_a_ledger():
+def test_an_ac_with_no_row_fails_the_verdict_with_or_without_a_ledger():
     case = Case("missing", [PROVEN])
-    assert_advisory(case, "1 fresh, 1 missing (AC-2)")
-    assert assert_fails(case) == "FAIL AC-2 missing"
+    case.record("AC-1", *FRESH)
+    assert_verdict(case, "1 fresh, 1 missing (AC-2)", "AC-2 missing")
     none = Case("no-ledger", [])
     for config in OFF:
-        code, md, _ = none.gate(config)
-        assert code == 0 and "ropert" not in md and "PROPERTIES" not in md, md
+        assert none.verdict(config) == (None, False), config
     assert not (none.d / ledger.LOCK).exists()  # key off, no ledger: nothing is even read
-    assert assert_fails(none) == "FAIL AC-1 missing, AC-2 missing"
-
-
-def test_a_covered_and_fresh_spec_passes_and_so_does_a_spec_with_no_ac():
-    code, md, out = Case("fresh", BOTH).gate(ON)
-    assert code == 0 and md.startswith("GATE: PASS") and header(md)["PROPERTIES"] == "2 fresh", md
-    assert "properties: FAIL" not in out, out
-    code, md, _ = Case("no-ac", [], spec="# Nothing to prove\n").gate(ON)
-    assert code == 0 and md.startswith("GATE: PASS") and "PROPERTIES" not in md, md
+    assert none.verdict() == ("PROPERTIES: FAIL AC-1 missing, AC-2 missing", True)
+    assert Case("no-ac", [], spec="# Nothing to prove\n").verdict() == (None, False)
 
 
 def test_a_rescoped_job_keeps_its_out_of_scope_exemption():
     spec = "## Acceptance criteria\n1. AC-1: one\n2. AC-2: out of scope: another slice\n"
-    assert Case("rescoped", [PROVEN], spec=spec, intake={"rescoped": True}).gate(ON)[0] == 0
-    assert assert_fails(Case("not-rescoped", [PROVEN], spec=spec)) == "FAIL AC-2 missing"
+    case = Case("rescoped", [PROVEN], spec=spec, intake={"rescoped": True})
+    case.record("AC-1", *FRESH)
+    assert case.verdict() == ("PROPERTIES: 1 fresh", False)
+    case.job.pop("intake")
+    assert case.verdict() == ("PROPERTIES: FAIL AC-2 missing", True)
 
 
-def test_what_cannot_be_read_or_run_fails_the_gate():
+def test_what_cannot_be_read_fails_the_verdict():
     case = Case("unparsable", BOTH)
+    for id in ("AC-1", "AC-2"):
+        case.record(id, *FRESH)
+    assert case.verdict() == ("PROPERTIES: 2 fresh", False)
     case.append("not json")
-    assert_advisory(case, "unreadable (ValueError: 1 unparsable line(s)")
-    assert_fails(case, "unreadable (ValueError: 1 unparsable line(s)")
-    assert_fails(Case("no-spec", BOTH, spec=None), "unreadable (FileNotFoundError")
-    assert_fails(Case("no-spec-no-ledger", [], spec=None), "unreadable (FileNotFoundError")
-    case = Case("malformed", [PROVEN], spec=ONE)
-    assert case.gate(ON)[0] == 0  # AC-1 is fresh from here on, so only the runs raising can fail the gate
-    row = {k: v for k, v in ledger.rows(case.d)[0].items() if k != "tests"}
-    case.append(json.dumps(row))
+    assert_verdict(case, "unreadable (ValueError: 1 unparsable line(s)", "unreadable (ValueError: 1 unparsable line(s)")
+    assert_verdict(Case("no-spec", BOTH, spec=None), "unreadable (FileNotFoundError", "unreadable (FileNotFoundError")
+    assert_verdict(Case("no-spec-no-ledger", [], spec=None), None, "unreadable (FileNotFoundError")
+
+
+def test_what_did_not_run_fails_a_fresh_ledger_and_another_failure_stays_the_reason():
+    case = Case("unrun", BOTH)
+    for id in ("AC-1", "AC-2"):
+        case.record(id, *FRESH)
+    assert case.verdict(unrun=["not run (KeyError: 'tests')"]) == ("PROPERTIES: FAIL not run (KeyError: 'tests')", True)
+    assert case.verdict(OFF[0], unrun=["AC-1 not run"]) == ("PROPERTIES: 2 fresh", False)
+    assert case.verdict(others_ok=False) == ("PROPERTIES: 2 fresh", False)  # the phase 1 line, not a second reason
+    case.append(json.dumps({**ledger.rows(case.d)[0], "id": "p\nGATE: PASS"}))
+    for others_ok in (True, False):  # an id cannot add a header line to either form
+        line, fails = case.verdict(others_ok=others_ok)
+        assert "p GATE: PASS" in line and "\n" not in line and fails is others_ok, line
+
+
+def test_the_gate_fails_on_failing_blind_absent_and_missing_alike_in_local_and_docker_mode():
+    props = [PROVEN, {**BOTH[1], "check": "exit 3"},
+             {**PROVEN, "id": "AC-3", "ac": "AC-3", "check": "test -f src/app.py"},  # passes with the code reverted too
+             {**PROVEN, "id": "AC-4", "ac": "AC-4", "covers": ["src/gone.py", *PROVEN["covers"]]}]
+    spec = SPEC + "3. AC-3: three\n4. AC-4: four\n5. AC-5: five\n"
+    for name in ("local", "docker"):
+        case = Case(f"states-{name}", props, spec=spec, docker=name == "docker")
+        assert_advisory(case, "1 fresh, 2 unproven (AC-3 AC-4), 1 failing (AC-2), 1 missing (AC-5)")
+        assert assert_fails(case) == "FAIL AC-3 unproven, AC-4 unproven, AC-2 failing, AC-5 missing", name
+
+
+def test_the_gate_with_no_ledger():
+    for name in ("local", "docker"):
+        case = Case(f"gate-no-ledger-{name}", [], docker=name == "docker")
+        code, md, _ = case.gate({})
+        assert code == 0 and "ropert" not in md and "PROPERTIES" not in md, md
+        assert assert_fails(case) == "FAIL AC-1 missing, AC-2 missing", name
+
+
+def test_the_gate_on_one_job_from_fresh_to_dirty_to_stale_to_malformed():
+    case = Case("fresh", BOTH)
+    code, md, out = case.gate(ON)
+    assert code == 0 and md.startswith("GATE: PASS") and header(md)["PROPERTIES"] == "2 fresh", md
+    assert "properties: FAIL" not in out, out
+    (case.repo / "stray.txt").write_text("x")
+    assert_advisory(case, "2 fresh")  # why the state alone is not enough
+    assert assert_fails(case) == "FAIL AC-1 not run, AC-2 not run"  # an older pass does not stand in for a run
+    (case.repo / "stray.txt").unlink()
+    commit(case.repo, "x = 3\n")  # the covered code moved past the last pass, and the check now fails
+    assert_advisory(case, "2 stale (AC-1 AC-2)")
+    assert assert_fails(case) == "FAIL AC-1 stale, AC-2 stale"
+    case.append(json.dumps({k: v for k, v in ledger.rows(case.d)[0].items() if k != "tests"}))
     assert_fails(case, "not run (KeyError: 'tests')")
 
 
-def test_an_older_pass_does_not_stand_in_for_a_run_that_did_not_happen():
-    case = Case("dirty", BOTH)
-    assert case.gate(ON)[0] == 0
-    (case.repo / "stray.txt").write_text("x")
-    code, md, _ = case.gate({})
-    assert code == 0 and header(md)["PROPERTIES"] == "2 fresh", md  # why the state alone is not enough
-    assert assert_fails(case) == "FAIL AC-1 not run, AC-2 not run"
-
-
 def test_a_fresh_ledger_never_turns_another_failure_into_a_pass():
-    case = Case("other", BOTH)
+    case = Case("other", [PROVEN], spec=ONE)
     red = case.home / "red"
     checks = f"test ! -e '{red.as_posix()}'\n"  # one checks.sh for every run: another one would make the passes stale
     assert case.gate(ON, checks=checks)[0] == 0
@@ -238,7 +305,7 @@ def test_a_fresh_ledger_never_turns_another_failure_into_a_pass():
             red.write_text("x")
         code, md, out = case.gate({**ON, **config}, checks=checks)
         assert code == 1 and md.startswith("GATE: FAIL"), (config, md, out)
-        assert header(md)["PROPERTIES"] == "2 fresh" and "properties: FAIL" not in out, (config, md, out)
+        assert header(md)["PROPERTIES"] == "1 fresh" and "properties: FAIL" not in out, (config, md, out)
 
 
 def test_gate_merge_applies_the_same_rule():
@@ -246,18 +313,6 @@ def test_gate_merge_applies_the_same_rule():
     assert assert_fails(case, args=("--merge",)) == "FAIL AC-2 missing"
     assert not (case.d / "round-1" / "checks.md").exists()
     assert case.gate({}, "--merge")[0] == 0
-
-
-def test_docker_mode_gives_the_same_verdicts():
-    case = Case("docker", BOTH, docker=True)
-    code, md, out = case.gate(ON)
-    assert code == 0 and header(md)["PROPERTIES"] == "2 fresh", (md, out)
-    assert assert_fails(Case("docker-missing", [], docker=True)) == "FAIL AC-1 missing, AC-2 missing"
-    bad = Case("docker-bad", [{**PROVEN, "check": "exit 3"}, {**BOTH[1], "check": "test -f src/app.py"}], docker=True)
-    assert_advisory(bad, "1 unproven (AC-2), 1 failing (AC-1)")
-    assert assert_fails(bad) == "FAIL AC-2 unproven, AC-1 failing"
-    case.append(json.dumps({k: v for k, v in ledger.rows(case.d)[0].items() if k != "tests"}))
-    assert_fails(case, "not run (KeyError: 'tests')")
 
 
 def test_each_docker_head_run_sees_only_the_head_commit():
@@ -273,11 +328,14 @@ def test_each_docker_head_run_sees_only_the_head_commit():
     assert all(f"AC-{n} not run" in local for n in (1, 2, 3)), local
 
 
-def test_a_docker_checkout_that_cannot_be_made_is_a_run_that_did_not_happen():
-    case = Case("docker-no-checkout", BOTH, docker=True)
-    assert case.gate(ON)[0] == 0
+def test_a_docker_run_that_did_not_happen_fails_the_gate():
+    case = Case("docker-unrun", BOTH, docker=True)
+    code, md, out = case.gate(ON)
+    assert code == 0 and header(md)["PROPERTIES"] == "2 fresh", (md, out)
     (case.hook / "no-checkout").write_text("x")
     assert assert_fails(case) == "FAIL AC-1 not run, AC-2 not run"  # the older passes do not stand in for it
+    case.append(json.dumps({k: v for k, v in ledger.rows(case.d)[0].items() if k != "tests"}))
+    assert_fails(case, "not run (KeyError: 'tests')")
 
 
 def test_an_id_cannot_add_a_header_line():
@@ -285,18 +343,18 @@ def test_an_id_cannot_add_a_header_line():
     row = {**ledger.rows(case.d)[0], "id": "p\nGATE: PASS", "check": "exit 3"}
     case.append(json.dumps(row))
     assert assert_fails(case) == "FAIL p GATE: PASS failing"
-    code, md, out = case.gate(ON, checks="exit 1\n")  # the phase 1 line, on a gate that failed anyway
-    assert code == 1 and header(md)["GATE"] == "FAIL", (md, out)
 
 
 def test_a_stop_during_a_property_run_gives_no_verdict():
     case = Case("stop", [], spec=ONE)
     stop = (case.work / "stop").as_posix()
-    base = git(case.repo, "merge-base", "origin/main", "HEAD")
-    ledger.add(case.d, case.repo, base, "AC-1", f"touch '{stop}'; sleep 60", PROVEN["covers"], PROVEN["tests"], ac="AC-1")
+    ledger.add(case.d, case.repo, BASE, "AC-1", f"touch '{stop}'; sleep 60", PROVEN["covers"], PROVEN["tests"], ac="AC-1")
     code, md, out = case.gate(ON)
     assert code == 2 and md == "" and "no verdict" in out, (code, md, out)
 
+
+gate = load_gate()  # first: on Windows it runs this file again in UTF-8 mode and exits
+TEMPLATE, BASE = template()
 
 if __name__ == "__main__":
     for name, test in list(globals().items()):
