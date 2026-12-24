@@ -251,6 +251,7 @@ def test_a_criterion_the_ledger_cannot_see_fails_the_verdict():
     twice, no_id = "AC-1 is given twice", "a criterion has no AC id: "
     lost, again = "AC-2 is not a numbered criterion under Acceptance", "more than one Acceptance section"
     hidden = {"1. AC-1: another": twice, "2. The app refuses a negative amount.": no_id + "2. The app refuses a negative amount.",
+              "  2. The app refuses a negative amount.": no_id + "2. The app refuses a negative amount.",
               " - refuses": no_id + "- refuses", "### AC-2: two": lost, "| 2 | AC-2 | two |": lost, "   AC-2: two": lost,
               "\n## Error criteria\n1. AC-2: two": lost, "\n## Acceptance criteria for errors\n1. AC-1: one": again}
     case = Case("hidden", [PROVEN], spec=ONE)
@@ -259,10 +260,12 @@ def test_a_criterion_the_ledger_cannot_see_fails_the_verdict():
         (case.d / "spec.md").write_text(ONE + text + "\n", encoding="utf-8")
         assert case.verdict() == (f"PROPERTIES: FAIL unreadable (ValueError: spec.md: {why})", True), text
         assert case.verdict(OFF[0]) == ("PROPERTIES: 1 fresh", False), text  # the key off: as before
-    for text in ("   - a step\n\t- a step\n   more on AC-1", "- NARROWED: AC-2: a person decided", "Run each from the root.",
+    for text in ("   - a step\n\t- a step\n   more on AC-1", "- NARROWED: AC-2: a person decided\n  - a step", "Run each from the root.",
                  "\n## Assumptions\n- AC-1 is one\n- a reason\n- as AC-7 of another issue"):
         (case.d / "spec.md").write_text(ONE + text + "\n", encoding="utf-8")
         assert case.verdict() == ("PROPERTIES: 1 fresh", False), text
+    (case.d / "spec.md").write_text(ONE.replace("1. ", "10. ") + "   - a step\n", encoding="utf-8")
+    assert case.verdict() == ("PROPERTIES: 1 fresh", False)  # Markdown asks for four spaces here, specs use three
 
 
 def test_with_the_key_off_an_empty_ledger_or_spec_says_what_it_did_before():
