@@ -282,6 +282,14 @@ def test_a_rescoped_job_keeps_its_out_of_scope_exemption():
     assert case.verdict() == ("PROPERTIES: 1 fresh", False)
     case.job.pop("intake")
     assert case.verdict() == ("PROPERTIES: FAIL AC-2 missing", True)
+    case.job["intake"] = {"rescoped": True}
+    for two in ("refuse a request that is out of scope", "two\n\nEverything else is out of scope.", "two. Out of scope:",
+                "two\n\nOut of scope: the rest", "a request out of scope: refuse it"):  # words, or another line's: no mark
+        (case.d / "spec.md").write_text(ONE + f"2. AC-2: {two}\n", encoding="utf-8")
+        assert case.verdict() == ("PROPERTIES: FAIL AC-2 missing", True), two
+    for two in ("two. Out of scope: another slice", "two:\n   - a step.\n   **Out of scope:** another slice"):
+        (case.d / "spec.md").write_text(ONE + f"2. AC-2: {two}\n", encoding="utf-8")
+        assert case.verdict() == ("PROPERTIES: 1 fresh", False), two
     exempt = Case("all-exempt", [], spec="## Acceptance criteria\n1. AC-1: out of scope: another slice\n",
                   intake={"rescoped": True})
     assert exempt.verdict() == (None, False)  # no empty PROPERTIES line

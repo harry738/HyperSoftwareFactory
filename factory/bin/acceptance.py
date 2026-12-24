@@ -96,6 +96,13 @@ def hidden(spec_md):
     return "; ".join(why)
 
 
+def marked_out(spec_md):
+    """The AC ids whose own lines carry the mark spec-writer.md asks for: a sentence `Out of scope: <why>`. Not the
+    bare words, and not an unindented line under the list, which spec_entries puts on the last criterion."""
+    own = "\n".join(l for l in spec_md.splitlines() if l[:1].isspace() or l.startswith("## ") or SPEC_ENTRY.fullmatch(l))
+    return {i for i, text in spec_entries(own)[0].items() if re.search(r"(?:^|[.:;!?)] )out of scope: ", text)}
+
+
 def narrowed(spec_md):
     """{AC-N: why} from the spec's `NARROWED: AC-N: <why>` lines. A line with no reason does not count."""
     found = {}

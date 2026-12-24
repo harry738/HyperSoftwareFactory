@@ -695,9 +695,9 @@ def properties_state(job, repo, commit, checks_sha256, enforce):
             raise ValueError("no AC ids in spec.md")
         if enforce and (why := acceptance.hidden(spec)):
             raise ValueError(f"spec.md: {why}")
-        rescoped = bool((job.get("intake") or {}).get("rescoped"))
+        exempt = acceptance.marked_out(spec) if (job.get("intake") or {}).get("rescoped") else ()
         known = {e["id"] for e in entries} | {e["ac"] for e in entries}
-        missing = [ac for ac, text in acs.items() if ac not in known and not (rescoped and "out of scope" in text)]
+        missing = [ac for ac in acs if ac not in known and ac not in exempt]
     except Exception as e:  # noqa: BLE001 - an unreadable ledger or spec is shown, never dropped
         why = f"unreadable ({type(e).__name__}: {e})"
         return f"PROPERTIES: {why}", [why]
