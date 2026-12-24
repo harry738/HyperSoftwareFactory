@@ -1,0 +1,212 @@
+"""RM-013 slice 5: with config.json `plan_gate` on, a job stops after its spec until a person approves that exact spec
+with `job plan`; `job advance <job> build` refuses it otherwise.
+
+Run from anywhere: python factory/test_plan_gate.py
+No model calls, no network: a temporary FACTORY_HOME, real `job` processes, and FACTORY_GH pointed at a stand-in.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+if not sys.flags.utf8_mode:  # as proc.setup() does when run loads: re-exec once, before any files are made
+    sys.exit(subprocess.call([sys.executable, "-X", "utf8", *sys.argv]))
+ROOT = Path(__file__).resolve().parents[1]
+BIN = ROOT / "factory" / "bin"
+sys.path.insert(0, str(BIN))
+import proc  # noqa: E402
+
+TMP = Path(tempfile.mkdtemp(prefix="factory-plan-gate-"))
+HOME, JOBS = TMP / "home", TMP / "home" / "work" / "demo" / "jobs"
+CONFIG = HOME / "projects" / "demo" / "config.json"
+CONFIG.parent.mkdir(parents=True)
+(HOME / "work" / "demo" / "repo").mkdir(parents=True)  # gh runs from the clone
+GH = TMP / "gh.py"  # logs every call; any view is an issue whose author is the operator
+GH.write_text("""import json, sys
+from pathlib import Path
+with (Path(sys.argv[0]).parent / "calls.jsonl").open("a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\\n")
+if "--jq" in sys.argv:
+    print("operator")
+elif "view" in sys.argv:
+    print(json.dumps({"number": 5, "title": "t", "body": "## Acceptance\\n- it works\\n", "author": {"login": "operator"},
+                      "labels": [], "state": "OPEN", "url": "https://example.invalid/5", "comments": []}))
+""")
+os.environ.update(FACTORY_HOME=str(HOME), FACTORY_PROJECT="demo", PYTHONUTF8="1",
+                  FACTORY_GH=shlex.join([Path(sys.executable).as_posix(), GH.as_posix()]))
+for name in ("GH_TOKEN", "GITHUB_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"):
+    os.environ.pop(name, None)
+
+ISSUE = "# Issue #5: t\n\n## Body\n\n> ## Acceptance\n> - it works\n"
+SPEC = "## Acceptance criteria\n1. AC-1: it works. Check: ls\n"
+NARROWED = "## Acceptance criteria\n1. AC-1: it runs. Check: ls\n\nNARROWED: AC-1: too vague\n"
+D = JOBS / "job-5"
+OFF = object()
+
+
+def setup(gate="medium", stage="needs-human", risk="medium", spec=SPEC, central=None, **extra):
+    """A job after its spec; by default one that the plan gate stopped."""
+    (TMP / "calls.jsonl").unlink(missing_ok=True)
+    shutil.rmtree(JOBS, ignore_errors=True)
+    D.mkdir(parents=True)
+    config = json.loads((ROOT / "factory" / "config.json").read_text())
+    CONFIG.write_text(json.dumps({**config, "holdouts": True, **({} if gate is OFF else {"plan_gate": gate})}))
+    (HOME / "config.json").write_text(json.dumps(central or {}))
+    (D / "intake.md").write_text(f"DECISION: ACCEPT\nRISK: {risk}\n\nok\n")
+    (D / "issue.md").write_text(ISSUE)
+    (D / "spec.md").write_text(spec)
+    (D / "decision.md").write_text("ESCALATE\n\n## Why\nx\n")
+    save({"id": "job-5", "issue": 5, "title": "t", "stage": stage, "round": 0, "round_limit": 3, "pr": None,
+          "branch": "factory/job-5", "worktree": str(TMP / "none"), "gate": None, "reviews": {},
+          "intake": {"decision": "ACCEPT", "rescoped": False, "risk": risk, "surfaces": [], "grade": None},
+          "agents": {"reviewers": {"code": "haiku"}}, "ended": None,
+          **({"stopped_in": "spec"} if stage == "needs-human" else {}), **extra})
+
+
+def save(j):
+    (D / "job.json").write_text(json.dumps(j))
+
+
+def load():
+    return json.loads((D / "job.json").read_text())
+
+
+def job(*args):
+    res = subprocess.run([sys.executable, str(BIN / "job"), *args], capture_output=True, text=True, input="")
+    return res.returncode, res.stdout + res.stderr
+
+
+def approvals():
+    path = JOBS / "events.jsonl"
+    return [r for r in map(json.loads, path.read_text().splitlines() if path.exists() else []) if "approval" in r]
+
+
+def calls():
+    path = TMP / "calls.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def refused(*args, why):
+    before = load()
+    code, out = job(*args)
+    assert code == 1 and why in out and "Traceback" not in out, (args, out)
+    assert load() == before and not calls(), (out, calls())
+    return out
+
+
+def test_plan_gate_needs():
+    for config in ({}, {"plan_gate": None}, {"plan_gate": False}):
+        assert not any(proc.plan_gate_needs(config, r) for r in ("low", "medium", "high", None)), config
+    held = lambda v: [r for r in ("low", "medium", "high", None, "odd") if proc.plan_gate_needs({"plan_gate": v}, r)]
+    assert held("high") == ["high", None, "odd"], held("high")
+    assert held("medium") == ["medium", "high", None, "odd"], held("medium")
+    for v in (True, "low", "hihg", 0, "", []):
+        assert held(v) == ["low", "medium", "high", None, "odd"], (v, held(v))
+
+
+def test_advance_refuses_build_without_a_matching_approval():
+    for plan in ({}, {"plan": {"spec_sha256": "0" * 64}}, {"plan": {"spec_sha256": None}}):
+        setup(stage="spec", **plan)
+        refused("advance", "job-5", "build", why="job plan job-5")
+    setup()  # stopped at the gate: a feedback file written by hand is no way round it
+    os.utime(D / "decision.md", (1, 1))
+    (D / "feedback-1.md").write_text("go\n")
+    refused("advance", "job-5", "build", why="job plan job-5")
+    for kw in ({"gate": OFF}, {"gate": None}, {"gate": False}, {"gate": "high"}, {"gate": "medium", "risk": "low"}):
+        setup(stage="spec", **kw)
+        code, out = job("advance", "job-5", "build")
+        assert code == 0 and load()["stage"] == "build" and load()["round"] == 1, (kw, out)
+
+
+def test_preview_then_approve_moves_to_build_round_1():
+    setup()
+    before = load()
+    code, out = job("plan", "job-5")
+    assert code == 0 and load() == before and not calls() and not approvals(), out
+    assert str(D / "spec.md") in out and proc.file_sha256(D / "spec.md") in out, out
+    given = out.split()[-1]
+    assert out.rstrip().endswith(f"job plan job-5 {given}"), out
+    code, out = job("plan", "job-5", given)
+    j = load()
+    assert code == 0 and (j["stage"], j["round"], j["ended"]) == ("build", 1, None) and "stopped_in" not in j, (out, j)
+    assert j["plan"]["spec_sha256"] == proc.file_sha256(D / "spec.md") and j["plan"]["approval"] == given, j["plan"]
+    assert any("--remove-label" in c and "factory:needs-human" in c for c in calls()), calls()
+    assert [(r["approval"], r["target"], r["hash"], r["ok"]) for r in approvals()] == [("plan", "job-5", given, True)]
+    refused_again = job("plan", "job-5", given)
+    assert refused_again[0] == 1 and load() == j, refused_again
+
+
+def test_changed_spec_or_issue_refuses_the_approval():
+    for name in ("spec.md", "issue.md"):
+        setup()
+        given = job("plan", "job-5")[1].split()[-1]
+        with (D / name).open("a") as f:
+            f.write("\n## Notes\nmore\n")
+        refused("plan", "job-5", given, why="is not what approval")
+        assert [(r["approval"], r["ok"]) for r in approvals()] == [("plan", False)], approvals()
+
+
+def test_plan_refuses_wrong_stage_status_spec_broken_contract_and_narrowed():
+    for kw, why in (({"stopped_in": "build"}, "not waiting for"), ({"stage": "spec"}, "not waiting for"),
+                    ({"gate": OFF}, "not waiting for"), ({"risk": "low"}, "not waiting for"),
+                    ({"spec": "STATUS: BLOCKED\n\nno\n"}, "STATUS: BLOCKED"),
+                    ({"spec": SPEC.replace("it works", "it runs")}, "AC-1 must carry"),
+                    ({"spec": NARROWED}, "is narrowed: too vague")):
+        setup(**kw)
+        for args in ((), ("0" * 16,)):
+            refused("plan", "job-5", *args, why=why)
+        assert not approvals(), kw
+
+
+def test_retry_clears_the_plan():
+    setup(plan={"spec_sha256": proc.file_sha256(D / "spec.md")})
+    code, out = job("retry", "job-5", job("retry", "job-5")[1].split()[-1])
+    assert code == 0 and load()["stage"] == "intake" and "plan" not in load(), (out, load())
+
+
+def test_run_spec_step_stops_before_any_builder():
+    spec = importlib.util.spec_from_loader("run_mod", importlib.machinery.SourceFileLoader("run_mod", str(BIN / "run")))
+    run = importlib.util.module_from_spec(spec)
+    setup()
+    spec.loader.exec_module(run)
+    ran = []
+
+    def agent(j, name, *a, **k):
+        ran.append(name)
+        (D / "spec.md").write_text(SPEC)
+        return True
+    run.run_agent = agent
+    shadow = {"council": {"mode": "shadow"}}
+    assert proc.council_mode(shadow, {}) == "shadow"
+    for gate, risk, stops in (("medium", "medium", True), (True, "low", True), ("high", "odd", True),
+                              ("high", "medium", False), (OFF, "high", False), (None, "high", False), (False, "high", False)):
+        ran.clear()
+        setup(gate=gate, risk=risk, stage="spec", central=shadow)
+        run.CONFIG = json.loads(CONFIG.read_text())
+        assert run.step(load()) is (not stops), (gate, risk)
+        j = load()
+        assert ran == ["spec-writer"], ran
+        if stops:
+            assert (j["stage"], j["stopped_in"], j["round"]) == ("needs-human", "spec", 0), j
+            said = (D / "decision.md").read_text()
+            assert "spec.md" in said and "`job plan job-5`" in said and "`job retry job-5`" in said, said
+            assert str(TMP) not in said, said  # it is posted to the issue
+        else:
+            assert (j["stage"], j["round"]) == ("build", 1), (gate, risk, j)
+
+
+if __name__ == "__main__":
+    try:
+        for name, fn in list(globals().items()):
+            if name.startswith("test_"):
+                fn()
+                print("ok", name, flush=True)
+    finally:
+        shutil.rmtree(TMP, ignore_errors=True)

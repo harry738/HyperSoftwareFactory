@@ -320,6 +320,16 @@ def property_ledger_on(config):
     return v is not None and v is not False  # identity, not ==: 0 == False would turn it off
 
 
+def plan_gate_needs(config, risk):
+    """RM-013: whether a person must approve the spec before the build, for a job intake rated `risk`. `plan_gate`
+    missing, null or false: never. "high": high; "medium": medium and high, and in both a missing or unknown risk. Any
+    other value holds every job, so a typo tightens. run and job both ask this."""
+    v = config.get("plan_gate")
+    if v is None or v is False:  # identity, not ==: 0 == False would turn it off
+        return False
+    return risk not in {"high": ("low", "medium"), "medium": ("low",)}.get(v if isinstance(v, str) else "", ())
+
+
 def evidence_gate_on(config):
     """RM-012: whether always_stop requires a verified evidence bundle for the reviewed head. Like property_ledger_on:
     any value but a missing key, null or false turns it on, so a typo tightens. factory/bin/job asks this."""

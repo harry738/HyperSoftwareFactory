@@ -1289,6 +1289,12 @@ def step(j):
                 return stop(j, f"The spec narrows the issue's acceptance criteria: {narrows}\n\n"
                                "Accept it by changing the issue's acceptance list, or reject it with an issue comment that"
                                " the criterion stays; then `job retry` reads the issue again and writes the spec again.")
+            if not why and proc.plan_gate_needs(CONFIG, (j.get("intake") or {}).get("risk")):
+                # RM-013: only the hand-off; job's advance is what refuses the build without an approval
+                return stop(j, "The plan needs your approval before the build starts (`plan_gate` in config.json).\n\n"
+                               f"Read spec.md in the job folder. `job plan {j['id']}` shows the approval for exactly that "
+                               f"spec, and with it starts the build. `job retry {j['id']}` (and RETRY on the dashboard) "
+                               "does not approve it: intake and the spec writer run again.")
             if not why:
                 return advance(j, "build")
             say(j, f"the spec contract refused spec.md: {why}")
