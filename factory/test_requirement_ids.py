@@ -82,6 +82,42 @@ def test_ac_id_inside_the_quoted_words_or_a_later_plain_bullet_does_not_count():
         assert said.startswith("REQ-2 names no acceptance criterion"), (later, said)
 
 
+def test_words_added_to_a_requirement_are_refused():
+    for added in ("Users can log in only if they are admins (AC-1)", "Users can log into the admin page (AC-1)",
+                  "Users can log in (AC-1) only if they are admins", "Users can log in (AC-1, for admins only)",
+                  "Users can log in (admins only) (AC-1)", "Users can log in, AC-1"):
+        said = problems(f"1. REQ-1: {added}\n", REQ2)
+        assert said.startswith("REQ-1 adds words to the issue's requirement 1"), (added, said)
+    before = problems("1. REQ-1: Only admins, not all users can log in (AC-1)\n", REQ2)
+    assert before.startswith("REQ-1 must carry"), before
+    for mark in ("only for admins. Out of scope: the rest", "(AC-1) Out of scope: the rest"):
+        said = problems(f"1. REQ-1: Users can log in {mark}\n", REQ2, rescoped=True)
+        assert said.startswith("REQ-1 adds words"), (mark, said)
+    for kept in ("Users can log in. (AC-1)", "Users can `log in` (`AC-1`, AC-2).", "Users can log in: (AC-1 and AC-2)"):
+        assert problems(f"1. REQ-1: {kept}\n", REQ2) == "", kept
+    assert problems("1. REQ-1: Users can log in (out of scope: later)\n", REQ2, rescoped=True) == ""
+
+
+def test_requirement_words_do_not_eat_the_mapping_or_the_mark():
+    for words in ("1", "AC-1", "scope"):
+        issue = HEAD + f"> ## Requirements\n> - {words}\n>\n" + AC
+        assert acceptance.problems(issue, spec(f"1. REQ-1: {words} (AC-1)\n")) == "", words
+        marked = spec(f"1. REQ-1: {words}. Out of scope: later\n")
+        assert acceptance.problems(issue, marked) == "REQ-1 is marked out of scope, but intake did not rescope the issue.", words
+        assert acceptance.problems(issue, marked, rescoped=True) == "", words
+
+
+def test_indented_heading_words_go_on_the_requirement():
+    for inner in ("acceptance:", "Out of scope:", "**Notes**", "requirements:"):
+        issue = HEAD + f"> ## Requirements\n> - one\n>   {inner}\n>   more\n> - two\n>\n" + AC
+        got = acceptance.issue_criteria(issue, acceptance.REQ_HEADING)
+        assert got == [f"one {inner.strip('*').lower()} more", "two"], (inner, got)
+    # Unindented, each still ends the list, also with a space after it.
+    for end in ("Acceptance:", "Out of scope: ", "**Notes** "):
+        issue = HEAD + f"> Requirements:\n> - one\n> {end}\n> - not one\n"
+        assert acceptance.issue_criteria(issue, acceptance.REQ_HEADING) == ["one"], end
+
+
 def test_duplicate_req_id_is_refused():
     assert problems(REQ1, REQ2, REQ1) == "REQ-1 is given twice."
 

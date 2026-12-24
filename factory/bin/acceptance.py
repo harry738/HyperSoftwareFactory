@@ -17,8 +17,8 @@ same way. The spec carries each as `OOS-N: <the issue's words>` under `## Out of
 `OOS-N: RESPECTED` or `VIOLATED` under `## Scope`; a VIOLATED or missing verdict counts like a FAIL.
 
 Stable requirement IDs: the list items under the issue's `Requirements` heading get IDs REQ-1, REQ-2, ... the same
-way. The spec carries each as `REQ-N: <the issue's words> (AC-1, AC-3)` under `## Requirements`, naming at least one
-AC ID it has, so the verdicts on those ACs cover the requirement (`requirement_problems`)."""
+way. The spec carries each as `REQ-N: <the issue's words> (AC-1, AC-3)` under `## Requirements`, with no words added,
+naming at least one AC ID it has, so the verdicts on those ACs cover the requirement (`requirement_problems`)."""
 
 import re
 
@@ -31,6 +31,7 @@ LABEL = re.compile(r"[A-Za-z][^:]{0,60}:")  # `Out of scope:` on a line of its o
 ITEM = re.compile(r"(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.*)")
 SPEC_ENTRY, SCOPE_ENTRY, REQ_ENTRY = (
     re.compile(rf"(\s*)((?:[-*+]|\d+[.)])?)\s*[*_`]*({p}-\d+)\b[*_`]*[:.)]?\s*(.*)") for p in ("AC", "OOS", "REQ"))
+REQ_END = re.compile(r"\(\s*ac-\d+(?:(?:\s*,|,? and)\s*ac-\d+)*\s*\)|\(?out of scope:\s*[^\s)].*")  # all that may follow a REQ
 NARROWED = re.compile(r"\s*(?:[-*+]\s+)?[*_`]*NARROWED:[*_`]*\s*[*_`]*(AC-\d+)\b[*_`]*\W*(.*)")
 VERDICT = re.compile(r"\b(AC-\d+)\b\W*(PASS|FAIL)\b")
 SCOPE_VERDICT = re.compile(r"\b(OOS-\d+)\b\W*(RESPECTED|VIOLATED)\b")
@@ -52,14 +53,16 @@ def issue_criteria(issue_md, heading=ISSUE_HEADING):
     criteria, inside = [], False
     for line in issue_body(issue_md):
         bare = line.strip()
-        if heading.fullmatch(bare):
+        # Inside a requirement, an indented `Acceptance:` or the like is the requirement's own words, not a heading.
+        head = line.rstrip() if heading is REQ_HEADING and criteria else bare
+        if heading.fullmatch(head):
             inside = True
             continue
         if not inside:
             continue
-        if OTHER_HEADING.match(bare) or (criteria and LABEL.fullmatch(line)):
+        if OTHER_HEADING.match(head) or (criteria and LABEL.fullmatch(line)):
             break
-        if heading is REQ_HEADING and (ISSUE_HEADING.fullmatch(bare) or SCOPE_HEADING.fullmatch(bare)):
+        if heading is REQ_HEADING and (ISSUE_HEADING.fullmatch(head) or SCOPE_HEADING.fullmatch(head)):
             break  # an empty `Requirements:` does not take the next list's items
         item = ITEM.fullmatch(line)
         if item:
@@ -145,11 +148,11 @@ def requirement_problems(issue_md, spec_md, rescoped=False):
     why = [f"{i} is given twice." for i in dict.fromkeys(twice)]
     for n, req in enumerate(reqs, 1):
         text = entries.get(f"REQ-{n}", "")
-        if req not in text:
+        if not text.startswith(req):
             why.append(f"REQ-{n} must carry the issue's requirement {n} word for word under `## Requirements`: \"{req}\".")
             continue
         # ponytail: checks that the ACs named exist, not that they cover the requirement; the reviewers judge that.
-        rest = text.replace(req, " ")  # an AC ID in the issue's own words is not the mapping
+        rest = text[len(req):].lstrip(" .;:,")  # an AC ID in the issue's own words is not the mapping
         named = [i.upper() for i in dict.fromkeys(re.findall(r"\bac-\d+\b", rest))]
         unknown = [i for i in named if i not in acs]
         if unknown:
@@ -158,6 +161,9 @@ def requirement_problems(issue_md, spec_md, rescoped=False):
             why.append(f"REQ-{n} is marked out of scope, but intake did not rescope the issue.")
         elif not named and not re.search(r"out of scope:\s*\S", rest):
             why.append(f"REQ-{n} names no acceptance criterion: end it with the AC IDs that cover it, like `(AC-1, AC-3)`.")
+        elif not REQ_END.fullmatch(rest):
+            why.append(f"REQ-{n} adds words to the issue's requirement {n}: after \"{req}\" write only the AC IDs that"
+                       " cover it, like `(AC-1, AC-3)`.")
     return why
 
 
