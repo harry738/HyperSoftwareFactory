@@ -270,6 +270,10 @@ def test_what_no_bundle_covers_and_what_is_not_a_full_commit_id():
     refused(git("rev-parse", f"{merged}^{{tree}}"), "fetch")  # an object, but not a commit
     refused(merged, "no project", project="nope")
     refused(merged, "no project", project="../demo")
+    for args in ((), (merged, "x")):  # no commit, and one word too many: the usage, not a pass or a crash
+        res = subprocess.run([sys.executable, str(FACTORY), "evidence", "deploy-check", "demo", *args],
+                             capture_output=True, text=True, env={**os.environ, "FACTORY_HOME": str(HOME)})
+        assert res.returncode and "Traceback" not in res.stderr, res
 
 
 def test_unreadable_bundles_are_counted_and_do_not_hide_a_good_one():
