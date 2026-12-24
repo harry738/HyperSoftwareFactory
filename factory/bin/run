@@ -61,6 +61,11 @@ cost cap is what it reserved. The reservations never add up past either budget, 
 settles the reservation, at its real cost or, when it reported none, at the reservation; an attempt that never ran
 releases it. Every open reservation counts against today's room, whatever day it was made, since its usage row is
 charged to the day it settles.
+A reviewer refused for the job's budget while the job's own reservations still hold room waits for them to settle
+and tries again, every RESERVE_WAIT seconds, until it reserves or no hold of the job is left (#596). When several
+reviewers start together, the security reviewer's first reservation try goes before the others'. Reviewers refused
+for the job's budget stop the job once, after the round's reviewers end, with a reason that starts "Review
+incomplete" and names each reviewer that did not run.
 
 Before a job moves, the run claims it (factory/bin/claim.py, RM-014): one atomic claim file per job with an owner
 and a five-minute lease, renewed by a heartbeat while its stages run and released when the run leaves the job. A job
@@ -199,6 +204,7 @@ RESERVATIONS = JOBS / "reservations.json"  # attempts running now, each holding 
 # A reservation older than this was left by a run that died: no attempt can still be running for it (watch kills an
 # attempt past TIMEOUT, twice at most when it restarts for new MCP tools), so it no longer counts.
 RESERVATION_LIFE = 2 * TIMEOUT + 600
+RESERVE_WAIT = 2  # seconds between a refused reviewer's tries while its job's own reservations fill the budget (#596)
 # RM-014: this run's claim on the job it works, renewed by a heartbeat thread while it works the job and checked
 # before each step. A run killed mid-stage leaves a claim that expires within LEASE, for the next run to recover.
 # ponytail: a killed attempt's budget reservation still counts until RESERVATION_LIFE, and its agent may live on.
@@ -503,18 +509,25 @@ def save(held):
     os.replace(part, RESERVATIONS)
 
 
-def reserve(j, agent):
+def reserve(j, agent, wait=False):
     """Before an attempt: reserve its cost against the job and daily budgets, so the reservations of attempts running
     at once never add up past either. Returns (reservation id, dollars reserved, which is the attempt's cost cap), or
-    (None, why it may not start); raises Halt when today's budget is spent."""
-    with budget_lock() as held:
-        why, usd = budget_room(j, agent, held)
-        if why:
-            return None, why
-        rid = uuid.uuid4().hex
-        held[rid] = {"job": j["id"], "agent": agent, "usd": usd, "at": time.time(), "lab": "claude"}
-        save(held)
-        return rid, usd
+    (None, why it may not start); raises Halt when today's budget is spent. With `wait` (reviewers only, #596) a
+    refusal while the job's own reservations are open waits for them, outside the lock, and tries again; it returns
+    (None, None) when this run lost its claim on the job meanwhile."""
+    while True:
+        with budget_lock() as held:
+            why, usd = budget_room(j, agent, held)
+            if not why:
+                rid = uuid.uuid4().hex
+                held[rid] = {"job": j["id"], "agent": agent, "usd": usd, "at": time.time(), "lab": "claude"}
+                save(held)
+                return rid, usd
+            if not wait or not any(r["job"] == j["id"] for r in held.values()):  # spent money alone leaves no room
+                return None, why
+        time.sleep(RESERVE_WAIT)
+        if lost(j["id"]):
+            return None, None
 
 
 def release(rid):
@@ -590,20 +603,25 @@ def quota_seen(j, agent, started, ran):
                                 encoding="utf-8")
 
 
-def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None, policy=None):
+def run_agent(j, agent, message, model=None, resume=None, allow=None, tools=None, policy=None,
+              after=None, done=None, refused=None):
     """One stage: a headless Claude Code run, inside its limits. True when it finished cleanly.
     `tools` narrows which tools exist, `allow` what they may do without asking; the rest is denied.
     However it ends, a reservation an attempt took and did not settle is released. `policy` is the sha256 of the
-    policy.md the stage was handed, for its usage rows (RM-060)."""
+    policy.md the stage was handed, for its usage rows (RM-060). Reviewers only (#596): the first reservation try
+    waits for the event `after` and sets `done` once it ends; with `refused`, a refusal for the job's budget waits
+    for the job's own reservations, and a final one is put in `refused` (agent -> why) instead of stopping the job."""
     reserved = []
     try:
-        return attempts(j, agent, message, reserved, model, resume, allow, tools, policy)
+        return attempts(j, agent, message, reserved, model, resume, allow, tools, policy, after, done, refused)
     finally:
+        if done is not None:  # the stage ended before its first reservation try: never leave the others blocked
+            done.set()
         for rid in reserved:
             release(rid)
 
 
-def attempts(j, agent, message, reserved, model, resume, allow, tools, policy=None):
+def attempts(j, agent, message, reserved, model, resume, allow, tools, policy=None, after=None, done=None, refused=None):
     d = JOBS / j["id"]
     definition = agent_definition(agent)
     definition["model"] = model or definition["model"]
@@ -682,8 +700,20 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools, policy=No
             time.sleep(max(wait, seconds_until(not_before)))
             # Every attempt, not only the first: a retry or a model further down the ladder spends too.
             over_quota(j, agent)
-            rid, cap = reserve(j, agent)
+            if after is not None:  # #596: the security reviewer's first reservation try goes first
+                after.wait()
+                after = None
+            try:
+                rid, cap = reserve(j, agent, wait=refused is not None)
+            finally:
+                if done is not None:
+                    done.set()
             if rid is None:
+                if cap is None:  # lost the claim while waiting for the job's own reservations
+                    return say(j, f"{agent} stopped: this run lost its claim on the job")
+                if refused is not None:  # review() stops the job once, naming every reviewer that did not run
+                    refused[agent] = cap
+                    return False
                 return stop(j, cap)
             reserved.append(rid)
             grants, denied = mcp_rules()
@@ -1140,6 +1170,31 @@ def merge_main(j):
     return False
 
 
+def run_reviewers(j, names, one, together):
+    """Run one(r, **turn) for each reviewer, all at once when `together` (security's first reservation try before the
+    others'), else in turn. False when one failed; reviewers refused for the job's budget stop the job once, after
+    all of them ended, naming each that did not run (#596)."""
+    refused = {}
+    first = threading.Event() if together and "security" in names and len(names) > 1 else None
+
+    def each(r):
+        mine = r == "security"
+        return one(r, after=None if mine else first, done=first if mine else None, refused=refused)
+    if together:
+        with ThreadPoolExecutor(max_workers=len(names) or 1) as pool:  # reviewers run in parallel; wait for all
+            ok = all(list(pool.map(each, names)))
+    else:
+        ok = True
+        for r in names:
+            if not each(r) and f"reviewer-{r}" not in refused:
+                ok = False
+                break
+    if refused:
+        out = [a for a in (f"reviewer-{r}" for r in j["agents"]["reviewers"]) if a in refused]
+        return stop(j, f"Review incomplete: {', '.join(out)} did not run. {refused[out[0]]}")
+    return ok
+
+
 def review(j):
     if merge_main(j):  # don't pay for reviews of a branch that cannot merge
         return True
@@ -1184,7 +1239,7 @@ def review(j):
     cite = (f" The project's policy is in round-{n}/policy.md: read it, do not change it, and cite each of its rules "
             "your verdict applies.") if policy else ""
 
-    def one(r, extra="", resume=None):
+    def one(r, extra="", resume=None, **turn):
         page = f" Port: {port(j, 1)}." if r in {"ux", "ui"} else ""
         if page and DOCKER:  # the launcher starts the dev server beside the page reviewers' containers, under this name
             page += f" Dev server: http://{proc.DEV_SERVER}:{port(j, 1)}."
@@ -1199,7 +1254,7 @@ def review(j):
         tools = ["Read", "Grep", "Glob", "Write", *(["Bash"] if page else [])]
         read = f" You cannot run git: the commits and the diff are in round-{n}/changes.diff."
         ok = run_agent(j, f"reviewer-{r}", f"Review round {n}.{page}{read}{cite}{extra}", model=reviewers[r], resume=resume,
-                       allow=allow, tools=tools, policy=policy)
+                       allow=allow, tools=tools, policy=policy, **turn)
         copy = rd / "policy.md"  # a page reviewer's node can write anywhere: the rules the others read must not move
         if policy and (not copy.is_file() or hashlib.sha256(copy.read_bytes()).hexdigest() != policy):
             (rd / "policy-tampered").touch()  # the next review() drops the copy and the round's verdicts
@@ -1214,9 +1269,8 @@ def review(j):
         return ok
 
     missing = [r for r in reviewers if not (rd / f"review-{r}.md").exists()]
-    with ThreadPoolExecutor(max_workers=len(missing) or 1) as pool:  # reviewers run in parallel; wait for all
-        if not all(list(pool.map(one, missing))):
-            return False
+    if not run_reviewers(j, missing, one, together=True):
+        return False
     for attempt in (1, 2):
         if DOCKER:  # what is in the job's clone now, taken into the engine's clone as after a build
             ok, said = job("import", j["id"])
@@ -1244,8 +1298,9 @@ def review(j):
         back = [r for r in reviewers if not (rd / f"review-{r}.md").exists()] or re.findall(r"review-(\w+)\.md has no", why)
         if attempt == 2 or not back:
             return say(j, why)
-        if not all(one(r, f" The factory could not accept your review: {why}. Write review-{r}.md.",
-                       last_session(j, f"reviewer-{r}")) for r in back):
+        if not run_reviewers(j, back, lambda r, **turn: one(
+                r, f" The factory could not accept your review: {why}. Write review-{r}.md.",
+                last_session(j, f"reviewer-{r}"), **turn), together=False):
             return False
 
 
