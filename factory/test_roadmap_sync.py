@@ -164,7 +164,7 @@ def test_sync_writes_the_status_file():
     last = res.stdout.splitlines()[-1]
     assert last.startswith("synced: ") and str(h.status) in last, res.stdout
     assert last.endswith(": 1 items, 0 unmapped, 0 mismatches"), last
-    assert list(out) == ["version", "items", "missing", "unmapped", "mismatches", "mismatch_counts"], out
+    assert list(out) == ["version", "items", "missing", "unmapped", "mismatches", "mismatch_counts", "changes"], out
     assert out["mismatch_counts"] == {"4": 0, "5": 0, "6": 0, "7": 0, "8": 0, "total": 0}, out
 
 
@@ -528,6 +528,84 @@ def test_an_unexpected_error_logs_a_line():
     assert "roadmap: unexpected error" in res.stderr, res.stderr
     [line] = h.runs()
     assert_failed_line(line, "error", "run")
+
+
+# 14
+def state(status, evidence="none"):
+    return {"status": status, "evidence": evidence}
+
+
+def test_changes_since_the_last_sync():
+    h = Home(roadmap(item("R1.1"), item("R1.2", {"as": "done"}), item("R1.4")),
+             issues=[issue(13, "Done (R1.2)", "CLOSED")], prs=[pr(31, "MERGED", closes=[13])])
+    assert h.sync()[1]["changes"] == []
+    h.set_roadmap(roadmap(item("R1.1"), item("R1.2", {"as": "done"}), item("R1.3"), item("R1.4")))
+    h.set_gh([issue(12, "Thing (R1.1)"), issue(13, "Done (R1.2)", "CLOSED")],
+             [pr(31, "MERGED", closes=[13], checks=GREEN)])
+    out = h.sync()[1]
+    assert out["changes"] == [
+        {"id": "R1.1", "from": state("planned"), "to": state("in progress")},
+        {"id": "R1.2", "from": state("implemented"), "to": state("implemented", "stand-in tested")},
+        {"id": "R1.3", "from": None, "to": state("planned")},
+    ], out["changes"]
+    assert [list(c) for c in out["changes"]] == [["id", "from", "to"]] * 3
+    assert list(out["changes"][0]["from"]) == ["status", "evidence"]
+    assert list(out)[-1] == "changes", list(out)
+
+
+def test_first_sync_has_no_changes():
+    h = Home(roadmap(item("R1.1")))
+    out = h.sync()[1]
+    assert out["changes"] == [] and '"changes": []' in h.status.read_text(encoding="utf-8"), out
+
+
+def test_only_status_and_evidence_are_changes():
+    h = Home(roadmap(item("R1.1"), item("R1.2")), issues=[issue(12, "Thing (R1.1)")])
+    first = h.sync()[1]
+    h.set_roadmap(roadmap(item("R1.1"), item("R1.2"), dict(item("R1.0"), pinned=True)))
+    h.set_gh([issue(12, "Thing (R1.1)"), issue(14, "More (R1.1)")])
+    out = h.sync()[1]
+    assert len(entry(out, "R1.1")["issues"]) == 2 and entry(out, "R1.2")["rank"] != entry(first, "R1.2")["rank"]
+    assert out["changes"] == [{"id": "R1.0", "from": None, "to": state("planned")}], out["changes"]
+
+
+def test_changes_sort_numbers_as_numbers():
+    h = Home(roadmap(item("R1.1")))
+    h.sync()
+    h.set_roadmap(roadmap(item("R1.10"), item("R1.1"), item("R1.9")))
+    assert [c["id"] for c in h.sync()[1]["changes"]] == ["R1.9", "R1.10"]
+
+
+def test_a_removed_item_is_not_a_change_and_comes_back_as_added():
+    h = Home(roadmap(item("R1.1"), item("R1.9")))
+    h.sync()
+    h.set_roadmap(roadmap(item("R1.1")))
+    out = h.sync()[1]
+    assert out["missing"] == ["R1.9"] and out["changes"] == [], out
+    h.set_roadmap(roadmap(item("R1.1"), item("R1.9")))
+    out = h.sync()[1]
+    assert out["changes"] == [{"id": "R1.9", "from": None, "to": {"status": "planned", "evidence": "none"}}], out
+
+
+def test_previous_item_with_a_bad_status_or_evidence_halts():
+    h = Home(roadmap(item("R1.1")))
+    h.sync()
+    good = json.loads(h.status.read_text(encoding="utf-8"))
+    view_before, page_before = (h.conf / "ROADMAP.md").read_bytes(), (h.conf / "ROADMAP.html").read_bytes()
+    cases = ({"status": None}, {"status": 3}, {"status": ["planned"]}, {"status": "<script>alert(1)</script>"},
+             {"evidence": None}, {"evidence": "real-project verified"})
+    for case in cases:
+        bad = json.loads(json.dumps(good))
+        for k, v in case.items():
+            if v is None:
+                del bad["items"][0][k]
+            else:
+                bad["items"][0][k] = v
+        h.status.write_text(json.dumps(bad), encoding="utf-8")
+        before = h.status.read_bytes()
+        assert_halted(h, before, view_before, page_before)
+        res = h.run()
+        assert "Traceback" not in res.stderr and "is not a roadmap status file" in res.stderr, (case, res.stderr)
 
 
 if __name__ == "__main__":
