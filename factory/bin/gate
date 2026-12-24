@@ -175,6 +175,7 @@ def protected_changes(worktree, ref="HEAD"):
     `worktree`) added, modified, deleted, or renamed or copied in or out of."""
     patterns = protected_patterns()
     # -z: a path with a quote, tab or non-ASCII byte comes back unquoted, so `.github/*` still matches it
+    # rename-ok: R and C records are read with both their paths below
     tokens = git(worktree, "diff", "-z", "--name-status", f"origin/{CONFIG['base_branch']}...{ref}").split("\0")
     hits = []
     while len(tokens) > 1:
