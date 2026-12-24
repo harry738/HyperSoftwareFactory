@@ -183,7 +183,7 @@ def requirement_problems(issue_md, spec_md, rescoped=False):
     if not reqs:
         return []
     acs, own = spec_entries(spec_md)[0], issue_criteria(issue_md)
-    spec_md = indent_fences(spec_md)
+    spec_md = indent_fences(re.sub(r"[\v\f\x1c-\x1e\x85\u2028\u2029]", " ", spec_md))  # `splitlines` ends a line at these
     entries, twice = spec_entries(spec_md, "Requirements", REQ_ENTRY, indented=True)
     # An ID may be given in any form (a table, a heading, `req-01`), so each may be named only once in the section.
     said, words = norm(" ".join(section(spec_md, "Requirements"))), " ".join(reqs)

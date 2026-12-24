@@ -246,6 +246,12 @@ def test_html_block_right_under_an_issue_item_ends_it():
         assert acceptance.problems(issue, spec(REQ1, REQ2)).startswith("REQ-1 must carry"), words
 
 
+def test_words_after_an_unusual_line_separator_are_added_words():
+    for mark in "\v\f\x1c\x1d\x1e\x85\u2028\u2029":  # str.splitlines ends a line at each; Markdown does not
+        said = problems(f"1. REQ-1: Users can log in (AC-1){mark}{mark}only if they are admins\n", REQ2)
+        assert said.startswith("REQ-1 adds words"), (mark, said)
+
+
 def test_no_requirements_heading_changes_nothing():
     for plain in (HEAD + AC, HEAD + "> ## Requirements\n> As we discussed.\n>\n" + AC):
         assert acceptance.issue_criteria(plain, acceptance.REQ_HEADING) == []
