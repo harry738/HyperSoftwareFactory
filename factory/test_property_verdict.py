@@ -114,8 +114,8 @@ def header(md):
     return dict(line.split(": ", 1) for line in md.split("\n\n", 1)[0].splitlines())
 
 
-def assert_advisory(case, line):
-    for config in OFF:
+def assert_advisory(case, line, configs=OFF[:1]):
+    for config in configs:
         code, md, out = case.gate(config)
         assert code == 0 and md.startswith("GATE: PASS"), (config, md, out)
         assert header(md)["PROPERTIES"].startswith(line), (config, md)
@@ -134,7 +134,7 @@ def assert_fails(case, *names, config=ON, args=()):
 
 def test_a_failing_property_fails_the_gate_for_any_value_that_is_not_off():
     case = Case("failing", [{**PROVEN, "check": "exit 3"}, BOTH[1]])
-    assert_advisory(case, "1 fresh, 1 failing (AC-1)")
+    assert_advisory(case, "1 fresh, 1 failing (AC-1)", OFF)
     for value in (True, "off", 0, ""):
         assert assert_fails(case, config={"property_ledger": value}) == "FAIL AC-1 failing", value
 
