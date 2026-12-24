@@ -237,16 +237,37 @@ def test_unreadable_bundles_are_counted_and_do_not_hide_a_good_one():
     sign(HEAD)
     merged = merge(HEAD, BASE)
     texts = {"1-bad": "not json", "2-list": "[]", "3-ref": '{"entries": [{"kind": "commit", "commit": "--help"}]}',
-             "4-num": '{"entries": [{"kind": "commit", "commit": 7}, 3]}', "5-none": '{"entries": null}'}
+             "4-num": '{"entries": [{"kind": "commit", "commit": 7}, 3]}', "5-none": '{"entries": null}',
+             "6-deep": "[" * 200000}
     try:
         for name, text in texts.items():
             (FOLDER.parent / name).mkdir()
             (FOLDER.parent / name / evidence.BUNDLE).write_text(text, encoding="utf-8")
         ok(merged)
-        refused(BASE, "5 unreadable")
+        refused(BASE, "6 unreadable")
     finally:
         for name in texts:
             shutil.rmtree(FOLDER.parent / name)
+
+
+def test_a_bundle_that_breaks_the_check_does_not_hide_a_good_one():
+    sign(HEAD)
+    merged = merge(HEAD, BASE)
+    b = json.loads((FOLDER / evidence.BUNDLE).read_text(encoding="utf-8"))
+    b["entries"][0]["job"] = "\ud800"  # it has no UTF-8, so its hash raises
+    other = FOLDER.parent / "013-other"
+    other.mkdir()
+    bad = other / evidence.BUNDLE
+    try:
+        bad.write_text(json.dumps(b), encoding="utf-8")
+        os.utime(bad, (2 ** 31, 2 ** 31))  # the newest, so it is tried first
+        ok(merged)
+        bad.unlink()
+        if os.name != "nt":  # Windows: a link needs a privilege
+            bad.symlink_to(other / "gone")
+            ok(merged)
+    finally:
+        shutil.rmtree(other)
 
 
 def test_replace_refs_and_the_callers_git_environment_change_nothing():

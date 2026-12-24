@@ -125,17 +125,20 @@ def check(home, project, commit):
         raise ValueError(f"no commit {commit} in {work / 'repo'}; fetch first")
     problem, unreadable = None, 0
     # ponytail: tries every job's bundle, newest first, a few git calls each; index them by commit if that gets slow
-    for path in sorted(work.glob(f"jobs/*/{evidence.BUNDLE}"), key=lambda p: p.stat().st_mtime, reverse=True):
+    for path in sorted(work.glob(f"jobs/*/{evidence.BUNDLE}"), key=lambda p: p.lstat().st_mtime, reverse=True):
         try:
             bundle = json.loads(path.read_text(encoding="utf-8"))
             reviewed = next(e["commit"] for e in bundle["entries"] if e["kind"] == "commit")
             if not SHA.fullmatch(reviewed):  # not verified yet, so check it before git sees it
                 raise ValueError(reviewed)
-        except (OSError, ValueError, LookupError, TypeError, StopIteration):
+        except (OSError, ValueError, LookupError, TypeError, StopIteration, RecursionError):
             unreadable += 1
             continue
         if covers(work / "repo", reviewed, commit):
-            found = bundle_problem(home, path.parent, bundle)
+            try:
+                found = bundle_problem(home, path.parent, bundle)
+            except Exception as e:  # noqa: BLE001 - as job evidence_stop: it proves nothing, and hides no good bundle
+                found = f"it cannot be checked ({type(e).__name__}: {e})"
             if not found:
                 return path.parent.name, reviewed, bundle["digest"]
             problem = problem or f"{path}: {found}"
