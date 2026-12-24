@@ -232,7 +232,7 @@ def test_docker_mode_gives_the_same_verdicts():
     assert assert_fails(Case("docker-missing", [], docker=True)) == "FAIL AC-1 missing, AC-2 missing"
     bad = Case("docker-bad", [{**PROVEN, "check": "exit 3"}, {**BOTH[1], "check": "test -f src/app.py"}], docker=True)
     assert_advisory(bad, "1 unproven (AC-2), 1 failing (AC-1)")
-    assert assert_fails(bad) == "FAIL AC-1 failing, AC-2 unproven"
+    assert assert_fails(bad) == "FAIL AC-2 unproven, AC-1 failing"
     case.append(json.dumps({k: v for k, v in ledger.rows(case.d)[0].items() if k != "tests"}))
     assert_fails(case, "not run (KeyError: 'tests')")
 
