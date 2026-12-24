@@ -96,7 +96,7 @@ checkout at runs/<job>/gate/work once the gate's is deleted, built as the gate's
 revert applied by host git before its checks container starts, and deleted after it, with no host git run in it again:
 nothing checks.sh or another property check wrote is in it. With config.json `property_ledger` off (the default) the
 verdict never changes. With it on, a property that is stale, unproven, failing or did not run this time, a spec AC id
-with no property row (even with no ledger), or a ledger or spec that cannot be read fails the gate, and the line is
+with no property row (even with no ledger), a spec with no AC ids, or a ledger or spec that cannot be read fails the gate; the line is
 `PROPERTIES: FAIL <id> <state>, ...` when nothing else failed it. A fresh ledger never turns a FAIL into a PASS.
 
 In docker mode the command runs on the gate's clean checkout, before it is deleted, under the same conditions, as a
@@ -689,6 +689,8 @@ def properties_state(job, repo, commit, checks_sha256, enforce):
                 return None, []
             entries = ledger.status(d, repo, commit, checks_sha256)
         acs = acceptance.spec_entries((d / "spec.md").read_text(encoding="utf-8"))[0]
+        if enforce and not acs:  # nothing to miss is not nothing to prove: acceptance.problems refuses such a spec too
+            raise ValueError("no AC ids in spec.md")
         rescoped = bool((job.get("intake") or {}).get("rescoped"))
         known = {e["id"] for e in entries} | {e["ac"] for e in entries}
         missing = [ac for ac, text in acs.items() if ac not in known and not (rescoped and "out of scope" in text)]

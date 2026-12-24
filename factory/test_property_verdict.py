@@ -236,7 +236,14 @@ def test_an_ac_with_no_row_fails_the_verdict_with_or_without_a_ledger():
         assert none.verdict(config) == (None, False), config
     assert not (none.d / ledger.LOCK).exists()  # key off, no ledger: nothing is even read
     assert none.verdict() == ("PROPERTIES: FAIL AC-1 missing, AC-2 missing", True)
-    assert Case("no-ac", [], spec="# Nothing to prove\n").verdict() == (None, False)
+
+
+def test_a_spec_with_no_ac_ids_fails_the_verdict():
+    """With nothing to miss, `missing` alone would pass an emptied or reworded spec with no property run at all."""
+    for n, spec in enumerate(("", "## Acceptance criteria\n1. one\n", "## Acceptance criteria\n### AC-1: one\n")):
+        case = Case(f"no-ac-{n}", [], spec=spec)
+        assert case.verdict(OFF[0]) == (None, False)
+        assert case.verdict() == ("PROPERTIES: FAIL unreadable (ValueError: no AC ids in spec.md)", True), spec
 
 
 def test_a_rescoped_job_keeps_its_out_of_scope_exemption():
