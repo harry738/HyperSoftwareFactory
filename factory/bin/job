@@ -2094,8 +2094,9 @@ CHECK_PAGES = 10
 
 def read_pages(url, key):
     """The entries under `key` on every page of a GitHub list, and whether that is all of them. (None, False) when
-    the first page can't be read. An entry read twice (the list shifted between two pages) counts once."""
-    found, total = {}, 0
+    the first page can't be read. An entry read twice (the list shifted between two pages) counts once. A branch can
+    move between two pages, and pages of two commits are never all of either."""
+    found, total, commits = {}, 0, set()
     for page in range(1, CHECK_PAGES + 1):
         res = run([*GH, "api", url if page == 1 else f"{url}{'&' if '?' in url else '?'}page={page}"], check=False)
         got = json_or_none(res.stdout)
@@ -2105,13 +2106,14 @@ def read_pages(url, key):
         if page > 1 and not entries:
             break
         for n, entry in enumerate(entries):
+            commits.add(str(entry.get("head_sha", got.get("sha"))))  # on each check run, once for a page of statuses
             # a status has one entry per context, and posting it again moves it to the last page with a new id
             mark = entry.get("context", entry.get("id"))
             found[mark if isinstance(mark, (int, str)) else (page, n)] = entry
         if isinstance(got.get("total_count"), int):
             total = max(total, got["total_count"])  # a total that shrank means an entry may have moved to a read page
         if len(found) >= total:
-            return list(found.values()), True
+            return list(found.values()), len(commits) < 2
     return list(found.values()), False
 
 

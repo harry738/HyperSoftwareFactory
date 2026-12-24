@@ -202,6 +202,26 @@ def test_a_status_posted_again_between_two_pages_does_not_hide_a_failure():
         assert job.base_red() == (["late"], None) and job.red_recorded() == ["late"]
 
 
+def test_pages_of_two_commits_are_never_a_complete_list():
+    # the branch moves from commit a to commit b between two pages: a failure may be unread
+    def on(sha, key, entries, total):
+        if key == "check_runs":
+            return page(key, [{**entry, "head_sha": sha} for entry in entries], total)
+        return 0, json.dumps({"sha": sha, "total_count": total, key: entries})
+
+    for key, make, size in (("check_runs", check_run, 100), ("statuses", status, 30)):
+        entries = numbered([make(f"check-{n}") for n in range(2 * size)] + [make("late")])
+        failing = [{**entries[-1], **make("late", "failure")}]
+        for shas, last, red in (("aab", entries[-1:], ["tests"]), ("abb", entries[-1:], ["tests"]),
+                                ("abb", failing, ["late"]), ("aaa", entries[-1:], [])):
+            pages = (entries[:size], entries[size:2 * size], last)
+            github = Github(broken={(key, n): on(sha, key, part, 2 * size + 1)
+                                    for n, (sha, part) in enumerate(zip(shas, pages), 1)})
+            with factory(github, recorded=["tests"]) as job:
+                assert (UNREAD in job.commit_checks("main")) == (shas != "aaa"), (key, shas)
+                assert job.base_red()[0] == red and job.red_recorded() == red, (key, shas, red)
+
+
 def test_an_empty_page_ends_the_reading_and_is_not_complete():
     github = Github(GREEN_RUNS, total=150)  # GitHub counts more than it lists
     with factory(github) as job:
