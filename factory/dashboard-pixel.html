@@ -101,6 +101,8 @@
     border: 1px solid var(--peri); font-family: var(--px); font-size: 10px; letter-spacing: .06em;
   }
   .btn:hover { border-color: var(--text); }
+  a.btn { display: inline-flex; align-items: center; text-decoration: none; }
+  a.btn[hidden] { display: none; }
 
   /* Totals that double as filters */
   .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; }
@@ -383,6 +385,7 @@
     <span class="others" id="others"></span>
   </div>
   <div class="status" id="status" role="status"><span class="dot"></span>connecting…</div>
+  <a class="btn" id="analytics" href="analytics.html" hidden>ANALYTICS</a>
   <button type="button" class="btn" id="settings" hidden aria-haspopup="dialog">SETTINGS</button>
   <button type="button" class="refresh" id="refresh" aria-label="Refresh now" title="Refresh now">
     <svg width="16" height="16" viewBox="0 0 16 16" shape-rendering="crispEdges" aria-hidden="true"><g fill="currentColor"><rect x="5" y="2" width="6" height="1"/><rect x="3" y="3" width="2" height="1"/><rect x="11" y="3" width="2" height="1"/><rect x="2" y="4" width="1" height="2"/><rect x="2" y="6" width="1" height="4"/><rect x="3" y="10" width="1" height="2"/><rect x="4" y="12" width="2" height="1"/><rect x="6" y="13" width="4" height="1"/><rect x="10" y="12" width="2" height="1"/><rect x="12" y="10" width="1" height="2"/><rect x="11" y="1" width="1" height="5"/><rect x="12" y="5" width="3" height="1"/></g></svg>
@@ -787,6 +790,8 @@ function pickProject() {
     || projects.find((p) => p.installed) || projects[0]
   if (jobsSlug !== current.slug) { jobs = []; jobsSlug = null; render() } // another project's jobs never stay on the board
   if (roadSlug !== current.slug) { road = null; roadSlug = null; roadFilter = 'all'; renderRoadmap() } // nor its roadmap
+  $('analytics').hidden = !current.slug // analytics.json comes from scripts/factory-dashboard.py
+  $('analytics').href = `analytics.html#${encodeURIComponent(current.slug)}--jobs-summary`
   document.title = current.name ? `${current.name} · HyperSoftwareFactory` : 'HyperSoftwareFactory'
 }
 
