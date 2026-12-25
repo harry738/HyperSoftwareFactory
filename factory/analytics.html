@@ -56,7 +56,7 @@
   .bar { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin: 14px 0; }
   .bar > div { display: flex; flex-wrap: wrap; gap: 8px; }
 
-  /* 24 columns: the source's rows are 6/10/8, 8/10/6, 8/8/8, 12/12 and 9/15. */
+  /* 24 columns: rows are 6/10/8, 8/10/6, 8/8/8, 12/12 and 9/15. */
   .grid { display: grid; grid-template-columns: repeat(24, minmax(0, 1fr)); gap: 15px; }
   .card { grid-column: span var(--w); display: flex; flex-direction: column; background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 16px; min-height: 124px; }
   .card.warn { border-color: var(--amber); }
@@ -320,9 +320,9 @@ const VIEWS = {
     const open = (prs.prs || []).filter((p) => p.state === 'open' || p.state === 'draft')
     const quiet = (p) => Date.now() - new Date(p.updated) > 14 * 864e5
     const lane = (title, how, rows) => `<section class="lane"><h3>${title}<em>${rows.length}</em></h3><p>${how}</p>${rows.length ? `<ul>${rows.join('')}</ul>` : '<p>Nothing here.</p>'}</section>`
-    const item = (p) => `<li>${/^https:\/\//.test(p.url) ? `<a href="${esc(p.url)}" target="_blank" rel="noopener">#${p.pr}</a>` : `#${p.pr}`} ${esc(p.title)}<small>${esc(p.author)} · ${int(p.findings)} bot findings, ${int(p.serious)} serious · updated ${stamp(p.updated)}</small></li>`
+    const item = (p) => `<li>${/^https:\/\//.test(p.url) ? `<a href="${esc(p.url)}" target="_blank" rel="noopener">#${esc(p.pr)}</a>` : `#${esc(p.pr)}`} ${esc(p.title)}<small>${esc(p.author)} · ${int(p.findings)} bot findings, ${int(p.serious)} serious · updated ${esc(stamp(p.updated) ?? 'not known')}</small></li>`
     return `${prs.error ? `<div class="note">${esc(prs.error)}</div>` : ''}<div class="cols" style="grid-column:1/-1">
-      ${lane('Needs you', 'Factory jobs stopped for a person.', (jobs.jobs || []).filter((j) => j.stage === 'needs-human').map((j) => `<li>${esc(j.job)}<small>${esc(j.risk || 'no')} risk · round ${j.rounds} · ${usd(j.cost_usd)}</small></li>`))}
+      ${lane('Needs you', 'Factory jobs stopped for a person.', (jobs.jobs || []).filter((j) => j.stage === 'needs-human').map((j) => `<li>${esc(j.job)}<small>${esc(j.risk || 'no')} risk · round ${esc(j.rounds ?? 'not known')} · ${usd(j.cost_usd) ?? 'no cost recorded'}</small></li>`))}
       ${lane('Ready', 'Open pull requests out of draft.', open.filter((p) => p.state === 'open' && !quiet(p)).map(item))}
       ${lane('Drafts', 'Still being worked on.', open.filter((p) => p.state === 'draft' && !quiet(p)).map(item))}
       ${lane('Close candidates', 'Open, and quiet for 14 days.', open.filter(quiet).map(item))}</div>`
@@ -422,7 +422,7 @@ const VIEWS = {
   'prs-time': ['analytics', 'PR reviews', 'Time metrics', 'From a pull request being opened to its merge.', 'prs', (g) =>
     card(9, 'Time to merge', 'Pull requests merged in the window.', four(g.summary.lead))
     + card(15, 'Weekly time to merge', 'By the week of the merge. A week with no merge is a gap.', area(g.weekly, LEAD, { show: dur }))],
-  'prs-trends': ['analytics', 'PR reviews', 'Organization trends', 'Week by week. Weeks start on Monday, UTC; the first and last are partial.', 'prs', (g) =>
+  'prs-trends': ['analytics', 'PR reviews', 'Trends', 'Week by week. Weeks start on Monday, UTC; the first and last are partial.', 'prs', (g) =>
     card(12, 'Weekly pull requests: opened and merged', 'All pull requests in the repo.', area(g.weekly, [{ label: 'Opened', of: (r) => r.created }, { label: 'Merged', of: (r) => r.merged }]))
     + card(12, 'Weekly average comments per pull request', 'Over pull requests that got a bot comment that week.', area(g.weekly, [{ label: 'Bots', of: (r) => r.reviewed ? r.findings / r.reviewed : null }, { label: 'People', of: (r) => r.reviewed ? r.human / r.reviewed : null }]))
     + card(12, 'Weekly review comments', FIXED, area(g.weekly, [{ label: 'Posted', of: (r) => r.findings }, { label: 'Fixed', of: (r) => r.addressed }]))
