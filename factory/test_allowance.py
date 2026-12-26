@@ -8,9 +8,11 @@ Needs no git, Docker, network or model.
 """
 
 import ast
+import copy
 import json
 import re
 import sys
+import time
 import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -47,7 +49,7 @@ class Log:
         self.events.append({"at": at(day, hour), "job": f"{pr:03}-x", "from": "merging", "to": "merged", "pr": pr,
                             "authority": {"unattended": True}, **more})
         if grade:
-            self.grades.append({"pr": pr, "grade": grade, "by": []})
+            self.grades.append({"at": at(day + 14), "pr": pr, "grade": grade, "by": []})
 
     def streak(self, count, day=2, first=1):
         for n in range(count):
@@ -252,6 +254,22 @@ def test_an_ungraded_merge_in_the_middle_stops_the_streak():
     assert log.fold()["streak"] == 26 and [r["kind"] for r in log.run(31)] == ["promote"]
 
 
+def test_an_ungraded_merge_stops_the_streak_wherever_the_clock_put_it():
+    for day, hour in ((1, 0), (0, 23)):  # in the start row's own second, and before it: the clock was set back
+        log = Log()
+        log.merge(500, day, hour)
+        log.streak(20)
+        state = log.fold()
+        assert state["streak"] == 0 and [m["pr"] for m in state["ungraded"]] == [500], (day, hour, state["streak"])
+        assert log.run(30) == [] and log.level() == "L3-probation"
+        log.grades.append({"pr": 500, "grade": "clean"})
+        assert log.fold()["streak"] == 20, "graded clean: it is not one of the 20, and no longer stops them"
+    log = Log()
+    log.merge(500, 1, authority=None)  # in the start's own second it may have been made under the allowance
+    log.streak(20)
+    assert log.fold()["streak"] == 0 and log.run(30) == []
+
+
 def test_the_streak_is_in_merge_order_not_in_the_order_of_the_logs():
     log = Log()
     log.streak(3, day=5, first=10)
@@ -305,7 +323,8 @@ def test_an_unreadable_scan_holds_once_until_the_operator_releases_it():
     full = [merged_pr(1000 + n, "Docs", 3) for n in range(allowance.LIMIT)]
     for found in (None, {}, "[]", full, [{"number": 9}], [None], [{**merged_pr(9, "Docs", 3), "number": "9"}],
                   [{**merged_pr(9, "Docs", 3), "mergedAt": None}], [{**merged_pr(9, "Docs", 3), "title": None}],
-                  [{**merged_pr(9, "Docs", 3), "body": 5}]):
+                  [{**merged_pr(9, "Docs", 3), "body": 5}], [{**merged_pr(9, "Docs", 3), "body": []}],
+                  [{k: v for k, v in merged_pr(9, "Docs", 3).items() if k != "body"}]):  # nobody asked for the body
         log = Log()
         assert log.run(2, found) == [], "no ungraded merge: nothing to scan for"
         log.merge(1, 2)
@@ -449,8 +468,19 @@ def test_the_early_scan_uses_grades_rules():
                  f"ssh://git@github.com/{REPO}.git", "Your-Org/Project-Alpha", "", None, "project-alpha"):
         for text in texts:
             assert allowance.cites(text, 10, repo) == space["cites_pr"](text, 10, repo), (repo, text)
+    for text in ("a" * 50 + "#10", "a/b/c#10", "x/your-org/project-alpha#10", "a/b#1010 a/b#10", "a/b#10 #10", "-/-#10",
+                 "your-org/project-alpha/pull/10/files", "other/repo/pull/10#10", "http://h/your-org/project-alpha/pull/10"):
+        assert allowance.cites(text, 10, REPO) == space["cites_pr"](text, 10, REPO), text
     # the scan asks once for every merge, so it also sees PRs from before this one: grade's search never does
     assert allowance.escape(merge, [merged_pr(9, "Revert x, as #10 will", 1)], REPO) is None
+
+
+def test_a_long_word_in_a_pr_body_does_not_stall_the_scan():
+    n = 65536  # the longest body GitHub takes; quadratic, one of these takes over a minute
+    for word in ("a" * n, "a/" * (n // 2), "a" * (n // 2) + "/" + "b" * (n // 2), "a/b" * (n // 3), "#" * n, "/pull/" * (n // 6)):
+        began = time.monotonic()
+        assert not allowance.cites(f"Docs 10\n{word}", 10, REPO), word[:20]
+        assert time.monotonic() - began < 5, (word[:20], time.monotonic() - began)
 
 
 def home(log):
@@ -479,7 +509,7 @@ def test_the_report_puts_the_pieces_together():
     assert (rep["earned"], rep["allowance"], rep["due"], rep["problems"]) == ("L3", "L3-probation", [], []), rep
     assert (rep["version"], rep["project"], rep["computed_at"], rep["holds"], rep["unacked"], rep["streak"]) == (
         1, "demo", at(90), [], [], 0), rep
-    json.dumps(rep)
+    json.dumps(rep, allow_nan=False)
     h = home(started())
     del h.central["merge"]
     h.write()
@@ -492,6 +522,9 @@ def test_a_due_drop_or_hold_counts_at_once_and_a_due_rise_only_when_recorded():
     h = home(Log(start=False))
     h.revisions[-1]["time"] = at(91)  # a raise dated after now would stay newer than any drop
     assert allowance.report(h.write().path, "demo", [], ta.NOW)["due"] == []
+    h = home(Log(start=False))
+    h.revisions[-1]["file"] = "projects/other/config.json"  # another project's grant was raised, not this one's
+    assert allowance.report(h.write().path, "demo", [], ta.NOW)["due"] == []
     log = started()
     log.merge(900, 40)
     h = home(log)
@@ -502,6 +535,92 @@ def test_a_due_drop_or_hold_counts_at_once_and_a_due_rise_only_when_recorded():
     rep = allowance.report(h.path, "demo", now=ta.NOW)  # nobody asked GitHub: not the same as finding nothing
     assert [r["kind"] for r in rep["due"]] == ["hold"] and len(rep["holds"]) == 1, rep
     assert rep["scan_since"] == at(40), rep
+
+
+def test_a_scan_for_a_repo_it_cannot_name_holds():
+    """GitHub's Revert button cites the PR as owner/name#N. Without the project's own owner/name that could be any repo's."""
+    log = started()
+    log.merge(900, 40)
+    h, button = home(log), merged_pr(901, 'Revert "Add the pager"', 41, f"Reverts {REPO}#900")
+
+    def report(repo, found):
+        h.config["repo"] = repo
+        return allowance.report(h.write().path, "demo", found, ta.NOW)
+
+    for repo in (REPO, f"https://github.com/{REPO}", f"https://github.com/{REPO}.git/", f"git@github.com:{REPO}.git",
+                 f"ssh://git@github.com:22/{REPO}", "Your-Org/Project-Alpha"):
+        rep = report(repo, [button])
+        assert ([r["kind"] for r in rep["due"]], rep["allowance"], rep["unacked"]) == (["drop"], "L2", [900]), (repo, rep)
+    for repo in (None, "", 5, [REPO], "/srv/git/project-alpha", "C:\\src\\project-alpha", "C:/src/project-alpha",
+                 "../project-alpha", "project-alpha", "https://github.com/project-alpha", f"https://github.com/{REPO}/tree/main",
+                 f"{REPO}/.git", f"{REPO} or so"):
+        for found in ([button], []):
+            rep = report(repo, found)
+            assert [(r["kind"], r["because"]["source"]) for r in rep["due"]] == [("hold", "escape-scan-unreadable")], (repo, rep)
+            assert len(rep["holds"]) == 1 and "repo" in rep["due"][0]["because"]["why"], (repo, rep["due"])
+        rep = report(repo, [merged_pr(901, "Revert #900", 41)])  # no repo named, so it is this one's
+        assert [r["kind"] for r in rep["due"]] == ["drop", "hold"] and rep["allowance"] == "L2", (repo, rep)
+    h = home(started())  # nothing merged, so nothing to scan for
+    del h.config["repo"]
+    assert allowance.report(h.write().path, "demo", [], ta.NOW)["due"] == []
+
+
+def test_the_report_gives_the_probation_cap_and_the_merges_of_the_day():
+    log = started()
+    log.merge(899, 89, hour=23)
+    for n in range(5):
+        log.merge(900 + n, 90, hour=n)
+    h, late = home(log), moment(90, 12)
+    rep = allowance.report(h.path, "demo", [], late)
+    assert (rep["allowance"], rep["daily_cap"], rep["merged_today"]) == ("L3-probation", 1, 5), rep
+    assert allowance.report(h.path, "demo", [], moment(91))["merged_today"] == 0
+    assert [allowance.daily_cap(x) for x in autonomy.LEVELS] == [0, 0, 0, 1, None, None]
+    assert [allowance.daily_cap(x) for x in ("l3", None, ["L3"])] == [0, 0, 0], "no level is no merge"
+    h.central = {}
+    rep = allowance.report(h.write().path, "demo", [], late)
+    assert (rep["allowance"], rep["daily_cap"]) == ("L0", 0), rep
+
+
+def test_a_grade_for_no_pr_is_a_problem():
+    log = started()
+    log.merge(900, 40, grade="clean")
+    assert allowance.report(home(log).path, "demo", [], ta.NOW)["streak"] == 1
+    for bad in ("900", None, True, [900]):  # a grade that says reverted, and of what is lost
+        log.grades = [log.grades[0], {**log.grades[0], "pr": bad, "grade": "reverted"}]
+        rep = allowance.report(home(log).path, "demo", [], ta.NOW)
+        assert rep["allowance"] == "L0" and rep["problems"][0].startswith("grading.jsonl:"), (bad, rep["problems"])
+
+
+def test_no_value_in_any_field_stops_the_report():
+    log = started()
+    log.merge(900, 40, grade="clean")
+    log.merge(901, 41)
+    log.operator = [{"at": at(50), "kind": "ack", "pr": 7, "root_cause": "x"}, {"at": at(51), "kind": "release", "hold_at": at(50)}]
+    h = ta.fresh(jobs=3, reviews=2, issues=2, councils=2)
+    h.config.update({"repo": REPO, "merge": {"level": "L3"}})
+    h.central = {"merge": {"max_level": "L3"}}
+    h.rehearsals = [{"at": at(30), "project": "demo", "result": "pass"}]
+    h.revisions.append({"rev": 2, **revision(31, "L0", "L3")})
+    h.operator, h.events, h.grading = h.operator + log.operator, h.events + log.events, log.grades
+    h.write()
+    files = {**{name: (h.path / file, getattr(h, name)) for name, file in ta.FILES.items()},
+             "allowance": (h.folder / "allowance.jsonl", log.engine)}
+    found = [merged_pr(950, "Docs", 42)]
+    for name, (file, rows) in files.items():
+        file.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    for name, (file, rows) in files.items():
+        good, shapes = file.read_bytes(), {}
+        for n, row in enumerate(rows):  # one row of each shape the code tells apart
+            shapes.setdefault((row.get("kind"), row.get("to") in ("build", "needs-human", "merged") and row["to"]), n)
+        for n in shapes.values():
+            for field in [*rows[n], "type"]:
+                for junk in (None, ["x"], "\0"):
+                    spoilt = copy.deepcopy(rows)
+                    spoilt[n][field] = junk
+                    file.write_text("".join(json.dumps(r) + "\n" for r in spoilt), encoding="utf-8")
+                    rep = allowance.report(h.path, "demo", found, ta.NOW)  # raises nothing
+                    assert (rep["earned"], rep["allowance"]) == ("L0", "L0"), (name, n, field, junk, rep)
+        file.write_bytes(good)
 
 
 def test_the_report_is_l0_on_a_corrupt_line_and_names_it():

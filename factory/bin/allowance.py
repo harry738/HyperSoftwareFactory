@@ -4,16 +4,19 @@ are due and appends none, and no merge path asks it.
 
   report(home, project, found=None, now=None) -> dict   the allowance, already no higher than the ceiling, the active
                                             holds (any one stops every unattended merge, whatever the allowance), the
-                                            escapes without an ack, and the rows due
+                                            escapes without an ack, the rows due, and the daily cap the allowance sets
+                                            beside the merges of this UTC day
   fold(engine, operator, grades, merges, revisions, ceiling="L0") -> dict     the state the logs add up to
   due(state, found, now, repo, promote_after, policy_id) -> list              the rows a run would append to
                                             jobs/allowance.jsonl now: drop, hold, start or promote
   factory_merges(events, problems) -> list  the merges the factory made unattended, oldest first
   escape(merge, found, repo)                ("reverted" | "hot-fixed", PRs) for a merge a later PR undid, or None
   ceiling(config, central, earned)          (the lowest of grant, central max_level and earned, a problem or None)
+  daily_cap(level) -> int | None            the most unattended merges a UTC day the level allows
 
 found is GitHub's answer to one search for the PRs merged since state["scan_since"]: a list of {number, title, body,
 mergedAt}. None, a full page (LIMIT) or anything malformed is unreadable, and a hold is due: unreadable is not clean.
+So is any answer when the project's `repo` names no owner/name: a PR citing owner/name#N may then mean this project's.
 
 The rules are in reference/design/rm021-autonomy.md, section 5.6. The allowance starts at L3-probation when the operator
 raises the project's merge.level to L3 or more, drops one level on an escape, and climbs only on graded clean merges in
@@ -21,6 +24,7 @@ merge order. After a drop nothing rises until an operator `ack` names the escape
 add up (a promote before the ack, a start that was not allowed) make it L0, as an unreadable line does.
 In the report a due drop or hold counts at once; a due start or promote counts only once it is recorded.
 Whoever appends the rows must hold jobs/merge.lock from the read to the write.
+Left for the slice that lets this decide a merge (slice 6): refusing one over daily_cap. Here it is only shown.
 """
 
 import re
@@ -75,6 +79,12 @@ def promote_after(config):
     return n if type(n) is int and 5 <= n <= 100 else None
 
 
+def daily_cap(level):
+    """0 below probation, where nothing merges unattended, 1 on probation (section 5.1), and None at L3 and up, which
+    leaves the project's own merge.daily_cap as the only one."""
+    return {START: 1, "L3": None, "L4": None}.get(autonomy.lowest(level), 0)
+
+
 def _raised(revision):
     """Whether this policy revision raised the project's grant to L3 or more. The first revision there is shows no
     raise: a lost history must not start an allowance."""
@@ -104,12 +114,22 @@ def factory_merges(events, problems):
     return sorted(found.values(), key=when)
 
 
+def _own(repo):
+    """The owner/name a project's `repo` names, or None: `factory onboard` also takes a path, and other URLs."""
+    m = re.fullmatch(r"(?:(?:https?|ssh)://[^/\s]+/|[^/:@\s]+@[^/:@\s]+:/?)?([a-z0-9][a-z0-9_-]*/[a-z0-9_.-]+?)(?:\.git)?/*",
+                     repo.strip().lower() if isinstance(repo, str) else "")
+    return m and m[1]
+
+
 def cites(text, n, repo):
-    """factory/bin/grade's cites_pr, which cannot be imported (the script reads its project first).
-    factory/test_allowance.py runs both on the same texts."""
-    own = re.search(r"([^/:\s]+/[^/:\s]+?)(?:\.git)?/*\s*\Z", repo if isinstance(repo, str) else "", re.I)
-    for m in re.finditer(rf"(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?(?:#|/pull/){n}(?!\d)", text, re.I):
-        if m[1] is None or (own and m[1].lower() == own[1].lower()):
+    """factory/bin/grade's cites_pr, which cannot be imported (the script reads its project first), for a `repo` whose
+    owner/name is plain. factory/test_allowance.py runs both on the same texts. Two things keep a long body quick: one
+    that never holds the number is not searched, and owner/name is tried only where a word starts."""
+    if str(n) not in text:
+        return False
+    word, own = r"[A-Za-z0-9_.-]", _own(repo)
+    for m in re.finditer(rf"(?:(?<!{word})({word}+/{word}+))?(?:#|/pull/){n}(?!\d)", text, re.I):
+        if m[1] is None or m[1].lower() == own:
             return True
     return False
 
@@ -131,7 +151,7 @@ def escape(merge, found, repo):
 def _readable(found):
     return isinstance(found, list) and len(found) < LIMIT and all(
         isinstance(p, dict) and type(p.get("number")) is int and isinstance(p.get("title"), str)
-        and isinstance(p.get("body") or "", str) and when({"at": p.get("mergedAt")}) for p in found)
+        and isinstance(p.get("body", 0), (str, type(None))) and when({"at": p.get("mergedAt")}) for p in found)
 
 
 # ---- The fold ----------------------------------------------------------------
@@ -202,15 +222,17 @@ def fold(engine, operator, grades, merges, revisions, ceiling="L0"):
         if type(g.get("pr")) is int:
             graded.setdefault(g["pr"], set()).add(str(g.get("grade")))
     # A merge with no authority on record counts against the project, from the first start on: before it there was no
-    # allowance to lose.
-    mine = [m for m in merges if m["unattended"] or (first and when(m) > first)]
+    # allowance to lose. Times are cut to the second, so one in the start's own second counts too.
+    mine = [m for m in merges if m["unattended"] or (first and when(m) >= first)]
+    ungraded = [m for m in mine if not graded.get(m["pr"], set()) & GRADES and m["pr"] not in dropped]
     streak = 0
     for m in mine:
+        if m in ungraded:
+            break  # it may yet be reverted: later clean merges do not count past it, whichever side of mark it is on
         if mark and when(m) > mark:
             if not m["unattended"] or graded.get(m["pr"]) != {"clean"}:
-                break  # an escape, or the first merge not graded yet: later clean ones do not count past it
+                break
             streak += 1
-    ungraded = [m for m in mine if not graded.get(m["pr"], set()) & GRADES and m["pr"] not in dropped]
     raised = any(_raised(r) and (t := when({"at": r.get("time")})) and (trigger_after is None or t > trigger_after)
                  for r in revisions)
     return {"level": "L0" if problems else autonomy.lowest(level, ceiling), "recorded": level, "ceiling": ceiling,
@@ -230,7 +252,7 @@ def due(state, found, now, repo="", promote_after=None, policy_id=None):
                      "to": to, "because": because, "who": "engine", "policy_id": policy_id})
         return to
 
-    readable = _readable(found)
+    readable, known = _readable(found), _own(repo) is not None
     for m in state["merges"]:
         if m["pr"] in state["dropped"]:
             continue  # its escape is on record: a later grade confirms it
@@ -240,8 +262,9 @@ def due(state, found, now, repo="", promote_after=None, policy_id=None):
         elif m in state["ungraded"] and readable and (hit := escape(m, found, repo)):
             level = add("drop", DOWN[level], source="early-escape", pr=m["pr"], grade=hit[0], by=hit[1])
     unreadable = "escape-scan-unreadable"
-    if state["ungraded"] and not readable and all(_because(h).get("source") != unreadable for h in state["holds"]):
-        add("hold", level, source=unreadable)
+    if state["ungraded"] and not (readable and known) and all(
+            _because(h).get("source") != unreadable for h in state["holds"]):
+        add("hold", level, source=unreadable, **({} if known else {"why": "the project's repo names no owner/name"}))
     # Nothing rises on a run that found trouble, while held or unacked, or in the newest row's own second (an operator's
     # row in that second would sort after it).
     if rows or state["holds"] or state["unacked"] or (state["newest"] and now <= state["newest"]):
@@ -264,13 +287,13 @@ def report(home, project, found=None, now=None):
     problems = list(ladder["problems"])
     conf, folder = home / "projects" / project, home / "work" / project / "jobs"
 
-    def rows(path, timed=False):
-        return autonomy.read(path, problems, now if timed else None)[0]
+    def rows(path, timed=now):
+        return autonomy.read(path, problems, timed)[0]
 
     central, config = (autonomy.read_config(p / "config.json", problems) for p in (home, conf))
-    engine, operator = rows(folder / "allowance.jsonl", timed=True), rows(conf / "operator-record.jsonl", timed=True)
+    engine, operator = rows(folder / "allowance.jsonl"), rows(conf / "operator-record.jsonl")
     merges, grades = factory_merges(rows(folder / "events.jsonl"), problems), rows(folder / "grading.jsonl")
-    revisions = [r for r in rows(home / proc.POLICY_REVISIONS) if r.get("file") == f"projects/{project}/config.json"
+    revisions = [r for r in rows(home / proc.POLICY_REVISIONS, timed=None) if r.get("file") == f"projects/{project}/config.json"
                  and (t := when({"at": r.get("time")})) and t <= now]  # one from the future would stay newer than any drop
     top, why = ceiling(config, central, ladder["earned"])
     after = promote_after(config)
@@ -285,8 +308,11 @@ def report(home, project, found=None, now=None):
     if lower := [r for r in todo if r["kind"] in ("drop", "hold")]:
         got = state(lower)
     problems = list(dict.fromkeys([*problems, *got["problems"]]))  # both reports read some of the same files
+    level, day = "L0" if problems else got["level"], now.astimezone(timezone.utc).date()
     return {"version": 1, "project": project, "computed_at": ladder["computed_at"], "policy_id": ladder["policy_id"],
-            "earned": ladder["earned"], "ceiling": top, "recorded": got["recorded"],
-            "allowance": "L0" if problems else got["level"], "holds": got["holds"], "unacked": got["unacked"],
+            "earned": ladder["earned"], "ceiling": top, "recorded": got["recorded"], "allowance": level,
+            "daily_cap": daily_cap(level),
+            "merged_today": sum(when(m).astimezone(timezone.utc).date() == day for m in got["merges"]),
+            "holds": got["holds"], "unacked": got["unacked"],
             "streak": got["streak"], "promote_after": after, "scan_since": got["scan_since"], "due": todo,
             "notes": got["notes"], "problems": problems}

@@ -6,13 +6,14 @@ reads the factory home and writes nothing, and no merge path asks it.
                                             the sha256 of every file it read
   earned(home, project, now=None) -> str    the report's `earned`; "L0" when the report cannot be made at all
   lowest(*levels) -> str                    the lowest of LEVELS given; anything that is not a level is L0
-  read(path, problems, now=None)            a JSON-lines file's rows and sha256; each line that is no row is a problem
+  read(path, problems, now=None, wrong=None)   a JSON-lines file's rows and sha256; each line that is no row is a problem
 
 The rules are in reference/design/rm021-autonomy.md, section 5.1. A project counts only when its config.json says
 "autonomy": {"counts": true}, and a job only when it ended, merged or rejected with a PR, after the first policy
-revision that says so. Any problem (a line that does not parse, an unreadable config) makes the earned level L0, and
-evidence that is missing or out of place is not counted. L4 is not computed. Earned L3 is the first half of the build
-plan's L3; the second half is the allowance (RM-064).
+revision that says so. Any problem (a line that does not parse, a row with no time, an operator row that cannot be used,
+an unreadable config) makes the earned level L0, and evidence that is missing or out of place is not counted. Each
+criterion that rests on the operator's own rows shows who wrote them. L4 is not computed. Earned L3 is the first half of
+the build plan's L3; the second half is the allowance (RM-064).
 
 Read from <home>: config.json, policy-revisions.jsonl, projects/<project>/config.json and operator-record.jsonl (the
 operator's own rows: seeded, review, match), and from work/<project>/jobs/: events.jsonl, grading.jsonl,
@@ -22,9 +23,10 @@ verdicts-posted.jsonl or rollback-rehearsals.jsonl yet, so no project can earn m
 
 import hashlib
 import json
+import math
 import re
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import council  # factory/bin/council.py: what each council said and what the operator then did (RM-066)
@@ -35,16 +37,25 @@ from kaizen import when  # a row's `at` as an aware datetime, or None
 LEVELS = ("L0", "L1", "L2", "L3-probation", "L3", "L4")  # lowest first
 HANDOFF = ("needs-human", "council")  # with a shadow council, job logs the move to a person as a move to council
 POSITION = {"merge": "MERGE", "changes": "REWRITE"}  # an operator review's decision, as the council words it
+KINDS = ("seeded", "review", "match", "ack", "release")  # the operator's rows; ack and release are the allowance's
+SKEW = timedelta(minutes=1)  # a row logged while the report runs, or by a clock a little ahead, is not from the future
 
 
 def lowest(*levels):
     return LEVELS[min((LEVELS.index(x) if x in LEVELS else 0 for x in levels), default=0)]
 
 
-def read(path, problems, now=None):
+def _finite(text):
+    """JSON has no NaN or Infinity, and a browser refuses a view that holds one."""
+    if not math.isfinite(number := float(text)):
+        raise ValueError(f"{text} is not a finite number")
+    return number
+
+
+def read(path, problems, now=None, wrong=None):
     """The rows of a JSON-lines file and the sha256 of the bytes they came from; ([], None) when there is no file.
-    Each line that is not a JSON object is added to problems, naming the file and line, and so is, given now, one
-    without an `at` time up to now."""
+    Each line that is not a JSON object is left out and added to problems, naming the file and line, and so is, given
+    now, one without an `at` time up to now and, given wrong, one it returns a reason for."""
     try:
         data = path.read_bytes()
     except FileNotFoundError:
@@ -57,13 +68,15 @@ def read(path, problems, now=None):
         if not line.strip():
             continue
         try:
-            row = json.loads(line.decode("utf-8"))
+            row = json.loads(line.decode("utf-8"), parse_float=_finite, parse_constant=_finite)
         except (ValueError, RecursionError):
             row = None
         if not isinstance(row, dict):
             problems.append(f"{path.name}:{n}: not a JSON object")
-        elif now and not ((at := when(row)) and at <= now):
+        elif now and not ((at := when(row)) and at <= now + SKEW):
             problems.append(f"{path.name}:{n}: no `at` time, or one in the future")
+        elif why := wrong and wrong(row):
+            problems.append(f"{path.name}:{n}: {why}")
         else:
             rows.append(row)
     return rows, hashlib.sha256(data).hexdigest()
@@ -94,6 +107,44 @@ def _who(row):  # `factory record` signs its rows with a nonce; a row without on
     return {"job": row["job"], "who": row.get("who"), "via": "factory record" if row.get("nonce") else "hand edit"}
 
 
+# ---- Rows that cannot be used ------------------------------------------------
+# Any of these may hold what would lower the level, so it is a problem and not passed over.
+
+
+def _wrong_event(row):
+    """A stage change (a row with no type and a `to`) must name a job by its folder's name: records are read from it."""
+    job = row.get("job")
+    if "type" in row or "to" not in row or (isinstance(job, str) and re.fullmatch(proc.PROJECT_NAME, job)):
+        return None
+    return f"{job!r} is not a job id"
+
+
+def _wrong_posting(row):
+    return None if _key(row) else "it names no job and round"
+
+
+def _wrong_grade(row):
+    return None if type(row.get("pr")) is int else "it names no PR"
+
+
+def _wrong_operator_row(row):
+    kind = row.get("kind")
+    if kind not in KINDS:
+        return f"its kind is not one of {', '.join(KINDS)}"
+    if kind in ("review", "match") and (_key(row) is None or _issue_ids(row) is None):
+        return f"a {kind} row needs a job, a round and a list of issues, each with an id"
+    if kind == "review" and row.get("decision") not in tuple(POSITION):  # a tuple: a list in its place has no hash
+        return f"a review's decision is one of {', '.join(POSITION)}"
+    return None
+
+
+def _issue_ids(row):
+    issues = row.get("issues")
+    if isinstance(issues, list) and all(isinstance(i, dict) and isinstance(i.get("id"), str) and i["id"] for i in issues):
+        return [i["id"] for i in issues]
+    return None
+
+
 # ---- What one job shows ------------------------------------------------------
 
 
@@ -105,10 +156,11 @@ def gate_failures(path):
     if header.get("GATE") != "FAIL":
         return set()
     text = path.read_text(encoding="utf-8", errors="replace")
+    own = text.partition("\n```\n")[0]  # the log's tail is quoted from the first fence on: what a test printed
     names = {"holdouts"} if header.get("HOLDOUTS", "").startswith("FAIL") else set()
-    if re.search(r"^## Protected paths\n- ", text, re.M):
+    if re.search(r"^## Protected paths\n- ", own, re.M):
         names.add("protected_paths")
-    ran = re.search(r"^## (setup\.sh|checks\.sh)\nExit (-?\d+) in ", text, re.M)
+    ran = re.search(r"^## (setup\.sh|checks\.sh)\nExit (-?\d+) in ", own, re.M)
     if ran and ran[2] != "0":
         names.add(ran[1])
         last = re.search(r"\n[ \t]*test\.sh: FAILED (\S+\.py) \(exit (-?\d+)\)\s*\n```\s*\Z", text)
@@ -165,52 +217,66 @@ def _facts(job, moves, end, grade):
 # ---- What the operator's record and the councils show ------------------------
 
 
-def _issue_ids(row):
-    issues = row.get("issues")
-    if isinstance(issues, list) and all(isinstance(i, dict) and isinstance(i.get("id"), str) and i["id"] for i in issues):
-        return [i["id"] for i in issues]
-    return None
-
-
 def _blind_reviews(operator, posted, counted):
-    """The operator's reviews written before the engine posted that job and round's verdicts, every issue in them, and
-    the issues no reviewer found. An issue is found only when each match row about it, written once the verdicts were
-    posted, says so."""
+    """The operator's reviews written before the engine first posted that job and round's verdicts, the match rows about
+    them written after, every issue in the reviews, and the issues no reviewer found. An issue is found only when each
+    match row about it says so."""
     shown = {}
     for p in posted:
-        if k := _key(p):
-            shown[k] = min(shown.get(k, when(p)), when(p))
-    reviews = [o for o in operator if o.get("kind") == "review" and (k := _key(o)) and k[0] in counted and k in shown
-               and when(o) < shown[k] and o.get("decision") in POSITION and _issue_ids(o) is not None]
-    issues = {(*_key(o), i) for o in reviews for i in _issue_ids(o)}
+        shown[_key(p)] = min(shown.get(_key(p), when(p)), when(p))
+    reviews = [o for o in operator if o["kind"] == "review" and _key(o)[0] in counted and _key(o) in shown
+               and when(o) < shown[_key(o)]]
+    blind = {_key(o) for o in reviews}
+    matches = [o for o in operator if o["kind"] == "match" and _key(o) in blind and when(o) >= shown[_key(o)]]
     answers = {}
-    for o in operator:
-        if o.get("kind") == "match" and (k := _key(o)) and k in shown and when(o) >= shown[k] and _issue_ids(o):
-            for i in o["issues"]:
-                answers.setdefault((*k, i["id"]), []).append(i.get("reviewers_found") is True)
-    return reviews, issues, {i for i in issues if not all(answers.get(i, [False]))}
+    for o in matches:
+        for i in o["issues"]:
+            answers.setdefault((*_key(o), i["id"]), []).append(i.get("reviewers_found") is True)
+    issues = {(*_key(o), i) for o in reviews for i in _issue_ids(o)}
+    return reviews, matches, issues, {i for i in issues if not all(answers.get(i, [False]))}
+
+
+def _feedback_says_whose(folder):
+    """Whether each feedback file names its sender as job writes it. council.py passes over one that is not a person's,
+    and reads an empty or unreadable one as not a person's."""
+    for f in folder.glob("feedback-*.md"):
+        try:
+            lines = f.read_text(encoding="utf-8").splitlines()
+        except (OSError, ValueError):
+            return False
+        if not next((ln for ln in lines if ln.strip() and not ln.startswith("#")), "").startswith("From "):
+            return False
+    return True
 
 
 def _council_matches(folder, operator, counted, central, now):
-    """The counted jobs whose every decided council said what the operator did. The outcome is council-report's, or
-    the operator's own review of that round when there is one. A council with a seat that gave no answer, and a job
-    with a council record that cannot be read, match nothing."""
+    """The counted jobs whose every council that sat said what the operator did, and the operator's rows that settled it.
+    What the operator did is their own review of that round or, without one, what followed as council-report pairs it: a
+    merge is MERGE, and feedback or a closed PR is REWRITE (council-report words a closed PR ESCALATE, but section 5.1
+    reads it as `changes`). A council matches nothing when it gave neither of the two (run tallies no majority as
+    ESCALATE), when a seat gave no answer or when it is not known what followed; nor does a job with a council whose
+    record is missing or unreadable."""
     conf = central.get("council")
     found = council.report(folder, decision_days=conf.get("decision_days", 14) if isinstance(conf, dict) else 14,
                            now=now)["councils"]
     said = {}
     for o in operator:
-        if o.get("kind") == "review" and (k := _key(o)):
-            said.setdefault(k, set()).add(POSITION.get(o.get("decision")))
-    records = Counter(f.parts[-4] for f in folder.glob("*/council/round-*/record.json"))
-    read_back, agreed = Counter(c["job"] for c in found), {}
+        if o["kind"] == "review":
+            said.setdefault(_key(o), []).append(o)
+    sat, read_back = Counter(d.parts[-3] for d in folder.glob("*/council/round-*")), Counter(c["job"] for c in found)
+    agreed, settled = {}, {}
     for c in found:
-        want = said.get((c["job"], c["round"]), {c["outcome"]})
-        if c["outcome"] == "skipped" or want == {"undecided"}:
+        if c["outcome"] == "skipped":
             continue
-        agreed.setdefault(c["job"], []).append(
-            want == {c["tally"]} and bool(c["seats"]) and "INVALID" not in c["seats"].values())
-    return [j for j in counted if all(agreed.get(j, [False])) and records[j] == read_back[j]]
+        reviews = said.get((c["job"], c["round"]), [])
+        want = {POSITION[o["decision"]] for o in reviews}
+        if not want and _feedback_says_whose(folder / c["job"]):
+            want = {"REWRITE" if c["outcome"] == "ESCALATE" else c["outcome"]}
+        agreed.setdefault(c["job"], []).append(c["tally"] in POSITION.values() and want == {c["tally"]}
+                                               and bool(c["seats"]) and "INVALID" not in c["seats"].values())
+        settled.setdefault(c["job"], []).extend(reviews)
+    matched = [j for j in counted if all(agreed.get(j, [False])) and sat[j] == read_back[j]]
+    return matched, [o for j in matched for o in settled[j]]
 
 
 # ---- The ladder --------------------------------------------------------------
@@ -223,52 +289,57 @@ def report(home, project, now=None):
     conf, folder = home / "projects" / project, home / "work" / project / "jobs"
     problems, inputs = [], {}
 
-    def rows(path, timed=False):
-        found, inputs[path.name] = read(path, problems, now if timed else None)
+    def rows(path, wrong=None, timed=now):
+        found, inputs[path.name] = read(path, problems, timed, wrong)
         return found
 
     central, config = read_config(home / "config.json", problems), read_config(conf / "config.json", problems)
-    revisions, operator = rows(home / proc.POLICY_REVISIONS), rows(conf / "operator-record.jsonl", timed=True)
-    events, grading = rows(folder / "events.jsonl"), rows(folder / "grading.jsonl")
-    posted, rehearsals = rows(folder / "verdicts-posted.jsonl", timed=True), rows(folder / "rollback-rehearsals.jsonl")
+    revisions = rows(home / proc.POLICY_REVISIONS, timed=None)  # its rows have a `time`, and one without starts nothing
+    operator = rows(conf / "operator-record.jsonl", _wrong_operator_row)
+    events, grading = rows(folder / "events.jsonl", _wrong_event), rows(folder / "grading.jsonl", _wrong_grade)
+    posted, rehearsals = rows(folder / "verdicts-posted.jsonl", _wrong_posting), rows(folder / "rollback-rehearsals.jsonl")
 
     since = [t for r in revisions if r.get("file") == f"projects/{project}/config.json" and _counts(r.get("after"))
              and (t := when({"at": r.get("time")}))]
     moves, counted = {}, {}  # job -> its stage changes, and for a counted job the one that ended it
     for r in events:
-        if "type" not in r and isinstance(r.get("job"), str) and when(r):  # typed rows are not stage changes
+        if "type" not in r and "to" in r:  # the other rows are not stage changes
             moves.setdefault(r["job"], []).append(r)
     for job, found in moves.items():
         end = next((r for r in found if r.get("to") == "merged" or (r.get("to") == "rejected" and r.get("pr"))), None)
         if _counts(config) and since and end and when(end) >= min(since):
             counted[job] = end
 
-    seeds = [o for o in operator if o.get("kind") == "seeded" and isinstance(o.get("job"), str) and o["job"] in counted]
-    caught = {o["job"]: _who(o) for o in seeds if isinstance(o.get("expect_check"), str)
-              and o["expect_check"] in _failed_checks(folder / o["job"], moves[o["job"]])}
+    seeds = [o for o in operator if o["kind"] == "seeded" and isinstance(o.get("job"), str) and o["job"] in counted]
+    caught = [o for o in seeds if isinstance(o.get("expect_check"), str)
+              and o["expect_check"] in _failed_checks(folder / o["job"], moves[o["job"]])]
     changes = [j for j in counted if _changes_round(folder / j, moves[j])]
     escalated = [j for j in counted if any(_escalation(r) for r in moves[j])]
-    reviews, issues, missed = _blind_reviews(operator, posted, counted)
-    blind = {o["job"]: _who(o) for o in reviews}
+    reviews, matches, issues, missed = _blind_reviews(operator, posted, counted)
     try:
-        matched = _council_matches(folder, operator, counted, central, now)
+        matched, settled = _council_matches(folder, operator, counted, central, now)
     except Exception as e:  # noqa: BLE001 - fail closed: a council record of the wrong shape earns nothing
-        matched = []
+        matched, settled = [], []
         problems.append(f"council records: {type(e).__name__}: {e}")
-    rehearsed = [r for r in rehearsals if r.get("result") == "pass" and r.get("project", project) == project]
+    rehearsed = [r for r in rehearsals if r.get("result") == "pass" and r.get("project") == project]
 
     def need(cid, count, evidence, have=None, **more):
         have = len(evidence) if have is None else have
         return {"id": cid, "need": count, "have": have, "met": have >= count, "evidence": evidence, **more}
 
+    def by_operator(cid, count, found, **more):  # each row counted is shown, and a job counts once
+        return need(cid, count, [_who(o) for o in found], len({o["job"] for o in found}), **more)
+
     ladder = {
         "L1": [need("L1-a", 10, list(counted)),
-               need("L1-b", 1, list(caught.values()), missed=sorted({o["job"] for o in seeds} - set(caught))),
+               by_operator("L1-b", 1, caught, missed=sorted({o["job"] for o in seeds if o not in caught})),
                need("L1-c", 1, changes), need("L1-d", 1, escalated)],
-        "L2": [need("L2-a", 20, list(blind.values())), need("L2-b", 10, list(blind), len(issues)),
+        "L2": [by_operator("L2-a", 20, reviews), need("L2-b", 10, sorted({o["job"] for o in reviews}), len(issues)),
                {"id": "L2-c", "need": "under 1 in 10", "have": f"{len(missed)} of {len(issues)}",
-                "met": len(missed) * 10 < len(issues), "evidence": sorted(map(list, missed))}],
-        "L3": [need("L3-a", 20, matched), need("L3-b", 1, [r.get("at") for r in rehearsed])]}
+                "met": len(missed) * 10 < len(issues), "evidence": sorted(map(list, missed)),
+                "matches": [_who(o) for o in matches]}],
+        "L3": [need("L3-a", 20, matched, reviews=[_who(o) for o in settled]),
+               need("L3-b", 1, [r["at"] for r in rehearsed])]}
     levels, got = {}, "L0"
     holds = not problems
     for level, criteria in ladder.items():  # each level needs the one below it

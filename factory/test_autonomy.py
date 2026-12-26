@@ -6,7 +6,9 @@ Run from anywhere: python factory/test_autonomy.py
 Needs no git, Docker, network or model.
 """
 
+import copy
 import json
+import os
 import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
@@ -136,6 +138,21 @@ def full():
     return h
 
 
+def one_match_short():
+    """Every first-half L3 proof but the twentieth council match: job 021, which the operator never reviewed, is left to
+    the test."""
+    h = fresh(jobs=21, reviews=20, issues=11, missed=1, councils=19)
+    h.rehearsals = [{"at": at(30), "project": "demo", "result": "pass"}]
+    return h
+
+
+def matches(h):
+    rep = h.report()
+    have = criterion(rep, "L3-a")["have"]
+    assert rep["problems"] == [] and (rep["earned"] == "L3") == (have >= 20), (rep["earned"], have, rep["problems"])
+    return have
+
+
 def test_ten_counted_jobs_with_each_proof_earn_l1_and_nine_do_not():
     rep = fresh(jobs=10).report()
     assert (rep["earned"], rep["problems"], rep["levels"]["L1"]["met"]) == ("L1", [], True), rep
@@ -159,6 +176,10 @@ def test_a_job_counts_once_and_only_when_it_ended_with_a_pr_after_counting_began
     assert criterion(h.report(), "L1-a")["have"] == 10
     h.revisions[0]["time"] = at(5)  # counting began on day 5: the jobs that ended before it do not count
     assert criterion(h.report(), "L1-a")["have"] == 6 and h.earned() == "L0"
+    h.revisions.append({**h.revisions[0], "rev": 2, "time": at(11)})  # another edit later on: it began with the first
+    assert criterion(h.report(), "L1-a")["have"] == 6
+    h.revisions.insert(0, {**h.revisions[0], "time": at(0), "after": {"autonomy": {"counts": False}}})
+    assert criterion(h.report(), "L1-a")["have"] == 6, "an earlier revision that did not count the project"
 
 
 def test_only_counts_true_counts_a_project():
@@ -213,6 +234,10 @@ def test_the_failed_check_comes_from_the_gate_record_not_from_what_a_test_prints
              (checks_md("npm ERR!", section="setup.sh"), {"setup.sh"}),
              (checks_md("ok", code=0, HOLDOUTS="FAIL (exit 1)"), {"holdouts"}),
              (checks_md("ok", code=0, protected=[".github/x.yml"]), {"protected_paths"}),
+             # the record's own words, printed by a test: the log is quoted in the record, and is no part of it
+             (checks_md("ran 3\n## Protected paths\n- a.yml\nFAIL"), {"checks.sh"}),
+             (checks_md("```\n\n## Protected paths\n- a.yml\n\n## setup.sh\nExit 1 in 2s\n\n```\nFAIL"), {"checks.sh"}),
+             (checks_md("## setup.sh\nExit 1 in 2s", code=0, protected=["a.yml"]), {"protected_paths"}),
              ("GATE: FAIL\nGATE: FAIL\n\n", set()), ("", set())]
     h = fresh()
     for text, want in cases:
@@ -222,6 +247,16 @@ def test_the_failed_check_comes_from_the_gate_record_not_from_what_a_test_prints
     source = (BIN / "gate").read_text(encoding="utf-8")  # the format those fixtures copy
     for line in ("## Protected paths\\n", "## checks.sh\\nExit {code} in ", "## setup.sh\\nExit {code} in "):
         assert line in source, f"factory/bin/gate no longer writes {line!r}"
+
+
+def test_a_seed_for_protected_paths_is_not_met_by_what_the_log_prints():
+    h = fresh()
+    h.operator[0]["expect_check"] = "protected_paths"
+    h.file("001-x", "round-1/checks.md", checks_md("ran 3\n## Protected paths\n- a.yml\nFAIL"))
+    rep = h.report()
+    assert rep["earned"] == "L0" and criterion(rep, "L1-b")["missed"] == ["001-x"], criterion(rep, "L1-b")
+    h.file("001-x", "round-1/checks.md", checks_md("ok", code=0, protected=["a.yml"]))
+    assert h.earned() == "L1"
 
 
 def test_a_gate_failure_in_the_last_round_counts_too():
@@ -246,6 +281,8 @@ def test_changes_and_an_escalation_are_each_needed():
     # job writes ESCALATE itself when a limit stops a job or the rounds run out: nobody judged anything
     h.move("004-x", 4, 9, "approve", "needs-human", 1, decision="ESCALATE", stopped_in="approve")
     h.move("004-x", 4, 9, "gate", "needs-human", 3, decision="ESCALATE", gate="FAIL")
+    # the rules found in an earlier round stay on the job: this time a failed gate stopped it, not they
+    h.move("004-x", 4, 9, "gate", "needs-human", 3, always_stop=["the issue is labelled"], gate="FAIL")
     assert criterion(h.report(), "L1-d")["have"] == 0
     h.move("004-x", 4, 9, "approve", "needs-human", 1, decision="ESCALATE", always_stop=["the issue is labelled"])
     assert h.earned() == "L1"
@@ -266,7 +303,7 @@ def test_a_changes_verdict_with_no_build_after_it_does_not_count():
 
 def test_each_counted_job_is_logged_and_what_is_missing_says_so():
     h = fresh()
-    h.grading = [{"job": "003-x", "pr": 103, "grade": "clean", "operator_commits": 2}]
+    h.grading = [{"at": at(20), "job": "003-x", "pr": 103, "grade": "clean", "operator_commits": 2}]
     rows = {r["job"]: r for r in h.report()["jobs"]}
     assert rows["003-x"] == {"job": "003-x", "cycle_hours": 12.0, "cost_usd": 1.5, "operator_commits": 2,
                              "grade": "clean", "escalations": ["approver"]}, rows["003-x"]
@@ -300,11 +337,53 @@ def test_a_review_that_was_not_blind_or_not_whole_does_not_count():
     broken(lambda h, o: o.update(at=at(20, 9)))  # the same second the verdicts were posted
     broken(lambda h, o: h.posted.pop())  # nothing shows when they were posted
     broken(lambda h, o: h.posted.append({**h.posted[-1], "at": at(20, 7)}))  # posted twice: the first time counts
+    broken(lambda h, o: (o.update(at=at(20, 10)), h.posted.append({**h.posted[-1], "at": at(20, 11)})))  # in either order
     broken(lambda h, o: o.update(round=2))
-    broken(lambda h, o: o.update(round=True))
-    broken(lambda h, o: o.update(decision="yes"))
-    broken(lambda h, o: o.update(issues=[{"summary": "no id"}]))
-    broken(lambda h, o: o.pop("issues"))
+
+
+def test_reviews_and_councils_of_jobs_that_do_not_count_prove_nothing():
+    h = full()
+    h.job(21)  # so that 20 jobs still count
+    h.events = [e for e in h.events if e["job"] != "020-x" or e["to"] != "merged"]
+    rep = h.report()
+    assert criterion(rep, "L1-a")["have"] == 20 and rep["problems"] == [], rep
+    assert (criterion(rep, "L2-a")["have"], criterion(rep, "L3-a")["have"], rep["earned"]) == (19, 19, "L1"), rep["levels"]
+
+
+def test_an_operator_or_posting_row_that_cannot_be_used_is_a_problem():
+    """It may hold the very answer that lowers the level, so it is named and never passed over."""
+    h = full()
+    operator, posted = h.operator, h.posted
+
+    def broken(change, name="operator-record.jsonl"):
+        h.operator, h.posted = copy.deepcopy(operator), copy.deepcopy(posted)
+        change(h, *(next(o for o in h.operator if o["kind"] == kind and o["job"] == "020-x") for kind in ("review", "match")))
+        rep = h.report()
+        assert rep["earned"] == "L0" and [p for p in rep["problems"] if p.startswith(f"{name}:")], (rep["earned"], rep["problems"])
+
+    for bad in ("yes", None, "escalate", ["merge"], {"x": 1}, True):
+        broken(lambda h, review, match: review.update(decision=bad))
+    for bad in (True, None, "1", 1.0, [1]):
+        broken(lambda h, review, match: review.update(round=bad))
+        broken(lambda h, review, match: match.update(round=bad))
+        broken(lambda h, review, match: h.posted[-1].update(round=bad), "verdicts-posted.jsonl")
+    for bad in (None, ["020-x"], 20):
+        broken(lambda h, review, match: review.update(job=bad))
+        broken(lambda h, review, match: h.posted[-1].update(job=bad), "verdicts-posted.jsonl")
+    for bad in (None, {}, [{"summary": "no id"}], [{"id": ""}], [{"id": 5}], ["i1"]):
+        broken(lambda h, review, match: review.update(issues=bad))
+        broken(lambda h, review, match: match.update(issues=bad))
+    for bad in ("reviwe", None, ["review"]):
+        broken(lambda h, review, match: review.update(kind=bad))
+
+
+def test_a_council_with_no_decision_never_matches_an_operator_row_with_none():
+    h = one_match_short()
+    h.file("021-x", "council/round-1/record.json", json.dumps({
+        "job": "021-x", "round": 1, "started": at(21, 9), "seats": {"s0": {"r2": {"position": "MERGE"}}}}))
+    assert matches(h) == 19
+    h.operator.append({"at": at(21, 8), "kind": "review", "job": "021-x", "round": 1, "issues": [], "nonce": "z"})
+    assert h.earned() == "L0"
 
 
 def test_an_issue_with_no_match_after_the_verdicts_counts_as_missed():
@@ -330,35 +409,110 @@ def test_hand_edited_operator_rows_are_shown_as_such():
     assert criterion(h.report(), "L1-b")["evidence"] == [{"job": "001-x", "who": "op@host", "via": "hand edit"}]
 
 
+def test_the_report_shows_who_wrote_every_operator_row_it_counts():
+    h = full()
+    signed = {"job": "020-x", "who": "op@host", "via": "factory record"}
+    rep = h.report()
+    assert signed in criterion(rep, "L2-c")["matches"] and signed in criterion(rep, "L3-a")["reviews"], rep["levels"]
+    for o in h.operator:
+        if o["kind"] in ("review", "match") and o["job"] == "020-x":
+            del o["nonce"]
+            o["who"] = "somebody"
+    rep, typed = h.report(), {"job": "020-x", "who": "somebody", "via": "hand edit"}
+    assert rep["earned"] == "L3"
+    for cid, key in (("L2-a", "evidence"), ("L2-c", "matches"), ("L3-a", "reviews")):
+        rows = criterion(rep, cid)[key]
+        assert len(rows) == 20 and typed in rows and signed not in rows, (cid, rows)
+    # two rows about one job: one job, and both writers
+    h.operator += [{**o, "who": "op2@host"} for o in h.operator if o["job"] in ("001-x", "020-x")]
+    rep = h.report()
+    for cid, key in (("L1-b", "evidence"), ("L2-a", "evidence"), ("L2-c", "matches"), ("L3-a", "reviews")):
+        assert {"op2@host"} < {r["who"] for r in criterion(rep, cid)[key]}, (cid, criterion(rep, cid))
+    assert (criterion(rep, "L1-b")["have"], criterion(rep, "L2-a")["have"]) == (1, 20)
+
+
 def test_l3_needs_twenty_council_matches_and_a_rehearsed_rollback():
     rep = full().report()
     assert rep["earned"] == "L3" and criterion(rep, "L3-a")["have"] == 20, rep["levels"]["L3"]
     h = full()
-    for rows in ([], [{"at": at(30), "result": "fail"}], [{"at": at(30), "project": "other", "result": "pass"}]):
+    for rows in ([], [{"at": at(30), "project": "demo", "result": "fail"}],
+                 [{"at": at(30), "project": "other", "result": "pass"}],
+                 [{"at": at(30), "result": "pass"}]):  # it does not say whose rollback it was
         h.rehearsals = rows
         assert h.earned() == "L2", rows
     h = full()
-    h.grading = [{"job": "001-x", "pr": 101, "grade": "reverted"}]
+    h.grading = [{"at": at(20), "job": "001-x", "pr": 101, "grade": "reverted"}]
     assert h.earned() == "L3", "earned never looks at merges: an escape is the allowance's to count"
+
+
+def test_a_closed_job_matches_a_council_that_said_changes_and_no_other():
+    split = ("MERGE", "REWRITE", "ESCALATE")  # no majority: run tallies it as ESCALATE
+    for tally, seats, want in (("REWRITE", ("REWRITE",) * 3, 20), ("ESCALATE", ("ESCALATE",) * 3, 19),
+                               ("ESCALATE", split, 19), ("MERGE", ("MERGE",) * 3, 19)):
+        h = one_match_short()
+        h.events[-1]["to"] = "rejected"
+        h.council(21, tally, seats)
+        assert matches(h) == want, (tally, seats)
+    h = one_match_short()
+    h.council(21, "ESCALATE", split)
+    assert matches(h) == 19, "nor does no majority match a merge"
+    h.council(21)
+    assert matches(h) == 20
+
+
+def test_feedback_after_a_council_means_changes_and_unknown_feedback_matches_nothing():
+    def job21(feedback, first="MERGE"):
+        """Job 021: a council, a person's or the factory's feedback, a second council, a merge."""
+        h = one_match_short()
+        h.events.pop()
+        h.move("021-x", 21, 12, "needs-human", "build", 2)
+        h.move("021-x", 21, 20, "needs-human", "merged", 2)
+        h.council(21, first, (first,) * 3)
+        h.file("021-x", "council/round-2/record.json", json.dumps({
+            "job": "021-x", "round": 2, "started": at(21, 15), "tally": {"position": "MERGE"},
+            "seats": {"s0": {"r2": {"position": "MERGE"}}}}))
+        if feedback is not None:
+            h.file("021-x", "feedback-1.md", feedback)
+            stamp = (DAY0 + timedelta(days=21, hours=11)).timestamp()  # job writes it just before it logs the row
+            os.utime(h.folder / "021-x" / "feedback-1.md", (stamp, stamp))
+        return h
+
+    person = "# Feedback 1\n\nFrom @op after the job stopped for a person.\n\nNo.\n"
+    assert matches(job21(person)) == 19, "the first council said MERGE"
+    assert matches(job21(person, "REWRITE")) == 20
+    assert matches(job21(None)) == 19, "the file is gone, the row back to build is still there"
+    assert matches(job21(None, "undecided")) == 19, "nor does a council that said no more than that"
+    for torn in ("", "# Feedback 1\n", "# Feedback 1\n\nNo.\n"):
+        assert matches(job21(torn)) == 19, "nothing in it says whose it was"
+    ci = "# Feedback 1\n\nFrom CI on the pull request after the job stopped for a person.\n\nCI failed.\n"
+    assert matches(job21(ci)) == 20, "not the operator's: the merge is what they decided"
 
 
 def test_a_council_that_did_not_match_the_operator_does_not_count():
     def matches(change):
         h = full()
         change(h)
-        got = h.report()
-        assert (got["earned"] == "L3") == (criterion(got, "L3-a")["have"] >= 20), got["levels"]["L3"]
-        return criterion(got, "L3-a")["have"]
+        return globals()["matches"](h)
 
     assert matches(lambda h: h.council(20, "ESCALATE", ("ESCALATE",) * 3)) == 19
     assert matches(lambda h: h.council(20, "MERGE", ("MERGE", "MERGE", "INVALID"))) == 19, "a seat gave no answer"
     assert matches(lambda h: h.council(20, "MERGE", ())) == 19
     assert matches(lambda h: h.file("020-x", "council/round-1/record.json", "{")) == 19
     assert matches(lambda h: h.file("020-x", "council/round-2/record.json", "{")) == 19, "an unreadable one may disagree"
+    assert matches(lambda h: h.file("020-x", "council/round-2/packet.md", "x")) == 19, "and so may one with no record"
+    skipped = json.dumps({"job": "020-x", "round": 2, "started": at(20, 10), "skipped": "no budget", "seats": {}})
+    assert matches(lambda h: h.file("020-x", "council/round-2/record.json", skipped)) == 20, "it never sat"
+    assert matches(lambda h: h.file("020-x", "council/round-1/record.json", skipped)) == 19, "and proves nothing alone"
     # the operator's own review of that round outranks what happened to the job later
     review = {"at": at(20, 8), "kind": "review", "job": "020-x", "round": 1, "decision": "changes", "issues": [],
               "who": "op@host", "nonce": "z"}
     assert matches(lambda h: h.operator.append(review)) == 19
+    def changes(h, tally):
+        next(o for o in h.operator if o["kind"] == "review" and o["job"] == "020-x")["decision"] = "changes"
+        h.council(20, tally, (tally,) * 3)
+
+    assert matches(lambda h: changes(h, "REWRITE")) == 20
+    assert matches(lambda h: changes(h, "ESCALATE")) == 19
     # a second council on the same job that went against the operator: the job no longer matches
     assert matches(lambda h: h.file("020-x", "council/round-2/record.json", json.dumps({
         "job": "020-x", "round": 2, "started": at(20, 10), "tally": {"position": "REWRITE"},
@@ -380,7 +534,8 @@ def test_a_corrupt_line_makes_earned_l0_and_is_named():
     assert h.earned() == "L3"
     for name, path in FILES.items():
         good, n = (h.path / path).read_bytes(), len(getattr(h, name)) + 1
-        for bad in (b'{"at": "2026-01-02T00:0', b"[1, 2]", b"\xff\xfe{}", b"[" * 100000):
+        for bad in (b'{"at": "2026-01-02T00:0', b"[1, 2]", b"\xff\xfe{}", b"[" * 100000,
+                    *(b'{"at": "2026-01-02T00:00:00Z", "n": %s}' % n for n in (b"NaN", b"-Infinity", b"1e999"))):
             (h.path / path).write_bytes(good + bad + b"\n")
             rep = autonomy.report(h.path, "demo", NOW)
             (h.path / path).write_bytes(good)
@@ -388,12 +543,59 @@ def test_a_corrupt_line_makes_earned_l0_and_is_named():
             assert any(p.startswith(f"{Path(path).name}:{n}:") for p in rep["problems"]), (name, bad[:20], rep["problems"])
 
 
-def test_an_operator_row_with_no_time_or_from_the_future_is_a_problem():
-    for stamp in (None, "yesterday", "2026-01-02T00:00:00", at(91)):
-        h = full()
-        h.operator.append({"at": stamp, "kind": "ack", "pr": 1, "root_cause": "x"})
+def test_a_row_with_no_time_or_from_the_future_is_a_problem():
+    rows = {"operator": {"kind": "ack", "pr": 1, "root_cause": "x"}, "posted": {"job": "001-x", "round": 1},
+            "events": {"job": "001-x", "type": "mcp"}, "grading": {"job": "001-x", "pr": 101, "grade": "clean"},
+            "rehearsals": {"project": "demo", "result": "pass"}}
+    h = full()
+    assert h.earned() == "L3"
+    for name, row in rows.items():
+        good = (h.path / FILES[name]).read_bytes()
+        for stamp in (None, "yesterday", "2026-01-02T00:00:00", at(91), "2099-01-01T00:00:00Z"):
+            (h.path / FILES[name]).write_bytes(good + json.dumps({"at": stamp, **row}).encode() + b"\n")
+            rep = autonomy.report(h.path, "demo", NOW)
+            assert rep["earned"] == "L0" and [p.partition(":")[0] for p in rep["problems"]] == [Path(FILES[name]).name], (
+                name, stamp, rep["problems"])
+        (h.path / FILES[name]).write_bytes(good)
+    for ahead, want in ((30, "L3"), (120, "L0")):  # a job may log a row while the report runs
+        h.events.append({"at": (NOW + timedelta(seconds=ahead)).isoformat(), "job": "001-x", "type": "mcp"})
+        assert h.earned() == want, ahead
+
+
+def test_events_from_the_future_earn_nothing():
+    h = fresh()
+    for e in h.events:
+        e["at"] = e["at"].replace("2026", "2099")
+    rep = h.report()
+    assert rep["earned"] == "L0" and criterion(rep, "L1-a")["have"] == 0 and rep["problems"], rep
+
+
+def test_the_report_is_json_a_browser_reads():
+    for name, row, key in (("events", {"job": "004-x"}, "cost_usd"), ("grading", {"job": "004-x", "pr": 104}, "operator_commits")):
+        for bad in (float("nan"), float("inf")):
+            h = fresh()
+            h.grading = [{"at": at(20), "job": "004-x", "pr": 104, "grade": "clean", "operator_commits": 1}]
+            next(r for r in reversed(getattr(h, name)) if r["job"] == row["job"])[key] = bad
+            rep = h.report()
+            json.dumps(rep, allow_nan=False)
+            assert rep["earned"] == "L0" and len(rep["problems"]) == 1, (name, bad, rep["problems"])
+
+
+def test_a_job_id_that_is_not_a_folder_name_is_a_problem_and_proves_nothing():
+    for stray in ("../../../elsewhere/j1", "/elsewhere/j1", "..", "a/b", "a\\b", "\0", "", None, 7, ["001-x"]):
+        h = fresh()
+        (h.path / "elsewhere").mkdir()
+        (h.folder / "001-x").rename(h.path / "elsewhere" / "j1")  # a true gate record, outside the jobs folder
+        stray = str(h.path) + stray if stray == "/elsewhere/j1" else stray
+        for row in h.events + h.operator:
+            if row["job"] == "001-x":
+                row["job"] = stray
         rep = h.report()
-        assert rep["earned"] == "L0" and rep["problems"][0].startswith("operator-record.jsonl:"), (stamp, rep["problems"])
+        assert criterion(rep, "L1-b")["have"] == 0 and criterion(rep, "L1-a")["have"] == 9, (stray, rep["levels"]["L1"])
+        assert rep["earned"] == "L0" and any(p.startswith("events.jsonl:") for p in rep["problems"]), (stray, rep["problems"])
+    h = fresh()
+    h.events.append({"at": at(5), "approval": "resume", "target": "x", "hash": "0" * 64, "ok": True})
+    assert h.earned() == "L1", "proc.approved logs a check with no type and no job"
 
 
 def test_an_unreadable_config_or_home_is_l0():
