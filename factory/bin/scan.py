@@ -17,7 +17,8 @@ extracted tree, or None. `patch` is range.patch, as LOG writes it with git's def
 
 No scanner or git runs here. A report comes from a container that read branch code, so nothing in it is trusted: an
 exit code outside the table, JSON that is not strict, a missing field and a path outside the tree each make the scan
-unreadable. So do a patch with a row git log does not write and a base result that is not a whole one. The caller escapes the paths, rules and package names it writes to a record: the branch chose them.
+unreadable. So do a patch with a row git log does not write and a base result that is not a whole one. The caller
+escapes the paths, rules and package names it writes to a record: the branch chose them.
 """
 
 import bisect
@@ -52,16 +53,16 @@ BELOW = {"deps": {"high": {"low", "medium"}, "critical": {"low", "medium", "high
          "sast": {"error": {"info", "warning", "low", "medium"}}}  # semgrep's low and medium are its info and warning
 WORST = (None, *(name for _, name in CVSS))  # an unknown severity could be any
 
-# What the branch could keep out of the patch: --text shows a file its .gitattributes calls binary, --remerge-diff what
-# a merge commit changed that is in neither parent (git log alone shows no merge).
+# What the branch could keep out of the patch: --text shows a file its .gitattributes calls binary, --remerge-diff (git
+# 2.35) what a merge commit changed that is in neither parent; git log alone shows nothing of a merge.
 LOG = ("log", "-p", "--text", "--remerge-diff", "--no-ext-diff", "--no-textconv")
 # The rows LOG writes outside a hunk. Any other means that something is not in the patch, or not where it is looked for.
-HEADER = re.compile(rb"$|    |commit |Merge: |Author: |Date: |diff --git |index |(?:old|new|new file|deleted file) mode |"
-                    rb"(?:dis)?similarity index |(?:rename|copy) (?:from|to) |remerge |\\ No newline")
+HEADER = re.compile(rb"$|    |commit |Merge: |Author: |Date: |diff --git |index |(?:dis)?similarity index |remerge |"
+                    rb"(?:old|new|new file|deleted file) mode |(?:rename|copy) (?:from|to) |\\ No newline")
 HUNK = re.compile(rb"@@ -(\d{1,9})(?:,(\d{1,9}))? \+(\d{1,9})(?:,(\d{1,9}))? @@")
-# git quotes a path with a special character in it, and adds a tab after one with a space
+# git quotes a path with a quote, a backslash or a control character in it, and adds a tab after one with a space
 PATH = re.compile(rb'(?:--- (?=/dev/null|"?a/)|\+\+\+ (?=/dev/null|"?b/))'
-                  rb'([^"]*?|"(?:[^"\\]|\\(?:[abfnrtv"\\]|[0-3][0-7]{2}))*")\t?')
+                  rb'([^"\\\x00-\x1f]*|"(?:[^"\\\x00-\x1f]|\\(?:[abfnrtv"\\]|[0-3][0-7]{2}))*")\t?')
 
 
 class ScanError(ValueError):
@@ -129,12 +130,10 @@ def on_line(kind, rule, path, line, severity, sha):
     return Finding(kind, rule, path, line, severity, None, fingerprint(kind, rule, path, sha))
 
 
-# A reader's `sha(path, line)` holds one file at a time, so a reader takes them file by file, whatever the report's order.
-
 def secrets(report, root, sha):
     if not isinstance(report, list):
         raise ScanError("the report is not a list")
-    for f in sorted(report, key=lambda f: field(f, "File", str)):
+    for f in sorted(report, key=lambda f: field(f, "File", str)):  # file by file: sha() keeps one open
         rule, path, line = field(f, "RuleID", str), relative(f["File"], root), field(f, "StartLine", int)
         yield on_line("secrets", rule, path, line, None, sha(path, line))
 
@@ -171,7 +170,7 @@ def sast(report, root, sha):
     for error in field(report, "errors", list):
         if field(error, "level", str) not in ("warn", "info"):
             raise ScanError("semgrep reports an error")
-    for f in sorted(field(report, "results", list), key=lambda f: field(f, "path", str)):
+    for f in sorted(field(report, "results", list), key=lambda f: field(f, "path", str)):  # as in secrets()
         rule, path = field(f, "check_id", str), relative(f["path"], root)
         line = field(field(f, "start", dict), "line", int)
         severity = field(field(f, "extra", dict), "severity", str).lower()
@@ -212,9 +211,8 @@ def base_counts(kind, run, read):
 
 def whole(base):
     """Is this what base_counts() gives? It may come from a cache."""
-    return isinstance(base, dict) and all(
-        isinstance(copies, list) and copies and all(severity is None or isinstance(severity, str) for severity in copies)
-        for copies in base.values())
+    return isinstance(base, dict) and all(isinstance(copies, list) and copies and all(
+        severity is None or isinstance(severity, str) for severity in copies) for copies in base.values())
 
 
 def changed_lines(patch):
@@ -238,8 +236,7 @@ def changed_lines(patch):
             line = {b"-": int(m[1]), b"+": int(m[3])}
             left = {b"-": int(m[2] or 1), b"+": int(m[4] or 1)}
         elif m := PATH.fullmatch(row):
-            name = mutate.unquote(m[1].decode("utf-8", "replace"))
-            path[row[:1]] = name if name == "/dev/null" else name[2:]
+            path[row[:1]] = mutate.unquote(m[1].decode("utf-8", "replace"))[2:]  # no row is in /dev/null
         elif not HEADER.match(row):
             raise ScanError(f"range.patch does not parse at row {n}")
         elif row.startswith(b"diff "):
@@ -250,11 +247,13 @@ def changed_lines(patch):
 
 
 def parse_range(run, patch, base):
-    """The new findings of gitleaks on range.patch, placed where the commit put the line: those that touch a line it
-    adds, and those on a line it removes that it never added and the base does not have. That line came in unseen."""
+    """The new findings of gitleaks on range.patch: those that touch a line it adds, placed where that commit put the
+    line. With a merge commit in the range, also those on a line it removes that it never added and the base does not
+    have: a patch not made by LOG leaves out what the merge added."""
     if not isinstance(patch, bytes):
         raise ScanError("there is no range.patch")
     changed, rows = changed_lines(patch), patch.split(b"\n")
+    merged = any(row.startswith(b"Merge: ") for row in rows)
     came = {(path, text) for path, _, text in changed[b"+"].values()}
     numbers = {mark: list(lines) for mark, lines in changed.items()}
 
@@ -269,7 +268,7 @@ def parse_range(run, patch, base):
     def new(rule, start, end):
         if n := first(b"+", start, end):
             return on_line("secrets", rule, *changed[b"+"][n][:2], None, sha(n))
-        if n := first(b"-", start, end):
+        if merged and (n := first(b"-", start, end)):
             path, line, text = changed[b"-"][n]
             gone = on_line("secrets", rule, path, line, None, sha(start))  # by its first line, as the base has it
             return None if gone.fingerprint in base or (path, text) in came else gone
@@ -300,7 +299,7 @@ def compare(kind, policy, base, runs, read, patch):
     blocks = blocker(kind, policy)
     if not whole(base):  # without a base every finding would be new, or none
         raise ScanError("there is no base result, or not a whole one")
-    left, new, known = Counter({known: len(copies) for known, copies in base.items()}), [], []
+    left, new, known = Counter({key: len(copies) for key, copies in base.items()}), [], []
     # the ones that block come last: when copies of a finding differ in severity, the new copy is the worse one
     for f in sorted(parse(kind, runs.get(kind), "candidate", read), key=lambda f: blocks(f.severity)):
         (known if left[f.fingerprint] > 0 else new).append(f)  # one more copy than the base has is new

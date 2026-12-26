@@ -281,7 +281,7 @@ def test_a_windows_path_is_outside_the_tree():
 
 
 def test_a_line_ends_at_a_newline_and_nowhere_else():
-    """As gitleaks and semgrep count them. With another count the engine reads the wrong line, and that one is not new."""
+    """Split at a lone carriage return too, the engine would read another line than the one the finding is on."""
     for before in (b"a\rb", b"a\x0cb", b"a\x0bb", "a\u2028b".encode()):
         got = judged(base_files={"a.py": before + b"\ntoken = one\n"}, files={"a.py": before + b"\ntoken = two\n"},
                      base={"secrets": (3, leaks(("key", "a.py", 2), tree="base"))}, secrets=(3, leaks(("key", "a.py", 2))))
@@ -339,6 +339,8 @@ def test_a_missing_base_or_scan_fails():
         verdict, problems, _ = scan.judge(BLOCK_ALL, left, runs, reader(files), NO_PATCH)
         assert verdict == "FAIL" and "base" in problems[0], (kind, problems)
     assert scan.judge(BLOCK_ALL, base, runs, reader(files), None)[0] == "FAIL", "no range.patch"
+    for run in ((0, b"[]"), "clean", 0):
+        assert "did not run" in scan.judge(BLOCK_ALL, base, {**runs, "secrets": run}, reader(files), NO_PATCH)[1][0], run
 
 
 # the range patch
@@ -402,19 +404,25 @@ def test_the_one_line_of_a_new_file_is_added():
 
 
 def test_a_secret_that_leaves_without_having_come_is_new():
-    """The patch removes a line that it never adds and the base never had: some commit added it out of its sight."""
-    patch = HEAD + b"@@ -4,2 +4 @@\n keep\n-token = one\n"
+    """The range removes a line that it never adds and the base does not have. A plain git log shows no change of a merge
+    commit, so that one may have added it."""
+    merge, patch = b"commit 3\nMerge: 1 2\n\n", HEAD + b"@@ -4,2 +4 @@\n keep\n-token = one\n"
     base = {"secrets": (3, leaks(("key", "a", 9), tree="base"))}
-    for text, verdict in [(b"  token = one", "PASS"), (b"token = two", "FAIL")]:
-        got = ranged(("key", "range.patch", 6), patch=patch, base=base, base_files={"a": b"\n" * 8 + text})
+    for before, text, verdict in [(merge, b"token = two", "FAIL"), (merge, b"  token = one", "PASS"),
+                                  (b"commit 3\n\n\n", b"token = two", "PASS")]:  # no merge: the base once had the line
+        got = ranged(("key", "range.patch", 9), patch=before + patch, base=base, base_files={"a": b"\n" * 8 + text})
         assert got[0] == verdict and not got[1], (text, got)
         assert [(f.path, f.line) for f in got[2]["secrets"].new] == [("a", 5)] * (verdict == "FAIL"), got
+    # with the row that added it, it is one finding and not two
+    both = [("key", "range.patch", ROW[f"{mark}token = one"] + 3) for mark in "-+"]
+    (found,) = ranged(*both, patch=merge + PATCH)[2]["secrets"].new
+    assert (found.path, found.line) == ("a.py", 11), found
     # a base finding taken out in the ordinary way: with its file, or all but the first line of a key
     for patch, rows, lines in [
             (b"diff --git a/a b/a\ndeleted file mode 100644\nindex 1..0\n--- a/a\n+++ /dev/null\n@@ -1 +0,0 @@\n-token = one\n",
-             (7,), (1,)),
-            (HEAD + b"@@ -1,3 +1 @@\n token = one\n-body\n-end\n", (5, 7), (1, 3))]:
-        got = ranged(("key", "range.patch", *rows), patch=patch, base_files={"a": b"token = one\nbody\nend\n"},
+             (10,), (1,)),
+            (HEAD + b"@@ -1,3 +1 @@\n token = one\n-body\n-end\n", (8, 10), (1, 3))]:
+        got = ranged(("key", "range.patch", *rows), patch=merge + patch, base_files={"a": b"token = one\nbody\nend\n"},
                      base={"secrets": (3, leaks(("key", "a", *lines), tree="base"))})
         assert got[0] == "PASS" and not got[1], (patch, got)
 
@@ -468,7 +476,8 @@ def test_a_range_report_or_patch_that_does_not_fit_fails():
 def test_a_patch_that_is_not_a_git_log_is_not_a_clean_one():
     """With nothing found in it, too: gitleaks and this file would both have read something else than the range."""
     sha, hunk = b"1" * 40, b"@@ -0,0 +1 @@\n+token = one\n"
-    for good in (b"", PATCH, HEAD + hunk, HEAD.replace(b"+++ b/a", b'+++ "b/\\303\\251 \\"\\t"') + hunk, HEAD + hunk + b"\\ No newline at end of file\n"):
+    for good in (b"", PATCH, HEAD + hunk, HEAD.replace(b"+++ b/a", b'+++ "b/\\303\\251 \\"\\t"') + hunk,
+                 HEAD + hunk + b"\\ No newline at end of file\n"):
         assert judged(patch=good)[0] == "PASS", good
     for patch in (b"not a patch\n+token = one\n", hunk, HEAD.split(b"\n", 2)[2] + hunk, HEAD + hunk + b"+token = two\n",
                   # other settings of git: colours, another format of the commit, no prefixes, a submodule in words
@@ -479,7 +488,9 @@ def test_a_patch_that_is_not_a_git_log_is_not_a_clean_one():
                   b"diff --git a/a b/a\nindex 1..2 100644\nGIT binary patch\n",
                   b"commit " + sha + b"\nMerge: 1 2 3\n\ndiff: warning: Skipping remerge-diff for octopus merges.\n",
                   # cut short, inside a row and between two
-                  HEAD + hunk[:-4], HEAD + b"@@ -1,2 +1,2 @@\n keep\n",
+                  HEAD + hunk[:-4], HEAD + hunk + b"diff --git a/b", HEAD + b"@@ -1,2 +1,2 @@\n keep\n",
+                  HEAD + hunk + b"diff --git a/b b/b\n" + hunk,
+                  (HEAD + hunk).replace(b"\n", b"\r\n"),
                   # numbers and paths git does not write
                   HEAD + b"@@ -1 +1," + b"9" * 5000 + b" @@\n+x\n", HEAD + b"@@ -" + b"9" * 5000 + b" +1 @@\n+x\n",
                   *(HEAD.replace(b"+++ b/a", f'+++ "b/{name}'.encode()) + hunk
