@@ -5,11 +5,14 @@ branch under build cannot change them (RM-018, RM-098; reference/design/rm018-kn
                       problem, for a store that is not valid: nothing in it is skipped
   problems(store)     every validation failure of a Store, empty when it is valid; load() raises these
 
-A node is nodes/<ID>.md: flat `key: value` lines between --- fences, then a Markdown body. Problems name files and
-header fields, never a body or a local path, because a stopped job's reason is posted on its pull request.
+A node is nodes/<ID>.md: flat `key: value` lines between --- fences, then a Markdown body. knowledge.json holds the
+schema version and the limits (DEFAULTS). Problems name files and header fields, never a body or a local path,
+because a stopped job's reason is posted on its pull request.
 """
 
+import graphlib
 import hashlib
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -22,7 +25,9 @@ RELATIONS = ("constrains", "implements", "supersedes", "learned-from", "depends-
 FIELDS = {"id": True, "kind": True, "status": True, "title": True, "roles": True, "source": True,  # True: required
           "paths": False, "links": False, "supersedes": False}
 MAX_TITLE = 120
-ID = re.compile(rf"({'|'.join(KINDS)})-[0-9]{{4}}")
+VERSION = 1  # the knowledge.json schema this engine reads
+DEFAULTS = {"max_node_bytes": 4000, "max_pack_bytes": 32000, "max_nodes": 500}
+ID =re.compile(rf"({'|'.join(KINDS)})-[0-9]{{4}}")
 SOURCE = re.compile(r"operator|repo:.+@[0-9a-f]{7,64}|inbox:PROP-[A-Za-z0-9-]+-[0-9]{3}")
 HEADER = re.compile(r"\A---\n(.*?)^---(?:\n|\Z)(.*)\Z", re.S | re.M)
 LINE = re.compile(r"([a-z]+):(.*)")
@@ -54,11 +59,39 @@ class Node:
     def sha256(self):
         return hashlib.sha256(self.data).hexdigest()
 
+    @property
+    def replaces(self):
+        """The ids this node supersedes, by its field or by a link: both mean the same."""
+        return [i for i in (self.supersedes, *(link[1] for link in self.links if len(link) == 2 and link[0] == "supersedes")) if i]
+
 
 @dataclass(frozen=True)
 class Store:
+    settings: dict  # knowledge.json with the defaults filled in
+    knowledge_json: bytes  # the file as read
     nodes: tuple
     refused: tuple  # why each file that gave no node was refused
+
+
+def _settings(data):
+    """knowledge.json's settings, the defaults filled in. Raises KnowledgeError: a typo never disables a limit."""
+    try:
+        conf = json.loads(data.decode("utf-8"))
+    except ValueError:
+        raise KnowledgeError("knowledge.json is not valid JSON") from None
+    if not isinstance(conf, dict):
+        raise KnowledgeError("knowledge.json is not a JSON object")
+    found = [f"unknown key {k!r}" for k in conf if k not in ("version", "repo_sources", *DEFAULTS)]
+    version = conf.get("version")
+    if type(version) is not int or version != VERSION:  # type(): True == 1
+        found.append(f"version {json.dumps(version)} is not one this engine reads ({VERSION})")
+    found += [f"{k}: give it as a positive whole number" for k in DEFAULTS
+              if k in conf and (type(conf[k]) is not int or conf[k] < 1)]
+    if conf.get("repo_sources", []) != []:  # slice 7 reads them; until then listed knowledge is never left out in silence
+        found.append("repo_sources: this engine does not read them yet; leave it out or empty")
+    if found:
+        raise KnowledgeError(*(f"knowledge.json: {f}" for f in found))
+    return {"repo_sources": [], **DEFAULTS, **conf}
 
 
 def _node(file, data):
@@ -93,6 +126,11 @@ def load(conf):
         for folder, name in ((root, "knowledge"), (root / "nodes", "knowledge/nodes")):
             if folder.is_symlink() or not folder.is_dir():
                 raise KnowledgeError(f"{name} is missing, a link or not a folder")
+        manifest = root / "knowledge.json"
+        if manifest.is_symlink() or not manifest.is_file():
+            raise KnowledgeError("knowledge.json is missing, a link or not a regular file")
+        raw = manifest.read_bytes()
+        settings = _settings(raw)
         for path in sorted((root / "nodes").iterdir()):
             file = f"nodes/{path.name}"
             if path.is_symlink() or not path.is_file():
@@ -105,7 +143,7 @@ def load(conf):
                 refused.append(f"{file}: {e}")
     except OSError as e:
         raise KnowledgeError(f"cannot read {Path(e.filename or root).name}: {e.strerror}") from e
-    store = Store(tuple(nodes), tuple(refused))
+    store = Store(settings, raw, tuple(nodes), tuple(refused))
     found = problems(store)
     if found:
         raise KnowledgeError(*found)
@@ -115,11 +153,16 @@ def load(conf):
 def problems(store):
     """Every validation failure of the store, naming the file and the field. Empty when it is valid."""
     found, seen = list(store.refused), {}
-    ids = {n.id for n in store.nodes}
+    ids = {n.id: n for n in store.nodes}
+    most, limit = store.settings["max_nodes"], store.settings["max_node_bytes"]
+    if len(store.nodes) > most:
+        found.append(f"{len(store.nodes)} nodes, over max_nodes {most}")
     # Exact stems, as proc's lab roles are checked: "BUILDER" must not pass on a case-insensitive disk.
     roles = {"all", *(p.stem for p in proc.AGENTS.glob("*.md"))}
     for n in store.nodes:
         why = []
+        if len(n.data) > limit:
+            why.append(f"{len(n.data)} bytes, over max_node_bytes {limit}")
         prefix = ID.fullmatch(n.id)
         if not prefix:
             why.append(f"bad id {n.id!r}")
@@ -153,5 +196,15 @@ def problems(store):
                 why.append(f"links to {link[1]}, which does not exist")
         if n.supersedes and n.supersedes not in ids:
             why.append(f"supersedes {n.supersedes}, which does not exist")
+        why += [f"supersedes {i}, whose status is {ids[i].status}, not superseded" for i in n.replaces
+                if i in ids and ids[i].status != "superseded"]
         found += [f"{n.file}: {w}" for w in why]
-    return found
+    graph = {n.id: n.replaces for n in store.nodes}
+    while True:
+        try:
+            graphlib.TopologicalSorter(graph).prepare()
+            return found
+        except graphlib.CycleError as e:  # it names one cycle: cut that one and look for the next
+            cycle = e.args[1][::-1]  # each node, then the one it supersedes
+            found.append(f"supersedes cycle: {', '.join(cycle)}")
+            graph.update(dict.fromkeys(cycle, ()))

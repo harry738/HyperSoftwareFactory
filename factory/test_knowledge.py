@@ -1,6 +1,8 @@
 """Tests for factory/bin/knowledge.py (RM-018, RM-098): reference/design/rm018-knowledge.md.
 Run: python factory/test_knowledge.py. Needs no git, Docker, network or model."""
 
+import dataclasses
+import json
 import os
 import sys
 import tempfile
@@ -18,13 +20,14 @@ def node(id, body="Body.", **fields):
     return "---\n" + "".join(f"{k}: {v}\n" for k, v in header.items() if v is not None) + f"---\n{body}\n"
 
 
-def load(files, change=None):
-    """The store loaded from a project folder with these nodes/ files (name: text or bytes); change(folder) edits
-    the knowledge folder first."""
+def load(files, change=None, conf=None):
+    """The store loaded from a project folder with these nodes/ files (name: text or bytes) and this knowledge.json
+    (an object or raw bytes); change(folder) edits the knowledge folder first."""
     with tempfile.TemporaryDirectory(prefix="knowledge-test-") as tmp:
         root = Path(tmp) / "knowledge"
         (root / "nodes").mkdir(parents=True)
-        (root / "knowledge.json").write_text('{"version": 1}', encoding="utf-8")
+        conf = {"version": 1} if conf is None else conf
+        (root / "knowledge.json").write_bytes(conf if isinstance(conf, bytes) else json.dumps(conf).encode("utf-8"))
         for name, text in files.items():
             (root / "nodes" / name).write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
         if change:
@@ -32,10 +35,10 @@ def load(files, change=None):
         return knowledge.load(Path(tmp))
 
 
-def refused(files, *want, change=None):
+def refused(files, *want, change=None, conf=None):
     """load() refuses the store with exactly these problems."""
     try:
-        load(files, change)
+        load(files, change, conf)
     except knowledge.KnowledgeError as e:
         assert e.args == want, e.args
         assert str(e) == "; ".join(want)
@@ -101,7 +104,7 @@ def test_each_file_is_read_once():
         load(GOOD)
     finally:
         Path.read_bytes = real
-    assert sorted(n for n in read if n != "knowledge.json") == sorted(GOOD), read
+    assert sorted(read) == sorted([*GOOD, "knowledge.json"]), read
 
 
 def test_a_malformed_header_is_refused():
@@ -170,6 +173,7 @@ def test_a_link_or_a_folder_is_refused_not_followed():
     real = Path.is_symlink  # Windows: a host without symlink rights still tests that each is asked
     for name, want in (("INV-0001.md", "nodes/INV-0001.md: a link or not a regular file"),
                        ("nodes", "knowledge/nodes is missing, a link or not a folder"),
+                       ("knowledge.json", "knowledge.json is missing, a link or not a regular file"),
                        ("knowledge", "knowledge is missing, a link or not a folder")):
         Path.is_symlink = lambda self: self.name == name or real(self)
         try:
@@ -200,20 +204,103 @@ def test_a_missing_folder_is_refused():
     refused({}, "knowledge is missing, a link or not a folder", change=lambda k: k.rename(k.parent / "gone"))
 
 
+def test_a_missing_knowledge_json_is_refused():
+    refused({}, "knowledge.json is missing, a link or not a regular file", change=lambda k: (k / "knowledge.json").unlink())
+
+
 def test_an_unreadable_file_is_refused_without_its_local_path():
-    def denied(self):
-        raise PermissionError(13, "Permission denied", str(self))
-    real, Path.read_bytes = Path.read_bytes, denied
-    try:
-        refused({"INV-0001.md": node("INV-0001")}, "cannot read INV-0001.md: Permission denied")
-    finally:
-        Path.read_bytes = real
+    real = Path.read_bytes
+    for name in ("INV-0001.md", "knowledge.json"):
+        def denied(self):
+            if self.name == name:
+                raise PermissionError(13, "Permission denied", str(self))
+            return real(self)
+        Path.read_bytes = denied
+        try:
+            refused({"INV-0001.md": node("INV-0001")}, f"cannot read {name}: Permission denied")
+        finally:
+            Path.read_bytes = real
 
 
 def test_every_problem_is_listed():
     refused({"ADR-0001.md": "x", "INV-0001.md": node("INV-0001", kind="rule", status="new"), "INV-0002.md": node("INV-0002")},
             "nodes/ADR-0001.md: no header between two --- lines at the top",
             "nodes/INV-0001.md: unknown kind 'rule'", "nodes/INV-0001.md: unknown status 'new'")
+
+
+def test_knowledge_json_defaults_and_values():
+    want = {"max_node_bytes": 4000, "max_pack_bytes": 32000, "max_nodes": 500}
+    assert load({}).settings == {"version": 1, "repo_sources": [], **want}
+    assert load({}, conf={"version": 1, "max_nodes": 7}).settings == {"version": 1, "repo_sources": [], **want, "max_nodes": 7}
+    raw = b'{ "version": 1, "repo_sources": [] }\r\n'
+    assert load({}, conf=raw).knowledge_json == raw  # the bytes as read: what the revision and manifest hash
+
+
+def test_knowledge_json_is_refused():
+    for bad in (b"{", b"", b"\xff"):
+        refused({}, "knowledge.json is not valid JSON", conf=bad)
+    refused({}, "knowledge.json is not a JSON object", conf=[1])
+    refused({}, "knowledge.json: unknown key 'max_node'", "knowledge.json: unknown key 'Version'",
+            conf={"version": 1, "max_node": 5, "Version": 1})
+    for conf in ({}, {"version": 2}, {"version": "1"}, {"version": True}, {"version": None}, {"version": 1.0}):
+        refused({}, f"knowledge.json: version {json.dumps(conf.get('version'))} is not one this engine reads (1)", conf=conf)
+    for key in ("max_node_bytes", "max_pack_bytes", "max_nodes"):
+        for bad in (0, -1, 1.5, "9", True, None, [9]):
+            refused({}, f"knowledge.json: {key}: give it as a positive whole number", conf={"version": 1, key: bad})
+
+
+def test_repo_sources_are_refused_until_they_are_read():
+    # Knowledge the operator listed must not be left out in silence (slice 7 reads it).
+    for bad in (["docs/adr/*.md"], "docs/adr/*.md", None, {}):
+        refused({}, "knowledge.json: repo_sources: this engine does not read them yet; leave it out or empty",
+                conf={"version": 1, "repo_sources": bad})
+
+
+def test_node_size_limit():
+    text = node("INV-0001", "x\u00e9")  # bytes count, not characters, and the header counts too
+    size = len(text.encode("utf-8"))
+    load({"INV-0001.md": text}, conf={"version": 1, "max_node_bytes": size})
+    refused({"INV-0001.md": text}, f"nodes/INV-0001.md: {size} bytes, over max_node_bytes {size - 1}",
+            conf={"version": 1, "max_node_bytes": size - 1})
+    head = len(node("INV-0001", ""))
+    load({"INV-0001.md": node("INV-0001", "x" * (4000 - head))})
+    refused({"INV-0001.md": node("INV-0001", "x" * (4001 - head))},
+            "nodes/INV-0001.md: 4001 bytes, over max_node_bytes 4000")
+
+
+def test_node_count_limit():
+    files = {f"INV-000{i}.md": node(f"INV-000{i}", status="retired" if i == 1 else "accepted") for i in (1, 2, 3)}
+    load(files, conf={"version": 1, "max_nodes": 3})
+    refused(files, "3 nodes, over max_nodes 2", conf={"version": 1, "max_nodes": 2})  # of any status
+    store = load(files, conf={"version": 1, "max_nodes": 3})
+    assert knowledge.problems(store) == []
+    repo = dataclasses.replace(store.nodes[0], file="docs/adr/ADR-0001.md", id="ADR-0001", kind="adr")
+    assert knowledge.problems(dataclasses.replace(store, nodes=(*store.nodes, repo))) == ["4 nodes, over max_nodes 3"]
+
+
+def test_a_superseded_node_says_so():
+    old = {s: node("ADR-0001", status=s) for s in knowledge.STATUSES}
+    for how in ({"supersedes": "ADR-0001"}, {"links": "supersedes ADR-0001"}):
+        new = node("ADR-0002", **how)
+        load({"ADR-0001.md": old["superseded"], "ADR-0002.md": new})
+        for status in ("accepted", "retired"):
+            refused({"ADR-0001.md": old[status], "ADR-0002.md": new},
+                    f"nodes/ADR-0002.md: supersedes ADR-0001, whose status is {status}, not superseded")
+
+
+def test_supersedes_cycles():
+    def ring(*pairs, how=lambda b: {"supersedes": b}):
+        return {f"ADR-000{a}.md": node(f"ADR-000{a}", status="superseded", **how(f"ADR-000{b}")) for a, b in pairs}
+    chain = {**ring((1, 2), (2, 3)), "ADR-0003.md": node("ADR-0003", status="superseded")}
+    load(chain)
+    refused(ring((1, 1)), "supersedes cycle: ADR-0001, ADR-0001")
+    refused(ring((1, 2), (2, 1)), "supersedes cycle: ADR-0001, ADR-0002, ADR-0001")
+    refused(ring((1, 2), (2, 3), (3, 1), how=lambda b: {"links": f"supersedes {b}"}),
+            "supersedes cycle: ADR-0001, ADR-0002, ADR-0003, ADR-0001")
+    refused({**ring((1, 2), (2, 1), (3, 4)), **ring((4, 3))},  # both are named, not the first alone
+            "supersedes cycle: ADR-0001, ADR-0002, ADR-0001", "supersedes cycle: ADR-0003, ADR-0004, ADR-0003")
+    load({"ADR-0001.md": node("ADR-0001", links="depends-on ADR-0002"),  # only supersedes may not loop
+          "ADR-0002.md": node("ADR-0002", links="constrains ADR-0001")})
 
 
 if __name__ == "__main__":
