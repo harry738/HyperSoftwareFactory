@@ -105,13 +105,13 @@ def test_envelopes_are_written_by_rename_with_increasing_seq_and_utf8_text():
 
     def watched(src, dest):
         # The reader's view just before each rename: only whole files under names it reads.
-        moves.append((Path(src).name, Path(dest).name, Path(src).read_bytes()))
         assert not SEQ.fullmatch(Path(src).name) and Path(src).name.startswith("."), src
         assert Path(src).parent == Path(dest).parent
         if SEQ.fullmatch(Path(dest).name):
             assert not Path(dest).exists(), dest
-        json.loads(moves[-1][2])
+        json.loads(Path(src).read_bytes())
         replace(src, dest)
+        moves.append((Path(src).name, Path(dest).name))  # after it: Windows may refuse one, and then it is tried again
 
     hermes.os.replace = watched
     try:
@@ -121,9 +121,9 @@ def test_envelopes_are_written_by_rename_with_increasing_seq_and_utf8_text():
         hermes.os.replace = replace
     assert case.inbox() == [f"{n}.json" for n in range(1, 12)]
     assert [case.envelope(n)["seq"] for n in range(1, 12)] == list(range(1, 12))
-    assert [m[:2] for m in moves if SEQ.fullmatch(m[1])] == [(f".{n}.json.tmp", f"{n}.json") for n in range(1, 12)]
+    assert [m for m in moves if SEQ.fullmatch(m[1])] == [(f".{n}.json.tmp", f"{n}.json") for n in range(1, 12)]
     assert "\u00e9\U0001f600".encode() in (case.remote_in / "in" / "1.json").read_bytes()  # ensure_ascii=False
-    assert (".hermes.json.tmp", "hermes.json") in [m[:2] for m in moves]
+    assert (".hermes.json.tmp", "hermes.json") in moves
 
 
 def test_every_file_is_flushed_to_the_disk_before_its_rename():
@@ -136,8 +136,9 @@ def test_every_file_is_flushed_to_the_disk_before_its_rename():
         fsync(fd)
 
     def watched_replace(src, dest):
-        log.append(("rename", os.stat(src).st_size))
+        size = os.stat(src).st_size
         replace(src, dest)
+        log.append(("rename", size))
 
     hermes.os.fsync, hermes.os.replace = watched_fsync, watched_replace
     try:
@@ -357,15 +358,15 @@ def test_a_rename_refused_for_a_moment_is_tried_again():
     def held(src, dest):
         if Path(dest).name != "hermes.json":
             return replace(src, dest)
-        calls.append(1)
-        if len(calls) < 3 or h.dropped:
+        if len(calls) < 2 or h.dropped:
+            calls.append(1)
             raise PermissionError(13, "Access is denied")
         replace(src, dest)
 
     hermes.os.replace = held
     try:
         h.tick()
-        assert len(calls) == 3 and case.state()["inbox_next"] == 1
+        assert len(calls) == 2 and case.state()["inbox_next"] == 1
         h.dropped = 1  # held for good: it raises, it does not hang or go on without the file
         raises(PermissionError, h.tick)
     finally:
@@ -517,10 +518,9 @@ def test_a_message_that_is_held_for_a_moment_is_still_sent():
         h = case.hermes()
 
         def held(path):
-            if path.name == "1.json":
+            if path.name == "1.json" and len(calls) < 2:
                 calls.append(1)
-                if len(calls) < 3:
-                    raise error
+                raise error
             return read(path)
 
         hermes.read_json = held
@@ -528,7 +528,7 @@ def test_a_message_that_is_held_for_a_moment_is_still_sent():
             h.tick()
         finally:
             hermes.read_json = read
-        assert case.sent == ["m1", "m2"] and len(calls) == 3, (error, case.sent)
+        assert case.sent == ["m1", "m2"] and len(calls) == 2, (error, case.sent)
 
 
 def test_a_file_name_that_is_a_number_but_no_seq_is_named_once():
@@ -646,10 +646,31 @@ def test_a_restart_neither_loses_the_back_message_nor_repeats_the_others():
         case.hermes().tick()
     assert case.sent[2:] == [f"factory not scanning since {hermes.stamp(case.now - 20 * MINUTE)}",
                              "remote inbox flooded"], case.sent
+    (case.remote_out / "heartbeat.json").unlink()  # nothing says that the state has changed
+    case.hermes().tick()
+    case.beat(scan_ago=20 * MINUTE, state="flooded")
+    case.hermes().tick()
+    assert len(case.sent) == 4, case.sent
     case.beat()
     for _ in range(3):
         case.hermes().tick()
     assert case.sent[4:] == ["factory back"]
+
+
+def test_a_heartbeat_that_is_gone_after_a_restart_ages_from_the_last_one_seen():
+    case = Case()
+    case.beat()
+    h = case.hermes()
+    case.now += 14 * MINUTE
+    case.beat()
+    h.tick()
+    (case.remote_out / "heartbeat.json").unlink()
+    case.now += 10 * MINUTE
+    case.hermes().tick()
+    assert case.sent == [], "the last heartbeat is 10 minutes old"
+    case.now += 6 * MINUTE
+    case.hermes().tick()
+    assert case.sent == [f"factory silent since {hermes.stamp(START + 14 * MINUTE)}"], case.sent
 
 
 def test_what_was_told_is_kept_in_a_dot_file_and_a_damaged_one_counts_as_none():
@@ -659,6 +680,7 @@ def test_what_was_told_is_kept_in_a_dot_file_and_a_damaged_one_counts_as_none():
     own = [p.name for p in case.remote_in.iterdir() if p.name not in ("in", "hermes.json")]
     assert ".told.json" in own and all(n.startswith(".") and not n.endswith(".tmp") for n in own), own
     good = json.loads((case.remote_in / ".told.json").read_text(encoding="utf-8"))
+    good["trouble"] = "silent"  # believed in part, a damaged copy would give a "factory back"
     for bad in ("", "{", "[]", {}, {**good, "beat_at": None}, {**good, "scan_at": "now"}, {**good, "scan_from": 5},
                 {**good, "trouble": "fine"}, {**good, "trouble": []}, {**good, "state": "fine"}, {**good, "state": []}):
         case = Case()
@@ -679,6 +701,12 @@ def test_a_hermes_that_restarts_often_still_reports_a_control_that_never_came_up
             h.tick()
             case.now += 2 * MINUTE
         assert case.sent == [f"factory {said} since {hermes.stamp(START)}"], case.sent
+    case = Case()
+    for _ in range(3):  # each of the first two stops before its first tick
+        h = case.hermes()
+        case.now += 10 * MINUTE
+    h.tick()
+    assert case.sent == [f"factory silent since {hermes.stamp(START)}"], case.sent
 
 
 def test_a_control_that_stops_is_silent_and_not_also_not_scanning():
@@ -722,6 +750,17 @@ def test_a_control_that_is_off_or_misconfigured_gets_one_message_and_no_scan_ale
             case.beat(scan=scan)
             h.tick()
             assert case.sent[1:] == [f"factory not scanning since {last_off}"], (state, scan, case.sent)
+
+
+def test_a_scan_time_far_in_the_future_does_not_count_as_fresh():
+    case = Case()
+    h = case.hermes()
+    case.beat(scan_ago=-20 * MINUTE)
+    h.tick()
+    assert case.sent == [f"factory not scanning since {hermes.stamp(START + 20 * MINUTE)}"]
+    case.beat()
+    h.tick()
+    assert case.sent[1:] == ["factory back"]
 
 
 def test_a_clock_that_was_wrong_for_a_while_leaves_no_scan_alert_behind():
