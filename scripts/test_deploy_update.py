@@ -216,6 +216,15 @@ def test_a_running_control_that_cannot_report_a_version_is_not_called_stopped():
     assert "\n### Updating by hand\n" in (ROOT / "deploy" / "README.md").read_text(encoding="utf-8")
 
 
+def test_the_manual_steps_keep_the_stop_files_that_were_there_before():
+    # supervise starts every listed project without a stop file, so removing them all restarts one stopped on purpose.
+    steps = (ROOT / "deploy" / "README.md").read_text(encoding="utf-8").split("\n### Updating by hand\n")[1]
+    steps = steps.split("\n## ")[0]
+    noted = steps.find("ls factory-home/work/*/stop")
+    assert 0 <= noted < steps.index("touch factory-home/work/<project>/stop"), steps
+    assert "Remove only the stop files you created in step 1" in steps, steps
+
+
 def test_already_up_to_date_builds_nothing():
     case = Case()
     res = case.update()

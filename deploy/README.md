@@ -132,9 +132,10 @@ This is a warning: the update still exits 0. `built from <old>` says only that t
 
 When `control` is running but `factory --version` fails in it, for example because its image is older than that command, `deploy/update.py` changes nothing and says so. Update by hand from the repo root, on a clean checkout of `main`. Nothing holds the run locks for you here, so stop the work first:
 
-1. For each project, create the stop file, then wait for its run to finish (this returns when its run lock is free). Start no `factory run` until the end, and stop any loop on the host too.
+1. List the stop files that already exist and note them: those projects were stopped on purpose and must stay stopped. Then, for each other project, create the stop file. For every project, wait for its run to finish (this returns when its run lock is free). Start no `factory run` until the end, and stop any loop on the host too.
 
    ```sh
+   dc exec control sh -c 'ls factory-home/work/*/stop'   # "No such file" means there are none
    dc exec control touch factory-home/work/<project>/stop
    dc exec control flock factory-home/work/<project>/run.lock true
    ```
@@ -146,7 +147,7 @@ When `control` is running but `factory --version` fails in it, for example becau
    HSF_VERSION=$(cat factory/VERSION) HSF_REVISION=$(git rev-parse --short=7 HEAD) docker compose -f deploy/compose.yaml build
    ```
 
-3. Remove each stop file, recreate the services and check that `control` reports the new commit:
+3. Remove only the stop files you created in step 1 (a listed project without one starts building again), recreate the services and check that `control` reports the new commit:
 
    ```sh
    dc exec control rm factory-home/work/<project>/stop
