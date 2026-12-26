@@ -443,13 +443,15 @@ def test_a_reply_over_64_kb_is_refused():
 
 def test_the_64_kb_cap_stops_gh_and_bounds_what_is_read():
     for stream in ("stdout", "stderr"):
+        start = time.monotonic()
         tracemalloc.start()
         try:
-            (got,), _ = ask([{"flood": stream, "sleep": 30}], status, timeout=20)
+            (got,), _ = ask([{"flood": stream, "sleep": 30}], status)
             peak = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
         refused(got, "64 KB")
+        assert time.monotonic() - start < 20, "gh was not stopped at the cap"
         assert peak < 1 << 20, f"{peak} bytes in memory for a reply on {stream}"
 
 

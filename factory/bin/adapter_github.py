@@ -79,7 +79,7 @@ class Adapter:
             raise AdapterError(f"gh did not start ({type(e).__name__})") from None
 
     def _run(self, args, out, err):
-        def full():
+        def full():  # ponytail: asked every 0.05 s, so the disk can hold more than CAP for a moment; memory never does
             return max(os.fstat(f.fileno()).st_size for f in (out, err)) > CAP
 
         ends = time.monotonic() + TIMEOUT
