@@ -68,7 +68,7 @@ def manifest_problem(manifest, pack_id, version):
     if manifest["version"] != version:
         return f"version: {_show(manifest['version'])} is not the installed version {_show(version)}"
     if not (isinstance(manifest["summary"], str) and manifest["summary"].strip()):
-        return "summary: give it as one line of text"
+        return "summary: give it as text"
     for key in ("collect", "judge"):
         if key in manifest and not (isinstance(manifest[key], str) and SCRIPT.fullmatch(manifest[key])):
             return f"{key}: {_show(manifest[key])} is not a file name in the pack folder"
@@ -138,8 +138,8 @@ def _value_problem(kind, value):
         return None if ok else "give it as a number"
     if not isinstance(value, str):
         return "give it as text"
-    if kind == "path" and (value.startswith("/") or "\\" in value or "\0" in value or re.match("[A-Za-z]:", value)
-                           or {"", ".", ".."} & set(value.split("/"))):
+    if kind == "path" and ("\\" in value or "\0" in value or re.match("[A-Za-z]:", value)
+                           or {"", ".", ".."} & set(value.split("/"))):  # a leading / makes an empty part
         return f"{_show(value)} is not a path inside the repo (relative, / separators, no . or .. part)"
     return None
 
