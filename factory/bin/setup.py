@@ -7,6 +7,7 @@ login cannot read is not changed: the row says to run the wizard under an admin 
 built on a setting nobody read could loosen it. No token is asked for or printed.
 """
 
+import difflib
 import hashlib
 import json
 import os
@@ -452,6 +453,7 @@ def rows(repo, conf, config, labels_missing):
         f"add a starter {ADR} to the onboarding PR" if not pending(ADR) else "", adr_md())
     out.append({**tiers_row(config), "change": ""})
     out.append({**deps_row(repo, config), "change": ""})
+    out.append({**keys_row(conf, config), "change": ""})
     out.append({**token_row(repo), "change": ""})
     return out
 
@@ -492,6 +494,38 @@ def deps_row(repo, config):
             "fix": "" if not missing else f"not in config.json sensitive_paths: {', '.join(missing)}; add "
             f"{', '.join(suggest)}, so a job that changes one is high risk, an always-stop, and brings in the "
             "security reviewer"}
+
+
+# The top-level keys the engine reads from each config.json; a key valid in both is in both sets. A new key goes here
+# and in reference/config.md: factory/test_config_keys_row.py compares them.
+BOTH_KEYS = {"schema_version", "containers", "labs", "grades", "separation", "council", "overflow", *proc.RUN_LIMITS}
+CENTRAL_KEYS = BOTH_KEYS | {"runner", *proc.LAB_DEFAULTS}
+PROJECT_KEYS = BOTH_KEYS | set(proc.PROFILE) | {
+    "repo", "concurrency", "max_rounds", "base_branch", "merge_method", "unattended_merge", "flaky_policy",
+    "ci_override_wait_minutes", "ci_settle_seconds", "gate_env", "holdouts", "property_ledger", "evidence_gate",
+    "retry_waits_seconds", "model_ladder", "mcp", "pr", "trusted_logins", "labels", "routing", "surface_reviewers",
+    "protected_paths", "sensitive_paths", "sensitive_reviewers", "risk_paths", "risk_tiers", "mutation", "ports",
+    "dev_server", "prices_usd_per_mtok", "bench"}
+
+
+def keys_row(conf, config):
+    """Top-level keys in the project's or the central config.json that the engine does not read from that file
+    (RM-013): it ignores them, so a misspelled or misplaced switch is off with no message. Reports only."""
+    found = []
+    try:
+        central = proc.central_config(conf.parent.parent)  # <home>/projects/<name>
+    except (OSError, ValueError) as e:
+        central = {}
+        found.append(f"central config.json: not checked, {e}")
+    for where, keys, known, other, theirs in (("project", config, PROJECT_KEYS, "central", CENTRAL_KEYS),
+                                              ("central", central, CENTRAL_KEYS, "project", PROJECT_KEYS)):
+        for key in sorted(set(keys) - known):
+            near = difflib.get_close_matches(key, sorted(known), 1)
+            found.append(f"{where} config.json: {json.dumps(key)} " + (
+                f"is read from the {other} config.json only" if key in theirs else
+                "is not a key the engine reads" + (f"; did you mean {near[0]}?" if near else "")))
+    return {"id": "config-keys", "ok": not found, "what": "config.json keys are ones the engine reads",
+            "fix": "; ".join(found)}
 
 
 # ---- fixes ------------------------------------------------------------------------------------------------
