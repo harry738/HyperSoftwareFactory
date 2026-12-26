@@ -22,6 +22,9 @@ SECRET_ENV = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "CLAUDE_CODE_OA
 SECRET = re.compile(r"(gh[pousr]_|github_pat_|sk-ant-)[A-Za-z0-9_-]{8,}")
 SECRET_BYTES = re.compile(SECRET.pattern.encode())
 CHUNK = 1 << 20
+# Every setting that changes a patch's form is fixed here, so git config or attributes cannot empty or break it.
+DIFF = ("diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/",
+        "--unified=3", "--submodule=short")
 
 
 def _stamp():
@@ -35,6 +38,26 @@ def _link(p):
 
 def _git(cwd, *args):
     return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True)
+
+
+def _check_patch(repo, head_sha, status, patch):
+    """Raise unless `patch` (a path; missing or empty: no changes) can stand in for the copy's uncommitted changes: not
+    empty while `status` lists a tracked change, and it applies to head_sha. Checked in a temporary index in `repo`."""
+    if not (patch.is_file() and patch.stat().st_size):
+        if all(line.startswith("?? ") for line in status):
+            return
+        raise RuntimeError(
+            "git status lists changed tracked files but their patch is empty. The change is only in line endings, or was "
+            "staged and then undone, or a git diff setting in the copy hides it. Look with git status and git diff "
+            "--cached in the copy, commit what you need, then run git restore --staged --worktree . there and retry")
+    with tempfile.TemporaryDirectory(prefix="factory-index-") as d:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(d) / "index")}
+        for args in (["read-tree", head_sha],
+                     ["apply", "--cached", "--check", "--whitespace=nowarn", str(patch.resolve())]):
+            r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, env=env)
+            if r.returncode != 0:
+                raise RuntimeError(f"changes.patch does not apply to {head_sha}: git {args[0]}: "
+                                   + r.stderr.decode("utf-8", errors="replace").strip()[-2000:])
 
 
 def _resolve_base(cwd, base):
@@ -157,10 +180,9 @@ def _archive(job_dir, repo, worktree, branch, base, docker):
 
         patch_name = None
         if wt_git and status_out:
-            diff_args = ("diff", "--binary", "HEAD") if head_sha else ("diff", "--binary")
-            d_res = _git(wt, *diff_args)
+            d_res = _git(wt, *DIFF, head_sha)  # head_sha is set: a copy whose HEAD does not resolve raised above
         elif head_sha and base_ref:
-            d_res = _git(cwd, "diff", "--binary", f"{base_ref}...{target}")
+            d_res = _git(cwd, *DIFF, f"{base_ref}...{target}")
         else:
             d_res = None
         if d_res is not None:
@@ -170,6 +192,8 @@ def _archive(job_dir, repo, worktree, branch, base, docker):
                 patch_path = tmp_dir / "changes.patch"
                 patch_path.write_bytes(d_res.stdout)
                 patch_name = patch_path.name
+        if status_out:
+            _check_patch(repo_path if repo_git else wt, head_sha, status_out.splitlines(), tmp_dir / "changes.patch")
 
         for rel in untracked:
             src = _safe_untracked_src(wt, rel)
@@ -465,7 +489,7 @@ def _docker_archive(job_dir, archive_dir, repo, wt, branch, base):
             if not lines:  # a clean copy: the commits' changes, from the engine's own clone
                 patch = b""
                 if base_ref:
-                    d_res = _git(repo, "diff", "--binary", f"{base_ref}...{sha}")
+                    d_res = _git(repo, *DIFF, f"{base_ref}...{sha}")
                     if d_res.returncode != 0:
                         raise RuntimeError(f"git diff failed: {d_res.stderr.decode('utf-8', errors='replace').strip()}")
                     patch = d_res.stdout
@@ -476,6 +500,8 @@ def _docker_archive(job_dir, archive_dir, repo, wt, branch, base):
                 if patch:
                     (tmp_dir / "changes.patch").write_bytes(patch)
                 patch_name, patch = ("changes.patch" if patch else None), None
+                if lines:
+                    _check_patch(repo, head_sha, lines, tmp_dir / "changes.patch")
                 (tmp_dir / "untracked.tar").write_bytes(read("untracked.tar"))  # stored as read, never extracted here
                 manifest = {
                     "job": job, "issue": record.get("issue"), "pr": record.get("pr"), "stage": record.get("stage"),

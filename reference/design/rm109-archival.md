@@ -52,7 +52,7 @@ Slice 2 adds only `issue`, `pr` and `stage` to slice 1's manifest. Slice 5 makes
 | File | Content |
 |---|---|
 | `bundle.bundle` | `git bundle create` of the job branch's head, full history. Checked with `git bundle verify` before the archive is moved into place. |
-| `changes.patch` | `git diff --binary` of uncommitted changes, or of `<base>...<head>` when the copy is clean. |
+| `changes.patch` | `git diff --binary` of uncommitted changes, or of `<base>...<head>` when the copy is clean. Diffs run on the host fix every git setting that changes a patch's form. For uncommitted changes the archive is refused if the patch does not apply to `head_sha`, or is empty while a tracked file changed. |
 | `untracked/` (local) or `untracked.tar` (docker) | The untracked files. In docker mode the tar is written inside the job container and stored as is; the engine never extracts it. |
 | `job.json` | A verbatim byte copy of the job's `job.json` at archive time. |
 | `manifest.json` | Slice 1's fields plus `version`, `issue`, `pr`, `stage` (from `job.json`, `null` when unreadable), `verdict` (4.3) and `files`. |
