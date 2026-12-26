@@ -66,8 +66,9 @@ def _match(pattern):
     return lambda v: isinstance(v, str) and re.fullmatch(pattern, v) is not None
 
 
-def _footprint(v):
-    return isinstance(v, dict) and set(v) == {"cpus", "memory_mb"} and all(proc._limit(v[k], k) for k in v)
+def _footprint(v):  # below 1e9, so that a few of them always add up
+    return isinstance(v, dict) and set(v) == {"cpus", "memory_mb"} and all(
+        proc._limit(v[k], k) and v[k] < 1e9 for k in v)
 
 
 OWNER, JOB = r"[A-Za-z0-9-]+", r"[0-9]+-[a-z0-9-]+"  # both are used as file names
@@ -204,11 +205,13 @@ def footprint(central, project, settings):
 def fits(running, candidate, settings):
     """(True, "") when a job of footprint `candidate` fits the declared host budget beside the running workers'
     footprints, else (False, why). Without host numbers, which only max_jobs 1 allows, one job runs at a time."""
+    if not all(map(_footprint, [*running, candidate])):
+        return False, "a footprint is not valid"
     for key, host in (("cpus", "host_cpus"), ("memory_mb", "host_memory_mb")):
         most, used = settings.get(host), round(sum(f[key] for f in [*running, candidate]), 6)
         if most is None and running:
             return False, f"{host} is not set, so one job runs at a time"
-        if most is not None and used > most:
+        if most is not None and not used <= most:  # so NaN refuses
             return False, f"it would use {used} of {host} {most}"
     return True, ""
 

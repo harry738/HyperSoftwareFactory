@@ -126,6 +126,7 @@ def test_an_unreadable_state_file_refuses_and_is_named():
                          ({OWNER: {**WORKER, "pid": 0}}, "pid"), ({OWNER: {**WORKER, "pid": True}}, "pid"),
                          ({OWNER: {**WORKER, "footprint": {"cpus": 8}}}, "footprint"),
                          ({OWNER: {**WORKER, "footprint": {"cpus": -1, "memory_mb": 1}}}, "footprint"),
+                         ({OWNER: {**WORKER, "footprint": {"cpus": 10 ** 400, "memory_mb": 1}}}, "footprint"),
                          ({OWNER: {k: v for k, v in WORKER.items() if k != "started"}}, "started"),
                          ({OWNER: 1}, OWNER)],
         "pauses.json": [('{"all": {"why": "x", "until": NaN, "kind": "ci"}}', "until"), ({"demo": None}, "demo"),
@@ -342,6 +343,18 @@ def test_a_job_over_the_host_budget_is_refused_even_under_max_jobs():
     assert not scheduler.fits([], {"cpus": 1, "memory_mb": 40001}, HOST)[0]  # alone, and still too big
     third = {"cpus": 0.1, "memory_mb": 1}  # 0.1 + 0.1 + 0.1 is not above 0.3
     assert scheduler.fits([third, third], third, {**HOST, "host_cpus": 0.3}) == (True, "")
+
+
+def test_what_cannot_be_added_up_does_not_fit():
+    job, nan = {"cpus": 8, "memory_mb": 16384}, float("nan")
+    for host in ({"host_cpus": nan, "host_memory_mb": 40000}, {"host_cpus": 24, "host_memory_mb": nan}):
+        ok, why = scheduler.fits([], job, host)
+        assert not ok and "nan" in why, (host, why)
+    for bad in ({**job, "cpus": nan}, {**job, "cpus": 10 ** 400}, {**job, "memory_mb": -1}, {"cpus": 8}, None):
+        for running, candidate in (([job], bad), ([bad], {"cpus": 0.5, "memory_mb": 1})):
+            for host in (HOST, {"max_jobs": 1}):
+                ok, why = scheduler.fits(running, candidate, host)
+                assert not ok and why, (bad, host)
 
 
 def test_without_host_numbers_only_one_job_runs():
