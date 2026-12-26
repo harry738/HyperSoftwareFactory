@@ -7,17 +7,26 @@ here listens, serves, starts a process or writes under work/.
   remote_config(central)              the central config.json's `remote` block, checked, with its defaults
   opted_out(project_config)           whether a project's config.json turns remote commands off for it
   parse(text, config, opted_out)      a message's text as a Command
+  scan(home, state, now)              the watchdog: alerts from the files the engine writes, each once
 
 Everything in the inbox is untrusted: the process that writes it talks to Telegram. What is not exactly right raises
 Refused, whose `reason` is a fixed name. A detail never repeats an argument, which could be a one-time code.
 """
 
+import hashlib
 import json
+import math
 import re
-from datetime import datetime
+import time
+import unicodedata
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
 from typing import NamedTuple
 
 import proc  # helpers shared by the factory scripts, factory/bin/proc.py
+
+TIME = "%Y-%m-%dT%H:%M:%SZ"  # UTC, as every row the factory writes has it; as text, two of them sort by time
 
 
 class Refused(ValueError):
@@ -51,7 +60,7 @@ def _no_repeats(pairs):
 def _is_time(text):
     """Whether text is a UTC time as the factory writes them: 2026-12-06T02:10:00Z."""
     try:
-        return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").strftime("%Y-%m-%dT%H:%M:%SZ") == text
+        return datetime.strptime(text, TIME).strftime(TIME) == text
     except ValueError:
         return False
 
@@ -235,3 +244,273 @@ def parse(text, config, opted_out):
         if key in given and not re.fullmatch(pattern, given[key]):
             raise Refused(reason, f"/{name} needs {what}")
     return Command(name, cls, **given)
+
+
+# ---- Watchdog --------------------------------------------------------------
+
+# Where a job's move to a stage is an alert: its key's first part, the severity, and whether the key names the round.
+MOVES = {"needs-human": ("nh", "high", True), "needs-info": ("ni", "warning", False), "approve": ("ap", "info", True),
+         "merged": ("end", "info", False), "rejected": ("end", "info", False)}  # and in no other stage is a job at rest
+# The remote.alerts switch of a key's first part. The parts it leaves out have no switch: those alerts always go.
+SWITCH = {"nh": "needs_human", "ap": "ready", "line": "line", "line-ok": "line", "red": "red_base", "quota": "quota",
+          "budget": "budget"}
+START = {"events_offset": None, "events_head": None, "stopped": [], "red_base": None, "quota_alerted": [],
+         "budget_alerted_day": None, "quiet_alerted": None}  # a watch entry before its first scan
+FORGET_DAYS = 30  # a dedupe key older than this is dropped, so state.json does not grow for ever
+BIDI = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")  # they can make text read as something else
+
+
+def clean(value, limit=200):
+    """The first line of a value from a job's files, safe to send: no control character, half surrogate or direction
+    mark, and at most `limit` characters."""
+    line = (str(value).strip().splitlines() or [""])[0]
+    return "".join(c for c in BIDI.sub("", line) if unicodedata.category(c) not in ("Cc", "Cs"))[:limit]
+
+
+def _alert(severity, key, text):
+    return {"kind": "alert", "severity": severity, "key": key, "text": text}
+
+
+def _notice(text):
+    return {"kind": "notice", "severity": None, "key": None, "text": text}
+
+
+def _number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _read(path, kind):
+    """(the JSON value in path, the sha256 of the file), or (None, None) when there is no file. A value that is not a
+    `kind` (dict or list) is refused. No message names the folder or quotes the file: it leaves this machine."""
+    for again in (True, False):
+        try:
+            data = path.read_bytes()
+            value = json.loads(data)
+            break
+        except FileNotFoundError:
+            return None, None
+        except (ValueError, RecursionError):
+            if not again:
+                raise Refused("scan", f"{path.name} is not valid JSON") from None
+            time.sleep(0.2)  # run rewrites quota-status.json in place, so this may be half of it
+    if not isinstance(value, kind):
+        raise Refused("scan", f"{path.name} is not a JSON {'object' if kind is dict else 'list'}")
+    return value, hashlib.sha256(data).hexdigest()
+
+
+def _project_config(w):
+    config, _ = _read(w.config, dict)
+    if config is None:
+        raise Refused("scan", "config.json is missing")
+    return config
+
+
+# Each source below reads one of the engine's files for one project and yields messages. `w` holds the project's name,
+# folders and settings, `at` (the scan's time), `alerted` (the dedupe keys already sent) and `entry`, the project's
+# watch entry, which the source brings up to date once it has read its file.
+
+
+def _moves(w):
+    """events.jsonl from the last scan's offset on, one alert for each stage change MOVES names."""
+    path, start = w.jobs / "events.jsonl", w.entry["events_offset"]
+    try:
+        with path.open("rb") as f:
+            first = f.readline()
+            head = hashlib.sha256(first).hexdigest() if first.endswith(b"\n") else None
+            same = start == 0 or bool(start) and head == w.entry["events_head"]
+            if same and start:  # the offset is always the start of a line, so in the same file a line ends before it
+                f.seek(start - 1)
+                same = f.read(1) == b"\n"  # nothing at all when the file is now shorter
+            f.seek(start if same else 0)
+            data = f.read()
+    except FileNotFoundError:
+        if start:  # the offset stays, so nothing is replayed or lost when the file comes back
+            raise Refused("scan", "events.jsonl is gone") from None
+        w.entry["events_offset"] = 0
+        return
+    whole = data[:data.rfind(b"\n") + 1]  # a half-written last line waits for the next scan
+    w.entry.update(events_offset=(start if same else 0) + len(whole), events_head=head)
+    if not same:  # a project seen for the first time, or another file: its rows are history
+        w.entry["last_event_at"] = w.at
+        if start is not None:
+            yield _notice(f"{w.project}: events.jsonl was replaced; watching it from now, earlier events may have been missed")
+        return
+    bad = False
+    for line in filter(None, whole.split(b"\n")):
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            row = None
+        if not isinstance(row, dict):
+            bad = True
+            continue
+        at = row.get("at")
+        w.entry["last_event_at"] = max(w.entry["last_event_at"], at if isinstance(at, str) and _is_time(at) and at <= w.at
+                                       else w.at)
+        if "type" not in row and isinstance(row.get("job"), str):  # only log_event's rows, a job's stage changes
+            yield from _move(w, row)
+    if bad:  # after the good rows: they are sent, and the offset is past the bad one
+        raise Refused("scan", "events.jsonl has a row that is not a JSON object")
+
+
+def _move(w, row):
+    old, new, job = str(row.get("from")), str(row.get("to")), clean(row["job"], 100)
+    if old in MOVES and old != new:  # it left: the next time it comes back is news again, even in the same round
+        left = f"{MOVES[old][0]}:{w.project}:{job}"
+        for key in [k for k in w.alerted if k == left or k.startswith(left + ":")]:
+            del w.alerted[key]
+    if new not in MOVES:
+        return
+    part, severity, by_round = MOVES[new]
+    said = [new]
+    if row.get("stopped_in"):
+        said.append(f"stopped in {clean(row['stopped_in'], 40)}")
+    said.append(f"round {clean(row.get('round'), 10)}")
+    if row.get("pr"):
+        said.append(f"PR #{clean(row['pr'], 20)}")
+    if _number(row.get("cost_usd")):
+        said.append(f"${row['cost_usd']:.2f}")
+    why = clean(row.get("why") or "")
+    yield _alert(severity, f"{part}:{w.project}:{job}" + (f":{clean(row.get('round'), 10)}" if by_round else ""),
+                 f"{w.project} {job}: {', '.join(said)}" + (f". {why}" if why else ""))
+
+
+def _line(w):
+    """stopped-checks.json: a check that stopped the line, and one that no longer does."""
+    stopped = _read(w.jobs / "stopped-checks.json", dict)[0] or {}
+    was, w.entry["stopped"] = w.entry["stopped"], sorted(stopped)
+    for name in sorted({*stopped} - {*was}):
+        prs = ", ".join(f"#{n}" for n in stopped[name] if type(n) is int) if isinstance(stopped[name], list) else ""
+        yield _alert("critical", f"line:{w.project}:{clean(name)}",
+                     f"{w.project}: line stopped by {clean(name)}" + (f", failing on {clean(prs)}" if prs else ""))
+    for name in sorted({*was} - {*stopped}):
+        w.alerted.pop(f"line:{w.project}:{clean(name)}", None)
+        yield _alert("info", f"line-ok:{w.project}:{clean(name)}:{w.at}", f"{w.project}: line no longer stopped by {clean(name)}")
+
+
+def _red_base(w):
+    """red-base.json: the checks failing on the base branch, while its own CI is red."""
+    names, sha = _read(w.jobs / "red-base.json", list)
+    was, w.entry["red_base"] = w.entry["red_base"], sha
+    if sha == was:
+        return
+    w.alerted.pop(f"red:{w.project}:{was}", None)
+    if sha:
+        yield _alert("high", f"red:{w.project}:{sha}", f"{w.project}: the base branch is red: "
+                     + clean(", ".join(clean(n) for n in names)))
+
+
+def _quota(w):
+    """quota-status.json: a subscription window at the project's threshold, resolved as run does, or a blind gate."""
+    config, due = _project_config(w), {}
+    status = _read(w.work / "quota-status.json", dict)[0] or {}
+    for window in ("5h", "7d"):
+        setting = f"quota_{window}_pct"
+        most = w.central.get(setting, 95)
+        limits = [most, config.get(setting, most)]
+        if not all(_number(v) and 1 <= v <= 100 for v in limits):
+            raise Refused("scan", f"config.json: {setting} is not a percentage from 1 to 100")
+        reading = status.get(window) or {}
+        if not isinstance(reading, dict):
+            raise Refused("scan", f"quota-status.json: {window} is not a JSON object")
+        used, reset = reading.get("utilization"), clean(reading.get("reset_at") or "", 40)
+        if _number(used) and used * 100 >= min(limits) and reset > w.at:
+            due[f"quota:{w.project}:{window}:{reset}"] = f"the {window} quota window is {used:.0%} used and resets at {reset}"
+    if status.get("blind"):
+        due[f"quota:{w.project}:blind:{clean(status.get('observed_at') or 'never', 40)}"] = (
+            "the quota gate is blind: a stage made model calls and no new reading arrived")
+    was, w.entry["quota_alerted"] = w.entry["quota_alerted"], sorted(due)
+    for key in due:
+        if key not in was:
+            yield _alert("warning", key, f"{w.project}: {due[key]}")
+
+
+def _budget(w):
+    """usage.jsonl of every job: today's spend (UTC) against the project's daily_budget_usd, as run counts it."""
+    budget, today, spent = _project_config(w).get("daily_budget_usd"), w.at[:10], 0.0
+    if budget is None:
+        return
+    if not _number(budget):
+        raise Refused("scan", "config.json: daily_budget_usd is not a number")
+    for path in w.jobs.glob("*/usage.jsonl"):  # ponytail: every job's rows on each scan, as the dashboard reads them
+        try:
+            lines = path.read_bytes().split(b"\n")
+        except FileNotFoundError:  # archived since the glob
+            continue
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
+                continue  # a row half-written by a running stage
+            if isinstance(row, dict) and row.get("day") == today and _number(row.get("cost_usd")):
+                spent += row["cost_usd"]
+    if round(spent, 2) >= budget and w.entry["budget_alerted_day"] != today:
+        w.entry["budget_alerted_day"] = today
+        yield _alert("warning", f"budget:{w.project}:{today}", f"{w.project}: daily budget reached, ${spent:.2f} spent today (UTC)")
+
+
+def _quiet(w):
+    """No new event for alerts.quiet_minutes while a job is in a working stage and the project is not paused: the one
+    sign here of a loop that died. After _moves, which keeps last_event_at."""
+    since = w.entry["last_event_at"]
+    waited = datetime.strptime(w.at, TIME) - datetime.strptime(since, TIME)
+    if waited < timedelta(minutes=w.quiet_minutes) or w.entry["quiet_alerted"] == since or (w.work / "stop").exists():
+        return
+    for path in sorted(w.jobs.glob("*/job.json")):
+        job, _ = _read(path, dict)
+        if job is not None and job.get("stage") not in MOVES:
+            w.entry["quiet_alerted"] = since
+            yield _alert("warning", f"quiet:{w.project}:{since}", f"{w.project}: no event since {since}, and "
+                         f"{clean(path.parent.name, 100)} is in {clean(job.get('stage'), 40)}. Is the loop running?")
+            return
+
+
+SOURCES = {"events.jsonl": _moves, "stopped-checks.json": _line, "red-base.json": _red_base,
+           "quota-status.json": _quota, "usage.jsonl": _budget, "job.json": _quiet}
+
+
+def scan(home, state, now=None):
+    """One look at the projects in remote.projects: (messages, the new state, the heartbeat's `scan` field). `state` is
+    remote/state.json's content and is not changed; only its `watch` and `alerted` are new in the one returned. Reads
+    only. A project with no watch entry starts at the present, with one notice and no alert. A source that cannot be
+    read is a `scan failed` alert and does not stop the others. Raises ValueError (Refused is one) when the central
+    config.json is bad. Whether remote is enabled is the caller's to check."""
+    at, home = (now or datetime.now(timezone.utc)).strftime(TIME), Path(home)
+    central = proc.central_config(home)
+    config = remote_config(central)
+    oldest = (datetime.strptime(at, TIME) - timedelta(days=FORGET_DAYS)).strftime(TIME)
+    alerted = {key: sent for key, sent in state.get("alerted", {}).items() if sent > oldest}
+    messages, watch, errors = [], {}, {}
+
+    def send(message):
+        key = message["key"]
+        if key in alerted or not config["alerts"].get(SWITCH.get((key or "").split(":")[0]), True):
+            return
+        if key:
+            alerted[key] = at
+        messages.append(message)
+
+    for project in config["projects"]:
+        known, work = state.get("watch", {}).get(project), home / "work" / project
+        entry = watch[project] = {**START, "last_event_at": at, **(known or {})}
+        w = SimpleNamespace(project=project, work=work, jobs=work / "jobs", central=central, entry=entry, at=at,
+                            config=home / "projects" / project / "config.json", alerted=alerted,
+                            quiet_minutes=config["alerts"]["quiet_minutes"])
+        if known is None:
+            messages.append(_notice(f"watching {project} from now; earlier events are not alerted"))
+        failed = {}  # reason -> its key, in order and once each
+        for name, source in SOURCES.items():
+            try:
+                for message in source(w):
+                    if known is not None:
+                        send(message)
+            except Exception as e:  # whatever is in one file, the other files and projects are still scanned
+                why = e.detail if isinstance(e, Refused) else f"{name}: {type(e).__name__}"
+                failed[why] = f"scan:{project}:{why}"
+        for key in [k for k in alerted if k.startswith(f"scan:{project}:") and k not in failed.values()]:
+            del alerted[key]  # it reads again, so the next failure is news
+        for why, key in failed.items():
+            send(_alert("high", key, f"{project}: scan failed: {why}"))
+        if failed:
+            errors[project] = "; ".join(failed)
+    return messages, {**state, "watch": watch, "alerted": alerted}, {"at": at, "ok": not errors, "errors": errors}
