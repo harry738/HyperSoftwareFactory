@@ -1,0 +1,542 @@
+"""The merge allowance (RM-063, RM-064; RM-021 design, slice 5): sequences of merges, grades, policy revisions and
+operator rows against the expected fold. An escape lowers it at once, only graded clean merges raise it, nothing rises
+before an ack, and anything missing or unreadable gives L0. The report writes nothing: the tests append the rows it
+says are due, as a later slice's run will.
+
+Run from anywhere: python factory/test_allowance.py
+Needs no git, Docker, network or model.
+"""
+
+import ast
+import json
+import re
+import sys
+import types
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE / "bin"))
+import allowance  # noqa: E402
+import autonomy  # noqa: E402
+import test_autonomy as ta  # noqa: E402  its fixture home, and at()
+
+at, REPO = ta.at, "your-org/project-alpha"
+
+
+def moment(day, hour=0):
+    return ta.DAY0 + timedelta(days=day, hours=hour)
+
+
+def revision(day, before, after, hour=0):
+    level = lambda x: None if x is None else {"merge": {"level": x}}  # noqa: E731
+    return {"time": at(day, hour), "file": "projects/demo/config.json", "before": level(before), "after": level(after)}
+
+
+class Log:
+    """One project's rows, and run(): what a run does with them, which is to append what is due."""
+
+    def __init__(self, start=True):
+        self.engine, self.operator, self.grades, self.events = [], [], [], []
+        self.revisions, self.ceiling, self.promote_after = [revision(0, "L0", "L3")], "L3", 20
+        if start:
+            assert [r["kind"] for r in self.run(1)] == ["start"]
+
+    def merge(self, pr, day, hour=0, grade=None, **more):
+        self.events.append({"at": at(day, hour), "job": f"{pr:03}-x", "from": "merging", "to": "merged", "pr": pr,
+                            "authority": {"unattended": True}, **more})
+        if grade:
+            self.grades.append({"pr": pr, "grade": grade, "by": []})
+
+    def streak(self, count, day=2, first=1):
+        for n in range(count):
+            self.merge(first + n, day, hour=n, grade="clean")
+
+    def fold(self, engine=None):
+        merges = allowance.factory_merges(self.events, [])
+        return allowance.fold(self.engine if engine is None else engine, self.operator, self.grades, merges,
+                              self.revisions, self.ceiling)
+
+    def due(self, day, found=(), hour=0):
+        return allowance.due(self.fold(), list(found) if isinstance(found, tuple) else found, moment(day, hour), REPO,
+                             self.promote_after, "abc.def")
+
+    def run(self, day, found=(), hour=0):
+        rows = self.due(day, found, hour)
+        self.engine += rows
+        return rows
+
+    def level(self):
+        state = self.fold()
+        assert not state["problems"], state["problems"]
+        return state["level"]
+
+    def ack(self, pr, day, hour=0):
+        self.operator.append({"at": at(day, hour), "kind": "ack", "pr": pr, "root_cause": "no test for empty input"})
+
+    def release(self, hold, day, hour=0):
+        self.operator.append({"at": at(day, hour), "kind": "release", "hold_at": hold["at"]})
+
+
+def merged_pr(number, title, day, body="", hour=0):
+    return {"number": number, "title": title, "body": body, "mergedAt": at(day, hour)}
+
+
+def may_merge(level):
+    return autonomy.lowest(level, "L3-probation") == "L3-probation"
+
+
+def test_an_empty_log_is_l0_and_only_a_raised_grant_starts_it():
+    log = Log(start=False)
+    assert log.level() == "L0", "a grant alone is no allowance"
+    log.revisions = []
+    assert log.run(1) == [] and log.level() == "L0"
+    for before, after in (("L0", "L2"), ("L3", "L3"), ("L4", "L3"), (None, "L3"), ("L0", "l3"), ("L0", "L3-probation"),
+                          ("L0", None)):
+        log.revisions = [revision(0, before, after)]  # (None, "L3"): no revision before it shows a raise
+        assert log.run(1) == [], (before, after)
+    log.revisions = [revision(0, "L0", "L3")]
+    assert log.run(1) == [{"at": at(1), "kind": "start", "from": "L0", "to": "L3-probation",
+                           "because": {"source": "grant"}, "who": "engine", "policy_id": "abc.def"}]
+    assert log.level() == "L3-probation" and may_merge(log.level())
+    assert log.run(2) == [], "started once"
+
+
+def test_the_allowance_is_never_above_the_ceiling():
+    log = Log()
+    for ceiling, want in (("L3", "L3-probation"), ("L4", "L3-probation"), ("L2", "L2"), ("L0", "L0"), ("bad", "L0"), (None, "L0")):
+        log.ceiling = ceiling
+        assert log.level() == want, ceiling
+    merges = allowance.factory_merges(log.events, [])
+    assert allowance.fold(log.engine, [], [], merges, log.revisions)["level"] == "L0", "no ceiling given is L0"
+    low = Log(start=False)
+    low.ceiling = "L2"  # the grant was lowered again, or the project has not earned L3
+    assert low.run(1) == [] and low.level() == "L0"
+
+
+def test_the_ceiling_is_the_lowest_of_grant_central_and_earned():
+    def ceiling(level, top, earned):
+        return allowance.ceiling({"merge": {"level": level}}, {"merge": {"max_level": top}}, earned)
+
+    assert ceiling("L3", "L3", "L3") == ("L3", None) and ceiling("L3", "L4", "L1") == ("L1", None)
+    assert ceiling("L1", "L3", "L3") == ("L1", None)
+    level, why = ceiling("L3", "L2", "L3")
+    assert level == "L0" and "max_level" in why, "a grant above the central one is invalid, not clipped"
+    for level, top in (("l3", "L3"), ("L3-probation", "L3"), (3, "L3"), ("L3", "all"), (["L3"], "L3")):
+        got, why = ceiling(level, top, "L3")
+        assert got == "L0" and why, (level, top)
+    for config, central in (({}, {}), ({"merge": "L3"}, {"merge": {"max_level": "L3"}}), ({"merge": {"level": "L3"}}, {})):
+        assert allowance.ceiling(config, central, "L3")[0] == "L0", (config, central)
+    assert allowance.ceiling({}, {}, "L3") == ("L0", None), "no grant is not a problem"
+
+
+def test_a_revert_on_day_2_drops_the_allowance_that_day_and_blocks_the_next_merge():
+    log = Log()
+    log.merge(123, 2)
+    assert log.run(2, hour=1) == [] and may_merge(log.level())
+    rows = log.run(2, [merged_pr(130, "Revert #123: main is red", 2, hour=5)], hour=6)
+    assert rows == [{"at": at(2, 6), "kind": "drop", "from": "L3-probation", "to": "L2",
+                     "because": {"source": "early-escape", "pr": 123, "grade": "reverted", "by": [130]},
+                     "who": "engine", "policy_id": "abc.def"}], rows
+    assert log.level() == "L2" and not may_merge(log.level())
+    assert log.run(2, [merged_pr(130, "Revert #123: main is red", 2, hour=5)], hour=7) == [], "dropped for once"
+    log.grades.append({"pr": 123, "grade": "reverted", "by": [130]})
+    assert log.run(17) == [], "the 14-day grade confirms it, and does not drop again"
+
+
+def test_a_graded_escape_drops_and_a_full_allowance_drops_below_merging():
+    for grade in ("reverted", "hot-fixed"):
+        log = Log()
+        log.streak(20)
+        assert [r["kind"] for r in log.run(20)] == ["promote"] and log.level() == "L3"
+        log.merge(50, 21, grade=grade)
+        rows = log.run(40)
+        assert [(r["kind"], r["from"], r["to"], r["because"]["source"]) for r in rows] == [("drop", "L3", "L2", "grade")]
+        assert log.level() == "L2"
+
+
+def test_two_escapes_in_one_run_each_need_their_ack():
+    log = Log()
+    log.merge(1, 2)
+    log.merge(2, 2, hour=1)
+    rows = log.run(3, [merged_pr(9, "Revert two", 3, "Reverts #1 and your-org/project-alpha#2")])
+    assert [(r["from"], r["to"], r["because"]["pr"]) for r in rows] == [("L3-probation", "L2", 1), ("L2", "L1", 2)]
+    log.ack(1, 4)
+    log.revisions += [revision(5, "L3", "L0"), revision(6, "L0", "L3")]
+    assert log.fold()["unacked"] == [2] and log.run(7) == []
+    log.ack(2, 8)
+    assert [r["kind"] for r in log.run(9)] == ["start"]
+
+
+def test_nothing_rises_before_the_ack_whatever_the_grant_does():
+    log = Log()
+    log.merge(1, 2)
+    log.run(3, [merged_pr(9, "Fix the crash from #1", 3)])
+    assert log.level() == "L2"
+    log.revisions += [revision(4, "L3", "L0"), revision(5, "L0", "L3")]  # lowered and raised to skip the ack
+    log.streak(20, day=6, first=100)
+    assert log.run(30) == [] and log.level() == "L2"
+    for bad in ({"pr": 2}, {"pr": "1"}, {"pr": True}, {"root_cause": ""}, {"root_cause": None}, {"root_cause": "  "}):
+        log.ack(1, 31)
+        log.operator[-1].update(bad)
+        assert log.fold()["unacked"] == [1] and log.run(32) == [], bad
+    log.operator = []
+    log.ack(1, 2, hour=12)  # dated before the drop: it cannot be about it
+    assert log.run(32) == []
+    log.ack(1, 33)
+    assert log.level() == "L2", "an ack alone gives nothing back"
+    assert [(r["kind"], r["to"]) for r in log.run(34)] == [("start", "L3-probation")]
+
+
+def test_a_lost_log_does_not_forget_an_escape():
+    log = Log()
+    log.merge(1, 2, grade="reverted")
+    log.run(20)
+    log.ack(1, 21)
+    log.engine = []  # allowance.jsonl is gone, and the raise of the grant is newer than any start on record
+    assert log.level() == "L0"
+    assert [(r["kind"], r["to"]) for r in log.run(22)] == [("drop", "L0")] and log.run(23) == []
+    log.ack(1, 24)
+    log.revisions += [revision(25, "L3", "L0"), revision(26, "L0", "L3")]
+    assert [r["kind"] for r in log.run(27)] == ["start"]
+
+
+def test_a_raise_older_than_the_drop_does_not_restart_it():
+    log = Log()
+    log.revisions.append(revision(2, "L3", "L4"))  # raised while on probation: nothing to start
+    assert log.run(3) == []
+    log.merge(1, 3)
+    log.run(4, [merged_pr(9, "Revert #1", 4)])
+    log.ack(1, 5)
+    assert log.run(6) == [] and log.level() == "L2", "the operator's last raise came before the escape"
+    log.revisions += [revision(7, "L4", "L0"), revision(8, "L0", "L3")]
+    assert [r["kind"] for r in log.run(9)] == ["start"]
+
+
+def test_the_grant_cannot_restart_an_allowance_that_stands():
+    log = Log()
+    log.streak(20)
+    log.run(20)
+    log.revisions += [revision(21, "L3", "L0"), revision(22, "L0", "L3")]
+    log.ceiling = "L0"
+    assert log.level() == "L0"
+    log.ceiling = "L3"
+    assert log.run(23) == [] and log.level() == "L3"
+
+
+def test_twenty_clean_graded_merges_end_probation():
+    log = Log()
+    log.streak(19)
+    assert log.fold()["streak"] == 19 and log.run(20) == []
+    log.merge(20, 3, grade="clean")
+    log.ceiling = "L2"
+    assert log.run(20) == [], "never above the ceiling"
+    log.ceiling = "L3"
+    rows = log.run(20)
+    assert [(r["kind"], r["from"], r["to"], r["because"]) for r in rows] == [
+        ("promote", "L3-probation", "L3", {"source": "streak", "count": 20})], rows
+    assert log.level() == "L3" and log.fold()["streak"] == 0, "the count starts again"
+    log.streak(40, day=21, first=100)
+    log.ceiling = "L4"
+    assert log.run(60) == [], "nothing promotes to L4: no evidence for it is computed"
+
+
+def test_an_ungraded_merge_in_the_middle_stops_the_streak():
+    log = Log()
+    log.streak(5)
+    log.merge(50, 3)  # no grading row yet
+    log.streak(20, day=4, first=100)
+    assert log.fold()["streak"] == 5 and log.run(30) == [] and log.level() == "L3-probation"
+    log.grades.append({"pr": 50, "grade": "clean"})
+    assert log.fold()["streak"] == 26 and [r["kind"] for r in log.run(31)] == ["promote"]
+
+
+def test_the_streak_is_in_merge_order_not_in_the_order_of_the_logs():
+    log = Log()
+    log.streak(3, day=5, first=10)
+    log.merge(1, 2)  # merged first, logged last and not graded
+    assert log.fold()["streak"] == 0
+    log.grades = [{"pr": 1, "grade": "clean"}, *log.grades]
+    assert log.fold()["streak"] == 4
+
+
+def test_a_grade_it_does_not_know_or_two_that_differ_are_not_clean():
+    for rows in ([{"pr": 1, "grade": "good"}], [{"pr": 1, "grade": None}], [{"pr": "1", "grade": "clean"}],
+                 [{"pr": True, "grade": "clean"}], [{"pr": 1, "grade": ["clean"]}]):
+        log = Log()
+        log.merge(1, 2)
+        log.grades = rows
+        assert log.fold()["streak"] == 0 and log.fold()["scan_since"] == at(2), rows  # and it is still scanned
+    log.grades = [{"pr": 1, "grade": "clean"}, {"pr": 1, "grade": "reverted"}]
+    assert [r["kind"] for r in log.run(20)] == ["drop"]
+
+
+def test_only_the_factorys_own_unattended_merges_count():
+    log = Log()
+    log.merge(1, 2, grade="clean", authority={"unattended": False, "reasons": ["merged by hand"]})
+    log.merge(2, 2, grade="reverted", authority={"unattended": False})
+    log.merge(3, 2, grade="reverted", **{"from": "needs-human", "authority": None})
+    log.merge(4, 2, grade="clean", type="note")
+    assert log.fold()["streak"] == 0 and log.run(20) == [], "a person's merges neither count nor drop"
+    log.merge(5, 3, grade="clean")
+    log.merge(5, 3, hour=1)  # one PR is one merge
+    assert log.fold()["streak"] == 1
+    log.merge(6, 4, grade="clean", authority=None)  # the factory merged it, and nothing says under what authority
+    log.merge(7, 5, grade="clean")
+    assert log.fold()["streak"] == 1, "an unrecorded authority ends the streak"
+    log.grades[-2]["grade"] = "reverted"
+    assert [r["because"]["pr"] for r in log.run(30)] == [6], "and its escape drops"
+    old = Log(start=False)
+    old.merge(1, 0, grade="reverted", authority=None)  # from before there was an allowance at all
+    assert [r["kind"] for r in old.run(1)] == ["start"]
+
+
+def test_a_merge_with_no_pr_or_time_is_a_problem():
+    for bad in ({"pr": None}, {"pr": "7"}, {"at": None}, {"at": "2026-01-02"}):
+        log, problems = Log(), []
+        log.merge(7, 2)
+        log.events[-1].update(bad)
+        allowance.factory_merges(log.events, problems)
+        assert len(problems) == 1 and "007-x" in problems[0], (bad, problems)
+
+
+def test_an_unreadable_scan_holds_once_until_the_operator_releases_it():
+    full = [merged_pr(1000 + n, "Docs", 3) for n in range(allowance.LIMIT)]
+    for found in (None, {}, "[]", full, [{"number": 9}], [None], [{**merged_pr(9, "Docs", 3), "number": "9"}],
+                  [{**merged_pr(9, "Docs", 3), "mergedAt": None}], [{**merged_pr(9, "Docs", 3), "title": None}],
+                  [{**merged_pr(9, "Docs", 3), "body": 5}]):
+        log = Log()
+        assert log.run(2, found) == [], "no ungraded merge: nothing to scan for"
+        log.merge(1, 2)
+        assert log.fold()["scan_since"] == at(2)
+        rows = log.run(3, found)
+        assert [(r["kind"], r["from"], r["to"], r["because"]) for r in rows] == [
+            ("hold", "L3-probation", "L3-probation", {"source": "escape-scan-unreadable"})], (str(found)[:60], rows)
+        assert log.fold()["holds"] == rows and log.level() == "L3-probation"
+        assert log.run(4, found) == [], "one hold, not one per run"
+    assert log.run(4) == [] and log.fold()["holds"] == rows, "a scan that works does not lift it"
+    log.release(rows[0], 5)
+    assert log.fold()["holds"] == []
+    assert [r["kind"] for r in log.run(6, None)] == ["hold"], "and a new failure holds again"
+
+
+def test_a_pr_with_no_body_is_still_readable():
+    log = Log()
+    log.merge(1, 2)
+    assert log.run(3, [{**merged_pr(9, "Docs", 3), "body": None}]) == []
+
+
+def test_release_lifts_only_the_hold_it_names_and_never_a_drop():
+    log = Log()
+    first = {"at": at(2), "kind": "hold", "from": "L3-probation", "to": "L3-probation", "because": {"source": "watch", "pr": 1}}
+    second = {**first, "at": at(3), "because": {"source": "watch", "pr": 2}}
+    log.engine += [first, second]
+    log.release(second, 4)
+    assert log.fold()["holds"] == [first], "the older hold still stands"
+    log.operator.append({"at": at(4, 1), "kind": "release", "hold_at": at(2, 1)})
+    log.operator.append({"at": at(1, 1), "kind": "release", "hold_at": at(2)})  # dated before the hold
+    state = log.fold()
+    assert state["holds"] == [first] and len(state["notes"]) == 2, state
+    log.merge(1, 2)
+    log.run(5, [merged_pr(9, "Revert #1", 5)])
+    log.release(first, 6)
+    state = log.fold()
+    assert state["holds"] == [first] and "outstanding" in state["notes"][-1], "ignored while a drop has no ack"
+    log.ack(1, 7)
+    assert log.fold()["holds"] == [first], "the ack does not make the earlier release good"
+    log.release(first, 8)
+    assert log.fold()["holds"] == [] and log.level() == "L2", "released, and as low as the drop left it"
+
+
+def test_two_holds_of_one_second_are_told_apart_by_their_pr():
+    log = Log()
+    holds = [{"at": at(2), "kind": "hold", "because": {"source": "watch", "pr": n}} for n in (1, 2)]
+    log.engine += holds
+    log.release(holds[0], 3)  # names the second, and so neither of them
+    assert log.fold()["holds"] == holds
+    log.operator[-1]["pr"] = 2
+    assert log.fold()["holds"] == holds[:1]
+    log.operator[-1]["pr"] = 3
+    assert log.fold()["holds"] == holds
+
+
+def test_nothing_rises_while_held():
+    log = Log()
+    log.streak(20)
+    log.engine.append({"at": at(3), "kind": "hold", "from": "L3-probation", "to": "L3-probation", "because": {}})
+    assert log.run(20) == []
+    log.release(log.engine[-1], 21)
+    assert [r["kind"] for r in log.run(22)] == ["promote"]
+
+
+def test_a_rise_never_shares_a_second_with_the_newest_row():
+    log = Log()
+    log.merge(1, 2)
+    log.run(3, [merged_pr(9, "Revert #1", 3)])
+    log.revisions += [revision(4, "L3", "L0"), revision(5, "L0", "L3")]
+    log.ack(1, 6)
+    assert log.run(6) == [], "in the same second the start would sort before the ack, and the log would not add up"
+    assert [r["kind"] for r in log.run(6, hour=1)] == ["start"] and log.level() == "L3-probation"
+
+
+def test_a_log_that_does_not_add_up_is_l0():
+    start = Log().engine[0]
+    row = lambda kind, old, new, day=2, **because: {  # noqa: E731
+        "at": at(day), "kind": kind, "from": old, "to": new, "because": because}
+    drop = row("drop", "L3-probation", "L2", pr=1)
+    for engine in ([row("promote", "L0", "L3")], [row("start", "L0", "L3")], [start, {**start, "at": at(2)}],
+                   [start, drop, row("start", "L2", "L3-probation", 3)],  # before the ack
+                   [start, drop, row("promote", "L2", "L3", 3)], [start, row("promote", "L3-probation", "L4")],
+                   [start, row("promote", "L2", "L3")], [start, row("drop", "L3-probation", "L3", pr=1)],
+                   [start, row("drop", "L3-probation", "L2")], [start, row("drop", "L3-probation", "L2", pr="1")],
+                   [start, {**drop, "because": None}], [start, {**drop, "from": "L3"}], [start, row("raise", "L0", "L3")],
+                   [start, {**drop, "kind": None}], [{**start, "at": None}], [{**start, "at": "soon"}]):
+        log = Log()
+        state = log.fold(engine)
+        assert state["level"] == "L0" and state["problems"], (engine[-1], state)
+        assert allowance.due(state, [], moment(9), REPO, 20, None) == [], "nothing is added to a log that is wrong"
+    log = Log()
+    log.operator = [{"kind": "ack", "pr": 1, "root_cause": "x"}]  # no time: it cannot be placed
+    assert log.fold()["level"] == "L0"
+
+
+def test_promote_after_is_the_projects_or_twenty():
+    for merge, want in (({}, 20), ({"promote_after": 5}, 5), ({"promote_after": 100}, 100), ({"promote_after": 4}, None),
+                        ({"promote_after": 101}, None), ({"promote_after": True}, None), ({"promote_after": "20"}, None),
+                        ("x", None)):
+        assert allowance.promote_after({"merge": merge}) == want, merge
+    assert allowance.promote_after({}) == 20
+    log = Log()
+    log.promote_after = None  # an invalid value never promotes
+    log.streak(100)
+    assert log.run(30) == []
+
+
+def grade_script():
+    """The rules of factory/bin/grade as functions. The script reads its project when imported, so only they are taken."""
+    names = {"when", "_normalize_repo", "cites_pr", "grade"}
+    tree = ast.parse((HERE / "bin" / "grade").read_text(encoding="utf-8"))
+    tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
+    assert {n.name for n in tree.body} == names
+    hits = []
+    fake = types.SimpleNamespace(run=lambda *a, **k: types.SimpleNamespace(returncode=0, stdout=json.dumps(hits)))
+    space = {"re": re, "json": json, "sys": sys, "datetime": datetime, "timedelta": timedelta, "subprocess": fake, "GH": [],
+             "REPO": None, "LIMIT": 100, "WINDOW": timedelta(days=14), "PROJECT_REPO": f"https://github.com/{REPO}.git"}
+    exec(compile(tree, "grade", "exec"), space)  # noqa: S102 - this repo's own file
+    return space, hits
+
+
+def test_the_early_scan_uses_grades_rules():
+    space, hits = grade_script()
+    merge = {"at": at(2, 12), "pr": 10, "unattended": True}
+    texts = ["#10", "#100", "x#10", "your-org/project-alpha#10", "Your-Org/Project-Alpha#10", "other/repo#10",
+             "https://github.com/your-org/project-alpha/pull/10", "https://github.com/other/repo/pull/10", "/pull/10",
+             "/pull/101", "10", ""]
+    seen = set()
+    for title in ("Revert the change", "revert", "Fix the crash", "Prefix it", "Docs", "A hotfix", "Undo and FIXES"):
+        for text in texts:
+            for day, hour in ((2, 13), (2, 11), (16, 12), (16, 13), (30, 0)):
+                hits[:] = [merged_pr(20, title, day, text, hour)]
+                want = space["grade"](merge, merge["at"])
+                got = allowance.escape(merge, hits, f"git@github.com:{REPO}.git")
+                assert (got or ("clean", [])) == want, (title, text, day, hour, got, want)
+                seen.add(want[0])
+    assert seen == {"clean", "reverted", "hot-fixed"}
+    hits[:] = [merged_pr(10, "Revert #10", 3)]
+    assert allowance.escape(merge, hits, REPO) is None, "a PR does not revert itself"
+    for repo in (REPO, f"https://github.com/{REPO}", f"https://github.com/{REPO}.git/", f"git@github.com:{REPO}.git",
+                 f"ssh://git@github.com/{REPO}.git", "Your-Org/Project-Alpha", "", None, "project-alpha"):
+        for text in texts:
+            assert allowance.cites(text, 10, repo) == space["cites_pr"](text, 10, repo), (repo, text)
+    # the scan asks once for every merge, so it also sees PRs from before this one: grade's search never does
+    assert allowance.escape(merge, [merged_pr(9, "Revert x, as #10 will", 1)], REPO) is None
+
+
+def home(log):
+    """A fixture home that has earned L3, with log's rows in it."""
+    h = ta.full()
+    h.config.update({"repo": REPO, "merge": {"level": "L3"}})
+    h.central = {"merge": {"max_level": "L3"}}
+    h.revisions.append({"rev": 2, **revision(31, "L0", "L3")})
+    h.operator += log.operator
+    h.events += log.events
+    h.grading += log.grades
+    h.write()
+    (h.folder / "allowance.jsonl").write_text("".join(json.dumps(r) + "\n" for r in log.engine), encoding="utf-8")
+    return h
+
+
+def started():
+    log = Log(start=False)
+    log.revisions = [revision(31, "L0", "L3")]
+    log.run(32)
+    return log
+
+
+def test_the_report_puts_the_pieces_together():
+    rep = allowance.report(home(started()).path, "demo", [], ta.NOW)
+    assert (rep["earned"], rep["allowance"], rep["due"], rep["problems"]) == ("L3", "L3-probation", [], []), rep
+    assert (rep["version"], rep["project"], rep["computed_at"], rep["holds"], rep["unacked"], rep["streak"]) == (
+        1, "demo", at(90), [], [], 0), rep
+    json.dumps(rep)
+    h = home(started())
+    del h.central["merge"]
+    h.write()
+    assert allowance.report(h.path, "demo", [], ta.NOW)["allowance"] == "L0", "no central max_level"
+
+
+def test_a_due_drop_or_hold_counts_at_once_and_a_due_rise_only_when_recorded():
+    rep = allowance.report(home(Log(start=False)).path, "demo", [], ta.NOW)
+    assert [r["kind"] for r in rep["due"]] == ["start"] and rep["allowance"] == "L0", rep
+    h = home(Log(start=False))
+    h.revisions[-1]["time"] = at(91)  # a raise dated after now would stay newer than any drop
+    assert allowance.report(h.write().path, "demo", [], ta.NOW)["due"] == []
+    log = started()
+    log.merge(900, 40)
+    h = home(log)
+    revert = [merged_pr(901, "Revert #900", 41)]
+    rep = allowance.report(h.path, "demo", revert, ta.NOW)
+    assert [r["kind"] for r in rep["due"]] == ["drop"] and rep["allowance"] == "L2" and rep["unacked"] == [900], rep
+    assert rep["due"][0]["policy_id"] == rep["policy_id"] and rep["due"][0]["at"] == at(90), rep
+    rep = allowance.report(h.path, "demo", now=ta.NOW)  # nobody asked GitHub: not the same as finding nothing
+    assert [r["kind"] for r in rep["due"]] == ["hold"] and len(rep["holds"]) == 1, rep
+    assert rep["scan_since"] == at(40), rep
+
+
+def test_the_report_is_l0_on_a_corrupt_line_and_names_it():
+    paths = {**ta.FILES, "allowance": "work/demo/jobs/allowance.jsonl"}
+    for name in ("allowance", "operator", "events", "grading", "revisions"):
+        h = home(started())
+        with (h.path / paths[name]).open("a", encoding="utf-8") as f:
+            f.write("{\n")
+        rep = allowance.report(h.path, "demo", [], ta.NOW)
+        file = Path(paths[name]).name
+        assert rep["allowance"] == "L0" and rep["due"] == [], (name, rep)
+        assert sum(p.startswith(f"{file}:") for p in rep["problems"]) == 1, (name, rep["problems"])
+
+
+def test_the_report_names_a_bad_grant_and_takes_the_lower_level():
+    for project, central in (({"level": "L4"}, {"max_level": "L3"}), ({"level": "all"}, {"max_level": "L3"}),
+                             ({"level": "L3", "promote_after": 1}, {"max_level": "L3"})):
+        h = home(started())
+        h.config["merge"], h.central["merge"] = project, central
+        h.write()
+        rep = allowance.report(h.path, "demo", [], ta.NOW)
+        assert rep["problems"] and rep["allowance"] == "L0" and rep["due"] == [], (project, rep)
+
+
+def test_the_report_writes_nothing():
+    log = started()
+    log.merge(900, 40)
+    h = home(log)
+    before = {p: p.read_bytes() for p in h.path.rglob("*") if p.is_file()}
+    assert allowance.report(h.path, "demo", None, ta.NOW)["due"]
+    assert before == {p: p.read_bytes() for p in h.path.rglob("*") if p.is_file()}, "the report changed the home"
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            fn()
+            print("ok", name)
