@@ -1,3 +1,4 @@
 ### Added
 
 - `RM-073`: the incident loop's rules as pure functions, `factory/bin/incident.py` (slice 1): the summary validator, alert normaliser, fingerprint, dedup table, severity and rollback rules (which can read only the source, its configured environment and the computed severity), the path matcher and the issue body. Nothing calls it yet; `factory/bin/intake` is unchanged.
+- `RM-095`: the reproduction verdicts in `factory/bin/incident.py` (slice 4): the engine-built test command, a JUnit report reader that refuses a DOCTYPE, an ENTITY or more than 1 MiB, `repro_verdict` (a test counts only when it fails, with the reported error, from a tracked file that is not a test) and `fix_verdict` (every recorded test ran once and passed, and neither the test nor the test configuration changed). Nothing calls them yet.
