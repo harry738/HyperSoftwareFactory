@@ -182,11 +182,97 @@ def fits(running, candidate, settings):
     return True, ""
 
 
-# ---- The operator's commands -------------------------------------------------
+# ---- Pauses, and budget and quota admission (slice 6) ------------------------
+
+# A worker's exit code -> (the pause it means, whether every project waits). The other codes pause nothing.
+EXIT_PAUSES = {3: ("daily", False), 4: ("quota", True), 8: ("ci", False), 9: ("daily-held", False),
+               11: ("isolation", True)}
+QUOTA_BLIND = 1800  # seconds: a quota pause when no reset time is known
+CI_DOWN = 600
 
 
 def in_force(pause):
     return pause["until"] is None or pause["until"] > now()
+
+
+def paused(folder, project):
+    """The pause that holds a project now, every project's before its own, or None."""
+    pauses = read(folder, "pauses.json")
+    return next((pauses[k] for k in (ALL, project) if k in pauses and in_force(pauses[k])), None)
+
+
+def drop_expired(folder):
+    with changed(folder, "pauses.json") as pauses:
+        for scope in [k for k, p in pauses.items() if not in_force(p)]:
+            del pauses[scope]
+
+
+def pause_for_exit(folder, project, code, why, until=None):
+    """Pause what a worker of `project` that exited with `code` says must wait. until is the epoch second it reported
+    (a quota reset) or None. The pause is kept in pauses.json, so it outlives the scheduler. It never replaces one in
+    force that lasts longer, and a daily-held one, which admission() lifts early, never replaces any other kind."""
+    if code not in EXIT_PAUSES:
+        return
+    kind, everyone = EXIT_PAUSES[code]
+    t = now()
+    midnight = (t // 86400 + 1) * 86400  # the next 00:00 UTC
+    until = {"daily": midnight, "daily-held": midnight, "ci": t + CI_DOWN, "isolation": None,
+             "quota": until if _epoch(until) and until > t else t + QUOTA_BLIND}[kind]
+    pause = {"why": why or f"a worker exited with {code}", "until": until, "kind": kind}
+    scope = ALL if everyone else project
+
+    def rank(p):
+        return p["kind"] != "daily-held", float("inf") if p["until"] is None else p["until"]
+    with changed(folder, "pauses.json") as pauses:
+        old = pauses.get(scope)
+        if old and in_force(old) and rank(old) >= rank(pause):
+            return
+        pauses[scope] = pause
+    log(folder, "pause", project=None if everyone else project, **pause)
+
+
+def _usd(v):
+    return type(v) in (int, float) and abs(v) < 1e9
+
+
+ROOM = {  # the JSON object `run --room` prints. A null today_usd or job_usd: that budget is not set
+    "today_usd": lambda v: v is None or _usd(v), "job_usd": lambda v: v is None or _usd(v),
+    "stage_usd": lambda v: _usd(v) and v > 0, "daily_spent": lambda v: type(v) is bool,
+    "held_by_reservations": lambda v: type(v) is bool, "over_quota": lambda v: type(v) is bool,
+    "quota_until": lambda v: v is None or _epoch(v)}
+
+
+def admission(folder, project, room, resumes):
+    """Why no job of a project may be dispatched now, or None when one may. room is `run --room`'s answer (None when it
+    gave none); resumes is whether the job has begun, so its own budget counts too. An answer that says the day's
+    budget is spent, that running stages hold what is left of it, or that a quota window is full pauses as a worker's
+    exit for it does, and one that says the running stages have settled lifts the pause for them. Advisory: the
+    worker still reserves before each attempt."""
+    bad = next((k for k, valid in ROOM.items() if not valid(room.get(k, ...))), None) if isinstance(room, dict) else "it"
+    if bad:
+        return f"run --room: {bad} is missing or not valid"
+    pause = paused(folder, project)
+    if pause and pause["kind"] == "daily-held" and not room["held_by_reservations"]:
+        with changed(folder, "pauses.json") as pauses:
+            if pauses.pop(project, None):  # else the operator just lifted it
+                log(folder, "resume", project=project, kind="daily-held", why="the running stages have settled")
+        pause = None
+    if pause:
+        return f"paused: {pause['why']}"
+    for answer, code, why in (("over_quota", 4, "a quota window is at its threshold"),
+                              ("daily_spent", 3, "today's budget is spent"),
+                              ("held_by_reservations", 9, "running stages hold what is left of today's budget")):
+        if room[answer]:
+            pause_for_exit(folder, project, code, why, room["quota_until"])
+            return why
+    if room["today_usd"] is not None and room["today_usd"] < room["stage_usd"]:
+        return f"today's budget has ${room['today_usd']:.2f} left and one stage may use ${room['stage_usd']:.2f}"
+    if resumes and room["job_usd"] is not None and room["job_usd"] <= 0:
+        return "the job's budget is spent"
+    return None
+
+
+# ---- The operator's commands -------------------------------------------------
 
 
 def status(folder):

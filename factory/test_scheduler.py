@@ -12,6 +12,8 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 BIN = Path(__file__).resolve().parent / "bin"
@@ -253,6 +255,240 @@ def test_without_host_numbers_only_one_job_runs():
         assert scheduler.fits([], job, settings) == (True, "")
         ok, why = scheduler.fits([job], job, settings)
         assert not ok and "host_cpus is not set" in why, why
+
+
+# ---- Slice 6: budget and quota admission, and pauses ----
+
+T, MIDNIGHT = 1_700_000_000, 1_700_006_400  # 2023-11-14T22:13:20Z, and the 00:00 UTC after it
+ROOM = {"today_usd": 20, "job_usd": None, "stage_usd": 5, "daily_spent": False, "held_by_reservations": False,
+        "over_quota": False, "quota_until": None}  # what `run --room` prints
+
+
+@contextmanager
+def at(t):
+    real, scheduler.now = scheduler.now, lambda: t
+    try:
+        yield
+    finally:
+        scheduler.now = real
+
+
+def held(folder, project):
+    """(kind, until) of the pause that holds a project, or None."""
+    p = scheduler.paused(folder, project)
+    return p and (p["kind"], p["until"])
+
+
+def after_exit(code, until=None):
+    """A fresh home whose demo worker exited with a code at T, as (home, folder)."""
+    top, folder = home()
+    with at(T):
+        scheduler.pause_for_exit(folder, "demo", code, f"exit {code}", until)
+    return top, folder
+
+
+def test_a_spent_daily_budget_pauses_one_project_until_midnight_utc():
+    _, folder = after_exit(3)
+    with at(MIDNIGHT - 1):
+        assert held(folder, "demo") == ("daily", MIDNIGHT) and held(folder, "other") is None
+    with at(MIDNIGHT):
+        assert held(folder, "demo") is None
+        scheduler.pause_for_exit(folder, "demo", 3, "spent again")
+        assert held(folder, "demo") == ("daily", MIDNIGHT + 86400)
+    assert [(r["type"], r["project"], r["kind"], r["until"], r["why"]) for r in events(folder)] == [
+        ("pause", "demo", "daily", MIDNIGHT, "exit 3"), ("pause", "demo", "daily", MIDNIGHT + 86400, "spent again")]
+
+
+def test_room_held_by_running_stages_pauses_only_until_it_is_settled():
+    _, folder = after_exit(9)
+    with at(T + 15):
+        assert held(folder, "demo") == ("daily-held", MIDNIGHT) and held(folder, "other") is None
+        assert "exit 9" in scheduler.admission(folder, "demo", {**ROOM, "held_by_reservations": True}, False)
+        assert held(folder, "demo") == ("daily-held", MIDNIGHT)
+        assert scheduler.admission(folder, "demo", ROOM, False) is None  # settled
+        assert held(folder, "demo") is None
+    assert [r["type"] for r in events(folder)] == ["pause", "resume"]
+    _, folder = after_exit(9)
+    with at(MIDNIGHT):  # never later than the next day
+        assert held(folder, "demo") is None
+
+
+def test_a_quota_halt_pauses_every_project_until_the_reset():
+    _, folder = after_exit(4, until=T + 9000)
+    with at(T + 8999):
+        assert held(folder, "demo") == held(folder, "other") == ("quota", T + 9000)
+        assert "exit 4" in scheduler.admission(folder, "other", ROOM, False)
+    with at(T + 9000):
+        assert held(folder, "demo") is None and held(folder, "other") is None
+    for unknown in (None, T, T - 5, float("nan"), "2023-11-15T00:00:00Z", True, 10 ** 400):  # no reset time: 30 minutes
+        _, folder = after_exit(4, until=unknown)
+        with at(T + 1799):
+            assert held(folder, "other") == ("quota", T + 1800), unknown
+
+
+def test_ci_down_pauses_one_project_for_ten_minutes():
+    _, folder = after_exit(8)
+    with at(T + 599):
+        assert held(folder, "demo") == ("ci", T + 600) and held(folder, "other") is None
+    with at(T + 600):
+        assert held(folder, "demo") is None
+
+
+def test_a_failed_isolation_check_holds_every_project_until_resume():
+    top, folder = after_exit(11)
+    with at(T + 10 * 365 * 86400):
+        assert held(folder, "demo") == held(folder, "other") == ("isolation", None)
+        scheduler.drop_expired(folder)
+        scheduler.pause_for_exit(folder, "demo", 4, "quota", T + 11 * 365 * 86400)  # never replaced by one that ends
+        assert held(folder, "other") == ("isolation", None)
+    assert cli(top, "resume").returncode == 0
+    assert held(folder, "demo") is None and held(folder, "other") is None
+
+
+def test_other_exits_pause_nothing():
+    for code in (0, 1, 2, 5, 6, 7, 10, -9):
+        _, folder = after_exit(code)
+        assert not (folder / "pauses.json").exists() and events(folder) == [], code
+
+
+def test_every_pause_survives_a_restart():
+    top, folder = home()
+    with at(T):
+        scheduler.pause_for_exit(folder, "demo", 3, "spent")
+        scheduler.pause_for_exit(folder, "other", 8, "ci")
+        scheduler.pause_for_exit(folder, "other", 11, "")  # a worker that gave no reason still pauses
+    kept = json.loads((folder / "pauses.json").read_text(encoding="utf-8"))
+    assert {k: p["kind"] for k, p in kept.items()} == {"demo": "daily", "other": "ci", "all": "isolation"}
+    with scheduler.started(top) as again, at(T + 1):
+        assert scheduler.read(again, "pauses.json") == kept
+        assert held(again, "demo") == ("isolation", None)
+
+
+def test_a_pause_is_never_shortened():
+    _, folder = after_exit(3)
+    with at(T + 1):
+        scheduler.pause_for_exit(folder, "demo", 8, "ci")  # ten minutes inside a pause until midnight
+        assert held(folder, "demo") == ("daily", MIDNIGHT)
+    _, folder = after_exit(8)
+    with at(T + 1):  # daily-held lifts as soon as the room is back, so it never stands in for a pause that does not
+        scheduler.pause_for_exit(folder, "demo", 9, "held")
+        assert held(folder, "demo") == ("ci", T + 600)
+        assert "exit 8" in scheduler.admission(folder, "demo", ROOM, False)
+    with at(T + 600):  # that pause is over: the new one counts
+        scheduler.pause_for_exit(folder, "demo", 9, "held")
+        assert held(folder, "demo") == ("daily-held", MIDNIGHT)
+        scheduler.pause_for_exit(folder, "demo", 8, "ci")
+        assert held(folder, "demo") == ("ci", T + 1200)
+
+
+def test_expired_pauses_are_dropped():
+    _, folder = after_exit(8)
+    with at(T):
+        scheduler.pause_for_exit(folder, "other", 3, "spent")
+    with at(T + 600):
+        scheduler.drop_expired(folder)
+    assert list(scheduler.read(folder, "pauses.json")) == ["other"]
+
+
+def test_a_project_without_room_for_a_stage_is_not_dispatched_and_others_are():
+    _, folder = home()
+    with at(T):
+        why = scheduler.admission(folder, "demo", {**ROOM, "today_usd": 4.99}, False)
+        assert "$4.99" in why and "$5.00" in why, why
+        assert scheduler.admission(folder, "demo", {**ROOM, "today_usd": 5}, False) is None
+        assert scheduler.admission(folder, "other", ROOM, False) is None
+        assert scheduler.admission(folder, "other", {**ROOM, "today_usd": None}, False) is None  # no daily budget
+        # The job's own room counts for a job that has begun; above 0 is enough.
+        assert "job" in scheduler.admission(folder, "other", {**ROOM, "job_usd": 0}, True)
+        assert scheduler.admission(folder, "other", {**ROOM, "job_usd": 0.01}, True) is None
+        assert scheduler.admission(folder, "other", ROOM, True) is None  # no job budget
+    assert not (folder / "pauses.json").exists(), "too little room for one stage is not a pause"
+
+
+def test_admission_pauses_as_the_exit_would():
+    for flag, project, want in (("daily_spent", "demo", ("daily", MIDNIGHT)),
+                                ("held_by_reservations", "demo", ("daily-held", MIDNIGHT)),
+                                ("over_quota", "all", ("quota", T + 900))):
+        _, folder = home()
+        with at(T):
+            assert scheduler.admission(folder, "demo", {**ROOM, flag: True, "quota_until": T + 900}, False), flag
+            assert held(folder, "demo") == want
+            assert held(folder, "other") == (want if project == "all" else None)
+    _, folder = home()
+    with at(T):  # the widest one wins
+        scheduler.admission(folder, "demo", {**ROOM, "daily_spent": True, "over_quota": True}, False)
+        assert held(folder, "other") == ("quota", T + 1800)
+
+
+def test_an_answer_admission_cannot_read_refuses():
+    _, folder = home()
+    cases = [None, [], {}, *({k: v for k, v in ROOM.items() if k != gone} for gone in ROOM),
+             {**ROOM, "today_usd": float("nan")}, {**ROOM, "today_usd": "20"}, {**ROOM, "stage_usd": 0},
+             {**ROOM, "stage_usd": None}, {**ROOM, "job_usd": True}, {**ROOM, "daily_spent": 0},
+             {**ROOM, "over_quota": None}, {**ROOM, "quota_until": "soon"}]
+    with at(T):
+        for room in cases:
+            assert "run --room" in scheduler.admission(folder, "demo", room, False), room
+    assert not (folder / "pauses.json").exists() and events(folder) == []
+
+
+RESERVER = """
+import importlib.machinery as m, importlib.util as u, json, sys, time
+from pathlib import Path
+bin, job_id, daily, ready = sys.argv[1], sys.argv[2], float(sys.argv[3]), Path(sys.argv[4])
+sys.path.insert(0, bin)
+loader = m.SourceFileLoader("run", bin + "/run")
+run = u.module_from_spec(u.spec_from_loader("run", loader)); loader.exec_module(run)
+run.STAGE_BUDGET, run.DAILY_BUDGET, run.CENTRAL_JOB_BUDGET, run.today = 0.7, daily, None, lambda: "2026-01-01"
+ready.touch()
+end = time.time() + 120
+while not (ready.parent / "go").exists() and time.time() < end: time.sleep(0.001)
+granted, why = [], "room left"
+try:
+    while (got := run.reserve({"id": job_id, "budget_usd": 10}, "builder"))[0]:
+        granted.append(got[1])
+        if len(granted) % 2:  # every other attempt ends, at its whole cap: its reservation becomes a usage row
+            with run.budget_lock() as held:
+                with (run.JOBS / job_id / "usage.jsonl").open("a") as f:
+                    f.write(json.dumps({"agent": "builder", "cost_usd": got[1], "day": run.today()}) + "\\n")
+                del held[got[0]]
+                run.save(held)
+        time.sleep(0.02)
+    why = got[1]
+except run.Halt as e:
+    why = str(e)
+print(json.dumps([round(sum(granted), 2), why]))
+"""
+
+
+def reserve_at_once(job_ids, daily):
+    """Three workers reserving in a loop until each is refused: the dollars each was granted. Nothing is given back,
+    so their sum is also the most that was ever spent and held."""
+    top, _ = home()
+    (top / "projects" / "demo" / "config.json").write_bytes((BIN.parent / "config.json").read_bytes())
+    jobs = top / "work" / "demo" / "jobs"
+    for job_id in job_ids:
+        (jobs / job_id).mkdir(parents=True, exist_ok=True)
+    env = {**os.environ, "FACTORY_HOME": str(top), "FACTORY_PROJECT": "demo"}
+    ready = [top / f"ready-{k}" for k in range(len(job_ids))]
+    workers = [subprocess.Popen([sys.executable, "-X", "utf8", "-c", RESERVER, str(BIN), job_id, str(daily), str(r)],
+                                env=env, stdout=subprocess.PIPE, text=True) for job_id, r in zip(job_ids, ready)]
+    deadline = time.monotonic() + 90
+    while not all(r.exists() for r in ready) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    (top / "go").touch()
+    out = [w.communicate(timeout=90)[0] for w in workers]
+    assert [w.returncode for w in workers] == [0, 0, 0], out
+    said = [json.loads(o) for o in out]
+    assert all("budget" in why for _, why in said), said  # each stopped because a budget was full
+    return [usd for usd, _ in said]
+
+
+def test_concurrent_reservations_never_pass_the_budget():
+    three = reserve_at_once(["001-a", "002-b", "003-c"], 20)
+    assert round(sum(three), 2) == 20 and max(three) <= 10, three  # the daily budget, exactly full
+    same = reserve_at_once(["001-a"] * 3, 20)
+    assert round(sum(same), 2) == 10, same  # the job's own
 
 
 if __name__ == "__main__":
