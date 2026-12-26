@@ -39,7 +39,7 @@ class Refused(Exception):
 
 
 def now():
-    """The time, in epoch seconds. Tests replace this; nothing outside this file can."""
+    """The time, in epoch seconds. Tests replace this; no environment variable moves it."""
     return time.time()
 
 
@@ -248,8 +248,9 @@ def admission(folder, project, room, resumes):
     budget is spent, that running stages hold what is left of it, or that a quota window is full pauses as a worker's
     exit for it does, and one that says the running stages have settled lifts the pause for them. Advisory: the
     worker still reserves before each attempt."""
-    bad = next((k for k, valid in ROOM.items() if not valid(room.get(k, ...))), None) if isinstance(room, dict) else "it"
-    if bad:
+    if not isinstance(room, dict):
+        return "run --room gave no answer"
+    if bad := next((k for k, valid in ROOM.items() if not valid(room.get(k, ...))), None):
         return f"run --room: {bad} is missing or not valid"
     pause = paused(folder, project)
     if pause and pause["kind"] == "daily-held" and not room["held_by_reservations"]:
@@ -270,6 +271,25 @@ def admission(folder, project, room, resumes):
     if resumes and room["job_usd"] is not None and room["job_usd"] <= 0:
         return "the job's budget is spent"
     return None
+
+
+# ---- Schedule windows (RM-051, slice 8a) -------------------------------------
+
+
+def in_window(windows, now_utc):
+    """Whether a datetime is inside one of a project's schedule.windows, read as UTC whatever the datetime's zone. A
+    window is open from its start up to but not at its end, and one that ends earlier in the week than it starts wraps
+    over the week end. No windows or invalid ones are never open, as in proc.schedule_open; a project without a
+    schedule block has none to ask about."""
+    if proc._windows(windows):
+        return False
+    u = now_utc.utctimetuple()
+    t = u.tm_wday, f"{u.tm_hour:02}:{u.tm_min:02}"
+    for w in windows:
+        start, end = ((proc.WEEKDAYS.index(w[f"{k}_day"]), w[k]) for k in ("start", "end"))
+        if (start <= t < end) if start < end else (t >= start or t < end):
+            return True
+    return False
 
 
 # ---- The operator's commands -------------------------------------------------

@@ -1,5 +1,5 @@
-"""The durable scheduler's own state (RM-014): one scheduler per factory home, state files that refuse what they cannot
-read, and the operator's status and resume commands.
+"""The durable scheduler (RM-014, RM-049, RM-051): one per factory home, state files that refuse what they cannot read,
+the operator's status and resume commands, host capacity, pauses with budget and quota admission, and windows in UTC.
 
 Run from anywhere: python factory/test_scheduler.py
 No network, token, gh or claude.
@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 BIN = Path(__file__).resolve().parent / "bin"
@@ -99,7 +100,8 @@ def test_an_unreadable_state_file_refuses_and_is_named():
                          ({OWNER: {**WORKER, "pid": 0}}, "pid"), ({OWNER: {**WORKER, "pid": True}}, "pid"),
                          ({OWNER: {**WORKER, "footprint": {"cpus": 8}}}, "footprint"),
                          ({OWNER: {**WORKER, "footprint": {"cpus": -1, "memory_mb": 1}}}, "footprint"),
-                         ({OWNER: {k: v for k, v in WORKER.items() if k != "started"}}, "started"), ({OWNER: 1}, OWNER)],
+                         ({OWNER: {k: v for k, v in WORKER.items() if k != "started"}}, "started"),
+                         ({OWNER: 1}, OWNER)],
         "pauses.json": [('{"all": {"why": "x", "until": NaN, "kind": "ci"}}', "until"), ({"demo": None}, "demo"),
                         ({"demo": {**PAUSE, "until": "soon"}}, "until"), ({"demo": {**PAUSE, "why": ""}}, "why"),
                         ({"demo": {**PAUSE, "until": 10 ** 400}}, "until"), ({"a/b": PAUSE}, "a/b")],
@@ -112,7 +114,7 @@ def test_an_unreadable_state_file_refuses_and_is_named():
             for call in ((start, top), (scheduler.status, folder)):
                 why = refused(*call)
                 assert name in why and key in why, (name, data, why)
-            assert (folder / name).read_text(encoding="utf-8") == (data if isinstance(data, str) else json.dumps(data))
+            assert (folder / name).read_text() == (data if isinstance(data, str) else json.dumps(data))
         top, folder = home()
         (folder / name).mkdir()  # there, and not a file
         assert name in refused(start, top)
@@ -489,6 +491,62 @@ def test_concurrent_reservations_never_pass_the_budget():
     assert round(sum(three), 2) == 20 and max(three) <= 10, three  # the daily budget, exactly full
     same = reserve_at_once(["001-a"] * 3, 20)
     assert round(sum(same), 2) == 10, same  # the job's own
+
+
+# ---- Slice 8a: schedule windows, in UTC ----
+
+
+def window(start, end):
+    (start_day, start), (end_day, end) = start.split(), end.split()
+    return {"start_day": start_day, "start": start, "end_day": end_day, "end": end}
+
+
+def utc(day, clock, tz=timezone.utc):
+    """That weekday and time in the week of Monday 2026-12-21."""
+    k = ("mon", "tue", "wed", "thu", "fri", "sat", "sun").index(day)
+    return datetime.fromisoformat(f"2026-12-{21 + k}T{clock}").replace(tzinfo=tz)
+
+
+def open_at(windows, *times):
+    return [scheduler.in_window(windows, utc(*t.split())) for t in times]
+
+
+def test_a_window_runs_from_its_start_up_to_its_end():
+    day = [window("tue 01:00", "tue 06:30")]
+    assert open_at(day, "tue 01:00", "tue 06:29:59") == [True, True]
+    assert open_at(day, "tue 00:59:59", "tue 06:30", "wed 02:00", "mon 02:00") == [False] * 4
+
+
+def test_a_window_across_midnight():
+    night = [window("wed 22:00", "thu 05:00")]
+    assert open_at(night, "wed 22:00", "wed 23:59:59", "thu 00:00", "thu 04:59") == [True] * 4
+    assert open_at(night, "wed 21:59", "thu 05:00", "thu 22:00", "wed 04:00") == [False] * 4
+
+
+def test_a_window_across_the_week_end():
+    weekend = [window("fri 22:00", "mon 05:00")]
+    assert open_at(weekend, "fri 22:00", "sat 12:00", "sun 23:59:59", "mon 00:00", "mon 04:59") == [True] * 5
+    assert open_at(weekend, "fri 21:59", "mon 05:00", "wed 12:00") == [False] * 3
+    most = [window("tue 09:00", "tue 08:00")]  # all week but one hour
+    assert open_at(most, "tue 07:59", "tue 08:00", "tue 08:59", "tue 09:00", "sun 12:00") == [
+        True, False, False, True, True]
+
+
+def test_any_window_opens_and_none_never_does():
+    two = [window("mon 01:00", "mon 02:00"), window("sat 00:00", "sun 23:59")]
+    assert open_at(two, "mon 01:30", "sat 12:00", "tue 12:00", "sun 23:59") == [True, True, False, False]
+    # As proc.schedule_open: an empty list, or one that is not valid, is never open.
+    assert open_at([], "sat 12:00") == [False]
+    for bad in (None, {}, [{}], [window("sat 25:00", "sun 05:00")], [window("sat 01:00", "sat 01:00")]):
+        assert open_at(bad, "sat 02:00") == [False], bad
+
+
+def test_the_time_zone_of_the_clock_does_not_matter():
+    weekend = [window("fri 22:00", "mon 05:00")]
+    east, west = timezone(timedelta(hours=5, minutes=30)), timezone(timedelta(hours=-8))
+    assert scheduler.in_window(weekend, utc("sat", "03:30", east))  # fri 22:00 UTC
+    assert not scheduler.in_window(weekend, utc("sat", "03:29", east))
+    assert not scheduler.in_window(weekend, utc("sun", "21:00", west))  # mon 05:00 UTC
 
 
 if __name__ == "__main__":
