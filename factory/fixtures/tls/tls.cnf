@@ -1,0 +1,21 @@
+# Used only by the commands in README.md.
+[req]
+distinguished_name = dn
+x509_extensions = ca
+prompt = no
+
+[dn]
+CN = HSF prober test CA
+
+[ca]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign
+subjectKeyIdentifier = hash
+
+[leaf]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = serverAuth
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid
+subjectAltName = DNS:localhost,DNS:staging.project-alpha.example
