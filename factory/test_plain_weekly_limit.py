@@ -142,6 +142,14 @@ def rows(n):
     return [json.loads(line) for line in (e2e.JOBS / e2e.job_for_issue(n)["id"] / "usage.jsonl").read_text().splitlines()]
 
 
+def test_run_still_moves_down_the_ladder_for_a_models_own_limit():  # before the next test, whose hold halts every run
+    e2e.label(92)
+    res = e2e.factory("run", "demo", FAKE_UNAVAILABLE="opus", FAKE_UNAVAILABLE_SAYS=FABLE + " · resets 7am (Europe/London)")
+    assert res.returncode == 0, res.stdout + res.stderr
+    built = [(r["model"], r["class"]) for r in rows(92) if r["agent"] == "builder"]
+    assert built[-1] == ("sonnet", "ok") and "quota" not in [r["class"] for r in rows(92)], rows(92)
+
+
 def test_run_holds_the_job_until_the_reset_and_tries_no_other_model():
     folder, seven = zone_folder()
     e2e.label(91)
@@ -155,14 +163,6 @@ def test_run_holds_the_job_until_the_reset_and_tries_no_other_model():
     res = e2e.factory("run", "demo")  # a pass before the reset starts no model and writes no row
     assert res.returncode == 0 and f"until {seven}" in res.stdout, res.stdout + res.stderr
     assert len(e2e.calls()) == calls and rows(91) == held and e2e.job_for_issue(91)["stage"] == "build"
-
-
-def test_run_still_moves_down_the_ladder_for_a_models_own_limit():
-    e2e.label(92)
-    res = e2e.factory("run", "demo", FAKE_UNAVAILABLE="opus", FAKE_UNAVAILABLE_SAYS=FABLE + " · resets 7am (Europe/London)")
-    assert res.returncode == 0, res.stdout + res.stderr
-    built = [(r["model"], r["class"]) for r in rows(92) if r["agent"] == "builder"]
-    assert built[-1] == ("sonnet", "ok") and "quota" not in [r["class"] for r in rows(92)], rows(92)
 
 
 if __name__ == "__main__":
