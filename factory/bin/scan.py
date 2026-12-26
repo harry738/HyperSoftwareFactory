@@ -1,23 +1,26 @@
 """Scan results (RM-011, design reference/design/rm090-assurance.md section 5.4): read what gitleaks ("secrets"),
 osv-scanner ("deps") and semgrep ("sast") reported, and find what is new in the candidate against its base.
 
-  base_counts(kind, run, read)              {fingerprint: count} of the base tree's findings, which JSON can hold.
-                                            Raises ScanError
+  base_counts(kind, run, read)              {fingerprint: [severity of each copy]} of the base tree's findings, which
+                                            JSON can hold. Raises ScanError
   judge(policies, base, runs, read, patch)  ("PASS" or "FAIL", problems, {kind: Diff(new, known, blocking)}). An
                                             unreadable scan, a missing one or an unknown policy is a problem, and any
                                             problem is a FAIL
-  added_lines(patch)                        {row of the patch: (path, line in that file, text)} of its added lines
+  changed_lines(patch)                      {b"+": added, b"-": removed}, each {row of the patch: (path, line in that
+                                            file, text)}. Raises ScanError
+  LOG                                       the arguments of git that write range.patch, before <base>..<commit>
 
 A run is Run(exit code, the report's bytes or None). `runs` holds the candidate's, by report name: "secrets",
 "secrets-range" (gitleaks on range.patch), "deps" and "sast". `base` is {kind: base_counts()}. `policies` names every
 kind: "block", {"block_at": severity}, "report" or "off". `read(path)` gives the bytes of a file in that scan's own
-extracted tree, or None. `patch` is range.patch: `git log -p` with git's default message format and a/ b/ prefixes.
+extracted tree, or None. `patch` is range.patch, as LOG writes it with git's default settings.
 
 No scanner or git runs here. A report comes from a container that read branch code, so nothing in it is trusted: an
 exit code outside the table, JSON that is not strict, a missing field and a path outside the tree each make the scan
-unreadable. The caller escapes the paths, rules and package names it writes to a record: the branch chose them.
+unreadable. So do a patch with a row git log does not write and a base result that is not a whole one. The caller escapes the paths, rules and package names it writes to a record: the branch chose them.
 """
 
+import bisect
 import functools
 import hashlib
 import json
@@ -25,6 +28,7 @@ import re
 from collections import Counter, namedtuple
 
 import mutate
+import proc
 
 KINDS = ("secrets", "deps", "sast")
 RANGE = "secrets-range"
@@ -46,8 +50,18 @@ CVSS = ((9, "critical"), (7, "high"), (4, "medium"), (0.1, "low"))  # the lowest
 # does not know, or none at all (osv: an advisory with no score, such as a malicious package).
 BELOW = {"deps": {"high": {"low", "medium"}, "critical": {"low", "medium", "high"}},
          "sast": {"error": {"info", "warning", "low", "medium"}}}  # semgrep's low and medium are its info and warning
+WORST = (None, *(name for _, name in CVSS))  # an unknown severity could be any
 
-HUNK = re.compile(rb"@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+# What the branch could keep out of the patch: --text shows a file its .gitattributes calls binary, --remerge-diff what
+# a merge commit changed that is in neither parent (git log alone shows no merge).
+LOG = ("log", "-p", "--text", "--remerge-diff", "--no-ext-diff", "--no-textconv")
+# The rows LOG writes outside a hunk. Any other means that something is not in the patch, or not where it is looked for.
+HEADER = re.compile(rb"$|    |commit |Merge: |Author: |Date: |diff --git |index |(?:old|new|new file|deleted file) mode |"
+                    rb"(?:dis)?similarity index |(?:rename|copy) (?:from|to) |remerge |\\ No newline")
+HUNK = re.compile(rb"@@ -(\d{1,9})(?:,(\d{1,9}))? \+(\d{1,9})(?:,(\d{1,9}))? @@")
+# git quotes a path with a special character in it, and adds a tab after one with a space
+PATH = re.compile(rb'(?:--- (?=/dev/null|"?a/)|\+\+\+ (?=/dev/null|"?b/))'
+                  rb'([^"]*?|"(?:[^"\\]|\\(?:[abfnrtv"\\]|[0-3][0-7]{2}))*")\t?')
 
 
 class ScanError(ValueError):
@@ -74,13 +88,13 @@ def strict_json(data):
 
 def findings(kind, run, reader):
     """list(reader(the report)), when the exit code is one of the kind's and the two agree."""
-    if run is None:
+    if not isinstance(run, Run):
         raise ScanError("it did not run")
-    if run.code not in CODES[kind]:
+    if type(run.code) is not int or run.code not in CODES[kind]:  # False == 0.0 == 0
         raise ScanError(f"the tool failed, exit {run.code}")
     if (kind, run.code) == ("deps", NO_PACKAGES):
         return []
-    if run.report is None:
+    if not isinstance(run.report, bytes):
         raise ScanError("there is no report")
     try:
         report = strict_json(run.report)
@@ -95,7 +109,8 @@ def findings(kind, run, reader):
 
 def relative(path, root):
     rel = path.removeprefix(root + "/")
-    if rel == path or any(part in ("", ".", "..") for part in rel.split("/")):
+    if rel == path or any(part in ("", ".", "..") for part in rel.split("/")) or (
+            proc.WINDOWS and ("\\" in rel or ":" in rel)):  # there a folder, a drive or a stream; elsewhere a letter
         raise ScanError(f"the report names a path outside {root}: {path!r}")
     return rel
 
@@ -104,29 +119,39 @@ def fingerprint(*parts):
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
 
-def on_line(kind, rule, path, line, severity, text):
-    """A finding on a line, known by the line's text and not its number. Whitespace does not count."""
-    normal = hashlib.sha256(b" ".join(text.split())).hexdigest()
-    return Finding(kind, rule, path, line, severity, None, fingerprint(kind, rule, path, normal))
+def normalised(text):
+    """The sha256 of a line, in which whitespace does not count."""
+    return hashlib.sha256(b" ".join(text.split())).hexdigest()
 
 
-def secrets(report, root, text):
+def on_line(kind, rule, path, line, severity, sha):
+    """A finding on a line, known by the line's text (sha: normalised() of it) and not its number."""
+    return Finding(kind, rule, path, line, severity, None, fingerprint(kind, rule, path, sha))
+
+
+# A reader's `sha(path, line)` holds one file at a time, so a reader takes them file by file, whatever the report's order.
+
+def secrets(report, root, sha):
     if not isinstance(report, list):
         raise ScanError("the report is not a list")
-    for f in report:
-        rule, path, line = field(f, "RuleID", str), relative(field(f, "File", str), root), field(f, "StartLine", int)
-        yield on_line("secrets", rule, path, line, None, text(path, line))
+    for f in sorted(report, key=lambda f: field(f, "File", str)):
+        rule, path, line = field(f, "RuleID", str), relative(f["File"], root), field(f, "StartLine", int)
+        yield on_line("secrets", rule, path, line, None, sha(path, line))
 
 
-def deps(report, root, text):
+def deps(report, root, sha):
     for result in field(report, "results", list):
         path = relative(field(field(result, "source", dict), "path", str), root)
         for found in field(result, "packages", list):
             package = field(found, "package", dict)
             ecosystem, name, version = (field(package, k, str) for k in ("ecosystem", "name", "version"))
             found = {"vulnerabilities": [], "groups": [], **found}  # osv-scanner leaves an empty list out
-            severity = {vuln: cvss(group.get("max_severity")) for group in field(found, "groups", list)
-                        for vuln in field(group, "ids", list) if isinstance(vuln, str)}
+            severity = {}
+            for group in field(found, "groups", list):
+                for vuln in field(group, "ids", list):
+                    if isinstance(vuln, str):
+                        score = cvss(group.get("max_severity"))
+                        severity[vuln] = min(severity.get(vuln, score), score, key=WORST.index)
             for vuln in field(found, "vulnerabilities", list):
                 rule = field(vuln, "id", str)
                 yield Finding("deps", rule, path, None, severity.get(rule), f"{ecosystem} {name} {version}",
@@ -142,15 +167,15 @@ def cvss(score):
     return next((name for low, name in CVSS if score >= low), None)
 
 
-def sast(report, root, text):
+def sast(report, root, sha):
     for error in field(report, "errors", list):
         if field(error, "level", str) not in ("warn", "info"):
             raise ScanError("semgrep reports an error")
-    for f in field(report, "results", list):
-        rule, path = field(f, "check_id", str), relative(field(f, "path", str), root)
+    for f in sorted(field(report, "results", list), key=lambda f: field(f, "path", str)):
+        rule, path = field(f, "check_id", str), relative(f["path"], root)
         line = field(field(f, "start", dict), "line", int)
         severity = field(field(f, "extra", dict), "severity", str).lower()
-        yield on_line("sast", rule, path, line, severity, text(path, line))
+        yield on_line("sast", rule, path, line, severity, sha(path, line))
 
 
 READERS = {"secrets": secrets, "deps": deps, "sast": sast}
@@ -158,68 +183,106 @@ READERS = {"secrets": secrets, "deps": deps, "sast": sast}
 
 def parse(kind, run, tree, read):
     """The findings of a run on /work/<tree>, with their lines read from the engine's own copy of that tree."""
-    @functools.lru_cache(maxsize=1)  # a report lists a file's findings together
+    @functools.lru_cache(maxsize=1)
     def rows(path):
         try:
             data = read(path)
         except (OSError, ValueError):  # ValueError: a name the system cannot take, such as one with a NUL
             data = None
-        if data is None:
+        if not isinstance(data, bytes):
             raise ScanError(f"cannot read the file the report names: {path!r}")
         return data.split(b"\n")
 
-    def text(path, line):
+    @functools.cache  # a report may name one long line many times
+    def sha(path, line):
         if line == 0:  # a gitleaks rule on the path alone, such as a .p12 file: the finding is the whole file
-            return b"\n".join(rows(path))
+            return normalised(b"\n".join(rows(path)))
         if not 1 <= line <= len(rows(path)):
             raise ScanError(f"{path!r} has no line {line}")
-        return rows(path)[line - 1]
-    return findings(kind, run, lambda report: READERS[kind](report, f"{WORK}/{tree}", text))
+        return normalised(rows(path)[line - 1])
+    return findings(kind, run, lambda report: READERS[kind](report, f"{WORK}/{tree}", sha))
 
 
 def base_counts(kind, run, read):
-    return dict(Counter(f.fingerprint for f in parse(kind, run, "base", read)))
+    counts = {}
+    for f in parse(kind, run, "base", read):
+        counts.setdefault(f.fingerprint, []).append(f.severity)
+    return counts
 
 
-def added_lines(patch):
-    added, path, line, old, new = {}, None, 0, 0, 0  # old, new: the rows left in this hunk
-    for n, row in enumerate(patch.split(b"\n"), 1):  # git's terminator only, which is what gitleaks counts
-        if old or new:
+def whole(base):
+    """Is this what base_counts() gives? It may come from a cache."""
+    return isinstance(base, dict) and all(
+        isinstance(copies, list) and copies and all(severity is None or isinstance(severity, str) for severity in copies)
+        for copies in base.values())
+
+
+def changed_lines(patch):
+    changed, path, line, left = {b"-": {}, b"+": {}}, {}, {}, {b"-": 0, b"+": 0}  # left: the rows left in this hunk
+    *rows, rest = patch.split(b"\n")  # git's terminator only, which is what gitleaks counts
+    if rest:
+        raise ScanError("range.patch ends inside a row")
+    for n, row in enumerate(rows, 1):
+        if left[b"-"] or left[b"+"]:
             mark = row[:1] or b" "  # diff.suppressBlankEmpty writes an empty context line with no space
             if mark == b"\\":  # "\ No newline at end of file"
                 continue
             if mark not in b" -+":
                 raise ScanError(f"range.patch does not parse at row {n}")
-            old, new = old - (mark in b" -"), new - (mark in b" +")  # one below 0 stays there: caught at the end
-            if mark == b"+":
-                added[n] = (path, line, row[1:])
-            line += mark != b"-"
-        elif m := HUNK.match(row):
-            old, line, new = int(m[1] or 1), int(m[2]), int(m[3] or 1)
-        elif row.startswith(b"+++ "):  # git adds a tab after a path that contains a space
-            path = mutate.unquote(row[4:].decode("utf-8", "replace").removesuffix("\t")).removeprefix("b/")
-        elif row.startswith(b"@@@"):
-            raise ScanError(f"range.patch has a combined merge diff at row {n}")  # its added lines are marked otherwise
-    if old or new:
+            for side in (b"-", b"+") if mark == b" " else (mark,):
+                if mark == side:
+                    changed[side][n] = (path[side], line[side], row[1:])
+                line[side] += 1
+                left[side] -= 1  # one below 0 stays there: caught at the end
+        elif (m := HUNK.match(row)) and len(path) == 2:
+            line = {b"-": int(m[1]), b"+": int(m[3])}
+            left = {b"-": int(m[2] or 1), b"+": int(m[4] or 1)}
+        elif m := PATH.fullmatch(row):
+            name = mutate.unquote(m[1].decode("utf-8", "replace"))
+            path[row[:1]] = name if name == "/dev/null" else name[2:]
+        elif not HEADER.match(row):
+            raise ScanError(f"range.patch does not parse at row {n}")
+        elif row.startswith(b"diff "):
+            path = {}
+    if left[b"-"] or left[b"+"]:
         raise ScanError("range.patch ends inside a hunk")
-    return added
+    return changed
 
 
-def parse_range(run, patch):
-    """The findings of gitleaks on range.patch that touch a line it adds, placed where that commit put the line."""
-    if patch is None:
+def parse_range(run, patch, base):
+    """The new findings of gitleaks on range.patch, placed where the commit put the line: those that touch a line it
+    adds, and those on a line it removes that it never added and the base does not have. That line came in unseen."""
+    if not isinstance(patch, bytes):
         raise ScanError("there is no range.patch")
-    added, total = added_lines(patch), patch.count(b"\n") + 1
+    changed, rows = changed_lines(patch), patch.split(b"\n")
+    came = {(path, text) for path, _, text in changed[b"+"].values()}
+    numbers = {mark: list(lines) for mark, lines in changed.items()}
+
+    def first(mark, start, end):
+        at = bisect.bisect_left(numbers[mark], start)
+        return next((n for n in numbers[mark][at:at + 1] if n <= end), None)
+
+    @functools.cache
+    def sha(n):
+        return normalised(rows[n - 1][1:])
+
+    def new(rule, start, end):
+        if n := first(b"+", start, end):
+            return on_line("secrets", rule, *changed[b"+"][n][:2], None, sha(n))
+        if n := first(b"-", start, end):
+            path, line, text = changed[b"-"][n]
+            gone = on_line("secrets", rule, path, line, None, sha(start))  # by its first line, as the base has it
+            return None if gone.fingerprint in base or (path, text) in came else gone
+        return None
 
     def reader(report):
         if not isinstance(report, list):
             raise ScanError("the report is not a list")
         for f in report:
             rule, start, end = field(f, "RuleID", str), field(f, "StartLine", int), field(f, "EndLine", int)
-            if field(f, "File", str) != f"{WORK}/range.patch" or not 1 <= start <= end <= total:
+            if field(f, "File", str) != f"{WORK}/range.patch" or not 1 <= start <= end <= len(rows):
                 raise ScanError("the report names a place outside range.patch")
-            place = next((added[n] for n in range(start, end + 1) if n in added), None)
-            yield place and on_line("secrets", rule, *place[:2], None, place[2])
+            yield new(rule, start, end)
     return [f for f in findings("secrets", run, reader) if f]
 
 
@@ -235,21 +298,23 @@ def blocker(kind, policy):
 
 def compare(kind, policy, base, runs, read, patch):
     blocks = blocker(kind, policy)
-    if base is None:  # without a base every finding would be new, or none
-        raise ScanError("there is no base result")
-    left, new, known = Counter(base), [], []
-    for f in parse(kind, runs.get(kind), "candidate", read):
+    if not whole(base):  # without a base every finding would be new, or none
+        raise ScanError("there is no base result, or not a whole one")
+    left, new, known = Counter({known: len(copies) for known, copies in base.items()}), [], []
+    # the ones that block come last: when copies of a finding differ in severity, the new copy is the worse one
+    for f in sorted(parse(kind, runs.get(kind), "candidate", read), key=lambda f: blocks(f.severity)):
         (known if left[f.fingerprint] > 0 else new).append(f)  # one more copy than the base has is new
         left[f.fingerprint] -= 1
     if kind == "secrets":  # a secret added and removed again is still in the history
         listed = {f.fingerprint for f in new}
-        new += [f for f in parse_range(runs.get(RANGE), patch) if f.fingerprint not in listed]
+        new += [f for f in parse_range(runs.get(RANGE), patch, base) if f.fingerprint not in listed]
     return Diff(new, known, [f for f in new if blocks(f.severity)])
 
 
 def judge(policies, base, runs, read, patch):
     if not isinstance(policies, dict) or set(policies) != set(KINDS):
         return "FAIL", [f"scans: give one policy for each of {', '.join(KINDS)}"], {}
+    base, runs = (given if isinstance(given, dict) else {} for given in (base, runs))  # {}: every kind lacks its own
     problems, diffs = [], {}
     for kind in KINDS:
         if policies[kind] != "off":
