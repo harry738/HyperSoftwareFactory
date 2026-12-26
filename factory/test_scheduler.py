@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -74,6 +75,18 @@ def tree(top):
             for p in top.rglob("*")}
 
 
+def dangling(link):
+    """Make a link to nothing. Windows: a folder junction, which needs no special right, when a symlink is refused."""
+    gone = link.with_name("gone")
+    try:
+        link.symlink_to(gone)
+    except OSError:
+        gone.mkdir()
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(gone)], check=True, capture_output=True, timeout=60)
+        gone.rmdir()
+    assert os.path.lexists(link) and not link.exists()
+
+
 def test_a_second_scheduler_is_refused():
     top, folder = home()
     with scheduler.started(top) as held:
@@ -93,6 +106,19 @@ def test_a_stop_file_refuses_the_start_and_stays():
     start(top)
 
 
+def test_a_link_to_nothing_still_counts_as_there():
+    top, folder = home()
+    dangling(folder / "stop")
+    assert "stop exists" in refused(start, top)
+    top, _ = home()
+    dangling(top / "projects" / "all")
+    assert "'all'" in refused(start, top)
+    for name in scheduler.STATE:  # what it held is lost, which is not the same as nothing
+        top, folder = home()
+        dangling(folder / name)
+        assert name in refused(start, top)
+
+
 def test_an_unreadable_state_file_refuses_and_is_named():
     bad = {
         "workers.json": [("{", "not valid JSON"), ([], "must be a JSON object"), ({"../x": WORKER}, "../x"),
@@ -108,7 +134,7 @@ def test_an_unreadable_state_file_refuses_and_is_named():
         "backoff.json": [({"demo": BACKOFF}, "demo"), ({"demo/001-x": {**BACKOFF, "failures": -1}}, "failures"),
                          ({"demo/001-x": {**BACKOFF, "next_at": None}}, "next_at")]}
     for name, cases in bad.items():
-        for data, key in cases:
+        for data, key in [*cases, ("[" * 200_000, name)]:  # the last is nested deeper than Python can read
             top, folder = home()
             put(folder, name, data)
             for call in ((start, top), (scheduler.status, folder)):
@@ -118,11 +144,12 @@ def test_an_unreadable_state_file_refuses_and_is_named():
         top, folder = home()
         (folder / name).mkdir()  # there, and not a file
         assert name in refused(start, top)
-    top, folder = home()
-    put(folder, "pauses.json", "{")
-    assert "pauses.json" in refused(scheduler.resume, folder, "demo")
-    res = cli(top, "status")
-    assert res.returncode == 1 and "pauses.json" in res.stderr and "Traceback" not in res.stderr, res.stderr
+    for data in ("{", "[" * 200_000):
+        top, folder = home()
+        put(folder, "pauses.json", data)
+        assert "pauses.json" in refused(scheduler.resume, folder, "demo")
+        res = cli(top, "status")
+        assert res.returncode == 1 and "pauses.json" in res.stderr and "Traceback" not in res.stderr, res.stderr
 
 
 def test_good_state_starts():
@@ -159,7 +186,65 @@ def test_a_change_is_whole_or_not_at_all():
     assert (folder / "pauses.json").read_bytes() == before
 
 
-def test_changes_from_two_processes_are_not_lost():
+def test_a_change_replaces_the_file():
+    _, folder = home()
+    put(folder, "pauses.json", {"demo": PAUSE})
+    before = (folder / "pauses.json").read_bytes()
+    os.link(folder / "pauses.json", folder / "old")
+    with scheduler.changed(folder, "pauses.json") as pauses:
+        pauses["other"] = PAUSE
+    assert (folder / "old").read_bytes() == before, "the live file was written over in place"
+    assert scheduler.read(folder, "pauses.json") == {"demo": PAUSE, "other": PAUSE}
+
+
+def test_a_state_file_open_elsewhere_is_waited_for():
+    _, folder = home()
+    put(folder, "backoff.json", {"demo/001-x": BACKOFF})
+    reader = (folder / "backoff.json").open()  # Windows: a file that is open cannot be replaced
+    threading.Timer(0.5, reader.close).start()
+    with scheduler.changed(folder, "backoff.json") as backoff:
+        backoff.clear()
+    assert scheduler.read(folder, "backoff.json") == {}
+
+
+def test_a_state_file_being_replaced_is_not_an_empty_one():
+    _, folder = home()
+    put(folder, "backoff.part", {"demo/001-x": BACKOFF})
+    real, scheduler.proc.WINDOWS = scheduler.proc.WINDOWS, True  # there, only the .part has a name for a moment
+    try:
+        threading.Timer(0.5, os.replace, (folder / "backoff.part", folder / "backoff.json")).start()
+        assert scheduler.read(folder, "backoff.json") == {"demo/001-x": BACKOFF}
+        put(folder, "pauses.part", {})  # and nothing replaces this one
+        assert "pauses.part" in refused(scheduler.read, folder, "pauses.json")
+        assert scheduler.read(folder, "workers.json") == {}
+    finally:
+        scheduler.proc.WINDOWS = real
+
+
+def test_a_change_and_a_row_wait_for_their_lock():
+    _, folder = home()
+    put(folder, "backoff.json", {})
+    scheduler.log(folder, "dispatch")
+
+    def change():
+        with scheduler.changed(folder, "backoff.json") as backoff:
+            backoff["demo/001-x"] = BACKOFF
+
+    def row():
+        scheduler.log(folder, "exit")
+    for name, file, write in (("workers.lock", "backoff.json", change), ("events.lock", "events.jsonl", row)):
+        before = (folder / file).read_bytes()
+        with (folder / name).open("w") as lock:
+            scheduler.proc.lock(lock)
+            writer = threading.Thread(target=write)
+            writer.start()
+            writer.join(1)
+            assert (folder / file).read_bytes() == before, f"{file} was written without {name}"
+        writer.join(60)
+        assert (folder / file).read_bytes() != before, file
+
+
+def test_changes_from_two_processes_are_not_lost_and_a_reader_sees_each_whole():
     top, folder = home()
     code = ("import importlib.machinery as m, importlib.util as u, sys; from pathlib import Path\n"
             "sys.path.insert(0, sys.argv[1]); loader = m.SourceFileLoader('scheduler', sys.argv[1] + '/scheduler')\n"
@@ -168,7 +253,11 @@ def test_changes_from_two_processes_are_not_lost():
             "    with s.changed(Path(sys.argv[2]), 'backoff.json') as b:\n"
             "        b.setdefault('demo/001-x', {'stage': 'building', 'failures': 0, 'next_at': 0})['failures'] += 1\n")
     both = [subprocess.Popen([sys.executable, "-c", code, str(BIN), str(folder)]) for _ in range(2)]
-    assert [p.wait(timeout=120) for p in both] == [0, 0]
+    seen, deadline = [0], time.monotonic() + 120
+    while any(p.poll() is None for p in both) and time.monotonic() < deadline:  # as `status` does: without the lock
+        seen.append(scheduler.read(folder, "backoff.json").get("demo/001-x", {"failures": 0})["failures"])
+    assert [p.returncode for p in both] == [0, 0]
+    assert seen == sorted(seen), "a reader saw the file go back"
     assert scheduler.read(folder, "backoff.json")["demo/001-x"]["failures"] == 80
 
 
@@ -185,6 +274,8 @@ def test_status_prints_and_writes_nothing():
                                 "demo": {**PAUSE, "until": 31_000_000_000}, "other": PAUSE})  # other's is over
     put(folder, "backoff.json", {"demo/001-add-a-page": BACKOFF})
     scheduler.log(folder, "dispatch", project="demo", job="001-add-a-page", owner=OWNER)
+    with (folder / "events.jsonl").open("ab") as f:  # a row something else wrote
+        f.write(b'{"type": "x", "why": "\x1b[2J\x07\x08\x7f\xc2\x9b"}\n')
     before = tree(top)
     res = cli(top, "status")
     assert res.returncode == 0, res.stderr
@@ -192,7 +283,9 @@ def test_status_prints_and_writes_nothing():
                  "all: isolation, until the operator resumes", "demo: ci, until 2952-", "2 failures in building",
                  '"type": "dispatch"'):
         assert text in res.stdout, (text, res.stdout)
-    assert "other:" not in res.stdout and "\x1b" not in res.stdout, res.stdout
+    assert "other:" not in res.stdout, res.stdout
+    assert '"why": "\\x1b[2J\\x07\\x08\\x7f\\xc2\\x9b"' in res.stdout, res.stdout
+    assert all(c == "\n" or " " <= c <= "~" for c in res.stdout), ascii(res.stdout)
     assert tree(top) == before, "status wrote"
 
 

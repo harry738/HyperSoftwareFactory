@@ -93,13 +93,42 @@ def _check(path, data):
                 raise Refused(f"{path}: {k}: {field} is missing or not valid")
 
 
+def _patiently(use_file):
+    """use_file()'s answer. Windows: a file cannot be replaced while another process has it open, nor opened while one
+    replaces it. Both take a moment, so try again for 2 seconds before giving up."""
+    for left in range(100, -1, -1):
+        try:
+            return use_file()
+        except PermissionError:
+            if not left:
+                raise
+            time.sleep(0.02)
+
+
+def _load(path):
+    """What a state file holds, {} when there is none. Not proc.json_object, which asks exists() first: that is False
+    for a link to nothing and, on Windows, for a moment while the file is replaced, when only its .part has a name."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        listed = os.listdir(path.parent) if path.parent.is_dir() else []
+        for name in (path.name, *([path.with_suffix(".part").name] if proc.WINDOWS else [])):
+            if name in listed:
+                raise PermissionError(f"{path} cannot be opened, but {name} is there") from None
+        return {}
+
+
 def read(folder, name):
     """A state file's entries, {} when there is no file. Raises Refused, naming the file and the key, for one it
     cannot read or that holds anything but valid entries."""
     try:
-        data = proc.json_object(folder / name)
-    except (OSError, ValueError) as e:
+        data = _patiently(lambda: _load(folder / name))
+    except OSError as e:
         raise Refused(str(e) if name in str(e) else f"{folder / name}: {e}") from None
+    except (ValueError, RecursionError) as e:  # RecursionError: nested too deep
+        raise Refused(f"{folder / name} is not valid JSON ({e}); fix or remove it") from None
+    if not isinstance(data, dict):
+        raise Refused(f"{folder / name} must be a JSON object")
     if name == "pauses.json" and data.get(ALL, 0) is None:  # the design's other way to say "no pause"
         del data[ALL]
     _check(folder / name, data)
@@ -109,7 +138,7 @@ def read(folder, name):
 @contextmanager
 def changed(folder, name):
     """Hold workers.lock and yield a state file's entries to change. They are written back in one replace, unless the
-    block raises, changes nothing, or leaves an entry read() would refuse."""
+    block raises, changes nothing, or leaves an entry read() would refuse. An error means that nothing changed."""
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / "workers.lock").open("w") as held:
         proc.lock(held)
@@ -119,9 +148,11 @@ def changed(folder, name):
         if json.dumps(data) != before:
             _check(folder / name, data)
             part = (folder / name).with_suffix(".part")
-            part.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
-            # Windows: this fails while a `status` has the file open; nothing changed, so run the command again.
-            os.replace(part, folder / name)
+            try:
+                part.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
+                _patiently(lambda: os.replace(part, folder / name))
+            finally:
+                part.unlink(missing_ok=True)
 
 
 def log(folder, kind_of_row, project=None, job=None, owner=None, **more):
@@ -147,9 +178,9 @@ def started(home):
     with (folder / "scheduler.lock").open("w") as held:
         if not proc.try_lock(held):
             raise Refused("a scheduler is already running for this factory home; not starting another")
-        if (folder / "stop").exists():
+        if os.path.lexists(folder / "stop"):  # a link to nothing is there too
             raise Refused("work/.scheduler/stop exists; delete it to start the scheduler")
-        if (home / "projects" / ALL).exists():
+        if os.path.lexists(home / "projects" / ALL):
             raise Refused(f"a project cannot be named {ALL!r} here: pauses.json uses that name for every project")
         for name in STATE:
             read(folder, name)
@@ -315,9 +346,10 @@ def status(folder):
     path = folder / "events.jsonl"
     if path.exists():
         print("last events:")
+        escaped = {c: f"\\x{c:02x}" for c in (*range(32), 127)}  # as errors= does for what is not ASCII
         with path.open(encoding="ascii", errors="backslashreplace") as f:
             for line in collections.deque(f, 10):
-                print(f"  {line.rstrip()}")
+                print(f"  {line.rstrip().translate(escaped)}")
 
 
 def resume(folder, project=None):
