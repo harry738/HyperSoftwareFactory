@@ -4,7 +4,7 @@ The design is reference/design/rm014-scheduler.md.
 
 Usage: scheduler                      start it; the dispatch loop is slice 5b, so today it only checks that it could
        scheduler status               print its workers, pauses, backoff and last events; writes nothing
-       scheduler resume [<project>]   lift the pause on one project, or the one on every project, and say what still holds
+       scheduler resume [<project>]   lift the pause on one project, or the one on every project; says what still holds
 
 Its state is in $FACTORY_HOME/work/.scheduler/, a name no project can have:
 
