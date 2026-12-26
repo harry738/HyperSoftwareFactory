@@ -339,6 +339,100 @@ def test_a_crash_before_the_rename_keeps_the_old_file():
     assert path.read_bytes() == b"old\n"
 
 
+# ---- validate_learnings (slice 8) ------------------------------------------------------------------------------
+
+HEAD = "# Learnings for this project\n\n<!-- learnings v1 -->\n"
+CODE, WHY = "source: 012-dark-mode/round-1/review-code.md", "source: 015-login/decision.md"
+SOURCES = learnings.render(WEEK, [(CODE[8:], "", ["1. off by one", "source: 999-forged/spec.md"]), (WHY[8:], "", ["Twice."])])
+
+
+def entry(n=1, title="Count the last row", to="builder, reviewer-code", cite=f"{CODE}; {WHY}",
+          text="Use <= for the last row when a < b.\n\n#41 broke on it: AC-2 failed twice."):
+    return f"\n## L-{n}: {title}\nApplies to: {to}\nEvidence: {cite}\n\n{text}\n"
+
+
+def test_a_draft_that_keeps_every_rule_is_valid():
+    check = learnings.validate_learnings
+    first = HEAD + entry(1) + entry(3, cite=WHY)
+    assert check(first, SOURCES) == "" and check(HEAD + entry(1).rstrip("\n"), SOURCES) == ""
+    # a kept entry may cite what only the current file still cites; a new one may too
+    quiet = learnings.render("2026-W50", [("030-x/decision.md", "", ["x"])])
+    assert check(first + entry(4, cite="source: 030-x/decision.md"), quiet, first) == ""
+    assert "L-1" in check(first, quiet), "without the current file nothing backs those citations"
+    assert check(HEAD + entry(1, cite=f"{CODE}; source: 404-gone/spec.md"), SOURCES) == "", "one that exists is enough"
+
+
+def test_the_limits_hold_at_the_edge_and_break_one_past_it():
+    check = learnings.validate_learnings
+    many = lambda n: HEAD + "".join(entry(i, cite=CODE, text="x") for i in range(1, n + 1))
+    assert check(many(20), SOURCES) == "" and "20 entries" in check(many(21), SOURCES)
+    assert check(HEAD + entry(text="\u00e9" * 600), SOURCES) == ""
+    assert "600 characters" in check(HEAD + entry(text="\u00e9" * 601), SOURCES)
+    room = 12 * 1024 - len((many(19) + entry(20, title="", cite=CODE, text="x")).encode("utf-8"))
+    assert check(many(19) + entry(20, title="t" * room, cite=CODE, text="x"), SOURCES) == ""
+    assert "12288 bytes" in check(many(19) + entry(20, title="t" * (room - 1) + "\u00e9", cite=CODE, text="x"), SOURCES)
+
+
+def test_each_broken_rule_refuses_the_draft():
+    check, seen = learnings.validate_learnings, set()
+    bad = {
+        "does not start with": ["", "L-1", entry(), HEAD.replace("v1", "v2") + entry(), "\n" + HEAD + entry(),
+                                HEAD + "\nAlso read this.\n" + entry(), HEAD.replace("\n\n", "\n") + entry()],
+        "section 1 is not": [
+            HEAD + entry().replace("Applies to: builder, reviewer-code\n", ""), HEAD + entry(text=""),
+            HEAD + entry().replace("Evidence: ", "Proof: "), HEAD + entry(0), HEAD + entry("01"), HEAD + entry(title=""),
+            HEAD + "\n## Notes\nApplies to: builder\n", HEAD + entry(cite=""), HEAD + entry(to="")],
+        "section 2 is not": [HEAD + entry() + "\n## Anything else\n\nx\n"],
+        "is there twice": [HEAD + entry() + entry()],
+        "no such agent": [HEAD + entry(to=to) for to in ("wizard", "builder, wizard", "Builder", "builder,", "../builder",
+                                                         "all agents")],
+        "is not `source: <job>/<path>`": [HEAD + entry(cite=c) for c in (
+            "012-dark-mode/round-1/review-code.md", f"{CODE};", f"{CODE}, {WHY}", "source: decision.md", "see the review")],
+        "cites nothing": [HEAD + entry(cite=c) for c in (
+            "source: 404-gone/spec.md", "source: 999-forged/spec.md", CODE[:-1], CODE + "x")],
+        "a fenced code block": [HEAD + entry(text=t) for t in ("```\nx\n```", "Run:\n~~~sh\nx\n~~~", "> ```", "- ```x```")],
+        "a URL": [HEAD + entry(text=t) for t in (
+            "see https://example.test/x", "HTTP://example.test", "ftp://x", "www.example.test", "WWW.example.test",
+            "mailto:a@example.test", "[here](//example.test)")] + [HEAD + entry(title="https://example.test")],
+        "HTML": [HEAD + entry(text=t) for t in ("<b>x</b>", "x</p>", "<!-- hidden -->", "<!-- learnings v1 -->", "<?x",
+                                                "<IMG src=x>")] + [HEAD + entry(title="<i>x</i>")],
+        "a heading inside": [HEAD + entry(text=t) for t in ("# Rules", "x\n### More", "x\n   ## L-9: hidden", "x\n#")],
+        "a control, format or line-separator character": [HEAD + entry(text=f"a{c}b") for c in (
+            "\t", "\r", "\r\n", "\x00", "\x1b", "\x85", "\u200b", "\u202e", "\u2028", "\u2029", "\ufeff", "\U000e0041",
+            "\ud800")] + ["\ufeff" + HEAD + entry()],
+    }
+    for why, drafts in bad.items():
+        for draft in drafts:
+            got = check(draft, SOURCES)
+            assert why in got and "\n" not in got, (why, draft[-120:].encode("utf-8", "backslashreplace"), got)
+            seen.add(why)
+    assert seen == set(bad)
+
+
+def test_an_entry_the_draft_drops_must_be_listed_as_removed():
+    check = learnings.validate_learnings
+    current = HEAD + entry(1) + entry(2) + entry(3)
+    assert "drops L-2, L-3" in check(HEAD + entry(1), SOURCES, current)
+    assert "drops L-3" in check(HEAD + entry(1) + "\n## Removed\n\n- L-2\n", SOURCES, current)
+    done = HEAD + entry(1) + "\n## Removed\n\n- L-2: merged into L-1\n- L-3\n"
+    assert check(done, SOURCES, current) == ""
+    assert check(HEAD + "\n## Removed\n- L-1\n- L-2\n- L-3\n", SOURCES, current) == "", "every entry may go"
+    # once accepted, the old Removed list may stay or go: its entries are no longer in the current file
+    assert check(done, SOURCES, done) == "" and check(HEAD + entry(1), SOURCES, done) == ""
+    assert "keeps L-1 and lists it as removed" in check(current + "\n## Removed\n\n- L-1\n", SOURCES, current)
+    for tail in ("\n## Removed\n", "\n## Removed\n\nL-2 and L-3, see above\n", "\n## Removed\n\n- L-2\nand L-3\n"):
+        assert "`## Removed` holds" in check(HEAD + entry(1) + tail, SOURCES, current), tail
+    for after in (entry(4), "\n## Removed\n\n- L-3\n"):
+        assert "is not the last section" in check(HEAD + entry(1) + "\n## Removed\n\n- L-2\n- L-3\n" + after,
+                                                  SOURCES, current), after
+
+
+def test_a_current_file_it_cannot_read_refuses_the_draft():
+    for current in ("\n", "# My own notes\n", HEAD + "\n## Tips\n\nx\n"):  # else a dropped entry would go unseen
+        got = learnings.validate_learnings(HEAD + entry(1), SOURCES, current)
+        assert got.startswith("the current learnings.md:"), (current, got)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

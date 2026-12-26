@@ -16,12 +16,33 @@ Usage:
       cannot be read whole, so a half-read week never looks like a quiet one.
 
 Needs `"learnings": {"enabled": true}` in the project's config.json, and FACTORY_HOME and FACTORY_PROJECT.
+
+validate_learnings(draft, sources, current) says why a drafted learnings file is refused, or "". No command calls it
+yet. The one format it takes, at most 20 entries and 12 KB, with no code fence, URL, HTML or other heading:
+
+  # Learnings for this project
+
+  <!-- learnings v1 -->
+
+  ## L-1: <one-line lesson>
+  Applies to: builder, reviewer-code
+  Evidence: source: 012-dark-mode/round-2/review-code.md; source: 015-login/decision.md
+
+  <at most 600 characters of plain text>
+
+  ## Removed
+
+  - L-2: <why>
+
+`Applies to` names agents in .claude/agents/, and at least one citation is in the sources or the current file. An entry
+of the current file that the draft drops is listed under `## Removed`, always the last section.
 """
 
 import json
 import os
 import re
 import sys
+import unicodedata
 from datetime import date, datetime, time, timedelta, timezone
 
 import acceptance  # factory/bin/acceptance.py: `## ` sections and the per-AC verdicts
@@ -143,7 +164,7 @@ def sources(jobs, start, end):
 
 def quote(lines):
     """The lines, each behind `> ` so none reads as a citation, cut at EXCERPT_CAP bytes."""
-    lines = "\n".join(lines).strip().splitlines()  # splitlines: a lone \r or U+2028 inside a line ends it too
+    lines = "\n".join(lines).strip("\n").splitlines()  # splitlines: a lone \r or U+2028 inside a line ends it too
     data = "\n".join(f"> {line}" for line in lines).encode("utf-8")
     if len(data) <= EXCERPT_CAP:
         return data.decode("utf-8")
@@ -167,6 +188,85 @@ def write(path, text):
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     tmp.write_bytes(text.encode("utf-8"))
     os.replace(tmp, path)
+
+
+# ---- The learnings file ------------------------------------------------------------------------------------------
+
+DRAFT_CAP, MAX_ENTRIES, MAX_TEXT = 12 * 1024, 20, 600  # bytes, entries, characters of one entry's text
+HEAD = "# Learnings for this project\n\n<!-- learnings v1 -->"
+ENTRY = re.compile(r"(L-[1-9][0-9]*): \S.*\nApplies to: (.+)\nEvidence: (.+)\n\n((?s:\S.*))")
+CITATION = re.compile(r"source: ([^\s;]+/[^\s;]+)")
+REMOVED = re.compile(r"- (L-[1-9][0-9]*)(?:: .+)?")
+BANNED = ((re.compile(r"```|~~~"), "a fenced code block"),
+          (re.compile(r"://|\bwww\.|\bmailto:|\]\(", re.I), "a URL"),
+          (re.compile(r"<[A-Za-z/!?]"), "HTML"),  # `a < b` is fine; `List<int>` reads as a tag and is refused
+          (re.compile(r"^ {0,3}#{1,6}(?:\s|$)", re.M), "a heading inside an entry"))
+
+
+def parse(text):
+    """({L-n: (agents, citations, text)}, {removed L-n}) of a learnings file. ValueError when the format is broken."""
+    head, *parts = re.split(r"^## ", text, flags=re.M)
+    if head.rstrip("\n") != HEAD:
+        raise ValueError("it does not start with `# Learnings for this project` and `<!-- learnings v1 -->` alone")
+    entries, removed = {}, None
+    for n, part in enumerate((p.rstrip() for p in parts), 1):
+        if removed is not None:
+            raise ValueError("`## Removed` is not the last section")
+        title, _, rest = part.partition("\n")
+        if title == "Removed":
+            items = [REMOVED.fullmatch(line) for line in rest.split("\n") if line.strip()]
+            if not items or None in items:
+                raise ValueError("`## Removed` holds nothing, or a line that is not `- L-<n>` or `- L-<n>: <why>`")
+            removed = {m[1] for m in items}
+            continue
+        m = ENTRY.fullmatch(part)
+        if not m:
+            raise ValueError(f"section {n} is not `## L-<n>: <lesson>`, `Applies to:`, `Evidence:`, a blank line and text")
+        if m[1] in entries:
+            raise ValueError(f"{m[1]} is there twice")
+        cited = [CITATION.fullmatch(c.strip()) for c in m[3].split(";")]
+        if None in cited:
+            raise ValueError(f"{m[1]}: a citation is not `source: <job>/<path>`; put `; ` between two")
+        entries[m[1]] = [a.strip() for a in m[2].split(",")], {c[1] for c in cited}, m[4]
+    return entries, removed or set()
+
+
+def validate_learnings(draft, sources, current=""):
+    """Why the draft learnings file is refused, on one line that quotes none of its text, or "" when it is valid.
+    sources is the week's sources file and current the project's learnings.md, "" when it has none."""
+    if any(c != "\n" and (unicodedata.category(c)[0] == "C" or c in "\u2028\u2029") for c in draft):
+        return "it has a control, format or line-separator character"  # the operator would not see it in the diff
+    if len(draft.encode("utf-8")) > DRAFT_CAP:
+        return f"it is over {DRAFT_CAP} bytes"
+    try:
+        entries, removed = parse(draft)
+    except ValueError as e:
+        return str(e)
+    try:
+        before = parse(current)[0] if current else {}
+    except ValueError as e:
+        return f"the current learnings.md: {e}"
+    if len(entries) > MAX_ENTRIES:
+        return f"it has over {MAX_ENTRIES} entries"
+    body = draft.removeprefix(HEAD)
+    body = re.sub(r"^## ", "", body, flags=re.M)  # the section headings parse has read
+    for pattern, what in BANNED:
+        if pattern.search(body):
+            return f"it has {what}"
+    agents = {p.stem for p in proc.AGENTS.glob("*.md")}
+    known = {*re.findall(r"^source: (.+)$", sources, re.M), *(c for _, cited, _ in before.values() for c in cited)}
+    for i, (to, cited, text) in entries.items():
+        if not agents.issuperset(to):
+            return f"{i}: `Applies to` names no such agent"
+        if not cited & known:
+            return f"{i} cites nothing that is in the week's sources or the current learnings.md"
+        if len(text) > MAX_TEXT:
+            return f"{i} has over {MAX_TEXT} characters of text"
+    if both := sorted(removed & entries.keys()):
+        return f"it keeps {', '.join(both)} and lists it as removed"
+    if lost := sorted(before.keys() - entries.keys() - removed, key=lambda i: int(i[2:])):
+        return f"it drops {', '.join(lost)}, not listed under `## Removed`"
+    return ""
 
 
 def main(argv):
