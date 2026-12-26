@@ -1,11 +1,15 @@
 """The github-actions deploy adapter (RM-016): starts and reads a project's own deploy workflow through gh, so HSF
 holds no deploy credential. Not wired: nothing calls it yet. Contract: reference/design/rm016-release.md, 4.4.
 
-Usage: adapter_github.Adapter(repo, workflow, base), where repo is the project's clone, then deploy() and status().
-Each returns a plain dict or raises AdapterError with the reason. Nothing is retried here; the caller decides.
+Usage: adapter_github.Adapter(repo, workflow, base), where repo is the project's clone, then deploy(), status(),
+current() and rollback(). Each returns a plain dict or raises AdapterError with the reason. Nothing is retried here;
+the caller decides.
 
-The project's workflow takes the inputs sha, environment, release_id and action (deploy or rollback), and its run-name
-includes release_id.
+The project's workflow must:
+- take the inputs sha, environment, release_id and action (deploy or rollback), and have release_id in its run-name;
+- make a GitHub deployment of the sha input in its deploy job, as the environment's newest. The one GitHub makes by
+  itself for a job with an environment names the base branch's tip, which a rollback never deploys;
+- optionally set that deployment's payload.digest to the artifact's sha256:<64 hex>. The payload is an object.
 """
 
 import json
@@ -16,9 +20,11 @@ import subprocess
 
 GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))  # tests point this at a stand-in
 TIMEOUT = 60  # seconds, for each gh call
+CAP = 64 * 1024  # bytes: the most one gh reply may hold
 RUNS = 200  # the most runs one status() lists
 UNFINISHED = ("queued", "requested", "waiting", "pending", "in_progress")
 SHAPES = {
+    "digest": r"sha256:[0-9a-f]{64}",
     "environment": r"[a-z0-9-]{1,40}",
     "release id": r"[0-9]{14}-[0-9a-f]{12}",
     "sha": r"[0-9a-f]{40}",
@@ -60,13 +66,15 @@ class Adapter:
         if done.returncode:
             why = " ".join(done.stderr.decode("utf-8", "replace").split())[:200]
             raise AdapterError(f"`gh {args[0]} {args[1]}` exited {done.returncode}: {why}")
+        if len(done.stdout) > CAP:  # ponytail: gh's whole reply is in memory by now; the cap bounds what is parsed
+            raise AdapterError("a gh reply over 64 KB")
         return done.stdout
 
     def _rows(self, *args):
         """The JSON list of objects one gh call printed."""
         try:
             rows = json.loads(self._gh(*args).decode("utf-8"))
-        except ValueError:  # not UTF-8, or not JSON
+        except (ValueError, RecursionError):  # not UTF-8, not JSON, or a payload nested too deep to read
             raise AdapterError(f"`gh {args[0]}` did not print JSON") from None
         if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
             raise AdapterError(f"`gh {args[0]}` did not print a list of objects")
@@ -83,9 +91,34 @@ class Adapter:
         """Start deploying commit sha to env. After an AdapterError the run may still have started: ask status()."""
         return self._dispatch("deploy", env, sha, release_id, dispatched_at)
 
+    def rollback(self, env, sha, release_id, dispatched_at):
+        """Start deploying the known-good commit sha to env again. Otherwise the same as deploy()."""
+        return self._dispatch("rollback", env, sha, release_id, dispatched_at)
+
+    def current(self, env):
+        """What is deployed in env now, by GitHub's record: its newest deployment, once that one succeeded. digest is
+        None when the workflow set none."""
+        path = "repos/{owner}/{repo}/deployments"
+        found = self._rows("api", f"{path}?environment={shaped('environment', env)}&per_page=1")
+        if not found:
+            raise AdapterError(f"no deployment to {env}")
+        live = found[0]
+        states = self._rows("api", f"{path}/{number('deployment id', live.get('id'))}/statuses?per_page=1")
+        if not states or states[0].get("state") != "success":
+            raise AdapterError(f"the newest deployment to {env} is not a success")
+        payload = live.get("payload")
+        if payload in (None, ""):
+            payload = {}
+        if not isinstance(payload, dict):
+            raise AdapterError("bad payload")
+        digest = payload.get("digest")
+        return {"sha": shaped("sha", live.get("sha")), "digest": None if digest is None else shaped("digest", digest),
+                "at": shaped("time", live.get("created_at"))}
+
     def status(self, env, release_id, dispatched_at):
         """Where the run dispatched for release_id at or after dispatched_at is: pending (not listed yet), running,
-        success or failure. sha and digest are None: they come with current(), in part 2."""
+        success or failure. On success, sha and digest are what the run deployed, from current(); until then None. The
+        run's own head commit is no evidence of that: it is the base branch's tip, whatever the sha input was."""
         shaped("environment", env)
         shaped("release id", release_id)
         shaped("time", dispatched_at)
@@ -94,17 +127,24 @@ class Adapter:
                           "--json", "databaseId,displayTitle,status,conclusion,createdAt")
         if len(runs) >= RUNS:  # the list may be cut short, so a missing or second run would not show
             raise AdapterError(f"{RUNS} runs or more since {dispatched_at}")
-        mine = [r for r in runs if re.search(rf"(?<![0-9]){release_id}(?![0-9a-f])", str(r.get("displayTitle")))
+        if not all(isinstance(r.get("displayTitle"), str) for r in runs):
+            raise AdapterError("bad title")
+        mine = [r for r in runs if re.search(rf"(?<![0-9]){release_id}(?![0-9a-f])", r["displayTitle"])
                 and shaped("time", r.get("createdAt")) >= dispatched_at]
         if len(mine) > 1:
             raise AdapterError("duplicate")
         if not mine:
             return {"state": "pending", "run_id": None, "sha": None, "digest": None}
-        run = mine[0]
-        if run.get("status") in UNFINISHED:
-            state = "running"
-        elif run.get("status") == "completed":
-            state = "success" if run.get("conclusion") == "success" else "failure"
-        else:
+        run, conclusion = mine[0], mine[0].get("conclusion")
+        if run.get("status") not in (*UNFINISHED, "completed"):
             raise AdapterError("bad run status")
-        return {"state": state, "run_id": number("run id", run.get("databaseId")), "sha": None, "digest": None}
+        if not isinstance(conclusion, (str, type(None))):
+            raise AdapterError("bad conclusion")
+        state = "running" if run["status"] in UNFINISHED else "success" if conclusion == "success" else "failure"
+        there = {"state": state, "run_id": number("run id", run.get("databaseId")), "sha": None, "digest": None}
+        if state != "success":
+            return there
+        live = self.current(env)
+        if live["at"] < run["createdAt"]:  # an earlier deploy's: this run deployed nothing
+            raise AdapterError("the run succeeded but made no deployment")
+        return {**there, "sha": live["sha"], "digest": live["digest"]}
