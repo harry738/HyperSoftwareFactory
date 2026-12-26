@@ -1,0 +1,287 @@
+#!/usr/bin/env python
+"""The only writer of <home>/work/<project>/releases/: one release per commit that lands on the base branch (RM-062).
+
+Usage:
+  release open <sha>   start watching a commit on origin/<base>; a commit that has a release keeps it
+  release status       the releases that are still open
+
+<sha> is the full 40-character sha. Needs FACTORY_HOME and FACTORY_PROJECT, as `factory` sets them. The design is
+reference/design/rm016-release.md. Nothing in the engine calls this yet.
+
+Files in releases/ (each JSON file is replaced whole, so a crash leaves the last good one):
+  <id>/release.json    one release: its commit, PR, job and state. <id> is <UTC time>-<sha[:12]>, and ids sort in the
+                       order the commits were opened
+  releases.jsonl       one row per state change, never rewritten
+  release.lock         held by each command, so one release moves at a time
+"""
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from collections import namedtuple
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+
+import proc  # factory/bin/proc.py
+
+TRANSITIONS = {
+    "watching-ci": {"watched", "deploying-staging", "ci-red", "superseded"},
+    "deploying-staging": {"verifying-staging", "rolling-back", "abandoned"},
+    "deploying-canary": {"verifying-canary", "rolling-back", "abandoned"},
+    "verifying-staging": {"deploying-canary", "healthy", "rolling-back"},
+    "verifying-canary": {"healthy", "rolling-back"},
+    "rolling-back": {"rolled-back", "rollback-failed"},
+    "ci-red": {"reverted", "abandoned"},
+}
+TERMINAL = {"watched", "superseded", "healthy", "rolled-back", "rollback-failed", "reverted", "abandoned"}
+SHA = re.compile(r"[0-9a-f]{40}")
+ID = re.compile(r"\d{14}-[0-9a-f]{12}")
+TIMEOUT = 60  # seconds for one git or gh call; no answer by then is a failed call, never a result
+
+Project = namedtuple("Project", "folder repo jobs base config gh")
+
+
+class Refused(Exception):
+    pass
+
+
+def project():
+    """The project FACTORY_HOME and FACTORY_PROJECT name."""
+    layout = proc.layout()
+    config = json.loads(layout["config"].read_text(encoding="utf-8"))
+    return Project(layout["jobs"].parent / "releases", layout["repo"], layout["jobs"], config["base_branch"], config,
+                   shlex.split(os.environ.get("FACTORY_GH", "gh")))  # tests point this at a stand-in
+
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ---- git and GitHub ---------------------------------------------------------
+
+
+def call(cmd, cwd):
+    """Run a command with a time limit. One that does not answer in time is stopped, with its children, and exits 124."""
+    with subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          encoding="utf-8", errors="replace", start_new_session=not proc.WINDOWS) as p:
+        try:
+            out, err = proc.communicate(p, timeout=TIMEOUT)
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(cmd, 124, "", f"no answer within {TIMEOUT} seconds")
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+
+
+def run(cmd, cwd):
+    res = call(cmd, cwd)
+    if res.returncode:
+        raise Refused(f"`{' '.join(cmd[:4])}` failed: {(res.stderr or res.stdout).strip()}")
+    return res.stdout
+
+
+def git(p, *args):
+    return run(["git", *args], p.repo).strip()
+
+
+def gh(p, *args):
+    try:
+        proc.guard_gh(args, cwd=p.repo)  # RM-011: nothing the engine posts carries a denylist term
+    except proc.PublishRefused as e:
+        raise Refused(str(e)) from None
+    return run([*p.gh, *args], p.repo)
+
+
+def api(p, path):
+    try:
+        return json.loads(gh(p, "api", f"repos/{{owner}}/{{repo}}/{path}"))
+    except ValueError:
+        raise Refused(f"GitHub's answer for {path} is not JSON") from None
+
+
+def pulls(p, sha):
+    """The pull requests GitHub lists for a commit that were merged into the base."""
+    found = api(p, f"commits/{sha}/pulls")
+    if not isinstance(found, list) or not all(isinstance(x, dict) and type(x.get("number")) is int for x in found):
+        raise Refused(f"GitHub's answer for the pull requests of {sha} is not a list of them")
+    return [x for x in found if x.get("merged_at") and (x.get("base") or {}).get("ref") == p.base]
+
+
+def pull_of(p, sha):
+    """The pull request that brought a commit to the base, or None for a direct push. Refused when GitHub can't say."""
+    found = pulls(p, sha)
+    found = [x for x in found if x.get("merge_commit_sha") == sha] or found
+    if len(found) > 1:
+        raise Refused(f"{sha} belongs to several pull requests: {', '.join('#%d' % x['number'] for x in found)}")
+    return found[0] if found else None
+
+
+def job_of(p, pr):
+    """The id of the job whose pull request is pr, or None. Read only: factory/bin/job is the writer."""
+    for path in sorted(p.jobs.glob("*/job.json")):
+        try:
+            job = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(job, dict) and job.get("pr") == pr:
+            return path.parent.name
+    return None
+
+
+def origin_of(p, sha):
+    """(PR number, job id) of a commit on the base, each None when there is none or GitHub can't say."""
+    try:
+        pull = pull_of(p, sha)
+    except Refused as e:
+        print(f"release: no pull request recorded for {sha[:12]}: {e}", file=sys.stderr)
+        return None, None
+    return (pull["number"], job_of(p, pull["number"])) if pull else (None, None)
+
+
+# ---- Release files ----------------------------------------------------------
+
+
+@contextmanager
+def locked(p):
+    """Hold release.lock. Taken once per command, never inside another hold."""
+    p.folder.mkdir(parents=True, exist_ok=True)
+    with (p.folder / "release.lock").open("w") as held:
+        proc.lock(held)
+        yield
+
+
+def write(path, data):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def read(path):
+    """The JSON object in a file, or None when there is no file. Refused for one that is there and can't be read."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        raise Refused(f"cannot read {path}: {e}") from None
+    if not isinstance(data, dict):
+        raise Refused(f"cannot read {path}: it is not a JSON object")
+    return data
+
+
+def load(path):
+    r = read(path)
+    states = [*TRANSITIONS, *TERMINAL]
+    if not (r and r.get("schema_version") == 1 and r.get("id") == path.parent.name and r.get("state") in states
+            and isinstance(r.get("merge_sha"), str) and SHA.fullmatch(r["merge_sha"])):
+        raise Refused(f"cannot read {path}: it is not a release this engine wrote")
+    return r
+
+
+def releases(p):
+    """Every release, oldest first."""
+    # ponytail: reads them all each time; keep an index of the open ones when a project has thousands
+    return [load(path) for path in sorted(p.folder.glob("*/release.json"))]
+
+
+def new_id(p, sha):
+    """The next id: now, or a second after the newest id when the clock is not past it, so ids keep merge order."""
+    at = datetime.now(timezone.utc)
+    if newest := max((x.name for x in p.folder.glob("*-*") if ID.fullmatch(x.name)), default=None):
+        last = datetime.strptime(newest[:14], "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+        at = max(at, last + timedelta(seconds=1))
+    return f"{at:%Y%m%d%H%M%S}-{sha[:12]}"
+
+
+def save(p, r):
+    r = {**r, "updated": now()}
+    write(p.folder / r["id"] / "release.json", r)
+    return r
+
+
+def policy_id(p):
+    try:
+        return proc.record_policy(os.environ["FACTORY_HOME"], os.environ["FACTORY_PROJECT"], config=p.config)
+    except ValueError as e:
+        raise Refused(str(e)) from None
+
+
+def record(p, r, old):
+    """One row per state change. The release is written first, as job.json is: a crash here loses the row only."""
+    row = {"at": r["updated"], "release": r["id"], "kind": r["kind"], "job": r["job"], "pr": r["pr"], "from": old,
+           "to": r["state"], "env": r["env"], "merge_sha": r["merge_sha"], "artifact": r["artifact"],
+           "reason": r["reason"], "policy_id": policy_id(p), "hsf": proc.hsf()}
+    with (p.folder / "releases.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps(row) + "\n")
+
+
+def advance(p, r, to, **fields):
+    """The only way a release changes state. Returns the release as written."""
+    old = r["state"]
+    if to not in TRANSITIONS.get(old, ()):
+        raise Refused(f"{r['id']} is {old}, which cannot become {to}")
+    r = save(p, {**r, **fields, "state": to})
+    record(p, r, old)
+    print(f"{r['id']}: {old} -> {to}" + (f" ({r['reason']})" if r["reason"] else ""))
+    return r
+
+
+def open_release(p, sha):
+    """The release of a commit on the base, new in watching-ci when it has none. The caller holds release.lock."""
+    if not SHA.fullmatch(sha):
+        raise Refused(f"{sha!r} is not a full commit sha")
+    for path in p.folder.glob(f"*-{sha[:12]}/release.json"):
+        r = load(path)
+        if r["merge_sha"] == sha and r["kind"] == "release":
+            return r
+    if call(["git", "merge-base", "--is-ancestor", sha, f"origin/{p.base}"], p.repo).returncode:
+        raise Refused(f"{sha} is not a commit on origin/{p.base}")
+    pr, job = origin_of(p, sha)
+    r = {"schema_version": 1, "id": new_id(p, sha), "kind": "release", "merge_sha": sha, "pr": pr, "job": job,
+         "base": p.base, "state": "watching-ci", "env": None, "dispatched_at": None, "artifact": None, "previous": {},
+         "deadline": None, "health": {}, "infra_since": None, "revert_pr": None, "reason": None,
+         "policy_id": policy_id(p), "hsf": proc.hsf(), "opened": now()}
+    (p.folder / r["id"]).mkdir(parents=True, exist_ok=True)
+    r = save(p, r)
+    record(p, r, None)
+    return r
+
+
+# ---- Commands ---------------------------------------------------------------
+
+
+def cmd_open(p, sha):
+    with locked(p):
+        r = open_release(p, sha)
+    print(f"{r['id']}: {r['state']}")
+
+
+def cmd_status(p):
+    with locked(p):
+        found = [r for r in releases(p) if r["state"] not in TERMINAL]
+    for r in found:
+        print("  ".join([r["id"], r["state"], f"#{r['pr']}" if r["pr"] else "no PR", r["job"] or "no job"]))
+    if not found:
+        print("no open release")
+
+
+def main(argv):
+    if argv[:1] in ([], ["-h"], ["--help"]):
+        print(__doc__.strip())
+        return
+    try:
+        if argv[0] == "open" and len(argv) == 2:
+            cmd_open(project(), argv[1])
+        elif argv == ["status"]:
+            cmd_status(project())
+        else:
+            raise Refused(f"bad arguments: {' '.join(argv)}\n\n{__doc__.strip()}")
+    except Refused as e:
+        print(f"release: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    proc.setup()  # here, not at the top: importing the module must not restart the importer on Windows
+    main(sys.argv[1:])
