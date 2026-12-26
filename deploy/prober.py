@@ -2,8 +2,8 @@
 
 Usage: python deploy/prober.py [<socket>]        default /run/prober/prober.sock
 
-It holds no credential and listens only on a Unix socket. Each connection carries one request, a JSON line with
-exactly these fields:
+It holds no credential and listens only on a Unix socket. Each connection carries one request, a JSON line of up to
+64 KiB with exactly these fields, each once:
 
   project    a plain folder name; $ALLOW_DIR/<project>.txt (default folder /allow/health) lists the hosts it may probe,
              in proxy.py's format, and is read on every request
@@ -14,6 +14,7 @@ exactly these fields:
 
 It makes one GET with TLS verified, and no cookie, credential or proxy; a redirect is not followed (a 3xx is its status)
 and at most 256 KiB of the body is read. The name is resolved once, here, and only a public address is connected to.
+The CA certificates are the system's, or those in $SSL_CERT_FILE.
 
 The reply is one JSON line with exactly these fields, and nothing else of what the target sent leaves the prober:
 
@@ -22,7 +23,7 @@ The reply is one JSON line with exactly these fields, and nothing else of what t
   ms         how long the probe took
   matched    whether the body holds `contains`; null with an error or when it was not asked for
   error      null, or one of
-               not-allowed      the request was refused: a field, the URL, or a host that is not listed
+               not-allowed      the request was refused: its line, a field, the URL, or a host that is not listed
                dns, refused-address, tls, connect, timeout      the target failed; connect is also a broken HTTP answer
                internal         the prober itself failed, which says nothing about the target
 """
@@ -51,8 +52,8 @@ CALLER_SECONDS = 10  # how long a caller may take to send its line or read its r
 FIELDS = {"project", "url", "status", "contains", "max_ms"}
 PROJECT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 URL = re.compile(r"https://((?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+)(?::([0-9]+))?(/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*)?")
-OWN_FAILURES = {errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.ENOBUFS}  # out of files or memory: not the target
-LOOKUPS = concurrent.futures.ThreadPoolExecutor(16)  # a name lookup has no time limit of its own
+OWN_FAILURES = {errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.ENOBUFS, socket.EAI_MEMORY}  # not the target's
+THREADS = 256  # no more lookups are started above this many threads
 
 
 class RefusedAddress(Exception):
@@ -68,6 +69,16 @@ class TimedSocket(ssl.SSLSocket):
         return super().recv_into(*args)
 
 
+class FinalResponse(http.client.HTTPResponse):
+    """Skips every interim answer; http.client itself skips only 100. After 101 the connection is no longer HTTP."""
+
+    def begin(self):
+        super().begin()
+        while 101 < self.status < 200:
+            self.headers = None  # else begin() has nothing to do
+            super().begin()
+
+
 def left(deadline):
     seconds = deadline - time.monotonic()
     if seconds <= 0:
@@ -80,14 +91,25 @@ def listed(project, host):
     try:
         lines = (ALLOW / f"{project}.txt").read_text(encoding="utf-8-sig").splitlines()
     except FileNotFoundError:
+        if not ALLOW.is_dir():  # the mount is gone, which says nothing about the host
+            raise
         return False
     rules = [line.split("#", 1)[0].strip().lower() for line in lines]
     return any(host == r or (r.startswith(".") and host.endswith(r)) for r in rules if r and proxy.rule_ok(r) is None)
 
 
+def once(pairs):
+    """A JSON object as a dict; a repeated field is refused, where json alone would keep the last one."""
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError("a field is given twice")
+    return dict(pairs)
+
+
 def check(line):
     """(host, path, status, marker, max_ms) of a request line. Raises ValueError for a request that is refused."""
-    req = json.loads(line)
+    if len(line) > LINE_CAP or not line.endswith(b"\n"):
+        raise ValueError(f"a request is one whole line of up to {LINE_CAP} bytes")
+    req = json.loads(line, object_pairs_hook=once)
     if not isinstance(req, dict) or set(req) != FIELDS:
         raise ValueError(f"a request has exactly the fields {', '.join(sorted(FIELDS))}")
     project, url, status, contains, max_ms = (req[f] for f in ("project", "url", "status", "contains", "max_ms"))
@@ -112,14 +134,46 @@ def public(address):
     return ipaddress.ip_address(address).is_global
 
 
+def trust():
+    """A probe's TLS settings, with the CA certificates read here: OpenSSL skips a CA file that it cannot read, and the
+    target's certificate would then take the blame."""
+    paths = ssl.get_default_verify_paths()
+    bundle = os.environ.get("SSL_CERT_FILE") or paths.cafile
+    if not bundle and paths.capath:  # Debian's bundle; OpenSSL would open the folder's files during the handshake
+        bundle = os.path.join(paths.capath, "ca-certificates.crt")
+    context = ssl.create_default_context(cafile=bundle)  # no bundle: Windows, whose certificates are not in files
+    if not context.cert_store_stats()["x509_ca"]:
+        raise FileNotFoundError("no CA certificates")
+    context.sslsocket_class = TimedSocket
+    return context
+
+
+def lookup(host, deadline):
+    """What getaddrinfo says. It has no time limit, so it gets a thread, which can outlive the probe. Lookups never wait
+    for each other: one host's dead name server must not use up the time of another host's probe."""
+    if threading.active_count() >= THREADS:
+        raise RuntimeError("too many threads")
+    found = concurrent.futures.Future()
+
+    def run():
+        try:
+            found.set_result(socket.getaddrinfo(host, PORT, type=socket.SOCK_STREAM))
+        except Exception as e:
+            found.set_exception(e)
+    threading.Thread(target=run, daemon=True).start()
+    return found.result(left(deadline))
+
+
 def fetch(host, path, context, deadline):
     """(status, the body up to BODY_CAP) of one GET, all of it before the deadline."""
-    found = LOOKUPS.submit(socket.getaddrinfo, host, PORT, type=socket.SOCK_STREAM).result(left(deadline))
+    found = lookup(host, deadline)
     failed = RefusedAddress()
     for address in [a[4][0] for a in found if public(a[4][0])]:
         try:
             raw = socket.create_connection((address, PORT), left(deadline))
         except OSError as e:
+            if e.errno in OWN_FAILURES:
+                raise
             failed = e
             continue
         with raw:
@@ -129,19 +183,23 @@ def fetch(host, path, context, deadline):
             tls.deadline = deadline
             conn = http.client.HTTPSConnection(host, PORT, context=context)
             conn.sock = tls  # already connected to the checked address: http.client must not look the name up again
+            conn.response_class = FinalResponse
             conn.request("GET", path, headers={"User-Agent": "hsf-health", "Connection": "close"})
-            with conn.getresponse() as resp:
-                body = resp.read(BODY_CAP)
-                if resp.length and len(body) < BODY_CAP:
-                    raise ConnectionError("the body ended early")
-                return resp.status, body
+            try:
+                with conn.getresponse() as resp:
+                    body = bytearray(BODY_CAP)  # not read(BODY_CAP): a chunk size of -1 makes that read to the end
+                    size = resp.readinto(body)
+                    if resp.length and size < BODY_CAP:
+                        raise ConnectionError("the body ended early")
+                    return resp.status, body[:size]
+            except ValueError as e:  # http.client lets it out for some malformed answers
+                raise ConnectionError("not an HTTP answer") from e
     raise failed
 
 
 def probe(host, path, want, marker, max_ms):
     """The reply for one probe."""
-    context = ssl.create_default_context()
-    context.sslsocket_class = TimedSocket
+    context = trust()
     status = matched = error = None
     start = time.monotonic()
     try:
@@ -153,12 +211,13 @@ def probe(host, path, want, marker, max_ms):
         error = "refused-address"
     except ssl.SSLError:
         error = "tls"
-    except (socket.gaierror, UnicodeError):  # UnicodeError: a label too long to look up
-        error = "dns"
-    except (OSError, http.client.HTTPException) as e:
+    except (OSError, http.client.HTTPException, UnicodeError) as e:
         if getattr(e, "errno", None) in OWN_FAILURES:
             raise
         error = "connect"
+        if isinstance(e, (socket.gaierror, UnicodeError)):  # UnicodeError: a label too long to look up
+            socket.socket().close()  # out of files, the resolver says "not found"; this then says what is wrong
+            error = "dns"
     ms = int((time.monotonic() - start) * 1000)
     print(f"PROBE {host} {error or status} {ms} ms", flush=True)
     return reply(status == want and ms <= max_ms and matched is not False, status, ms, matched, error)
@@ -185,19 +244,33 @@ def answer(line):
 def handle(conn):
     with conn:
         try:
+            deadline = time.monotonic() + CALLER_SECONDS
+            sent = b""
+            while b"\n" not in sent and len(sent) <= LINE_CAP:
+                conn.settimeout(left(deadline))
+                part = conn.recv(LINE_CAP)
+                if not part:
+                    break
+                sent += part
+            answered = answer(sent[:sent.find(b"\n") + 1])  # nothing of a line that was cut short
             conn.settimeout(CALLER_SECONDS)
-            line = conn.makefile("rb").readline(LINE_CAP)
-            conn.sendall(json.dumps(answer(line)).encode() + b"\n")
+            conn.sendall(json.dumps(answered).encode() + b"\n")
         except OSError:
-            pass  # the caller hung up or sent nothing
+            pass  # the caller hung up or took too long
 
 
 def serve(path):
     if not ALLOW.is_dir():  # the mount is missing: with no socket, control sees a prober that is down, not a refusal
         sys.exit(f"prober: no allow list folder at {ALLOW}")
-    Path(path).unlink(missing_ok=True)
+    if not hasattr(socket, "AF_UNIX"):
+        sys.exit("prober: this system's Python has no Unix sockets")
+    if Path(path).is_socket():  # left by a prober that was killed; any other file stays, and bind() refuses the path
+        Path(path).unlink()
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.bind(path)
+        try:
+            s.bind(path)
+        except OSError as e:
+            sys.exit(f"prober: cannot listen on {path}: {e}")
         os.chmod(path, 0o600)  # control runs as the same user; nobody else may connect
         s.listen()
         print(f"prober: listening on {path}, allow lists in {ALLOW}", flush=True)

@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,6 +53,21 @@ prober.ALLOW.mkdir()
 SEEN = []  # (path, headers) of every request the server got
 STOP = threading.Event()  # ends the slow handlers, which also end by themselves after SLOW seconds
 SLOW = 20
+FLOOD = 8 * 1024 * 1024  # what /endless-chunk sends: far more than the prober may keep
+MALFORMED = {  # path: an answer that is not HTTP, though http.client takes some of it
+    "/negative-chunk": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n-5\r\nready\r\n0\r\n\r\n",
+    "/chunk-not-hex": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nready\r\n0\r\n\r\n",
+    "/chunk-cut-short": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nff\r\nready",
+    "/chunk-no-end": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nready",
+    "/huge-chunk": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + b"f" * 5000 + b"\r\nready",
+    "/huge-length": b"HTTP/1.1 200 OK\r\nContent-Length: " + b"9" * 5000 + b"\r\n\r\nready",
+    "/bad-version": b"HTTP/9.9 200 OK\r\n\r\nready",
+    "/bad-status": b"HTTP/1.1 20x OK\r\n\r\nready",
+    "/long-header": b"HTTP/1.1 200 OK\r\nX-Note: " + b"x" * 70000 + b"\r\n\r\nready",
+    "/many-headers": b"HTTP/1.1 200 OK\r\n" + b"X-Note: x\r\n" * 1000 + b"\r\nready",
+    "/nothing": b"",
+    "/only-interim": b"HTTP/1.1 103 Early Hints\r\n\r\n",
+}
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -84,6 +100,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nrea\r\n2\r\ndy\r\n0\r\n\r\n")
         elif path == "/cut-short":
             self.reply(b"ready", length=500)
+        elif path in MALFORMED:
+            self.wfile.write(MALFORMED[path])
+        elif path == "/endless-chunk":
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n-1\r\n")
+            for _ in range(FLOOD // 65536):
+                self.wfile.write(b"x" * 65536)
+        elif path.startswith("/interim-"):
+            self.wfile.write(b"HTTP/1.1 %s Interim\r\nLink: </a.css>\r\n\r\n" % path.removeprefix("/interim-").encode() * 3)
+            self.reply(b"status: ready")
         elif path == "/garbage":
             self.wfile.write(f"{CANARY} is not HTTP\r\n\r\n".encode())
         elif path == "/silent":
@@ -233,7 +258,10 @@ def test_malformed_requests_are_refused():
     good = {"project": "project-alpha", "url": f"https://{HOST}/", "status": 200, "contains": None, "max_ms": 1000}
     lines = [b"", b"\n", b"null", b"[]", b"{", b"\xff\xfe", b"[" * 60000, json.dumps(good).encode()[:-1],
              json.dumps({**good, "headers": {}}).encode(), json.dumps({**good, "method": "POST"}).encode(),
-             *(json.dumps({k: v for k, v in good.items() if k != f}).encode() for f in good)]
+             *(json.dumps({k: v for k, v in good.items() if k != f}).encode() for f in good),
+             *(json.dumps(good).encode()[:-1] + b", " + json.dumps({f: good[f]}).encode()[1:] for f in good)]  # f twice
+    lines = [line.rstrip(b"\n") + b"\n" for line in lines]
+    lines += [b"", json.dumps(good).encode(), json.dumps(good).encode() + b" " * prober.LINE_CAP + b"\n"]
     with contextlib.redirect_stdout(io.StringIO()):
         for line in lines:
             assert prober.answer(line) == {"ok": False, "status": None, "ms": 0, "matched": None,
@@ -245,6 +273,15 @@ def test_malformed_requests_are_refused():
     for field, values in bad.items():
         for value in values:
             assert refused(**{field: value}), (field, value)
+
+
+def test_the_last_value_inside_each_limit_is_taken():
+    assert not refused(status=200) and not refused(status=399) and not refused(contains="x" * 64)
+    assert not refused(max_ms=100) and not refused(max_ms=30000)
+    line = json.dumps({"project": "project-alpha", "url": f"https://{HOST}/", "status": 200, "contains": None,
+                       "max_ms": 1000}).encode()
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert prober.answer(line + b" " * (prober.LINE_CAP - len(line) - 1) + b"\n")["error"] == "dns"
 
 
 def test_only_a_plain_https_url_is_taken():
@@ -282,6 +319,8 @@ def test_the_host_must_be_on_the_projects_own_list():
     assert refused(project="project-beta") and refused(project="project-gamma"), "no other project's list is used"
     (prober.ALLOW / "project-utf16.txt").write_text(HOST, encoding="utf-16")  # what PowerShell's `>` writes
     assert refused(project="project-utf16")
+    (prober.ALLOW / "project-bom.txt").write_text(f"{HOST.upper()} # staging\n", encoding="utf-8-sig")
+    assert not refused(project="project-bom"), "a byte order mark and capitals are read as proxy.py reads them"
     (prober.ALLOW / "project-new.txt").write_text("other.example\n", encoding="utf-8")
     assert refused(project="project-new")
     (prober.ALLOW / "project-new.txt").write_text(HOST, encoding="utf-8")
@@ -304,7 +343,23 @@ def test_private_addresses_are_refused_and_never_dialled():
         NAMES[HOST] = ["10.0.0.5", "8.8.8.8", "::1"]
         assert ask()[0]["error"] == "connect"
         assert dialled == [("8.8.8.8", 443)], "only the public address, by number, on 443"
+        dialled.clear()
+        NAMES[HOST] = ["8.8.8.8", "10.0.0.5", "9.9.9.9"]
+        assert ask()[0]["error"] == "connect"
+        assert dialled == [("8.8.8.8", 443), ("9.9.9.9", 443)], "each public address is tried"
         NAMES.clear()
+
+
+def test_the_next_address_answers_when_the_first_refuses():
+    dial = socket.create_connection
+
+    def first_refuses(address, *args):
+        if address[0] == "192.0.2.1":
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "refused")
+        return dial(address, *args)
+    with local(), patched(socket, create_connection=first_refuses):
+        NAMES[HOST] = ["192.0.2.1", "127.0.0.1"]
+        assert ask(contains="ready")[0]["ok"]
 
 
 def test_nothing_the_target_sent_is_returned_or_logged():
@@ -323,6 +378,35 @@ def test_the_body_is_read_up_to_the_cap():
         assert ask("/marker-in-cap", contains="ready")[0]["ok"]
         reply, _ = ask("/marker-past-cap", contains="ready")
         assert not reply["ok"] and reply["matched"] is False, reply
+
+
+def test_the_cap_holds_for_a_chunk_size_the_target_made_up():
+    with local():
+        ask()  # what one probe loads for the first time is not counted
+        tracemalloc.start()
+        try:
+            reply, _ = ask("/endless-chunk", contains="ready")
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+    assert not reply["ok"], reply
+    assert peak < FLOOD / 4, f"the prober held {peak} bytes for a body capped at {prober.BODY_CAP}"
+
+
+def test_a_malformed_answer_is_the_targets_failure():
+    with local():
+        for path in MALFORMED:
+            reply, log = ask(path, contains="ready")
+            taken = path == "/huge-length" and reply["status"] == 200  # some versions of http.client ignore such a length
+            assert (reply["error"] == "connect" or taken) and "FAIL" not in log, (path, reply, log)
+
+
+def test_an_interim_answer_is_not_the_answer():
+    with local():
+        for code in (100, 102, 103, 199):
+            reply, _ = ask(f"/interim-{code}", contains="ready")
+            assert reply["ok"] and reply["status"] == 200, (code, reply)
+        assert ask("/interim-101")[0]["status"] == 101, "after a switch of protocol there is no other HTTP answer"
 
 
 def test_tls_is_verified():
@@ -366,6 +450,33 @@ def test_max_ms_limits_the_whole_probe():
             assert time.monotonic() - start < 8, "a slow name lookup held the prober past max_ms"
 
 
+def test_hung_lookups_of_one_project_do_not_fail_another():
+    freed = threading.Event()
+
+    def lookup_beta_hangs(host, *args, **kwargs):
+        if host == "staging.project-beta.example":
+            freed.wait(SLOW)
+        return lookup(host, *args, **kwargs)
+
+    def beta():
+        return ask(project="project-beta", url="https://staging.project-beta.example/", max_ms=100)[0]["error"]
+    before = threading.active_count()
+    with local(), patched(socket, getaddrinfo=lookup_beta_hangs):
+        try:
+            assert [beta() for _ in range(20)] == ["timeout"] * 20
+            assert ask(contains="ready", max_ms=5000)[0]["ok"], "a healthy host fails for another host's name server"
+            with patched(prober, THREADS=threading.active_count()):
+                reply, log = ask(max_ms=5000)
+                assert reply["error"] == "internal" and "FAIL" in log, f"no thread left is the prober's failure: {reply}"
+                assert reply["ms"] < 1000, "and is said at once"
+        finally:
+            freed.set()
+        end = time.monotonic() + 8
+        while threading.active_count() > before + 5 and time.monotonic() < end:
+            time.sleep(0.05)
+        assert threading.active_count() <= before + 5, "a lookup's thread ends with the lookup"
+
+
 def test_the_handshake_gets_only_the_time_the_connection_left():
     dial = socket.create_connection
 
@@ -384,13 +495,58 @@ def test_its_own_failures_are_internal():
         def fetch(*args):
             raise error
         return fetch
-    for error in (RuntimeError(CANARY), MemoryError(), OSError(errno.EMFILE, "Too many open files")):
+    own = [OSError(code, "out of files or memory") for code in (errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.ENOBUFS)]
+    for error in (RuntimeError(CANARY), MemoryError(), socket.gaierror(socket.EAI_MEMORY, "no memory"), *own):
         with patched(prober, fetch=broken(error)):
             reply, log = ask()
         assert reply["error"] == "internal" and not reply["ok"], (error, reply)
         assert CANARY not in log and type(error).__name__ in log, log
     with patched(prober, listed=broken(PermissionError(errno.EACCES, "denied"))):
         assert ask()[0]["error"] == "internal", "an allow list it cannot read says nothing about the target"
+    with patched(prober, ALLOW=TMP / "unmounted"):
+        reply, log = ask()
+        assert reply["error"] == "internal" and "FAIL" in log, f"the lists are gone, not the host's line: {reply}"
+
+
+def test_no_ca_certificates_is_internal_and_not_the_targets_tls():
+    empty = TMP / "empty.pem"
+    empty.write_text("", encoding="ascii")
+    with local():
+        for bundle in (TMP / "missing.pem", empty, TMP):
+            os.environ["SSL_CERT_FILE"] = str(bundle)
+            assert ask()[0]["error"] == "internal", bundle
+        os.environ["SSL_CERT_FILE"] = str(TLS / "ca.pem")
+        assert ask()[0]["ok"]
+
+
+def test_the_ca_bundle_of_a_system_that_names_only_a_folder():
+    folder = TMP / "certs"  # Debian: OpenSSL's own settings may name no file, and it would open the folder's files later
+    folder.mkdir()
+    found = ssl.get_default_verify_paths()._replace(cafile=None, capath=str(folder))
+    with local(trusted=False), patched(ssl, get_default_verify_paths=lambda: found):
+        assert ask()[0]["error"] == "internal", "no bundle there"
+        (folder / "ca-certificates.crt").write_bytes((TLS / "ca.pem").read_bytes())
+        assert ask()[0]["ok"]
+
+
+def test_running_out_of_files_is_not_the_targets_failure():
+    """In the middle of a probe: with no descriptor left the resolver says that the name is unknown."""
+    real = socket.socket
+
+    def none_left(*args, **kwargs):
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    def lookup_out_of_files(host, *args, **kwargs):
+        socket.socket = none_left
+        raise socket.gaierror(socket.EAI_NONAME, "not found")
+    with patched(socket, socket=real, getaddrinfo=lookup_out_of_files):
+        assert ask()[0]["error"] == "internal"
+
+    def first_out_of_files(address, *args):
+        raise OSError(*((errno.EMFILE, "files") if address[0] == "192.0.2.1" else (errno.ECONNREFUSED, "refused")))
+    with local(), patched(socket, create_connection=first_out_of_files):
+        NAMES[HOST] = ["192.0.2.1", "192.0.2.2"]
+        assert ask()[0]["error"] == "internal", "an address it could not try is not one that refused"
 
 
 def talk(sent):
@@ -415,8 +571,10 @@ def test_one_line_in_one_line_out():
         got = talk(line + line)
     assert got.endswith(b"\n") and got.count(b"\n") == 1 and json.loads(got)["ok"], got
     assert CANARY.encode() not in got
-    for sent in (b"not json\n", b"", b'{"project": "' + b"x" * 60000 + b'"}\n'):
-        assert json.loads(talk(sent))["error"] == "not-allowed", sent[:40]
+    padded = line[:-2].ljust(prober.LINE_CAP - 1) + b"}"  # a whole request, up to the cap
+    for sent in (b"not json\n", b"", b'{"project": "' + b"x" * 60000 + b'"}\n', line[:-1], padded + b', "method": "POST"}\n'):
+        with local():
+            assert json.loads(talk(sent))["error"] == "not-allowed", (sent[:40], sent[-40:])
 
 
 def test_a_caller_that_hangs_up_or_says_nothing_does_not_hold_a_thread():
@@ -432,6 +590,16 @@ def test_a_caller_that_hangs_up_or_says_nothing_does_not_hold_a_thread():
         assert not t.is_alive(), "a silent caller held the thread"
         ours.settimeout(5)
         assert ours.recv(100) == b"", "no request, no reply"
+    ours, theirs = socket.socketpair()
+    with ours, patched(prober, CALLER_SECONDS=0.5):
+        t = threading.Thread(target=prober.handle, args=(theirs,), daemon=True)
+        t.start()
+        end = time.monotonic() + 8
+        with contextlib.suppress(OSError):  # the prober hung up
+            while t.is_alive() and time.monotonic() < end:
+                ours.sendall(b" ")
+                time.sleep(0.1)
+        assert time.monotonic() < end, "a caller that drips bytes held the thread"
 
 
 def test_no_allow_folder_no_socket():
@@ -441,11 +609,21 @@ def test_no_allow_folder_no_socket():
     assert not (TMP / "none.sock").exists()
 
 
+def test_a_file_at_the_socket_path_is_kept():
+    path = TMP / "notes.txt"
+    path.write_text("not a socket", encoding="utf-8")
+    r = subprocess.run([sys.executable, str(ROOT / "deploy" / "prober.py"), str(path)], capture_output=True, text=True,
+                       timeout=60, env={**os.environ, "ALLOW_DIR": str(prober.ALLOW)})
+    assert r.returncode == 1 and r.stderr.startswith("prober: ") and r.stderr.count("\n") == 1, r
+    assert path.read_text(encoding="utf-8") == "not a socket"
+
+
 def test_the_service_answers_on_its_unix_socket():
     if not hasattr(socket, "AF_UNIX"):
         return "skip (no AF_UNIX)"
     path = TMP / "p.sock"
-    path.write_text("a stale socket from a killed prober", encoding="utf-8")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stale:  # left by a prober that was killed
+        stale.bind(str(path))
     p = subprocess.Popen([sys.executable, str(ROOT / "deploy" / "prober.py"), str(path)], stdout=subprocess.PIPE, text=True,
                          env={**os.environ, "ALLOW_DIR": str(prober.ALLOW)})
     try:
