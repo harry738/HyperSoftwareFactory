@@ -37,6 +37,7 @@ import re
 import shlex
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
+from fnmatch import fnmatchcase
 
 SEVERITIES = ("info", "warning", "error", "critical")
 KEYS = ("version", "service", "symptom", "error_signature", "first_seen", "last_seen", "count", "release", "frames",
@@ -179,11 +180,15 @@ def rollback_matches(source, environment, severity, rules):
 
 
 def path_match(pattern, path):
-    def segment(s):
-        return "".join({"*": "[^/]*", "?": "[^/]"}.get(c) or re.escape(c) for c in s) + "/"
-    # every segment, the last too, ends with its own "/", so `**` can stand for none of them
-    regex = "".join("(?:[^/]+/)*" if s == "**" else segment(s) for s in pattern.split("/"))
-    return re.fullmatch(regex, path + "/") is not None
+    parts, reached = path.split("/"), {0}  # reached: how many of the path's segments the pattern so far can cover
+    for segment in pattern.split("/"):
+        if segment == "**":
+            reached = set(range(min(reached), len(parts) + 1))
+        else:  # inside one segment fnmatch's `*` has no `/` to cross; its `[` is made a plain character
+            reached = {n + 1 for n in reached if n < len(parts) and fnmatchcase(parts[n], segment.replace("[", "[[]"))}
+        if not reached:
+            return False
+    return len(parts) in reached
 
 
 def issue_body(incident, nonce):

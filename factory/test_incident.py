@@ -169,6 +169,9 @@ def test_path_match_keeps_a_star_inside_its_segment():
         ("A.py", "a.py", False),
     ]:
         assert incident.path_match(pattern, path) is want, (pattern, path)
+    # a path a model chose cannot hang the check: with one regex for the whole pattern this never came back
+    assert not incident.path_match("**/a/" * 12 + "b", "a/" * 99 + "a")
+    assert not incident.path_match("*a" * 30 + "b", "a" * 200)
 
 
 def test_the_issue_body_quotes_the_summary_and_the_engine_writes_the_criteria():
@@ -283,6 +286,9 @@ def test_a_failure_from_the_reported_code_is_fail_as_expected():
 
 def test_a_failure_for_another_reason_is_no_signature_match():
     app = lambda path: ("/work/" + path, 2, "x")  # noqa: E731
+    no_frames = {**SUMMARY, "error_signature": "KeyError", "frames": []}  # so each case below fails for its own reason
+    assert verdict(failed(IN_TEST, app("src/lib/db.py")), summary=no_frames)["signature_match"]
+    assert not verdict(failed(IN_TEST, app("src/lib/db.py")))["signature_match"], "tracked, but not a file the alert names"
     for why, data in [
         ("the test raises it itself", failed(("/work/tests/test_pay.py", 5, 'raise KeyError("x")'))),
         ("another error", failed(IN_TEST, IN_APP, raised="ValueError: x")),
@@ -295,16 +301,15 @@ def test_a_failure_for_another_reason_is_no_signature_match():
         ("a tracked test helper", failed(IN_TEST, app("tests/helpers.py"))),
         ("test configuration", failed(IN_TEST, app("src/conftest.py"))),
         ("a file that is not tracked", failed(IN_TEST, IN_APP, app("src/new.py"))),
-        ("a tracked file the alert does not name", failed(IN_TEST, app("src/lib/db.py"))),
-        ("a library path that ends the same", failed(IN_TEST, ("/usr/lib/src/app.py", 2, "x"))),
+        ("a library path that ends the same", failed(IN_TEST, ("/opt/src/app.py", 2, "x"))),
         ("no traceback", report(case("test_pay", ("failure", "KeyError: 'x'")))),
         # pytest's default style prints no `File` line: the runner needs --tb=native for this frame_pattern
         ("pytest's default style", report(case("test_pay", ("failure", "    def pay(d):\n>       return d['x']\n"
                                                             "E       KeyError: 'x'\n\nsrc/app.py:2: KeyError")))),
     ]:
-        got = verdict(data, summary={**SUMMARY, "error_signature": "KeyError"})
+        got = verdict(data, summary=no_frames)
         assert (got["verdict"], got["signature_match"], got["frame"]) == ("ERROR", False, None), (why, got)
-        relaxed = verdict(data, summary={**SUMMARY, "error_signature": "KeyError"}, require_signature_match=False)
+        relaxed = verdict(data, summary=no_frames, require_signature_match=False)
         assert (relaxed["verdict"], relaxed["signature_match"]) == ("FAIL-AS-EXPECTED", False), (why, relaxed)
     assert not verdict(failed(IN_TEST, IN_APP), summary={**SUMMARY, "error_signature": "500: 12"})["signature_match"]
 
