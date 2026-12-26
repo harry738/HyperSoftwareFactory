@@ -465,7 +465,7 @@ def test_hung_lookups_of_one_project_do_not_fail_another():
         try:
             assert [beta() for _ in range(20)] == ["timeout"] * 20
             assert ask(contains="ready", max_ms=5000)[0]["ok"], "a healthy host fails for another host's name server"
-            with patched(prober, THREADS=threading.active_count()):
+            with patched(prober, THREADS=1):
                 reply, log = ask(max_ms=5000)
                 assert reply["error"] == "internal" and "FAIL" in log, f"no thread left is the prober's failure: {reply}"
                 assert reply["ms"] < 1000, "and is said at once"
@@ -527,6 +527,10 @@ def test_the_ca_bundle_of_a_system_that_names_only_a_folder():
         assert ask()[0]["error"] == "internal", "no bundle there"
         (folder / "ca-certificates.crt").write_bytes((TLS / "ca.pem").read_bytes())
         assert ask()[0]["ok"]
+    nothing = found._replace(capath=None)
+    with local(trusted=False), patched(ssl, get_default_verify_paths=lambda: nothing), \
+            patched(ssl.SSLContext, load_default_certs=lambda *args: None):
+        assert ask()[0]["error"] == "internal", "a system with no certificates at all"
 
 
 def test_running_out_of_files_is_not_the_targets_failure():
@@ -591,11 +595,17 @@ def test_a_caller_that_hangs_up_or_says_nothing_does_not_hold_a_thread():
         ours.settimeout(5)
         assert ours.recv(100) == b"", "no request, no reply"
     ours, theirs = socket.socketpair()
+    with ours, contextlib.redirect_stdout(io.StringIO()):
+        threading.Thread(target=prober.handle, args=(theirs,), daemon=True).start()
+        ours.settimeout(30)
+        ours.sendall(b" " * (prober.LINE_CAP + 1))  # and no end of the line
+        assert json.loads(ours.recv(1000))["error"] == "not-allowed", "a line past the cap is not read on"
+    ours, theirs = socket.socketpair()
     with ours, patched(prober, CALLER_SECONDS=0.5):
         t = threading.Thread(target=prober.handle, args=(theirs,), daemon=True)
         t.start()
         end = time.monotonic() + 8
-        with contextlib.suppress(OSError):  # the prober hung up
+        with contextlib.suppress(OSError):  # until the prober hangs up
             while t.is_alive() and time.monotonic() < end:
                 ours.sendall(b" ")
                 time.sleep(0.1)
