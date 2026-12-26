@@ -208,7 +208,7 @@ def test_only_a_full_sha_on_the_base_opens():
             res = cli("open", bad)
             assert res.returncode == 1 and res.stderr.startswith("release: "), (bad, res.stdout, res.stderr)
         assert not list(f.folder.glob("*/release.json")) and not rows(f)
-        for bad in (["open"], ["open", f.first, "x"], ["advance", "x", "healthy"], ["step"]):
+        for bad in (["open"], ["open", f.first, "x"], ["advance", "x", "healthy"], ["start"], ["step"]):
             assert cli(*bad).returncode == 1, bad
 
 
@@ -268,6 +268,17 @@ def test_a_write_that_dies_half_way_leaves_the_last_good_record():
         assert path.read_bytes() == before and len(rows(f)) == 1
         assert [x["state"] for x in release.releases(p)] == ["watching-ci"] and cli("status").returncode == 0
         assert release.advance(p, release.releases(p)[0], "watched")["state"] == "watched"
+
+
+def test_a_change_that_cannot_be_logged_does_not_happen():
+    release = load()
+    with factory() as f:
+        p = release.project()
+        r = release.open_release(p, f.first)
+        before = record(f, f.first).read_bytes()
+        (f.home / "config.json").write_text("{")  # the row could not say which policy the change was made under
+        assert "config.json" in refused(release.advance, p, r, "watched")
+        assert record(f, f.first).read_bytes() == before and len(rows(f)) == 1
 
 
 def test_an_open_that_died_before_its_record_is_opened_again():

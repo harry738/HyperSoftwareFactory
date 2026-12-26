@@ -3,15 +3,19 @@
 
 Usage:
   release open <sha>   start watching a commit on origin/<base>; a commit that has a release keeps it
-  release status       the releases that are still open
+  release status       the releases that are still open, any hold, and how far the watch has come
 
 <sha> is the full 40-character sha. Needs FACTORY_HOME and FACTORY_PROJECT, as `factory` sets them. The design is
-reference/design/rm016-release.md. Nothing in the engine calls this yet.
+reference/design/rm016-release.md. Nothing in the engine calls this yet: start() and step() (the post-merge watch) and
+open_revert() (the revert PR of a red release) are functions only, tested by factory/test_release_step.py and
+factory/test_release_revert.py.
 
 Files in releases/ (each JSON file is replaced whole, so a crash leaves the last good one):
   <id>/release.json    one release: its commit, PR, job and state. <id> is <UTC time>-<sha[:12]>, and ids sort in the
                        order the commits were opened
   releases.jsonl       one row per state change, never rewritten
+  cursor.json          the newest commit on the base that has a release
+  hold.json            why everything waits; with operator_only, step() refuses until a person clears it
   release.lock         held by each command, so one release moves at a time
 """
 
@@ -43,6 +47,7 @@ SHA = re.compile(r"[0-9a-f]{40}")
 ID = re.compile(r"\d{14}-[0-9a-f]{12}")
 TIMEOUT = 60  # seconds for one git or gh call; no answer by then is a failed call, never a result
 MAX_COMMITS = 50  # a pull request with more is reverted by hand
+UNREAD = "(checks not read)"  # the entry commit_checks adds for the pages of a commit's checks it could not read
 MARKER = "<!-- factory -->"  # on everything the factory posts, as in factory/bin/job
 
 Project = namedtuple("Project", "folder repo jobs base config gh")
@@ -215,11 +220,11 @@ def policy_id(p):
         raise Refused(str(e)) from None
 
 
-def record(p, r, old):
+def record(p, r, old, policy):
     """One row per state change. The release is written first, as job.json is: a crash here loses the row only."""
     row = {"at": r["updated"], "release": r["id"], "kind": r["kind"], "job": r["job"], "pr": r["pr"], "from": old,
            "to": r["state"], "env": r["env"], "merge_sha": r["merge_sha"], "artifact": r["artifact"],
-           "reason": r["reason"], "policy_id": policy_id(p), "hsf": proc.hsf()}
+           "reason": r["reason"], "policy_id": policy, "hsf": proc.hsf()}
     with (p.folder / "releases.jsonl").open("a", encoding="utf-8") as f:
         f.write(json.dumps(row) + "\n")
 
@@ -229,8 +234,9 @@ def advance(p, r, to, **fields):
     old = r["state"]
     if to not in TRANSITIONS.get(old, ()):
         raise Refused(f"{r['id']} is {old}, which cannot become {to}")
+    policy = policy_id(p)  # before the change: a config it can't read refuses it, and no change goes without its row
     r = save(p, {**r, **fields, "state": to})
-    record(p, r, old)
+    record(p, r, old, policy)
     print(f"{r['id']}: {old} -> {to}" + (f" ({r['reason']})" if r["reason"] else ""))
     return r
 
@@ -252,8 +258,123 @@ def open_release(p, sha):
          "policy_id": policy_id(p), "hsf": proc.hsf(), "opened": now()}
     (p.folder / r["id"]).mkdir(parents=True, exist_ok=True)
     r = save(p, r)
-    record(p, r, None)
+    record(p, r, None, r["policy_id"])
     return r
+
+
+# ---- The post-merge watch ---------------------------------------------------
+
+
+def stop(p, why, reason):
+    """Hold everything until a person clears it, and refuse: this step and each later one end here."""
+    try:
+        write(p.folder / "hold.json", {"release": None, "why": why, "reason": reason, "at": now(), "revert_pr": None,
+                                       "operator_only": True})
+    except OSError as e:
+        reason += f" (and the hold could not be written: {e})"
+    raise Refused(reason)
+
+
+def start(p):
+    """Turn the watch on: what is on the base now counts as watched, and each commit after it gets a release."""
+    with locked(p):
+        if read(p.folder / "cursor.json") is not None:
+            raise Refused("the watch is already started")
+        write(p.folder / "cursor.json", {"sha": git(p, "rev-parse", "--verify", f"origin/{p.base}^{{commit}}"), "at": now()})
+
+
+def watch_rule(watch):
+    """(the checks that must pass, the minutes they have) of a project's `watch` block. Its full check belongs with the
+    other blocks in proc.py; this refuses what would call a commit green that nothing tested."""
+    names, minutes = (watch.get("required_checks"), watch.get("ci_minutes")) if isinstance(watch, dict) else (None, None)
+    if not (isinstance(names, list) and names and all(isinstance(n, str) and n for n in names)):
+        raise Refused("watch.required_checks: name at least one check of the base branch")
+    if type(minutes) is not int or minutes < 1:
+        raise Refused("watch.ci_minutes: give it as a whole number of minutes")
+    return names, minutes
+
+
+def judge(checks, required):
+    """("green", ""), ("red", which), ("waiting", which) or ("unread", "") for a commit's checks, as (name, status,
+    outcome). Every check with a required name has to pass. A list GitHub did not give, or gave only a part of, is
+    unread unless that part is red already."""
+    mine = [c for c in checks or [] if c[0] in required]
+    # Design 4.6: any outcome but success is red, cancelled too. Its open question 3 asks whether to wait for a rerun.
+    red = {f"{name} {outcome}" for name, status, outcome in mine if status == "completed" and outcome != "success"}
+    if red:
+        return "red", ", ".join(sorted(red))
+    if checks is None or any(name == UNREAD for name, _, _ in checks):
+        return "unread", ""
+    passed = {name for name, _, _ in mine} - {name for name, status, _ in mine if status != "completed"}
+    waiting = [n for n in required if n not in passed]
+    return ("waiting", ", ".join(waiting)) if waiting else ("green", "")
+
+
+def reconcile(p):
+    """Open a release for each commit that landed on the base since the last step, oldest first, whoever merged it.
+    The cursor moves only once a commit's release is on disk, so a run that dies in between loses none."""
+    path = p.folder / "cursor.json"
+    cursor = read(path)
+    if cursor is None:
+        raise Refused("there is a watch block and the watch was never started: start it once")
+    since = cursor.get("sha")
+    if not (isinstance(since, str) and SHA.fullmatch(since)):
+        raise Refused(f"cannot read {path}: it names no commit")
+    res = call(["git", "merge-base", "--is-ancestor", since, f"origin/{p.base}"], p.repo)
+    if res.returncode == 1:
+        stop(p, "open-failed", f"{p.base} was rewritten: {since}, the last commit watched, is no longer on it")
+    if res.returncode:
+        raise Refused(f"cannot compare {since} with origin/{p.base}: {res.stderr.strip()}")
+    for sha in git(p, "rev-list", "--first-parent", "--reverse", f"{since}..origin/{p.base}").split():
+        try:
+            r = open_release(p, sha)
+        except (Refused, OSError) as e:
+            stop(p, "open-failed", f"no release could be opened for {sha}: {e}")
+        print(f"{r['id']}: {r['state']}")
+        write(path, {"sha": sha, "at": now()})
+
+
+def watch_ci(p, r, required, minutes, commit_checks, at):
+    """Move a release out of watching-ci when its checks, or its time, decide it."""
+    if r["pr"] is None:  # a direct push, or GitHub could not say when it was opened
+        pr, job = origin_of(p, r["merge_sha"])
+        if pr:
+            r = save(p, {**r, "pr": pr, "job": job})
+    try:
+        checks = commit_checks(r["merge_sha"])
+    except subprocess.TimeoutExpired:
+        checks = None
+    verdict, which = judge(checks, required)
+    if verdict == "unread":  # not an answer, so not a red one either, however late it is
+        print(f"{r['id']}: the checks of {r['merge_sha'][:12]} can't be read; still watching")
+    elif verdict == "green":
+        advance(p, r, "watched")
+    elif verdict == "red":
+        advance(p, r, "ci-red", reason=f"ci: {which}")
+    elif at >= datetime.fromisoformat(r["opened"].replace("Z", "+00:00")) + timedelta(minutes=minutes):
+        advance(p, r, "ci-red", reason=f"ci-timeout: {which}")
+
+
+def step(p, watch, commit_checks, at=None):
+    """One pass of the watch, for `run` to make before any job: stop on an operator's hold, open a release for each new
+    commit on the base, and move each open one at most once, oldest first. `watch` is the project's watch block or
+    None, commit_checks(sha) is factory/bin/job's: (name, status, outcome) for each check, or None when GitHub can't
+    say. Refused means no job may run. What a red release does next (its hold and revert PR) is not built yet."""
+    # ponytail: nothing ends superseded; that is for deploys, and the design's open question 10 asks about it
+    with locked(p):
+        hold = read(p.folder / "hold.json")
+        if hold and hold.get("operator_only", False) is not False:
+            raise Refused(f"held for a person ({hold.get('why')}): {hold.get('reason')}")
+        required, minutes = watch_rule(watch) if watch is not None else (None, None)
+        if required:
+            reconcile(p)
+        for r in releases(p):
+            if r["state"] != "watching-ci":
+                continue
+            if required:
+                watch_ci(p, r, required, minutes, commit_checks, at or datetime.now(timezone.utc))
+            else:
+                print(f"{r['id']}: watching-ci, and the project has no watch block to judge it by")
 
 
 # ---- Revert pull requests ---------------------------------------------------
@@ -284,7 +405,8 @@ def revert_args(p, r):
         if r["pr"]:
             raise Refused(f"GitHub no longer lists #{r['pr']} for {sha}")
         return [sha], None
-    number, n = pull["number"], api(p, f"pulls/{pull['number']}").get("commits")
+    number, found = pull["number"], api(p, f"pulls/{pull['number']}")
+    n = found.get("commits") if isinstance(found, dict) else None
     if type(n) is not int or not 1 <= n <= MAX_COMMITS:
         raise Refused(f"#{number} has {n} commits; the engine reverts 1 to {MAX_COMMITS}")
     if n == 1:
@@ -370,6 +492,10 @@ def cmd_open(p, sha):
 def cmd_status(p):
     with locked(p):
         found = [r for r in releases(p) if r["state"] not in TERMINAL]
+        hold, cursor = read(p.folder / "hold.json"), read(p.folder / "cursor.json")
+    if hold:
+        print(f"held ({hold.get('why')}): {hold.get('reason')}")
+    print(f"watched up to {cursor.get('sha')}" if cursor else "the post-merge watch was never started")
     for r in found:
         print("  ".join([r["id"], r["state"], f"#{r['pr']}" if r["pr"] else "no PR", r["job"] or "no job"]))
     if not found:
