@@ -180,6 +180,18 @@ def test_append_only_goes_on_from_the_anchored_row():
     assert remote.audit_verify(path, KEY, state["audit_head"]) is None
 
 
+def test_append_and_verify_take_the_same_anchors():
+    """An anchor verify would not take is not one to go on from: the row after it would break the chain."""
+    path, state = log(1)
+    before, good = path.read_bytes(), state["audit_head"]
+    for bad in ({}, [1], "x", 5, {"count": 1}, {"hash": good["hash"]}, {**good, "count": "1"}, {**good, "count": True},
+                {**good, "count": 5}, {**good, "count": 0}, {**good, "hash": None}):
+        state = {"audit_head": bad}
+        assert remote.audit_verify(path, KEY, bad), bad
+        assert refused(remote.audit_append, path, KEY, state, ROW, NOW).reason == "audit", bad
+        assert path.read_bytes() == before and state == {"audit_head": bad}, bad
+
+
 def test_only_known_fields_and_never_a_code():
     path, state = log(0)
     before = path.read_bytes()

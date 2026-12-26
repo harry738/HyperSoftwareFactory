@@ -647,14 +647,22 @@ def _line_of(row):
     return json.dumps(row).encode("ascii") + b"\n"
 
 
+def _is_anchor(head):
+    return isinstance(head, dict) and type(head.get("count")) is int and isinstance(head.get("hash"), str)
+
+
 def _is_last(path, head):
-    """Whether the log's last row is the one `head` anchors."""
+    """Whether `head` is an anchor and the log's last row the one it is of."""
+    if not _is_anchor(head):
+        return False
     try:
         with path.open("rb") as f:
             # Longer than any row: audit_append takes only text, which it cuts, and numbers, 4300 digits at most in Python.
             f.seek(max(0, f.seek(0, 2) - 65536))
             tail = f.read()
-        return tail.endswith(b"\n") and evidence.entry_hash(json.loads(tail[:-1].rsplit(b"\n", 1)[-1])) == head["hash"]
+        row = json.loads(tail[:-1].rsplit(b"\n", 1)[-1])
+        return (tail.endswith(b"\n") and isinstance(row, dict)
+                and (row.get("n"), evidence.entry_hash(row)) == (head["count"], head["hash"]))
     except (OSError, ValueError, RecursionError):
         return False
 
@@ -726,7 +734,7 @@ def audit_verify(path, key, state_head, heartbeat_head=None):
         return NO_AUDIT_KEY
     anchors = [("state.json", state_head)] + ([("heartbeat.json", heartbeat_head)] if heartbeat_head is not None else [])
     for where, head in anchors:
-        if not (isinstance(head, dict) and type(head.get("count")) is int and isinstance(head.get("hash"), str)):
+        if not _is_anchor(head):
             return f"{where} has no valid audit_head, so rows cut off the log's end would not show"
     last, prev, anchored = -1, evidence.START, {}
     try:
