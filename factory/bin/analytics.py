@@ -19,6 +19,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 
 import kaizen
+import ledger
 
 DAYS = (7, 30, 90)
 PAGES = 10  # ponytail: at most 1000 rows per GitHub list; `truncated` says when a repo outgrows that
@@ -195,7 +196,7 @@ def local(jobs, days=30, now=None):
         for r in kaizen._jsonl(f):
             if r.get("type") == "property":
                 latest[r.get("id")] = "unproven"
-            elif r.get("type") == "result" and r.get("mode") == "head":
+            elif r.get("type") == "result" and r.get("mode") in ledger.LATEST:  # an invalid fail is a latest result too
                 latest[r.get("id")] = "passing" if r.get("result") == "pass" else "failing"
         properties.update(latest.values())
     with_context = sum(1 for _, r in runs if r.get("context_sha256"))

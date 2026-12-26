@@ -136,7 +136,7 @@ let current = null
 let view = 'jobs-summary'
 let jobs = null // the factory's numbers; null while they load
 let prs = null // GitHub's
-let gen = 0
+let gen = 0, jobsGen = 0
 let days = '30'
 let author = ''
 let query = ''
@@ -517,14 +517,15 @@ async function read(leaf, extra = '') {
     return await res.json()
   } catch (err) { return { error: `${leaf} could not be read: ${err.message}` } }
 }
-// GitHub is slower than the job files: show those first. A newer load drops this one's answers.
+// GitHub is slower than the job files: show those first. A newer load of the same source drops this one's answer;
+// an author change asks GitHub only, so it must not drop a job-file answer that is still on its way.
 async function load(only) {
-  const mine = ++gen
+  const mine = ++gen, mineJobs = only === 'github' ? jobsGen : ++jobsGen
   const github = read('analytics-github.json', author ? `&author=${encodeURIComponent(author)}` : '').then((r) => { if (mine === gen) { prs = r; render() } })
   prs = only === 'github' ? prs && { ...prs, error: undefined } : null
   if (only !== 'github') jobs = null
   if (only !== 'github' || !prs) render()
-  if (only !== 'github') await read('analytics.json').then((r) => { if (mine === gen) { jobs = r; render() } })
+  if (only !== 'github') await read('analytics.json').then((r) => { if (mineJobs === jobsGen) { jobs = r; render() } })
   await github
 }
 

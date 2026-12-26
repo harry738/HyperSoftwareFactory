@@ -97,6 +97,15 @@ def comment(cid, body, login="coderabbitai[bot]", kind="Bot", **more):
             "pull_request_url": "https://api.github.com/repos/o/r/pulls/7", "path": "a.py", **more}
 
 
+def test_a_property_reads_as_the_ledger_would_state_it():
+    jobs = project()
+    prop = lambda id, *modes: [{"type": "property", "id": id}, {"type": "result", "id": id, "mode": "head", "result": "pass"},
+                               *({"type": "result", "id": id, "mode": m, "result": "fail"} for m in modes)]
+    lines(jobs / "1-a" / "properties.jsonl", prop("P1", "invalid") + prop("P2", "revert", "prove-it") + prop("P3")[:1])
+    found = analytics.local(jobs, 30, NOW)["knowledge"]["properties"]
+    assert found == {"failing": 1, "passing": 1, "unproven": 1}, f"an invalid fail after a pass still read as passing: {found}"
+
+
 def test_bot_comments_are_read_as_each_bot_writes_them():
     assert analytics.finding(comment(1, RABBIT)) == ("major", "Security & Privacy", False)
     assert analytics.finding(comment(1, RABBIT + "\n\nAddressed in commit abc1234"))[2] is True

@@ -127,6 +127,15 @@ def test_page():
                 with page.expect_download() as got:
                     page.click("#export")
                 assert "\"'=1+1" in Path(got.value.path()).read_text(encoding="utf-8"), "a title would run as a formula"
+                held = []  # the job files answer late: after GitHub, and after the author filter asked GitHub again
+                page.route("**/analytics.json*", lambda route: held.append(route))
+                page.click("#refresh")
+                page.wait_for_function("document.querySelectorAll('#author option').length > 1")
+                page.select_option("#author", "")
+                held.pop().continue_()
+                page.unroute("**/analytics.json*")
+                page.goto(f"{base}/analytics.html#gamma--jobs-summary")
+                page.wait_for_selector("text=Merged jobs", timeout=5000)  # times out when the late answer was dropped
                 assert not problems, problems
                 page.close()
         finally:
