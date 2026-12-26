@@ -1,0 +1,3 @@
+### Added
+
+- `RM-065`: `factory/bin/learnings extract [--week YYYY-Www]` copies one ISO week's sources from a project's job folders into `work/<project>/learnings/sources-<week>.md`, quoted word for word under a `source: <job>/<path>` citation each: review findings and failed acceptance criteria, escalation reasons, feedback, rejections, and the acceptance criteria of reverted or hot-fixed jobs. An excerpt is cut at 4 KB and the file at 64 KB, a week with no sources writes nothing, and a record that is a link or cannot be read stops it. No model runs. It is off until the project's `config.json` has `"learnings": {"enabled": true}`, and `factory` does not call it yet.
