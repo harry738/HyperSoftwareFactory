@@ -37,7 +37,7 @@ def git(cwd, *args):
 
 
 def make(**config):
-    """(job folder, engine repo, worktree) with BASE committed and pushed-equivalent on main, and `config` set after."""
+    """(job folder, engine repo, worktree) with BASE committed on main and `config` set after that."""
     tmp = TMP / str(next(COUNT))
     repo, wt = tmp / "repo", tmp / "001-job"
     run_git(["git", "init", "-q", "-b", "main", repo])
@@ -88,16 +88,20 @@ def restores(d, out):
 
 
 def test_git_settings_do_not_change_the_patch():
+    d, repo, wt = make()
+    edit(wt)
+    restores(d, run(d, repo, wt))
     failed = []
-    for config in ({}, {"diff_external": "true"}, {"diff_conv_textconv": "wc -c"}, {"color_ui": "always"},
-                   {"diff_noprefix": "true"}, {"diff_mnemonicPrefix": "true"}, {"diff_context": "0"},
-                   {"diff_submodule": "log"}):
-        d, repo, wt = make(**config)
-        edit(wt)
+    for key, value in (("diff.external", "true"), ("diff.conv.textconv", "wc -c"), ("color.ui", "always"),
+                       ("diff.noprefix", "true"), ("diff.mnemonicPrefix", "true"), ("diff.context", "0"),
+                       ("diff.submodule", "log")):
+        d = d.parents[1] / key / "001-job"
+        git(repo, "config", key, value)
         try:
             restores(d, run(d, repo, wt))
         except (AssertionError, RuntimeError) as e:  # every setting is tried, so one run shows them all
-            failed.append(f"{config}: {str(e)[-300:]}")
+            failed.append(f"{key}={value}: {str(e)[-300:]}")
+        git(repo, "config", "--unset", key)
     assert not failed, "\n".join(failed)
 
 
