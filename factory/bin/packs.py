@@ -9,7 +9,8 @@ optional collect script and any files they read. Nothing here runs one. Design: 
   folder_sha256(folder)                              the folder digest the operator pins
   copy_pack(source, dest)                            copy a pack into a fresh folder; the digest of the copy
 
-Each *_problem names the field. inputs_problem and result_problem take a manifest that manifest_problem accepted.
+Each *_problem names the field, in one short line whatever the files hold. inputs_problem and result_problem take a
+manifest that manifest_problem accepted.
 folder_sha256 and copy_pack raise ValueError for a folder they refuse or cannot read.
 
 `python factory/bin/packs.py digest <folder>` prints a folder's digest.
@@ -30,6 +31,7 @@ import proc  # used only inside functions, so proc can import this module too
 CONTRACT = 1
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")  # SemVer core only: no + or - in a path
 SCRIPT = re.compile(r"(?!\.)[A-Za-z0-9_.-]+")
+PLAIN = re.compile(r"[A-Za-z0-9_.-]{1,80}")  # a key that a reason can name without quotes
 REQUIRED = ("contract", "id", "version", "summary", "judge", "inputs", "timeout_minutes")
 OPTIONAL = ("collect", "services", "base", "items")
 ELEMENTS = ("string", "number", "path")
@@ -38,7 +40,20 @@ RESULT = ("contract", "pack", "version", "commit", "result", "findings", "summar
 
 _repr = reprlib.Repr()
 _repr.maxstring = _repr.maxother = 80
-_show = _repr.repr  # quotes and cuts a value from a file, so it cannot add a line to a log or to checks.md
+
+
+def _cut(text):
+    return text if len(text) <= 100 else text[:97] + "..."
+
+
+def _show(value):
+    """A value from a file, quoted and cut, so it cannot add a line to a log or to checks.md, or fill it."""
+    return _cut(_repr.repr(value))  # reprlib limits each part; nested lists of short parts still add up
+
+
+def _name(key):
+    """A key from a file: as it is when it is a plain name, else as _show gives it."""
+    return key if PLAIN.fullmatch(key) else _show(key)
 
 
 def _contract_problem(data):
@@ -58,7 +73,7 @@ def manifest_problem(manifest, pack_id, version):
     if missing := [k for k in REQUIRED if k not in manifest]:
         return f"{missing[0]}: missing"
     if unknown := sorted(set(manifest) - {*REQUIRED, *OPTIONAL}):
-        return f"{unknown[0]}: unknown setting; a pack may set {', '.join((*REQUIRED, *OPTIONAL))}"
+        return f"{_name(unknown[0])}: unknown setting; a pack may set {', '.join((*REQUIRED, *OPTIONAL))}"
     if not (isinstance(manifest["id"], str) and re.fullmatch(proc.PROJECT_NAME, manifest["id"])):
         return f"id: {_show(manifest['id'])} is not a pack name; {proc.PROJECT_NAME_RULE}"
     if manifest["id"] != pack_id:
@@ -82,7 +97,7 @@ def manifest_problem(manifest, pack_id, version):
         return "inputs: give it as an object"
     for name, spec in manifest["inputs"].items():
         if why := _declaration_problem(spec):
-            return f"inputs.{name}{why}"
+            return f"inputs.{_name(name)}{why}"
     if "items" in manifest:
         items = manifest["items"]
         if not (isinstance(items, str) and manifest["inputs"].get(items, {}).get("type") == "list"):
@@ -97,7 +112,7 @@ def _declaration_problem(spec):
     if spec.get("type") not in TYPES:
         return f".type: give it as one of {', '.join(TYPES)}"
     if unknown := sorted(set(spec) - ({"type", "of", "min_items"} if spec["type"] == "list" else {"type"})):
-        return f".{unknown[0]}: unknown setting for a {spec['type']} input"
+        return f".{_name(unknown[0])}: unknown setting for a {spec['type']} input"
     if spec["type"] == "list":
         if spec.get("of") not in ELEMENTS:
             return f".of: give it as one of {', '.join(ELEMENTS)}"
@@ -112,18 +127,20 @@ def inputs_problem(manifest, inputs):
     if not isinstance(inputs, dict):
         return "inputs: give it as an object"
     if unknown := sorted(set(inputs) - set(manifest["inputs"])):
-        return f"inputs.{unknown[0]}: the pack has no such input; it has {', '.join(manifest['inputs']) or 'none'}"
+        has = _cut(", ".join(map(_name, manifest["inputs"])) or "none")
+        return f"inputs.{_name(unknown[0])}: the pack has no such input; it has {has}"
     for name, spec in manifest["inputs"].items():
+        setting = f"inputs.{_name(name)}"
         if name not in inputs:
-            return f"inputs.{name}: missing"
-        values = {f"inputs.{name}": inputs[name]}
+            return f"{setting}: missing"
+        values = {setting: inputs[name]}
         if spec["type"] == "list":
             value = inputs[name]
             if not isinstance(value, list):
-                return f"inputs.{name}: give it as a list"
+                return f"{setting}: give it as a list"
             if len(value) < spec["min_items"]:
-                return f"inputs.{name}: give at least {spec['min_items']}, not {len(value)}"
-            values = {f"inputs.{name}[{i}]": v for i, v in enumerate(value)}
+                return f"{setting}: give at least {_show(spec['min_items'])}, not {len(value)}"
+            values = {f"{setting}[{i}]": v for i, v in enumerate(value)}
         for where, value in values.items():
             if why := _value_problem(spec.get("of", spec["type"]), value):
                 return f"{where}: {why}"
@@ -201,8 +218,9 @@ def _link(p):
 
 
 def _files(folder):
-    """[(path under folder as bytes, content)] of every file in it, sorted by those bytes. Raises ValueError when
-    anything in it is a link (never followed) or a special file, or has a name the digest's lines cannot hold.
+    """[(path under folder as UTF-8 bytes, the same path as text, content)] of every file in it, sorted by those bytes.
+    Raises ValueError when anything in it is a link (never followed) or a special file, or has a name the digest's
+    lines cannot hold or that does not open that file.
     # ponytail: the whole pack is in memory; packs are scripts. Only the operator writes the folder, so a file is
     # checked and then opened: the copy's own digest is what the gate compares."""
     folder, found = Path(folder), []
@@ -216,44 +234,56 @@ def _files(folder):
             for name in dirs + names:  # each is checked before os.walk could step into it
                 path = Path(root) / name
                 rel = path.relative_to(folder).as_posix()
-                raw = os.fsencode(rel)
+                # Windows: names are UTF-16, and fsencode gives ANSI bytes when PYTHONLEGACYWINDOWSFSENCODING is set.
+                raw = rel.encode("utf-8", "surrogatepass") if os.name == "nt" else os.fsencode(rel)
                 try:
                     raw.decode("utf-8")
                 except UnicodeDecodeError:
                     raise ValueError(f"{_show(rel)} in {folder}: the name is not UTF-8") from None
                 if b"\n" in raw or b"\0" in raw:
                     raise ValueError(f"{_show(rel)} in {folder}: the name holds a newline or NUL")
+                # Windows: "a." opens the file "a" and, before Windows 11, "aux.txt" a device; abspath rewrites them too.
+                if os.path.abspath(path) != os.path.join(os.path.abspath(root), name):
+                    raise ValueError(f"{_show(rel)} in {folder}: this system reads that name as another one")
                 mode = path.lstat().st_mode
                 if _link(path) or not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
                     raise ValueError(f"{_show(rel)} in {folder} is a link or a special file; a pack holds only files and folders")
                 if stat.S_ISREG(mode):
-                    found.append((raw, path.read_bytes()))
+                    found.append((raw, rel, path.read_bytes()))
     except OSError as e:
         raise ValueError(f"{folder} cannot be read: {e}") from None
     return sorted(found)
+
+
+def _digest(files):
+    return hashlib.sha256(b"".join(raw + b"\0" + hashlib.sha256(data).hexdigest().encode("ascii") + b"\n"
+                                   for raw, _, data in files)).hexdigest()
 
 
 def folder_sha256(folder):
     """The folder digest, contract 1: sha256 over one line per file, sorted by path bytes, each line the path under the
     folder (UTF-8, / separators), a NUL, the lowercase hex sha256 of the file's bytes and a newline. Empty folders and
     file modes do not count. Raises ValueError as _files does."""
-    return hashlib.sha256(b"".join(name + b"\0" + hashlib.sha256(data).hexdigest().encode("ascii") + b"\n"
-                                   for name, data in _files(folder))).hexdigest()
+    return _digest(_files(folder))
 
 
 def copy_pack(source, dest):
     """Copy the pack folder source to dest, which must not exist yet, and return folder_sha256(dest): the digest of
-    what will run, not of what was read. Raises ValueError, before writing anything, for a folder _files refuses."""
+    what will run, not of what was read. Raises ValueError, before writing anything, for a folder _files refuses, and
+    after it when dest does not hold the same files: a file system can take two of the names for one."""
     files, dest = _files(source), Path(dest)
     try:
         dest.mkdir(parents=True)
-        for name, data in files:
-            path = dest / os.fsdecode(name)
+        for _, rel, data in files:
+            path = dest / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
     except OSError as e:
         raise ValueError(f"the pack cannot be copied to {dest}: {e}") from None
-    return folder_sha256(dest)
+    copied = _files(dest)
+    if odd := sorted({rel for _, rel, _ in files} ^ {rel for _, rel, _ in copied}):
+        raise ValueError(f"the pack cannot be copied to {dest}: it does not keep the file name {_show(odd[0])}")
+    return _digest(copied)
 
 
 def main(argv):

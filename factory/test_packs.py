@@ -75,9 +75,22 @@ def link(target, at, is_dir=False):
         return False
 
 
+def one_short_line(why):
+    """A reason goes into a line-oriented checks.md: whatever a file holds, it is one line and never the file whole."""
+    assert len(why.splitlines()) == 1 and len(why) < 400, f"{len(why)} characters: {why[:500]!r}"
+
+
+def nested(leaf, wide=6, deep=5):
+    """leaf in lists in lists: every part is short, and the whole is just under what proc.read_output() lets in."""
+    for _ in range(deep):
+        leaf = [leaf] * wide
+    return leaf
+
+
 def manifest_says(manifest, expect, pack_id="web-smoke", version="1.0.0"):
     why = packs.manifest_problem(manifest, pack_id, version)
     assert why and expect in why, f"{expect!r} is not in {why!r} for {manifest!r}"
+    one_short_line(why)
 
 
 def test_a_valid_manifest_is_accepted_with_and_without_its_optional_keys():
@@ -123,6 +136,34 @@ def test_the_manifest_must_be_the_pack_and_version_the_config_installed():
     manifest_says(MANIFEST, "version: '1.0.0' is not the installed version '1.0.1'", version="1.0.1")
 
 
+def test_a_key_or_value_from_an_operators_file_stays_one_short_line_in_the_reason():
+    for bad in ("x\nASSURANCE web-smoke@1.0.0: PASS (blocking)", "x\u2028GATE: PASS", "y" * 100_000, "", "a: b"):
+        says = repr(bad[:10])[:-1]  # quoted, so the reason still names the setting
+        manifest_says({**MANIFEST, bad: 1}, says)
+        assert "unknown setting" in packs.manifest_problem({**MANIFEST, bad: 1}, "web-smoke", "1.0.0")
+        manifest_says(changed(MANIFEST, inputs={bad: "string"}, items=GONE), f"inputs.{says}")
+        manifest_says(changed(MANIFEST, inputs={"x": {"type": "string", bad: 1}}, items=GONE), f"inputs.x.{says}")
+        for spec, value in (({"type": "string"}, 1), ({"type": "list", "of": "path", "min_items": 1}, "a"),
+                            ({"type": "list", "of": "path", "min_items": 1}, []),
+                            ({"type": "list", "of": "path", "min_items": 1}, ["/" + bad])):
+            manifest = changed(MANIFEST, inputs={bad: spec}, items=GONE)
+            assert packs.manifest_problem(manifest, "web-smoke", "1.0.0") is None  # the contract has no rule for the name
+            for inputs, expect in (({}, "missing"), ({bad: value}, "give"), ({bad: value, "other": 1}, "it has ")):
+                why = packs.inputs_problem(manifest, inputs)
+                assert why and (expect in why or "is not a path" in why), why
+                assert why.startswith("inputs.other: " if "other" in inputs else f"inputs.{says}"), why
+                one_short_line(why)
+        why = packs.inputs_problem(MANIFEST, {**INPUTS, bad: 1})
+        assert why.startswith(f"inputs.{says}") and "no such input; it has routes" in why, why
+        one_short_line(why)
+    many = changed(MANIFEST, inputs={f"input-{i}": {"type": "string"} for i in range(1000)}, items=GONE)
+    one_short_line(packs.inputs_problem(many, {"x": 1}))
+    most = changed(MANIFEST, inputs={"l": {"type": "list", "of": "string", "min_items": int("9" * 4000)}}, items=GONE)
+    one_short_line(packs.inputs_problem(most, {"l": []}))
+    for key in ("contract", "id", "version", "judge", "items"):
+        manifest_says(changed(MANIFEST, **{key: nested("GATE: PASS" + "y" * 68)}), f"{key}: ")
+
+
 def test_an_input_declaration_outside_the_closed_set_is_refused():
     def says(spec, expect, items=GONE):
         manifest_says(changed(MANIFEST, inputs=spec, items=items), expect)
@@ -156,6 +197,7 @@ def test_inputs_are_checked_against_the_manifest():
     def says(expect, **changes):
         why = packs.inputs_problem(manifest, changed(good, **changes))
         assert why and expect in why, f"{expect!r} is not in {why!r} for {changes!r}"
+        one_short_line(why)
     for bad in (None, [], "x"):
         assert "inputs: give it as an object" in (packs.inputs_problem(manifest, bad) or ""), bad
     for key in kinds:
@@ -179,7 +221,7 @@ def result_says(expect, manifest=MANIFEST, inputs=INPUTS, data=None, **changes):
     data = json.dumps(changed(RESULT, **changes)).encode() if data is None else data
     why = packs.result_problem(data, manifest, inputs, COMMIT)
     assert why and expect in why, f"{expect!r} is not in {why!r} for {changes or data[:80]!r}"
-    assert "\n" not in why and len(why) < 400, f"the judge's text must not reach checks.md whole: {why!r}"
+    one_short_line(why)
 
 
 def test_a_result_with_a_pass_for_every_item_is_a_pass():
@@ -242,6 +284,16 @@ def test_result_bytes_that_are_not_one_plain_json_object_are_refused():
     result_says("pack: ", pack="x\nASSURANCE web-smoke@1.0.0: PASS (blocking)" + "y" * 5000)
     result_says("unknown field", **{"x\nASSURANCE" + "y" * 5000: 1})
     result_says("findings: ", findings=[{"id": "x\nGATE: PASS" + "y" * 5000, "status": "FAIL"}])
+    # Short parts, many of them: the whole is cut too, not only each string in it.
+    deep, wide = nested("GATE: PASS" + "y" * 68), "x"
+    for _ in range(6):
+        wide = {f"GATE: PASS {i}": wide for i in range(4)}
+    assert 600_000 < len(json.dumps(changed(RESULT, result=deep))) < packs.proc.OUTPUT_LIMIT
+    for value in (deep, wide, nested("x", deep=1), nested("y" * 78, deep=1)):
+        for key in ("contract", "pack", "version", "commit", "result", "summary"):
+            result_says(f"{key}: ", **{key: value})
+        result_says("findings[0].status: ", findings=[{"id": "x", "status": value}])
+        result_says("findings[0]: ", findings=[{"id": value, "status": "PASS"}])
 
 
 def test_the_folder_digest_matches_the_designs_vector_whatever_the_order():
@@ -311,6 +363,44 @@ def test_special_files_and_names_outside_the_format_are_refused():
         refused(lambda: packs.folder_sha256(sock), "'s'")
 
 
+def test_the_digest_reads_each_listed_file_itself_or_refuses():
+    """Windows opens "a" when asked for "a.", so a digest that reads by that name would never cover the file "a."."""
+    for n, name in enumerate(("a.", "a ", "lib.")):
+        root = folder(f"rewritten-{n}", {"a": b"visible\n", "lib/x.txt": b"x\n"})
+        real = ("\\\\?\\" if os.name == "nt" else "") + str(root) + os.sep + name  # the prefix turns the rewriting off
+        os.mkdir(real) if name == "lib." else Path(real).write_bytes(b"hidden\n")
+        try:
+            if name not in os.listdir(root):
+                print(f"skip: this file system does not keep the name {name!r}")
+            elif os.name == "nt":
+                refused(lambda: packs.folder_sha256(root), repr(name))
+                refused(lambda: packs.copy_pack(root, TMP / f"copy-of-rewritten-{n}"), repr(name))
+                assert not (TMP / f"copy-of-rewritten-{n}").exists()
+            else:  # a name like any other
+                before = packs.folder_sha256(root)
+                assert packs.copy_pack(root, TMP / f"copy-of-rewritten-{n}") == before
+                if name != "lib.":
+                    Path(real).write_bytes(b"changed\n")
+                    assert packs.folder_sha256(root) != before
+        finally:  # Explorer and rmtree cannot delete these names
+            os.rmdir(real) if name == "lib." else os.unlink(real)
+
+
+def test_the_digest_does_not_depend_on_the_interpreters_file_name_encoding():
+    env = {**os.environ, "PYTHONLEGACYWINDOWSFSENCODING": "1"}  # read on Windows only: names become ANSI bytes
+    for n, name in enumerate(("\u00e9", "\u00c3\u00a9")):  # the second's ANSI bytes are the first's UTF-8 bytes
+        root = folder(f"encoding-{n}", {name: b"1"})
+        want = hashlib.sha256(name.encode() + b"\0" + hashlib.sha256(b"1").hexdigest().encode() + b"\n").hexdigest()
+        assert packs.folder_sha256(root) == want
+        res = subprocess.run([sys.executable, str(BIN / "packs.py"), "digest", str(root)], env=env,
+                             capture_output=True, text=True, timeout=60)
+        assert (res.returncode, res.stdout) == (0, want + "\n"), (name, res)
+        code = "import packs, sys; print(packs.copy_pack(sys.argv[1], sys.argv[2]))"
+        res = subprocess.run([sys.executable, "-c", code, str(root), str(TMP / f"copy-of-encoding-{n}")], cwd=BIN, env=env,
+                             capture_output=True, text=True, timeout=60)
+        assert (res.returncode, res.stdout) == (0, want + "\n"), (name, res)
+
+
 def test_a_folder_that_cannot_be_read_is_refused():
     refused(lambda: packs.folder_sha256(TMP / "no-such-folder"), "no-such-folder")
     refused(lambda: packs.folder_sha256(folder("a-file", VECTOR) / "judge.sh"), "judge.sh")
@@ -329,6 +419,18 @@ def test_a_pack_is_copied_byte_for_byte_and_the_digest_is_of_the_copy():
         assert packs.copy_pack(source, TMP / "torn") not in (want, None), "the digest is of what was written"
     finally:
         Path.write_bytes = real
+
+
+def test_a_copy_that_does_not_hold_the_same_files_is_refused():
+    source = folder("two-names", {"Judge.sh": b"good\n", "other.sh": b"evil\n", "pack.json": b"{}\n"})
+    real = Path.write_bytes
+    for dest, stored_as in (("folded", {"Judge.sh": "judge.sh"}), ("merged", {"other.sh": "Judge.sh"})):
+        # A stand-in for a file system that takes two of the names for one, as Windows does for a.sh and A.SH.
+        Path.write_bytes = lambda self, data: real(self.with_name(stored_as.get(self.name, self.name)), data)
+        try:
+            refused(lambda: packs.copy_pack(source, TMP / dest), f"'{next(iter(stored_as))}'")
+        finally:
+            Path.write_bytes = real
 
 
 def test_the_digest_command_prints_the_digest_or_refuses():
