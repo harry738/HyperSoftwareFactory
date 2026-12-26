@@ -9,7 +9,6 @@ import itertools
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 import types
@@ -148,8 +147,9 @@ def docker(status, patch=None, **config):
     out = d.parent / "run" / "out"
     out.mkdir(parents=True)
     git(wt, "bundle", "create", "-q", out / "bundle.bundle", "factory/001-job")
-    good = subprocess.run(["git", "-C", str(wt), "diff", "--binary", "HEAD"], capture_output=True, check=True).stdout
-    (out / "changes.patch").write_bytes(good if patch is None else patch)
+    git(wt, "diff", "--binary", f"--output={out / 'changes.patch'}", "HEAD")
+    if patch is not None:
+        (out / "changes.patch").write_bytes(patch)
     (out / "status").write_bytes(status)
     (out / "head").write_text(git(wt, "rev-parse", "HEAD"))
     (out / "untracked.tar").write_bytes(b"")
