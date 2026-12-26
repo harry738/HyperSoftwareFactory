@@ -8,15 +8,18 @@ here listens, serves, starts a process or writes under work/.
   opted_out(project_config)           whether a project's config.json turns remote commands off for it
   parse(text, config, opted_out)      a message's text as a Command
   scan(home, state, now)              the watchdog: alerts from the files the engine writes, each once
+  check_totp(state, key, code, now)   the one-time code of a loosen command: its window, replay and the lockout
 
 Everything in the inbox is untrusted: the process that writes it talks to Telegram. What is not exactly right raises
 Refused, whose `reason` is a fixed name. A detail never repeats an argument, which could be a one-time code.
 """
 
 import hashlib
+import hmac
 import json
 import math
 import re
+import struct
 import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
@@ -514,3 +517,41 @@ def scan(home, state, now=None):
         if failed:
             errors[project] = "; ".join(failed)
     return messages, {**state, "watch": watch, "alerted": alerted}, {"at": at, "ok": not errors, "errors": errors}
+
+
+# ---- Second factor ---------------------------------------------------------
+
+TOTP_KEY = 20  # bytes in remote/totp.key
+TOTP_SECONDS = 30  # one step
+LOCK_AFTER, LOCK_WITHIN = 5, timedelta(minutes=15)  # this many failed codes in this long lock every loosen command
+
+
+def totp(key, step):
+    """The 6-digit RFC 6238 code of a step. HMAC-SHA1 is the RFC's default and what authenticator apps use; SHA-1's
+    collisions do not weaken HMAC."""
+    mac = hmac.new(key, struct.pack(">Q", step), hashlib.sha1).digest()
+    return f"{(struct.unpack_from('>I', mac, mac[-1] & 15)[0] & 0x7fffffff) % 1_000_000:06}"
+
+
+def check_totp(state, key, code, now=None):
+    """Check a code for one loosen command: "ok", "bad", "replay" (its step or a later one was used) or "locked".
+    Brings `totp_last_step`, `totp_failures` and `locked` in `state`, remote/state.json's content, up to date: save it
+    before acting on an "ok", so that no crash lets a code be used twice. A state that does not say it is unlocked is
+    locked. Nothing here unlocks it."""
+    if not isinstance(key, bytes) or len(key) != TOTP_KEY:
+        raise Refused("no key", f"remote/totp.key is not {TOTP_KEY} bytes, so no code can be checked")
+    if state.get("locked") is not False:
+        return "locked"
+    now = now or datetime.now(timezone.utc)
+    step, found = int(now.timestamp()) // TOTP_SECONDS, 0
+    if isinstance(code, str) and re.fullmatch(r"[0-9]{6}", code):
+        for near in (step - 1, step, step + 1):
+            if hmac.compare_digest(totp(key, near), code):
+                found = near
+    if found > state["totp_last_step"]:
+        state["totp_last_step"] = found
+        return "ok"
+    since = (now - LOCK_WITHIN).strftime(TIME)
+    state["totp_failures"] = [f for f in state["totp_failures"] if f["at"] >= since] + [{"at": now.strftime(TIME)}]
+    state["locked"] = len(state["totp_failures"]) >= LOCK_AFTER
+    return "replay" if found else "bad"
