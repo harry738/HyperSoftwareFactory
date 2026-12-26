@@ -156,6 +156,32 @@ def started(home):
         yield folder
 
 
+# ---- Host capacity (slice 5a) ------------------------------------------------
+# `settings` here is the central scheduler block, already validated, with its defaults filled in (slice 4a, proc.py).
+
+
+def footprint(central, project, settings):
+    """The most of the host one job of a project may use, {"cpus", "memory_mb"}: containers_per_job containers at the
+    project's per-container limits. central and project are the two config.json objects; raises Refused when the
+    project is outside its central limits."""
+    limits, why = proc.containers(central, project)
+    if why:
+        raise Refused(why)
+    return {k: settings["containers_per_job"] * limits[k] for k in ("cpus", "memory_mb")}
+
+
+def fits(running, candidate, settings):
+    """(True, "") when a job of footprint `candidate` fits the declared host budget beside the running workers'
+    footprints, else (False, why). Without host numbers, which only max_jobs 1 allows, one job runs at a time."""
+    for key, host in (("cpus", "host_cpus"), ("memory_mb", "host_memory_mb")):
+        most, used = settings.get(host), round(sum(f[key] for f in [*running, candidate]), 6)
+        if most is None and running:
+            return False, f"{host} is not set, so one job runs at a time"
+        if most is not None and used > most:
+            return False, f"it would use {used} of {host} {most}"
+    return True, ""
+
+
 # ---- The operator's commands -------------------------------------------------
 
 

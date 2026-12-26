@@ -219,6 +219,42 @@ def test_usage_and_a_missing_home():
     assert res.returncode == 1 and "no factory home" in res.stderr and not (top / "nowhere").exists(), res.stderr
 
 
+# ---- Slice 5a: host capacity ----
+
+HOST = {"max_jobs": 3, "containers_per_job": 4, "host_cpus": 24, "host_memory_mb": 40000}  # validated settings
+
+
+def test_a_footprint_is_the_most_the_launcher_would_start():
+    assert scheduler.footprint({}, {}, HOST) == {"cpus": 8, "memory_mb": 16384}  # the default container limits
+    central = {"containers": {"cpus": 3, "memory_mb": 3000}}
+    assert scheduler.footprint(central, {}, HOST) == {"cpus": 8, "memory_mb": 12000}  # the tighter of centre, default
+    mine = {"containers": {"cpus": 0.5, "memory_mb": 1024, "services": []}}
+    assert scheduler.footprint(central, mine, {**HOST, "containers_per_job": 2}) == {"cpus": 1, "memory_mb": 2048}
+    # A project outside its central limits has no footprint: it is refused, never guessed at.
+    assert "above the central limit" in refused(scheduler.footprint, central, {"containers": {"cpus": 4}}, HOST)
+
+
+def test_a_job_over_the_host_budget_is_refused_even_under_max_jobs():
+    job = {"cpus": 8, "memory_mb": 16384}
+    assert scheduler.fits([], job, HOST) == (True, "")
+    assert scheduler.fits([job], job, HOST) == (True, "")  # 32768 of 40000 MB
+    ok, why = scheduler.fits([job, job], job, HOST)  # the third of max_jobs 3: 24 of 24 cpus, 49152 of 40000 MB
+    assert not ok and "host_memory_mb" in why and "49152" in why and "40000" in why, why
+    ok, why = scheduler.fits([job], {"cpus": 17, "memory_mb": 1}, HOST)
+    assert not ok and "host_cpus" in why, why
+    assert not scheduler.fits([], {"cpus": 1, "memory_mb": 40001}, HOST)[0]  # alone, and still too big
+    third = {"cpus": 0.1, "memory_mb": 1}  # 0.1 + 0.1 + 0.1 is not above 0.3
+    assert scheduler.fits([third, third], third, {**HOST, "host_cpus": 0.3}) == (True, "")
+
+
+def test_without_host_numbers_only_one_job_runs():
+    job = {"cpus": 8, "memory_mb": 16384}
+    for settings in ({"max_jobs": 1}, {"max_jobs": 1, "host_cpus": None, "host_memory_mb": 99999}):
+        assert scheduler.fits([], job, settings) == (True, "")
+        ok, why = scheduler.fits([job], job, settings)
+        assert not ok and "host_cpus is not set" in why, why
+
+
 if __name__ == "__main__":
     for name, test in list(globals().items()):
         if name.startswith("test_"):
