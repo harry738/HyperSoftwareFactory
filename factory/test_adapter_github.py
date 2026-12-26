@@ -5,13 +5,16 @@ Needs no git, GitHub access, network or model.
 """
 
 import json
+import os
 import sys
 import tempfile
 import time
+import tracemalloc
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "bin"))
 import adapter_github  # noqa: E402
+import proc  # noqa: E402
 from adapter_github import AdapterError  # noqa: E402
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
@@ -21,20 +24,37 @@ DIGEST = "sha256:" + "ab" * 32
 LIVE_AT = "2026-12-06T02:18:30Z"  # when the deployment was made
 NONE_YET = {"state": "pending", "run_id": None, "sha": None, "digest": None}
 
-# Records each call, then answers it with the next reply: {"out", "code", "err", "sleep"}.
+# Records each call, then answers it with the next reply: {"out", "code", "err", "sleep", "child", "flood"}. child starts
+# CHILD, which shares gh's output; flood names the stream that gets 8 MB before the sleep.
 FAKE_GH = r"""
-import json, os, sys, time
+import json, os, subprocess, sys, time
 from pathlib import Path
 here = Path(sys.argv[1])
 calls = here / "calls.jsonl"
 n = len(calls.read_text(encoding="utf-8").splitlines()) if calls.exists() else 0
 with calls.open("a", encoding="utf-8") as f:
-    f.write(json.dumps({"args": sys.argv[2:], "cwd": os.getcwd()}) + "\n")
+    f.write(json.dumps({"args": sys.argv[2:], "cwd": os.getcwd(), "stdin": sys.stdin.read()}) + "\n")
 reply = json.loads((here / "replies.json").read_text(encoding="utf-8"))[n]
+if reply.get("child"):
+    subprocess.Popen([sys.executable, str(here / "child.py"), str(here)], cwd=here.parent)
+if reply.get("flood"):
+    getattr(sys, reply["flood"]).buffer.write(b"x" * (8 << 20))
+    getattr(sys, reply["flood"]).flush()
 time.sleep(reply.get("sleep", 0))
 sys.stdout.buffer.write(reply.get("out", "").encode("utf-8", "surrogateescape"))
-sys.stderr.write(reply.get("err", ""))
+sys.stderr.buffer.write(reply.get("err", "").encode("utf-8"))
 sys.exit(reply.get("code", 0))
+"""
+
+# Adds to the file `beat` ten times a second, for 30 seconds or until the file `stop` is there.
+CHILD = r"""
+import sys, time
+from pathlib import Path
+here, ends = Path(sys.argv[1]), time.monotonic() + 30
+while time.monotonic() < ends and not (here / "stop").exists():
+    with (here / "beat").open("a") as f:
+        f.write(".")
+    time.sleep(0.1)
 """
 
 
@@ -45,10 +65,11 @@ def reply(data):
 def ask(replies, *acts, timeout=60):
     """Run each act(adapter) in turn against a stand-in gh that gives these replies in order. Returns what each act
     returned, or the AdapterError it raised, and the arguments of every gh call. Every reply must be used."""
-    with tempfile.TemporaryDirectory() as d:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:  # Windows: a stopped gh holds its folder a moment
         d = Path(d)
-        (d / "repo").mkdir()
+        (d / "repo" / ".git").mkdir(parents=True)
         (d / "gh.py").write_text(FAKE_GH, encoding="utf-8")
+        (d / "child.py").write_text(CHILD, encoding="utf-8")
         (d / "replies.json").write_text(json.dumps(replies), encoding="utf-8")
         was = adapter_github.GH, adapter_github.TIMEOUT
         adapter_github.GH, adapter_github.TIMEOUT = [sys.executable, str(d / "gh.py"), str(d)], timeout
@@ -61,22 +82,26 @@ def ask(replies, *acts, timeout=60):
                     got.append(e)
         finally:
             adapter_github.GH, adapter_github.TIMEOUT = was
+            (d / "stop").touch()
         log = d / "calls.jsonl"
         calls = [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
         assert len(calls) == len(replies), f"{len(calls)} gh calls for {len(replies)} replies: {calls}"
         assert all(Path(c["cwd"]).resolve() == (d / "repo").resolve() for c in calls), calls
+        assert all(c["stdin"] == "" for c in calls), calls
     return got, [c["args"] for c in calls]
 
 
 class Recorded(adapter_github.Adapter):
+    def __init__(self, replies):  # no clone: this one never starts a gh
+        self.workflow, self.base, self.replies = "deploy.yml", "main", list(replies)
+
     def _gh(self, *args):
         return self.replies.pop(0)["out"].encode("utf-8", "surrogateescape")
 
 
 def read(replies, act):
     """What act(adapter) returned or raised, as ask() but without a process per call: for the tables of replies."""
-    a = Recorded("repo", "deploy.yml", "main")
-    a.replies = list(replies)
+    a = Recorded(replies)
     try:
         got = act(a)
     except AdapterError as e:
@@ -161,9 +186,22 @@ def test_every_conclusion_but_success_is_a_failure():
 
 
 def test_an_unfinished_run_is_running():
+    """Whatever its conclusion says: only a completed run has one."""
     for state in ("queued", "requested", "waiting", "pending", "in_progress"):
-        got = read([reply([run(status=state)])], status)
-        assert got == {**NONE_YET, "state": "running", "run_id": 456}, (state, got)
+        for conclusion in ("", None, "success", "failure"):
+            got = read([reply([run(status=state, conclusion=conclusion)])], status)
+            assert got == {**NONE_YET, "state": "running", "run_id": 456}, (state, conclusion, got)
+
+
+def test_every_call_acts_on_the_environment_it_is_given():
+    done = run(status="completed", conclusion="success")
+    got, calls = ask([{"out": ""}, {"out": ""}, *deployed(), reply([done]), *deployed()],
+                     lambda a: a.deploy("canary", SHA, RID, AT), lambda a: a.rollback("canary", SHA, RID, AT),
+                     lambda a: a.current("canary"), lambda a: a.status("canary", RID, AT))
+    assert got[3]["state"] == "success", got
+    assert "environment=canary" in calls[0] and "environment=canary" in calls[1], calls
+    newest = ["api", "repos/{owner}/{repo}/deployments?environment=canary&per_page=1"]
+    assert calls[2] == newest and calls[5] == newest, calls
 
 
 def test_a_hung_gh_is_a_timeout():
@@ -175,20 +213,87 @@ def test_a_hung_gh_is_a_timeout():
     assert adapter_github.TIMEOUT == 60
 
 
+def test_a_timeout_stops_what_gh_started_too():
+    """A child of gh shares its output, so waiting for the end of that output waits for the child."""
+    def stopped(a):
+        beat = a.repo.parent / "beat"
+        time.sleep(1)
+        size = beat.stat().st_size
+        time.sleep(1)
+        return beat.stat().st_size == size
+
+    start = time.monotonic()
+    (got, quiet), _ = ask([{"child": True, "sleep": 30}], status, stopped, timeout=6)
+    assert isinstance(got, AdapterError) and str(got) == "timeout", got
+    assert time.monotonic() - start < 20, "the call waited for gh's child"
+    assert quiet, "gh's child is still running"
+
+
+def test_a_child_gh_leaves_behind_does_not_hold_up_the_reply():
+    start = time.monotonic()
+    (got,), _ = ask([{**reply([run()]), "child": True}], status)
+    assert got["run_id"] == 456, got
+    assert time.monotonic() - start < 20, "the call waited for gh's child"
+
+
+def test_gh_gets_no_input():
+    """A gh that asks a question reads end-of-file, not the operator's keyboard."""
+    with tempfile.TemporaryFile() as typed:
+        typed.write(b"y\n")
+        typed.seek(0)
+        was = os.dup(0)
+        os.dup2(typed.fileno(), 0)
+        try:
+            ask([reply([])], status)  # ask() checks that nothing was read
+        finally:
+            os.dup2(was, 0)
+            os.close(was)
+
+
 def test_a_failed_or_missing_gh_is_an_error():
     for act in (deploy, status):
         (got,), _ = ask([{"code": 1, "err": "HTTP 403: Resource not\naccessible"}], act)
         refused(got, "exited 1: HTTP 403: Resource not accessible")
-    was, adapter_github.GH = adapter_github.GH, ["no-such-gh-program"]
-    try:
-        with tempfile.TemporaryDirectory() as d:
-            status(adapter_github.Adapter(d, "deploy.yml", "main"))
-    except AdapterError as e:
-        refused(e, "did not start")
-    else:
-        raise AssertionError("a missing gh returned a status")
-    finally:
-        adapter_github.GH = was
+
+    def no_gh(a):
+        adapter_github.GH = ["no-such-gh-program"]  # ask() puts it back
+        return status(a)
+
+    def no_temp_folder(a):
+        was, tempfile.tempdir = tempfile.tempdir, str(a.repo / "missing")
+        try:
+            return status(a)
+        finally:
+            tempfile.tempdir = was
+
+    for act in (no_gh, no_temp_folder):
+        (got,), _ = ask([], act)
+        refused(got, "did not start (FileNotFoundError)")
+
+
+def test_the_reason_holds_no_control_characters_and_is_short():
+    """It is printed on the operator's terminal and stored, and gh's stderr repeats what GitHub said."""
+    err = "HTTP 422\x1b]0;owned\x07\x1b[2J\x1b[1;31mGREEN\x1b[0m \x00\x08\x7f\u009b\u202e\u2028x"
+    (got, long), _ = ask([{"code": 1, "err": err}, {"code": 1, "err": "x" * 300}], status, status)
+    assert str(got) == "`gh run list` exited 1: HTTP 422 ]0;owned [2J [1;31mGREEN [0m x", got
+    assert str(long) == "`gh run list` exited 1: " + "x" * 200, long
+
+
+def test_a_batch_file_gh_is_refused():
+    """Windows: cmd.exe reads the & and > in status()'s and current()'s arguments, so a deploy sent through one could
+    never be watched."""
+    if not proc.WINDOWS:
+        return
+    for name in ("gh.cmd", "gh.BAT"):
+        def batch(a, name=name):
+            (a.repo.parent / name).write_text("@echo ran> ..\\ran.txt\r\n", encoding="utf-8")
+            adapter_github.GH = [str(a.repo.parent / name)]  # ask() puts it back
+            try:
+                return deploy(a)
+            finally:
+                assert not (a.repo.parent / "ran.txt").exists(), "the batch file ran"
+        (got,), _ = ask([], batch)
+        refused(got, "batch file")
 
 
 def test_a_bad_argument_never_reaches_gh():
@@ -203,13 +308,41 @@ def test_a_bad_argument_never_reaches_gh():
     assert calls == []
     for e in got:
         refused(e, "bad ")
-    for workflow in ("deploy", "../deploy.yml", "a/b.yml", None):
+
+
+def test_an_adapter_needs_a_clone_a_workflow_and_a_branch():
+    """gh run anywhere but the clone would dispatch in the repo of whatever folder that is."""
+    def made(repo, workflow="deploy.yml", base="main"):
         try:
-            adapter_github.Adapter(".", workflow, "main")
+            return adapter_github.Adapter(repo, workflow, base)
         except AdapterError as e:
-            refused(e, "bad workflow")
-        else:
-            raise AssertionError(f"workflow {workflow!r} was accepted")
+            return e
+
+    was = os.getcwd()
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d).resolve()
+        clone = d / "clone"
+        (clone / ".git").mkdir(parents=True)
+        (clone / "sub").mkdir()
+        os.chdir(clone)  # the engine's own folder is a clone too, so a relative or empty path would find one
+        try:
+            for repo in (None, "", ".", Path(""), "../clone", 0, True, b"", [str(clone)], d, clone / "sub", d / "missing",
+                         str(clone) + "\0"):
+                refused(made(repo), "bad repo")
+            for repo in (clone, str(clone)):
+                assert isinstance(made(repo), adapter_github.Adapter), repo
+            (clone / ".git").rmdir()
+            (clone / ".git").write_text("gitdir: elsewhere\n", encoding="utf-8")  # as in a git worktree
+            assert isinstance(made(clone), adapter_github.Adapter)
+            for workflow in ("deploy", "../deploy.yml", "a/b.yml", None):
+                refused(made(clone, workflow=workflow), "bad workflow")
+            for base in (None, 7, True, ["main"], "", "ma\0in", "main\n", "main\n-f\naction=deploy", "--repo=other/repo",
+                         "a b", "main&calc", "/main", "main/"):
+                refused(made(clone, base=base), "bad base")
+            for base in ("main", "release/1.2", "feature_x-y"):
+                assert isinstance(made(clone, base=base), adapter_github.Adapter), base
+        finally:
+            os.chdir(was)
 
 
 def test_a_full_run_list_is_not_an_answer():
@@ -306,6 +439,18 @@ def test_a_reply_over_64_kb_is_refused():
     refused(over, "64 KB")
     (got,), _ = ask(deployed(payload={"digest": DIGEST, "note": "x" * 65536})[:1], current)
     refused(got, "64 KB")
+
+
+def test_the_64_kb_cap_stops_gh_and_bounds_what_is_read():
+    for stream in ("stdout", "stderr"):
+        tracemalloc.start()
+        try:
+            (got,), _ = ask([{"flood": stream, "sleep": 30}], status, timeout=20)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        refused(got, "64 KB")
+        assert peak < 1 << 20, f"{peak} bytes in memory for a reply on {stream}"
 
 
 if __name__ == "__main__":

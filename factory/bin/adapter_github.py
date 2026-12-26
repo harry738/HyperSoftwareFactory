@@ -1,9 +1,13 @@
 """The github-actions deploy adapter (RM-016): starts and reads a project's own deploy workflow through gh, so HSF
 holds no deploy credential. Not wired: nothing calls it yet. Contract: reference/design/rm016-release.md, 4.4.
 
-Usage: adapter_github.Adapter(repo, workflow, base), where repo is the project's clone, then deploy(), status(),
-current() and rollback(). Each returns a plain dict or raises AdapterError with the reason. Nothing is retried here;
-the caller decides.
+Usage: adapter_github.Adapter(repo, workflow, base), where repo is the absolute path of the project's clone, then
+deploy(), status(), current() and rollback(). Each returns a plain dict or raises AdapterError with the reason. Nothing
+is retried here; the caller decides.
+
+A limit of the contract: a release's deploy, its rollback and its next environment all share one release id, and only
+dispatched_at tells their runs apart. When an earlier run of the release was created at or after dispatched_at, status()
+reports that run, or `duplicate` once both are listed.
 
 The project's workflow must:
 - take the inputs sha, environment, release_id and action (deploy or rollback), and have release_id in its run-name;
@@ -17,13 +21,19 @@ import os
 import re
 import shlex
 import subprocess
+import tempfile
+import time
+from pathlib import Path
 
-GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))  # tests point this at a stand-in
+import proc
+
+GH = shlex.split(os.environ.get("FACTORY_GH", "")) or ["gh"]  # tests point this at a stand-in
 TIMEOUT = 60  # seconds, for each gh call
 CAP = 64 * 1024  # bytes: the most one gh reply may hold
 RUNS = 200  # the most runs one status() lists
 UNFINISHED = ("queued", "requested", "waiting", "pending", "in_progress")
 SHAPES = {
+    "base": r"[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*",  # as the launcher's branch names
     "digest": r"sha256:[0-9a-f]{64}",
     "environment": r"[a-z0-9-]{1,40}",
     "release id": r"[0-9]{14}-[0-9a-f]{12}",
@@ -52,23 +62,46 @@ def number(kind, value):
 
 class Adapter:
     def __init__(self, repo, workflow, base):
-        self.repo, self.workflow, self.base = repo, shaped("workflow", workflow), base
+        # Absolute, and a clone itself: from None, "" or a plain folder, gh would use whatever clone it finds there.
+        if not (isinstance(repo, (str, Path)) and Path(repo).is_absolute() and (Path(repo) / ".git").exists()):
+            raise AdapterError("bad repo")
+        self.repo, self.workflow, self.base = Path(repo), shaped("workflow", workflow), shaped("base", base)
 
     def _gh(self, *args):
         """What one gh call printed, as bytes. It runs in the clone, so {owner}/{repo} is the clone's origin."""
+        if proc.WINDOWS and GH[0].lower().endswith((".bat", ".cmd")):
+            raise AdapterError("gh is a batch file: cmd.exe would read the & and > in its arguments")
         try:
-            done = subprocess.run([*GH, *args], cwd=self.repo, stdin=subprocess.DEVNULL, capture_output=True,
-                                  timeout=TIMEOUT)
-        except subprocess.TimeoutExpired:
-            raise AdapterError("timeout") from None
+            # Files, not pipes: a child of gh can hold a pipe open for as long as it runs, whatever happened to gh.
+            with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+                return self._run(args, out, err)
         except OSError as e:
             raise AdapterError(f"gh did not start ({type(e).__name__})") from None
-        if done.returncode:
-            why = " ".join(done.stderr.decode("utf-8", "replace").split())[:200]
-            raise AdapterError(f"`gh {args[0]} {args[1]}` exited {done.returncode}: {why}")
-        if len(done.stdout) > CAP:  # ponytail: gh's whole reply is in memory by now; the cap bounds what is parsed
+
+    def _run(self, args, out, err):
+        def full():
+            return max(os.fstat(f.fileno()).st_size for f in (out, err)) > CAP
+
+        ends = time.monotonic() + TIMEOUT
+        p = subprocess.Popen([*GH, *args], cwd=self.repo, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                             start_new_session=not proc.WINDOWS)  # kill_tree's POSIX condition
+        try:
+            while (running := p.poll() is None) and not full() and time.monotonic() < ends:
+                time.sleep(0.05)
+        finally:
+            if p.poll() is None:
+                proc.kill_tree(p.pid)
+                p.kill()
+        if full():
             raise AdapterError("a gh reply over 64 KB")
-        return done.stdout
+        if running:
+            raise AdapterError("timeout")
+        out.seek(0)
+        err.seek(0)
+        if p.returncode:
+            why = "".join(c if c.isprintable() else " " for c in err.read(CAP).decode("utf-8", "replace"))
+            raise AdapterError(f"`gh {args[0]} {args[1]}` exited {p.returncode}: {' '.join(why.split())[:200]}")
+        return out.read(CAP)
 
     def _rows(self, *args):
         """The JSON list of objects one gh call printed."""
