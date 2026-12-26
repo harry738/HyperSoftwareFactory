@@ -376,14 +376,14 @@ def test_council_records_of_the_wrong_shape_are_a_problem_not_a_crash():
 
 
 def test_a_corrupt_line_makes_earned_l0_and_is_named():
+    h = full()
+    assert h.earned() == "L3"
     for name, path in FILES.items():
+        good, n = (h.path / path).read_bytes(), len(getattr(h, name)) + 1
         for bad in (b'{"at": "2026-01-02T00:0', b"[1, 2]", b"\xff\xfe{}", b"[" * 100000):
-            h = full()
-            assert h.earned() == "L3"
-            with (h.path / path).open("ab") as f:
-                f.write(bad + b"\n")
-            n = len(getattr(h, name)) + 1
+            (h.path / path).write_bytes(good + bad + b"\n")
             rep = autonomy.report(h.path, "demo", NOW)
+            (h.path / path).write_bytes(good)
             assert rep["earned"] == "L0" and not any(lv["met"] for lv in rep["levels"].values()), (name, rep["levels"])
             assert any(p.startswith(f"{Path(path).name}:{n}:") for p in rep["problems"]), (name, bad[:20], rep["problems"])
 
