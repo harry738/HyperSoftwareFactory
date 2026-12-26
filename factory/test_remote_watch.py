@@ -458,6 +458,234 @@ def test_old_dedupe_keys_are_dropped():
     assert h.keys() == []
 
 
+def test_a_lockout_and_a_flood_are_alerted_once_each():
+    """state.json's own two flags, which no project's file shows: critical, once, and again only after they were cleared."""
+    h = started()
+    h.state.update(locked=False, flooded=False)
+    assert h.keys() == []
+    h.state.update(locked=True, flooded=True)
+    messages = h.scan()
+    since = at(h.minute)
+    assert [(m["kind"], m["severity"], m["key"]) for m in messages] == [
+        ("alert", "critical", f"lock:{since}"), ("alert", "critical", f"flood:{since}")], messages
+    assert "unlock" in messages[0]["text"] and "reset-state" in messages[1]["text"], messages
+    assert h.keys() == [] and h.result["ok"] is True
+    for _ in range(3):  # still locked long after a dedupe key would be forgotten
+        assert h.keys(minutes=20 * 24 * 60) == []
+    h.state["locked"] = False
+    assert h.keys() == []
+    h.state["locked"] = True
+    assert h.keys() == [f"lock:{at(h.minute)}"], "a second lockout is news; the flood that never ended is not"
+    off = {"needs_human": False, "line": False, "red_base": False, "quota": False, "budget": False, "ready": False}
+    h = Home(remote_block={"alerts": off})  # no switch turns them off, and a first scan sends them too
+    h.state = {"locked": None}  # check_totp takes anything but false as locked, so this is a lockout as well
+    assert h.keys()[0] == f"lock:{at(h.minute)}"
+
+
+def test_a_project_put_back_alerts_what_happens_from_then_on():
+    """What was alerted before it was taken off the list does not silence the same thing happening afterwards."""
+    h = started()
+    h.state["locked"] = True  # for the whole test: alerted here, and not again because a project came back
+    assert h.keys() == [f"lock:{at(h.minute)}"]
+    line, red = {"lint": [1, 2, 3]}, ["lint"]
+    h.event(move("004-x", "build", "needs-human"), move("005-y", "intake", "needs-info"))
+    h.write("jobs/stopped-checks.json", line)
+    h.write("jobs/red-base.json", red)
+    h.write("jobs/stopped-checks.json", line, project="beta")
+    first = h.keys()
+    assert [k.split(":")[0] for k in first] == ["nh", "ni", "line", "red", "line"], first
+    h.block["projects"] = ["beta"]
+    h.save()
+    assert h.keys() == []
+    h.event(move("004-x", "needs-human", "build"), move("005-y", "needs-info", "intake"))
+    for name in ("stopped-checks.json", "red-base.json"):
+        (h.jobs() / name).unlink()
+    h.block["projects"] = ["alpha", "beta"]
+    h.save()
+    assert h.keys() == [WATCHING.format("alpha")]
+    h.event(move("004-x", "build", "needs-human"), move("005-y", "intake", "needs-info"))
+    h.write("jobs/stopped-checks.json", line)
+    h.write("jobs/red-base.json", red)
+    assert h.keys() == first[:4], "beta's line never recovered, so it is not alerted again"
+    assert h.keys() == []
+
+
+def test_a_job_that_stops_again_after_the_events_file_was_replaced():
+    h = started()
+    h.event(move("004-x", "build", "needs-human"), move("005-y", "review", "approve"))
+    h.event(move("004-x", "build", "needs-human"), project="beta")
+    first = h.keys()
+    assert first == ["nh:alpha:004-x:1", "ap:alpha:005-y:1", "nh:beta:004-x:1"]
+    (h.jobs() / "events.jsonl").unlink()
+    h.event(move("009-other", "spec", "build"))
+    assert [m["kind"] for m in h.scan()] == ["notice"]
+    h.event(move("004-x", "build", "needs-human"), move("005-y", "review", "approve"))
+    h.event(move("004-x", "build", "needs-human"), project="beta")  # and beta's file was not replaced
+    assert h.keys() == first[:2]
+
+
+def test_an_events_file_emptied_and_put_back_is_history():
+    h = Home()
+    h.event(move("001-a", "build", "needs-human"), move("002-b", "build", "needs-human"))
+    h.scan()
+    path = h.jobs() / "events.jsonl"
+    kept = path.read_bytes()
+    for emptied in (b"", kept[:20], None):  # to nothing, to half a row, and to nothing and then removed
+        path.write_bytes(emptied or b"")
+        assert [m["kind"] for m in h.scan()] == ["notice"], emptied
+        assert h.keys() == [], emptied
+        if emptied is None:
+            path.unlink()
+            assert h.keys() == []
+        path.write_bytes(kept)
+        messages = h.scan()
+        assert [m["kind"] for m in messages] == ["notice"] and "may have been missed" in messages[0]["text"], messages
+        assert h.keys() == []
+        h.event(move("003-c", "build", "needs-human"))
+        assert h.keys() == ["nh:alpha:003-c:1"], emptied
+
+
+def test_a_row_that_cannot_be_handled_costs_only_itself():
+    """The offset is past the whole batch before its rows are read, so no row may stop the ones after it."""
+    h = started()
+    huge = 10 ** 400  # valid JSON, and too large for a float
+    h.event(move("001-a", "build", "needs-human"), move("002-b", "build", "approve", cost_usd=huge),
+            move("003-c", "build", "needs-human"))
+    messages = h.scan()
+    assert [m["key"] for m in messages] == ["nh:alpha:001-a:1", "ap:alpha:002-b:1", "nh:alpha:003-c:1"], messages
+    assert "$" not in messages[1]["text"] and h.result["ok"] is True, messages[1]
+    real = remote._move
+    remote._move = lambda w, row: real(w, row) if row["job"] != "005-e" else 1 // 0  # whatever else a row could do
+    try:
+        h.event(*(move(job, "build", "needs-human") for job in ("004-d", "005-e", "006-f")))
+        found = h.keys()
+    finally:
+        remote._move = real
+    assert found[:2] == ["nh:alpha:004-d:1", "nh:alpha:006-f:1"], found
+    assert len(found) == 3 and found[2].startswith("scan:alpha:events.jsonl ") and "ZeroDivisionError" in found[2], found
+    assert h.keys() == [] and h.result["ok"] is True
+
+
+def test_a_number_too_large_for_a_float_is_no_number():
+    huge = 10 ** 400
+    h = started()
+    h.config(daily_budget_usd=2)
+    h.write("jobs/001/usage.jsonl", "".join(json.dumps({"day": "2026-12-06", "cost_usd": c}) + "\n" for c in (huge, 3)))
+    h.write("quota-status.json", {"5h": {"utilization": huge, "reset_at": LATER}, "blind": False})
+    assert h.keys() == ["budget:alpha:2026-12-06"] and h.result["ok"] is True, h.result
+    h.config(daily_budget_usd=huge, quota_5h_pct=huge)
+    assert h.keys() == ["scan:alpha:config.json: quota_5h_pct is not a percentage from 1 to 100",
+                        "scan:alpha:config.json: daily_budget_usd is not a number"]
+
+
+def test_an_alert_that_failed_comes_with_the_next_scan():
+    """A source marks a condition as alerted once its alert is out, not before."""
+    real = remote._alert
+    for part in ("line", "line-ok", "red", "quota", "budget", "quiet"):
+        h = started(remote_block={"alerts": {"quiet_minutes": 5}}, projects=("alpha",))
+        if part.startswith("line"):
+            path = h.write("jobs/stopped-checks.json", {"lint": [1, 2, 3]})
+        if part == "line-ok":
+            h.scan()
+            path.unlink()
+        if part == "red":
+            h.write("jobs/red-base.json", ["lint"])
+        if part == "quota":
+            h.write("quota-status.json", {"5h": {"utilization": 1.0, "reset_at": LATER}})
+        if part == "budget":
+            h.config(daily_budget_usd=1)
+            h.write("jobs/001/usage.jsonl", json.dumps({"day": "2026-12-06", "cost_usd": 3}) + "\n")
+        if part == "quiet":
+            h.write("jobs/001/job.json", {"stage": "build"})
+
+        def fails(severity, key, text):
+            if key.startswith(part + ":"):
+                raise RecursionError
+            return real(severity, key, text)
+        remote._alert = fails
+        try:
+            found = h.keys(minutes=6 if part == "quiet" else 1)
+        finally:
+            remote._alert = real
+        assert len(found) == 1 and found[0].startswith("scan:alpha:"), (part, found)
+        found = h.keys()
+        assert len(found) == 1 and found[0].startswith(f"{part}:alpha:"), (part, found)
+        assert h.keys() == [], part
+
+
+def test_every_working_stage_can_go_quiet():
+    """Every stage of factory/bin/job but the five where a job waits for a person or has ended."""
+    for stage in ("intake", "spec", "build", "gate", "review", "merging", "council"):
+        h = started(remote_block={"alerts": {"quiet_minutes": 30}}, projects=("alpha",))
+        h.write("jobs/004-x/job.json", {"id": "004-x", "stage": stage})
+        assert h.keys(minutes=29) == [], stage
+        messages = h.scan()
+        assert [m["key"] for m in messages] == [f"quiet:alpha:{at(1)}"] and stage in messages[0]["text"], (stage, messages)
+
+
+def test_a_clock_that_was_ahead_does_not_silence_the_quiet_alert():
+    month = 30 * 24 * 60
+    h = started(remote_block={"alerts": {"quiet_minutes": 60}}, projects=("alpha",))
+    h.write("jobs/001-a/job.json", {"id": "001-a", "stage": "build"})
+    h.event(move("001-a", "spec", "build", at=at(month)))  # stamped a month ahead, and read by a clock that is right
+    assert h.keys() == [] and h.keys(minutes=58) == []
+    assert h.keys(minutes=2) == [f"quiet:alpha:{at(2)}"], "a row counts from when it was read, at the latest"
+    h = started(remote_block={"alerts": {"quiet_minutes": 60}}, projects=("alpha",))
+    h.write("jobs/001-a/job.json", {"id": "001-a", "stage": "build"})
+    h.event(move("001-a", "spec", "build", at=at(month)))
+    assert h.keys(minutes=month) == []  # the scan's own clock is ahead as well, for one scan
+    h.event(move("001-a", "build", "review", at=at(60)))
+    h.minute = 60
+    assert h.keys() == [] and h.keys(minutes=59) == []
+    assert h.keys() == [f"quiet:alpha:{at(61)}"]
+
+
+def test_a_file_that_is_busy_is_read_again():
+    """Windows refuses to open a file the engine is replacing at that moment: that is not a failure either."""
+    h = started()
+    path, waits, sleep, read = h.write("jobs/stopped-checks.json", {"lint": [1]}), [], remote.time.sleep, Path.read_bytes
+    busy = [True]
+
+    def read_bytes(p):
+        if p == path and busy:
+            raise PermissionError(13, "Access is denied", str(p))
+        return read(p)
+    remote.time.sleep, Path.read_bytes = lambda s: (waits.append(s), busy.clear()), read_bytes
+    try:
+        assert h.keys() == ["line:alpha:lint"] and h.result["ok"] is True and len(waits) == 1
+        remote.time.sleep = waits.append
+        busy.append(True)  # and one that stays unreadable is
+        assert h.keys() == ["scan:alpha:stopped-checks.json: PermissionError"] and len(waits) == 2
+    finally:
+        remote.time.sleep, Path.read_bytes = sleep, read
+
+
+def test_two_names_never_share_a_key():
+    """What is shown of a name is cut and cleaned, so names that look alike are told apart by the whole name."""
+    h = started()
+    names = ["lint", "lint\nA", "lint\nB", " lint", "li\u202ent", "x" * 300, "x" * 300 + "y", "ci/circleci: build"]
+    h.write("jobs/stopped-checks.json", {name: [i] for i, name in enumerate(names)})
+    messages = h.scan()
+    keys = [m["key"] for m in messages]
+    assert len({*keys}) == len(names) and all(k.startswith("line:alpha:") for k in keys), keys
+    assert "line:alpha:lint" in keys and "line:alpha:ci/circleci: build" in keys, "a plain name is its own key"
+    assert len({m["text"].split(",")[0] for m in messages}) == len(names), "two of the texts read the same"
+    h.write("jobs/stopped-checks.json", {name: [1] for name in names if name != "lint\nA"})
+    messages = h.scan()
+    assert len(messages) == 1 and messages[0]["key"].startswith("line-ok:alpha:lint"), messages
+    assert not messages[0]["text"].endswith(" lint"), "lint itself still stops the line"
+    h.write("jobs/stopped-checks.json", {name: [1] for name in names})
+    assert len(h.keys()) == 1
+
+    rows = [("1", "2:3"), ("1:2", "3"), ("1", "2"), ("1:2", "2"), ("004-" + "a" * 200 + "b", 1), ("004-" + "a" * 200 + "c", 1)]
+    h.event(*(move(job, "build", "needs-human", round) for job, round in rows))
+    keys = h.keys()
+    assert len({*keys}) == len(rows) and all(k.startswith("nh:alpha:") for k in keys), keys
+    h.event(move("1", "needs-human", "build"))  # this one left; the job whose id starts the same did not
+    h.event(*(move(job, "build", "needs-human", round) for job, round in rows))
+    assert h.keys() == [keys[0], keys[2]]
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

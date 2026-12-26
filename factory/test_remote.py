@@ -96,6 +96,16 @@ def test_malformed_envelopes():
             raise AssertionError(f"{what}: {e}") from None
 
 
+def test_the_size_cap_is_32_kib():
+    raw = json.dumps(ENVELOPE).encode()
+    for size, fits in ((32 * 1024, True), (32 * 1024 + 1, False)):  # the design's number, not the module's
+        folder = inbox(raw + b" " * (size - len(raw)))
+        if fits:
+            assert remote.read_envelope(folder, "41.json", 40) == ENVELOPE
+        else:
+            refused("malformed", remote.read_envelope, folder, "41.json", 40)
+
+
 def test_a_seq_already_handled_is_refused():
     for through in (41, 42):
         refused("malformed", remote.read_envelope, inbox(ENVELOPE), "41.json", through)
@@ -220,6 +230,14 @@ def test_commands_parse():
     assert remote.parse("/ok 3f9c0d1e2a4b5c6d", config, set()).totp is None
 
 
+def test_a_job_id_is_as_long_as_the_engine_makes_it():
+    """job's slugify() takes four words of the title, whatever their length; a folder's name ends at 255 characters."""
+    config = remote.remote_config(CONFIG)
+    long = ("012-internationalizationresponsibilities-misconfigurationhandlingmiddleware-authenticationmiddleware-refactor")
+    for job in (long, "004-" + "a" * 251):
+        assert remote.parse(f"/stop alpha {job}", config, set()).job == job
+
+
 def test_commands_refused():
     config = remote.remote_config(CONFIG)
     cases = {
@@ -235,7 +253,7 @@ def test_commands_refused():
         "unlisted project": ["/status gamma", "/status ALPHA", "/jobs all", "/resume all", "/stop all 4", "/status ../x",
                              "/pause ALL", "/status alpha\u00a0x"],
         "bad job id": ["/job alpha dark-mode", "/job alpha 4-", "/job alpha 004-Dark", "/job alpha 4/../5",
-                       "/job alpha -4", "/job alpha ٤", "/job alpha #4", "/job alpha 4-" + "a" * 81,
+                       "/job alpha -4", "/job alpha ٤", "/job alpha #4", "/job alpha 4-" + "a" * 254,
                        "/job alpha " + "9" * 4000, "/stop alpha --help"],
         "bad approval": ["/ok 3f9c", "/ok 3F9C0D1E2A4B5C6D", "/ok 492039 3f9c0d1e2a4b5c6d", "/cancel all"],
         "bad code": ["/ok 3f9c0d1e2a4b5c6d 49203", "/ok 3f9c0d1e2a4b5c6d 4920390", "/ok 3f9c0d1e2a4b5c6d ٤٩٢٠٣٩",

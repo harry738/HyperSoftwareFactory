@@ -203,6 +203,48 @@ def test_text_from_outside_is_one_clean_line():
     assert len(lines(path)) == 3 and remote.audit_verify(path, KEY, state["audit_head"]) is None
 
 
+def test_every_row_that_is_written_can_be_followed():
+    """An append reads only the log's end to find the anchored row, so no row may be longer than what it reads."""
+    path, state = log(1)
+    before, head = path.read_bytes(), dict(state["audit_head"])
+    for value in ({"a": "x" * 100000}, ["x" * 70000], ["alpha"], ("alpha",), 1.5, 10 ** 5000):  # a list goes in as text
+        try:
+            remote.audit_append(path, KEY, state, {**ROW, "reason": value}, NOW)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"written: {str(type(value))}")
+        assert path.read_bytes() == before and state["audit_head"] == head
+    free = [field for field in remote.ROW if field not in ("totp", "decision")]
+    for longest in (10 ** 4299, "🙂" * 5000):  # 4300 digits: the most Python reads or writes
+        remote.audit_append(path, KEY, state, {**dict.fromkeys(free, longest), "decision": "ran"}, NOW)
+        remote.audit_append(path, KEY, state, ROW, NOW)
+    assert remote.audit_verify(path, KEY, state["audit_head"]) is None
+
+
+def test_a_long_job_id_is_kept_whole():
+    path, state = log(0)
+    job = "004-" + "a" * 251
+    assert remote.audit_append(path, KEY, state, {**ROW, "job": job}, NOW)["job"] == job
+
+
+def test_a_log_that_cannot_be_opened_is_named():
+    path, state = log()
+    folder = path.with_name("folder")
+    folder.mkdir()  # opening it fails, as a file with the wrong owner would
+    said = remote.audit_verify(folder, KEY, state["audit_head"])
+    assert said and said.startswith("audit.jsonl cannot be read") and "folder" not in said, said
+    assert refused(remote.audit_append, folder, KEY, state, ROW, NOW).reason == "audit"
+
+
+def test_thirty_refusals_in_an_hour_need_no_summary():
+    path, state = log(0)
+    for _ in range(30):
+        remote.audit_refused(path, KEY, state, remote.Refused("malformed", "what was wrong"), {}, NOW)
+    remote.audit_hour(path, KEY, state, NOW + timedelta(hours=1))
+    assert len(lines(path)) == 31 and state["refusals"] is None
+
+
 def test_refusals_past_thirty_in_an_hour_are_one_summary_row():
     path, state = log(0)
     who = {"inbox_seq": 7, "from": 5, "chat": 5}

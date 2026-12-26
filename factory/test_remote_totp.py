@@ -127,6 +127,34 @@ def test_a_state_that_does_not_say_unlocked_is_locked():
         assert remote.check_totp(state, KEY, remote.totp(KEY, STEP), NOW) == "locked", state
 
 
+def test_a_code_that_matches_no_step_is_never_ok():
+    """Whatever totp_last_step holds. -1 is a "none yet" somebody could write: it is one, and lets nothing else in."""
+    for code in (wrong(), "abc", "", None, 123456):
+        for last in (-1, -10 ** 12):
+            state = {**fresh(), "totp_last_step": last}
+            assert remote.check_totp(state, KEY, code, NOW) == "bad", (last, code)
+            assert state["totp_last_step"] == last and len(state["totp_failures"]) == 1, state
+    state = {**fresh(), "totp_last_step": -1}
+    assert remote.check_totp(state, KEY, remote.totp(KEY, STEP), NOW) == "ok" and state["totp_last_step"] == STEP
+
+
+def test_a_state_that_cannot_show_a_replay_confirms_nothing():
+    missing = object()
+    bad = [("totp_last_step", v) for v in (missing, None, "0", -0.5, float("-inf"), float("nan"), False)]
+    bad += [("totp_failures", v) for v in (missing, None, {}, "", [None], [{}], [{"at": 5}])]
+    for field, value in bad:
+        state = {k: v for k, v in {**fresh(), field: value}.items() if v is not missing}
+        before = dict(state)
+        for code in (remote.totp(KEY, STEP), wrong(), None):
+            try:
+                got = remote.check_totp(state, KEY, code, NOW)
+            except remote.Refused as e:
+                assert e.reason == "bad state" and field in e.detail and str(code) not in str(e), e
+            else:
+                raise AssertionError(f"{field} {value!r}: {got}")
+            assert state == before, state
+
+
 def test_the_state_never_holds_a_code():
     state = fresh()
     for code in (remote.totp(KEY, STEP), wrong()):
