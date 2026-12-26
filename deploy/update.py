@@ -126,7 +126,7 @@ def name_stale_images(images, version, head):
     if not (isinstance(images, list) and all(isinstance(i, str) for i in images)):
         print("The central containers.images could not be read: project images were not checked.")
         return
-    sys.stdout.reconfigure(errors="backslashreplace")  # Windows: a name or docker message outside the console's codepage
+    sys.stdout.reconfigure(errors="backslashreplace")  # Windows: the console's codepage may lack a character
     commit, stale = git("rev-parse", "HEAD").stdout.strip(), False
     for image in dict.fromkeys(i for i in images if i != BUILT):
         res = subprocess.run([*DOCKER, "image", "inspect", "--format", "{{json .Config.Labels}}", image],
