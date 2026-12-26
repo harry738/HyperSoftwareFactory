@@ -1,0 +1,3 @@
+### Added
+
+- `RM-096`: `factory/bin/remote.py`, the remote command contract as a library (remote operations design, slice 1): it checks an inbox envelope field by field and reads it only from a regular file under 32 KiB, refuses a sender that is not the operator's private chat, validates the central config.json's `remote` block (off by default; a project may only opt out), and parses the fixed command set into a command and its class (read, tighten, loosen). Everything else is refused with a named reason that never repeats what was typed. Nothing uses it yet: no process listens, serves or runs a command.
