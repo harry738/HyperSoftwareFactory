@@ -73,7 +73,7 @@ Commands assume the container deploy, run from the repo root with `dc` short for
 
 ## Resume
 
-6. **Start the services.** When it starts, before it takes a request, the launcher removes every job container an earlier launcher on the work volume left (label `factory.volume`), and the private networks (`factory.run`). `dc logs launcher` has a `could not list` or `could not remove` line if Docker refused; run step 4 again then. `control` starts, but with the stop files in place it starts no loop:
+6. **Start the services.** When it starts, before it takes a request, the launcher removes every job container an earlier launcher on the work volume left (label `factory.volume`), and the private networks (`factory.run`). `dc logs launcher` has a `could not list` or `could not remove` line if Docker refused: run step 4 again, then this step again, because step 4 stops the launcher and the model proxy. `control` starts, but with the stop files in place it starts no loop:
 
    ```sh
    dc up -d

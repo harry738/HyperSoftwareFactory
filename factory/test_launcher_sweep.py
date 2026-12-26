@@ -130,6 +130,14 @@ def test_a_container_that_went_by_itself_is_not_called_a_leftover():
     assert "held" in out and "gone" not in out, out
 
 
+def test_the_runbook_starts_the_launcher_again_after_a_failed_sweep():
+    """Step 4 stops launcher and egress-model; only step 6's `dc up -d` starts them again."""
+    runbook = (BIN.parents[1] / "docs" / "runbooks" / "emergency-stop.md").read_text(encoding="utf-8")
+    step = runbook[runbook.index("\n6. "):runbook.index("\n7. ")]
+    assert "could not list" in step and "could not remove" in step and "dc up -d" in step, step
+    assert "run step 4 again, then this step again" in step, step
+
+
 if __name__ == "__main__":
     for name, test in list(globals().items()):
         if name.startswith("test_"):
