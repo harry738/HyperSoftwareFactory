@@ -19,8 +19,10 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 from collections import namedtuple
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -40,6 +42,8 @@ TERMINAL = {"watched", "superseded", "healthy", "rolled-back", "rollback-failed"
 SHA = re.compile(r"[0-9a-f]{40}")
 ID = re.compile(r"\d{14}-[0-9a-f]{12}")
 TIMEOUT = 60  # seconds for one git or gh call; no answer by then is a failed call, never a result
+MAX_COMMITS = 50  # a pull request with more is reverted by hand
+MARKER = "<!-- factory -->"  # on everything the factory posts, as in factory/bin/job
 
 Project = namedtuple("Project", "folder repo jobs base config gh")
 
@@ -93,11 +97,15 @@ def gh(p, *args):
     return run([*p.gh, *args], p.repo)
 
 
-def api(p, path):
+def gh_json(p, *args):
     try:
-        return json.loads(gh(p, "api", f"repos/{{owner}}/{{repo}}/{path}"))
+        return json.loads(gh(p, *args))
     except ValueError:
-        raise Refused(f"GitHub's answer for {path} is not JSON") from None
+        raise Refused(f"the answer of gh {' '.join(args[:2])} is not JSON") from None
+
+
+def api(p, path):
+    return gh_json(p, "api", f"repos/{{owner}}/{{repo}}/{path}")
 
 
 def pulls(p, sha):
@@ -246,6 +254,108 @@ def open_release(p, sha):
     r = save(p, r)
     record(p, r, None)
     return r
+
+
+# ---- Revert pull requests ---------------------------------------------------
+
+
+class NoRevert(Refused):
+    """The engine can't make this revert: the release records why under `key`, and a person makes it."""
+
+    def __init__(self, key, why):
+        super().__init__(why)
+        self.key = key
+
+
+def revert_args(p, r):
+    """(what `git revert` needs to undo a release's commit, the pull request behind it or None), by the shape its merge
+    left. Refused when that is not certain: half a revert would look like a whole one."""
+    sha = r["merge_sha"]
+    parents = git(p, "rev-list", "--parents", "-n", "1", sha).split()[1:]
+    try:
+        pull = pull_of(p, sha)
+    except Refused:
+        if len(parents) < 2:
+            raise
+        pull = None  # a merge commit is undone the same way whichever pull request it was
+    if len(parents) > 1:
+        return ["-m", "1", sha], pull
+    if not pull:
+        if r["pr"]:
+            raise Refused(f"GitHub no longer lists #{r['pr']} for {sha}")
+        return [sha], None
+    number, n = pull["number"], api(p, f"pulls/{pull['number']}").get("commits")
+    if type(n) is not int or not 1 <= n <= MAX_COMMITS:
+        raise Refused(f"#{number} has {n} commits; the engine reverts 1 to {MAX_COMMITS}")
+    if n == 1:
+        return [sha], pull
+    landed = 0  # how many commits in a row, ending at sha, came from this pull request
+    for line in git(p, "rev-list", "--first-parent", "--parents", "-n", str(n), sha).splitlines():
+        commit, *above = line.split()
+        if len(above) != 1 or number not in [x["number"] for x in pulls(p, commit)]:
+            break
+        landed += 1
+    # A squash leaves one commit and a rebase all n. GitHub drops some commits when it rebases (merges, empty ones),
+    # and a commit that is not the last of its pull request sees only part of it: neither may pass for a squash.
+    if pull.get("merge_commit_sha") != sha or landed not in (1, n):
+        raise Refused(f"#{number} has {n} commits and {landed} of them end at {sha[:12]}: not a squash or a whole rebase")
+    return [sha] if landed == 1 else [f"{sha}~{n}..{sha}"], pull
+
+
+def push_revert(p, branch, args):
+    """Push a branch that reverts on top of origin/<base>, made in a temporary worktree and never the main checkout."""
+    folder = tempfile.mkdtemp(prefix="factory-revert-")
+    tree = os.path.join(folder, "repo")
+    try:
+        git(p, "worktree", "add", "--detach", tree, f"origin/{p.base}")
+        res = call(["git", "revert", "--no-edit", *args], tree)
+        if res.returncode:
+            conflicts = call(["git", "diff", "--name-only", "--diff-filter=U"], tree).stdout.splitlines()
+            call(["git", "revert", "--abort"], tree)
+            if conflicts:
+                raise NoRevert("revert_conflict", f"git revert conflicts in {', '.join(conflicts)}")
+            raise NoRevert("revert_manual", f"git revert failed: {(res.stderr or res.stdout).strip()}")
+        run(["git", "push", "origin", f"HEAD:refs/heads/{branch}"], tree)
+    finally:
+        call(["git", "worktree", "remove", "--force", tree], p.repo)
+        shutil.rmtree(folder, ignore_errors=True)
+        call(["git", "worktree", "prune"], p.repo)
+
+
+def open_revert(p, r):
+    """Open the pull request that undoes a release's commit, for a person: the factory merges only jobs, and this has
+    none. Returns the release with revert_pr, or with revert_conflict or revert_manual saying why a person has to make
+    it. When GitHub or the push fails it is Refused and records nothing, and the next call goes on from there."""
+    if r["revert_pr"] or r.get("revert_conflict") or r.get("revert_manual"):
+        return r
+    sha, branch = r["merge_sha"], f"factory/revert-{r['id']}"
+    pushed = git(p, "ls-remote", "origin", f"refs/heads/{branch}")
+    if pushed:  # an earlier call died after its push; a fork's pull request can carry the same branch name
+        found = gh_json(p, "pr", "list", "--head", branch, "--state", "all", "--json", "number,isCrossRepository")
+        if ours := [x["number"] for x in found if x["isCrossRepository"] is False]:
+            return save(p, {**r, "revert_pr": ours[0]})
+    try:
+        try:
+            args, pull = revert_args(p, r)
+        except Refused as e:
+            raise NoRevert("revert_manual", str(e)) from None
+        if not pushed:
+            push_revert(p, branch, args)
+    except NoRevert as e:
+        print(f"{r['id']}: no revert PR, revert {sha[:12]} by hand: {e}")
+        return save(p, {**r, e.key: str(e)})
+    number = pull["number"] if pull else r["pr"]
+    title = f'Revert "{str(pull.get("title"))[:200]}" (#{number})' if pull else f"Revert {sha[:12]}"  # GitHub's limit: 256
+    body = (f"{MARKER}\n{p.base} failed after {sha}, from {f'#{number}' if number else 'a push with no pull request'}: "
+            f"{r['reason']}.\n\nThis undoes it, for release {r['id']}. The factory never merges this pull request; a "
+            "person decides.")
+    url = gh(p, "pr", "create", "--base", p.base, "--head", branch, "--title", title, "--body",
+             proc.footer(body, policy_id(p)), "--label", p.config["labels"]["human_merge"])
+    made = re.search(r"/pull/(\d+)\s*$", url)
+    if not made:
+        raise Refused(f"gh pr create did not print a pull request's address: {url.strip()[:200]}")
+    print(f"{r['id']}: revert PR #{made[1]} waits for a person")
+    return save(p, {**r, "revert_pr": int(made[1])})
 
 
 # ---- Commands ---------------------------------------------------------------

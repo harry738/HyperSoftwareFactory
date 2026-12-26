@@ -58,6 +58,17 @@ def load():
     return module
 
 
+def fixture_git(*args, cwd=None):
+    """A git call that sets up a test, never one the tests judge."""
+    for tries_left in (3, 2, 1, 0):
+        try:
+            return run_git(["git", *args], cwd=cwd).stdout.strip()
+        except AssertionError as e:  # Windows: something can hold a file git just made open for a moment (RM-006)
+            if not (tries_left and "Permission denied" in str(e)):
+                raise
+            time.sleep(0.5)
+
+
 @contextmanager
 def factory():
     """A project whose base `main` has one commit, pushed. Yields its folders and helpers."""
@@ -73,17 +84,11 @@ def factory():
                           GIT_COMMITTER_NAME="t", GIT_AUTHOR_EMAIL="t@example.test",
                           GIT_COMMITTER_EMAIL="t@example.test")
         repo, origin = work / "repo", tmp / "origin.git"
-        run_git(["git", "init", "-q", "--bare", "-b", "main", origin])
-        run_git(["git", "clone", "-q", origin, repo])
+        fixture_git("init", "-q", "--bare", "-b", "main", origin)
+        fixture_git("clone", "-q", origin, repo)
 
         def git(*args, cwd=repo):
-            for tries_left in (3, 2, 1, 0):
-                try:
-                    return run_git(["git", *args], cwd=cwd).stdout.strip()
-                except AssertionError as e:  # Windows: a scanner can hold a new object file open for a moment (RM-006)
-                    if not (tries_left and "Permission denied" in str(e)):
-                        raise
-                    time.sleep(0.5)
+            return fixture_git(*args, cwd=cwd)
 
         def commit(name, text=None):
             """Commit a file on the current branch. Its sha."""
