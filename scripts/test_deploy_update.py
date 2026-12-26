@@ -38,6 +38,12 @@ with open(os.environ["FAKE_RECORD"], "a") as f:
     head = subprocess.run(["git", "rev-parse", "--short=7", "HEAD"], capture_output=True, text=True).stdout.strip()
     f.write(json.dumps({"argv": argv, "head": head,
                         "env": {k: v for k, v in os.environ.items() if k.startswith("HSF_")}}) + "\n")
+if argv[:2] == ["image", "inspect"]:  # cfg["images"]: name -> its labels, or "garbled"; any other name is missing
+    if argv[-1] not in cfg.get("images", {}):
+        sys.exit(f"Error response from daemon: No such image: {argv[-1]}")
+    labels = cfg["images"][argv[-1]]
+    print(labels if labels == "garbled" else json.dumps(labels))
+    sys.exit(0)
 rest = argv[argv.index("compose") + 3:]  # after compose -f deploy/compose.yaml
 if rest[:4] == ["exec", "-T", "control", "python"]:
     code, deadline = rest[5], str(cfg.get("holder_deadline", rest[7]))
@@ -49,9 +55,12 @@ if rest[:4] == ["exec", "-T", "control", "python"]:
     env.update(HOME=os.environ["FAKE_HOME"], USERPROFILE=os.environ["FAKE_HOME"])
     sys.exit(subprocess.call([sys.executable, "-c", code, os.environ["FAKE_BIN"], deadline], env=env))
 if rest[:5] == ["exec", "-T", "control", "factory", "--version"]:
-    if not cfg["running"]:
+    if not cfg["running"] or cfg.get("version_fails"):
         sys.exit(1)
     print(cfg["identity"])
+    sys.exit(0)
+if rest[:1] == ["ps"]:
+    print("0123abcd" if cfg["running"] else "")
     sys.exit(0)
 if rest[:1] == ["build"]:
     time.sleep(cfg.get("build_sleep", 0))
@@ -128,6 +137,9 @@ class Case:
     def verbs(self):
         out = []
         for c in self.calls():
+            if "compose" not in c["argv"]:  # docker image inspect
+                out.append(c["argv"][1])
+                continue
             rest = c["argv"][c["argv"].index("compose") + 3:]
             out.append("holder" if rest[3:4] == ["python"] else "version" if rest[3:4] == ["factory"] else rest[0])
         return out
@@ -191,6 +203,17 @@ def test_a_stopped_control_is_refused():
     head = case.short()
     case.configure(running=False)
     refused(case, case.update(), "start the services first", head)
+
+
+def test_a_running_control_that_cannot_report_a_version_is_not_called_stopped():
+    case = Case()
+    case.advance()
+    head = case.short()
+    case.configure(version_fails=True)
+    res = case.update()
+    refused(case, res, "control is running but cannot report its version", head)
+    assert "Updating by hand" in res.stderr and "not running" not in res.stderr, res.stderr
+    assert "\n### Updating by hand\n" in (ROOT / "deploy" / "README.md").read_text(encoding="utf-8")
 
 
 def test_already_up_to_date_builds_nothing():
@@ -292,6 +315,61 @@ def test_an_update_runs_holder_merge_build_up_and_version_check_in_order():
     assert lines[0] == f"updated {old} -> hsf 0.2.0+{new}", lines
     assert "dc exec -d" in lines[1], lines
     assert all(lockable(case.lock(p)) for p in ("alpha", "beta", "gamma"))
+
+
+REVISION = "org.opencontainers.image.revision"
+
+
+def updated_with(config, images=lambda case: {}):
+    """A finished update of a home whose central config.json is `config`, with images(case) in the stand-in."""
+    case = Case()
+    (case.home / "factory-home" / "config.json").write_text(config if isinstance(config, str) else json.dumps(config))
+    case.new = case.advance()
+    case.configure(after=f"hsf 0.2.0+{case.new}", images=images(case))
+    res = case.update()
+    assert res.returncode == 0 and res.stderr == "", (res.stdout, res.stderr)
+    assert res.stdout.startswith("updated "), res.stdout
+    return case, res.stdout
+
+
+def listed(*images):
+    return {"containers": {"images": list(images)}}
+
+
+def test_project_images_left_on_another_build_are_named_and_not_rebuilt():
+    names = [f"software-factory:{p}" for p in ("alpha", "beta", "gamma", "delta", "epsilon")]
+    case, out = updated_with(listed("software-factory:local", *names, names[0]), lambda _: {
+        names[0]: {REVISION: "1111111"}, names[1]: {REVISION: ""}, names[2]: None, names[3]: "garbled"})
+    lines = [l for l in out.splitlines() if l.startswith("project image ")]
+    assert len(lines) == 5 and all(n in l and case.new in l for n, l in zip(names, lines)), out
+    assert "built from 1111111" in lines[0], lines
+    assert "none recorded" in lines[1] and "none recorded" in lines[2], lines
+    assert all("missing or cannot be inspected" in l for l in lines[3:]), lines
+    assert "No such image" in lines[4], lines
+    assert f"--build-arg HSF_VERSION=0.2.0 --build-arg HSF_REVISION={case.new} " in out, out
+    assert "own build arguments" in out, out
+    assert case.verbs() == ["version", "holder", "build", "up", "version"] + ["inspect"] * 5, case.verbs()
+
+
+def test_a_project_image_on_the_new_build_is_not_named():
+    # The short commit update.py stamps, and a full one. The base image is not in this list.
+    case, out = updated_with(listed("software-factory:alpha", "software-factory:beta"), lambda case: {
+        "software-factory:alpha": {REVISION: case.new},
+        "software-factory:beta": {REVISION: git(case.seed, "rev-parse", "HEAD")}})
+    assert "project image" not in out and case.verbs()[-2:] == ["inspect", "inspect"], (out, case.verbs())
+
+
+def test_only_the_base_image_makes_no_inspect_call_and_no_extra_output():
+    for config in ({}, listed("software-factory:local")):
+        case, out = updated_with(config)
+        assert case.verbs() == ["version", "holder", "build", "up", "version"], case.verbs()
+        assert len(out.splitlines()) == 2, out
+
+
+def test_an_unreadable_image_list_is_said_and_does_not_fail_the_update():
+    for config in ("{", {"containers": []}, listed(1), {"containers": {"images": "software-factory:alpha"}}):
+        case, out = updated_with(config)
+        assert "project images were not checked" in out and "inspect" not in case.verbs(), (out, case.verbs())
 
 
 def test_a_wrong_identity_after_up_fails():
