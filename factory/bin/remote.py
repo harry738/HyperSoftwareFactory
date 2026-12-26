@@ -9,6 +9,10 @@ here listens, serves, starts a process or writes under work/.
   parse(text, config, opted_out)      a message's text as a Command
   scan(home, state, now)              the watchdog: alerts from the files the engine writes, each once
   check_totp(state, key, code, now)   the one-time code of a loosen command: its window, replay and the lockout
+  audit_append(path, key, state, row, now)  one row on the hash-chained, signed audit log, anchored in the state
+  audit_refused(path, key, state, refusal, row, now)  a refusal's row, or only a count past 30 an hour for its reason
+  audit_hour(path, key, state, now)   the summary rows of an hour that went past that limit, once it is over
+  audit_verify(path, key, state_head, heartbeat_head)  what is wrong with the log, or None
 
 Everything in the inbox is untrusted: the process that writes it talks to Telegram. What is not exactly right raises
 Refused, whose `reason` is a fixed name. A detail never repeats an argument, which could be a one-time code.
@@ -18,6 +22,7 @@ import hashlib
 import hmac
 import json
 import math
+import os
 import re
 import struct
 import time
@@ -27,6 +32,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import NamedTuple
 
+import evidence  # the canonical hash and HMAC of a chained entry, factory/bin/evidence.py
 import proc  # helpers shared by the factory scripts, factory/bin/proc.py
 
 TIME = "%Y-%m-%dT%H:%M:%SZ"  # UTC, as every row the factory writes has it; as text, two of them sort by time
@@ -555,3 +561,134 @@ def check_totp(state, key, code, now=None):
     state["totp_failures"] = [f for f in state["totp_failures"] if f["at"] >= since] + [{"at": now.strftime(TIME)}]
     state["locked"] = len(state["totp_failures"]) >= LOCK_AFTER
     return "replay" if found else "bad"
+
+
+# ---- Audit log -------------------------------------------------------------
+
+AUDIT_KEY = 32  # bytes in remote/audit.key
+NO_AUDIT_KEY = f"remote/audit.key is not {AUDIT_KEY} bytes, so no row can be signed or checked"
+ROW = {"inbox_seq": None, "from": None, "chat": None, "command": None, "project": None, "job": None, "text_sha256": None,
+       "class": None, "step": None, "approval": None, "totp": "n/a", "decision": None, "reason": None, "exit": None}
+TOTP_SAID = ("ok", "bad", "replay", "n/a")
+DECISIONS = ("ran", "refused", "previewed", "expired", "malformed", "locked", "gap", "flooded", "host")
+REFUSALS_AN_HOUR = 30  # rows for one reason; the rest of that hour is one summary row
+
+
+def _audit_key(key):
+    return isinstance(key, bytes) and len(key) == AUDIT_KEY
+
+
+def _mac(key, row):
+    """The HMAC-SHA256 of a row without its mac, as evidence.py signed its version 2 bundles."""
+    return evidence.hmac_sign(key, evidence.entry_hash({k: v for k, v in row.items() if k != "mac"}))
+
+
+def _line_of(row):
+    return json.dumps(row).encode("ascii") + b"\n"
+
+
+def _is_last(path, head):
+    """Whether the log's last row is the one `head` anchors."""
+    try:
+        with path.open("rb") as f:
+            f.seek(max(0, f.seek(0, 2) - 65536))  # clean() keeps every row far shorter than this
+            tail = f.read()
+        return tail.endswith(b"\n") and evidence.entry_hash(json.loads(tail[:-1].rsplit(b"\n", 1)[-1])) == head["hash"]
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
+def audit_append(path, key, state, row, now=None):
+    """Append one row to the audit log at `path` and anchor it in state["audit_head"], which the caller saves at once.
+    `row` holds ROW's fields, those that apply; n, at, hsf, prev and mac are added. With no anchor it starts a chain
+    with its genesis row, in a new file only. Raises, with nothing written, when the log does not end in the anchored
+    row or a field is not one of ROW's: then the command must not run. Returns the row."""
+    if not _audit_key(key):
+        raise Refused("no key", NO_AUDIT_KEY)
+    row = {**ROW, **row}
+    if set(row) != set(ROW) or row["totp"] not in TOTP_SAID or row["decision"] not in DECISIONS:
+        raise ValueError("an audit row takes ROW's fields only, with a decision and a totp result from the fixed lists")
+    head = state.get("audit_head")
+    if head is not None and not _is_last(path, head):
+        raise Refused("audit", "audit.jsonl does not end in the row state.json anchors")
+    row = {"n": 0 if head is None else head["count"] + 1, "at": (now or datetime.now(timezone.utc)).strftime(TIME),
+           **{k: clean(v) if isinstance(v, str) else v for k, v in row.items()}, "hsf": proc.hsf(),
+           "prev": evidence.START if head is None else head["hash"]}
+    row["mac"] = _mac(key, row)
+    try:
+        with path.open("xb" if head is None else "ab") as f:
+            f.write(_line_of(row))
+            f.flush()
+            os.fsync(f.fileno())
+    except FileExistsError:
+        raise Refused("audit", "audit.jsonl is there, and state.json anchors no row of it") from None
+    state["audit_head"] = {"count": row["n"], "hash": evidence.entry_hash(row)}
+    return row
+
+
+def audit_hour(path, key, state, now=None):
+    """Once the hour a refusal was counted in is over, write one row for each reason that went past REFUSALS_AN_HOUR.
+    Every tick calls it, so the row comes even when the refusals stop."""
+    hour, seen = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H"), state.get("refusals")
+    if not seen or seen["hour"] == hour:
+        return
+    for reason, count in seen["counts"].items():
+        if count > REFUSALS_AN_HOUR:
+            audit_append(path, key, state, {
+                "decision": reason if reason in DECISIONS else "refused",
+                "reason": f"{reason}: {count - REFUSALS_AN_HOUR} more in the hour from {seen['hour']}:00Z"}, now)
+    state["refusals"] = None
+
+
+def audit_refused(path, key, state, refusal, row, now=None):
+    """The audit row of a Refused, with `row`'s fields; past REFUSALS_AN_HOUR for its reason it is only counted, in
+    state["refusals"], so a flood of bad messages cannot fill the log."""
+    audit_hour(path, key, state, now)
+    hour = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H")
+    seen = state["refusals"] = state.get("refusals") or {"hour": hour, "counts": {}}
+    seen["counts"][refusal.reason] = count = seen["counts"].get(refusal.reason, 0) + 1
+    if count <= REFUSALS_AN_HOUR:
+        audit_append(path, key, state, {**row, "reason": str(refusal),
+                                        "decision": refusal.reason if refusal.reason in DECISIONS else "refused"}, now)
+
+
+def audit_verify(path, key, state_head, heartbeat_head=None):
+    """What is wrong with the audit log, or None. It names the first row that was altered, removed or moved. The chain
+    cannot show rows cut off its end, so the last row must be the one state.json's audit_head anchors. heartbeat.json,
+    in another volume, may be a tick behind, so the row it anchors must be there; None when it cannot be read. While
+    `serve` runs, a row can be written and its anchor not yet: read the anchors again before believing that one."""
+    if not _audit_key(key):
+        return NO_AUDIT_KEY
+    anchors = [("state.json", state_head)] + ([("heartbeat.json", heartbeat_head)] if heartbeat_head is not None else [])
+    for where, head in anchors:
+        if not (isinstance(head, dict) and type(head.get("count")) is int and isinstance(head.get("hash"), str)):
+            return f"{where} has no valid audit_head, so rows cut off the log's end would not show"
+    last, prev, anchored = -1, evidence.START, {}
+    try:
+        with path.open("rb") as f:
+            for n, line in enumerate(f):
+                try:
+                    row = json.loads(line)
+                    if not isinstance(row, dict) or _line_of(row) != line:
+                        raise ValueError
+                    mac, its_hash = _mac(key, row), evidence.entry_hash(row)
+                except (ValueError, RecursionError):
+                    return f"row {n} is not a row as it was written"
+                if row.get("n") != n or row.get("prev") != prev:
+                    return f"row {n} is missing, out of order or altered: the row in its place does not follow the one before"
+                if not hmac.compare_digest(json.dumps(row.get("mac")), json.dumps(mac)):
+                    return f"row {n} was altered, or signed with another key"
+                last, prev = n, its_hash
+                for where, head in anchors:
+                    if head["count"] == n:
+                        anchored[where] = its_hash == head["hash"]
+    except FileNotFoundError:
+        return "audit.jsonl is missing"
+    for where, head in anchors:
+        if last < head["count"]:
+            return f"log truncated after row {last}, the anchor records {head['count']} ({where})"
+        if not anchored.get(where):
+            return f"the log's row {head['count']} is not the one {where} anchors"
+    if last > state_head["count"]:
+        return f"the log goes on after row {state_head['count']}, the last one state.json anchors"
+    return None
