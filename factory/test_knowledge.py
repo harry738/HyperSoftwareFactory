@@ -93,9 +93,10 @@ def test_a_valid_store_is_clean_and_every_field_is_read():
     assert n.data == GOOD["INV-0007.md"].encode("utf-8")  # the bytes as read: what the revision hash is of
 
 
-def test_windows_newlines_read_the_same():
-    n = load({"INV-0001.md": node("INV-0001", "One.\nTwo.").replace("\n", "\r\n")}).nodes[0]
-    assert (n.id, n.title, n.body) == ("INV-0001", "Title of INV-0001", "One.\nTwo.")
+def test_other_newlines_read_the_same():
+    for newline in ("\r\n", "\r"):
+        n = load({"INV-0001.md": node("INV-0001", "One.\nTwo.").replace("\n", newline)}).nodes[0]
+        assert (n.id, n.title, n.body) == ("INV-0001", "Title of INV-0001", "One.\nTwo."), repr(newline)
 
 
 def test_each_file_is_read_once():
@@ -113,7 +114,7 @@ def test_a_malformed_header_is_refused():
     for text in ("no header\n", "", "\n" + node("INV-0001"), "---\nid: INV-0001\n", node("INV-0001").replace("---\n", "----\n")):
         refused({name: text}, f"nodes/{name}: no header between two --- lines at the top")
     for text, line in ((node("INV-0001", colour="red"), 8), (node("INV-0001").replace("kind:", "kind"), 3),
-                       (node("INV-0001").replace("kind:", "id:"), 3), (node("INV-0001", title="one\u2028id: two"), 6),
+                       (node("INV-0001").replace("kind:", "id:"), 3),
                        (node("INV-0001").replace("kind:", "\nkind:"), 3), (node("INV-0001").replace("kind:", " kind:"), 3)):
         refused({name: text}, f"nodes/{name}: line {line} is not `key: value` with a known key, given once")
     refused({name: node("INV-0001", title="", source=None)}, f"nodes/{name}: the header has no title, source")
@@ -121,14 +122,58 @@ def test_a_malformed_header_is_refused():
     refused({name: node("INV-0001").encode() + b"\xff"}, f"nodes/{name}: not UTF-8")
 
 
+def test_a_header_line_sets_one_field():
+    # str.splitlines() ends a line at each of these, and most editors show them inside one.
+    for ch in "\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029":
+        text = node("INV-0001", title=f"One writer{ch}supersedes: INV-0004")
+        refused({"INV-0001.md": text}, "nodes/INV-0001.md: line 5 holds a character that does not print")
+
+
+def test_header_text_prints():
+    # A header value reaches the pack and the stop reason, which is posted on a pull request.
+    for ch in "\0\x07\t\x1b\x7f\x9b\u200b\u202e\ufeff":
+        for line, field in ((5, {"title": f"a{ch}b"}), (7, {"source": f"repo:{ch}@0123abc"}), (8, {"supersedes": f"{ch}x"}),
+                            (8, {"links": f"constrains {ch}x"})):
+            refused({"INV-0001.md": node("INV-0001", **field)},
+                    f"nodes/INV-0001.md: line {line} holds a character that does not print")
+    for title in ("Caf\u00e9 \u2013 \u4e00 \U0001f512", "a: b | c"):
+        assert load({"INV-0001.md": node("INV-0001", title=title)}).nodes[0].title == title
+    assert load({"INV-0001.md": node("INV-0001", "a\tb\x0cc")}).nodes[0].body == "a\tb\x0cc"  # the body is kept as it is
+
+
+def test_a_file_name_is_shown_as_text():
+    for name in ("INV-0001\u202e.md", "INV-0001\u2028.md", "INV-0001\x9b.md"):
+        refused({name: "x"}, f"nodes/{ascii(name)}: no header between two --- lines at the top")
+
+
 def test_ids_and_file_names():
     for bad in ("INV-7", "XYZ-0001", "INV-00012", "inv-0001", "INV-\u0661\u0661\u0661\u0661"):
         refused({"INV-0001.md": node(bad)}, f"nodes/INV-0001.md: bad id {bad!r}")
     refused({"INV-0001.md": node("INV-0002")}, "nodes/INV-0001.md: id INV-0002 does not match the file name")
     refused({"INV-0001.txt": node("INV-0001")}, "nodes/INV-0001.txt: id INV-0001 does not match the file name")
+    refused({"inv-0007.md": node("INV-0007")}, "nodes/inv-0007.md: id INV-0007 does not match the file name")
     refused({"INV-0001.md": node("INV-0001"), "INV-0002.md": node("INV-0001")},
             "nodes/INV-0002.md: id INV-0001 does not match the file name",
-            "nodes/INV-0002.md: duplicate id INV-0001, also in nodes/INV-0001.md")
+            "nodes/INV-0002.md: duplicate id 'INV-0001', also in nodes/INV-0001.md")
+
+
+def test_a_reason_never_carries_a_whole_value():
+    long = "x" * 30000
+    fields = [{k: long} for k in ("kind", "status", "source", "roles", "links", "supersedes")]
+    fields += [{"links": f"constrains {long}"}, {"paths": f"/{long}"}, {"paths": f"{long}?"}]
+    cases = [({"INV-0001.md": node("INV-0001", **f)}, {"version": 1, "max_node_bytes": 99999}) for f in fields]
+    for files in ({f"INV-000{i}.md": node(long) for i in (1, 2)}, {"INV-0001.md": node(long, supersedes=long)},
+                  {"INV-0001.md": node(long, links=f"depends-on {long}")},
+                  {"INV-0001.md": node("INV-0001", status=long), "INV-0002.md": node("INV-0002", supersedes="INV-0001")}):
+        cases += [(files, {"version": 1, "max_node_bytes": 99999})]
+    cases += [({}, {"version": long}), ({}, {"version": 1, long: 1}), ({}, {"version": [long]}), ({}, {"version": 10 ** 4000})]
+    for files, conf in cases:
+        try:
+            load(files, conf=conf)
+        except knowledge.KnowledgeError as e:
+            assert len(str(e)) < 2000, (len(str(e)), str(e)[:200])
+        else:
+            assert False, str(conf)[:200]
 
 
 def test_kind_status_title_and_source():
@@ -145,9 +190,14 @@ def test_unknown_roles():
     # Exact names: "../x" or "BUILDER" must not pass on a case-insensitive disk.
     refused({"INV-0001.md": node("INV-0001", roles="builder, reviewer, ../x, BUILDER,")},
             "nodes/INV-0001.md: unknown role 'reviewer', '../x', 'BUILDER', ''")
+    # An agent, but no stage: it reads nothing but its prompt, so a node for it would never be read.
+    refused({"INV-0001.md": node("INV-0001", roles="council-seat")}, "nodes/INV-0001.md: unknown role 'council-seat'")
     for role in ("intake", "spec-writer", "holdout", "builder", "reviewer-code", "reviewer-security", "reviewer-ux",
-                 "reviewer-ui", "approver", "all"):
-        load({"INV-0001.md": node("INV-0001", roles=role)})
+                 "reviewer-ui", "reviewer-redteam", "approver", "all"):
+        store = load({"INV-0001.md": node("INV-0001", roles=role)})
+        assert role == "all" or ids(store, role) == ["INV-0001"], role
+    agents = {p.stem for p in (BIN.parents[1] / ".claude" / "agents").glob("*.md")}
+    assert set(knowledge.ROLES) <= agents, set(knowledge.ROLES) - agents
 
 
 def test_paths_mean_one_thing():
@@ -165,8 +215,8 @@ def test_links():
     for bad in ("blocks ADR-0001", "constrains", "constrains ADR-0001 ADR-0002", "ADR-0001"):
         refused({"INV-0001.md": node("INV-0001", links=bad)}, f"nodes/INV-0001.md: bad link {bad!r}")
     refused({"INV-0001.md": node("INV-0001", links="constrains ADR-0009", supersedes="INV-0009")},
-            "nodes/INV-0001.md: links to ADR-0009, which does not exist",
-            "nodes/INV-0001.md: supersedes INV-0009, which does not exist")
+            "nodes/INV-0001.md: links to 'ADR-0009', which does not exist",
+            "nodes/INV-0001.md: supersedes 'INV-0009', which does not exist")
 
 
 def test_a_link_or_a_folder_is_refused_not_followed():
@@ -200,6 +250,31 @@ def test_a_link_or_a_folder_is_refused_not_followed():
     refused({}, "knowledge is missing, a link or not a folder", change=link_folder(""))
 
 
+def test_a_junction_is_refused_not_followed():
+    if os.name != "nt":
+        print("skip: junctions are a Windows thing")
+        return
+    import _winapi
+
+    def junction(name):  # made without any right, and is_symlink() is False for it
+        def change(k):
+            folder, real = k / name, k.parent / "real"
+            folder.rename(real)
+            _winapi.CreateJunction(str(real), str(folder))
+            assert folder.is_dir() and not folder.is_symlink()
+        return change
+    files = {"INV-0001.md": node("INV-0001")}
+    refused(files, "knowledge/nodes is missing, a link or not a folder", change=junction("nodes"))
+    refused(files, "knowledge is missing, a link or not a folder", change=junction(""))
+    for name, want in (("nodes/INV-0001.md", "nodes/INV-0001.md: a link or not a regular file"),
+                       ("knowledge.json", "knowledge.json is missing, a link or not a regular file")):
+        def change(k):
+            (k / name).unlink(missing_ok=True)
+            (k.parent / "real").mkdir()
+            _winapi.CreateJunction(str(k.parent / "real"), str(k / name))
+        refused({}, want, change=change)
+
+
 def test_a_missing_folder_is_refused():
     refused({}, "knowledge/nodes is missing, a link or not a folder", change=lambda k: (k / "nodes").rmdir())
     refused({}, "knowledge is missing, a link or not a folder", change=lambda k: k.rename(k.parent / "gone"))
@@ -223,6 +298,51 @@ def test_an_unreadable_file_is_refused_without_its_local_path():
             Path.read_bytes = real
 
 
+def test_a_failed_read_names_the_file():
+    # An error from read(), unlike one from open(), carries no file name.
+    real = Path.read_bytes
+    for name in ("INV-0002.md", "knowledge.json"):
+        def fails(self):
+            if self.name == name:
+                raise OSError(5, "Input/output error")
+            return real(self)
+        Path.read_bytes = fails
+        try:
+            refused({f"INV-000{i}.md": node(f"INV-000{i}") for i in (1, 2, 3)}, f"cannot read {name}: Input/output error")
+        finally:
+            Path.read_bytes = real
+
+
+def test_a_file_being_replaced_is_read_again_on_windows():
+    # os.replace makes a reader's open() fail for a moment there; elsewhere the same error is a real one.
+    real, windows, tries = Path.read_bytes, knowledge.proc.WINDOWS, []
+
+    def busy(self):
+        tries.append(self.name)
+        if tries.count(self.name) < 3:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real(self)
+    Path.read_bytes = busy
+    try:
+        knowledge.proc.WINDOWS = True
+        assert [n.id for n in load({"INV-0001.md": node("INV-0001")}).nodes] == ["INV-0001"]
+        assert tries == ["knowledge.json"] * 3 + ["INV-0001.md"] * 3
+        knowledge.proc.WINDOWS = False
+        tries.clear()
+        refused({}, "cannot read knowledge.json: Permission denied")
+        assert tries == ["knowledge.json"]
+    finally:
+        Path.read_bytes, knowledge.proc.WINDOWS = real, windows
+
+
+def test_an_unfinished_write_is_not_a_node():
+    # Design 5.1: a writer's temporary file is in the same folder until os.replace, and a crash leaves it there.
+    files = {"INV-0001.md": node("INV-0001"), ".INV-0001.md.tmp": node("INV-0001"), ".INV-0002.md.k3_x9.tmp": "half"}
+    assert [n.file for n in load(files, conf={"version": 1, "max_nodes": 1}).nodes] == ["nodes/INV-0001.md"]
+    for name in ("INV-0002.md.tmp", ".INV-0002.md", ".tmp", ".notes.tmp", ".INV-0002.txt.tmp"):  # anything else is refused
+        refused({name: "x"}, f"nodes/{name}: no header between two --- lines at the top")
+
+
 def test_every_problem_is_listed():
     refused({"ADR-0001.md": "x", "INV-0001.md": node("INV-0001", kind="rule", status="new"), "INV-0002.md": node("INV-0002")},
             "nodes/ADR-0001.md: no header between two --- lines at the top",
@@ -244,10 +364,33 @@ def test_knowledge_json_is_refused():
     refused({}, "knowledge.json: unknown key 'max_node'", "knowledge.json: unknown key 'Version'",
             conf={"version": 1, "max_node": 5, "Version": 1})
     for conf in ({}, {"version": 2}, {"version": "1"}, {"version": True}, {"version": None}, {"version": 1.0}):
-        refused({}, f"knowledge.json: version {json.dumps(conf.get('version'))} is not one this engine reads (1)", conf=conf)
+        refused({}, f"knowledge.json: version {conf.get('version')!r} is not one this engine reads (1)", conf=conf)
     for key in ("max_node_bytes", "max_pack_bytes", "max_nodes"):
         for bad in (0, -1, 1.5, "9", True, None, [9]):
             refused({}, f"knowledge.json: {key}: give it as a positive whole number", conf={"version": 1, key: bad})
+
+
+def test_a_key_given_twice_is_refused():
+    # json.loads keeps the last one, so a second copy would replace the limit the operator sees first.
+    for conf, keys in ((b'{"version": 1, "max_node_bytes": 10, "max_node_bytes": 999999999}', ["max_node_bytes"]),
+                       (b'{"version": 2, "version": 1}', ["version"]), (b'{"version": 1, "version": 1}', ["version"]),
+                       (b'{"max_nodes": 5, "version": 1, "version": 1, "max_nodes": 5}', ["max_nodes", "version"])):
+        refused({}, *(f"knowledge.json: key {k!r} is given twice" for k in keys), conf=conf)
+
+
+def test_deeply_nested_json_is_refused():
+    # Where the parser gives up depends on the Python version, so each depth may give either reason.
+    for depth in (500, 5000, 15508, 20000, 200000):
+        for start, end in (("[", "]"), ('{"a":', "}")):
+            deep = start * depth + "1" + end * depth
+            for conf in (f'{{"version": {deep}}}', f'{{"version": 1, "x": {deep}}}', f'{{"version": 1, "max_nodes": {deep}}}',
+                         f'{{"version": 1, "repo_sources": {deep}}}', deep):
+                try:
+                    load({}, conf=conf.encode())
+                except knowledge.KnowledgeError as e:
+                    assert str(e).startswith("knowledge.json") and len(str(e)) < 200, str(e)[:200]
+                else:
+                    assert False, conf[:40]
 
 
 def test_repo_sources_are_refused_until_they_are_read():
@@ -286,7 +429,7 @@ def test_a_superseded_node_says_so():
         load({"ADR-0001.md": old["superseded"], "ADR-0002.md": new})
         for status in ("accepted", "retired"):
             refused({"ADR-0001.md": old[status], "ADR-0002.md": new},
-                    f"nodes/ADR-0002.md: supersedes ADR-0001, whose status is {status}, not superseded")
+                    f"nodes/ADR-0002.md: supersedes ADR-0001, whose status is {status!r}, not superseded")
 
 
 def test_supersedes_cycles():
@@ -319,7 +462,7 @@ def test_select_filters_by_role_and_status():
 
 def test_select_refuses_a_role_no_agent_has():
     # A misspelt role would get a pack without the nodes meant for it.
-    for role in ("reviewer", "all", "Builder", ""):
+    for role in ("reviewer", "all", "Builder", "", "council-seat", None, ["builder"], {"builder"}):
         try:
             ids(load({}), role)
         except knowledge.KnowledgeError as e:
@@ -342,6 +485,39 @@ def test_select_matches_paths():
     store = load({"INV-0001.md": node("INV-0001"), "INV-0002.md": node("INV-0002", paths="src")})
     assert ids(store) == ["INV-0001"]  # no paths to match: only nodes that are not path-bound
     assert ids(store, paths=["docs/a", "src/b"]) == ["INV-0001", "INV-0002"]
+
+
+def test_paths_in_the_wrong_shape_are_refused():
+    # Each would leave out a node bound to that path without a word, or end in a traceback.
+    store = load({"INV-0001.md": node("INV-0001", paths="src/a")})
+    entry = "a touched path is not text relative to the repo root"
+    cases = [("src/a", "the touched paths are not a list"), (None, "the touched paths are not a list"),
+             (7, "the touched paths are not a list"), (b"src/a", "the touched paths are not a list")]
+    cases += [([bad], entry) for bad in (None, 1, b"src/a", Path("src/a"), ["src/a"], "", "/", "./src/a", "/src/a", "src//a",
+                                         "src/../src/a", "src/a//")]
+    for paths, want in [*cases, (["src/a", None], entry)]:
+        for use in (knowledge.select, lambda *a: knowledge.pack("home", "project-alpha", *a)):
+            try:
+                use(store, "builder", paths)
+            except knowledge.KnowledgeError as e:
+                assert e.args == (want,), (paths, e.args)
+            else:
+                assert False, f"accepted {paths!r}"
+    assert ids(store, paths=["src/a/"]) == ["INV-0001"]  # a spec can name a folder so
+    # git on Linux tracks and lists a file whose name holds a backslash; it is that file, not a folder's.
+    assert ids(store, paths=["src\\a"]) == []
+
+
+def test_base_is_none_or_a_full_commit_id():
+    for base in (None, "0123456789abcdef" * 4, "c" * 40):
+        assert pack(load({}, base=base))[1]["base"] == base
+    for base in (float("nan"), 7, True, b"c" * 40, "", "main", "not a commit", "c" * 39, "c" * 41, "C" * 40, "c" * 40 + "\n"):
+        try:
+            load({}, base=base)
+        except knowledge.KnowledgeError as e:
+            assert e.args == ("base is not a full commit id",), e.args
+        else:
+            assert False, f"accepted {base!r}"
 
 
 def test_select_takes_one_hop():
@@ -414,11 +590,11 @@ def test_no_nodes_still_gives_a_pack():
 
 
 def test_pack_limit_counts_every_byte_and_drops_nothing():
-    files = {"INV-0001.md": node("INV-0001"), "INC-0001.md": node("INC-0001", "x" * 200)}
+    files = {"INV-0001.md": node("INV-0001"), "INC-0001.md": node("INC-0001", "\u00e9" * 200)}  # bytes, not characters
     size = len(pack(load(files))[0])
     data, _ = pack(load(files, conf={"version": 1, "max_pack_bytes": size}))
-    assert len(data) == size and b"x" * 200 in data
-    one, two = (len(files[f"{i}.md"]) for i in ("INV-0001", "INC-0001"))
+    assert len(data) == size and b"\xc3\xa9" * 200 in data
+    one, two = (len(files[f"{i}.md"].encode("utf-8")) for i in ("INV-0001", "INC-0001"))
     try:
         pack(load(files, conf={"version": 1, "max_pack_bytes": size - 1}))
         assert False, "an oversize pack was built"
