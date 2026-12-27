@@ -291,6 +291,30 @@ def test_words_after_an_unusual_line_separator_are_added_words():
         assert said.startswith("REQ-1 adds words"), (mark, said)
 
 
+def test_requirements_under_sub_headings_and_in_later_sections_are_read():
+    reqs = lambda text: acceptance.issue_criteria(HEAD + text, acceptance.REQ_HEADING)
+    sub = "> ## Requirements\n> ### Login\n> - one\n>\n> ### Limits\n> The system must:\n> - two\n>\n> ## Notes\n> - no\n>\n"
+    assert reqs(sub + AC) == ["one", "two"]
+    assert reqs("> ## Requirements\n> **Login**\n> - one\n>\n" + AC) == ["one"], "a bold line before the first item"
+    for first, second in (("## Functional requirements", "## Non-functional requirements"), ("### 1. Requirements", "### Requirements (security)"),
+                          ("**Functional requirements**", "**Security requirements:**"), ("Functional requirements:", "Security requirements:")):
+        issue = f"> {first}\n> - one\n>\n> ## Notes\n> - no\n>\n> {second}\n> - two\n>\n" + AC
+        assert reqs(issue) == ["one", "two"], (first, reqs(issue))
+        said = acceptance.problems(HEAD + issue, spec("1. REQ-1: one (AC-1)\n"))
+        assert said.startswith("REQ-2 must carry the issue's requirement 2"), (first, said)
+    # Not read: a heading that says they are not required or only talks about them, and one in a code fence.
+    for other in ("## Non-requirements", "## Requirements not covered", "## Out of scope requirements", "## No new requirements",
+                  "# Export the requirements", "## How requirements are read", "It must meet all of these requirements:"):
+        assert reqs(f"> {other}\n> - no\n>\n" + AC) == [], other
+    for skipped in ("### Acceptance", "### Out of scope", "### Non-goals"):
+        text = f"> ## Requirements\n> - one\n>\n> {skipped}\n> - no\n>\n> ### More\n> - two\n"
+        assert reqs(text) == ["one", "two"], (skipped, reqs(text))
+    assert reqs("> ```\n> ## Requirements\n> - no\n> ```\n>\n> ## Requirements\n> - one\n") == ["one"]
+    # Right under an item, a line that ends in the word is still more of the item; a `#` line is a heading.
+    assert reqs("> ## Requirements\n> - one\n> with security requirements:\n> - two\n") == ["one with security requirements", "two"]
+    assert reqs("> ## Requirements\n> - one\n> ### Security requirements\n> - two\n> ### Limits\n> - three\n") == ["one", "two", "three"]
+
+
 def test_no_requirements_heading_changes_nothing():
     for plain in (HEAD + AC, HEAD + "> ## Requirements\n> As we discussed.\n>\n" + AC):
         assert acceptance.issue_criteria(plain, acceptance.REQ_HEADING) == []

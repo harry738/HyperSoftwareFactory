@@ -88,7 +88,9 @@ The approver escalates to a human when one of these is a product decision.
   `## Out of scope`, in the same order; the script refuses a spec that drops
   or rewords one, as it does for an AC. With no such heading, add no OOS IDs.
 - The list items under the issue's `Requirements` heading are its
-  requirements: item N is `REQ-N`. Under `## Requirements`, in the same order,
+  requirements: item N is `REQ-N`. Count on, in the issue's order, through its
+  sub-headings and through any other requirements heading, such as
+  `Functional requirements`. Under `## Requirements`, in the same order,
   write each as `REQ-N: <the issue's words, exactly> (AC-1, AC-3)`, where the
   brackets name every acceptance criterion in this spec that covers it, at
   least one. If none does, add one. Write nothing else before, between or

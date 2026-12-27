@@ -16,7 +16,7 @@ Explicit scope constraints: the list items under the issue's `Out of scope` head
 same way. The spec carries each as `OOS-N: <the issue's words>` under `## Out of scope`, and the code review gives
 `OOS-N: RESPECTED` or `VIOLATED` under `## Scope`; a VIOLATED or missing verdict counts like a FAIL.
 
-Stable requirement IDs: the list items under the issue's `Requirements` heading get IDs REQ-1, REQ-2, ... the same
+Stable requirement IDs: the list items under the issue's `Requirements` headings get IDs REQ-1, REQ-2, ... the same
 way. The spec carries each as `REQ-N: <the issue's words> (AC-1, AC-3)` under `## Requirements`, with no words added,
 naming at least one AC ID it has, so the verdicts on those ACs cover the requirement (`requirement_problems`). A note
 after an entry, or prose in another section, is not read: whether it narrows a requirement is the reviewers' to judge."""
@@ -28,6 +28,10 @@ ISSUE_HEADING = re.compile(r"#{1,6}\s*acceptance(?:\s+criteria)?\s*:?|(\*\*|__)a
 OTHER_HEADING = re.compile(r"#{1,6}\s|(\*\*|__)[^*_].*\1:?$")
 SCOPE_HEADING = re.compile(r"#{1,6}\s*out of scope\s*:?|(\*\*|__)out of scope[.:]?\1:?|out of scope:", re.I)
 REQ_HEADING = re.compile(r"#{1,6}\s*requirements\s*:?|(\*\*|__)requirements[.:]?\1:?|requirements:", re.I)
+# An issue also says `## Functional requirements`, `## Requirements (security)` or `Security requirements:`.
+REQ_LIKE = re.compile(r"#{2,6}\s(?:requirements\b.*|.*\srequirements\s*(?:\([^()]*\))?:?)"
+                      r"|(\*\*|__)(?:[^*_]*\s)?requirements[.:]?\1:?|(?:[\w-]+ ){1,2}requirements:", re.I)
+NOT_REQ = re.compile(r"\b(?:not|no|without|out of scope|non[- ]?(?:goals?|requirements?))\b", re.I)
 REQ_SECTION = re.compile(r"# requirements$|#{2,6} .*\brequirements")
 LABEL = re.compile(r"[A-Za-z][^:]{0,60}:")  # `Out of scope:` on a line of its own, not indented
 ENDS_ITEM = re.compile(r"[`~]{3}|>|[-_*]{3,}\s*$"  # a fence, quote or rule under a list item is not more of its text,
@@ -67,33 +71,68 @@ def ends_item(line):
 
 def issue_criteria(issue_md, heading=ISSUE_HEADING):
     """The issue's acceptance criteria, in order: criterion N is AC-N. With SCOPE_HEADING, item N is OOS-N;
-    with REQ_HEADING, REQ-N, and an unindented line right under an item is part of it, as in Markdown."""
-    criteria, inside, under = [], False, False
+    with REQ_HEADING, REQ-N (see `requirements`)."""
+    if heading is REQ_HEADING:
+        return requirements(issue_md)
+    criteria, inside = [], False
     for line in issue_body(issue_md):
         bare = line.strip()
-        # Inside a requirement, an indented `Acceptance:` or the like is the requirement's own words, not a heading.
-        head = line.rstrip() if heading is REQ_HEADING and criteria else bare
-        if heading.fullmatch(head):
+        if heading.fullmatch(bare):
             inside = True
             continue
         if not inside:
             continue
-        # Right under a requirement, Markdown reads a bold or `label:` line as more of its words; only `#` is a heading there.
-        goes_on = under and not head.startswith("#")
-        if not goes_on and (OTHER_HEADING.match(head) or (criteria and LABEL.fullmatch(line))):
+        if OTHER_HEADING.match(bare) or (criteria and LABEL.fullmatch(line)):
             break
-        if heading is REQ_HEADING and (ISSUE_HEADING.fullmatch(head) or SCOPE_HEADING.fullmatch(head)):
-            break  # an empty `Requirements:` does not take the next list's items
         item = ITEM.fullmatch(line)
         if item:
             criteria.append(item.group(1))
-        elif bare and criteria and (line[0].isspace() or (under and not ends_item(line))):  # it goes on over more lines
+        elif bare and criteria and line[0].isspace():  # it goes on over more lines
             criteria[-1] += " " + bare
+    return [norm(c) for c in criteria if norm(c)]
+
+
+def requirements(issue_md):
+    """The issue's requirements, in order: item N is REQ-N. They are read from every requirements section, also under its
+    deeper `#` headings; one that says acceptance, out of scope or not required is skipped. An unindented line right
+    under an item is part of it, as in Markdown."""
+    # ponytail: lists only. A table, prose, or a second bold group in a section is not read; REQ IDs need list items.
+    items, inside, under, level, start = [], False, False, 0, 0  # level: the section's `#` count, 0 outside one
+    lines = issue_body(issue_md)
+    for line, unfenced in zip(lines, indent_fences("\n".join(lines)).split("\n")):
+        bare = line.strip()
+        # After an item, an indented `Acceptance:` or the like is the item's own words, not a heading.
+        head = line.rstrip() if items else bare
+        taken = bool(ISSUE_HEADING.fullmatch(head) or SCOPE_HEADING.fullmatch(head))  # another list starts here
+        other = taken or bool(NOT_REQ.search(head))
+        starts = REQ_HEADING.fullmatch(head) or (REQ_LIKE.fullmatch(head) and not other)
+        if hashes := re.match(r"#{1,6}(?=\s|requirements)", head, re.I):
+            if unfenced == line:  # not an example in a code fence
+                depth = len(hashes.group())
+                level = 0 if depth <= level else level
+                level = level or (depth if starts else 0)
+                inside, under, start = bool(level) and not other, False, len(items)
+            continue
+        # Right under an item, Markdown reads a bold or `label:` line as more of its words.
+        if starts and not under and unfenced == line:
+            inside, level, start = True, level or 7, len(items)
+            continue
+        if not inside:
+            continue
+        begun = len(items) > start  # before a section's first item, a bold or `label:` line only leads in to the list
+        if taken or (not under and (OTHER_HEADING.match(head) or LABEL.fullmatch(line)) and (begun or other)):
+            inside = False
+            continue
+        item = ITEM.fullmatch(line)
+        if item:
+            items.append(item.group(1))
+        elif bare and begun and (line[0].isspace() or (under and not ends_item(line))):  # it goes on over more lines
+            items[-1] += " " + bare
         else:
             under = under and bool(re.match(r"<[^!]", line))  # an HTML block runs to the next blank line, a comment does not
             continue
-        under = heading is REQ_HEADING
-    return [norm(c) for c in criteria if norm(c)]
+        under = True
+    return [norm(i) for i in items if norm(i)]
 
 
 def section(text, heading):
