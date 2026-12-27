@@ -2,12 +2,26 @@
 
   touched_lines(diff_text)   {path: [line, ...]}: the candidate-side lines of each hunk in `git diff --unified=0`
                              output, sorted and de-duplicated; deleted files and pure-deletion hunks give none
+  eligible(path, extensions, exclude, default_excludes)      whether a file's lines may be mutated
+  mutants(path, text, lines, commit, operators)              [Mutant]: one per occurrence of each operator on `lines`
+  apply(text, mutant)                                        the file's text with that one mutant in it
+  select(mutants, n)                                         the n with the lowest ids
+  score(results)                                             {"killed", "survived", "score"} of "killed"/"survived"
 
-The gate writes them to round-N/checks-mutation-lines.json for the project's mutation command, which should mutate
-only those lines.
+The gate writes touched_lines() to round-N/checks-mutation-lines.json for the project's mutation command, which should
+mutate only those lines. The rest is for the engine's own mutation step (mutation_step.py). It is all pure: no I/O.
+
+An operator is a swap of text, not of syntax. Comments and Python docstrings are blanked out first; other strings are
+mutated like code, since a query or a command in one is behaviour too.
+# ponytail: a swap can hit text that is not an operator (`a > b` in a message, a multi-line generic). It gives a
+# mutant that survives or does not build; the project's `exclude` and `min_score` are the way out, not a parser.
 """
 
+import hashlib
 import re
+from collections import namedtuple
+from fnmatch import fnmatchcase
+from pathlib import PurePosixPath
 
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
@@ -46,3 +60,164 @@ def touched_lines(diff_text):
             if path is not None and count:
                 lines.setdefault(path, set()).update(range(start, start + count))
     return {p: sorted(n) for p, n in sorted(lines.items())}
+
+
+# before and after are the line's text for the record, clipped; apply() makes the file from line, operator, occurrence
+Mutant = namedtuple("Mutant", "id path line operator occurrence before after")
+DEFAULT_EXCLUDES = ("tests/", "test/", "__tests__/", "test_*.py", "*_test.*", "*.test.*", "*.spec.*")
+
+
+def _excluded(parts, pattern):
+    """`vendor/` or `src/gen/` matches those whole folders at any depth; `*_pb2.py` or `api/gen.py` the end of the
+    path. fnmatch in each segment, so nothing matches part of a name by accident."""
+    want = pattern.removesuffix("/").split("/")
+    if {"", ".", ".."} & set(want):  # "/" would match every file, and switch the check off
+        raise ValueError(f"exclude: {pattern!r} is not a folder/ or a file name")
+    same = lambda have: len(have) == len(want) and all(map(fnmatchcase, have, want))
+    if pattern.endswith("/"):
+        return any(same(parts[i:i + len(want)]) for i in range(len(parts) - len(want)))
+    return same(parts[-len(want):])
+
+
+def eligible(path, extensions, exclude=(), default_excludes=True):
+    """Has one of `extensions` and matches no exclude pattern. `exclude` adds to DEFAULT_EXCLUDES."""
+    patterns = [*exclude, *(DEFAULT_EXCLUDES if default_excludes else ())]
+    hits = [_excluded(path.split("/"), p) for p in patterns]  # every pattern is read, so a bad one is always refused
+    return path.lower().endswith(tuple(e.lower() for e in extensions)) and not any(hits)
+
+
+HASH = {".py", ".pyi", ".sh", ".bash", ".rb", ".pl", ".r", ".jl", ".ex", ".exs", ".ps1", ".yml", ".yaml", ".toml", ".tf"}
+PYTHON = {".py", ".pyi"}
+QUOTED = r"\\.|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'"  # an escape on its own keeps the scan linear
+# an unclosed block runs to the end of the text, so it is read once and not again from each opener
+HASH_TOKENS = re.compile(r"(?P<doc>(?<!\w)[rRuUbBfF]{0,2}(?:\"\"\"(?:\\.|[^\\])*?(?:\"\"\"|\Z)|'''(?:\\.|[^\\])*?(?:'''|\Z)))"
+                         rf"|{QUOTED}|(?<![\w${{])#[^\n]*", re.S)
+SLASH_TOKENS = re.compile(rf"{QUOTED}|`(?:\\.|[^`\\])*(?:`|\Z)|//[^\n]*|/\*.*?(?:\*/|\Z)", re.S)
+
+
+def _suffix(path):
+    return PurePosixPath(path).suffix.lower()
+
+
+def _code(path, text):
+    """The text with comments and docstrings blanked out, every other character at its own place. A docstring is a
+    triple-quoted string that starts its line, at the start of the file or after a `:`. An unclosed `/*` is not a
+    comment, so it hides nothing."""
+    out, at, last = [], 0, ""  # last: the last character of code before the token
+    for m in (HASH_TOKENS if _suffix(path) in HASH else SLASH_TOKENS).finditer(text):
+        token, between = m[0], text[at:m.start()]
+        last = between.strip()[-1:] or last
+        first = not between.rpartition("\n")[2].strip() and (at == 0 or "\n" in between)  # on its line
+        note = (token[0] == "#" or token[:2] == "//" or (token[:2] == "/*" and token.endswith("*/"))
+                or (m.re is HASH_TOKENS and m["doc"] is not None and first and last in ("", ":")))
+        out += [between, re.sub(r"[^\n]", " ", token) if note else token]
+        last, at = last if note else token[-1], m.end()
+    return "".join([*out, text[at:]])
+
+
+def _table(pattern, swap):
+    find = re.compile(pattern)
+    return lambda path, line: [(m.start(), m.end(), swap[m[0]]) for m in find.finditer(line)]
+
+
+ORDER = re.compile(r"(?<![<>=!-])(?:<=|>=|<|>)(?![<>=])")  # not =>, ->, <<, >>, <=>
+
+
+def _order(path, line):
+    """A lone < or > counts with a space on both sides, or tight between two operands with no partner on the line:
+    `Map<K, V>`, `<div>` and `p->q` are not comparisons."""
+    out, last_close, first_open = [], line.rfind(">"), line.find("<")
+    for m in ORDER.finditer(line):
+        a, b = line[m.start() - 1:m.start()] or " ", line[m.end():m.end() + 1] or " "
+        paired = m[0] == "<" and last_close > m.start() or m[0] == ">" and -1 < first_open < m.start()
+        if (len(m[0]) == 2 or a.isspace() and b.isspace()
+                or not paired and re.match(r"[\w)\]]", a) and re.match(r"[\w(]", b)):
+            out.append((m.start(), m.end(), {"<": ">=", ">=": "<", ">": "<=", "<=": ">"}[m[0]]))
+    return out
+
+
+IF_PAREN, IF_COLON = re.compile(r"(?<![\w.$])if\s*\("), re.compile(r"\s*(?:el)?if\b")
+BRACKETS = re.compile(QUOTED + r"|`(?:\\.|[^`\\])*`|[()\[\]{}]|:(?!=)", re.S)
+LONGEST = 1000  # a condition longer than this is not negated, so nested ones cannot add up
+
+
+def _negate(path, line):
+    """`if x:` to `if not (x):` in Python, `if (x)` to `if (!(x))` elsewhere, when the condition ends on the line."""
+    start = IF_COLON.match(line) if _suffix(path) in PYTHON else None
+    opened, closed, colon = [], {}, None
+    for m in BRACKETS.finditer(line):
+        if m[0] in "([{":
+            opened.append(m.start())
+        elif m[0] in ")]}" and opened:
+            closed[opened.pop()] = m.start()
+        elif m[0] == ":" and not opened and start and m.start() >= start.end():
+            colon = m.start()
+            break
+    if _suffix(path) in PYTHON:
+        found = [(start.end(), colon, " not ({})")] if colon else []
+    else:
+        found = [(m.end(), closed[m.end() - 1], "!({})") for m in IF_PAREN.finditer(line) if m.end() - 1 in closed]
+    return [(s, e, new) for s, e, new in found if line[s:e].strip() and e - s <= LONGEST]
+
+
+# name: (path, line of code) -> [(start, end, new)], left to right; `{}` in new is the text it replaces
+FINDERS = {
+    "cmp-eq": _table(r"(?<![=!<>])(?:===|!==|==|!=)(?!=)", {"==": "!=", "!=": "==", "===": "!==", "!==": "==="}),
+    "cmp-ord": _order,
+    "bool-op": _table(r"&&|\|\||(?<!\S)(?:and|or)(?!\S)", {"&&": "||", "||": "&&", "and": "or", "or": "and"}),
+    "bool-lit": _table(r"\b(?:true|false|True|False)\b",
+                       {"true": "false", "false": "true", "True": "False", "False": "True"}),
+    "arith": _table(r"(?<=\s)[+-](?!\S)", {"+": "-", "-": "+"}),
+    "neg-cond": _negate,
+}
+OPERATORS = tuple(FINDERS)
+SHOWN = 120  # characters of the line kept on each side of a swap in the record
+
+
+def _swap(row, s, e, new):
+    return row[:s] + new.replace("{}", row[s:e].strip()) + row[e:]
+
+
+def mutants(path, text, lines, commit, operators=OPERATORS):
+    """The mutants on `lines` (1-based) of the file `path`, whose whole text is `text`. `commit` is in the ids, so a
+    new commit gives a new selection. ValueError for an unknown operator, or a line the text does not have."""
+    if unknown := set(operators) - set(FINDERS):
+        raise ValueError(f"unknown mutation operators: {', '.join(sorted(unknown))}")
+    rows, code, out = text.split("\n"), _code(path, text).split("\n"), []  # git's line end only, as touched_lines
+    for line in sorted(set(lines)):
+        if not 1 <= line <= len(rows):
+            raise ValueError(f"line {line} is not in the file, which has {len(rows)}")
+        for operator in operators:
+            for n, (s, e, new) in enumerate(FINDERS[operator](path, code[line - 1])):
+                near = max(0, s - SHOWN)
+                before = rows[line - 1][near:e + SHOWN]
+                name = "\0".join([commit, path, str(line), operator, str(n)])
+                out.append(Mutant(hashlib.sha256(name.encode("utf-8", "surrogatepass")).hexdigest()[:12], path, line,
+                                  operator, n, before.strip(), _swap(before, s - near, e - near, new).strip()))
+    return out
+
+
+def apply(text, mutant):
+    """`text` with the one swap `mutant` names. ValueError when it is not there: the text is not the one it came from."""
+    rows, code = text.split("\n"), _code(mutant.path, text).split("\n")
+    row = code[mutant.line - 1] if 1 <= mutant.line <= len(rows) else ""
+    found = FINDERS[mutant.operator](mutant.path, row)
+    if mutant.occurrence >= len(found):
+        raise ValueError(f"no {mutant.operator} {mutant.occurrence} on line {mutant.line}")
+    rows[mutant.line - 1] = _swap(rows[mutant.line - 1], *found[mutant.occurrence])
+    return "\n".join(rows)
+
+
+def select(mutants, n):
+    """The n mutants with the lowest ids: the same commit always gives the same ones."""
+    return sorted(mutants)[:n]
+
+
+def score(results):
+    """Counts of "killed" and "survived", and killed / all: 0.0 for no results. ValueError for any other result, so a
+    run that went wrong cannot be left out of the score."""
+    results = list(results)
+    if odd := [r for r in results if r not in ("killed", "survived")]:
+        raise ValueError(f"not a mutant's result: {odd[0]!r}")
+    killed = results.count("killed")
+    return {"killed": killed, "survived": len(results) - killed, "score": killed / len(results) if results else 0.0}
