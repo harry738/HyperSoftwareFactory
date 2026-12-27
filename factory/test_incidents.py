@@ -97,7 +97,8 @@ class Gh:
                 raise RuntimeError("the connection dropped")
             return f"https://github.com/your-org/project-alpha/issues/{n}\n"
         if args[:2] == ("issue", "list"):
-            return json.dumps([i for i in self.issues.values() if after("--label")[0] in [n["name"] for n in i["labels"]]])
+            # the label is not filtered on: the engine must look at it itself
+            return json.dumps([i for i in self.issues.values() if i["state"] == "OPEN" or after("--state") == ["all"]])
         if args[:2] == ("issue", "view"):
             return json.dumps(self.issues[int(args[2])])
         if args[:2] == ("pr", "view"):
@@ -603,9 +604,11 @@ def test_a_flood_costs_one_summary_whichever_incident_it_joined():
     ingest(home, summarise=summarise, gh=gh)
     for n in range(6):
         drop(home, "the CART broke")
+    drop(home, "A third wording")  # the newest row with this fingerprint is now a duplicate
     ingest(home, summarise=summarise, gh=gh)
-    assert ran == ["inc-0001", "inc-0002"] and len(gh.issues) == 1
-    assert rows(home)["inc-0001"]["occurrences"] == 8 and list(rows(home)) == ran
+    assert ran == ["inc-0001", "inc-0002", "inc-0003"] and len(gh.issues) == 1
+    assert rows(home)["inc-0001"]["occurrences"] == 9 and list(rows(home)) == ran
+    assert [r["duplicate_of"] for r in rows(home).values()] == [None, "inc-0001", "inc-0001"]
 
 
 def test_a_fixed_fault_that_returns_in_the_same_words_is_filed_again():
@@ -629,8 +632,17 @@ def test_no_more_than_max_open_are_open_and_the_oldest_held_goes_first():
     assert len(gh.issues) == 1
     edit(home, "inc-0001", status="closed", outcome="fixed", closed=incidents._stamp(NOW))
     drop(home, "zero failed")
-    ingest(home, summarise=one_each, gh=gh)
+    said = "\n".join(ingest(home, summarise=one_each, gh=gh))
     assert [r["status"] for r in rows(home).values()] == ["closed", "filed", "held", "held"]
+    assert "inc-0002: filed as #42" in said and "held, not filed: inc-0003, inc-0004" in said, said
+
+
+def test_a_filing_not_finished_holds_its_place():
+    home, gh = half_filed(broken=["issue", "create"])
+    gh.broken = ["issue"]
+    drop(home, "web failed")
+    ingest(home, summarise=one_each, gh=gh)
+    assert [r["status"] for r in rows(home).values()] == ["filing", "held"]
 
 
 def test_no_more_than_max_new_per_day_are_filed():
@@ -712,7 +724,7 @@ def test_no_summariser_runs_before_the_isolation_check_passes():
 def test_an_ingest_stops_when_no_summariser_may_start():
     def no_budget(name, raw):
         raise incidents.NotStarted("the daily budget is used")
-    home = make_home()
+    home = make_home(central={"max_summaries_per_day": 2})
     drop(home, "one failed")
     drop(home, "two failed")
     for _ in range(4):
@@ -769,6 +781,13 @@ def test_a_filing_cut_short_adopts_the_issue_it_made():
     assert row["filed_at"] == "2026-12-06T02:10:00Z", "it counts on the day it was first sent"
 
 
+def test_an_issue_closed_before_it_was_adopted_is_not_filed_again():
+    home, gh = half_filed(lose_reply=True)
+    gh.issues[41]["state"] = "CLOSED"
+    ingest(home, gh=gh)
+    assert rows(home)["inc-0001"]["issue"] == 41 and len(gh.issues) == 1
+
+
 def test_a_filing_that_never_arrived_is_sent_again():
     home, gh = half_filed(broken=["issue", "create"])
     ingest(home, gh=gh)
@@ -804,7 +823,7 @@ def test_a_gh_that_gives_no_issue_number_leaves_it_filing():
 
 
 def test_a_denylisted_term_is_never_sent():
-    home, gh = make_home(central={"max_open": 1}), Gh()
+    home, gh = make_home(central={"max_open": 1, "max_new_per_day": 1}), Gh()
     (home / "denylist.txt").write_text("secret-client\n", encoding="utf-8")
     drop(home, "KeyError: x")
     ingest(home, summarise=lambda name, raw: summary(symptom="Secret-Client cannot pay"), gh=gh)
@@ -1016,6 +1035,25 @@ def test_a_dismissal_github_refuses_changes_no_row_and_can_be_repeated():
     gh.broken = None
     dismiss(home, gh, given)
     assert rows(home)["inc-0001"]["status"] == "dismissed" and len(gh.issues[41]["comments"]) == 1
+
+
+def test_an_incident_that_ends_during_its_dismissal_keeps_its_outcome():
+    home, gh = filed()
+
+    class Racing(Gh):
+        def __call__(self, *args):
+            edit(home, "inc-0001", status="closed", outcome="fixed", closed=incidents._stamp(NOW))
+            return gh(*args)
+    assert "closed" in why_refused(dismiss, home, Racing(), approval_in(dismiss(home, gh)))
+    assert rows(home)["inc-0001"]["outcome"] == "fixed"
+    home, gh = filed()
+
+    class Linking(Gh):
+        def __call__(self, *args):
+            edit(home, "inc-0001", job="012-incident-api")
+            return gh(*args)
+    assert "changed" in why_refused(dismiss, home, Linking(), approval_in(dismiss(home, gh)))
+    assert rows(home)["inc-0001"]["status"] == "filed"
 
 
 def test_a_comment_already_made_is_not_made_twice():
