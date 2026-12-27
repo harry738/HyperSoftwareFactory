@@ -1,3 +1,4 @@
 ### Added
 
 - `RM-073`: the incident loop's files, `factory/bin/incidents.py` (slices 2 and 5): the `incidents` config block (a project may only tighten the central one), `drop` into an inbox no job container can mount, `ingest` under the run lock, `incidents.json`, the dedup table, the daily and open caps, and filing one GitHub issue per new fault. The summariser, its isolation check and `gh` are functions the caller passes in. Nothing calls it yet, and it is off until both config files turn it on.
+- `RM-095`: the end of an incident, in the same module (slice 7): each ingest closes the incidents whose job merged, was rejected or could not reproduce the fault, or whose issue the operator closed or unlabelled, and keeps the builder's `## Root cause` when there is one. A matching `rollback.when` rule writes a `rollback-request.json` and does nothing else. `listing` shows what is open, held or lately refused, and `dismiss` acts only on the approval its preview gave.

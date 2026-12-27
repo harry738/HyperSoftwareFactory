@@ -1,5 +1,5 @@
-"""factory/bin/incidents.py (RM-073 slices 2 and 5): the incident loop's config block, drop folder, ingest, state file,
-dedup, caps and filing.
+"""factory/bin/incidents.py (RM-073 slices 2 and 5, RM-095 slice 7): the incident loop's config block, drop folder,
+ingest, state file, dedup, caps, filing, close pass, rollback requests, listing and dismissal.
 
 Run from anywhere: python factory/test_incidents.py. No network and no model: every home is a temporary folder, and
 GitHub and the summariser are the stand-ins below.
@@ -821,6 +821,299 @@ def test_an_envelope_changed_since_is_not_filed():
     path.write_bytes(path.read_bytes() + b"more")
     ingest(home, gh=gh)
     assert rows(home)["inc-0001"]["status"] == "refused" and not gh.issues
+
+
+# ---- Close pass ------------------------------------------------------------
+
+
+def filed(source="staging-monitor", **home_args):
+    """A home whose inc-0001 is filed as #41, and its GitHub."""
+    home, gh = make_home(**home_args), Gh()
+    drop(home, "KeyError: x", source=source)
+    ingest(home, summarise=lambda name, raw: summary(), gh=gh)
+    assert rows(home)["inc-0001"]["status"] == "filed"
+    gh.calls.clear()
+    return home, gh
+
+
+def write_job(home, stage, issue=41, name="012-incident-api", build=None, **fields):
+    folder = home / "work" / "alpha" / "jobs" / name
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "job.json").write_text(json.dumps({"id": name, "issue": issue, "stage": stage, "pr": None, **fields}))
+    if build is not None:
+        (folder / "build.md").write_bytes(build.encode())
+
+
+def test_a_finished_job_closes_its_incident():
+    later = NOW + timedelta(hours=5)
+    for stage, fields, want in (("merged", {}, "fixed"), ("rejected", {}, "rejected"),
+                                ("needs-human", {"outcome": "not-reproduced"}, "not-reproduced"),
+                                ("needs-human", {}, None), ("needs-human", {"outcome": "other"}, None), ("build", {}, None),
+                                ("merging", {"pr": 50}, None), ("build", {"outcome": "not-reproduced"}, None)):
+        home, gh = filed()
+        write_job(home, stage, **fields)
+        write_job(home, "merged", issue=99, name="013-another")
+        ingest(home, later, gh=gh)
+        row = rows(home)["inc-0001"]
+        assert row["job"] == "012-incident-api", stage
+        assert (row["status"], row["outcome"], row["closed"]) == (
+            ("closed", want, incidents._stamp(later)) if want else ("filed", None, None)), (stage, fields, row)
+        closes = [e for e in events(home) if e["event"] == "closed"]
+        assert [(e["outcome"], e["issue"], e["job"], e["fingerprint"]) for e in closes] == (
+            [(want, 41, "012-incident-api", row["fingerprint"])] if want else []), stage
+
+
+def test_an_issue_the_operator_closed_or_unlabelled_is_abandoned():
+    for change, want in (({"state": "CLOSED"}, "abandoned"), ({"labels": [{"name": "factory"}]}, "abandoned"), ({}, None)):
+        for stage in (None, "needs-human"):
+            home, gh = filed()
+            if stage:
+                write_job(home, stage)
+            gh.issues[41].update(change)
+            ingest(home, gh=gh)
+            assert rows(home)["inc-0001"]["outcome"] == want, (change, stage)
+
+
+def test_a_merge_the_job_has_not_seen_yet_is_a_fix():
+    """The operator merges on GitHub, which closes the issue; the job learns of it only later in the next run."""
+    for state, want in (("MERGED", "fixed"), ("CLOSED", "abandoned"), ("OPEN", "abandoned")):
+        home, gh = filed()
+        write_job(home, "needs-human", pr=50)
+        gh.issues[41]["state"], gh.prs[50] = "CLOSED", state
+        ingest(home, gh=gh)
+        assert rows(home)["inc-0001"]["outcome"] == want, state
+
+
+def test_a_closed_incident_frees_its_place_in_the_same_ingest():
+    home, gh = filed()  # max_open is 1
+    drop(home, "web failed")
+    ingest(home, summarise=one_each, gh=gh)
+    assert rows(home)["inc-0002"]["status"] == "held"
+    write_job(home, "needs-human", outcome="not-reproduced")
+    ingest(home, summarise=one_each, gh=gh)
+    assert [r["status"] for r in rows(home).values()] == ["closed", "filed"]
+
+
+def test_what_cannot_be_read_closes_nothing():
+    home, gh = filed()
+    for broken in (["issue", "view"], ["issue"]):
+        gh.broken = broken
+        assert "inc-0001" in " ".join(ingest(home, gh=gh))
+        assert rows(home)["inc-0001"]["status"] == "filed"
+    gh.broken = None
+    for odd in ({"state": "closed?"}, {"state": None}, {"labels": None}):
+        kept = dict(gh.issues[41])
+        gh.issues[41].update(odd)
+        ingest(home, gh=gh)
+        assert rows(home)["inc-0001"]["status"] == "filed", odd
+        gh.issues[41] = kept
+    write_job(home, "needs-human")
+    gh.issues[41]["state"] = "CLOSED"
+    for text in ("{", "[]"):
+        (home / "work" / "alpha" / "jobs" / "012-incident-api" / "job.json").write_text(text)
+        assert "job.json" in " ".join(ingest(home, gh=gh))
+        assert rows(home)["inc-0001"]["status"] == "filed", "its job may say it was fixed"
+
+
+def test_the_root_cause_is_kept_when_the_builder_gave_one():
+    for build, want in (("STATUS: READY\n\n## Root cause\nThe cart was\r\nempty.\x1b[2J\n\n## Tests\nnone\n",
+                         "The cart was\nempty.\ufffd[2J"),
+                        ("STATUS: READY\n\n## Root cause\n" + "x" * 9000, "x" * 2000),
+                        ("STATUS: READY\n\n## Root cause\n\n## Tests\n", None), ("STATUS: READY\n### Root cause\nno\n", None),
+                        (None, None)):
+        home, gh = filed()
+        write_job(home, "merged", build=build)
+        ingest(home, gh=gh)
+        assert rows(home)["inc-0001"]["root_cause"] == want, build
+        assert events(home)[-1]["root_cause"] == want
+
+
+# ---- Rollback request ------------------------------------------------------
+
+
+def test_a_matching_rule_records_a_rollback_request_and_does_nothing_else():
+    home, gh = filed(source="prod-monitor", project={"rollback": {"execute": False}})
+    row = rows(home)["inc-0001"]
+    assert (row["severity"], row["rollback_request"]) == ("critical", "2026-12-06T02:10:00Z")
+    path = home / "incidents" / "alpha" / "envelopes" / "inc-0001" / "rollback-request.json"
+    assert json.loads(path.read_text(encoding="utf-8")) == {
+        "version": 1, "incident": "inc-0001", "environment": "production", "service": "api", "release": "abc1234",
+        "requested_at": "2026-12-06T02:10:00Z", "executed": False, "reason": "rule 0 matched"}
+    asked = [e for e in events(home) if e["event"] == "rollback-requested"]
+    assert len(asked) == 1 and asked[0]["incident"] == "inc-0001"
+    drop(home, "The same in other words", source="prod-monitor")
+    ingest(home, summarise=lambda name, raw: summary(), gh=gh)
+    assert len([e for e in events(home) if e["event"] == "rollback-requested"]) == 1, "a repeat asks for nothing"
+
+
+def test_nothing_an_alert_says_can_ask_for_a_rollback():
+    home, _ = filed()  # its summary claims "critical", and its source is staging
+    assert rows(home)["inc-0001"]["rollback_request"] is None
+    assert not [f for f in files(home) if f.name == "rollback-request.json"]
+
+
+def test_a_rollback_is_asked_for_while_the_issue_is_still_held():
+    home = make_home(central={"max_open": 0, "rollback": {"when": [{"source": "x"}, {"environment": "production"}]}})
+    drop(home, "KeyError: x", source="prod-monitor")
+    ingest(home, summarise=lambda name, raw: summary())
+    path = home / "incidents" / "alpha" / "envelopes" / "inc-0001" / "rollback-request.json"
+    assert rows(home)["inc-0001"]["status"] == "held"
+    assert json.loads(path.read_text(encoding="utf-8"))["reason"] == "rule 1 matched"
+
+
+# ---- List and dismiss ------------------------------------------------------
+
+
+def dismiss(home, gh, given=None, name="inc-0001", now=NOW):
+    return incidents.dismiss(home, "alpha", name, gh, given, now=now)
+
+
+def approval_in(lines):
+    return lines[-1].split()[-1]
+
+
+def test_a_dismissal_shows_first_and_acts_only_on_its_approval():
+    home, gh = filed(central={"auto_queue": True}, project={"auto_queue": True})
+    lines = dismiss(home, gh)
+    assert any("41" in line for line in lines) and any("30" in line for line in lines), lines
+    assert not gh.calls and rows(home)["inc-0001"]["status"] == "filed", "a preview changes nothing"
+    later = NOW + timedelta(hours=1)
+    dismiss(home, gh, approval_in(lines), now=later)
+    row = rows(home)["inc-0001"]
+    assert (row["status"], row["outcome"], row["closed"]) == ("dismissed", "dismissed", incidents._stamp(later))
+    assert [n["name"] for n in gh.issues[41]["labels"]] == ["factory:incident"]
+    said = [c["body"] for c in gh.issues[41]["comments"]]
+    assert len(said) == 1 and said[0].startswith("<!-- factory -->\n") and proc.FOOTER.search(said[0])
+    assert [e["event"] for e in events(home) if e.get("type") == "incident"][-1] == "dismissed"
+    assert "dismissed" in why_refused(dismiss, home, gh)
+    for day, want in ((29, 1), (32, 2)):
+        drop(home, "KeyError: x")
+        ingest(home, NOW + timedelta(days=day), lambda name, raw: summary(), gh=gh)
+        assert len(rows(home)) == want, day
+
+
+def test_a_stale_or_borrowed_approval_is_refused_and_logged():
+    home, gh = filed()
+    drop(home, "web failed")
+    ingest(home, summarise=one_each, gh=gh)
+    first, second = approval_in(dismiss(home, gh)), approval_in(dismiss(home, gh, name="inc-0002"))
+    edit(home, "inc-0001", issue=77)
+    gh.calls.clear()
+    for given in (first, second, "", "0" * 16):
+        assert "approval" in why_refused(dismiss, home, gh, given), given
+    assert rows(home)["inc-0001"]["status"] == "filed" and not gh.calls
+    logged = [e for e in events(home) if e.get("approval") == "incident-dismiss"]
+    assert [e["ok"] for e in logged] == [False] * 4 and {e["target"] for e in logged} == {"alpha/inc-0001"}
+
+
+def test_a_dismissal_github_refuses_changes_no_row_and_can_be_repeated():
+    home, gh = filed(central={"auto_queue": True}, project={"auto_queue": True})
+    given = approval_in(dismiss(home, gh))
+    for broken in (["issue", "view"], ["issue", "edit"], ["issue", "comment"]):
+        gh.broken = broken
+        assert "gh failed" in why_refused(dismiss, home, gh, given), broken
+        assert rows(home)["inc-0001"]["status"] == "filed"
+    gh.broken = None
+    dismiss(home, gh, given)
+    assert rows(home)["inc-0001"]["status"] == "dismissed" and len(gh.issues[41]["comments"]) == 1
+
+
+def test_a_comment_already_made_is_not_made_twice():
+    home, gh = filed()
+    given = approval_in(dismiss(home, gh))
+    dismiss(home, gh, given)
+    edit(home, "inc-0001", status="filed", outcome=None, closed=None)  # as if it had died before its row was saved
+    dismiss(home, gh, given)
+    assert len(gh.issues[41]["comments"]) == 1 and rows(home)["inc-0001"]["status"] == "dismissed"
+
+
+def test_what_has_no_issue_is_dismissed_without_github():
+    for status in ("received", "held", "refused"):
+        home, gh = make_home(central={"max_open": 0}), Gh()
+        drop(home, "KeyError: x")
+        ingest(home, summarise=lambda name, raw: summary(), gh=gh)
+        edit(home, "inc-0001", status=status)
+        gh.calls.clear()
+        dismiss(home, gh, approval_in(dismiss(home, gh)))
+        assert rows(home)["inc-0001"]["status"] == "dismissed" and not gh.calls, status
+    for name in ("inc-0009", "../x", ""):
+        assert "no incident" in why_refused(dismiss, home, gh, name=name)
+    for status in ("duplicate", "closed", "dismissed"):
+        edit(home, "inc-0001", status=status)
+        assert status in why_refused(dismiss, home, gh), status
+
+
+def test_a_half_filed_incident_is_dismissed_with_the_issue_it_may_have_made():
+    home, gh = half_filed(lose_reply=True)
+    given = approval_in(dismiss(home, gh))
+    with run_lock(home):  # an ingest may be filing it right now
+        assert "run is in progress" in why_refused(dismiss, home, gh, given)
+    assert rows(home)["inc-0001"]["status"] == "filing"
+    dismiss(home, gh, given)
+    row = rows(home)["inc-0001"]
+    assert (row["status"], row["issue"]) == ("dismissed", 41) and len(gh.issues[41]["comments"]) == 1
+
+
+def test_a_dismissal_while_the_summariser_runs_stands():
+    def refuses(name, raw):
+        raise ValueError("not JSON")
+    for ending in (lambda name, raw: summary(), lambda name, raw: None, refuses, no_summary):
+        home, gh = make_home(), Gh()
+
+        def summarise(name, raw):
+            dismiss(home, gh, approval_in(dismiss(home, gh)))
+            return ending(name, raw)
+        drop(home, "KeyError: x")
+        ingest(home, summarise=summarise, gh=gh)
+        assert rows(home)["inc-0001"]["status"] == "dismissed" and not gh.issues
+
+
+def test_no_summary_is_spent_on_an_incident_dismissed_meanwhile():
+    home, gh, ran = make_home(), Gh(), []
+    for word in ("one", "two"):
+        drop(home, f"{word} failed")
+    ingest(home, gh=gh)  # both summariser runs fail, so both wait for the next ingest
+
+    def summarise(name, raw):
+        ran.append(name)
+        if name == "inc-0001":
+            dismiss(home, gh, approval_in(dismiss(home, gh, name="inc-0002")), name="inc-0002")
+        return one_each(name, raw)
+    ingest(home, summarise=summarise, gh=gh)
+    assert ran == ["inc-0001"] and rows(home)["inc-0002"]["status"] == "dismissed"
+
+
+def test_a_dismissal_during_the_close_pass_stands():
+    home, gh = filed()
+
+    class Racing(Gh):
+        def __call__(self, *args):
+            if args[:2] == ("issue", "view") and "state,labels" in args:
+                dismiss(home, gh, approval_in(dismiss(home, gh)))
+                return json.dumps({"state": "CLOSED", "labels": []})
+            return super().__call__(*args)
+    ingest(home, gh=Racing())
+    assert rows(home)["inc-0001"]["outcome"] == "dismissed"
+
+
+def test_the_listing_shows_what_needs_a_look():
+    home, gh = filed(source="prod-monitor")
+    drop(home, "web failed")
+    drop(home, "bad thing")
+    ingest(home, summarise=lambda name, raw: one_each(name, raw) if name != "inc-0003" else None, gh=gh)
+    drop(home, "one more")
+    lines = incidents.listing(home, "alpha", now=NOW)
+    text = "\n".join(lines)
+    for want in ("inc-0001", "filed", "#41", "critical", "prod-monitor", "rollback requested", "inc-0002", "held", "inc-0003",
+                 "refused", "not a JSON object", "1 alert"):
+        assert want in text, (want, text)
+    assert all(line.isprintable() for line in lines), text
+    write_job(home, "merged")
+    ingest(home, NOW + timedelta(days=8), gh=gh)
+    text = "\n".join(incidents.listing(home, "alpha", now=NOW + timedelta(days=8)))
+    assert "inc-0001" not in text and "inc-0003" not in text and "inc-0002" in text, text
+    (home / "config.json").write_text('{"runner": "docker"}', encoding="utf-8")
+    assert "off" in " ".join(incidents.listing(home, "alpha", now=NOW)), "the operator can still look"
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
-"""The incident loop's files (RM-073 slices 2 and 5): reference/design/rm095-sre.md, sections 4.2 to 4.4 and 4.6.
+"""The incident loop's files (RM-073 slices 2 and 5, RM-095 slice 7): reference/design/rm095-sre.md, sections 4.2 to 4.4,
+4.6 and 6.
 
 The rules are incident.py's; this is the side that reads and writes. Nothing calls it yet. A ValueError is a refusal: it
 names the reason, and what it was about is as it was.
@@ -6,13 +7,16 @@ names the reason, and what it was about is as it was.
   settings(central, project) -> dict           the `incidents` block in force, from the two config.json objects
   drop(home, project, source, stream) -> str   put one alert, read from a binary stream, in the inbox; its file name
   ingest(home, project, summarise, isolated, gh) -> list
-      turn waiting alerts into incidents and file their issues, under the caller's work/<project>/run.lock; what
-      happened, a line each. The three functions are the caller's:
+      turn waiting alerts into incidents, close the ones that ended and file the new ones' issues, under the caller's
+      work/<project>/run.lock; what happened, a line each. The three functions are the caller's:
         summarise(name, raw) -> the summary object the summariser gave for the alert at the path raw. It raises
                                 NotStarted when no run may start (budget, quota), ValueError for output that cannot be
                                 trusted (not JSON, tools were offered), and anything else for a run that failed
         isolated() -> None when the summariser's container passed its isolation check, else why not
         gh(*args) -> what `gh <args>` printed, run in the project's repo; it raises when gh fails
+  listing(home, project) -> list               the incidents that are open, held or lately refused, a line each
+  dismiss(home, project, name, gh, given=None) -> list
+      without an approval, what dismissing the incident would do and the approval it takes; with it, do it
 
 <home>/incidents/<project>/ holds inbox/<source>/, processed/, refused/ and envelopes/<incident>/. It is not under work/,
 the only volume a job container mounts. work/<project>/incidents.json is the state: only this module writes it, under
@@ -26,7 +30,7 @@ import re
 import secrets
 import subprocess
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -39,7 +43,8 @@ SUMMARY_TRIES = 3  # summariser runs that may fail before an incident is refused
 INBOX_LIMIT = 1000  # waiting files in a project's inbox: past it `drop` refuses, so a flood cannot fill the disk
 NAME = re.compile(r"[0-9]{20}-[0-9a-f]{8}\.txt")  # an alert's file name, made here: a name from outside is never kept
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")  # every control character but newline and tab
-STATUSES = ("received", "refused", "held", "filing", "filed", "duplicate", "dismissed", "closed")
+OPEN = ("received", "held", "filing", "filed")
+STATUSES = (*OPEN, "refused", "duplicate", "dismissed", "closed")
 # One incident's row. received: it has an envelope and no summary yet; duplicate: its summary matched duplicate_of.
 ROW = {"status": "received", "fingerprint": None, "raw_sha256": None, "norm_sha256": None, "source": None,
        "environment": None, "service": None, "severity": None, "first_received": None, "last_received": None,
@@ -383,7 +388,10 @@ def _plain(e):
 
 def _refuse(p, name, problems, now):
     with state(p) as st:
-        st["incidents"][name].update(status="refused", problems=problems, filed_at=None)
+        row = st["incidents"][name]
+        if row["status"] == "dismissed":  # by the operator, while the summariser ran: that is the longer quiet
+            return f"{name}: dismissed meanwhile"
+        row.update(status="refused", problems=problems, filed_at=None)
     _event(p, now, name, "refused", why="; ".join(problems))
     return f"{name}: refused: {'; '.join(problems)}"
 
@@ -413,7 +421,7 @@ def _settle(p, name, summary, tracked, now):
         rows = st["incidents"]
         row = rows[name]
         if row["status"] != "received":  # the operator dismissed it while the summariser ran
-            return f"{name}: {row['status']} before its summary came"
+            return f"{name}: {row['status']} meanwhile"
         row["service"] = summary["service"]
         row["fingerprint"] = incident.fingerprint(summary, row["source"], row["environment"])
         others = {i: r for i, r in rows.items() if i != name and r["status"] != "duplicate"}
@@ -427,12 +435,29 @@ def _settle(p, name, summary, tracked, now):
         else:
             row.update(status="held", recurrence_of=match if action == "recurrence" else None,
                        severity=incident.severity(row["source"], row["environment"], p.settings["severity_rules"]))
+            _ask_for_rollback(p, name, row, summary["release"], now)
     if action == "count":
         _event(p, now, match, "repeated", source=row["source"], duplicate=name)
         return f"{name}: the same fault as {match}, seen {seen} times now"
     _event(p, now, name, "held", severity=row["severity"], fingerprint=row["fingerprint"],
            recurrence_of=row["recurrence_of"])
-    return f"{name}: {row['severity']}, to be filed" + (f"; {match} is back" if row["recurrence_of"] else "")
+    if row["rollback_request"]:
+        _event(p, now, name, "rollback-requested", source=row["source"], environment=row["environment"],
+               severity=row["severity"])
+    return (f"{name}: {row['severity']}, to be filed" + (f"; {match} is back" if row["recurrence_of"] else "")
+            + ("; it asks for a rollback, which is yours to do" if row["rollback_request"] else ""))
+
+
+def _ask_for_rollback(p, name, row, release, now):
+    """Record that an operator's rollback.when rule matches a new incident. A record and no more: RM-071 is what will
+    act on one, and `release` is the alert's word, for the operator to read and never a target."""
+    rules = [n for n, cond in enumerate(p.settings["rollback"]["when"])
+             if incident.rollback_matches(row["source"], row["environment"], row["severity"], [cond])]
+    if rules:
+        row["rollback_request"] = _stamp(now)
+        _write(p.folder / "envelopes" / name / "rollback-request.json", _json({
+            "version": 1, "incident": name, "environment": row["environment"], "service": row["service"],
+            "release": release, "requested_at": _stamp(now), "executed": False, "reason": f"rule {rules[0]} matched"}))
 
 
 # ---- Filing ----------------------------------------------------------------
@@ -522,6 +547,153 @@ def _file_all(p, gh, now):
     return said
 
 
+# ---- Close, list and dismiss -------------------------------------------------
+
+
+def _jobs_by_issue(p):
+    """{issue number: (job folder name, job.json)}: an issue has one job at most (factory/bin/job cmd_create)."""
+    found = {}
+    for path in p.jobs.glob("*/job.json"):
+        job = json.loads(path.read_bytes())
+        if not isinstance(job, dict):
+            raise ValueError(f"{path} is not a job")
+        found[job.get("issue")] = path.parent.name, job
+    return found
+
+
+def _outcome(p, row, job, gh):
+    """How a filed incident ended, or None while it is open. The job's word goes before GitHub's."""
+    stage = job.get("stage")
+    if stage in ("merged", "rejected"):
+        return {"merged": "fixed"}.get(stage, stage)
+    if stage == "needs-human" and job.get("outcome") == "not-reproduced":
+        return "not-reproduced"
+    issue = json.loads(gh("issue", "view", str(row["issue"]), "--json", "state,labels"))
+    if issue["state"] not in ("OPEN", "CLOSED"):
+        raise ValueError(f"issue #{row['issue']} has no state this engine knows")
+    if issue["state"] == "OPEN" and _label(p, "incident", "factory:incident") in [n["name"] for n in issue["labels"]]:
+        return None
+    # A merge on GitHub closes the issue at once, but the job reads `merged` only after a later step of the run
+    if job.get("pr") and json.loads(gh("pr", "view", str(job["pr"]), "--json", "state"))["state"] == "MERGED":
+        return "fixed"
+    return "abandoned"
+
+
+def _root_cause(p, job_name):
+    """The text under `## Root cause` in the job's build.md, at most 2000 characters, or None: it is optional."""
+    data = proc.read_output(p.jobs / job_name, "build.md") if job_name else None
+    text = (data or b"").decode(errors="replace").replace("\r\n", "\n")
+    found = re.search(r"^## Root cause[ \t]*\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+    return CONTROL.sub("\ufffd", found[1]).strip()[:2000] or None if found else None
+
+
+def close_pass(p, gh, now):
+    """Close each filed incident whose job or issue has ended; what happened, a line each."""
+    with state(p) as st:
+        filed = {i: dict(row) for i, row in st["incidents"].items() if row["status"] == "filed"}
+    try:
+        jobs = _jobs_by_issue(p) if filed else {}
+    except (OSError, ValueError) as e:  # the job that cannot be read may be one that fixed an incident
+        return [f"no incident closed this time: a job.json cannot be read: {_plain(e)}"]
+    said = []
+    for name, row in filed.items():
+        job_name, job = jobs.get(row["issue"], (None, {}))
+        try:
+            outcome = _outcome(p, row, job, gh)
+        except Exception as e:  # whatever the caller's gh raises, and a reply with a part missing: it stays open
+            said.append(f"{name}: cannot tell whether it is still open: {_plain(e)}")
+            continue
+        with state(p) as st:
+            row = st["incidents"][name]
+            if row["status"] != "filed":  # the operator dismissed it since
+                continue
+            row["job"] = job_name
+            if outcome:
+                row.update(status="closed", outcome=outcome, closed=_stamp(now), root_cause=_root_cause(p, job_name))
+        if outcome:
+            _event(p, now, name, "closed", outcome=outcome, fingerprint=row["fingerprint"], issue=row["issue"],
+                   job=job_name, pr=job.get("pr"), root_cause=row["root_cause"])
+            said.append(f"{name}: closed, {outcome}")
+    return said
+
+
+def listing(home, project, now=None):
+    p, now = Project(home, project), now or datetime.now(timezone.utc)
+    with state(p) as st:
+        rows = st["incidents"]
+    lines = [] if p.settings["enabled"] else ["incidents are off: nothing new is ingested"]
+    lines.append(f"{len(_waiting(p))} alert(s) waiting in the inbox")
+    for name, row in sorted(rows.items(), key=lambda e: int(e[0][4:])):
+        status = row["status"]
+        if status not in OPEN and not (status == "refused" and incident.dedup_action(row, now, p.settings) == "count"):
+            continue
+        about = [name, status, row["severity"], f"{row['source']} ({row['environment']})", row["service"],
+                 f"seen {row['occurrences']}x, last {row['last_received']}", row["issue"] and f"#{row['issue']}", row["job"],
+                 row["rollback_request"] and f"rollback requested {row['rollback_request']}", "; ".join(row["problems"])]
+        lines.append("  ".join(a for a in about if a))
+    return lines
+
+
+def _dismissal(p, st, name):
+    """What dismissing an incident would do: what the operator is shown, and what their approval is bound to."""
+    row = st["incidents"].get(name)
+    if row is None:
+        raise ValueError(f"no incident {name!r} in {p.name}")
+    if row["status"] not in (*OPEN, "refused"):
+        raise ValueError(f"{name} is {row['status']}: there is nothing to dismiss")
+    return {"incident": name, **{k: row[k] for k in ("status", "source", "environment", "service", "severity", "issue", "job")},
+            "label_removed_from_issue": _label(p, "queue", "factory"), "days_repeats_are_ignored": p.settings["dismiss_days"]}
+
+
+def _unqueue(p, number, gh):
+    """Take the queue label off an incident's issue and say why there, once."""
+    issue = json.loads(gh("issue", "view", str(number), "--json", "labels,comments"))
+    if (queue := _label(p, "queue", "factory")) in [n["name"] for n in issue["labels"]]:
+        gh("issue", "edit", str(number), "--remove-label", queue)
+    # the marker: without it factory/bin/job would take this for the operator's own answer to a question
+    body = (f"<!-- factory -->\nThe operator dismissed this incident. The same alert files nothing for "
+            f"{p.settings['dismiss_days']} days.")
+    if not any(proc.without_footer(c["body"]).strip() == body for c in issue["comments"]):
+        args = ["issue", "comment", str(number), "--body",
+                proc.footer(body, proc.record_policy(p.home, p.name, p.central, p.config))]
+        proc.guard_gh(args, home=p.home)
+        gh(*args)
+
+
+def dismiss(home, project, name, gh, given=None, now=None):
+    p, now, target = Project(home, project), now or datetime.now(timezone.utc), f"{project}/{name}"
+    with state(p) as st:
+        shown = _dismissal(p, st, name)
+    if given is None:
+        return [*(f"{k.replace('_', ' ')}: {json.dumps(v)}" for k, v in shown.items()),
+                *(["a job already started for it goes on: reject that job to stop it"] if shown["job"] else []),
+                f"to dismiss it, give this approval: {proc.approval('incident-dismiss', target, shown)}"]
+    if not proc.approved(p.jobs, "incident-dismiss", target, shown, given):
+        raise ValueError(f"that approval is not for what dismissing {name} would do now; look again and give the new one")
+    number, filing = shown["issue"], shown["status"] == "filing"
+    with (p.work / "run.lock").open("a") if filing else nullcontext() as held:
+        if filing and not proc.try_lock(held):  # an ingest may be making its issue at this moment
+            raise ValueError(f"a run is in progress and may be filing {name}; try again when it ends")
+        with state(p) as st:
+            row = dict(st["incidents"][name])
+        try:
+            if filing:
+                number = _filed_already(p, row, gh)
+            if number:
+                _unqueue(p, number, gh)
+        except Exception as e:  # whatever the caller's gh raises
+            raise ValueError(f"{name} is not dismissed: {_plain(e)}") from None
+        with state(p) as st:
+            if _dismissal(p, st, name) != shown:
+                raise ValueError(f"{name} changed while it was being dismissed; look again")
+            st["incidents"][name].update(status="dismissed", outcome="dismissed", closed=_stamp(now), issue=number)
+    _event(p, now, name, "dismissed", issue=number)
+    return [f"{name}: dismissed" + (f", and #{number} is out of the queue" if number else "")]
+
+
+# ---- The ingest itself -------------------------------------------------------
+
+
 def _needs_run_lock(p):
     """ValueError unless a process holds work/<project>/run.lock. The caller must: it keeps two ingests apart, and the
     summariser, which reads an attacker's text, off the model network while a job's agent is on it."""
@@ -553,6 +725,8 @@ def ingest(home, project, summarise, isolated, gh, now=None):
         """Run the summariser on one incident's raw alert and settle it; what happened, as a line."""
         nonlocal tracked
         with state(p) as st:
+            if st["incidents"][name]["status"] != "received":
+                return f"{name}: {st['incidents'][name]['status']} meanwhile"
             if _summaries_used(p, st, now) is None:
                 return _no_summary_left(p, name)
         if tracked is None:  # the first of this ingest
@@ -583,4 +757,5 @@ def ingest(home, project, summarise, isolated, gh, now=None):
     for folder, path in _waiting(p)[:PER_INGEST]:
         name, line = _take(p, folder, path, now)
         said += [line, summed_up(name)] if name else [line]
+    said += close_pass(p, gh, now)  # before filing: a place that is free now is used now
     return said + _file_all(p, gh, now)
