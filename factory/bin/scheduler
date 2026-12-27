@@ -37,6 +37,9 @@ A worker that ends without a valid result file crashed. Its claim is left to exp
 stage it was in, only once nothing that worker started is left: the launcher counts no container of the job or, without
 docker, no process carries the worker's owner name. No answer is not a yes. A job that fails or crashes too often goes
 to the operator (`job stop`), and `job retry` brings it back.
+
+On Linux workers outlive a scheduler that is killed, and the next one adopts them. A worker it cannot be sure of takes
+up its room until its claim expires. On Windows they die with it, and their jobs are recovered as crashed.
 """
 
 import bisect
@@ -496,7 +499,7 @@ def in_window(windows, now_utc):
 
 BIN = Path(__file__).resolve().parent  # tests point it at stand-ins
 PYTHON = [sys.executable, "-X", "utf8"]  # Windows: with it, proc.setup() needs no second process
-TICK, PREAMBLE_EVERY, HOLD = 15, 300, 600  # seconds
+TICK, PREAMBLE_EVERY, HOLD, KEEP_LOGS = 15, 300, 600, 14 * 86400  # seconds
 TIMEOUTS = {"run --preamble": 300, "run --room": 30, "job queue": 30, "job create": 600, "job advance": 60,
             "job stop": 30, "pr.max_open": 60, "launch count": 30}
 KINDS = {0: "done", 1: "failed", 3: "daily", 4: "quota", 5: "lost", 6: "drained", 7: "crash", 8: "ci",
@@ -554,8 +557,20 @@ class Loop:
         self.prepared, self.held = {}, {}  # project -> its last preamble; (project, issue) -> not before this time
         self.refused, self.said = {}, {}  # (project, job) -> why it did not start, at this tick and at the last one
         self.off, self.last, self.count = None, "", 0  # why nothing may start; the last project served; workers so far
-        for name in ("results", "logs"):
+        for name in ("results", "drain", "logs"):
             (folder / name).mkdir(exist_ok=True)
+
+    def begin(self):
+        """At a start: remove what is of no worker any more, and take over the workers of an earlier scheduler that
+        still run. What the others left is settled at the first tick."""
+        workers = self.workers()
+        for name in ("results", "drain", "logs"):
+            for path in (self.folder / name).iterdir():
+                if path.stem not in workers and (name != "logs" or path.stat().st_mtime < now() - KEEP_LOGS):
+                    path.unlink()
+        for owner, w in workers.items():
+            if self.confirmed(owner, w):
+                log(self.folder, "adopt", project=w["project"], job=w["job"], owner=owner, pid=w["pid"])
 
     def tick(self):
         """One round: reap what has ended, then start what may start. Raises when a state file cannot be read or
@@ -837,16 +852,40 @@ class Loop:
         trouble = None
         for owner, w in self.workers().items():
             try:
-                if not self.alive(owner):
+                if not self.alive(owner, w):
                     self.settle(owner, w, *self.result(owner, w))
             except TROUBLE as e:
                 trouble = e
         if trouble:
             raise trouble
 
-    def alive(self, owner):
-        child = self.children.get(owner)
-        return child is None or child.poll() is None
+    def alive(self, owner, w):
+        """Whether a worker may still run. When that cannot be told it does, until it leaves a result or its claim
+        expires."""
+        if owner in self.children:
+            return self.children[owner].poll() is None
+        known = self.confirmed(owner, w)
+        if known is not None or (self.folder / "results" / f"{owner}.json").exists():
+            return bool(known)
+        with claim._locked(self.jobs(w["project"]), w["job"]) as (_, row):
+            pass
+        return row is claim.UNREADABLE or bool(row) and row["owner"] == owner and row["expires_at"] > time.time()
+
+    def confirmed(self, owner, w):
+        """Of a worker that an earlier scheduler started: True when its pid is that worker, False when it has ended,
+        None when neither can be told. A pid alone is no proof, as another program may have the number now."""
+        if w["pid"] is None:
+            return None
+        if claim._gone(f"run-{w['pid']}-0"):
+            return False
+        try:
+            line = Path(f"/proc/{w['pid']}/cmdline").read_bytes().split(b"\0")
+        except OSError:  # no /proc, or it ended just now
+            return None
+        if line == [b""]:  # a zombie: it has ended, and its parent has not looked
+            return False
+        ours = line[-3:] == [b"--worker", w["job"].encode(), b""] and str(w["pid"]) in (_processes(owner) or ())
+        return True if ours else None
 
     def result(self, owner, w):
         """(code, until, why) from the result file of a worker that ended. One that is missing, is not valid or is
@@ -895,7 +934,8 @@ class Loop:
                 claim.release(self.jobs(project), job, owner)
         with changed(self.folder, "workers.json") as entries:
             del entries[owner]
-        (self.folder / "results" / f"{owner}.json").unlink(missing_ok=True)
+        for left in (f"results/{owner}.json", f"drain/{owner}"):
+            (self.folder / left).unlink(missing_ok=True)
         self.children.pop(owner, None)
 
     def write_status(self):
@@ -920,6 +960,7 @@ def serve(home):
         if gone := missing(central):
             raise Refused(f"this engine cannot run it yet (RM-014): no {', no '.join(gone)}")
         loop = Loop(home, folder)
+        loop.begin()
         print(f"scheduler: started for {home}", flush=True)
         while True:
             try:

@@ -775,6 +775,139 @@ def test_a_crash_count_that_is_not_valid_refuses():
             assert scheduler.read(loop.folder, "backoff.json") == {"demo/001-page": {**entry, **good}}
 
 
+# ---- Slice 7b: a scheduler that starts again ----
+
+EARLIER = """import sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from test_scheduler import scheduler
+scheduler.proc.setup()  # as scheduler's main does
+home = Path(sys.argv[2])
+scheduler.BIN = home / "bin"
+with scheduler.started(home) as folder:
+    scheduler.Loop(home, folder).tick()
+    print("it ticked", flush=True)
+    time.sleep(120)
+"""
+
+
+def wait_for(what, seconds=60):
+    until = time.monotonic() + seconds
+    while not what():
+        assert time.monotonic() < until, "it did not happen in time"
+        time.sleep(0.05)
+
+
+@contextmanager
+def after_a_dead_scheduler(settings=None, **plans):
+    """The loop of a new scheduler, whose predecessor started what it could and was then killed."""
+    with factory(settings, **plans) as loop:
+        earlier = subprocess.Popen([sys.executable, "-X", "utf8", "-c", EARLIER, str(Path(__file__).parent),
+                                    str(loop.home)], stdout=subprocess.PIPE, start_new_session=not proc.WINDOWS)
+        try:
+            assert earlier.stdout.readline().strip() == b"it ticked"
+            for w in scheduler.read(loop.folder, "workers.json").values():
+                wait_for((loop.home / f"env-{w['project']}").exists)
+        finally:
+            earlier.kill()
+            earlier.communicate()
+        pids = [w["pid"] for w in scheduler.read(loop.folder, "workers.json").values()]
+        try:
+            yield loop
+        finally:
+            for pid in pids:
+                if not proc.WINDOWS and not claim._gone(f"run-{pid}-0"):
+                    proc.kill_tree(pid)
+
+
+def test_a_restarted_scheduler_adopts_its_workers():
+    if proc.WINDOWS:
+        return print("skipped on Windows: its job object kills the workers with their scheduler")
+    with after_a_dead_scheduler(demo={"issues": [1]}, other={"issues": [2]}, third={"issues": [3]}) as loop:
+        before = scheduler.read(loop.folder, "workers.json")
+        with scheduler.started(loop.home):  # the lock went with the process
+            loop.begin()
+        assert sorted((r["project"], r["job"], r["owner"]) for r in rows(loop, "adopt")) == sorted(
+            (w["project"], w["job"], owner) for owner, w in before.items())
+        loop.tick()
+        assert scheduler.read(loop.folder, "workers.json") == before and len(before) == 2
+        assert rows(loop, "exit") == [] and rows(loop, "refuse")[-1]["why"] == "max_jobs 2 reached"
+        with (loop.home / "work/demo/run.lock").open("w") as lock:
+            assert not proc.try_lock(lock), "a `factory run` could start beside the adopted worker"
+        put(loop.home, "finish-demo", [3, "daily", None])
+        put(loop.home, "finish-other", [4, "quota", T + 99])
+        with at(T):
+            for owner, w in before.items():
+                wait_for(lambda: not loop.alive(owner, w))
+            loop.tick()
+            pauses = scheduler.read(loop.folder, "pauses.json")
+            assert {k: (p["kind"], p["until"]) for k, p in pauses.items()} == {
+                "demo": ("daily", MIDNIGHT), "all": ("quota", T + 99)}, pauses
+        assert sorted(r["code"] for r in rows(loop, "exit")) == [3, 4]
+        assert running(loop) == [] and claims(loop, "demo") == claims(loop, "other") == {}
+
+
+def test_a_worker_that_died_with_its_scheduler_crashed():
+    with after_a_dead_scheduler(demo={"issues": [1], "work": "wait" if proc.WINDOWS else "die"}) as loop:
+        (owner, w), = scheduler.read(loop.folder, "workers.json").items()
+        wait_for(lambda: not loop.alive(owner, w))
+        loop.begin()
+        loop.tick()
+        assert rows(loop, "adopt") == [] and running(loop) == []
+        assert [(r["owner"], r["kind"]) for r in rows(loop, "exit")] == [(owner, "crash")]
+        assert claims(loop, "demo") == {"001-page": owner}
+
+
+def leave_worker(loop, pid):
+    """A demo worker with this pid, as another scheduler left it. Its owner."""
+    owner = "sched-1-aaaaaaaa-1"
+    jobs, job = make_job(loop, "demo", 1)
+    assert claim.claim(jobs, job, owner, 300)[0]
+    put(loop.folder, "workers.json", {owner: {"project": "demo", "job": job, "pid": pid, "started": T,
+                                              "footprint": {"cpus": 8, "memory_mb": 16384}}})
+    return owner
+
+
+def test_a_pid_that_is_not_the_worker_blocks_its_job_until_the_claim_expires():
+    for pid in (os.getpid(), None):  # another program has the number now, or the scheduler died before it wrote it
+        with factory({"max_jobs": 1}, demo={"issues": [1]}, other={"issues": [2]}) as loop:
+            owner = leave_worker(loop, pid)
+            loop.begin()
+            loop.tick()
+            assert rows(loop, "adopt") == [] and running(loop) == [("demo", "001-page")], "it counts, and it blocks"
+            assert rows(loop, "exit") == [] and rows(loop, "refuse")[-1]["project"] == "other"
+            expire(loop, "demo")
+            loop.tick()
+            assert [(r["owner"], r["kind"]) for r in rows(loop, "exit")] == [(owner, "crash")], pid
+
+
+def test_the_result_of_a_worker_that_cannot_be_confirmed_counts():
+    with factory(demo={}) as loop:
+        owner = leave_worker(loop, None)
+        put(loop.folder / "results", f"{owner}.json", {"owner": owner, "job": "001-page", "code": 0, "kind": "done",
+                                                       "until": None, "why": "", "at": "now"})
+        loop.begin()
+        loop.tick()
+        assert [r["kind"] for r in rows(loop, "exit")] == ["done"] and claims(loop, "demo") == {}
+
+
+def test_a_start_removes_what_no_worker_needs():
+    with factory(demo={}) as loop:
+        owner = leave_worker(loop, None)
+        for name in (owner, "sched-1-bbbbbbbb-1"):
+            for path in (f"results/{name}.json", f"drain/{name}", f"logs/{name}.log"):
+                put(loop.folder, path, {})
+        old = "logs/sched-1-cccccccc-1.log"
+        put(loop.folder, old, "x")
+        for path, days in ((old, 15), (f"logs/{owner}.log", 15), ("logs/sched-1-bbbbbbbb-1.log", 13)):
+            os.utime(loop.folder / path, (time.time() - days * 86400,) * 2)
+        loop.begin()
+        left = {p.relative_to(loop.folder).as_posix() for d in ("results", "drain", "logs")
+                for p in (loop.folder / d).iterdir()}
+        assert left == {f"results/{owner}.json", f"drain/{owner}", f"logs/{owner}.log",
+                        "logs/sched-1-bbbbbbbb-1.log"}, left
+
+
 if __name__ == "__main__":
     for name, test in list(globals().items()):
         if name.startswith("test_"):
