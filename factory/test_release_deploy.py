@@ -315,6 +315,67 @@ def test_another_commit_or_artifact_than_the_one_that_was_checked_is_a_failed_de
             assert s.last["env"] == ("staging" if why == "a" * 40 else "canary")
 
 
+def test_a_staging_that_names_no_digest_keeps_no_canary_back():
+    with site("staging", "canary") as (f, s):
+        sha, = push(f, "b.txt")
+        s.platform.gives = lambda env, sha: (sha, D1 if sha == f.first else None if env == "staging" else D2)
+        for minute in range(12):
+            s.step(minute)
+        assert s.state == "healthy" and [x[0] for x in s.platform.sent] == ["deploy", "deploy"], s.last
+        assert {env: (x["sha"], x["digest"]) for env, x in s.good().items()} == {
+            "staging": (sha, None), "canary": (sha, D2)}, "each one's own, or staging could never go back to it"
+        release.roll_back(s.p, "staging", s.tools, s.at(20))
+        for minute in range(21, 27):
+            s.step(minute)
+        assert s.state == "rolled-back", s.last
+
+
+def test_an_answer_of_another_shape_from_the_adapter_is_no_answer():
+    def answers(sha):
+        good = {"state": "success", "run_id": 7, "sha": sha, "digest": D2}
+        yield from (None, True, 5, "success", [], {}, [good], {**good, "state": "done"}, {**good, "state": ["success"]})
+        for key in good:
+            yield {k: v for k, v in good.items() if k != key}
+            for bad in (True, -1, 1.5, float("nan"), "", "x", [], {}, 10 ** 5000, "\u0663" * 40, sha.upper(), sha + "\n"):
+                yield {**good, key: bad}
+
+    with site("staging") as (f, s):
+        sha, = push(f, "b.txt")
+        s.step(0)
+        real, before = s.platform.status, record(f, sha).read_text()
+        for answer in answers(sha):
+            s.platform.status = lambda *args: answer
+            s.step(1)
+            assert s.state == "deploying-staging" and record(f, sha).read_text() == before, answer
+        for state in ("running", "failure"):  # without a run there is nothing that runs or failed
+            s.platform.status = lambda *args: {"state": state, "run_id": None, "sha": None, "digest": None}
+            s.step(1)
+            assert s.state == "deploying-staging", state
+        s.platform.status, s.platform.says["deploy"] = real, "failure"
+        s.step(1)
+        assert s.state == "rolling-back"
+        s.step(2)
+        assert s.last["rolled"], s.last
+        now = s.platform.current
+        s.step(3)
+        s.step(4)
+        for answer in answers(f.first):
+            if isinstance(answer, dict) and answer.get("sha") == f.first and answer.get("digest") == D2:
+                continue  # state and run_id are not in what current() says
+            s.platform.current = lambda *args: answer
+            s.step(5)
+            assert s.state == "rolling-back", answer
+            assert "staging" in refused(release.baseline, s.p, "staging", s.tools), answer
+        s.platform.current = now
+        s.step(5)
+        assert s.state == "rolled-back"
+    with site("staging", baseline=False) as (f, s):
+        for answer in (None, 5, [], {}, {"sha": f.first}, {"digest": None}, {"sha": f.first, "digest": ""}):
+            s.platform.current = lambda *args: answer
+            assert "staging" in refused(release.baseline, s.p, "staging", s.tools), answer
+        assert not (f.folder / "known-good.json").exists()
+
+
 def test_a_run_that_is_listed_late_is_not_sent_again():
     with site("staging") as (f, s):
         push(f, "b.txt")
@@ -525,6 +586,9 @@ def test_a_release_whose_parts_have_another_shape_is_refused_not_a_crash():
                     {"health": {"home": {**home, "last": {**seen, "at": 7}}}}, {"health": {"home": {**home, "passes": "9"}}},
                     {"health": {"home": {**home, "passes": True}}}, {"health": {"home": {**home, "passes": -1}}},
                     {"health": {"home": {**home, "last": {**seen, "at": "9999-12-31T23:59:59Z"}}}},
+                    {"artifact": None}, {"artifact": None, "state": "verifying-canary"},
+                    {"artifact": None, "state": "deploying-canary"}, {"kind": "rehearsal"},
+                    {"digests": {"staging": "latest"}}, {"digests": {"staging": 7}}, {"unheld": []}, {"unheld": ["x", 7]},
                     {"artifact": {}}, {"artifact": {**good["artifact"], "sha": "main"}},
                     {"artifact": {**good["artifact"], "digest": "latest"}}, {"artifact": {**good["artifact"], "digest": 7}},
                     {"previous": {"staging": 7}}, {"previous": {"staging": None, "canary": []}},
@@ -818,6 +882,22 @@ def test_every_row_reaches_the_evidence_once_and_in_order():
         s.step(6)
         s.step(7)
         assert s.proved[-1][1]["row"]["to"] == "verifying-staging"
+
+
+def test_a_place_in_the_evidence_that_is_none_is_refused():
+    with site("staging") as (f, s):
+        push(f, "b.txt")
+        s.step(0)
+        path, seen = f.folder / "evidence.json", len(s.proved)
+        good = json.loads(path.read_text())
+        for bad in (-1, -10 ** 6, True, 1.0, "0", None, [], good["releases.jsonl"] + 1, good["releases.jsonl"] - 1):
+            path.write_text(json.dumps({**good, "releases.jsonl": bad}))
+            assert "evidence.json" in refused(s.step, 0.1) and len(s.proved) == seen, bad
+            assert json.loads(path.read_text())["releases.jsonl"] == bad
+        path.write_text(json.dumps(good))
+        s.step(1)
+        s.step(2)
+        assert [e["row"] for folder, e in s.proved if folder == f.folder] == all_rows(f)
 
 
 def test_the_evidence_goes_on_while_a_person_is_waited_for():

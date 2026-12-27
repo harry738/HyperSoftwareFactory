@@ -80,9 +80,11 @@ FIELDS = {"schema_version": (NUMBER,), "id": (TEXT,), "kind": (TEXT,), "merge_sh
 # Once it is taken back: the environments still to do, the one in `env` first, and whether that one's run is done. Then
 # lost: which of those rollbacks failed. settled: why its commit no longer has to come off the base, and undone_by the
 # commit that took it off. green: when its checks were first seen to pass. A rehearsal has the config_digest it began with.
-# unlogged: the row of the change that was just made, until it is in releases.jsonl.
+# unlogged: the row of the change that was just made, until it is in releases.jsonl. digests: what each environment was
+# found to have, None where the platform names none. unheld: the (why, reason) of a stop that could not be written yet.
 EXTRA = {"dispatches": (list,), "refused": (TEXT, NULL), "undo": (list,), "rolled": (bool,), "lost": (TEXT,),
-         "settled": (TEXT, NULL), "undone_by": (TEXT,), "green": (TEXT,), "config_digest": (TEXT,), "unlogged": (dict,)}
+         "settled": (TEXT, NULL), "undone_by": (TEXT,), "green": (TEXT,), "config_digest": (TEXT,), "unlogged": (dict,),
+         "digests": (dict,), "unheld": (list,)}
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 ID = re.compile(r"[0-9]{14}-[0-9a-f]{12}")
@@ -331,7 +333,14 @@ def well_formed(r):
         return isinstance(x, dict) and type(x.get("passes")) is int and x["passes"] >= 0 and (
             isinstance(x.get("last"), dict) and when(x["last"].get("at")))
 
-    art = r["artifact"]
+    art, kind, state = r["artifact"], r["kind"], r["state"]
+    if art is None and (state.startswith("verifying-") or state == "deploying-canary" and kind != "rehearsal"):
+        return False  # what is there, or in staging before it, was never found out
+    if kind == "rehearsal" and "config_digest" not in r:
+        return False
+    if not (all(x is None or isinstance(x, str) and DIGEST.fullmatch(x) for x in r.get("digests", {}).values())
+            and [type(x) for x in r.get("unheld", ["", ""])] == [str, str]):
+        return False
     return (all(r[k] is None or when(r[k]) for k in ("dispatched_at", "deadline", "infra_since"))
             and all(map(when, r.get("dispatches", []))) and all(map(check, r["health"].values()))
             and all(type(x) in (TEXT, NULL) for x in r["previous"].values())
@@ -817,18 +826,34 @@ def known_good(p):
     return good
 
 
-def ask(call, *args):
-    """(the adapter's answer, None), or (None, why there is none)."""
+def ask(call, *args, fits=lambda answer: True):
+    """(the adapter's answer, None), or (None, why there is none). An answer that does not fit is none: what is in it comes
+    from the project's CI, and it must not get into a file that is read back."""
     from adapter_github import AdapterError  # not at the top: it reads FACTORY_GH, and project() says what is wrong there
     try:
-        return call(*args), None
+        answer = call(*args)
     except AdapterError as e:
         return None, str(e) or "no reason given"
+    return (answer, None) if fits(answer) else (None, "the adapter's answer is not of the shape it has to have")
+
+
+def placed(x):
+    """Whether an adapter's answer says what is deployed: a commit's sha, and an artifact's digest or None."""
+    return isinstance(x, dict) and good_entry({**x, "release": None})
+
+
+def run_said(x):
+    """Whether an answer of status() says where a run is, and what it deployed once it succeeded."""
+    if not isinstance(x, dict) or x.get("state") not in ("pending", "running", "success", "failure"):
+        return False
+    run = x.get("run_id", ...)
+    return (run is None if x["state"] == "pending" else type(run) is int and 0 < run < 2 ** 63) and (
+        x["state"] != "success" or placed(x))
 
 
 def running(name, tools):
     """What the adapter says runs in an environment now."""
-    there, error = ask(tools.adapter.current, name)
+    there, error = ask(tools.adapter.current, name, fits=placed)
     if error:
         raise Refused(f"what runs in {name} can't be read: {error}")
     return there
@@ -843,8 +868,6 @@ def baseline(p, name, tools):
             raise Refused(f"{busy} is on its way: what runs in {name} now may not stay")
         there = running(name, tools)
         entry = {"release": None, "sha": there["sha"], "digest": there["digest"], "at": now()}
-        if not good_entry(entry):
-            raise Refused(f"what runs in {name} is not a commit's sha and an artifact's digest: {there}")
         good = {**known_good(p), name: entry}
         log(p, {"kind": "baseline", "env": name, "merge_sha": entry["sha"], "policy_id": policy_id(p),
                 "artifact": {"sha": entry["sha"], "digest": entry["digest"]}, "operator": who(p)})
@@ -948,7 +971,7 @@ def chase(p, r, action, sha, at, tools):
     """(the release, how its run is doing, more about that): "wait", "done" with what it deployed, "failed" with why,
     "duplicate", or, for a dispatch that was refused, "nothing" when no run came of it and "unsure" when nobody can
     say."""
-    answers = [ask(tools.adapter.status, r["env"], r["id"], x) for x in r["dispatches"]]
+    answers = [ask(tools.adapter.status, r["env"], r["id"], x, fits=run_said) for x in r["dispatches"]]
     there, error = next((x for x in answers if x[1]), answers[-1])
     state = there["state"] if there else "unread"
     quiet, late = at - moment(r["dispatched_at"]) >= GRACE, at >= moment(r["deadline"])
@@ -987,6 +1010,10 @@ def fly(p, r, block, at, tools):
             and (not back or "rolled" in r and r.get("undo") and r["undo"][0] == r["env"])):
         raise Refused(f"cannot read {p.folder / r['id'] / 'release.json'}: it does not say what is on its way where")
     how = rolling_back if back else deploying if r["state"].startswith("deploying-") else verifying
+    if "unheld" in r:
+        r, said = halting(p, *r["unheld"], r)
+        how(p, save(p, r), environment(block, r["env"]), block, at, tools)
+        raise Refused(said)
     return how(p, r, environment(block, r["env"]), block, at, tools)
 
 
@@ -1003,20 +1030,22 @@ def deploying(p, r, env, block, at, tools):
     if how == "done":
         if said["sha"] != r["merge_sha"]:
             said = f"the deploy to {r['env']} put {said['sha']} there"
-        elif r["artifact"] and said["digest"] != r["artifact"]["digest"]:
+        elif r["artifact"] and r["artifact"]["digest"] and said["digest"] != r["artifact"]["digest"]:
             said = f"the deploy to {r['env']} put another artifact there than the one that was found healthy before it"
         else:
-            return advance(p, r, f"verifying-{env['kind']}", artifact={k: said[k] for k in ("sha", "digest", "run_id")})
+            return advance(p, r, f"verifying-{env['kind']}", artifact={k: said[k] for k in ("sha", "digest", "run_id")},
+                           digests={**r.get("digests", {}), r["env"]: said["digest"]})
     elif how == "duplicate":
         stop(p, "duplicate", f"{r['id']}: {said}. Look at them, then roll it back"
              + (" or abandon the release" if may_end(r) else ""), r)
     elif how in ("nothing", "unsure"):
-        halt(p, "adapter", f"{r['id']}: {said}", r)
         if how == "nothing" and may_end(r):  # nothing changed
+            halt(p, "adapter", f"{r['id']}: {said}", r)
             advance(p, r, "abandoned", reason=f"adapter: {said}")
-        else:
-            back_out(p, r, f"adapter: {said}", block, at, tools)
-        raise Refused(f"{r['id']}: {said}")
+            raise Refused(f"{r['id']}: {said}")
+        r, stopped = halting(p, "adapter", f"{r['id']}: {said}", r)
+        back_out(p, r, f"adapter: {said}", block, at, tools)
+        raise Refused(stopped)
     return back_out(p, r, said, block, at, tools)
 
 
@@ -1089,8 +1118,9 @@ def verifying(p, r, env, block, at, tools):
         env = environment(block, following[0])
         r = advance(p, r, f"deploying-{env['kind']}", **flight(env, at, r["dispatched_at"]))
         return dispatch(p, r, "deploy", r["merge_sha"], tools)
-    entry = {"release": r["id"], "sha": r["merge_sha"], "digest": r["artifact"]["digest"], "at": now()}
-    write(p.folder / "known-good.json", {**good, **dict.fromkeys(names, entry)})
+    entry, found = {"release": r["id"], "sha": r["merge_sha"], "at": now()}, r.get("digests", {})
+    write(p.folder / "known-good.json", {**good, **{  # of each its own: a rollback has to find that digest there again
+        name: {**entry, "digest": found.get(name, r["artifact"]["digest"])} for name in names}})
     return advance(p, r, "healthy")
 
 
@@ -1129,17 +1159,27 @@ def target(p, name):
     return good, None if good else f"{name} has no known-good release to go back to"
 
 
+def halting(p, why, reason, r):
+    """halt() for a release that is being taken back: a hold that can't be read or written does not leave an environment
+    with what failed. (the release, what to say). The release keeps a stop that is not there yet: fly() writes it at the
+    first step that can, each one until then is refused, and the release does not end before."""
+    r = {k: v for k, v in r.items() if k != "unheld"}
+    try:
+        halt(p, why, reason, r)
+    except Refused as e:
+        return {**r, "unheld": [why, reason]}, str(e)
+    return r, reason
+
+
 def lost(p, r, why, block, at, tools):
     """A rollback that failed is never tried again: what runs there now is for a person to find out. The environments
     that are still to do are taken back all the same, under the hold."""
     r = {**r, "lost": "; ".join(filter(None, (r.get("lost"), f"the rollback of {r['env']} failed: {why}")))}
-    said = both(r)
-    halt(p, FAILED, f"{r['id']}: {said}", r)
-    if r["undo"][1:]:
-        next_back(p, r, block, at, tools)
-    else:
+    if not r["undo"][1:]:
         ended(p, r)
-    raise Refused(f"{r['id']}: {said}")
+    r, said = halting(p, FAILED, f"{r['id']}: {both(r)}", r)
+    next_back(p, r, block, at, tools)
+    raise Refused(said)
 
 
 def both(r):
@@ -1203,6 +1243,8 @@ def rolling_back(p, r, env, block, at, tools):
         return next_back(p, r, block, at, tools)
     if r.get("lost"):
         return ended(p, r)
+    if "unheld" in r:
+        return r
     if r["kind"] == "rehearsal":
         return conclude(p, r, r["reason"] or changed(p, r, block, tools), back=True)
     return advance(p, r, "rolled-back")
@@ -1340,9 +1382,13 @@ def conclude(p, r, why, back=False):
     """End a rehearsal, with its row: `why` it failed or None, and whether it was taken back. The row that says it
     failed is there before anything else can go wrong, the one that says it passed only when nothing can. It is about
     the environment that was rehearsed, also when a person had another one taken back after it."""
-    name = next(iter(r["previous"]))
+    name, rows = next(iter(r["previous"])), p.folder / "releases.jsonl"
+    mine = [x for x in rows_in(rows) if x and x.get("release") == r["id"]]
+    if not all(isinstance(x.get("at"), str) and type(x.get("to", ...)) in (TEXT, NULL) for x in mine):
+        why = "; ".join(filter(None, (why, f"{rows} has a row about it that this engine did not write")))
+        mine = []
     to, (good, _) = "rehearsal-failed" if why else "rehearsed", target(p, name)
-    steps = {x["to"]: x["at"] for x in rows_in(p.folder / "releases.jsonl") if x and x.get("release") == r["id"]}
+    steps = {x["to"]: x["at"] for x in mine if x["to"]}  # a person's clear-hold goes to no state
     row = {"at": now(), "env": name, "ok": not why, "config_digest": r["config_digest"], "release": r["id"],
            "from_sha": good and good["sha"], "to_sha": r["merge_sha"], "rolled_back_to": good["sha"] if back and good else None,
            "checks": r["health"] if r["env"] == name else {}, "steps": {**steps, to: now()}, "reason": why,
@@ -1372,8 +1418,9 @@ def prove(p, tools):
         for name, kind in (("releases.jsonl", "release"), ("rehearsals.jsonl", "rehearsal")):
             rows, at = p.folder / name, done.get(name, 0)
             data = rows.read_bytes() if rows.exists() else b""
-            if at > len(data):
-                raise ValueError(f"{name} is shorter than what was handed over")
+            if type(at) is not int or not 0 <= at <= len(data) or data[max(at - 1, 0):at] not in (b"", b"\n"):
+                raise ValueError(f"{path} says that {at!r} bytes of {name} were handed over, and no row ends there: that "
+                                 "file is shorter now, or one of the two was changed by hand")
             # half a row at the end is that of a process that was killed: the next row ends its line
             for line in data[at:].split(b"\n")[:-1]:
                 at += len(line) + 1

@@ -400,6 +400,19 @@ def test_a_rehearsal_that_died_before_its_row_enables_nothing():
         assert s.state == "rehearsed" and not rehearsals(f) and not deploys(f, s, 30, "a.txt")
 
 
+def test_a_rehearsal_with_a_row_nobody_wrote_in_its_log_does_not_count():
+    for odd, ok in (({}, False), ({"at": "x"}, False), ({"at": 7, "to": "healthy"}, False), ({"at": "x", "to": []}, False),
+                    ({"at": "x", "to": None, "kind": "clear-hold"}, True)):
+        with stage() as (f, s):
+            release.rehearse(s.p, "staging", s.tools, s.at(1))
+            with (f.folder / "releases.jsonl").open("a") as log:
+                log.write(json.dumps({"release": s.last["id"], **odd}) + "\n")
+            run(s, 2)
+            row = rehearsals(f)[-1]
+            assert (s.state == "rehearsed", row["ok"]) == (ok, ok) and row["rolled_back_to"] == f.first, (odd, row)
+            assert ok or "releases.jsonl" in row["reason"], row
+
+
 def test_a_rehearsal_that_failed_counts_before_it_says_so():
     with stage() as (f, s):
         minute = rehearse(s, 0)

@@ -5,7 +5,9 @@ person. A real git origin and the stand-ins of test_release_deploy.py.
 Run from anywhere: python factory/test_release_rollback.py
 """
 
-from test_release import cli, pull, refused
+from contextlib import contextmanager
+
+from test_release import cli, pull, refused, swapped
 from test_release_deploy import API, D1, D2, GONE, HOME, AdapterError, release, site
 from test_release_hold import all_rows, created, held, merge_revert
 from test_release_step import GREEN, PENDING, Checks, push, states
@@ -379,6 +381,58 @@ def test_staging_is_taken_back_also_when_the_canarys_rollback_fails():
         assert cli("clear-hold", stdin="canary is put right by hand").returncode == 0
         until_ended(s, 8)
         assert s.state == "rollback-failed" and held(f)["operator_only"] is True, "it ends as a rollback that failed"
+
+
+@contextmanager
+def no_hold_unread(f):
+    (f.folder / "hold.json").write_text("{ not json")
+    yield
+    assert cli("clear-hold", stdin="nobody could read it").returncode == 0
+
+
+@contextmanager
+def no_hold_unwritten(f):
+    def write(path, data):
+        if path.name == "hold.json":
+            raise PermissionError("hold.json is read-only")
+        real["write"](path, data)
+
+    with swapped(release, write=write) as real:
+        yield
+
+
+def test_staging_is_taken_back_also_when_the_stop_cannot_be_written():
+    for no_hold in (no_hold_unread, no_hold_unwritten):
+        with site("staging", "canary") as (f, s):
+            in_canary(f, s)
+            with no_hold(f):
+                s.platform.says["rollback"] = "failure"
+                said = refused(s.step, 7)
+                assert "rollback of canary failed" in said and "could not be written" in said, said
+                s.platform.says["rollback"] = "success"
+                for minute in range(8, 20):
+                    assert "rollback of canary failed" in refused(s.step, minute), "and no job may run meanwhile"
+                assert [x[:2] for x in rollbacks(s)] == BACK and s.platform.live["staging"] == (f.first, D1)
+                assert s.state == "rolling-back" and s.last["env"] == "staging", "it does not end before its stop is there"
+            assert "rollback of canary failed" in refused(s.step, 20)
+            assert (held(f)["why"], held(f)["operator_only"], held(f)["release"]) == ("rollback-failed", True, s.last["id"])
+            assert s.state == "rollback-failed" and s.last["reason"].count("rollback of canary failed") == 1, s.last
+            assert len(rollbacks(s)) == 2
+
+
+def test_a_deploy_that_nobody_can_follow_is_taken_back_also_when_the_stop_cannot_be_written():
+    with site("staging") as (f, s):
+        push(f, "b.txt")
+        s.platform.refuses["deploy"], s.platform.says["deploy"] = "HTTP 403", AdapterError("timeout")
+        s.step(0)
+        with no_hold_unwritten(f):
+            assert "HTTP 403" in refused(s.step, 4.5) and s.state == "rolling-back"
+            for minute in range(5, 15):
+                assert "HTTP 403" in refused(s.step, minute)
+            assert rollbacks(s) == [("rollback", "staging", f.first)] and s.state == "rolling-back", s.last
+            assert s.platform.live["staging"] == (f.first, D1)
+        assert "HTTP 403" in refused(s.step, 15) and s.state == "rolled-back"
+        assert (held(f)["why"], held(f)["operator_only"], held(f)["release"]) == ("adapter", True, s.last["id"]), held(f)
 
 
 def test_a_rollback_that_fails_under_another_stop_is_a_stop_of_its_own():
