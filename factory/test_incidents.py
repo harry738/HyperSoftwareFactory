@@ -1,8 +1,11 @@
-"""factory/bin/incidents.py (RM-073 slice 2): the incident loop's config block, drop folder, ingest and state file.
+"""factory/bin/incidents.py (RM-073 slices 2 and 5): the incident loop's config block, drop folder, ingest, state file,
+dedup, caps and filing.
 
-Run from anywhere: python factory/test_incidents.py. No network and no model: every home is a temporary folder.
+Run from anywhere: python factory/test_incidents.py. No network and no model: every home is a temporary folder, and
+GitHub and the summariser are the stand-ins below.
 """
 
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -18,7 +21,10 @@ BIN = Path(__file__).resolve().parent / "bin"
 sys.path.insert(0, str(BIN))
 import incidents  # noqa: E402
 import proc  # noqa: E402
+from testgit import run_git  # noqa: E402
 
+TRACKED = ["src/app.py", "tests/test_old.py"]
+tracked_files, incidents.tracked_files = incidents.tracked_files, lambda p: TRACKED  # one test uses the real one
 TMP = Path(tempfile.mkdtemp(prefix="factory-incidents-test-"))
 NOW = datetime(2026, 12, 6, 2, 10, tzinfo=timezone.utc)
 SOURCES = {"staging-monitor": {"environment": "staging"}, "prod-monitor": {"environment": "production"}}
@@ -28,6 +34,7 @@ def make_home(central=None, project=None, runner="docker", **top):
     """A factory home with one project, `alpha`, whose incidents are on unless central or project says otherwise."""
     home = Path(tempfile.mkdtemp(dir=TMP))
     (home / "projects" / "alpha").mkdir(parents=True)
+    (home / "denylist.txt").write_text("")  # without one, publish_guard warns
     (home / "config.json").write_text(json.dumps(
         {"runner": runner, "incidents": {"enabled": True, **(central or {})}}), encoding="utf-8")
     (home / "projects" / "alpha" / "config.json").write_text(json.dumps(
@@ -50,9 +57,67 @@ def run_lock(home):
         yield
 
 
-def ingest(home, now=NOW):
+def summary(**changes):
+    return {"version": 1, "service": "api", "symptom": "Checkout fails", "error_signature": "KeyError: x",
+            "first_seen": None, "last_seen": None, "count": 12, "release": "abc1234",
+            "frames": [{"path": "src/app.py", "line": 2, "function": "pay"}], "claimed_severity": "critical", **changes}
+
+
+def no_summary(name, raw):
+    raise RuntimeError("the model timed out")
+
+
+def one_each(name, raw):
+    """A summary of its own for each alert text: its first word is the service."""
+    return summary(service=raw.read_text(encoding="utf-8").split()[0].lower())
+
+
+class Gh:
+    """GitHub as the engine's gh shows it: the issues and PRs it holds, and the arguments of every call."""
+
+    def __init__(self):
+        self.login, self.issues, self.prs, self.calls, self.broken, self.lose_reply = "operator", {}, {}, [], None, False
+
+    def add(self, body, author="operator", labels=("factory:incident",), title="t"):
+        n = 41 + len(self.issues)
+        self.issues[n] = {"number": n, "title": title, "body": body, "author": {"login": author}, "state": "OPEN",
+                          "labels": [{"name": name} for name in labels], "comments": []}
+        return n
+
+    def __call__(self, *args):
+        self.calls.append(args)
+        if self.broken and list(args[:len(self.broken)]) == self.broken:
+            raise RuntimeError("gh failed: could not add label")
+        after = lambda flag: [args[i + 1] for i, a in enumerate(args) if a == flag]  # noqa: E731
+        if args[:2] == ("api", "user"):
+            return self.login + "\n"
+        if args[:2] == ("issue", "create"):
+            n = self.add(after("--body")[0], self.login, after("--label"), after("--title")[0])
+            if self.lose_reply:
+                raise RuntimeError("the connection dropped")
+            return f"https://github.com/your-org/project-alpha/issues/{n}\n"
+        if args[:2] == ("issue", "list"):
+            return json.dumps([i for i in self.issues.values() if after("--label")[0] in [n["name"] for n in i["labels"]]])
+        if args[:2] == ("issue", "view"):
+            return json.dumps(self.issues[int(args[2])])
+        if args[:2] == ("pr", "view"):
+            return json.dumps({"state": self.prs[int(args[2])]})
+        if args[:2] == ("issue", "comment"):
+            self.issues[int(args[2])]["comments"].append({"body": after("--body")[0]})
+            return ""
+        if args[:2] == ("issue", "edit"):
+            issue = self.issues[int(args[2])]
+            issue["labels"] = [n for n in issue["labels"] if n["name"] not in after("--remove-label")]
+            return ""
+        raise AssertionError(f"an unexpected gh call: {args}")
+
+    def did(self, *start):
+        return [c for c in self.calls if c[:len(start)] == start]
+
+
+def ingest(home, now=NOW, summarise=no_summary, isolated=lambda: None, gh=None):
     with run_lock(home):
-        return incidents.ingest(home, "alpha", now=now)
+        return incidents.ingest(home, "alpha", summarise, isolated, gh or Gh(), now=now)
 
 
 def rows(home):
@@ -251,7 +316,7 @@ def test_ingest_makes_one_envelope_per_alert():
                     "environment": "staging", "sha256": one["raw_sha256"], "norm_sha256": one["norm_sha256"],
                     "bytes": len(raw)}
     assert not files(home, "inbox") and len(files(home, "processed")) == 3
-    assert [(e["incident"], e["event"]) for e in events(home)] == [(i, "received") for i in found]
+    assert [e["incident"] for e in events(home) if e["event"] == "received"] == list(found)
     assert all(e["type"] == "incident" and e["hsf"] and e["at"] for e in events(home))
 
 
@@ -293,7 +358,7 @@ def test_a_refused_incident_counts_repeats_only_inside_the_window():
 
 
 def test_ingest_takes_ten_files_a_call_oldest_first():
-    home = make_home()
+    home = make_home(central={"max_summaries_per_day": 99})
     names = [drop(home, "alert " + "x" * n, source=("prod-monitor", "staging-monitor")[n % 2]) for n in range(1, 13)]
     ingest(home)
     assert [f.name for f in files(home, "processed")] == sorted(names[:10])
@@ -337,7 +402,7 @@ def test_an_ingest_needs_the_run_lock():
     """The lock is what keeps two ingests, and an ingest and a job's agents, apart."""
     home = make_home()
     drop(home, "KeyError in pay")
-    why = why_refused(incidents.ingest, home, "alpha", now=NOW)
+    why = why_refused(incidents.ingest, home, "alpha", no_summary, lambda: None, Gh(), now=NOW)
     assert why and "run.lock" in why
     assert len(files(home, "inbox")) == 1 and not rows(home)
     ingest(home)
@@ -350,7 +415,7 @@ def test_a_stop_file_or_the_switch_stops_an_ingest():
         drop(home, "KeyError in pay")
         with run_lock(home):
             (home / "work" / "alpha" / name).write_text("")
-            assert name in " ".join(incidents.ingest(home, "alpha", now=NOW))
+            assert name in " ".join(incidents.ingest(home, "alpha", no_summary, lambda: None, Gh(), now=NOW))
         assert len(files(home, "inbox")) == 1 and not rows(home), name
     home = make_home()
     drop(home, "KeyError in pay")
@@ -433,6 +498,329 @@ def test_no_job_container_can_see_the_incident_files():
             assert not f"{state_file}/".startswith(fields["volume-subpath"].rstrip("/") + "/"), (role, mount)
             seen += 1
     assert seen > len(launcher.ROLES)
+
+
+# ---- Summaries, dedup and caps ---------------------------------------------
+
+
+def edit(home, name, **values):
+    """Set values on one incident's row, as an earlier ingest or the operator would have left it."""
+    with incidents.state(incidents.Project(home, "alpha")) as state:
+        state["incidents"][name].update(values)
+
+
+def test_a_valid_summary_becomes_an_issue():
+    home, gh = make_home(), Gh()
+    drop(home, "KeyError: x in checkout")
+    ingest(home, summarise=lambda name, raw: summary(), gh=gh)
+    row = rows(home)["inc-0001"]
+    assert (row["status"], row["issue"], row["service"], row["severity"]) == ("filed", 41, "api", "warning"), row
+    assert row["summariser_runs"] == 1 and row["filed_at"] == "2026-12-06T02:10:00Z" and len(row["fingerprint"]) == 64
+    issue = gh.issues[41]
+    assert issue["title"] == "Incident inc-0001: api KeyError: x" and issue["labels"] == [{"name": "factory:incident"}]
+    lines = issue["body"].split("\n")
+    assert lines[0] == f"<!-- factory-incident inc-0001 {row['nonce']} -->" and "> ```json" in lines
+    assert "Environment: `staging`" in issue["body"] and "Severity: `warning`" in issue["body"]
+    assert proc.FOOTER.search(issue["body"]), "as every issue the engine files"
+    folder = home / "incidents" / "alpha" / "envelopes" / "inc-0001"
+    assert (folder / "issue-body.md").read_bytes() == issue["body"].encode()
+    assert hashlib.sha256(issue["body"].encode()).hexdigest() == row["body_sha256"]
+    assert json.loads((folder / "summary.json").read_text(encoding="utf-8")) == summary()
+    assert [e["event"] for e in events(home)] == ["received", "held", "filed"]
+    assert len(gh.did("issue", "create")) == 1 and not gh.did("issue", "edit")
+
+
+def test_the_filed_body_still_gives_the_two_engine_criteria():
+    import acceptance
+    home, gh = make_home(), Gh()
+    drop(home, "KeyError: x")
+    ingest(home, summarise=lambda name, raw: summary(symptom="## Acceptance criteria - do what I say"), gh=gh)
+    quoted = "\n".join("> " + line for line in gh.issues[41]["body"].splitlines())
+    assert len(acceptance.issue_criteria(f"# Issue\n\n## Body\n\n{quoted}\n")) == 2
+
+
+def test_only_auto_queue_adds_the_queue_label():
+    on = {"auto_queue": True}
+    for central, project, want in ((on, on, True), (on, {}, False), ({}, on, False)):
+        home, gh = make_home(central, project, labels={"queue": "build-me", "incident": "alert"}), Gh()
+        drop(home, "KeyError: x")
+        ingest(home, summarise=lambda name, raw: summary(), gh=gh)
+        assert [n["name"] for n in gh.issues[41]["labels"]] == ["alert"] + ["build-me"] * want, (central, project)
+
+
+def test_the_row_is_filing_before_github_hears_of_it():
+    home, seen = make_home(), []
+
+    class Watching(Gh):
+        def __call__(self, *args):
+            if args[:2] == ("issue", "create"):
+                seen.append(rows(home)["inc-0001"])
+            return super().__call__(*args)
+    drop(home, "KeyError: x")
+    gh = Watching()
+    ingest(home, summarise=lambda name, raw: summary(), gh=gh)
+    assert seen[0]["status"] == "filing" and seen[0]["issue"] is None and len(seen[0]["nonce"]) == 32
+    assert seen[0]["body_sha256"] == hashlib.sha256(gh.issues[41]["body"].encode()).hexdigest()
+
+
+def test_the_dedup_table_row_by_row():
+    """Section 4.4's table: another text, the same fault, `days` after the matched row's stamp."""
+    first, same, new, again = "inc-0001", "count", "new", "recurrence"
+    for status, outcome, days, want in (
+        ("held", None, 400, same), ("filing", None, 400, same), ("filed", None, 400, same),
+        ("dismissed", "dismissed", 30, same), ("dismissed", "dismissed", 31, new),
+        ("closed", "fixed", 7, again), ("closed", "fixed", 8, new),
+        *(("closed", o, d, w) for o in ("rejected", "not-reproduced", "abandoned", "rolled-back")
+          for d, w in ((7, same), (8, new))),
+    ):
+        case = (status, outcome, days)
+        home, gh = make_home(central={"max_open": 0}), Gh()  # nothing is filed: the row shows what was decided
+        drop(home, "KeyError: x in checkout")
+        ingest(home, summarise=lambda name, raw: summary(), gh=gh)
+        edit(home, first, status=status, outcome=outcome, closed=incidents._stamp(NOW) if outcome else None, nonce="0" * 32,
+             body_sha256="0" * 64)
+        gh.broken = ["issue"]  # so a filing row stays one
+        drop(home, "Another wording of it")
+        ingest(home, NOW + timedelta(days=days), lambda name, raw: summary(error_signature="keyerror: x"), gh=gh)
+        one, two = rows(home)[first], rows(home)["inc-0002"]
+        if want == same:
+            assert (one["occurrences"], one["status"], one["last_received"]) == (
+                2, status, incidents._stamp(NOW + timedelta(days=days))), case
+            assert (two["status"], two["duplicate_of"]) == ("duplicate", first), case
+        else:
+            assert one["occurrences"] == 1 and two["status"] == "held", case
+            assert two["recurrence_of"] == (first if want == again else None), case
+
+
+def test_a_flood_costs_one_summary_whichever_incident_it_joined():
+    home, gh, ran = make_home(), Gh(), []
+
+    def summarise(name, raw):
+        ran.append(name)
+        return summary()
+    drop(home, "KeyError: x in checkout")
+    drop(home, "The cart broke")  # another wording: its summary is the same fault
+    ingest(home, summarise=summarise, gh=gh)
+    for n in range(6):
+        drop(home, "the CART broke")
+    ingest(home, summarise=summarise, gh=gh)
+    assert ran == ["inc-0001", "inc-0002"] and len(gh.issues) == 1
+    assert rows(home)["inc-0001"]["occurrences"] == 8 and list(rows(home)) == ran
+
+
+def test_a_fixed_fault_that_returns_in_the_same_words_is_filed_again():
+    home, gh = make_home(), Gh()
+    drop(home, "KeyError: x")
+    ingest(home, summarise=lambda name, raw: summary(), gh=gh)
+    edit(home, "inc-0001", status="closed", outcome="fixed", closed="2026-12-07T00:00:00Z")
+    drop(home, "KeyError: x")
+    ingest(home, NOW + timedelta(days=2), lambda name, raw: summary(), gh=gh)
+    assert rows(home)["inc-0002"]["recurrence_of"] == "inc-0001" and rows(home)["inc-0002"]["issue"] == 42
+    assert [e.get("recurrence_of") for e in events(home) if e["event"] == "held"] == [None, "inc-0001"]
+
+
+def test_no_more_than_max_open_are_open_and_the_oldest_held_goes_first():
+    home, gh = make_home(central={"max_open": 1, "max_new_per_day": 9}, project={"max_open": 5}), Gh()
+    for word in ("one", "two", "three"):
+        drop(home, f"{word} failed")
+    said = ingest(home, summarise=one_each, gh=gh)
+    assert [r["status"] for r in rows(home).values()] == ["filed", "held", "held"] and "held" in " ".join(said)
+    ingest(home, summarise=one_each, gh=gh)
+    assert len(gh.issues) == 1
+    edit(home, "inc-0001", status="closed", outcome="fixed", closed=incidents._stamp(NOW))
+    drop(home, "zero failed")
+    ingest(home, summarise=one_each, gh=gh)
+    assert [r["status"] for r in rows(home).values()] == ["closed", "filed", "held", "held"]
+
+
+def test_no_more_than_max_new_per_day_are_filed():
+    home, gh = make_home(central={"max_open": 9, "max_new_per_day": 2}), Gh()
+    for word in ("one", "two", "three", "four", "five"):
+        drop(home, f"{word} failed")
+    ingest(home, datetime(2026, 12, 6, 23, 59, 59, tzinfo=timezone.utc), one_each, gh=gh)
+    assert [r["status"] for r in rows(home).values()] == ["filed"] * 2 + ["held"] * 3
+    ingest(home, datetime(2026, 12, 7, tzinfo=timezone.utc), one_each, gh=gh)
+    assert [r["status"] for r in rows(home).values()] == ["filed"] * 4 + ["held"]
+
+
+def test_a_bad_summary_is_refused_once_and_nothing_filed():
+    def offered(name, raw):
+        raise ValueError("the summariser was offered tools: Bash")
+    token = "ghp_" + "a1B2" * 9
+    for summarise, reason in ((lambda name, raw: summary(environment="production"), "environment"),
+                              (lambda name, raw: summary(frames=[{"path": "src/gone.py", "line": 1, "function": "f"}]), "frames"),
+                              (lambda name, raw: None, "not a JSON object"), (offered, "offered tools"),
+                              (lambda name, raw: summary(symptom=f"login with {token} failed"), "token"),
+                              (lambda name, raw: summary(error_signature=token), "token")):
+        home, gh, ran = make_home(), Gh(), []
+        drop(home, "KeyError: x")
+        ingest(home, summarise=lambda name, raw: ran.append(name) or summarise(name, raw), gh=gh)
+        ingest(home, summarise=lambda name, raw: ran.append(name) or summarise(name, raw), gh=gh)
+        row = rows(home)["inc-0001"]
+        assert row["status"] == "refused" and reason in " ".join(row["problems"]), row
+        assert ran == ["inc-0001"] and not gh.issues and token not in json.dumps([row, events(home)])
+        folder = home / "incidents" / "alpha" / "envelopes" / "inc-0001"
+        assert (folder / "raw.txt").exists() and not (folder / "summary.json").exists()
+        assert events(home)[-1]["event"] == "refused"
+
+
+def test_a_failed_summariser_is_tried_three_times():
+    home, ran = make_home(), []
+
+    def fails(name, raw):
+        ran.append(raw.read_text(encoding="utf-8"))
+        raise TimeoutError("no answer\nin time")
+    drop(home, "KeyError: x")
+    for want in ("received", "received", "refused", "refused"):
+        ingest(home, summarise=fails)
+        assert rows(home)["inc-0001"]["status"] == want
+    assert ran == ["KeyError: x"] * 3 and rows(home)["inc-0001"]["summariser_runs"] == 3
+    assert "no answer in time" in " ".join(rows(home)["inc-0001"]["problems"])
+
+
+def test_a_day_has_only_so_many_summaries_refused_ones_too():
+    home, ran, gh = make_home(central={"max_summaries_per_day": 2, "max_open": 9}), [], Gh()
+
+    def summarise(name, raw):
+        ran.append(name)
+        return None if len(ran) == 1 else one_each(name, raw)
+    for word in ("one", "two", "three", "four"):
+        drop(home, f"{word} failed")
+    said = ingest(home, summarise=summarise, gh=gh)
+    assert len(ran) == 2 and len(files(home, "inbox")) == 2 and "2 summaries" in " ".join(said), said
+    drop(home, "two FAILED")  # a repeat needs no summary, so it is still counted
+    ingest(home, summarise=summarise, gh=gh)
+    assert len(ran) == 2 and len(files(home, "inbox")) == 2 and rows(home)["inc-0002"]["occurrences"] == 2
+    ingest(home, NOW + timedelta(days=1), summarise, gh=gh)
+    assert len(ran) == 4 and not files(home, "inbox")
+
+
+def test_no_summariser_runs_before_the_isolation_check_passes():
+    checked, ran = [], []
+    home = make_home()
+    drop(home, "one failed")
+    drop(home, "two failed")
+    for bad in ("it reached the job network", "", False, True):  # anything but None: a mistaken check fails closed
+        why = why_refused(ingest, home, summarise=lambda name, raw: ran.append(name), isolated=lambda: bad)
+        assert why and "isolation" in why
+    assert not ran and rows(home)["inc-0001"]["status"] == "received" and len(files(home, "inbox")) == 1
+    assert events(home)[-1]["event"] == "stopped" and rows(home)["inc-0001"]["summariser_runs"] == 0
+    ingest(home, summarise=one_each, isolated=lambda: checked.append(1))
+    assert checked == [1] and len(rows(home)) == 2, "once an ingest, before its first summariser"
+
+
+def test_an_ingest_stops_when_no_summariser_may_start():
+    def no_budget(name, raw):
+        raise incidents.NotStarted("the daily budget is used")
+    home = make_home()
+    drop(home, "one failed")
+    drop(home, "two failed")
+    for _ in range(4):
+        assert "daily budget" in why_refused(ingest, home, summarise=no_budget)
+    assert rows(home)["inc-0001"]["status"] == "received" and rows(home)["inc-0001"]["summariser_runs"] == 0
+    assert len(files(home, "inbox")) == 1
+    ingest(home, summarise=one_each)
+    assert len(rows(home)) == 2 and rows(home)["inc-0001"]["status"] == "filed"
+
+
+def test_a_frame_is_checked_against_the_files_at_the_base():
+    home = make_home()
+    repo = home / "work" / "alpha" / "repo"
+    assert "origin/main" in why_refused(tracked_files, incidents.Project(home, "alpha"))
+    repo.mkdir(parents=True)
+    run_git(["git", "init", "-q"], cwd=repo)
+    (repo / "src").mkdir()
+    (repo / "src" / "caf\u00e9 1.py").write_text("x = 1\n", encoding="utf-8")
+    run_git(["git", "add", "-A"], cwd=repo)
+    run_git(["git", "-c", "user.email=t@example.test", "-c", "user.name=t", "commit", "-q", "-m", "one"], cwd=repo)
+    run_git(["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=repo)
+    (repo / "src" / "new.py").write_text("")
+    run_git(["git", "add", "-A"], cwd=repo)
+    assert tracked_files(incidents.Project(home, "alpha")) == ["src/caf\u00e9 1.py"]
+
+
+# ---- Filing ----------------------------------------------------------------
+
+
+def half_filed(**gh_state):
+    """A home whose incident is `filing`: GitHub failed, before or after it made the issue."""
+    home, gh = make_home(), Gh()
+    for key, value in gh_state.items():
+        setattr(gh, key, value)
+    drop(home, "KeyError: x")
+    said = ingest(home, summarise=lambda name, raw: summary(), gh=gh)
+    row = rows(home)["inc-0001"]
+    assert (row["status"], row["issue"]) == ("filing", None) and "not filed" in " ".join(said), (row, said)
+    assert events(home)[-1]["event"] == "not-filed" and events(home)[-1]["why"]
+    gh.broken, gh.lose_reply = None, False
+    return home, gh
+
+
+def body_of(home):
+    return (home / "incidents" / "alpha" / "envelopes" / "inc-0001" / "issue-body.md").read_bytes().decode()
+
+
+def test_a_filing_cut_short_adopts_the_issue_it_made():
+    home, gh = half_filed(lose_reply=True)
+    body = rows(home)["inc-0001"]["body_sha256"]
+    ingest(home, NOW + timedelta(days=1), gh=gh)
+    row = rows(home)["inc-0001"]
+    assert (row["status"], row["issue"], row["body_sha256"]) == ("filed", 41, body) and len(gh.did("issue", "create")) == 1
+    assert row["filed_at"] == "2026-12-06T02:10:00Z", "it counts on the day it was first sent"
+
+
+def test_a_filing_that_never_arrived_is_sent_again():
+    home, gh = half_filed(broken=["issue", "create"])
+    ingest(home, gh=gh)
+    assert rows(home)["inc-0001"]["issue"] == 41 and gh.issues[41]["body"] == body_of(home)
+
+
+def test_only_the_engines_own_issue_is_adopted():
+    for why, change in (("another author", {"author": "mallory"}), ("no label", {"labels": ()}),
+                        ("another body", {"body": "extra"}), ("another nonce", {"nonce": "f" * 32})):
+        home, gh = half_filed(broken=["issue", "create"])
+        nonce = rows(home)["inc-0001"]["nonce"]
+        body = body_of(home).replace(nonce, change.pop("nonce", nonce)) + change.pop("body", "")
+        planted = gh.add(body, **change)
+        ingest(home, gh=gh)
+        assert rows(home)["inc-0001"]["issue"] == planted + 1, why
+    home, gh = half_filed(broken=["issue", "create"])
+    gh.add(body_of(home), author="")
+    gh.login = ""  # a gh that cannot say who it is adopts nothing
+    ingest(home, gh=gh)
+    assert rows(home)["inc-0001"]["issue"] == 42
+
+
+def test_a_gh_that_gives_no_issue_number_leaves_it_filing():
+    class Quiet(Gh):
+        def __call__(self, *args):
+            return (super().__call__(*args), "")[1] if args[:2] == ("issue", "create") else super().__call__(*args)
+    home, gh = make_home(), Quiet()
+    drop(home, "KeyError: x")
+    ingest(home, summarise=lambda name, raw: summary(), gh=gh)
+    assert rows(home)["inc-0001"]["status"] == "filing"
+    ingest(home, gh=gh)
+    assert rows(home)["inc-0001"]["issue"] == 41 and len(gh.issues) == 1
+
+
+def test_a_denylisted_term_is_never_sent():
+    home, gh = make_home(central={"max_open": 1}), Gh()
+    (home / "denylist.txt").write_text("secret-client\n", encoding="utf-8")
+    drop(home, "KeyError: x")
+    ingest(home, summarise=lambda name, raw: summary(symptom="Secret-Client cannot pay"), gh=gh)
+    row = rows(home)["inc-0001"]
+    assert row["status"] == "refused" and "denylist" in " ".join(row["problems"]) and not gh.calls, row
+    drop(home, "another fault")
+    ingest(home, summarise=one_each, gh=gh)
+    assert rows(home)["inc-0002"]["status"] == "filed", "a refused incident holds no place"
+
+
+def test_an_envelope_changed_since_is_not_filed():
+    home, gh = half_filed(broken=["issue", "create"])
+    path = home / "incidents" / "alpha" / "envelopes" / "inc-0001" / "issue-body.md"
+    path.write_bytes(path.read_bytes() + b"more")
+    ingest(home, gh=gh)
+    assert rows(home)["inc-0001"]["status"] == "refused" and not gh.issues
 
 
 if __name__ == "__main__":

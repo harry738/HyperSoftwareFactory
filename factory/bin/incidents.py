@@ -1,12 +1,18 @@
-"""The incident loop's files (RM-073 slice 2): reference/design/rm095-sre.md, sections 4.2 to 4.4 and 4.6.
+"""The incident loop's files (RM-073 slices 2 and 5): reference/design/rm095-sre.md, sections 4.2 to 4.4 and 4.6.
 
 The rules are incident.py's; this is the side that reads and writes. Nothing calls it yet. A ValueError is a refusal: it
 names the reason, and what it was about is as it was.
 
   settings(central, project) -> dict           the `incidents` block in force, from the two config.json objects
   drop(home, project, source, stream) -> str   put one alert, read from a binary stream, in the inbox; its file name
-  ingest(home, project) -> list                turn waiting alerts into incidents, under the caller's work/<project>/run.lock;
-                                               what happened, a line each
+  ingest(home, project, summarise, isolated, gh) -> list
+      turn waiting alerts into incidents and file their issues, under the caller's work/<project>/run.lock; what
+      happened, a line each. The three functions are the caller's:
+        summarise(name, raw) -> the summary object the summariser gave for the alert at the path raw. It raises
+                                NotStarted when no run may start (budget, quota), ValueError for output that cannot be
+                                trusted (not JSON, tools were offered), and anything else for a run that failed
+        isolated() -> None when the summariser's container passed its isolation check, else why not
+        gh(*args) -> what `gh <args>` printed, run in the project's repo; it raises when gh fails
 
 <home>/incidents/<project>/ holds inbox/<source>/, processed/, refused/ and envelopes/<incident>/. It is not under work/,
 the only volume a job container mounts. work/<project>/incidents.json is the state: only this module writes it, under
@@ -18,15 +24,18 @@ import json
 import os
 import re
 import secrets
+import subprocess
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+import archive
 import incident
 import proc
 
 PER_INGEST = 10  # inbox files one ingest looks at
+SUMMARY_TRIES = 3  # summariser runs that may fail before an incident is refused
 INBOX_LIMIT = 1000  # waiting files in a project's inbox: past it `drop` refuses, so a flood cannot fill the disk
 NAME = re.compile(r"[0-9]{20}-[0-9a-f]{8}\.txt")  # an alert's file name, made here: a name from outside is never kept
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")  # every control character but newline and tab
@@ -37,6 +46,10 @@ ROW = {"status": "received", "fingerprint": None, "raw_sha256": None, "norm_sha2
        "occurrences": 1, "summariser_runs": 0, "nonce": None, "body_sha256": None, "filed_at": None, "issue": None,
        "job": None, "recurrence_of": None, "duplicate_of": None, "rollback_request": None, "closed": None,
        "outcome": None, "root_cause": None, "problems": []}
+
+
+class NotStarted(Exception):
+    """summarise raises it when no summariser may start now. Nothing ran, so it counts as no try and no summary."""
 
 
 # ---- Config ----------------------------------------------------------------
@@ -305,14 +318,22 @@ def _seen(p, rows, source, environment, norm, now):
     found = _latest(rows, norm_sha256=norm, source=source, environment=environment)  # an equal raw_sha256 is one of these
     if found is None:
         return None
+    found = rows[found]["duplicate_of"] or found  # never a duplicate itself: _settle matches none
     row = rows[found]
     if row["status"] == "received" or incident.dedup_action(row, now, p.settings) == "count":
         return found
     return None
 
 
+def _summaries_used(p, st, now):
+    """How many summaries today has had, or None when it may have no more."""
+    used = st["summaries_today"]["count"] if st["summaries_today"]["date"] == _stamp(now)[:10] else 0
+    return used if used < p.settings["max_summaries_per_day"] else None
+
+
 def _take(p, folder, path, now):
-    """Refuse one inbox entry, count it on the incident it repeats, or give it an envelope; what happened, as a line."""
+    """Refuse one inbox entry, count it on the incident it repeats, or give it an envelope, unless today has no summary
+    left for it: then it stays where it is. (The new incident's id or None, what happened as a line)."""
     entry = None if folder is None else f"{folder}/{path.name}"
     try:
         # read_output: a link, a folder, a pipe or a file over the limit is None, and nothing is opened twice
@@ -321,7 +342,7 @@ def _take(p, folder, path, now):
     except ValueError as e:
         name = _move(p, path, "refused")
         _event(p, now, None, "refused", source=folder, file=name, why=str(e))
-        return f"{name}: refused: {e}"
+        return None, f"{name}: refused: {e}"
     source = folder if _source_name(folder) else "default"
     environment = p.settings["sources"].get(source, {}).get("environment", "other")  # never what the alert says
     raw = text.encode()
@@ -333,6 +354,8 @@ def _take(p, folder, path, now):
             rows[name]["occurrences"] += 1
             rows[name]["last_received"] = _stamp(now)
             event, line = "repeated", f"{name}: seen again, {rows[name]['occurrences']} times now"
+        elif _summaries_used(p, st, now) is None:
+            return None, _no_summary_left(p, path.name)
         else:
             # the folders too: a restored older incidents.json must not give an id twice
             taken = [int(i[4:]) for i in [*rows, *(f.name for f in envelopes.glob("inc-*"))] if i[4:].isdigit()]
@@ -346,7 +369,157 @@ def _take(p, folder, path, now):
             event, line = "received", f"{name}: a new alert from {source}"
     # ponytail: a crash before this move counts the alert once more at the next ingest; nothing is lost or filed twice
     _event(p, now, name, event, source=source, file=_move(p, path, "processed"))
-    return line
+    return name if event == "received" else None, line
+
+
+def _no_summary_left(p, what):
+    return f"{what}: waits: today's {p.settings['max_summaries_per_day']} summaries are used"
+
+
+def _plain(e):
+    """An error's text fit for one line of a log: the end of it, where gh and git say what went wrong."""
+    return " ".join("".join(c if c.isprintable() else " " for c in f"{type(e).__name__}: {e}").split())[-300:]
+
+
+def _refuse(p, name, problems, now):
+    with state(p) as st:
+        st["incidents"][name].update(status="refused", problems=problems, filed_at=None)
+    _event(p, now, name, "refused", why="; ".join(problems))
+    return f"{name}: refused: {'; '.join(problems)}"
+
+
+def tracked_files(p):
+    """The files at the tip of the base branch in the engine's clone: all a summary's frames may name."""
+    ref = f"refs/remotes/origin/{p.config.get('base_branch', 'main')}"
+    try:
+        res = subprocess.run(["git", "ls-tree", "-r", "-z", "--name-only", ref], cwd=p.work / "repo", capture_output=True)
+        why = res.stderr.decode(errors="replace").strip() if res.returncode else None
+    except OSError as e:
+        why = str(e)
+    if why is not None:
+        raise ValueError(f"cannot list the files at {ref.removeprefix('refs/remotes/')}: {why}")
+    return [f for f in res.stdout.decode(errors="surrogateescape").split("\0") if f]
+
+
+def _settle(p, name, summary, tracked, now):
+    """Decide what a summarised incident is: refused, a repeat of another, or one to file."""
+    problems = incident.validate_summary(summary, tracked)
+    if not problems and archive.SECRET.search(json.dumps(summary)):  # it would go into a GitHub issue
+        problems = ["the summary has what looks like an access token in it"]
+    if problems:
+        return _refuse(p, name, problems, now)
+    _write(p.folder / "envelopes" / name / "summary.json", _json(summary))
+    with state(p) as st:
+        rows = st["incidents"]
+        row = rows[name]
+        if row["status"] != "received":  # the operator dismissed it while the summariser ran
+            return f"{name}: {row['status']} before its summary came"
+        row["service"] = summary["service"]
+        row["fingerprint"] = incident.fingerprint(summary, row["source"], row["environment"])
+        others = {i: r for i, r in rows.items() if i != name and r["status"] != "duplicate"}
+        match = _latest(others, fingerprint=row["fingerprint"])
+        action = incident.dedup_action(rows.get(match), now, p.settings)
+        if action == "count":
+            row.update(status="duplicate", duplicate_of=match)
+            rows[match]["occurrences"] += row["occurrences"]
+            rows[match]["last_received"] = _stamp(now)
+            seen = rows[match]["occurrences"]
+        else:
+            row.update(status="held", recurrence_of=match if action == "recurrence" else None,
+                       severity=incident.severity(row["source"], row["environment"], p.settings["severity_rules"]))
+    if action == "count":
+        _event(p, now, match, "repeated", source=row["source"], duplicate=name)
+        return f"{name}: the same fault as {match}, seen {seen} times now"
+    _event(p, now, name, "held", severity=row["severity"], fingerprint=row["fingerprint"],
+           recurrence_of=row["recurrence_of"])
+    return f"{name}: {row['severity']}, to be filed" + (f"; {match} is back" if row["recurrence_of"] else "")
+
+
+# ---- Filing ----------------------------------------------------------------
+
+
+def _label(p, key, default):
+    return p.config.get("labels", {}).get(key, default)
+
+
+def _no_room(p, rows, now):
+    """Why no new issue may be filed now, or None."""
+    is_open = sum(row["status"] in ("filing", "filed") for row in rows.values())
+    today = sum((row["filed_at"] or "").startswith(_stamp(now)[:10]) for row in rows.values())
+    if is_open >= p.settings["max_open"]:
+        return f"{is_open} open and max_open is {p.settings['max_open']}"
+    if today >= p.settings["max_new_per_day"]:
+        return f"{today} filed today and max_new_per_day is {p.settings['max_new_per_day']}"
+    return None
+
+
+def _filed_already(p, row, gh):
+    """The number of the issue an earlier try made for this row, or None. Only the engine's own: its author, its label
+    and byte for byte the body that was sent, which holds the row's nonce."""
+    me, label = gh("api", "user", "--jq", ".login").strip(), _label(p, "incident", "factory:incident")
+    # all states: one the operator has already closed must not be filed again
+    for issue in json.loads(gh("issue", "list", "--state", "all", "--label", label, "--limit", "100", "--json",
+                               "number,author,body,labels")):
+        if (me and issue["author"]["login"] == me and label in [n["name"] for n in issue["labels"]]
+                and hashlib.sha256(issue["body"].encode()).hexdigest() == row["body_sha256"]):
+            return issue["number"]
+    return None
+
+
+def file_issue(p, name, gh, now):
+    """File a held incident's issue, or finish a filing that was cut short; what happened, as a line. The row is
+    `filing`, with the nonce and the hash of the exact body, before GitHub hears of it."""
+    folder = p.folder / "envelopes" / name
+    try:
+        summary = json.loads((folder / "summary.json").read_bytes())
+        policy = proc.record_policy(p.home, p.name, p.central, p.config)
+        with state(p) as st:
+            row = st["incidents"][name]
+            if new := row["status"] == "held":
+                nonce = secrets.token_hex(16)
+                about = {"id": name, "summary": summary, **{k: row[k] for k in ("source", "environment", "severity")}}
+                body = proc.footer(incident.issue_body(about, nonce), policy).encode()
+                _write(folder / "issue-body.md", body)
+                row.update(status="filing", nonce=nonce, body_sha256=hashlib.sha256(body).hexdigest(), filed_at=_stamp(now))
+            elif row["status"] != "filing":
+                return f"{name}: {row['status']}, not filed"
+        number = None if new else _filed_already(p, row, gh)
+        if number is None:
+            body = (folder / "issue-body.md").read_bytes()
+            if hashlib.sha256(body).hexdigest() != row["body_sha256"]:
+                raise proc.PublishRefused("issue-body.md is not the body that was to be filed")
+            args = ["issue", "create", "--title", f"Incident {name}: {summary['service']} {summary['error_signature'][:80]}",
+                    "--body", body.decode(), "--label", _label(p, "incident", "factory:incident"),
+                    *(["--label", _label(p, "queue", "factory")] if p.settings["auto_queue"] else [])]
+            proc.guard_gh(args, home=p.home)  # RM-011, whatever the caller's gh does
+            url = re.search(r"/issues/([0-9]+)\s*$", gh(*args))
+            if not url:
+                raise ValueError("gh gave no issue URL")
+            number = int(url[1])
+    except proc.PublishRefused as e:  # it can never be sent as it is, and must not hold a max_open place
+        return _refuse(p, name, [_plain(e)], now)
+    except Exception as e:  # whatever the caller's gh raises: the next ingest goes on from the row
+        _event(p, now, name, "not-filed", why=_plain(e))
+        return f"{name}: not filed yet: {_plain(e)}"
+    with state(p) as st:
+        st["incidents"][name].update(status="filed", issue=number)
+    _event(p, now, name, "filed", issue=number)
+    return f"{name}: filed as #{number}"
+
+
+def _file_all(p, gh, now):
+    """Finish what is `filing`, then file the held incidents, oldest first, while the caps leave room."""
+    with state(p) as st:
+        rows = {i: row["status"] for i, row in sorted(st["incidents"].items(), key=lambda e: int(e[0][4:]))}
+    said = [file_issue(p, i, gh, now) for i, status in rows.items() if status == "filing"]
+    held = [i for i, status in rows.items() if status == "held"]
+    for n, name in enumerate(held):
+        with state(p) as st:
+            why = _no_room(p, st["incidents"], now)
+        if why:
+            return [*said, f"held, not filed: {', '.join(held[n:])}: {why}"]
+        said.append(file_issue(p, name, gh, now))
+    return said
 
 
 def _needs_run_lock(p):
@@ -358,7 +531,7 @@ def _needs_run_lock(p):
             raise ValueError(f"an ingest runs only while its caller holds {p.work / 'run.lock'}")
 
 
-def ingest(home, project, now=None):
+def ingest(home, project, summarise, isolated, gh, now=None):
     p, now = Project(home, project), now or datetime.now(timezone.utc)
     if not p.settings["enabled"]:
         return [f"incidents are off for {project}: nothing ingested"]
@@ -368,6 +541,46 @@ def ingest(home, project, now=None):
     if p.central.get("runner", "local") != "docker" and not p.settings["allow_local"]:
         raise ValueError("incidents need the docker runner: a local summariser is not isolated from this machine")
     _needs_run_lock(p)
-    with state(p):  # a file that cannot be read stops the ingest here, before an alert moves
-        pass
-    return [_take(p, folder, path, now) for folder, path in _waiting(p)[:PER_INGEST]]
+    with state(p) as st:  # a file that cannot be read stops the ingest here, before an alert moves
+        unsummarised = [i for i, row in st["incidents"].items() if row["status"] == "received"]
+    said, tracked = [], None
+
+    def stopped(why):
+        _event(p, now, None, "stopped", why=why)
+        return ValueError(f"the ingest stopped: {why}")
+
+    def summed_up(name):
+        """Run the summariser on one incident's raw alert and settle it; what happened, as a line."""
+        nonlocal tracked
+        with state(p) as st:
+            if _summaries_used(p, st, now) is None:
+                return _no_summary_left(p, name)
+        if tracked is None:  # the first of this ingest
+            if (why := isolated()) is not None:
+                raise stopped(f"the summariser's isolation check did not pass: {why}")
+            tracked = tracked_files(p)
+        with state(p) as st:  # counted before it runs, so that a run that never ends is counted too
+            used, tries = _summaries_used(p, st, now), st["incidents"][name]["summariser_runs"]
+            st["summaries_today"] = {"date": _stamp(now)[:10], "count": used + 1}
+            st["incidents"][name]["summariser_runs"] = tries + 1
+        try:
+            summary = summarise(name, p.folder / "envelopes" / name / "raw.txt")
+        except NotStarted as e:
+            with state(p) as st:
+                st["summaries_today"]["count"] = used
+                st["incidents"][name]["summariser_runs"] = tries
+            raise stopped(f"no summariser may start: {e}") from None
+        except ValueError as e:  # no second try: it would let an alert's text probe the checks
+            return _refuse(p, name, [_plain(e)], now)
+        except Exception as e:
+            if tries + 1 >= SUMMARY_TRIES:
+                return _refuse(p, name, [f"the summariser failed {tries + 1} times, last with {_plain(e)}"], now)
+            _event(p, now, name, "summary-failed", why=_plain(e))
+            return f"{name}: the summariser failed, to be tried again: {_plain(e)}"
+        return _settle(p, name, summary, tracked, now)
+
+    said += [summed_up(name) for name in unsummarised]
+    for folder, path in _waiting(p)[:PER_INGEST]:
+        name, line = _take(p, folder, path, now)
+        said += [line, summed_up(name)] if name else [line]
+    return said + _file_all(p, gh, now)
