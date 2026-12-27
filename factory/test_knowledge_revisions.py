@@ -1,6 +1,7 @@
 """Tests for the revision rows and history blobs in factory/bin/knowledge.py (RM-018, slice 5a).
 Run: python factory/test_knowledge_revisions.py. Needs no Docker, network or model."""
 
+import contextlib
 import hashlib
 import json
 import os
@@ -228,6 +229,122 @@ def test_a_log_that_cannot_be_written_stops_the_run():
         finally:
             Path.open = real
         assert str(at) not in why and rows(at) == []
+
+
+@contextlib.contextmanager
+def disk_full(name, room=100):
+    """The disk fills up `room` bytes into the next append to the log of this name."""
+    real = Path.open
+
+    class Cut:
+        def __init__(self, f):
+            self.f = f
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            self.f.close()
+
+        def write(self, data):
+            self.f.write(data[:room])
+            self.f.flush()
+            raise OSError(28, "No space left on device", str(self.f.name))
+    Path.open = lambda self, *a, **k: Cut(real(self, *a, **k)) if self.name == name and "a" in "".join(a) else real(self, *a, **k)
+    try:
+        yield
+    finally:
+        Path.open = real
+
+
+def test_a_row_that_was_cut_short_is_taken_back():
+    # The log is every project's: half a row at its end would stop them all until somebody edited it.
+    with home(FILES) as at:
+        add_beta(at)
+        record(at), record(at, BETA)
+        log = at / "knowledge-revisions.jsonl"
+        before = log.read_bytes()
+        edit(at, "INV-0007.md", node("INV-0007", "Changed."))
+        with disk_full(log.name):
+            assert str(at) not in refused(lambda: record(at), "^cannot write knowledge-revisions.jsonl or .*: No space left")
+        assert log.read_bytes() == before
+        assert (record(at, BETA), record(at)) == (2, 3)
+    with home(FILES) as at:  # the first row there is
+        with disk_full("knowledge-revisions.jsonl"):
+            refused(lambda: record(at), "No space left")
+        assert record(at) == 1
+
+
+def test_an_older_store_names_its_own_row():
+    # Another process changed the knowledge after this store was loaded: nobody edited it by hand, or took the change back.
+    with home(FILES) as at:
+        old = load(at)
+        first = knowledge.pack(at, ALPHA, old, "builder", [])
+        edit(at, "INV-0007.md", node("INV-0007", "Changed."))
+        assert record(at) == 2
+        assert knowledge.pack(at, ALPHA, old, "builder", []) == first and knowledge.record(at, ALPHA, old) == 1
+        assert record(at) == 2 and len(rows(at)) == 2
+        edit(at, "INV-0007.md", FILES["INV-0007.md"])  # but these bytes put back by hand are an edit
+        assert record(at) == 3 and rows(at)[2]["by"] == "hand-edit"
+
+
+def test_a_pack_is_built_again_from_its_manifest():
+    with home({**FILES, "INV-0008.md": node("INV-0008", paths="src")}) as at:
+        first = knowledge.pack(at, ALPHA, load(at), "builder", ["src/a"])
+        edit(at, "INV-0007.md", node("INV-0007", "Later."))
+        (folder(at) / "nodes" / "INV-0008.md").unlink()
+        (folder(at) / "knowledge.json").write_bytes(b'{"version": 1, "max_nodes": 9}')
+        record(at)
+        (at / "config.json").write_text('{"runner": "docker", "knowledge": {"max_nodes": 9}}')  # a cap is for what is read now
+        before = {str(p): p.read_bytes() for p in at.rglob("*") if p.is_file()}
+        assert knowledge.replay(at, ALPHA, first[1]) == first
+        inside = json.loads(first[0].split(b"```json\n")[1].split(b"\n```")[0])  # it cannot hold its own sha256
+        assert "sha256" not in inside and knowledge.replay(at, ALPHA, inside) == first
+        for change, why in (({"revision": 9}, "has no knowledge revision 9$"), ({"revision": True}, "has no knowledge revision True$"),
+                            ({"nodes": []}, "is not the one that the manifest describes$"), ({"sha256": "0"}, "is not the one that"),
+                            ({"revision": 2}, "is not the one that"), ({"role": "nobody"}, "unknown role"),
+                            ({"base": "--help"}, "base is not a full commit id"), ({"paths": "src"}, "are not a list")):
+            refused(lambda: knowledge.replay(at, ALPHA, {**first[1], **change}), why)
+        for bad in (None, {}, "x", {"revision": 1}):
+            refused(lambda: knowledge.replay(at, ALPHA, bad), "^the manifest does not name a revision, a base, a role and paths$")
+        assert {str(p): p.read_bytes() for p in at.rglob("*") if p.is_file()} == before
+        (folder(at) / ".history" / sha(FILES["INV-0007.md"])).write_bytes(b"other")
+        refused(lambda: knowledge.replay(at, ALPHA, first[1]), "^revision 1: the copy of INV-0007 in knowledge/.history is missing or changed$")
+
+
+def test_what_is_no_store_is_refused():
+    with home(FILES) as at:
+        for bad in (None, {}, "x"):
+            for do in (lambda: knowledge.pack(at, ALPHA, bad, "builder", []), lambda: knowledge.record(at, ALPHA, bad),
+                       lambda: knowledge.select(bad, "builder", [])):
+                refused(do, "^the store is not one that load.. returned$")
+        assert rows(at) == []
+
+
+def test_a_project_name_is_spelt_as_its_folder():
+    # Windows: the folder answers to any case, and the change would be recorded for a project that does not exist.
+    with home(FILES) as at:
+        record(at)
+        for bad in ("PROJECT-ALPHA", "Project-alpha"):
+            assert refused(lambda: knowledge.record(at, bad, load(at)), "") == f"no project {bad!r} with a config.json; onboard it first"
+        assert len(rows(at)) == 1
+
+
+def test_a_writer_never_writes_through_what_is_there():
+    # Anything that can write to nodes/ could point the temporary file's known name at another file of the home.
+    with home(FILES) as at:
+        victim = at / "config.json"
+        before = victim.read_bytes()
+        record(at)
+        blob = folder(at) / ".history" / sha(node("INC-0009"))
+        os.link(victim, blob.with_name(f".{blob.name}.tmp"))
+        edit(at, "INC-0009.md", node("INC-0009"))
+        record(at)
+        assert victim.read_bytes() == before and blob.read_bytes() == node("INC-0009").encode("utf-8")
+        os.link(victim, folder(at) / "nodes" / ".INC-0009.md.tmp")
+        edit(at, "INC-0009.md", node("INC-0009", "Later."))
+        knowledge.rollback(at, ALPHA, 2)
+        assert victim.read_bytes() == before and load(at)
 
 
 def test_load_waits_for_a_writer():

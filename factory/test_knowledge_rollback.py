@@ -1,6 +1,7 @@
 """Tests for rolling a project's knowledge back to a revision, in factory/bin/knowledge.py (RM-018, slice 5b).
 Run: python factory/test_knowledge_rollback.py. Needs no Docker, network or model."""
 
+import contextlib
 import json
 import shutil
 import threading
@@ -8,7 +9,8 @@ from pathlib import Path
 
 from test_knowledge import home, knowledge, node
 from test_knowledge_check import main
-from test_knowledge_revisions import ALPHA, BETA, FILES, add_beta, blobs, edit, folder, load, record, refused, rows, sha
+from test_knowledge_revisions import (ALPHA, BETA, FILES, add_beta, blobs, disk_full, edit, folder, load, record, refused, rows,
+                                      sha)
 
 
 def rollback(at, rev, project=ALPHA):
@@ -200,6 +202,134 @@ def test_a_rollback_that_stops_half_way_can_be_run_again():
         assert str(at) not in why and len(rows(at)) == 2 and files(at) != want
         rollback(at, 1)
         assert files(at) == want
+
+
+class Killed(BaseException):
+    """The process stops here: nothing after it runs, not even an `except Exception`."""
+
+
+@contextlib.contextmanager
+def stopped_at(name, error):
+    """Writing the file of this name in a store raises error, before it changes anything."""
+    real = knowledge.os.replace
+
+    def replace(a, b):
+        if Path(b).name == name:
+            raise error
+        return real(a, b)
+    knowledge.os.replace = replace
+    try:
+        yield
+    finally:
+        knowledge.os.replace = real
+
+
+THREE = [f"INV-000{i}.md" for i in (1, 2, 3)]
+
+
+def three(at):
+    """Revision 1 and 2 of three nodes, and the files of revision 1."""
+    record(at)
+    want = files(at)
+    for name in THREE:
+        edit(at, name, node(name[:-3], "Later."))
+    record(at)
+    return want
+
+
+def test_half_a_rollback_is_no_store():
+    # Some nodes of one revision and some of another: nobody chose it, so no stage reads it and no row says somebody did.
+    for error in (OSError(28, "No space left on device"), Killed()):
+        with home({n: node(n[:-3]) for n in THREE}) as at:
+            want, old = three(at), load(at)
+            with stopped_at("INV-0002.md", error):
+                for _ in range(2):  # the second time too
+                    try:
+                        rollback(at, 1)
+                    except (knowledge.KnowledgeError, Killed) as e:
+                        assert type(e) is Killed or str(e) == "the rollback stopped part way, so run it again: No space left on device"
+            why = "'rollback 1' was stopped half way through changing the knowledge: run it again"
+            for do in (lambda: load(at), lambda: record(at), lambda: knowledge.record(at, ALPHA, old),
+                       lambda: knowledge.pack(at, ALPHA, old, "builder", [])):
+                assert refused(do, "") == why
+            assert main(at, "check", ALPHA) == (1, f"project knowledge\n  problem: {why}\n", "")
+            assert len(rows(at)) == 2
+            rollback(at, 1)
+            assert files(at) == want and [(r["by"], r["changed"], r.get("rollback")) for r in rows(at)[2:]] \
+                == [("operator", [n[:-3] for n in THREE], 1)]
+            assert load(at) and record(at) == 3
+
+
+def test_a_rollback_whose_row_is_missing_is_not_finished():
+    with home({n: node(n[:-3]) for n in THREE}) as at:
+        want = three(at)
+        with disk_full("knowledge-revisions.jsonl"):
+            refused(lambda: rollback(at, 1), "^cannot write knowledge-revisions.jsonl")
+        refused(lambda: load(at), "^'rollback 1' was stopped half way")
+        rollback(at, 1)
+        assert files(at) == want and [r["by"] for r in rows(at)] == ["hand-edit", "hand-edit", "operator"]
+
+
+def test_half_a_rollback_can_go_to_another_revision():
+    with home({n: node(n[:-3]) for n in THREE}) as at:
+        three(at)
+        later = files(at)
+        edit(at, "INV-0003.md", node("INV-0003", "Last."))
+        assert record(at) == 3
+        for rev, name in ((1, "INV-0002.md"), (2, "INV-0003.md")):
+            with stopped_at(name, OSError(28, "No space left on device")):
+                refused(lambda: rollback(at, rev), "^the rollback stopped part way")
+        rollback(at, 2)
+        assert files(at) == later and [r["by"] for r in rows(at)[3:]] == ["operator"]
+
+
+def test_an_edit_after_half_a_rollback_is_recorded():
+    with home({n: node(n[:-3]) for n in THREE}) as at:
+        want = three(at)
+        with stopped_at("INV-0003.md", OSError(28, "No space left on device")):
+            refused(lambda: rollback(at, 1), "^the rollback stopped part way")
+        edit(at, "INV-0002.md", node("INV-0002", "By hand."))
+        rollback(at, 1)
+        assert files(at) == want and [r["by"] for r in rows(at)[2:]] == ["hand-edit", "operator"]
+        assert blobs(at)[rows(at)[2]["files"]["INV-0002"]] == node("INV-0002", "By hand.").encode("utf-8")
+
+
+def test_a_half_done_mark_that_is_damaged_still_stops():
+    for damage in (b"", b"{", b"[]", b'{"revs": "x"}', b'{"command": 7, "revs": [true, "1", 9]}'):
+        with home(FILES) as at:
+            record(at)
+            (folder(at) / "unfinished.json").write_bytes(damage)
+            refused(lambda: load(at), "was stopped half way through changing the knowledge: run it again$")
+            rollback(at, 1)
+            assert load(at) and len(rows(at)) == 2
+
+
+def test_what_a_rollback_replaces_has_a_good_copy_first():
+    # The copy in .history can be the only other one: a rollback that cannot be rolled back would lose the text.
+    for broken in (None, b"damaged"):
+        with home(FILES) as at:
+            record(at)
+            edit(at, "INV-0007.md", node("INV-0007", "Newer."))
+            edit(at, "INV-0008.md", node("INV-0008", "The only text."))
+            (folder(at) / "knowledge.json").write_bytes(b'{"version": 1, "max_nodes": 9}')
+            record(at)
+            want = files(at)
+            for data in want.values():
+                blob = folder(at) / ".history" / sha(data)
+                if data != FILES["ADR-0002.md"].encode("utf-8"):
+                    blob.unlink() if broken is None else blob.write_bytes(broken)
+            assert rollback(at, 1)["rev"] == 3 and "nodes/INV-0008.md" not in files(at)
+            rollback(at, 2)
+            assert files(at) == want
+
+
+def test_a_revision_is_a_whole_number():
+    with home(FILES) as at:
+        record(at)
+        edit(at, "INV-0008.md", node("INV-0008"))
+        record(at)
+        for bad in (True, 1.0, "1", None, [1]):
+            assert nothing_changes(at, lambda: rollback(at, bad), "") == f"project 'project-alpha' has no knowledge revision {bad!r}"
 
 
 def test_a_reader_never_sees_half_a_rollback():

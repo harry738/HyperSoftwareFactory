@@ -9,8 +9,8 @@ from pathlib import Path
 
 from test_knowledge import home, ids, knowledge, node
 from test_knowledge_check import main
-from test_knowledge_revisions import ALPHA, FILES, blobs, edit, folder, load, record, refused, rows, sha
-from test_knowledge_rollback import files
+from test_knowledge_revisions import ALPHA, FILES, blobs, disk_full, edit, folder, load, record, refused, rows, sha
+from test_knowledge_rollback import Killed, files
 
 TEXT = "Retry only a lock error\n\nA retry on any error hid a real one.\n\n- so name the error\n"
 
@@ -131,6 +131,20 @@ def test_hidden_text_is_shown():
         propose(at, "Good\u202e idea\x1b[2J\n\nLine\r\ntwo\u200b \x00 caf\u00e9\ttab\n")
         text = inbox(at)["PROP-012-fix-lock-001.md"]
         assert "title: Good\\u202e idea\\x1b[2J\n" in text and "\nLine\ntwo\\u200b \\x00 caf\u00e9\ttab\n" in text
+    # str.isprintable() is True for these, and nothing is seen of them: variation selectors can spell a whole message.
+    hidden = "\u034f\u115f\u1160\u17b4\u17b5\u180b\u180c\u180d\u180f\u2800\u3164\ufe00\ufe0f\uffa0\U00016fe4\U0001d159\U000e0100\U000e0169\U000e01ef"
+    with home() as at:
+        name = propose(at, f"Good idea{hidden}\n\nBody{hidden}x\n")
+        text = inbox(at)[f"{name}.md"]
+        shown = "".join(c.encode("unicode_escape").decode() for c in hidden)
+        assert f"title: Good idea{shown}\n"[:127] in text and f"\nBody{shown}x\n" in text and text.isascii()
+        path = at / "projects" / ALPHA / "knowledge-inbox" / f"{name}.md"
+        for old, line in (("title: Good", "line 4 holds"), ("\nBody", "its body holds")):
+            path.write_text(text.replace(old, old + "\ufe0f"), encoding="utf-8")
+            unchanged(at, lambda: accept(at, name), f"^{name}.md: {line} a character that does not print$")
+        path.write_text(text, encoding="utf-8")
+        refused(lambda: propose(at, file="a\u3164b"), "^not proposed: bad source file name 'a.u3164b'$")
+        refused(lambda: accept(at, name, paths="src\ufe0f"), "^paths: give it as one line of printable text$")
 
 
 def test_the_title_is_the_first_line_with_text():
@@ -195,8 +209,75 @@ def test_a_number_is_not_used_twice():
         knowledge.reject(at, ALPHA, "PROP-operator-001")
         assert inbox(at) == {} and propose(at, job="operator") == "PROP-operator-003"
         assert propose(at, job="operator-1") == "PROP-operator-1-001"  # another job's count
-        (at / "projects" / ALPHA / "knowledge-inbox" / "PROP-operator-999.md").write_text("x")
+
+
+def test_the_operator_never_runs_out_of_numbers():
+    # The id has three digits (design 5.8), and every proposal of the operator's is from "job" operator.
+    with home() as at:
+        log = at / "work" / ALPHA / "jobs" / "events.jsonl"
+        log.parent.mkdir(parents=True)
+        row = '{{"result": "{}", "proposal": "PROP-operator-{:03d}"}}\n'
+
+        def logged(accepted):
+            log.write_text("".join(row.format("accepted" if n in accepted else "rejected", n) for n in range(1, 1000)))
+        logged({1, 2, 4})
+        assert [propose(at, job="operator") for _ in range(2)] == ["PROP-operator-003", "PROP-operator-005"]
+        assert propose(at) == "PROP-012-fix-lock-001"
+        logged(range(1000))
         assert "no number is left" in refused(lambda: propose(at, job="operator"), "^not proposed: ")
+
+
+def test_an_open_proposal_is_never_written_over():
+    # A link is not counted as an open proposal, and writing through it would change another file.
+    with home() as at:
+        path = at / "projects" / ALPHA / "knowledge-inbox" / "PROP-012-fix-lock-001.md"
+        path.parent.mkdir()
+        path.write_text("kept")
+        real = Path.is_symlink
+        Path.is_symlink = lambda self: self.name == path.name or real(self)
+        try:
+            refused(lambda: propose(at), "^cannot write PROP-012-fix-lock-001.md: File exists$")
+        finally:
+            Path.is_symlink = real
+        assert path.read_text() == "kept"
+
+
+def test_what_is_no_text_is_refused():
+    with home() as at:
+        for text, data in ((None, b""), (b"T\nb", b""), ("T\nb", "x"), ("T\nb", None)):
+            assert refused(lambda: knowledge.propose(at, ALPHA, text, "a.md", data), "") \
+                == "not proposed: the text is not a str, or the source file's data not bytes"
+        assert inbox(at) == {}
+
+
+def test_a_log_row_that_was_cut_short_is_taken_back():
+    with home() as at:
+        propose(at)
+        before = (at / "work" / ALPHA / "jobs" / "events.jsonl").read_bytes()
+        with disk_full("events.jsonl"):
+            refused(lambda: propose(at), "^cannot write events.jsonl: No space left on device$")
+        assert (at / "work" / ALPHA / "jobs" / "events.jsonl").read_bytes() == before and len(inbox(at)) == 1
+        assert propose(at) == "PROP-012-fix-lock-002" and len(events(at)) == 2
+
+
+def test_accept_and_reject_wait_for_each_lock():
+    def waits(at, lock, do, still):
+        got = []
+        worker = threading.Thread(target=lambda: got.append(do()))
+        with lock.open("a") as held:
+            knowledge.proc.lock(held)
+            before = files(at), inbox(at)
+            worker.start()
+            worker.join(0.5)
+            assert worker.is_alive() and (files(at), inbox(at)) == before, lock.name
+        worker.join(60)
+        assert len(got) == 1 and still not in inbox(at)
+    with home(FILES) as at:
+        record(at)
+        names, own = [propose(at) for _ in range(3)], at / "projects" / ALPHA / "knowledge-inbox.lock"
+        waits(at, own, lambda: accept(at, names[0], "INC-0001"), f"{names[0]}.md")
+        waits(at, at / "knowledge-revisions.lock", lambda: accept(at, names[1], "INC-0002"), f"{names[1]}.md")
+        waits(at, own, lambda: knowledge.reject(at, ALPHA, names[2]), f"{names[2]}.md")
 
 
 def test_accept_refuses_what_is_no_proposal():
@@ -291,7 +372,61 @@ def test_an_accept_that_cannot_be_recorded_leaves_no_node():
             unchanged(at, lambda: accept(at, name), "^cannot write knowledge-revisions.jsonl")
         finally:
             Path.open = real
+        with disk_full("knowledge-revisions.jsonl"):  # and part of the row was written
+            unchanged(at, lambda: accept(at, name), "^cannot write knowledge-revisions.jsonl")
         accept(at, name)
+
+
+@contextlib.contextmanager
+def killed(function, name=""):
+    """The process stops before this function of knowledge.py is called on (a file of) this name."""
+    real = getattr(knowledge, function)
+
+    def stop(*args, **more):
+        if not name or name in map(str, (args[0].name if isinstance(args[0], Path) else "", *args[1:])):
+            raise Killed
+        return real(*args, **more)
+    setattr(knowledge, function, stop)
+    try:
+        yield
+    except Killed:
+        pass
+    else:
+        assert False, "not killed"
+    finally:
+        setattr(knowledge, function, real)
+
+
+def test_an_accept_that_was_killed_is_finished_and_not_done_twice():
+    for function, name, recorded in (("_write", "INC-0009.md", 1), ("_append", "operator", 1), ("_event", "accepted", 2)):
+        with home(FILES) as at:
+            record(at)
+            proposal = propose(at)
+            with killed(function, name):
+                accept(at, proposal)
+            assert len(rows(at)) == recorded and f"{proposal}.md" in inbox(at)
+            if recorded == 1:  # no row has the node: a run that read it now would log it as an edit by hand
+                refused(lambda: record(at), f"^'accept {proposal} --as INC-0009' was stopped half way through changing the knowledge: run it again$")
+                unchanged(at, lambda: knowledge.reject(at, ALPHA, proposal), "was stopped half way")
+                unchanged(at, lambda: accept(at, proposal, "INC-0010"), "was stopped half way")
+            else:
+                assert record(at) == 2
+                unchanged(at, lambda: accept(at, proposal, "INC-0010"), f"^{proposal} is INC-0009 already: accept it in the same words, or reject it$")
+            if function != "_write":
+                unchanged(at, lambda: accept(at, proposal, roles="all"), f"^{proposal} is INC-0009 already")
+            assert accept(at, proposal)["rev"] == 2 and inbox(at) == {}
+            assert [(r["by"], r["added"]) for r in rows(at)[1:]] == [("operator", ["INC-0009"])] and record(at) == 2
+            assert [e["result"] for e in events(at)] == ["proposed", "accepted"]
+
+
+def test_an_accept_that_was_killed_can_be_rolled_back():
+    with home(FILES) as at:
+        record(at)
+        want, proposal = files(at), propose(at)
+        with killed("_append", "operator"):
+            accept(at, proposal)
+        knowledge.rollback(at, ALPHA, 1)
+        assert files(at) == want and accept(at, proposal)["added"] == ["INC-0009"]
 
 
 def test_a_proposal_that_cannot_be_logged_is_not_made():

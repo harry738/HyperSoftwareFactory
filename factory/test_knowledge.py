@@ -145,7 +145,7 @@ def test_a_header_line_sets_one_field():
 
 def test_header_text_prints():
     # A header value reaches the pack and the stop reason, which is posted on a pull request.
-    for ch in "\0\x07\t\x1b\x7f\x9b\u200b\u202e\ufeff":
+    for ch in "\0\x07\t\x1b\x7f\x9b\u200b\u202e\ufeff\ufe0f\u3164\U000e0169":
         for line, field in ((5, {"title": f"a{ch}b"}), (7, {"source": f"repo:{ch}@0123abc"}), (8, {"supersedes": f"{ch}x"}),
                             (8, {"links": f"constrains {ch}x"})):
             refused({"INV-0001.md": node("INV-0001", **field)},
@@ -396,6 +396,17 @@ def test_an_unfinished_write_is_not_a_node():
     for name in ("INV-0002.md.tmp", ".INV-0002.md", ".tmp", ".notes.tmp", ".INV-0002.txt.tmp", ".INV-0002.md.tmp.bak",
                  ".INV-0002.md.tmpx", ".INV-0002.md.a.b.tmp", "x.INV-0002.md.tmp"):  # anything else is refused
         refused({name: "x"}, f"nodes/{name}: no header between two --- lines at the top")
+
+
+def test_what_no_writer_made_is_not_an_unfinished_write():
+    name = ".INV-0002.md.tmp"
+    refused({}, f"nodes/{name}: a link or not a regular file", change=lambda k: (k / "nodes" / name).mkdir())
+    real = Path.is_symlink  # Windows: a host without symlink rights still tests that it is asked
+    Path.is_symlink = lambda self: self.name == name or real(self)
+    try:
+        refused({name: "x"}, f"nodes/{name}: a link or not a regular file")
+    finally:
+        Path.is_symlink = real
 
 
 def test_every_problem_is_listed():

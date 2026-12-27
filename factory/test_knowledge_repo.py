@@ -3,6 +3,7 @@ Run: python factory/test_knowledge_repo.py. Uses git in temporary folders; needs
 
 import contextlib
 import json
+import os
 import subprocess
 
 from test_knowledge import home, ids, knowledge, node
@@ -33,7 +34,8 @@ def commit(at, files, branch="main"):
         if data is None:
             lines.append(f"D {name}\n".encode())
             continue
-        mode, data = ("120000" if isinstance(data, Link) else "100644"), data.encode("utf-8") if isinstance(data, str) else data
+        mode = "120000" if isinstance(data, Link) else "100755" if isinstance(data, Script) else "100644"
+        data = data.encode("utf-8") if isinstance(data, str) else data
         lines.append(f"M {mode} inline {name}\ndata {len(data)}\n".encode() + data + b"\n")
     lines += [b"\nreset refs/remotes/origin/main\nfrom :1\n"] if branch == "main" else []
     done = subprocess.run(["git", "-c", "core.protectNTFS=false", "fast-import", "--quiet"], cwd=clone, capture_output=True,
@@ -44,6 +46,10 @@ def commit(at, files, branch="main"):
 
 class Link(str):
     """The target of a symlink to commit; works without the right to make one."""
+
+
+class Script(str):
+    """The text of an executable file to commit."""
 
 
 @contextlib.contextmanager
@@ -118,6 +124,7 @@ def test_a_node_in_the_repo_follows_the_same_rules():
     # It has a node's whole header, so it is meant as one: leaving it out would lose an invariant without a word.
     big = node("ADR-0002", "x" * 4000)
     for text, why in ((node("ADR-0002", roles="nobody"), "unknown role 'nobody'"),
+                      (node("ADR-0002", status="proposed"), "unknown status 'proposed'"),
                       (node("ADR-0002", links="constrains ADR-0009"), "links to 'ADR-0009', which does not exist"),
                       (node("ADR-2"), "bad id 'ADR-2'"), (node("ADR-0002", kind="contract"), "kind contract does not match id ADR-0002"),
                       (big, f"{len(big)} bytes, over max_node_bytes 4000")):
@@ -263,6 +270,73 @@ def test_a_pack_with_repo_nodes_can_be_built_again():
         commit(at, {"docs/adr/2.md": node("ADR-0002", "Moved.")})
         manifest = first[1]
         assert pack(at, manifest["base"], manifest["paths"]) == first
+
+
+def test_a_pack_is_built_again_after_the_base_moved():
+    with project({"docs/adr/2.md": node("ADR-0002")}, {"INV-0001.md": node("INV-0001")}) as (at, base):
+        first, clone = pack(at, base, ["src/a"]), at / "work" / ALPHA / "repo"
+        moved = commit(at, {"docs/adr/2.md": node("ADR-0002", "Moved.")})
+        assert pack(at, moved, ["src/a"])[1]["revision"] == 2
+        assert knowledge.replay(at, ALPHA, first[1], clone) == first and len(rows(at)) == 2
+        refused(lambda: knowledge.replay(at, ALPHA, {**first[1], "base": moved}, clone), "is not the one that the manifest describes$")
+        refused(lambda: knowledge.replay(at, ALPHA, first[1]), "there is no clone and base commit to read them from$")
+
+
+def test_an_enclosing_repository_is_not_the_clone():
+    # git looks for a repository in every folder above the one it runs in; the factory home can be inside a checkout.
+    with project({"docs/adr/x.md": node("ADR-0666")}) as (at, base):
+        clone, need = at / "work" / ALPHA / "repo", "knowledge.json names repo_sources, and there is no clone and base commit"
+        (clone / ".git").rename(at / ".git")
+        for broken in (False, True):
+            if broken:
+                (clone / ".git").mkdir()  # there, and no repository: git goes on looking
+            assert git(at, "rev-parse", "origin/main") == base  # it is found from the empty folder
+            refused(lambda: load(at, base), "^the pinned base commit .* cannot be read in the project's clone$")
+            assert main(at, "check", ALPHA)[1].startswith(f"project knowledge\n  problem: {need}")
+
+
+def test_the_clone_is_read_whatever_the_environment_says():
+    with project({"docs/adr/2.md": node("ADR-0002")}) as (at, base):
+        with project({"docs/adr/2.md": node("ADR-0666")}) as (other, there):
+            os.environ["GIT_DIR"] = str(other / "work" / ALPHA / "repo" / ".git")  # as in a git hook
+            try:
+                assert ids(load(at, base)) == ["ADR-0002"]
+                refused(lambda: load(at, there), "cannot be read in the project's clone$")
+            finally:
+                del os.environ["GIT_DIR"]
+
+
+def test_the_base_is_what_origin_has():
+    def base_of(at):
+        knowledge.rollback(at, ALPHA, 1)
+        return rows(at)[-1]["base"]
+    with project({"docs/adr/2.md": node("ADR-0002")}) as (at, base):
+        knowledge.record(at, ALPHA, load(at, base))
+        local = commit(at, {"docs/adr/3.md": node("ADR-0003")}, "job")
+        git(at, "update-ref", "refs/heads/main", local)  # a local main that nobody pushed or reviewed
+        assert base_of(at) == base != local
+        git(at, "update-ref", "refs/remotes/origin/release", local)
+        (at / "projects" / ALPHA / "config.json").write_text('{"knowledge": {"enabled": true}, "base_branch": "release"}')
+        assert base_of(at) == local
+        assert knowledge.readiness(at, ALPHA)["what"] == "project knowledge: 2 nodes, revision 3"
+
+
+def test_an_executable_file_is_read():
+    with project({"docs/adr/2.md": Script(node("ADR-0002"))}) as (at, base):
+        assert ids(load(at, base)) == ["ADR-0002"]
+
+
+def test_a_recorded_hand_edit_names_the_repo_files_it_read():
+    # knowledge.json as somebody left it reads no repo file, and the row must say so: a rollback to it compares them.
+    with project({"docs/adr/2.md": node("ADR-0002")}, {"INV-0001.md": node("INV-0001")}) as (at, base):
+        knowledge.record(at, ALPHA, load(at, base))
+        (folder(at) / "knowledge.json").write_text('{"version": 1}')
+        hashed = knowledge._state(*knowledge._parts(load(at, base)))["hash"]
+        assert main(at, "rollback", ALPHA, "1") == (0, "knowledge of project-alpha is revision 1 again, recorded as revision 3\n", "")
+        assert (rows(at)[1]["by"], rows(at)[1]["base"], rows(at)[1]["repo_files"], rows(at)[1]["hash"]) == ("hand-edit", None, {}, hashed)
+        assert main(at, "rollback", ALPHA, "2") == (0, "knowledge of project-alpha is revision 2 again, recorded as revision 4\n", "")
+        (folder(at) / "knowledge.json").write_text("{")  # one that does not say what it reads: as the last row had it
+        assert main(at, "rollback", ALPHA, "1")[0] == 0 and rows(at)[4]["knowledge_json"] == sha("{")
 
 
 if __name__ == "__main__":

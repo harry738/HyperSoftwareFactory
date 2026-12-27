@@ -77,6 +77,13 @@ def test_a_misspelt_switch_is_not_off():
             assert row(at) == (False, "project knowledge", want), bad
 
 
+def test_a_config_that_is_no_object_is_refused():
+    for bad in ([], None, "on"):
+        assert refusal(lambda: knowledge.enabled({"runner": "docker"}, bad)) == ("the project's config.json is not a JSON object",)
+        assert refusal(lambda: knowledge.enabled(bad, {})) == ("the central config.json is not a JSON object",)
+        assert knowledge.knowledge_limits_problem(bad, {}) == "the central config.json is not a JSON object"
+
+
 def test_a_limit_above_the_central_cap_is_refused():
     limits = knowledge.knowledge_limits_problem
     for key in knowledge.DEFAULTS:

@@ -7,7 +7,7 @@ from test_knowledge import home, knowledge, node
 from test_knowledge_check import main
 from test_knowledge_inbox import propose
 from test_knowledge_repo import CONF, commit, load
-from test_knowledge_revisions import ALPHA, BETA, add_beta, edit, folder, record, rows
+from test_knowledge_revisions import ALPHA, BETA, add_beta, edit, folder, record, refused, rows
 
 GRAPH = {
     "INV-0007.md": node("INV-0007", "Never merge without the gate.\n\n- not once", roles="builder, reviewer-code", paths="factory/bin/*, docs",
@@ -121,6 +121,51 @@ def test_a_node_in_the_repo():
         assert f"\nfile: repo:docs/adr/2.md\nsource: repo:docs/adr/2.md@{moved}\n" in text and text.endswith("\n\nMoved.\n")
         assert "\n  INV-0001 (accepted) constrains it: Title of INV-0001\n" in text
         assert "history:\n  revision 1, TIME, hand-edit: added\n  revision 2, TIME, run: changed\n\n" in text
+
+
+def history(at, id):
+    return show(at, id).split("history:\n")[1].split("\n\n")[0].splitlines()
+
+
+def test_a_repo_nodes_history_follows_its_id():
+    with home(conf=CONF) as at:
+        def record_at(files):
+            base = commit(at, files)
+            return base, knowledge.record(at, ALPHA, load(at, base))
+        record_at({"docs/adr/2.md": node("ADR-0001"), "docs/adr/3.md": node("ADR-0003")})
+        record_at({"docs/adr/2.md": node("ADR-0002"), "docs/adr/1.md": node("ADR-0001")})  # another node has the file name now
+        assert history(at, "ADR-0002") == ["  revision 2, TIME, run: added"]
+        assert history(at, "ADR-0001") == ["  revision 1, TIME, hand-edit: added"]  # and this one another name
+        record_at({"docs/adr/2.md": None, "docs/adr/new name.md": node("ADR-0002")})
+        assert history(at, "ADR-0002") == ["  revision 2, TIME, run: added"]
+        record_at({"docs/adr/3.md": None})
+        edit(at, "ADR-0003.md", node("ADR-0003", "In nodes/ now."))
+        knowledge.record(at, ALPHA, load(at, commit(at, {"x": "1"})))
+        assert history(at, "ADR-0003") == ["  revision 1, TIME, hand-edit: added", "  revision 4, TIME, run: removed",
+                                           "  revision 5, TIME, hand-edit: added"]
+
+
+def test_a_history_that_cannot_be_read_says_so():
+    with home(conf=CONF) as at:
+        base = commit(at, {"docs/adr/2.md": node("ADR-0002")})
+        knowledge.record(at, ALPHA, load(at, base))
+        moved = commit(at, {"docs/adr/2.md": node("ADR-0002", "Moved.")})
+        knowledge.record(at, ALPHA, load(at, moved))
+        log = at / "knowledge-revisions.jsonl"
+        log.write_text(log.read_text(encoding="utf-8").replace(base, "0123456789" * 4), encoding="utf-8")
+        assert history(at, "ADR-0002") == ["  revision 2, TIME, run: added",
+                                           "  not complete: the repo files of 1 revision cannot be read in the project's clone"]
+
+
+def test_every_node_that_links_to_it_is_listed():
+    with home({"ADR-0002.md": node("ADR-0002"), "INC-0004.md": node("INC-0004", status="retired", links="learned-from ADR-0002")}) as at:
+        assert "\nlinked from:\n  INC-0004 (retired) learned-from it: Title of INC-0004\n" in show(at, "ADR-0002")
+
+
+def test_what_is_no_id():
+    with home(GRAPH) as at:
+        for bad in ([], None, 7):
+            assert refused(lambda: knowledge.show(at, ALPHA, bad), "") == f"project-alpha has no knowledge node {bad!r}"
 
 
 def test_hidden_text_is_shown():

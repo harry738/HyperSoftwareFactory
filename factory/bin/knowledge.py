@@ -6,7 +6,8 @@ branch under build cannot change them (RM-018, RM-098; reference/design/rm018-kn
   problems(store)             every validation failure of a Store, empty when it is valid; load() raises these
   select(store, role, paths)  the accepted nodes a stage reads when its work touches these repo paths
   pack(home, project, store, role, paths)  those nodes as the one file the stage reads, and its manifest
-  record(home, project, store)  the store as a revision row, when it differs from the project's last one; its number
+  replay(home, project, manifest, clone)  the pack of a manifest, built again from the history; records nothing
+  record(home, project, store)  the number of the store's revision row: a new one when no command recorded that change
   revisions(home)             every revision row
   rollback(home, project, rev)  write a revision's nodes and knowledge.json back; its new row
   propose(home, project, text, file, data, job)  a learning put in the inbox for the operator to read; its proposal id
@@ -31,13 +32,15 @@ there it is cut at MAX_REASON characters. A file over its limit is refused unrea
 max_nodes, which is then the one problem named.
 
 Repo sources: `repo_sources` in knowledge.json lists paths, where * matches any text, "/" too. A file of the repo that
-matches at the pinned base commit, and starts with a node's header, is a node like the others, whatever its file name; an
-invalid one stops the stage. Any other file is an ordinary document: Store.left_out names it, and `check` prints it.
+matches at the pinned base commit, and starts with a node's header, is a node like the others, whatever its file name: one
+with a bad value in a field stops the stage, because leaving it out would lose an invariant without a word. Any other file
+is an ordinary document: Store.left_out names it, and `check` prints it.
 
 Revisions: knowledge-revisions.jsonl in the factory home holds one row per recorded change of any project's store, and
 knowledge/.history/<sha256> the bytes of every nodes/ file and knowledge.json a row names. Repo files are named with their
 base commit, which has their bytes. Rows and nodes are written under knowledge-revisions.lock, which load() takes too, so
-it never reads a store that is half way through a change.
+it never reads a store that is half way through a change. rollback() and accept() leave knowledge/unfinished.json there until
+their row is written: while it is there no store is loaded or recorded, and the command it names, run again, finishes it.
 
 Proposals: knowledge-inbox/PROP-<job>-<nnn>.md, beside the knowledge folder, at most MAX_OPEN of them. Its text can be a
 model's, so it sets only the title and the body, which is quoted in a fence it cannot close and shows each character that
@@ -88,8 +91,14 @@ ID = re.compile(rf"({'|'.join(KINDS)})-[0-9]{{4}}")
 NODE = re.compile(rf"nodes/({ID.pattern})\.md")
 TEMP = re.compile(rf"\.{ID.pattern}\.md(\.\w+)?\.tmp")  # a node still being written
 REVISIONS, LOCK = "knowledge-revisions.jsonl", "knowledge-revisions.lock"  # in the factory home
+UNFINISHED = "unfinished.json"  # in the knowledge folder while a command changes it
 SHA = re.compile(r"[0-9a-f]{64}")
 COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+OBJECT = re.compile(rb"[0-9a-f]{40,64} ([a-z]+) ([0-9]+)")  # what `git cat-file --batch` puts before an object's bytes
+# The characters that show nothing although str.isprintable() is True for them: the variation selectors, and the fillers and
+# blanks of some scripts. They can carry text that a model reads and the operator does not see.
+HIDDEN = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\U00016fe4\U0001d159"
+                    "\U000e0100-\U000e01ef]")
 PROPOSAL = re.compile(r"PROP-([A-Za-z0-9-]+)-([0-9]{3})")
 PROPOSAL_FIELDS = dict.fromkeys(("id", "status", "title", "from-job", "from-file", "from-sha256"), True)
 QUOTE = re.compile(r"(`{3,})text\n(?:(.*)\n)?\1", re.S)  # a proposal's whole body
@@ -106,7 +115,26 @@ USAGE = ("usage: python factory/bin/knowledge.py check <project> | rollback <pro
 
 _short = reprlib.Repr()
 _short.maxstring = _short.maxother = 200
-_show = _short.repr  # repr() for a problem's text: a value of any size or depth comes out short, and as printable text
+
+
+def _prints(text):
+    """Whether every character of text can be seen, and none starts a new line."""
+    return text.isprintable() and not HIDDEN.search(text)
+
+
+def _visible(text):
+    """text with every character that does not print, but a newline and a tab, as its escape."""
+    return "".join(c if _prints(c) or c in "\n\t" else c.encode("unicode_escape").decode() for c in text)
+
+
+def _show(value):
+    """repr() for a problem's text: a value of any size or depth comes out short, and as text that prints."""
+    return _visible(_short.repr(value))
+
+
+def _name(text):
+    """A file's name, as text that prints."""
+    return text if _prints(text) else ascii(text)
 
 
 class KnowledgeError(ValueError):
@@ -176,6 +204,9 @@ def enabled(central, config):
     """Whether a project's config.json turns knowledge on. Raises KnowledgeError for a `knowledge` value that is not
     {"enabled": true or false}, because a typo must not read as off, and for knowledge that is on while the central
     runner is not docker: with another one a stage can write the knowledge folder, its own future instructions."""
+    for conf, name in ((central, "the central config.json"), (config, "the project's config.json")):
+        if not isinstance(conf, dict):
+            raise KnowledgeError(f"{name} is not a JSON object")
     switch = config.get("knowledge", {})
     if not isinstance(switch, dict) or switch.keys() - {"enabled"} or type(switch.get("enabled", False)) is not bool:
         raise KnowledgeError('knowledge in the project\'s config.json: give it as {"enabled": true} or {"enabled": false}')
@@ -188,6 +219,8 @@ def enabled(central, config):
 def knowledge_limits_problem(central, knowledge_json):
     """Why a limit in knowledge.json, or the default for one it leaves out, is looser than the cap in the central
     config.json `knowledge` block, naming both, or None. A cap the centre leaves out is the project's own choice."""
+    if not isinstance(central, dict):
+        return "the central config.json is not a JSON object"
     caps = central.get("knowledge", {})
     if not isinstance(caps, dict):
         return "central knowledge: give it as a JSON object"
@@ -263,7 +296,7 @@ def _header(data, fields):
         raise ValueError("no header between two --- lines at the top")
     header = {}
     for number, line in enumerate(m[1].split("\n")[:-1], 2):  # not splitlines(): it also ends a line at U+2028 and others
-        if not line.isprintable():
+        if not _prints(line):
             raise ValueError(f"line {number} holds a character that does not print")
         found = LINE.fullmatch(line)
         if not found or found[1] not in fields or found[1] in header:
@@ -311,8 +344,32 @@ def _read(path, limit, most):
 def _write(path, data):
     """The whole file at once: a temporary file beside it (TEMP), then os.replace(). The caller holds the lock."""
     part = path.with_name(f".{path.name}.tmp")
-    part.write_bytes(data)
-    _again(lambda: os.replace(part, path))
+    _delete(part)  # one that a crash left, or a link that somebody put there: it is never written through
+    try:
+        with part.open("xb") as f:
+            f.write(data)
+        _again(lambda: os.replace(part, path))
+    except OSError:
+        with contextlib.suppress(OSError):
+            _delete(part)
+        raise
+
+
+def _delete(path):
+    _again(lambda: path.unlink(missing_ok=True))
+
+
+def _add_row(path, row):
+    """Append a row to a log, all of it or nothing: one that a full disk cut short would run into the next. The caller holds
+    the log's lock."""
+    size = path.stat().st_size if path.exists() else 0
+    try:
+        with path.open("ab") as f:
+            f.write(json.dumps(row).encode("utf-8") + b"\n")
+    except OSError:
+        if path.exists():
+            _again(lambda: os.truncate(path, size))
+        raise
 
 
 @contextlib.contextmanager
@@ -331,6 +388,31 @@ def _reading(home):
     """Hold LOCK while reading, and create nothing: without a lock file no row was ever written, so there is no writer."""
     lock = Path(home) / LOCK
     return _locked(lock, "rb") if lock.exists() else contextlib.nullcontext()
+
+
+def _unfinished(root):
+    """What UNFINISHED says about the command that was stopped half way through changing this store: None when there is none,
+    {} when it cannot be read."""
+    if not os.path.lexists(root / UNFINISHED):
+        return None
+    try:
+        return proc.json_object(root / UNFINISHED)
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def _finished(root, command=None):
+    """Raises KnowledgeError when a command was stopped half way through changing this store, unless it is this one, run
+    again. What it left is no revision, and nobody chose it."""
+    half = _unfinished(root)
+    if half is not None and (command is None or half.get("command") != command):
+        raise KnowledgeError(f"{_show(half.get('command', 'a command'))} was stopped half way through changing the knowledge: "
+                             "run it again")
+
+
+def _listed(nodes):
+    """The files in nodes/, by name, without a writer's temporary ones (TEMP): but a link or a folder is not one of those."""
+    return [p for p in sorted(nodes.iterdir()) if not TEMP.fullmatch(p.name) or _link(p) or (p.exists() and not p.is_file())]
 
 
 def _cycles(graph):
@@ -365,22 +447,24 @@ def _manifest(home, root):
     return raw, _limits(home, raw)
 
 
-def _disk(home, root):
+def _disk(home, root, command=None):
     """What is in the knowledge folder now: knowledge.json's bytes and settings, {"nodes/<ID>.md": bytes}, and (file, why)
-    for each file in nodes/ that is not read. Raises KnowledgeError for a folder or a knowledge.json that is no use."""
+    for each file in nodes/ that is not read. Raises KnowledgeError for a folder or a knowledge.json that is no use, and for
+    a store that _finished() refuses."""
     files, refused = {}, []
     reading = "knowledge"  # an error from read() does not say which file it was
     try:
         for folder, name in ((root, "knowledge"), (root / "nodes", "knowledge/nodes")):
             if _link(folder) or not folder.is_dir():
                 raise KnowledgeError(f"{name} is missing, a link or not a folder")
+        _finished(root, command)
         raw, settings = _manifest(home, root)
         reading = "knowledge/nodes"
-        found = [p for p in sorted((root / "nodes").iterdir()) if not TEMP.fullmatch(p.name)]
+        found = _listed(root / "nodes")
         if len(found) > settings["max_nodes"]:
             raise KnowledgeError(f"{len(found)} nodes, over max_nodes {settings['max_nodes']}")
         for path in found:
-            reading = path.name if path.name.isprintable() else ascii(path.name)
+            reading = _name(path.name)
             file = f"nodes/{reading}"
             if _link(path) or not path.is_file():
                 refused.append((file, "a link or not a regular file"))
@@ -395,13 +479,35 @@ def _disk(home, root):
 
 
 def _git(clone, *args, **kwargs):
-    """git's output from the clone's object store, or None when it fails. No replace ref can stand in for a commit."""
+    """git's output from the clone's object store, or None when it fails. No replace ref can stand in for a commit, and no
+    repository in a folder above, or named in the environment, for the clone."""
+    clone = Path(clone)
+    if not (clone / ".git").exists():
+        return None
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY",
+                                                            "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE")}
+    env["GIT_CEILING_DIRECTORIES"] = str(clone.resolve().parent)  # it looks no higher when .git is there and is no repository
     try:
         done = subprocess.run(["git", "--no-optional-locks", "--no-replace-objects", *args], cwd=clone, capture_output=True,
-                              **kwargs)
+                              env=env, **kwargs)
     except OSError:
         return None
     return done.stdout if done.returncode == 0 else None
+
+
+def _objects(clone, names):
+    """The bytes of the file git has for each of these names (bytes), None where it has none."""
+    out, at, found = _git(clone, "cat-file", "--batch", input=b"".join(name + b"\n" for name in names)) or b"", 0, []
+    for _ in names:  # each is "<id> blob <size>\n<bytes>\n", or one line that says why there is none
+        end = out.find(b"\n", at)
+        head, data = OBJECT.fullmatch(out, at, end) if end >= 0 else None, None
+        at = end + 1 if end >= 0 else at
+        if head:
+            size = int(head[2])
+            data = out[at:at + size] if head[1] == b"blob" else None
+            at += size + 1
+        found.append(data)
+    return found
 
 
 def _repo_files(clone, base, globs):
@@ -421,19 +527,16 @@ def _repo_files(clone, base, globs):
         if hits and mode in (b"100644", b"100755"):
             wanted.append((path, blob, int(size)))
         elif hits:
-            left.append((path if path.isprintable() else ascii(path), "a link or not a regular file"))
+            left.append((_name(path), "a link or not a regular file"))
     total = sum(size for _, _, size in wanted)
     if total > MAX_REPO:
         raise KnowledgeError(f"repo_sources match {len(wanted)} files of {total} bytes in all, over the limit of {MAX_REPO}: "
                              "name fewer")
-    out = _git(clone, "cat-file", "--batch", input=b"".join(blob + b"\n" for _, blob, _ in wanted))
-    files, at = {}, 0
-    for path, blob, size in wanted:  # each is "<blob> blob <size>\n<bytes>\n"
-        head = b"%s blob %d\n" % (blob, size)
-        if out is None or not out.startswith(head, at):
+    files = {}
+    for (path, _, size), data in zip(wanted, _objects(clone, [blob for _, blob, _ in wanted])):
+        if data is None or len(data) != size:
             raise unread
-        files[path] = out[at + len(head):at + len(head) + size]
-        at += len(head) + size + 1
+        files[path] = data
     return files, left + [(f"repo_sources {_show(g)}", "matches no file at the base commit") for g in globs if g not in matched]
 
 
@@ -451,7 +554,7 @@ def _store(raw, settings, files, refused, clone, base):
             raise KnowledgeError("knowledge.json names repo_sources, and there is no clone and base commit to read them from")
         found, left = _repo_files(clone, base, settings["repo_sources"])
         for path, data in found.items():
-            shown = path if path.isprintable() else ascii(path)
+            shown = _name(path)
             try:
                 n = _node(f"repo:{path}", data)
             except ValueError as e:
@@ -468,12 +571,16 @@ def _store(raw, settings, files, refused, clone, base):
     return store
 
 
+def _commit(base):
+    if base is not None and not (isinstance(base, str) and COMMIT.fullmatch(base)):
+        raise KnowledgeError("base is not a full commit id")
+
+
 def load(conf, clone=None, base=None):
     """The Store in <conf>/knowledge, each file read once; conf is <home>/projects/<project>. base is the round's pinned
     base commit, a full id or None, which the pack's manifest names, and the only commit repo_sources are read at, in clone,
     the engine's own. Writes nothing. Raises KnowledgeError on any problem."""
-    if base is not None and not (isinstance(base, str) and COMMIT.fullmatch(base)):
-        raise KnowledgeError("base is not a full commit id")
+    _commit(base)
     try:
         conf = Path(conf)
     except TypeError:
@@ -557,11 +664,17 @@ def _touched(paths):
     return sorted(set(paths))
 
 
+def _loaded(store):
+    if not isinstance(store, Store):
+        raise KnowledgeError("the store is not one that load() returned")
+
+
 def select(store, role, paths):
     """The accepted nodes a role reads when its work touches these repo paths: those for its role (or "all") that name
     no paths or one that matches, plus every accepted node they link to by HOPS, whatever its roles and paths. One hop
     is fixed, so a dense graph cannot pull the whole store in. Sorted by kind (KINDS), then id. Raises KnowledgeError
     for a role that is not in ROLES, and for paths that are not a list of repo paths."""
+    _loaded(store)
     if role not in ROLES:
         raise KnowledgeError(f"unknown role {_show(role)}")
     paths = _touched(paths)
@@ -574,11 +687,16 @@ def select(store, role, paths):
 
 
 def _place(home, project):
-    """<home>/projects/<project>. Raises KnowledgeError for a name that is not a plain folder name, or not onboarded."""
+    """<home>/projects/<project>. Raises KnowledgeError for a name that is not a plain folder name, or not onboarded.
+    Windows: a folder answers to its name in any case, but the rows of a project are those of its one spelling."""
     if not (isinstance(project, str) and re.fullmatch(proc.PROJECT_NAME, project)):
         raise KnowledgeError(f"{_show(project)} is not a project name: {proc.PROJECT_NAME_RULE}")
     conf = Path(home) / "projects" / project
-    if not (conf / "config.json").is_file():
+    try:
+        there = project in os.listdir(conf.parent) and (conf / "config.json").is_file()
+    except OSError:
+        there = False
+    if not there:
         raise KnowledgeError(f"no project {_show(project)} with a config.json; onboard it first")
     return conf
 
@@ -599,7 +717,8 @@ def revisions(home):
         except (ValueError, RecursionError):
             row = None
         if not (isinstance(row, dict) and row.get("rev") == number and {"project", "hash", "base", "knowledge_json"} <= row.keys()
-                and isinstance(row.get("files"), dict) and isinstance(row.get("repo_files"), dict)):
+                and isinstance(row.get("files"), dict) and isinstance(row.get("repo_files"), dict)
+                and all(isinstance(sha, str) for sha in row["repo_files"].values())):
             raise KnowledgeError(f"{REVISIONS}: line {number} is not a whole row for revision {number}")
         rows.append(row)
     return rows
@@ -607,6 +726,14 @@ def revisions(home):
 
 def _last(rows, project):
     return next((r for r in reversed(rows) if r["project"] == project), None)
+
+
+def _row(rows, project, rev):
+    """Row rev, when it is one of the project's. Raises KnowledgeError otherwise."""
+    row = rows[rev - 1] if type(rev) is int and 0 < rev <= len(rows) else None  # type(): True == 1
+    if not row or row["project"] != project:
+        raise KnowledgeError(f"project {_show(project)} has no knowledge revision {_show(rev)}")
+    return row
 
 
 def _tip(home, project):
@@ -631,42 +758,73 @@ def _state(raw, own, base, repo):
     return {"hash": proc.policy_hash(state), **state}
 
 
+def _keep(root, raw, own):
+    """Put these bytes of knowledge.json and nodes/ in .history, where a copy is missing or damaged. The caller holds LOCK."""
+    history = root / ".history"
+    if _link(history) or (history.exists() and not history.is_dir()):
+        raise KnowledgeError("knowledge/.history is a link or not a folder")
+    try:
+        history.mkdir(exist_ok=True)
+        for data in (*own.values(), *([] if raw is None else [raw])):
+            blob = history / _sha(data)
+            if _link(blob) or not blob.is_file() or _sha(blob.read_bytes()) != blob.name:
+                _write(blob, data)
+    except OSError as e:
+        raise KnowledgeError(f"cannot write {REVISIONS} or knowledge/.history: {e.strerror}") from e
+
+
 def _append(home, project, parts, by, **extra):
-    """Append the revision row for that state, unless the project's last row has its hash and there is nothing extra to
-    say, and return its row. Its blobs are written first, so no row names one that is not there. The caller holds LOCK."""
+    """Append the revision row for that state and return it, or return the project's last row when it has that hash and there
+    is nothing extra to say. The copies in .history are put right first, so a row never names one that is not there.
+
+    A state in nodes/ and knowledge.json that no command recorded is by "hand-edit". One that an earlier row has, and the
+    folder has no more, is neither: that store was loaded before a change since, so its own row is returned. The caller holds
+    LOCK."""
     (raw, own, *_), state, rows = parts, _state(*parts), revisions(home)
+    root = _place(home, project) / "knowledge"
+    _keep(root, raw, own)
     last = _last(rows, project)
     if last and last["hash"] == state["hash"] and not extra:
         return last
+    if by != "operator" and (not last or not _same(last, state)):
+        seen = [r for r in rows if r["project"] == project and _same(r, state)]
+        if not seen or _there(root, raw, own):
+            by = "hand-edit"
+        elif seen[-1]["hash"] == state["hash"]:
+            return seen[-1]
     before = last["files"] if last else {}
-    if by != "operator" and (not last or (before, last["knowledge_json"]) != (state["files"], state["knowledge_json"])):
-        by = "hand-edit"
     row = {"rev": len(rows) + 1, "time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "project": project,
            "hash": state["hash"], "added": sorted(state["files"].keys() - before),
            "changed": sorted(i for i, sha in state["files"].items() if before.get(i, sha) != sha),
            "removed": sorted(before.keys() - state["files"]), **state, "hsf": proc.hsf(), "by": by, **extra}
-    history = _place(home, project) / "knowledge" / ".history"
     try:
-        if _link(history) or (history.exists() and not history.is_dir()):
-            raise KnowledgeError("knowledge/.history is a link or not a folder")
-        history.mkdir(exist_ok=True)
-        for data in (*own.values(), *([] if raw is None else [raw])):
-            blob = history / _sha(data)
-            if not blob.is_file() or _sha(blob.read_bytes()) != blob.name:
-                _write(blob, data)
-        with (Path(home) / REVISIONS).open("ab") as f:
-            f.write(json.dumps(row).encode("utf-8") + b"\n")
+        _add_row(Path(home) / REVISIONS, row)
     except OSError as e:
         raise KnowledgeError(f"cannot write {REVISIONS} or knowledge/.history: {e.strerror}") from e
     return row
 
 
+def _same(row, state):
+    return (row["files"], row["knowledge_json"]) == (state["files"], state["knowledge_json"])
+
+
+def _there(root, raw, own):
+    """Whether the knowledge folder has exactly these bytes now."""
+    try:
+        return _snapshot(root) == (raw, own)
+    except KnowledgeError:
+        return False
+
+
 def record(home, project, store, by="run"):
-    """The number of the revision row with the store's hash: the project's last row, or a new one when the store differs
-    from it. A new row is by "hand-edit" when nodes/ or knowledge.json changed, which no command recorded, and by `by`
-    when only the base did. Raises KnowledgeError when the row cannot be written: no stage starts on unrecorded knowledge."""
-    _place(home, project)
+    """The number of the revision row with the store's hash: the project's last row, an earlier one when the knowledge was
+    changed after the store was loaded, or a new one. A new row is by "hand-edit" when nodes/ or knowledge.json changed, which
+    no command recorded, and by `by` when only the base did. Raises KnowledgeError when the row cannot be written: no stage
+    starts on unrecorded knowledge."""
+    root = _place(home, project) / "knowledge"
+    _loaded(store)
     with _locked(Path(home) / LOCK):
+        _finished(root)
         return _append(home, project, _parts(store), by)["rev"]
 
 
@@ -683,10 +841,8 @@ def _snapshot(root):
             if _link(manifest) or not manifest.is_file():
                 raise KnowledgeError("knowledge.json: not a regular file, so it cannot be recorded; move it away first")
             raw = _read(manifest, "the limit of", MAX_JSON)
-        for path in sorted((root / "nodes").iterdir()) if (root / "nodes").exists() else ():
-            reading = f"nodes/{path.name if path.name.isprintable() else ascii(path.name)}"
-            if TEMP.fullmatch(path.name):
-                continue
+        for path in _listed(root / "nodes") if (root / "nodes").exists() else ():
+            reading = f"nodes/{_name(path.name)}"
             if not NODE.fullmatch(reading) or _link(path) or not path.is_file():
                 raise KnowledgeError(f"{reading}: not a node file, so it cannot be recorded; move it away first")
             own[path.stem] = _read(path, "the limit of", MAX_JSON)
@@ -711,33 +867,56 @@ def _blob(root, rev, name, sha):
     raise KnowledgeError(f"revision {rev}: the copy of {name} in knowledge/.history is missing or changed")
 
 
+def _kept(root, row):
+    """knowledge.json's bytes and {id: bytes} of nodes/ as that revision had them. Raises KnowledgeError unless .history has
+    every one, unchanged."""
+    bad = [i for i in row["files"] if not ID.fullmatch(i)]
+    if bad:
+        raise KnowledgeError(f"revision {row['rev']}: bad id {_show(bad[0])}")
+    own = {i: _blob(root, row["rev"], i, sha) for i, sha in row["files"].items()}
+    return _blob(root, row["rev"], "knowledge.json", row["knowledge_json"]), own
+
+
+def _files(own):
+    return {f"nodes/{i}.md": data for i, data in own.items()}
+
+
 def rollback(home, project, rev):
     """The operator's rollback: nodes/ and knowledge.json as revision rev had them, nodes added since removed, recorded as
     a new row with `rollback` set to rev, which is returned; no row is ever rewritten. A change made by hand since the
-    last row is recorded first, even one that broke the store. Raises KnowledgeError, having written nothing, for a
-    revision that is not this project's, has a missing or changed blob, or would not load now. Repo files stay as the base
-    has them: the row's repo_files say which those are."""
-    conf = _place(home, project)
-    root = conf / "knowledge"
+    last row is recorded first, even one that broke the store, and .history has a good copy of whatever is replaced. Raises
+    KnowledgeError, having written nothing, for a revision that is not this project's, has a missing or changed blob, or would
+    not load now. Repo files stay as the base has them: the row's repo_files say which those are.
+
+    UNFINISHED is there from the first change until the row is written. If it is stopped in between, no stage reads what is
+    left, and running it again, or going to another revision, puts that right."""
+    root = _place(home, project) / "knowledge"
     with _locked(Path(home) / LOCK):
         rows = revisions(home)
-        row = rows[rev - 1] if 0 < rev <= len(rows) else None
-        if not row or row["project"] != project:
-            raise KnowledgeError(f"project {_show(project)} has no knowledge revision {rev}")
+        row, last = _row(rows, project, rev), _last(rows, project)
         now, there = _snapshot(root)
-        bad = [i for i in row["files"] if not ID.fullmatch(i)]
-        if bad:
-            raise KnowledgeError(f"revision {rev}: bad id {_show(bad[0])}")
-        own = {i: _blob(root, rev, i, sha) for i, sha in row["files"].items()}
-        raw = _blob(root, rev, "knowledge.json", row["knowledge_json"])
+        raw, own = _kept(root, row)
+        tip = _tip(home, project)
         try:
-            store = _store(raw, _limits(Path(home), raw), {f"nodes/{i}.md": data for i, data in own.items()}, (),
-                           *_tip(home, project))
+            store = _store(raw, _limits(Path(home), raw), _files(own), (), *tip)
         except KnowledgeError as e:
             raise KnowledgeError(f"revision {rev} does not load now", *e.args) from None
-        last = _last(rows, project)  # its repo files: a store that does not load cannot say which it reads
-        _append(home, project, (now, there, last["base"], last["repo_files"]), "hand-edit")
+        half = (_unfinished(root) or {}).get("revs")
+        ends = [last, *(r for r in rows if r["project"] == project and r["rev"] in (half if isinstance(half, list) else ()))]
+        state = _state(now, there, None, {})
+        if state["knowledge_json"] in [e["knowledge_json"] for e in ends] and all(
+                state["files"].get(i) in [e["files"].get(i) for e in ends] for i in {i for s in (state, *ends) for i in s["files"]}):
+            _keep(root, now, there)  # all of it is the last row's, or that of a rollback which was stopped: no edit by hand
+        else:
+            try:
+                reads = _parts(_store(now or b"", _limits(Path(home), now or b""), _files(there), (), *tip))[2:]
+            except KnowledgeError:  # it cannot say which repo files it reads
+                reads = last["base"], last["repo_files"]
+            _append(home, project, (now, there, *reads), "hand-edit")
         try:
+            if (now, there) != (raw, own):
+                _write(root / UNFINISHED, json.dumps({"command": f"rollback {rev}", "revs": [e["rev"] for e in ends[1:]] + [rev]})
+                       .encode("utf-8"))
             (root / "nodes").mkdir(exist_ok=True)
             for i in own:
                 if there.get(i) != own[i]:
@@ -745,15 +924,12 @@ def rollback(home, project, rev):
             if now != raw:
                 _write(root / "knowledge.json", raw)
             for i in there.keys() - own:
-                _again((root / "nodes" / f"{i}.md").unlink)
+                _delete(root / "nodes" / f"{i}.md")
+            done = _append(home, project, _parts(store), "operator", rollback=rev)
+            _delete(root / UNFINISHED)
         except OSError as e:
             raise KnowledgeError(f"the rollback stopped part way, so run it again: {e.strerror}") from e
-        return _append(home, project, _parts(store), "operator", rollback=rev)
-
-
-def _visible(text):
-    """text with every character that does not print, but a newline and a tab, as its escape."""
-    return "".join(c if c.isprintable() or c in "\n\t" else c.encode("unicode_escape").decode() for c in text)
+        return done
 
 
 def _event(home, project, result, proposal, why="", job=None):
@@ -763,8 +939,8 @@ def _event(home, project, result, proposal, why="", job=None):
     jobs = Path(home) / "work" / project / "jobs"
     try:
         jobs.mkdir(parents=True, exist_ok=True)
-        with _locked(jobs / "events.lock"), (jobs / "events.jsonl").open("a", encoding="utf-8") as f:
-            f.write(json.dumps(row) + "\n")
+        with _locked(jobs / "events.lock"):
+            _add_row(jobs / "events.jsonl", row)
     except OSError as e:
         raise KnowledgeError(f"cannot write events.jsonl: {e.strerror}") from e
 
@@ -796,8 +972,10 @@ def propose(home, project, text, file, data, job="operator"):
     conf = _place(home, project)
     if not (isinstance(job, str) and PROPOSAL.fullmatch(f"PROP-{job}-000")):
         raise KnowledgeError(f"not proposed: bad job {_show(job)}")
-    if not (isinstance(file, str) and file.strip() and file.isprintable()):
+    if not (isinstance(file, str) and file.strip() and _prints(file)):
         raise KnowledgeError(f"not proposed: bad source file name {_show(file)}")
+    if not (isinstance(text, str) and isinstance(data, bytes)):
+        raise KnowledgeError("not proposed: the text is not a str, or the source file's data not bytes")
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     first = next((n for n, line in enumerate(lines) if line.split()), len(lines))
     title = _visible(" ".join("".join(lines[first:first + 1]).split()))[:MAX_TITLE].strip()
@@ -813,10 +991,15 @@ def propose(home, project, text, file, data, job="operator"):
             log = b""
         except OSError as e:
             raise KnowledgeError(f"cannot read events.jsonl: {e.strerror}") from e
-        # A number is never used again, because the node made of a proposal names it: the log knows those that are gone.
-        used = [int(n) for n in re.findall(rf'"proposal": "PROP-{job}-([0-9]{{3}})"'.encode(), log)]
-        used += [int(m[2]) for m in map(PROPOSAL.fullmatch, waiting) if m[1] == job]
+        # The number of an accepted proposal is never used again, because the node made of it names it: the log knows them.
+        # An id has three digits, so after 999 the numbers of rejected ones are given out again.
+        used = {int(m[2]): b"open" for m in map(PROPOSAL.fullmatch, waiting) if m[1] == job}
+        for result, n in re.findall(rf'"result": "([a-z]+)", "proposal": "PROP-{job}-([0-9]{{3}})"'.encode(), log):
+            if used.get(int(n)) not in (b"open", b"accepted"):
+                used[int(n)] = result
         number = max(used, default=0) + 1
+        if number > 999:
+            number = next((n for n in range(1, 1000) if used.get(n) not in (b"open", b"accepted")), number)
         why = ("it has no title" if not title else
                f"its body is {size} bytes, over max_node_bytes {settings['max_node_bytes']}" if size > settings["max_node_bytes"] else
                f"{MAX_OPEN} proposals are open, the most there may be; accept or reject one first" if len(waiting) >= MAX_OPEN else
@@ -871,7 +1054,10 @@ def accept(home, project, proposal, id, roles, paths="", links=""):
     """The operator's acceptance: the open proposal as the accepted node `id`, with these roles, paths and links, each
     written as in a node's header, and its body still quoted. Returns the revision row, by "operator". A change made by
     hand since the last row is recorded first, as its own. Raises KnowledgeError, having changed no node, for a proposal or
-    a node that is not valid, an id that is taken, and a store that is not valid without it."""
+    a node that is not valid, an id that is taken, and a store that is not valid without it.
+
+    A proposal makes one node. An accept that was stopped half way is finished by the same accept, run again: until then
+    UNFINISHED keeps the node from being read, or recorded as an edit by hand."""
     conf = _place(home, project)
     root = conf / "knowledge"
     with _locked(conf / "knowledge-inbox.lock"), _locked(Path(home) / LOCK):
@@ -881,66 +1067,92 @@ def accept(home, project, proposal, id, roles, paths="", links=""):
         if not prefix:
             raise KnowledgeError(f"bad id {_show(id)}")
         given = {"roles": roles, "paths": paths, "links": links}
-        bad = [k for k, v in given.items() if not (isinstance(v, str) and v.isprintable())]
+        bad = [k for k, v in given.items() if not (isinstance(v, str) and _prints(v))]
         if bad:
             raise KnowledgeError(f"{bad[0]}: give it as one line of printable text")
-        target = root / "nodes" / f"{id}.md"
-        if os.path.lexists(target):
-            raise KnowledgeError(f"{id} is taken: give the node an id of its own")
-        clone, base = _tip(home, project)
-        before = _store(*_disk(Path(home), root), clone, base)
         fields = {"id": id, "kind": KINDS[prefix[1]], "status": "accepted", "title": header["title"], "roles": roles,
                   "source": f"inbox:{proposal}", **{k: v for k, v in (("paths", paths), ("links", links)) if v}}
         job = header["from-job"]
         whose = ", proposed by the operator" if job == "operator" else f" of job {job}"
         data = ("---\n" + "".join(f"{k}: {v}\n" for k, v in fields.items())
                 + f"---\nFrom {header['from-file']}{whose}, quoted as it was written:\n\n{body}\n").encode("utf-8")
+        target, command = root / "nodes" / f"{id}.md", f"accept {proposal} --as {id}"
+        clone, base = _tip(home, project)
+        store = _store(*_disk(Path(home), root, command), clone, base)
+        made = next((n for n in store.nodes if n.source == f"inbox:{proposal}"), None)
+        if made and (made.id, made.data) != (id, data):
+            raise KnowledgeError(f"{proposal} is {made.id} already: accept it in the same words, or reject it")
+        if not made and os.path.lexists(target):
+            raise KnowledgeError(f"{id} is taken: give the node an id of its own")
+        before = replace(store, nodes=tuple(n for n in store.nodes if n is not made))
         try:
-            after = replace(before, nodes=(*before.nodes, _node(f"nodes/{id}.md", data)))
+            after = replace(store, nodes=(*before.nodes, _node(f"nodes/{id}.md", data)))
         except ValueError as e:
             raise KnowledgeError(f"nodes/{id}.md: {e}") from None
         found = problems(after)
         if found:
             raise KnowledgeError(*found)
-        _append(home, project, _parts(before), "run")
+        row = _last(revisions(home), project)
+        if not (made and row and row["files"].get(id) == made.sha256):  # else only the inbox is left to do
+            _append(home, project, _parts(before), "run")
+            try:
+                _write(root / UNFINISHED, json.dumps({"command": command}).encode("utf-8"))
+                _write(target, data)
+                row = _append(home, project, _parts(after), "operator")
+            except (OSError, KnowledgeError) as e:
+                why = e.args if isinstance(e, KnowledgeError) else (f"cannot write nodes/{id}.md: {e.strerror}",)
+                try:  # a node without its row would be read as an edit by hand
+                    _delete(target)
+                    _delete(root / UNFINISHED)
+                except OSError as left:
+                    why = *why, f"nodes/{id}.md is still there, so run it again: {left.strerror}"
+                raise KnowledgeError(*why) from e
         try:
-            _write(target, data)
-        except OSError as e:
-            raise KnowledgeError(f"cannot write nodes/{id}.md: {e.strerror}") from e
-        try:
-            row = _append(home, project, _parts(after), "operator")
-        except KnowledgeError:
-            _again(target.unlink)  # a node without its row would be read as an edit by hand
-            raise
-        try:
+            _delete(root / UNFINISHED)
             _event(home, project, "accepted", proposal)
-            _again(path.unlink)
+            _delete(path)
         except (OSError, KnowledgeError) as e:
             why = e.strerror if isinstance(e, OSError) else e
-            raise KnowledgeError(f"{proposal} is accepted as {id}, revision {row['rev']}, but still open; reject it: {why}") from e
+            raise KnowledgeError(f"{proposal} is accepted as {id}, revision {row['rev']}, but still open; run it again: {why}") from e
     return row
 
 
 def reject(home, project, proposal):
     """The operator's refusal: delete the open proposal, whatever is in it, and log that. Raises KnowledgeError when there
-    is none of that id."""
+    is none of that id, and for one whose accept was stopped half way: that needs the proposal to be finished."""
     conf = _place(home, project)
     with _locked(conf / "knowledge-inbox.lock"):
         path = _open_proposal(conf, proposal)
+        if str((_unfinished(conf / "knowledge") or {}).get("command")).startswith(f"accept {proposal} "):
+            _finished(conf / "knowledge")
         _event(home, project, "rejected", proposal)
         try:
-            _again(path.unlink)
+            _delete(path)
         except OSError as e:
             raise KnowledgeError(f"cannot delete {proposal}.md: {e.strerror}") from e
 
 
+def _repo_ids(clone, rows, known):
+    """{sha256: the id of the node} of the repo files these rows name, each read at its row's base commit; None for one that
+    git cannot give. known is what is in the store now."""
+    where = {sha: (row["base"], file) for row in rows for file, sha in row["repo_files"].items() if sha not in known}
+    ids = {**dict.fromkeys(where), **known}
+    for sha, data in zip(where, _objects(clone, [f"{base}:{file}".encode("utf-8", "replace") for base, file in where.values()])):
+        if data is not None and _sha(data) == sha:
+            with contextlib.suppress(ValueError):
+                ids[sha] = _node("", data).id
+    return ids
+
+
 def show(home, project, id):
     """A node of the project as text: its header, the nodes it links to and those that link to it, the revisions that added,
-    changed or removed it, and its body. Repo files are read at origin/<base_branch> as last fetched. Reads only. Raises
-    KnowledgeError for a store that is not valid and an id that is not in it."""
-    store = load(_place(home, project), *_tip(home, project))
+    changed or removed it, and its body. Repo files are read at origin/<base_branch> as last fetched. The history is that of
+    the id, whatever file had it. Reads only. Raises KnowledgeError for a store that is not valid and an id that is not in
+    it."""
+    clone, base = _tip(home, project)
+    store = load(_place(home, project), clone, base)
     nodes = {n.id: n for n in store.nodes}
-    if id not in nodes:
+    if not isinstance(id, str) or id not in nodes:
         raise KnowledgeError(f"{project} has no knowledge node {_show(id)}")
     n = nodes[id]
 
@@ -950,18 +1162,21 @@ def show(home, project, id):
     by = [f"{other.id} ({other.status}) {relation} it: {other.title}" for other in sorted(store.nodes, key=lambda o: o.id)
           for relation, i in links(other) if i == id]
     with _reading(home):
-        rows = revisions(home)
-    history, was = [], None
+        rows = [r for r in revisions(home) if r["project"] == project]
+    ids, history, was, unread = _repo_ids(clone, rows, {o.sha256: o.id for o in store.nodes if o.repo}), [], None, 0
     for row in rows:
-        if row["project"] == project:
-            sha = row["files"].get(id) or row["repo_files"].get(n.repo)
-            if sha != was:
-                back = f", rollback to {row['rollback']}" if "rollback" in row else ""
-                history.append(f"revision {row['rev']}, {row.get('time')}, {row.get('by')}{back}: "
-                               f"{'added' if not was else 'changed' if sha else 'removed'}")
-            was = sha
+        sha = row["files"].get(id) or next((sha for sha in row["repo_files"].values() if ids[sha] == id), None)
+        if sha != was:
+            back = f", rollback to {row['rollback']}" if "rollback" in row else ""
+            history.append(f"revision {row['rev']}, {row.get('time')}, {row.get('by')}{back}: "
+                           f"{'added' if not was else 'changed' if sha else 'removed'}")
+        was = sha
+        unread += not sha and None in map(ids.get, row["repo_files"].values())
     if was != n.sha256:
         history.append("not recorded yet" + (": changed" if was else ""))
+    if unread:
+        history.append(f"not complete: the repo files of {unread} revision{'' if unread == 1 else 's'} cannot be read in the "
+                       "project's clone")
     lines = [f"{n.id} | {n.kind} | {n.status} | {n.title}", f"file: {n.file}", f"source: {n.source}",
              f"roles: {', '.join(n.roles)}", f"paths: {', '.join(n.paths) or 'any'}", ""]
     for name, found in (("links to", to), ("linked from", by), ("history", history)):
@@ -972,14 +1187,16 @@ def show(home, project, id):
 def pack(home, project, store, role, paths):
     """The context pack for a role whose work touches these repo paths, as (bytes, manifest). The same store, role and
     paths give the same bytes, and a role with no nodes still gets a pack. The text holds the manifest without its own
-    sha256. The manifest's revision is a row with this store's hash: the project's last one, or a new one when the store
-    has changed since. Raises KnowledgeError as select() and record() do, and for a pack over max_pack_bytes: nothing is
-    ever left out to make it fit."""
+    sha256. The manifest's revision is a row with this store's hash, as record() gives it. Raises KnowledgeError as select()
+    and record() do, and for a pack over max_pack_bytes: nothing is ever left out to make it fit."""
     paths = _touched(paths)
     nodes = select(store, role, paths)
-    manifest = {"version": store.settings["version"], "revision": record(home, project, store, "pack"), "base": store.base,
-                "role": role, "paths": paths, "knowledge_json_sha256": _sha(store.knowledge_json),
-                "nodes": [[n.id, n.sha256] for n in nodes]}
+    return _packed(store, nodes, record(home, project, store, "pack"), role, paths)
+
+
+def _packed(store, nodes, rev, role, paths):
+    manifest = {"version": store.settings["version"], "revision": rev, "base": store.base, "role": role, "paths": paths,
+                "knowledge_json_sha256": _sha(store.knowledge_json), "nodes": [[n.id, n.sha256] for n in nodes]}
     # One line of ASCII JSON: a file name in paths, which a branch chooses, cannot end the block.
     text = f"{PREAMBLE}\n\n```json\n{json.dumps(manifest)}\n```\n"
     text += "".join(f"\n## {n.id} | {n.kind} | {n.title} | {n.source}\n\n{n.body}\n" for n in nodes)
@@ -989,6 +1206,26 @@ def pack(home, project, store, role, paths):
         raise KnowledgeError(f"the {role} pack is {len(data)} bytes, over max_pack_bytes {most}: {sizes}, "
                              f"matched paths {len(paths)}")
     return data, {**manifest, "sha256": _sha(data)}
+
+
+def replay(home, project, manifest, clone=None):
+    """The pack that a manifest describes, built again as pack() returned it: from its revision's bytes in .history, its base
+    commit in clone, its role and its paths, whatever the store has now. Records nothing. Raises KnowledgeError when one of
+    those is gone or changed, or does not give what the manifest describes."""
+    root = _place(home, project) / "knowledge"
+    if not isinstance(manifest, dict) or {"revision", "base", "role", "paths"} - manifest.keys():
+        raise KnowledgeError("the manifest does not name a revision, a base, a role and paths")
+    _commit(manifest["base"])
+    with _reading(home):
+        row = _row(revisions(home), project, manifest["revision"])
+    raw, own = _kept(root, row)
+    # Its own limits, and not the central caps: those are for what a stage reads now.
+    store = _store(raw, _settings(raw), _files(own), (), clone, manifest["base"])
+    paths = _touched(manifest["paths"])
+    data, again = _packed(store, select(store, manifest["role"], paths), row["rev"], manifest["role"], paths)
+    if _state(*_parts(store))["hash"] != row["hash"] or {**again, **manifest} != again:
+        raise KnowledgeError("the pack built again is not the one that the manifest describes")
+    return data, again
 
 
 def _inspect(home, project):
