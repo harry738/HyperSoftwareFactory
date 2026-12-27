@@ -166,13 +166,18 @@ def log(kind, d, **more):
     d["unlogged"].append({"at": now(), "type": kind, "job": d["dag"], "dag": d["dag"], **more})
 
 
+def _number(n):
+    """Whether n can be the number of an issue or a PR. gh would take a negative one for a flag."""
+    return type(n) is int and n > 0
+
+
 def _job(job_id):
     """A job.json, in which what is read here has the type `job` gives it. Refused otherwise, never made to fit."""
     try:
         job = json.loads(shared(lambda: (JOBS / job_id / "job.json").read_text(encoding="utf-8")))
         job = {"pr": None, "cost_usd": None, **job, "id": job_id}
         cost = job["cost_usd"]
-        whole = (type(job["stage"]) is str and type(job["issue"]) is int and type(job["pr"]) in (int, type(None))
+        whole = (type(job["stage"]) is str and _number(job["issue"]) and (job["pr"] is None or _number(job["pr"]))
                  and (cost is None or type(cost) in (int, float) and 0 <= float(cost) < float("inf")))
     except (OSError, ValueError, TypeError, KeyError, RecursionError, OverflowError):
         whole = False
@@ -188,12 +193,13 @@ def read_job(job_id):
 def _valid(d):
     nodes, after = d["nodes"], {i: n["after"] for i, n in d["nodes"].items()}
     made = {str(n["issue"]): i for i, n in nodes.items() if n["issue"] is not None}
-    return (d["version"] == 1 and type(d["dag"]) is str and d["state"] in STATES and len(nodes) > 1
-            and d["parent"]["job"] == d["dag"] and type(d["parent"]["issue"]) is int
+    return (type(d["version"]) is int and d["version"] == 1 and type(d["dag"]) is str and d["state"] in STATES
+            and len(nodes) > 1 and all(map(dagplan.NODE_ID.fullmatch, nodes))
+            and d["parent"]["job"] == d["dag"] and _number(d["parent"]["issue"])
             and (d["state"] != "stopped" or type(d["stopped"]) is str) and type(d["stops"]) is int
             and all(dagplan._strings(up) and set(up) <= set(nodes) for up in after.values())
             and len(dagplan.order(after)) == len(nodes)
-            and all(type(n["issue"]) in (int, type(None)) and type(n["released"]) is bool and type(n["title"]) is str
+            and all((n["issue"] is None or _number(n["issue"])) and type(n["released"]) is bool and type(n["title"]) is str
                     and n["kind"] in dagplan.KINDS and dagplan._strings(n["owns"]) and dagplan._strings(n["acceptance"])
                     and dagplan._strings(n["unmirrored"]) and type(n["closed"]) is bool
                     and type(n["text_sha256"]) is (type(None) if n["issue"] is None else str)
@@ -201,7 +207,7 @@ def _valid(d):
             and d["issues"] == made and len(made) == sum(n["issue"] is not None for n in nodes.values())
             and (len(made) == len(nodes) or d["state"] not in ("running", "done"))
             and (d["creating"] is None or d["creating"] in nodes) and proc._limit(d["budget_usd"], "cpus")
-            and type(d["reported"]) is bool and all(type(n) is int for n in d["strays"])
+            and type(d["reported"]) is bool and all(map(_number, d["strays"]))
             and type(d["unlogged"]) is list and all(isinstance(row, dict) for row in d["unlogged"])
             and type(d["plan_sha256"]) is str and type(d["approved"]["hash"]) is str
             and type(d["approved"]["over"]) in (str, type(None)))

@@ -742,9 +742,11 @@ def test_an_unreadable_dag_json_is_never_written_over():
     for broken in ("", "{", "null", "[]", "{}", {"state": "other"}, {"dag": "x"}, {"issues": {"42": "a"}}, {"nodes": {}},
                    {"state": "running"}, {"version": 2}, {"budget_usd": 0}, {"creating": "c"}, {"approved": None},
                    {"state": "stopped"}, {"state": "stopped", "stopped": None}, {"stops": None}, {"unlogged": {}},
-                   {"unlogged": ["x"]}, "[" * 100_000, {"nodes": {"a": node, "b": {**b, "after": "a"}}},
+                   {"unlogged": ["x"]}, {"version": True}, {"strays": [-1]}, "[" * 100_000, {"nodes": {"a": node, "b": {**b, "after": "a"}}},
                    {"nodes": {"a": node, "b": {**b, "after": ["c"]}}}, {"nodes": {"a": {**node, "after": ["b"]}, "b": b}},
                    {"nodes": {"a": {**node, "issue": 42}, "b": b}, "issues": {"42": "a"}},  # and no text_sha256
+                   {"nodes": {"a": {**node, "issue": -4, "text_sha256": "x"}, "b": b}, "issues": {"-4": "a"}},
+                   {"nodes": {"a": node, "../b": b}}, {"parent": {"job": PARENT, "issue": 0}},
                    {"nodes": {"a": {**node, "issue": 42}, "b": {**b, "issue": 42}}, "issues": {"42": "b"}}):
         text = broken if isinstance(broken, str) else json.dumps({**whole, **broken})
         path.write_text(text, encoding="utf-8")
@@ -762,7 +764,7 @@ def test_a_broken_job_json_is_refused_by_name():
     broken = ["", "{", "null", "[]", "[" * 100_000, json.dumps(whole).replace("142", "1e400"),
               *(json.dumps({**whole, **more}) for more in (
                   {"issue": float("inf")}, {"issue": 42.9}, {"issue": 42.0}, {"issue": True}, {"issue": "42"}, {"issue": "\uff14\uff12"},
-                  {"issue": None}, {"stage": None}, {"stage": ["merged"]}, {"pr": "142"}, {"pr": []}, {"cost_usd": "1.5"},
+                  {"issue": None}, {"issue": -42}, {"stage": None}, {"stage": ["merged"]}, {"pr": "142"}, {"pr": []}, {"cost_usd": "1.5"},
                   {"cost_usd": [1]}, {"cost_usd": float("nan")}, {"cost_usd": float("inf")}, {"cost_usd": -1},
                   {"cost_usd": True}, {"cost_usd": 10**400}))]
     for text in broken:

@@ -135,7 +135,8 @@ def order(after):
         for up in ready:
             for n in below.get(up, []):
                 left[n] -= 1
-                free += [n] if not left[n] else []
+                if not left[n]:
+                    free.append(n)
         ready = sorted(free, key=place.get)
     return done
 
