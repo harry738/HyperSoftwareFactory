@@ -84,7 +84,9 @@ Test a list whose length is a multiple of the page size.
   most 200 characters, an entry's text at most 600.
 - Plain text only: no code fence, no heading inside an entry, no HTML or `<tag>`,
   no tab, no emoji. No URL or anything that reads as one: write `the config
-  page`, not an address, and no path whose first folder has a dot in it.
+  page`, not an address, no path whose first folder has a dot in it, no mail
+  address, and no name with a port or a `?x` right behind it. A file and a line
+  is fine: `app.py:3`.
 
 When you're done, reply with one line: how many entries you added, changed and
 removed.

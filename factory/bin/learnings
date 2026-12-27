@@ -251,7 +251,7 @@ def sources(jobs, start, end):
     """[(citation, the engine's own line or "", the record's text)] for one week. Escapes first and review findings
     last, because the file cap cuts from the end."""
     ended, escalated, rounds, sent, rejected, escapes = {}, {}, {}, {}, {}, {}
-    for r in rows(jobs / "events.jsonl"):
+    for r in rows(unlinked(jobs, "events.jsonl")):
         at, job, n = kaizen.when(r), r.get("job"), kaizen._int(r.get("round"))
         if at is None or not isinstance(job, str):
             continue
@@ -265,7 +265,7 @@ def sources(jobs, start, end):
         if r.get("to") == "rejected":
             rejected[job] = at
     jobs_here = [n for n in sorted(names(jobs, JOB)) if (jobs / n).is_dir()]
-    for r in rows(jobs / "grading.jsonl"):
+    for r in rows(unlinked(jobs, "grading.jsonl")):
         at, job = kaizen.when(r), r.get("job")  # `at` is when it was graded, 14 days or more after the merge
         if r.get("grade") in kaizen.INCIDENT_GRADES and at and start <= at < end:
             if job in jobs_here:
@@ -591,6 +591,11 @@ def draft_problem(folder, sources, current, work):
         return data, str(e)
 
 
+def put_up(work, row):
+    """Write row as the one proposal that waits. The caller holds the lock."""
+    write(unlinked(work, "learnings/proposed.json"), json.dumps(row, indent=1) + "\n")
+
+
 def draft(layout, week, model):
     """Have the learner draft the project's learnings from week's sources, and put the draft up for the operator in
     learnings/proposed.json. "" when it is there, else why not. A draft that is refused is a `learnings` row in
@@ -635,13 +640,14 @@ def draft(layout, week, model):
                 f.write(json.dumps({"at": now(), "type": "learnings", "week": week, "refused": why, "hsf": proc.hsf()}) + "\n")
         return why
     sha = digest(data)
-    with revising(home):  # by hash: a draft that this one replaces stays, and what `extract` or a next learner does to the
-        write(unlinked(work, f"learnings/drafts/{sha}.md"), data)  # week's sources does not touch those of one that waits
+    # Both by hash: a draft that this one replaces stays, and `extract` or a later learner of the same week, which replace
+    # their own copies of the sources, do not touch what a draft that waits is checked against.
+    with revising(home):
+        write(unlinked(work, f"learnings/drafts/{sha}.md"), data)
         write(unlinked(work, f"learnings/drafts/sources-{digest(sources)}.md"), sources)
-        write(unlinked(work, "learnings/proposed.json"), json.dumps(
-            {"week": week, "sha256": sha, "sources_sha256": digest(sources), "draft_path": f"drafts/{sha}.md",
-             "current_sha256": None if current is None else digest(current), "made_at": now(), "hsf": proc.hsf(),
-             "agent_sha256": agent}, indent=1) + "\n")
+        put_up(work, {"week": week, "sha256": sha, "sources_sha256": digest(sources), "draft_path": f"drafts/{sha}.md",
+                      "current_sha256": None if current is None else digest(current), "made_at": now(),
+                      "hsf": proc.hsf(), "agent_sha256": agent})
     return ""
 
 
@@ -765,7 +771,7 @@ def accept(layout, given):
         current, folder = acceptable(layout, row, data), record_folder(layout, "accepted")
         record(layout, current)  # a change made by hand first, as proc.rollback_policy does
         if not cut_short(row, current, data):
-            write(unlinked(layout["jobs"].parent, "learnings/proposed.json"), json.dumps({**row, "accepted_at": now()}, indent=1) + "\n")
+            put_up(layout["jobs"].parent, {**row, "accepted_at": now()})
             write(conf / "learnings.md", data)
         rev = record(layout, data)
         settle(layout, given, data, folder)
@@ -778,8 +784,8 @@ def reject(layout, given, reason):
         raise ValueError("no reason on stdin")
     with revising(layout["config"].parents[2]):
         row, data = pending(layout, given)
-        live = layout["config"].parent / "learnings.md"  # not whole(): what is wrong with that file must not keep a draft up
-        if cut_short(row, live.read_bytes() if live.is_file() else None, data):
+        # file_sha256, not whole(): a learnings.md that cannot be read must not keep a draft up
+        if "accepted_at" in row and proc.file_sha256(layout["config"].parent / "learnings.md") == given:
             raise ValueError("learnings.md is this draft already: accept it again, and `learnings restore` takes it back")
         folder = record_folder(layout, "rejected")
         write(folder / f"{given}.json", json.dumps(

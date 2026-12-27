@@ -858,7 +858,9 @@ def test_accept_and_reject_end_with_a_reader_that_really_has_the_files_open():
             path = store(at) / (name if name == "proposed.json" else f"drafts/{sha}.md")
             with path.open("rb"):
                 code, said = run(at, command, sha, stdin="No.")
-                assert code == 0 or os.name == "nt" and name == "proposed.json" and "again" in said, said
+                assert code == 0 or os.name == "nt" and name == "proposed.json", said
+                # Windows: accept could not even mark the proposal, so it changed nothing; a reject is on record, and says so
+                assert code == 0 or ("again" in said if command == "reject" else not live(at).exists()), said
             assert code == 0 or run(at, command, sha, stdin="No.")[0] == 0
             assert proposed(at) is None and (store(at) / f"{command}ed" / f"{sha}.md").read_bytes() == GOOD.encode()
 

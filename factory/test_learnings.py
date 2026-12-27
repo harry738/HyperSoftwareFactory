@@ -576,6 +576,18 @@ def test_the_sources_file_is_not_written_or_removed_through_a_link():
         assert [(p.name, p.read_text()) for p in outside.iterdir()] == [(f"sources-{WEEK}.md", "not this project's")]
 
 
+def test_an_event_log_that_is_a_link_stops_the_command():
+    for name in ("events.jsonl", "grading.jsonl"):
+        jobs = project(f"link-{name.partition('.')[0]}")
+        put(jobs / "001-a" / "feedback-1.md", "a good source", INSIDE)
+        put(TMP / "elsewhere.jsonl", "{}\n")
+        if not link(TMP / "elsewhere.jsonl", jobs / name):
+            print("skip: this OS cannot make a link to a file")
+            return
+        code, said = extract(jobs, "--week", WEEK)
+        assert code == 1 and f"{name} is a link" in said and not (jobs.parent / "learnings").exists(), said
+
+
 def test_a_file_named_like_a_job_is_no_job():
     jobs = project("stray")
     put(jobs / "001-a" / "feedback-1.md", "a good source", INSIDE)
