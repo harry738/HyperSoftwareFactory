@@ -138,7 +138,8 @@ def running(repo, *args, stdin=subprocess.DEVNULL):
     it fails or takes too long: what it wrote until then can read as a whole answer."""
     with tempfile.TemporaryFile() as errors, subprocess.Popen(["git", "--no-replace-objects", *args], cwd=repo, stdin=stdin,
                                                               stdout=subprocess.PIPE, stderr=errors) as run:
-        timer = threading.Timer(GIT_SECONDS, run.kill)
+        late = threading.Event()
+        timer = threading.Timer(GIT_SECONDS, lambda: (late.set(), run.kill()))
         timer.start()
         try:
             yield run
@@ -149,8 +150,8 @@ def running(repo, *args, stdin=subprocess.DEVNULL):
         if run.returncode:
             word = next(arg for arg in args if arg[0] != "-" and "=" not in arg)  # scan.LOG has options before it
             errors.seek(max(0, errors.seek(0, os.SEEK_END) - 200))
-            raise scan.ScanError(f"git {word} failed, exit {run.returncode}: "
-                                 + errors.read().decode("utf-8", "replace").strip())
+            raise scan.ScanError(f"git {word} failed, " + (f"stopped after {GIT_SECONDS} seconds" if late.is_set() else
+                                 f"exit {run.returncode}: " + errors.read().decode("utf-8", "replace").strip()))
 
 
 def git(repo, *args, what="the list of files"):
@@ -256,7 +257,8 @@ def refusals(repo, base, commit, patch, left_out):
     found = [path for path in changed if suppression(path)]
     found += [f"{path}:{line}" for path, line, text in scan.added_lines(patch).values() if ALLOW in text]
     return [f"scanner suppression added: {shown(where)}" for where in found] + [
-        f"{UNREAD[left_out[path]]} is not scanned, and the branch adds it: {shown(path)}" for path in changed if path in left_out]
+        f"{UNREAD[left_out[path]]} is not scanned, and the branch adds or changes it: {shown(path)}"
+        for path in changed if path in left_out]
 
 
 def clear(folder):
@@ -402,7 +404,7 @@ def body(policies, problems, diffs, left_out):
 def as_json(value):
     """A caller's value as the engine's record can hold it: itself when scan.strict_json reads it back, or its text."""
     try:
-        scan.strict_json(json.dumps(value, allow_nan=False).encode())
+        scan.strict_json(json.dumps(value).encode())
     except (TypeError, ValueError, RecursionError):
         return repr(value)
     return value
@@ -411,6 +413,8 @@ def as_json(value):
 def step(run, *, repo, work, job, number, base, commit, policies, image, db, rules, merge=False):
     if not plain(job) or not all(isinstance(sha, str) and SHA.fullmatch(sha) for sha in (base, commit)):
         raise ValueError(f"the scans step takes a plain job name and two full hashes, not {job!r}, {base!r} and {commit!r}")
+    if type(number) is not int:  # it names a folder too
+        raise ValueError(f"the round is a number, not {number!r}")
     work, name = Path(work), "merge-scans" if merge else "scans"
     record = work / "jobs" / job / f"round-{number}" / f"{name}.md"
     raw = work / "jobs" / job / "assurance" / f"round-{number}" / name
@@ -418,14 +422,15 @@ def step(run, *, repo, work, job, number, base, commit, policies, image, db, rul
     db = db if "deps" in kinds and plain(db) and os.path.isdir(work / OSV / db) else None
     ours = work / TREES.format(job), work / RUN.format(job)
     try:
-        for old in (raw, *ours):
-            clear(old)
-        raw.mkdir(parents=True)
-        try:  # a step that does not get to its end leaves no verdict, and not an earlier one
+        try:  # first: a step that does not get to its end leaves no verdict, and not an earlier one
             record.unlink(missing_ok=True)
         except PermissionError:  # Windows: something is reading it, and it can be emptied but not deleted
             record.write_bytes(b"")
-        verdict, problems, diffs, left_out = scanned(run, repo, work, job, base, commit, policies, kinds, image, db, rules, raw)
+        for old in (raw, *ours):
+            clear(old)
+        raw.mkdir(parents=True)
+        verdict, problems, diffs, left_out = scanned(run, repo, work, job, base, commit, policies, kinds, image, db,
+                                                     rules, raw)
     except (OSError, ValueError, subprocess.SubprocessError) as e:  # ValueError: a ScanError, or a name the system refuses
         verdict, problems, diffs, left_out = "FAIL", [shown(f"the scans did not finish: {e}")], {}, None
     finally:

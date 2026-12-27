@@ -252,9 +252,9 @@ class Project:
     def step(self, base="base", commit="tip", **more):
         """The verdict, with the runs it took in self.ran."""
         self.scanners.ran = []
-        given = {"repo": self.repo, "policies": BLOCK_ALL, "image": IMAGE, "db": DB, "rules": self.rules, **more}
+        given = {"number": 1, "repo": self.repo, "policies": BLOCK_ALL, "image": IMAGE, "db": DB, "rules": self.rules, **more}
         try:
-            return scan_step.step(self.scanners, work=self.work, job=JOB, number=1, base=self.sha(base),
+            return scan_step.step(self.scanners, work=self.work, job=JOB, base=self.sha(base),
                                   commit=self.sha(commit), **given)
         finally:
             self.ran = self.scanners.ran
@@ -449,7 +449,7 @@ def commit(p, name, parent, files):
 
 def test_a_link_to_no_file_or_a_submodule_fails_when_the_branch_adds_it():
     """No scan reads what is there. One that the base has too is only counted."""
-    said = "is not scanned, and the branch adds it"
+    said = "is not scanned, and the branch adds or changes it"
     with project((b"first", [], {"a.py": b"x\n", "sub/b.py": b"y\n", "old.lock": (LINK, b"/etc/deps.txt")})) as p:
         commit(p, "base", "first", {"module": MODULE})
         commit(p, "same", "base", {"a.py": b"z\n"})
@@ -464,7 +464,8 @@ def test_a_link_to_no_file_or_a_submodule_fails_when_the_branch_adds_it():
         for path in links:
             assert f"a link that leads to no file of the commit {said}: `{path}`" in p.record(), (path, p.record())
         assert "`old.lock`" not in p.record() and f"{len(links) + 1} links and 1 submodules" in p.record(), p.record()
-        for path, change in {"old.lock": (LINK, b"/etc/other.txt"), "new": MODULE, "module": (MODULE[0], b"2" * 40), "a.py": MODULE}.items():
+        for path, change in {"old.lock": (LINK, b"/etc/other.txt"), "new": MODULE, "module": (MODULE[0], b"2" * 40),
+                             "a.py": MODULE}.items():
             commit(p, "tip", "base", {path: change})
             # git diff leaves out a submodule that this file says to ignore, in the clone or in its settings
             (p.repo / ".gitmodules").write_text(f'[submodule "x"]\n\tpath = {path}\n\tignore = all\n', encoding="utf-8")
@@ -477,6 +478,7 @@ def test_a_chain_of_links_ends():
     files.update({"m0": b"x\n", **{f"m{n}": (LINK, b"m%d" % (n - 1)) for n in range(1, 50)}})
     with project((b"base", [], files)) as p:
         got, left_out = written(p, "base")
+        # l0 takes 1, and each other l twice the one before it and 1: l4 takes 31
         assert set(left_out) == {*(f"l{n}" for n in range(5, 30)), *(f"m{n}" for n in range(41, 50))}, left_out
         assert set(got) == {".semgrepignore", *files} - set(left_out), got
 
@@ -505,8 +507,9 @@ def test_a_path_that_leaves_the_tree_or_hides_in_it_fails():
 
 def test_a_name_that_windows_changes_fails_there_and_is_a_plain_one_elsewhere():
     """Windows drops a dot or a space at the end, and takes others as a folder, a drive, a stream or a device."""
-    names = [b"a\\b", b"a:b", b".gitleaksignore.", b".gitleaksignore ", b"sub/.semgrepignore. .", b".git./k.py", b"nul", b"src/NUL",
-             b"Aux.py", b"com1 .txt", b"COM\xc2\xb9", b"con/a.py", b"conout$", b"a?", b"a*", b'a"', b"a|b", b"<a", b"a\tb", b"a\nb"]
+    names = [b"a\\b", b"a:b", b".gitleaksignore.", b".gitleaksignore ", b"sub/.semgrepignore. .", b".git./k.py", b"nul",
+             b"src/NUL", b"Aux.py", b"com1 .txt", b"COM\xc2\xb9", b"con/a.py", b"conout$", b"a?", b"a*", b'a"', b"a|b",
+             b"<a", b"a\tb", b"a\nb"]
     plain = [b"null", b"console.py", b"com10", b"com0a", b".a", b"a.b c", b"a..b", b"auxiliary/x", b"d\xc3\xa9j\xc3\xa0"]
     with project(*two({"a.py": b"x\n"}, {"b.py": b"y\n"})) as p, tempfile.TemporaryDirectory() as tmp:
         for name in names:
@@ -569,6 +572,18 @@ def test_a_commit_is_a_full_hash():
             assert not (p.round / "scans.md").exists()
 
 
+def test_a_round_is_a_number():
+    with project(*two({}, {"a.py": KEY})) as p:
+        for bad in ("1", "1/../../../../../escaped", None, True, 1.0):
+            try:
+                p.step(number=bad)
+            except ValueError as e:
+                assert "number" in str(e), e
+            else:
+                raise AssertionError(bad)
+        assert not (p.work / "jobs" / JOB / "assurance").exists() and not (p.work.parent / "escaped").exists()
+
+
 def delete_object(p, name):
     oid = p.sha(name)
     file = p.repo / ".git" / "objects" / oid[:2] / oid[2:]
@@ -601,7 +616,7 @@ def test_what_is_too_large_to_read_fails():
     finally:
         scan_step.SIZE_LIMIT = limit
     with project(*two({"a.py": b"x\n"}, {"long": (LINK, b"a/../" * 1000 + b"a.py")})) as p:
-        assert p.step() == "FAIL" and "too large to scan: 'long'" in p.record(), "it is kept in memory, and no system takes it"
+        assert p.step() == "FAIL" and "too large to scan: 'long'" in p.record(), "it is kept in memory"
 
 
 def unwritten(p, name, tree):
@@ -617,7 +632,8 @@ def test_a_limit_stops_git_and_not_only_the_scan():
     big = b"\0" * 1_000_000
     with project((b"base", [], {"a.py": b"x\n"}), (b"tip", [b"base"], {f"d/f{n}": big for n in range(20)}),
                  (b"many", [b"base"], {f"d/f{n}": b"" for n in range(20)}),
-                 *((b"c%d" % n, [b"c%d" % (n - 1) if n else b"base"], {"a.py": b"%d\n" % n * 200_000}) for n in range(8))) as p, \
+                 *((b"c%d" % n, [b"c%d" % (n - 1) if n else b"base"], {"a.py": b"%d\n" % n * 200_000})
+                   for n in range(8))) as p, \
             tempfile.TemporaryDirectory() as tmp:
         kept, tree = [], Path(tmp) / "tree"
 
@@ -650,7 +666,7 @@ def test_a_git_that_does_not_end_is_stopped():
             with scan_step.running(p.repo, "cat-file", "--batch", stdin=subprocess.PIPE) as git:
                 assert git.stdout.read() == b"", "it waits for a name"
         except scan.ScanError as e:
-            assert "git cat-file failed" in str(e), e
+            assert "git cat-file failed, stopped after 1 seconds" in str(e), e
         else:
             raise AssertionError("it ended by itself")
 
@@ -930,10 +946,12 @@ def test_an_argument_of_a_wrong_type_fails_with_a_record():
     """Python reads NaN and Infinity in a config.json. JSON has neither, and what reads the engine's record refuses them."""
     with project(*two({"a.py": b"x\n"}, {"b.py": b"y\n"})) as p:
         nan, inf = float("nan"), float("inf")
-        for wrong in [{"policies": {**BLOCK_ALL, "deps": bad}} for bad in (nan, {"block_at": inf}, {"block"}, b"block", {1: 1, "1": 1})] + [
+        for wrong in [
+                *({"policies": {**BLOCK_ALL, "deps": bad}} for bad in (nan, {"block_at": inf}, {"block"}, b"block", {1: 1, "1": 1})),
                 {"policies": nan}, {"policies": {b"secrets": "block"}}, {"image": b"sha256:" + b"1" * 64}, {"image": nan},
                 *({name: bad} for name in ("rules", "repo") for bad in (7, True, None, b"x", ["x"]))]:
-            assert p.step(**wrong) == "FAIL" and round_record.read_gate(p.round / "scans.md")["SCANS"] == "FAIL", (wrong, p.record())
+            assert p.step(**wrong) == "FAIL", wrong
+            assert round_record.read_gate(p.round / "scans.md")["SCANS"] == "FAIL", (wrong, p.record())
             assert p.engine()["verdict"] == "FAIL" and p.engine()["problems"], (wrong, p.engine())
 
 
