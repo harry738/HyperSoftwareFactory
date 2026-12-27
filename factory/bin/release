@@ -5,18 +5,22 @@ Usage:
   release open <sha>   start watching a commit on origin/<base>; a commit that has a release keeps it. A sha that is
                        not on it is an open that failed: it holds everything for a person
   release status       the releases that are still open, any hold, and how far the watch has come
+  release hold         hold the factory's merges until a person clears it. Reads the reason from standard input
+  release clear-hold   clear the hold. Reads the reason from standard input. What is still red is held again at once
+  release abandon <id> give up on a release that is stuck, a red one that no revert will undo for example, and let go
+                       of what it held. Reads the reason from standard input. Its revert PR, if any, stays open
 
 <sha> is the full 40-character sha. Needs FACTORY_HOME and FACTORY_PROJECT, as `factory` sets them. The design is
-reference/design/rm016-release.md. Nothing in the engine calls this yet: start() and step() (the post-merge watch) and
-open_revert() (the revert PR of a red release) are functions only, tested by factory/test_release_step.py and
-factory/test_release_revert.py.
+reference/design/rm016-release.md. Nothing in the engine calls this yet: start() and step() (the post-merge watch, and
+what a red release does) are functions only, tested by the factory/test_release_*.py files.
 
 Files in releases/ (each JSON file is replaced whole, so a crash leaves the last good one):
   <id>/release.json    one release: its commit, PR, job and state. <id> is <UTC time>-<sha[:12]>, and ids sort in the
                        order the commits were opened
-  releases.jsonl       one row per state change, and one for the start of the watch; never rewritten
+  releases.jsonl       one row per state change, and one for each start, hold and clear-hold; never rewritten
   cursor.json          the newest commit on the base that has a release
-  hold.json            why everything waits; with operator_only, step() refuses until a person clears it
+  hold.json            while it is there the factory merges nothing. One that names a release goes when its revert is
+                       merged; with operator_only, step() refuses until a person clears it
   release.lock         held by each command, so one release moves at a time
   factory-revert-*/    the temporary worktree of a revert; one that could not be deleted goes with the next revert
 """
@@ -341,29 +345,62 @@ def log(p, row):
             raise
 
 
-def put(p, r, was, policy):
+def put(p, r, was, policy, **more):
     """Write a release in its new state, with the row that says so: both, or what `was` there, None for a new release.
-    The release goes first, as job.json does, so a process killed between the two loses the row."""
+    The release goes first, as job.json does, so a process killed between the two loses the row. `more` is for the row
+    alone."""
     path = p.folder / r["id"] / "release.json"
     r = save(p, r)
     row = {k: r[k] for k in ("kind", "job", "pr", "env", "merge_sha", "artifact", "reason")}
     try:
         log(p, {**row, "at": r["updated"], "release": r["id"], "from": was and was["state"], "to": r["state"],
-                "policy_id": policy})
+                "policy_id": policy, **more})
     except BaseException:
         write(path, was) if was else patiently(path.unlink)
         raise
     return r
 
 
-def advance(p, r, to, **fields):
-    """The only way a release changes state. Returns the release as written."""
+def advance(p, r, to, by=None, **fields):
+    """The only way a release changes state; `by` is the person who asked for it. Returns the release as written."""
     old = r["state"]
     if to not in TRANSITIONS.get(old, ()):
         raise Refused(f"{r['id']} is {old}, which cannot become {to}")
-    r = put(p, {**r, **fields, "state": to}, r, policy_id(p))
+    r = put(p, {**r, **fields, "state": to}, r, policy_id(p), **({"operator": by} if by else {}))
     print(f"{r['id']}: {old} -> {to}" + (f" ({r['reason']})" if r["reason"] else ""))
     return r
+
+
+def who(p):
+    """The GitHub user who runs this, as factory/bin/job's operator() has it. Refused when gh does not say."""
+    login = gh(p, "api", "user", "--jq", ".login").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]+(\[bot\])?", login):
+        raise Refused(f"gh does not say who asks for this: {login[:100]!r} is not a GitHub login")
+    return login
+
+
+def undone(r):
+    """Whether the commit of a release that failed still has to come off the base."""
+    return r["state"] == "ci-red"
+
+
+def rehold(p, found, cleared=False):
+    """Make hold.json say what the releases do: held for the oldest one that failed and is not reverted yet, or not at
+    all. A hold only a person may clear stays, and so does one that names none of the releases there are, unless a
+    person has just cleared it."""
+    path = p.folder / "hold.json"
+    hold = None if cleared else read(path)
+    if hold is not None and (operator_only(hold) or hold.get("release") not in [r["id"] for r in found]):
+        return
+    r = next((r for r in found if undone(r)), None)
+    if r:
+        want = {"release": r["id"], "why": r["state"], "reason": r["reason"], "revert_pr": r["revert_pr"]}
+        if hold is None or any(hold.get(k) != v for k, v in want.items()):
+            write(path, {**want, "at": now()})
+            print(f"{r['id']}: no merges until it is reverted ({r['reason']})")
+    elif cleared or hold is not None:
+        patiently(path.unlink)
+        print("nothing holds the merges any longer")
 
 
 def operator_only(hold):
@@ -421,9 +458,7 @@ def start(p):
         if read(p.folder / "cursor.json") is not None:
             raise Refused("the watch is already started")
         sha = git(p, "rev-parse", "--verify", f"{tip(p)}^{{commit}}")
-        login = gh(p, "api", "user", "--jq", ".login").strip()
-        if not re.fullmatch(r"[A-Za-z0-9_-]+(\[bot\])?", login):
-            raise Refused(f"gh does not say who starts the watch: {login[:100]!r} is not a GitHub login")
+        login = who(p)
         log(p, {"kind": "start", "merge_sha": sha, "policy_id": policy_id(p), "operator": login})
         write(p.folder / "cursor.json", {"sha": sha, "at": now()})
 
@@ -480,7 +515,7 @@ def reconcile(p):
 
 
 def watch_ci(p, r, required, minutes, commit_checks, at):
-    """Move a release out of watching-ci when its checks, or its time, decide it."""
+    """Move a release out of watching-ci when its checks, or its time, decide it. The release as it is then."""
     if r["pr"] is None:  # a direct push, or GitHub could not say when it was opened
         pr, job = origin_of(p, r["merge_sha"])
         if pr:
@@ -493,18 +528,19 @@ def watch_ci(p, r, required, minutes, commit_checks, at):
     if verdict == "unread":  # not an answer, so not a red one either, however late it is
         print(f"{r['id']}: the checks of {r['merge_sha'][:12]} can't be read; still watching")
     elif verdict == "green":
-        advance(p, r, "watched")
+        return advance(p, r, "watched")
     elif verdict == "red":
-        advance(p, r, "ci-red", reason=f"ci: {which}")
+        return advance(p, r, "ci-red", reason=f"ci: {which}")
     elif at - moment(r["opened"]) >= timedelta(minutes=minutes):
-        advance(p, r, "ci-red", reason=f"ci-timeout: {which}")
+        return advance(p, r, "ci-red", reason=f"ci-timeout: {which}")
+    return r
 
 
 def step(p, watch, commit_checks, at=None):
     """One pass of the watch, for `run` to make before any job: stop on an operator's hold, open a release for each new
-    commit on the base, and move each open one at most once, oldest first. `watch` is the project's watch block or
-    None, commit_checks(sha) is factory/bin/job's: (name, status, outcome) for each check, or None when GitHub can't
-    say. Refused means no job may run. What a red release does next (its hold and revert PR) is not built yet."""
+    commit on the base, move each open one at most once, oldest first, and hold the merges for one that is red until
+    its revert is merged. `watch` is the project's watch block or None, commit_checks(sha) is factory/bin/job's: (name,
+    status, outcome) for each check, or None when GitHub can't say. Refused means no job may run."""
     # ponytail: nothing ends superseded yet. Design 4.6 ends an older watch when a newer commit goes green and deploys,
     # and nothing deploys; without a deploy every commit is judged on its own. Open question 10 asks about it
     with locked(p):
@@ -514,13 +550,16 @@ def step(p, watch, commit_checks, at=None):
         required, minutes = watch_rule(watch) if watch is not None else (None, None)
         if required:
             reconcile(p)
-        for r in releases(p):
+        found = releases(p)
+        for n, r in enumerate(found):
             if r["state"] != "watching-ci":
                 continue
             if required:
-                watch_ci(p, r, required, minutes, commit_checks, at or datetime.now(timezone.utc))
+                found[n] = watch_ci(p, r, required, minutes, commit_checks, at or datetime.now(timezone.utc))
             else:
                 print(f"{r['id']}: watching-ci, and the project has no watch block to judge it by")
+        rehold(p, found)  # before GitHub is asked for anything: the merges are held whatever it answers
+        rehold(p, [see_reverted(p, r) if undone(r) else r for r in found])
 
 
 # ---- Revert pull requests ---------------------------------------------------
@@ -673,6 +712,30 @@ def open_revert(p, r):
     return save(p, {**r, "revert_pr": int(made[1])})
 
 
+def revert_merged(p, r):
+    """Whether a person merged a release's revert, and this clone has it on the base."""
+    pull, = listed([api(p, f"pulls/{r['revert_pr']}")], f"#{r['revert_pr']}", base=dict)
+    if not pull.get("merged_at") and pull.get("state") == "closed":
+        print(f"{r['id']}: revert PR #{r['revert_pr']} was closed and not merged. It stays held: revert "
+              f"{r['merge_sha'][:12]} by hand, then abandon the release")
+    sha = pull.get("merge_commit_sha")
+    return bool(pull["number"] == r["revert_pr"] and pull.get("merged_at") and pull["base"].get("ref") == p.base
+                and isinstance(sha, str) and on_base(p, sha))
+
+
+def see_reverted(p, r):
+    """Ask a person for the revert of a release that failed, once, and see whether it is merged. The release as it is
+    then. What git or GitHub can't say is asked again at the next step; the release holds the merges until then."""
+    try:
+        if not r["revert_pr"]:
+            return open_revert(p, r)
+        if revert_merged(p, r):
+            return advance(p, r, "reverted")
+    except Refused as e:
+        print(f"{r['id']}: its revert has to wait: {e}")
+    return r
+
+
 # ---- Commands ---------------------------------------------------------------
 
 
@@ -682,12 +745,57 @@ def cmd_open(p, sha):
     print(f"{r['id']}: {r['state']}")
 
 
+def cmd_hold(p, reason):
+    """Hold the factory's merges until clear-hold. The hold is there before anything can fail."""
+    with locked(p):
+        path = p.folder / "hold.json"
+        if (hold := read(path)) is not None:
+            raise Refused(f"already held ({hold.get('why')}): {hold.get('reason')}")
+        write(path, {"release": None, "why": "operator", "reason": reason, "at": now(), "revert_pr": None})
+        try:
+            login = who(p)
+        except Refused as e:
+            login = None
+            print(f"release: held, but not recorded by whom: {e}", file=sys.stderr)
+        log(p, {"kind": "hold", "reason": reason, "policy_id": policy_id(p), "operator": login})
+    print("held: the factory merges nothing until `release clear-hold`")
+
+
+def cmd_clear_hold(p, reason):
+    with locked(p):
+        path, found = p.folder / "hold.json", releases(p)
+        try:
+            hold = read(path)
+        except Refused as e:  # no step can read it either, so it holds everything, and only a person can end that
+            hold = {"why": "unreadable", "reason": str(e), "operator_only": True}
+        if hold is None:
+            raise Refused("nothing is held")
+        r = next((r for r in found if r["id"] == hold.get("release")), None)
+        if r and undone(r) and not operator_only(hold):
+            raise Refused(f"{r['id']} is {r['state']} and holds the merges until its revert is merged; to go on "
+                          f"without that: release abandon {r['id']}")
+        log(p, {"kind": "clear-hold", "reason": reason, "policy_id": policy_id(p), "operator": who(p)})
+        rehold(p, found, cleared=True)
+
+
+def cmd_abandon(p, name, reason):
+    with locked(p):
+        r = next((r for r in releases(p) if r["id"] == name), None)
+        if r is None:
+            raise Refused(f"there is no release {name}")
+        if "abandoned" not in TRANSITIONS.get(r["state"], ()):
+            raise Refused(f"{name} is {r['state']}: only a red release or a deploy is abandoned")
+        advance(p, r, "abandoned", by=who(p), reason=f"{r['reason'] or r['state']}; abandoned: {reason}")
+        rehold(p, releases(p))
+
+
 def cmd_status(p):
     with locked(p):
         found = [r for r in releases(p) if r["state"] not in TERMINAL]
         hold, cursor = read(p.folder / "hold.json"), read(p.folder / "cursor.json")
-    if hold:
-        print(f"held ({hold.get('why')}): {hold.get('reason')}")
+    if hold is not None:
+        print(f"held ({hold.get('why')}): {hold.get('reason')}"
+              + (f"; revert PR #{hold['revert_pr']}" if hold.get("revert_pr") else ""))
     print(f"watched up to {cursor.get('sha')}" if cursor else "the post-merge watch was never started")
     for r in found:
         print("  ".join([r["id"], r["state"], f"#{r['pr']}" if r["pr"] else "no PR", r["job"] or "no job"]))
@@ -704,6 +812,11 @@ def main(argv):
             cmd_open(project(), argv[1])
         elif argv == ["status"]:
             cmd_status(project())
+        elif argv in (["hold"], ["clear-hold"]) or argv[0] == "abandon" and len(argv) == 2:
+            p, reason = project(), sys.stdin.read().strip()
+            if not reason:
+                raise Refused("no reason on standard input")
+            {"hold": cmd_hold, "clear-hold": cmd_clear_hold, "abandon": cmd_abandon}[argv[0]](p, *argv[1:], reason)
         else:
             raise Refused(f"bad arguments: {' '.join(argv)}\n\n{__doc__.strip()}")
     except Refused as e:

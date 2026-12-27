@@ -207,7 +207,7 @@ def test_a_watch_ends_watched_or_red():
         checks = Checks(GREEN)
         release.step(p, WATCH, checks)
         assert checks.asked == [] and states(p) == {good: "watched", bad: "ci-red"}, "a red commit stays red"
-        assert not [c for c in f.calls() if c[0] == "pr"], "opening the revert is slice 7"
+        assert len([c for c in f.calls() if c[:2] == ["pr", "create"]]) == 1, "one revert, of the red one"
 
 
 def test_commits_that_land_together_are_judged_on_their_own():

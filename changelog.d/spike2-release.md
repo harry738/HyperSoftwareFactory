@@ -1,0 +1,3 @@
+### Added
+
+- `RM-062`: what a red release does, slice 7 of the release design: `factory/bin/release` writes `hold.json` before it asks GitHub for anything, opens one revert pull request, and lets go only when a person has merged that revert and the merge is on the base branch. With more than one red release the hold goes on to the next. `release hold`, `release clear-hold` and `release abandon <id>` are the person's side of it: each reads its reason from standard input and leaves a row in `releases.jsonl`, and clearing or abandoning needs GitHub to say who asks. Nothing in the engine reads the hold yet.

@@ -1,6 +1,6 @@
 """Release records (RM-062, slice 2): `release open` writes one record per commit on the base, however often it is asked,
 only the moves in the design's table are allowed, and a write that dies half way leaves the last good record. A real git
-origin and a stand-in for `gh`. test_release_revert.py and test_release_step.py use the fixture here.
+origin and a stand-in for `gh`. The other test_release_*.py files use the fixture here.
 
 Run from anywhere: python factory/test_release.py
 """
@@ -51,7 +51,8 @@ elif a[:2] == ["pr", "list"]:
 elif a[:2] == ["pr", "create"]:
     if "create" in s["down"]:
         sys.exit("gh: HTTP 502")
-    print("https://example.test/your-org/project-alpha/pull/99")
+    made = [x for x in (here / "gh.log").read_text().splitlines() if json.loads(x)[:2] == a[:2]]
+    print(f"https://example.test/your-org/project-alpha/pull/{99 + (len(made) - 1 if s['count'] else 0)}")
 else:
     sys.exit("fake gh: unhandled " + " ".join(a))
 '''
@@ -130,8 +131,10 @@ def factory():
             return git("rev-parse", "HEAD")
 
         def github(**state):
-            """What the stand-in `gh` knows: pulls, open (what `pr list` prints), down (what fails) and hang."""
-            (tmp / "gh.json").write_text(json.dumps({"pulls": [], "open": [], "down": [], "hang": False, **state}))
+            """What the stand-in `gh` knows: pulls, open (what `pr list` prints), down (what fails), hang, and count:
+            whether each pull request it makes gets the next number from 99 on, not 99."""
+            (tmp / "gh.json").write_text(json.dumps({"pulls": [], "open": [], "down": [], "hang": False, "count": False,
+                                                     **state}))
 
         def calls():
             log = tmp / "gh.log"
@@ -152,10 +155,10 @@ def process(*args):
     return subprocess.run([sys.executable, str(BIN / "release"), *args], capture_output=True, text=True, timeout=120)
 
 
-def cli(*args):
+def cli(*args, stdin=""):
     """The same command in this process: starting one per call is slow on Windows."""
     out, err, code = io.StringIO(), io.StringIO(), 0
-    with redirect_stdout(out), redirect_stderr(err):
+    with redirect_stdout(out), redirect_stderr(err), swapped(sys, stdin=io.StringIO(stdin)):
         try:
             load().main(list(args))
         except SystemExit as e:
