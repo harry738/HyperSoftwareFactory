@@ -1,0 +1,175 @@
+"""May this merge go without a person, and why not (RM-021; reference/design/rm021-autonomy.md). It decides and does
+nothing else: it writes no file and asks GitHub nothing, and no merge path asks it yet. Anything missing, unreadable or
+odd is a no.
+
+  unattended_evidence(facts, early=False) -> list   section 5.3: what is missing of the evidence E1 to E12, one line
+                                            each. An empty list is the only pass
+
+facts is a dict the caller fills. What each key holds, and what gives it in factory/bin/job:
+  job, round       the job's id and round
+  decision         first_line() of decision.md: the approver's own, no judge or council stands in for it
+  decided          whether decision.md is newer than the round's reviews: decided_this_round(), asked before the merge
+                   gate runs, whose record in the round folder is newer than any decision
+  reviewers        reviewers(job): every reviewer the round went to
+  reviews          reviewer -> [job["reviews"][r], job["review_commits"][r]]: verdict, and the commit it is stamped with
+  reviewed_head    reviewed_commit(job)
+  merge_commit     the branch head, the one commit --match-head-commit lets GitHub merge
+  gate, merge_gate round_record.read_gate() of the round's checks.md and merge-checks.md
+  bundle           evidence-bundle.json, parsed
+  risk_floor       risk_floor(changed_files(job))
+  intake_risk      job["intake"]["risk"]
+  always_stop      always_stop(job), asked again after the CI wait
+  checks           commit_checks(merge_commit), asked after the CI wait
+  held             job.get("held", False)
+  red_base         the names base_red() gives
+  stopped          stopped_checks()
+  runner           the central config's
+  required_checks  the project's merge.required_checks; None or [] when it lists none
+  holdouts         proc.holdouts_on()
+  bundle_problem   evidence.verify()'s answer
+  key_in_home      whether evidence.SIGNING_KEY is in the factory home, which the launcher reads
+early is for the question asked at approve, before the merge gate and CI have run: the facts they bring (LATE) may then
+be left out. A reason can quote a file or a check by name, so it goes to a PR through job's publishable().
+"""
+
+import re
+
+import evidence  # factory/bin/evidence.py
+import proc  # factory/bin/proc.py
+
+LATE = ("merge_commit", "merge_gate", "checks")  # known only once the merge gate and CI have run
+CHECKS_PAGE = 100  # what job's commit_checks reads: a list this long may leave a failure out
+
+
+# ---- The evidence, item by item ----------------------------------------------
+# Each answers True or the reason it does not hold. Nothing but True passes.
+
+
+def _sha(commit):
+    return isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit) is not None
+
+
+def _passed(gate, commit, what):
+    if not _sha(commit) or (gate.get("GATE"), gate.get("COMMIT")) != ("PASS", commit):
+        return f"the {what} says {gate.get('GATE')} for commit {gate.get('COMMIT')}, not PASS for {commit}"
+    if "LOCAL_FAIL_OVERRIDDEN_BY_CI" in gate:  # newer than the design: a gate CI overruled is for a person to look at
+        return f"the {what} failed here, and passes only because CI did"
+    return True
+
+
+def _decision(f):
+    if f["decision"] != "APPROVE":
+        return f"decision.md starts with {f['decision']!r}, not APPROVE"
+    return f["decided"] is True or "decision.md is not from after this round's reviews"
+
+
+def _reviews(f):
+    head, names, reviews = f["reviewed_head"], f["reviewers"], f["reviews"]
+    bad = [f"{r} says {verdict} for commit {commit}" for r, (verdict, commit) in reviews.items()
+           if (verdict, commit) != ("PASS", head)] + [f"{r} gave no review" for r in names if r not in reviews]
+    if not _sha(head) or not names or bad:
+        return f"not every reviewer passed the reviewed head {head}: {'; '.join(bad) or 'none on record'}"
+    return True
+
+
+def _bundle(f):
+    if f["bundle_problem"] is not None:
+        return f"the evidence bundle does not verify: {f['bundle_problem']}"
+    if f["key_in_home"] is not False:
+        return f"{evidence.SIGNING_KEY} is in the factory home, where the launcher can read it"
+    want = (f["job"], f["round"], f["reviewed_head"])
+    found = [(e["job"], e["round"], e["commit"]) for e in f["bundle"]["entries"] if e["kind"] == "commit"]
+    if f["bundle"]["version"] != evidence.VERSION or found != [want] or not _sha(want[2]):
+        return f"the evidence bundle is version {f['bundle']['version']} for {found}, not {evidence.VERSION} for {want}"
+    return True
+
+
+def _risk(f):
+    return (f["risk_floor"], f["intake_risk"]) == ("low", "low") or (
+        f"the risk is not low: {f['risk_floor']} by the files it changes, {f['intake_risk']} by intake")
+
+
+def _always_stop(f):
+    stops = f["always_stop"]
+    return stops == [] or f"an always-stop rule applies: {'; '.join(stops) if isinstance(stops, list) else stops}"
+
+
+def _ci(f):
+    names = [] if f["required_checks"] is None else f["required_checks"]
+    if not (isinstance(names, list) and all(isinstance(n, str) and n for n in names)):
+        return "merge.required_checks is not a list of check names"
+    checks = f["checks"]
+    if not isinstance(checks, list) or len(checks) >= CHECKS_PAGE:
+        return "the checks on the merge commit cannot be read in full"
+    ran = [(name, (status, outcome)) for name, status, outcome in checks]
+    bad = [n for n, how in ran if how != ("completed", "success") and (not names or n in names)]
+    bad += [f"{n} (no run)" for n in names if n not in [name for name, _ in ran]]
+    if not ran or bad:
+        return f"not finished and successful on the merge commit: {', '.join(map(str, bad)) or 'no check ran at all'}"
+    return True
+
+
+def _line(f):
+    if f["held"] is not False:
+        return "the job waited for a person before the base was merged into it"
+    if f["red_base"] != []:
+        return f"the base is red, or its checks cannot be read: {f['red_base']}"
+    return f["stopped"] == {} or f"checks stopped the line: {f['stopped']}"
+
+
+def _holdouts(f):
+    if f["holdouts"] is not True:
+        return "not available: the project's holdouts are off (RM-070)"
+    said = f["merge_gate"].get("HOLDOUTS")  # E4 holds that record to the merge commit
+    return said == "PASS" or f"the merge gate's holdouts say {said}, not PASS"
+
+
+def _separation(f):
+    """RM-089 separates by the family of the model, not by the lab that serves it, and so does this."""
+    entries = f["bundle"]["entries"]
+    records = [e for e in entries if e["kind"] == "separation"]
+    if len(records) != 1:
+        return f"not available: the evidence bundle has {len(records)} separation records, not one (RM-089)"
+    builder, reviews = records[0]["builder"]["family"], [e for e in entries if e["kind"] == "review"]
+    ran = [("builder", builder if builder != "unverified" else None)] + [(e["reviewer"], e["family"]) for e in reviews]
+    ran += [(r, None) for r in f["reviewers"] if r not in [e["reviewer"] for e in reviews]]
+    ran += [("holdout author", family) for family in records[0]["holdout"]["families"] or [None]]
+    unknown = [who for who, family in ran if not (isinstance(family, str) and family)]
+    if unknown:
+        return f"no known model family for: {', '.join(map(str, unknown))}"
+    result, reason = proc.separation_result("required", builder, ran[1:])
+    if result != "pass" or records[0]["result"] != "pass":
+        return f"the verifiers are not separate from the builder: {reason}; on record: {records[0].get('reason')}"
+    return True
+
+
+EVIDENCE = {
+    "E1": _decision,
+    "E2": _reviews,
+    "E3": lambda f: _passed(f["gate"], f["reviewed_head"], "gate"),
+    "E4": lambda f: _passed(f["merge_gate"], f["merge_commit"], "merge gate"),
+    "E5": _bundle,
+    "E6": lambda f: f["runner"] == "docker" or f"the runner is {f['runner']!r}, not docker",
+    "E7": _risk,
+    "E8": _always_stop,
+    "E9": _ci,
+    "E10": _line,
+    "E11": _holdouts,
+    "E12": _separation,
+}
+
+
+def unattended_evidence(facts, early=False):
+    missing = []
+    for item, judge in EVIDENCE.items():
+        try:
+            why = judge(facts)
+        except KeyError as e:
+            if early and e.args[0] in LATE:
+                continue
+            why = f"not available: no {e.args[0]}"
+        except Exception as e:  # noqa: BLE001 - fail closed: a fact of the wrong shape is evidence of nothing
+            why = f"cannot be judged ({type(e).__name__}: {e})"
+        if why is not True:
+            missing.append(f"{item}: {why}")
+    return missing
