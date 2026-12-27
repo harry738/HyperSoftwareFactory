@@ -1727,6 +1727,28 @@ def _read_no_links(root, name, limit):
             os.close(fd)
 
 
+def approver_answer(job_folder):
+    """docker mode: the bytes of the answer in the approver's output folder, or None when there is none or it is an
+    APPROVE. One that cannot be read (too large, a link, a folder) is an ESCALATE that says so."""
+    out = Path(job_folder).parents[1] / "runs" / Path(job_folder).name / "approver" / "out"
+    names = ("decision.md", "job/decision.md")  # the two places `run` copies it from
+    for name in names:
+        data = read_output(out, name)
+        if data is not None:  # the first line as `job` and `run` read it, where a bare CR ends a line too
+            line = data.decode("utf-8", "replace").replace("\r", "\n").split("\n", 1)[0].strip()
+            return None if line == "APPROVE" else data
+    if any(os.path.lexists(out / name) for name in names):
+        return b"ESCALATE\n\n## Why\nThe approver's decision.md could not be read: it is too large, or not a plain file.\n"
+    return None
+
+
+def rescue_decision(job_folder):
+    """Copy what the approver wrote before its run was killed, as `run` would have. An APPROVE is asked for again."""
+    data = approver_answer(job_folder)
+    if data is not None:
+        (Path(job_folder) / "decision.md").write_bytes(data)
+
+
 def bash():  # Windows: outside Git Bash, "bash" on PATH is WSL, which can't read E:/ paths
     git = shutil.which("git") if WINDOWS else None
     for root in (Path(git).resolve().parents[1:3] if git else ()):

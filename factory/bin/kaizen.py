@@ -243,7 +243,7 @@ def _decision_why(jobs, jid):
     if not path.is_file():
         return None
     try:
-        text_body = path.read_text(encoding="utf-8")
+        text_body = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
     lines = text_body.splitlines()

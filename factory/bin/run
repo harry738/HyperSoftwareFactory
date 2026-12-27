@@ -232,7 +232,15 @@ def load(job_id):
 
 
 def first_line(path):
-    return path.read_text().split("\n", 1)[0].strip() if path.exists() else None
+    return path.read_text(errors="replace").split("\n", 1)[0].strip() if path.exists() else None
+
+
+def escalated(j):
+    """In approve: decision.md is for a person, so no approver is asked again. Anything but an exact APPROVE is, and so
+    is the APPROVE of a held job. It is this round's: `job` moves an earlier decision away on the way into approve, and
+    `job retry` the one it answers."""
+    line = first_line(JOBS / j["id"] / "decision.md")
+    return line is not None and (line != "APPROVE" or bool(j.get("held")))
 
 
 def unready(j):
@@ -765,6 +773,8 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools, policy=No
                 raise Halt(f"{j['id']}'s {agent} stage hit the subscription's usage limit ({said}). The job stays in "
                            "its stage and resumes from its session after the reset"
                            + (f" at {row['retry_not_before']}." if row["retry_not_before"] else "."))
+            if agent == "approver" and how != "lost" and escalated(j):  # its answer stands, however its run ended
+                return True
             resume = result.get("session_id") or resume
             if row["class"] != "transient":
                 break
@@ -1306,6 +1316,9 @@ def step(j):
         return review(j)
     if stage == "approve":
         if j.get("always_stop"):  # a rule sends it to a person: no approver is asked
+            return advance(j, "needs-human")
+        proc.rescue_decision(d)
+        if escalated(j):  # the hand-off was cut off: finish it, ask no second approver
             return advance(j, "needs-human")
         if not run_agent(j, "approver", f"PR: #{j['pr']}. Final round: {j['round']}."):
             return False
