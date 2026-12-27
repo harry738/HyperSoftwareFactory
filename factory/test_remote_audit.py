@@ -209,8 +209,8 @@ def test_only_known_fields_and_never_a_code():
 
 def test_text_from_outside_is_one_clean_line():
     path, state = log(0)
-    row = remote.audit_append(path, KEY, state, {**ROW, "reason": "a\u202eb\ud800\x1b[31m " + "🙂" * 900 + "\nnext"}, NOW)
-    assert row["reason"].startswith("ab[31m") and len(row["reason"]) == 200, row["reason"]
+    row = remote.audit_append(path, KEY, state, {**ROW, "reason": "a\u202eb\ud800\x1b[31m " + "🙂" * 2100 + "\nnext"}, NOW)
+    assert row["reason"].startswith("ab[31m") and len(row["reason"]) == 2000, row["reason"]
     remote.audit_append(path, KEY, state, ROW, NOW)
     assert len(lines(path)) == 3 and remote.audit_verify(path, KEY, state["audit_head"]) is None
 

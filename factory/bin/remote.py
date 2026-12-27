@@ -655,8 +655,9 @@ AUDIT_KEY = 32  # bytes in remote/audit.key
 NO_AUDIT_KEY = f"remote/audit.key is not {AUDIT_KEY} bytes, so no row can be signed or checked"
 ROW = {"inbox_seq": None, "from": None, "chat": None, "command": None, "project": None, "job": None, "text_sha256": None,
        "class": None, "step": None, "approval": None, "totp": "n/a", "decision": None, "reason": None, "exit": None}
+LONG = {"job": JOB_LIMIT, "reason": 2000}  # characters of these; 200 of any other text. /pause all names every project
 TOTP_SAID = ("ok", "bad", "replay", "n/a")
-DECISIONS = ("ran", "refused", "previewed", "expired", "malformed", "locked", "gap", "flooded", "host")
+DECISIONS = ("ran", "refused", "previewed", "confirmed", "expired", "malformed", "locked", "gap", "flooded", "host")
 REFUSALS_AN_HOUR = 30  # rows for one reason; the rest of that hour is one summary row
 
 
@@ -720,7 +721,7 @@ def audit_append(path, key, state, row, now=None):
     if head is not None and not _is_last(path, head):
         raise Refused("audit", "audit.jsonl does not end in the row state.json anchors")
     row = {"n": 0 if head is None else head["count"] + 1, "at": (now or datetime.now(timezone.utc)).strftime(TIME),
-           **{k: clean(v, JOB_LIMIT if k == "job" else 200) if isinstance(v, str) else v for k, v in row.items()},
+           **{k: clean(v, LONG.get(k, 200)) if isinstance(v, str) else v for k, v in row.items()},
            "hsf": proc.hsf(),
            "prev": evidence.START if head is None else head["hash"]}
     row["mac"] = _mac(key, row)
@@ -1279,6 +1280,43 @@ def job_text(home, project, name, job):
                       f"issue #{clean(job.get('issue'), 20)}", *moves[-MOVES_SHOWN:]])
 
 
+# ---- Commands that act -----------------------------------------------------
+
+RESTING = ("merged", "rejected", "needs-info", "needs-human")  # `job stop` refuses a job in one of these
+REMOTE_STOP_WHY = "Stopped by the operator from Telegram."
+PAUSED = "Paused by the operator from Telegram.\n"  # what the stop file says
+PAUSE_SAID = "`factory loop` ends after its current run, and running checks are cancelled."
+CHANGED = "changed", "it is not what that approval was for any more, so nothing was done. Send the command again"
+
+
+def is_paused(home, project):
+    return (home / "work" / project / "stop").exists()
+
+
+def switch(home, project, action, approval, approve):
+    """"pause" or "resume" a project: make or remove its stop file, as the dashboard's run_loop does. `approval` is of
+    whether the file is there. `approve` is proc.approved(), which checks that against what is now and logs the check
+    in the project's events.jsonl. Resuming does not start a loop."""
+    stop, shown = home / "work" / project / "stop", {"paused": is_paused(home, project)}
+    if shown["paused"] == (action == "pause"):
+        raise Refused("no change", f"{project} is {'already' if shown['paused'] else 'not'} paused")
+    if not approve(stop.parent / "jobs", action, project, shown, approval):
+        raise Refused(*CHANGED)
+    if action == "pause":
+        stop.write_text(PAUSED, encoding="utf-8", newline="\n")
+    else:
+        stop.unlink()
+
+
+def _lists(*named):
+    return "; ".join(f"{name}: {', '.join(items)}" for name, items in named if items)
+
+
+def _asked(entry):
+    """A pending request as the operator typed it."""
+    return " ".join(filter(None, (f"/{entry['command']}", entry["project"], entry["job"])))
+
+
 # ---- The service -----------------------------------------------------------
 
 TICK, SCAN_EVERY = 2, 30  # seconds
@@ -1286,11 +1324,6 @@ AHEAD = timedelta(minutes=1)  # how far ahead of this clock Hermes's may be
 INBOX_PER_TICK, INBOX_FULL = 20, 500  # envelopes a tick, and files in the inbox that are too many
 GAP_WAIT = 60  # seconds a missing envelope is waited for
 SILENT = ("malformed", "identity")  # refusals without a reply, so whoever tries learns nothing
-
-
-def _asked(entry):
-    """A pending request as the operator typed it."""
-    return " ".join(filter(None, (f"/{entry['command']}", entry["project"], entry["job"])))
 
 
 class Actions(NamedTuple):
@@ -1343,7 +1376,6 @@ class Service:
         mode = self.configure()
         self.tidy()
         if mode == "ok":
-            self.expire()
             if not self.state["flooded"]:
                 self.inbox()
             self.watch()
@@ -1490,15 +1522,108 @@ class Service:
     def run(self, command, row):
         """Do what a command says: (the fields its audit row gets beside `row`, the reply). What it puts in `row` is
         there in a refusal's row too."""
+        self.expire()
         if command.cls == "read":
             row["step"] = "read"
             return {"decision": "ran"}, self.read(command, row)
+        if command.name == "ok":
+            row["step"] = "confirm"
+            return self.confirm(command, row)
         if command.name == "cancel":
             row["step"] = "cancel"
             entry = self.waiting_for(command.approval, row)
             del self.state["pending"][command.approval]
             return {"decision": "ran"}, f"cancelled: {_asked(entry)}"
-        raise Refused("not built", f"/{command.name} does nothing yet")
+        row["step"] = "preview"
+        return self.preview(command, row)
+
+    def preview(self, command, row):
+        """Say what a command will do, and keep it as a request that waits for its /ok."""
+        project, job, minutes = command.project, None, self.config["confirm_minutes"]
+        if command.cls == "loosen":
+            raise Refused("not built", f"/{command.name} does nothing yet")
+        if command.job:
+            row["job"] = job = find_job(self.jobs(project), command.job)[0]
+        what, will = self.look(command.name, project, job)
+        row["approval"] = approval = proc.approval(*what)
+        entry = {"command": command.name, "project": project, "job": job, "shown": what[2], "class": command.cls,
+                 "expires": (self.clock() + timedelta(minutes=minutes)).strftime(TIME), "inbox_seq": row["inbox_seq"]}
+        there = self.state["pending"].get(approval)
+        if there and _asked(there) != _asked(entry):  # an approval is of the job, not of its project
+            raise Refused("same approval", f"/ok or /cancel {approval} first: {_asked(there)} waits with the same approval")
+        self.state["pending"][approval] = entry
+        return {"decision": "previewed"}, f"{_asked(entry)}: {will}\nTo confirm, send this (it is good for {minutes} min):\n/ok {approval}"
+
+    def look(self, name, project, job):
+        """What a command is about now: (the action, target and `shown` that its approval is of, the same as the
+        dashboard's, and what will happen). Refused when there is nothing to do."""
+        if name == "stop":
+            now = find_job(self.jobs(project), job)[1]
+            shown = {"stage": now.get("stage"), "round": now.get("round"), "pr": now.get("pr")}
+            if shown["stage"] in RESTING:
+                raise Refused("no change", f"it is already {shown['stage']}")
+            return ("stop", job, shown), f"{_about(shown['stage'], now)}. It goes to needs-human."
+        if project != EVERY:
+            shown = {"paused": is_paused(self.home, project)}
+            if shown["paused"] == (name == "pause"):
+                raise Refused("no change", f"{project} is {'already' if shown['paused'] else 'not'} paused")
+            return (name, project, shown), PAUSE_SAID
+        paused = {p: is_paused(self.home, p) for p in self.config["projects"] if p not in self.opted}
+        if all(paused.values()):
+            raise Refused("no change", "every project that takes commands is already paused")
+        return ("pause-all", EVERY, paused), _lists(("will pause", [p for p in paused if not paused[p]]),
+                                                    ("already paused", [p for p in paused if paused[p]]),
+                                                    ("not touched, takes no commands", sorted(self.opted))) + f". {PAUSE_SAID}"
+
+    def confirm(self, command, row):
+        """/ok: do what a request asked for, if it is still what was shown. The request is spent and has its row in the
+        log before anything runs, so nothing runs twice or unseen."""
+        approval, entry = command.approval, self.waiting_for(command.approval, row)
+        name, project, job = entry["command"], entry["project"], entry["job"]
+        row.update({"command": name, "class": entry["class"]})
+        parse(_asked(entry), self.config, self.opted)  # the settings may have changed since the preview
+        del self.state["pending"][approval]
+        self.audit(**row, decision="confirmed")
+        if name == "stop":
+            what, _ = self.look(name, project, job)
+            if not self.actions.approve(self.jobs(project), *what, approval):
+                raise Refused(*CHANGED)
+            said = self.engine(row, self.actions.stop, project, job, REMOTE_STOP_WHY)
+            return {"decision": "ran"}, f"{_asked(entry)}: exit 0. {said}"
+        if project == EVERY:
+            said = self.pause_all(approval)
+            return {"decision": "ran", "reason": said}, said
+        switch(self.home, project, name, approval, self.actions.approve)
+        return {"decision": "ran"}, f"{project}: paused"
+
+    def engine(self, row, action, *args):
+        """Run one of the engine's commands: the first line it printed. Its exit code goes in the row."""
+        try:
+            code, output = action(*args)
+            row["exit"], said = int(code), clean(output)
+        except Exception as e:  # its text could hold a path
+            raise Refused("failed", f"{type(e).__name__}. It may have taken effect all the same: look with /job") from None
+        if row["exit"]:
+            raise Refused("failed", f"exit {row['exit']}: {said}")
+        return said
+
+    def pause_all(self, approval):
+        """Pause every project that takes commands and is not paused, each with its own approval in its own events.jsonl:
+        what was done, in words."""
+        what, _ = self.look("pause", EVERY, None)
+        if proc.approval(*what) != approval:
+            raise Refused(*CHANGED)
+        done, failed = [], []
+        for project in [p for p, paused in what[2].items() if not paused]:
+            try:
+                switch(self.home, project, "pause", proc.approval("pause", project, {"paused": False}), self.actions.approve)
+                done.append(project)
+            except Exception as e:  # whatever is wrong with one project, the others are still paused
+                failed.append(f"{project} ({_why(e)})")
+        said = _lists(("paused", done), ("skipped", [p for p, paused in what[2].items() if paused]), ("failed", failed))
+        if not done:
+            raise Refused("failed", said)
+        return said
 
     def read(self, command, row):
         if command.name == "jobs":
