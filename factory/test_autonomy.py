@@ -278,6 +278,10 @@ def test_a_protected_files_name_does_not_write_the_gate_record():
             h.operator[0]["expect_check"] = expect
             rep = h.report()
             assert rep["earned"] == "L0" and criterion(rep, "L1-b")["missed"] == ["001-x"], (name, criterion(rep, "L1-b"))
+    # gate's summary names other files of the branch too, such as the ones a property covers: no protected path changed
+    note = "\n- Property p1: covers a.py\n\n## Protected paths\n- M .github/x\n\n, absent at the head\n- Protected paths:"
+    h.file("001-x", "round-1/checks.md", checks_md().replace("\n- Protected paths:", note))
+    assert autonomy.gate_failures(h.folder / "001-x" / "round-1" / "checks.md") == {"checks.sh"}
     h.file("001-x", "round-1/checks.md", checks_md(f"the log of a test:\n{checks_md()}"))
     assert autonomy.gate_failures(h.folder / "001-x" / "round-1" / "checks.md") == set(), "a whole record in the log"
 

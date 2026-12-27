@@ -550,8 +550,10 @@ def test_a_log_that_does_not_add_up_is_l0():
                    [start, {**drop, "because": None}], [start, {**drop, "from": "L3"}], [start, row("raise", "L0", "L3")],
                    [start, {**drop, "kind": None}], [{**start, "at": None}], [{**start, "at": "soon"}]):
         log = Log()
+        log.revisions += [revision(2, "L3", "L0", hour=1), revision(2, "L0", "L3", hour=2)]  # so a second start has its raise
         state = log.fold(engine)
         assert state["level"] == "L0" and state["problems"], (engine[-1], state)
+        assert "does not follow" in state["problems"][0] or "no `at` time" in state["problems"][0], (engine[-1], state["problems"])
         assert allowance.due(state, [], moment(9), REPO, 20, None) == [], "nothing is added to a log that is wrong"
     log = Log()
     log.operator = [{"kind": "ack", "pr": 1, "root_cause": "x"}]  # no time: it cannot be placed
@@ -714,6 +716,12 @@ def test_a_due_drop_or_hold_counts_at_once_and_a_due_rise_only_when_recorded():
     h = home(Log(start=False))
     h.revisions[-1]["time"] = at(91)  # a raise dated after now would stay newer than any drop
     assert allowance.report(h.write().path, "demo", [], ta.NOW)["due"] == []
+    h.revisions.insert(1, {"rev": 2, **revision(31, "L0", "L3")})  # nor does it hold back the raise that is due
+    assert [r["kind"] for r in allowance.report(h.write().path, "demo", [], ta.NOW)["due"]] == ["start"]
+    h = home(started())
+    h.revisions.pop()  # the log says it started, and no raise is on record
+    rep = allowance.report(h.write().path, "demo", [], ta.NOW)
+    assert (rep["allowance"], rep["daily_cap"], len(rep["problems"])) == ("L0", 0, 1) and "start" in rep["problems"][0], rep
     h = home(Log(start=False))
     h.revisions[-1]["file"] = "projects/other/config.json"  # another project's grant was raised, not this one's
     assert allowance.report(h.write().path, "demo", [], ta.NOW)["due"] == []

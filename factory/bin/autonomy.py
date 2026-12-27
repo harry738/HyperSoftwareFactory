@@ -167,8 +167,8 @@ def gate_failures(path):
     """What failed in a gate record: setup.sh, checks.sh, the test file scripts/test.sh named as the last line of the
     checks.sh log (by gate's own rule, so a name a test prints does not count), holdouts, protected_paths. Empty unless
     the record says GATE: FAIL.
-    Above gate's own section stand the names of the protected files, with any line break git let into them, and below it
-    the log: both are the branch's to choose. gate always writes that section, and once, so where there are two nobody
+    Above gate's own section stand names of the branch's files, with any line break git let into them, and below it the
+    log: both are the branch's to choose. gate always writes that section, and once, so where there are two nobody
     can tell which is gate's, and only the header counts.
     ponytail: a log that ends with a whole gate record names nothing either, nor does a gate failed by the mutation
     score alone, so neither can be a seed."""
@@ -176,8 +176,7 @@ def gate_failures(path):
     if header.get("GATE") != "FAIL":
         return set()
     names = {"holdouts"} if header.get("HOLDOUTS", "").startswith("FAIL") else set()
-    # only "\n" ends a line, as in round_record: read_text would end one at a "\r" in a name too
-    text = path.read_bytes().decode("utf-8", "replace").replace("\r\n", "\n")
+    text = path.read_text(encoding="utf-8", errors="replace")
     sections = list(re.finditer(r"^## (setup\.sh|checks\.sh)\nExit (-?\d+) in [^\n]*:\n\n```$", text, re.M))
     if len(sections) != 1:
         return names
