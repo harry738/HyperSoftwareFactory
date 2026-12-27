@@ -3,6 +3,10 @@
 
 Usage: autopilot check
        autopilot step --nonce <hex> --sync-exit <n> --policy-exit <n>
+       autopilot bar
+       autopilot spot-check
+       autopilot judge <item id> accurate|inaccurate [<approval>]
+       autopilot judge <draft id> acceptable|unacceptable [<approval>]
 
 Off unless the operator turns it on in two files: `allowed: true` in the central config.json's `autopilot` block and a
 `mode` in the project's. Nothing in the engine calls this script yet, and it calls no model, writes no roadmap.json,
@@ -15,17 +19,24 @@ codes of that sync and of the policy check. With the mode off it does nothing at
 autopilot/autopilot.lock (held by another run: it logs `skipped` and ends) and runs the gate, which refuses by name
 unless every check holds. A refusal or an error is a row in autopilot/runs.jsonl and exit 0, so the run goes on.
 
+bar prints the three counts `mode: on` needs and only reads. spot-check draws the 20 roadmap statuses to check against
+GitHub. judge shows one of them, or one of the first ten reviewed drafts, and an approval hash; run again with that
+hash it records the verdict. These are the operator's: nothing in the engine calls them.
+
 State is in <home>/projects/<project>/autopilot/. A ledger there that cannot be read refuses every step until the
 operator fixes it.
 
 Needs FACTORY_HOME and FACTORY_PROJECT, as factory/bin/run sets them.
 """
 
+import hashlib
 import importlib.machinery
 import importlib.util
+import itertools
 import json
 import os
 import re
+import secrets
 import sys
 import time
 from datetime import datetime, timezone
@@ -175,11 +186,13 @@ class Failed(Exception):
 
 # ---- State files (4.4) -----------------------------------------------------
 
+VERDICTS = {"accurate": "status", "inaccurate": "status", "acceptable": "draft", "unacceptable": "draft"}
 LEDGERS = {  # name -> whether a row of it has what this script reads from it
-    "runs.jsonl": lambda r: isinstance(r.get("step"), str),
+    "runs.jsonl": lambda r: isinstance(r.get("step"), str) and isinstance(r.get("run"), (str, type(None))),
     "queued.jsonl": lambda r: True,
     "grades.jsonl": lambda r: True,
-    "judgements.jsonl": lambda r: True,
+    "judgements.jsonl": lambda r: (r.get("verdict") in list(VERDICTS) and r.get("kind") == VERDICTS[r["verdict"]]
+                                   and isinstance(r.get("target"), str) and isinstance(r.get("shown"), str)),
 }
 RUN = None  # the nonce of the run this step belongs to, on each row it logs
 
@@ -328,10 +341,6 @@ def valid_nonce(v):
     return isinstance(v, str) and re.fullmatch(r"[0-9a-f]{8,64}", v) is not None
 
 
-def bar_problem():
-    return "the switch-on bar is not built yet"
-
-
 def gate(sync_exit, nonce, policy_exit):
     """(check, why) of the first check that does not hold, or None. The autopilot does nothing past its log unless
     every one holds."""
@@ -348,8 +357,8 @@ def gate(sync_exit, nonce, policy_exit):
         return "state", str(e)
     if os.path.lexists(STOPPED):
         return "stopped", "autopilot/stopped.json is there; the operator resumes"
-    if mode() == "on" and (why := bar_problem()):
-        return "bar", why
+    if mode() == "on" and (why := bar()["why"]):
+        return "bar", "; ".join(why)
     mine = [r for r in sync_rows() if r and r.get("origin") == "run" and valid_nonce(nonce) and r.get("run") == nonce]
     if not mine:
         return "sync", "no run sync line carries this run's nonce"
@@ -361,6 +370,188 @@ def gate(sync_exit, nonce, policy_exit):
         if not ok:
             return name, why
     return None
+
+
+# ---- The switch-on bar (4.3) ------------------------------------------------
+
+SYNCS = DRAWN = 20
+DRAFTS, ACCEPTABLE = 10, 8
+DRAFT_ID = re.compile(r"D-(\d{4}-\d{2}-\d{2})-(\d{3,6})")
+
+
+def is_time(v):
+    return isinstance(v, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", v) is not None
+
+
+def digest(shown):
+    return hashlib.sha256(json.dumps(shown, sort_keys=True).encode()).hexdigest()
+
+
+def switched_on():
+    """When the effective mode last became `on`, from the policy revisions and then the two files as they are now; the
+    present when it is not on. A mode the rules refuse is off."""
+    mine, t = f"projects/{CONF.name}/config.json", now()
+    try:
+        changes = [(r["time"], r["file"], r["after"]) for r in proc.policy_revisions(HOME)
+                   if r["file"] in ("config.json", mine)]
+        if not all(is_time(when) and isinstance(after, dict) for when, _, after in changes):
+            raise ValueError
+    except (OSError, ValueError, KeyError, TypeError):
+        raise Failed("policy-revisions.jsonl cannot be read, so when the mode became on is unknown") from None
+    changes += [(t, "config.json", CENTRAL), (t, mine, CONFIG)]
+    conf, last, since = {"config.json": {}, mine: {}}, "off", t
+    for when, group in itertools.groupby(changes, key=lambda c: c[0]):  # both files edited at once are one change
+        conf.update({file: after for _, file, after in group})
+        how = "off" if autopilot_problem(conf[mine], conf["config.json"], HOME) else \
+            conf[mine].get("autopilot", {}).get("mode", "off")
+        if how == "on" and last != "on":
+            since = when
+        last = how
+    return since if last == "on" else t
+
+
+def dry_syncs():
+    """The clean `run` syncs in a row, each with a dry-run gate row of its own, that end where the mode became `on`."""
+    since, dry, seen = switched_on(), {}, set()
+    for r in rows("runs.jsonl"):
+        if r["step"] == "gate":  # refused by `config`, it was no dry run: the mode in force was off
+            dry.setdefault(r["run"], []).append(r.get("mode") == "dry-run" and r.get("check") != "config")
+    for r in reversed(sync_rows()):
+        if r and r.get("origin") == "manual":
+            continue
+        if not (r and r.get("origin") == "run" and is_time(r.get("time"))):
+            break
+        if r["time"] >= since:
+            continue
+        if not (valid_nonce(r.get("run")) and roadmap.clean(r) and all(dry.get(r["run"], [False]))):
+            break
+        seen.add(r["run"])
+    return len(seen)
+
+
+def drawn():
+    """{item id: what the operator judges} of the current spot-check, or {} before the first."""
+    path = STATE / "spot-check.json"
+    if not path.exists():
+        return {}
+    try:
+        doc = parse(path.read_text(encoding="utf-8"))
+        out = {i["id"]: {"draw": doc["draw"], **i} for i in doc["items"]}
+        if len(out) != DRAWN or not all(isinstance(i, str) for i in (doc["draw"], *out)):
+            raise ValueError
+        return out
+    except (OSError, ValueError, KeyError, TypeError):
+        raise Failed("autopilot/spot-check.json cannot be read; draw again") from None
+
+
+def reviewed():
+    """{draft id: what the operator judges} of the first DRAFTS drafts, in id order, that passed review."""
+    found = []
+    for path in (STATE / "drafts").glob("*.json"):
+        try:
+            text = path.read_bytes()
+            doc, name = parse(text.decode("utf-8")), DRAFT_ID.fullmatch(path.stem)
+            if not (name and doc["id"] == path.stem and all(isinstance(doc[k], str) for k in ("title", "body"))):
+                raise ValueError
+            passed = isinstance(doc.get("review"), dict) and doc["review"].get("passed") is True
+        except (OSError, ValueError, KeyError, TypeError):
+            raise Failed(f"autopilot/drafts/{path.name} is not a draft; fix or remove it") from None
+        if passed:
+            found.append(((name[1], int(name[2])), {"id": path.stem, "sha256": hashlib.sha256(text).hexdigest(),
+                                                    "title": doc["title"], "body": doc["body"]}))
+    return {shown["id"]: shown for _, shown in sorted(found, key=lambda f: f[0])[:DRAFTS]}
+
+
+def bar():
+    """The three counts `mode: on` needs, and `why` it is not met: empty when it is."""
+    got, why = {"syncs": 0, "accurate": 0, "judged": 0, "acceptable": 0}, []
+    try:
+        got["syncs"] = dry_syncs()
+        if got["syncs"] < SYNCS:
+            why.append(f"{got['syncs']} of {SYNCS} clean dry-run syncs in a row before the mode became on")
+    except Failed as e:
+        why.append(str(e))
+    try:
+        said = {}
+        for r in rows("judgements.jsonl"):
+            said.setdefault((r["target"], r["shown"]), []).append(r["verdict"])
+        statuses = [said.get((i, digest(shown)), []) for i, shown in drawn().items()]
+        got["accurate"] = sum(set(v) == {"accurate"} for v in statuses)  # one `inaccurate` fails it for this draw
+        if got["accurate"] < DRAWN:
+            why.append(f"{got['accurate']} of {DRAWN} spot-checked statuses accurate")
+        last = [v[-1] for i, shown in reviewed().items() if (v := said.get((i, digest(shown))))]
+        got["judged"], got["acceptable"] = len(last), last.count("acceptable")
+        if got["judged"] < DRAFTS or got["acceptable"] < ACCEPTABLE:
+            why.append(f"{got['judged']} of the first {DRAFTS} reviewed drafts judged, {got['acceptable']} acceptable "
+                       f"({ACCEPTABLE} needed)")
+    except Failed as e:
+        why.append(str(e))
+    return {**got, "why": why}
+
+
+def cmd_bar():
+    got = bar()
+    print(f"clean dry-run syncs: {got['syncs']} of {SYNCS}\n"
+          f"spot-checked statuses accurate: {got['accurate']} of {DRAWN}\n"
+          f"reviewed drafts: {got['judged']} of {DRAFTS} judged, {got['acceptable']} acceptable of the {ACCEPTABLE} needed\n"
+          "bar: " + ("not met: " + "; ".join(got["why"]) if got["why"] else "met"))
+
+
+def cmd_spot_check():
+    """Draw the statuses to check: the script picks them, from the digest of roadmap.status.json, so nobody can pick
+    easy ones, and the same file always gives the same twenty."""
+    try:
+        text = roadmap.STATUS.read_bytes()
+        items = {i["id"]: i for i in parse(text.decode("utf-8"))["items"]}
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        sys.exit(f"autopilot: roadmap.status.json cannot be read ({type(e).__name__}); run factory roadmap sync first")
+    if len(items) < DRAWN:
+        sys.exit(f"autopilot: the roadmap has {len(items)} items and the spot-check needs {DRAWN}")
+    seed = hashlib.sha256(text).hexdigest()
+    picked = sorted(items, key=lambda i: hashlib.sha256(f"{seed} {i}".encode()).hexdigest())[:DRAWN]
+    doc = {**stamp(), "draw": secrets.token_hex(8), "digest": seed, "items": [
+        {k: items[i].get(k) for k in ("id", "status", "evidence", "issues", "prs", "jobs")} for i in sorted(picked)]}
+    STATE.mkdir(exist_ok=True)
+    with (STATE / "autopilot.lock").open("w") as held:
+        proc.lock(held)
+        roadmap.write(STATE / "spot-check.json", json.dumps(doc, indent=2) + "\n")
+    print("\n".join(f"{i['id']}: {i['status']}" for i in doc["items"]))
+    print("check each against GitHub, then: autopilot judge <item id> accurate|inaccurate")
+
+
+def plain(text):
+    """text with nothing in it that a terminal acts on or hides: a model wrote it."""
+    return "".join(c if c == "\n" or c.isprintable() else " " if c in "\r\t" else "?" for c in text)
+
+
+def judge(target, verdict, given=None):
+    """Show what is judged and the hash that approves it, or with that hash record the verdict."""
+    if verdict not in VERDICTS:
+        sys.exit(f"autopilot: a verdict is one of {', '.join(VERDICTS)}")
+    kind = VERDICTS[verdict]
+
+    def current():
+        shown = (drawn() if kind == "status" else reviewed()).get(target)
+        if not shown:
+            sys.exit(f"autopilot: {plain(target)} is not one of the "
+                     + ("items of the current spot-check" if kind == "status" else f"first {DRAFTS} reviewed drafts"))
+        return shown
+    try:
+        if not given:
+            shown = current()
+            print(json.dumps(shown, indent=2) if kind == "status" else plain(f"{shown['title']}\n\n{shown['body']}"))
+            ok = proc.approval("autopilot-judge", f"{target} {verdict}", shown)
+            return print(f"\nto record it as {verdict}: autopilot judge {target} {verdict} {ok}")
+        with (STATE / "autopilot.lock").open("w") as held:
+            proc.lock(held)
+            shown = current()  # as it is now, under the lock
+            if not proc.approved(JOBS, "autopilot-judge", f"{target} {verdict}", shown, given):
+                sys.exit(f"autopilot: that approval is not for {target} as {verdict} now; run it without one to see it")
+            append("judgements.jsonl", {**stamp(), "kind": kind, "target": target, "verdict": verdict,
+                                        "shown": digest(shown), "approval": given})
+        print(f"autopilot: {target}: {verdict}")
+    except Failed as e:
+        sys.exit(f"autopilot: {e}")
 
 
 def step(sync_exit, nonce, policy_exit):
@@ -390,8 +581,10 @@ def cmd_check():
 
 
 def main(argv):
-    if argv == ["check"]:
-        return cmd_check()
+    if len(argv) == 1 and argv[0] in (commands := {"check": cmd_check, "bar": cmd_bar, "spot-check": cmd_spot_check}):
+        return commands[argv[0]]()
+    if argv[:1] == ["judge"] and len(argv) in (3, 4):
+        return judge(*argv[1:])
     if argv[:1] == ["step"] and argv[1::2] == ["--nonce", "--sync-exit", "--policy-exit"] and len(argv) == 7 \
             and all(re.fullmatch(r"-?[0-9]+", n) for n in (argv[4], argv[6])):
         return step(int(argv[4]), argv[2], int(argv[6]))
