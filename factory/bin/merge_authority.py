@@ -4,6 +4,10 @@ odd is a no.
 
   unattended_evidence(facts, early=False) -> list   section 5.3: what is missing of the evidence E1 to E12, one line
                                             each. An empty list is the only pass
+  over_cap(config, central, level, today)   why one more merge today would be over the daily cap, or None. today is
+                                            how many went without a person since 00:00 UTC, level the effective one
+  merged_by_hand(saved) -> dict             the `authority` of a merged row when a person made the merge, whatever
+                                            answer was saved on the job before it
 
 facts is a dict the caller fills. What each key holds, and what gives it in factory/bin/job:
   job, round       the job's id and round
@@ -34,11 +38,13 @@ be left out. A reason can quote a file or a check by name, so it goes to a PR th
 
 import re
 
+import allowance  # factory/bin/allowance.py
 import evidence  # factory/bin/evidence.py
 import proc  # factory/bin/proc.py
 
 LATE = ("merge_commit", "merge_gate", "checks")  # known only once the merge gate and CI have run
 CHECKS_PAGE = 100  # what job's commit_checks reads: a list this long may leave a failure out
+CEILING = "low"  # the highest risk that merges without a person; merge.ceiling above LOW counts as LOW (the design's Q3)
 
 
 # ---- The evidence, item by item ----------------------------------------------
@@ -85,8 +91,8 @@ def _bundle(f):
 
 
 def _risk(f):
-    return (f["risk_floor"], f["intake_risk"]) == ("low", "low") or (
-        f"the risk is not low: {f['risk_floor']} by the files it changes, {f['intake_risk']} by intake")
+    return (f["risk_floor"], f["intake_risk"]) == (CEILING, CEILING) or (
+        f"the risk is not {CEILING}: {f['risk_floor']} by the files it changes, {f['intake_risk']} by intake")
 
 
 def _always_stop(f):
@@ -173,3 +179,33 @@ def unattended_evidence(facts, early=False):
         if why is not True:
             missing.append(f"{item}: {why}")
     return missing
+
+
+# ---- The daily cap -----------------------------------------------------------
+
+
+def _merge(config):
+    block = config.get("merge")
+    return block if isinstance(block, dict) else {}
+
+
+def over_cap(config, central, level, today):
+    caps = []
+    for conf, key, name in ((config, "daily_cap", "merge.daily_cap"),
+                            (central, "max_daily_cap", "the central merge.max_daily_cap")):
+        cap = _merge(conf).get(key, 0)
+        if type(cap) is not int or not 0 <= cap <= 100:  # not a bool, which is an int too
+            return f"{name} is not a whole number from 0 to 100"
+        caps.append(cap)
+    mine, top = caps
+    if mine > top:
+        return f"merge.daily_cap {mine} is above the central merge.max_daily_cap {top}"
+    earned = allowance.daily_cap(level)  # 1 on probation, None where the project's own cap is the only one
+    cap = mine if earned is None else min(mine, earned)
+    if type(today) is int and 0 <= today < cap:
+        return None
+    return f"the daily cap is {cap}, and {today} merges went without a person today (UTC)"
+
+
+def merged_by_hand(saved):
+    return {**(saved if isinstance(saved, dict) else {}), "unattended": False, "reasons": ["merged by hand"]}

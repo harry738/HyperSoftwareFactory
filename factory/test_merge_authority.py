@@ -12,6 +12,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "bin"))
+import allowance  # noqa: E402
 import merge_authority as ma  # noqa: E402
 
 HEAD, TIP = "a" * 40, "b" * 40  # the reviewed head, and that head merged with the base: what GitHub merges
@@ -196,6 +197,53 @@ def test_before_ci_only_what_ci_brings_may_be_missing():
     assert items({**facts, "checks": []}, early=True) == ["E9"], "a late fact that is there is judged"
     for key in facts:
         assert items({k: v for k, v in facts.items() if k != key}, early=True), key
+
+
+# ---- Slice 3: the daily cap and the ceiling ----------------------------------
+
+
+def caps(mine, top):
+    return {"merge": {"daily_cap": mine}}, {"merge": {"max_daily_cap": top}}
+
+
+def test_the_second_merge_of_a_day_is_over_a_cap_of_one():
+    for level in ("L3-probation", "L3", "L4"):
+        assert ma.over_cap(*caps(1, 1), level, 0) is None, level
+        assert "cap is 1" in ma.over_cap(*caps(1, 1), level, 1), level
+    assert ma.over_cap(*caps(5, 9), "L3", 4) is None and "cap is 5" in ma.over_cap(*caps(5, 9), "L3", 5)
+    assert ma.over_cap(*caps(100, 100), "L3", 99) is None and ma.over_cap(*caps(5, 5), "L3-probation", 0) is None
+    assert "cap is 1" in ma.over_cap(*caps(5, 5), "L3-probation", 1), "probation is one a day, whatever the project asks"
+
+
+def test_a_cap_that_is_missing_or_above_the_central_one_allows_nothing():
+    mine, top = caps(1, 9)
+    for config, central in (({}, {}), ({"merge": {}}, top), (mine, {}), caps(0, 9), caps(0, 0), ({"merge": None}, top),
+                            ({"merge": [1]}, top)):
+        assert ma.over_cap(config, central, "L3", 0), (config, central)
+    assert "above the central" in ma.over_cap(*caps(2, 1), "L3", 0), "refused, not clipped to the central cap"
+    for odd in (*(o for o in ODD if not (type(o) is int and o == 1)), 101):
+        assert ma.over_cap(*caps(odd, 100), "L3", 0) and ma.over_cap(*caps(1, odd), "L3", 0), odd
+    for today in (-1, None, True, False, "0", 0.0):
+        assert ma.over_cap(*caps(1, 1), "L3", today), today
+    for level in ("L0", "L1", "L2", "l3", None, ["L3"]):
+        assert "cap is 0" in ma.over_cap(*caps(1, 1), level, 0), level
+
+
+def test_nothing_above_low_risk_merges_whatever_the_ceiling():
+    for risk in ("medium", "high", "LOW", "critical"):
+        for facts in (green(risk_floor=risk), green(intake_risk=risk)):
+            assert items(facts) == ["E7"], risk
+    assert ma.CEILING == "low"
+
+
+def test_a_merge_by_hand_neither_fills_the_cap_nor_feeds_the_allowance():
+    saved = {"mode": "unattended", "effective": "L3", "unattended": True, "reasons": [], "policy_id": "p"}
+    assert ma.merged_by_hand(saved) == {**saved, "unattended": False, "reasons": ["merged by hand"]}
+    assert saved["unattended"] is True, "what was saved is left as it was"
+    row = {"at": "2026-01-01T00:00:00Z", "job": "042-x", "from": "merging", "to": "merged", "pr": 7}
+    assert len(allowance.factory_merges([{**row, "authority": saved}], [])) == 1
+    for before in (saved, None, "x", {}):
+        assert allowance.factory_merges([{**row, "authority": ma.merged_by_hand(before)}], []) == [], before
 
 
 if __name__ == "__main__":
