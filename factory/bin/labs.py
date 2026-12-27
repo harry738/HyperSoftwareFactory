@@ -5,7 +5,7 @@ and ends: run, wait (never for ever) or stop the job. run does not call this yet
 Usage, from a script in factory/bin:
     import labs
     ids, why = labs.lab_reserve(central, project, project_name, lab, job, agent)  # ([ids], None) or ([], why)
-    labs.lab_use(ids) / labs.lab_release(ids)  # after the stage ran / when it never started
+    labs.lab_use(ids) / labs.lab_release(ids)  # after the stage ran / when it never started: None, or why not settled
     labs.mark_down(lab, reason); labs.down(lab); labs.reset(lab); labs.counts(lab)
     what, got = labs.stage_start(central, project, project_name, lab, job, stage, agent, events)  # before an attempt
     wait = labs.stage_end(lab, ids, labs.flat_row(row), stage, agent)  # after one: None, or the `wait` row to log
@@ -70,6 +70,16 @@ def parse(text):
         return json.loads(text)
     except RecursionError:
         raise ValueError("nested too deeply") from None
+
+
+def shown(value):
+    """`value`, or None when JSON text cannot carry it to every reader: a NaN or Infinity, which json.loads takes and
+    also makes of 1e999, or nesting too deep to write where quota_status puts it."""
+    try:
+        json.dumps([[[value]]], allow_nan=False)
+    except (ValueError, RecursionError):
+        return None
+    return value
 
 
 @contextmanager
@@ -207,33 +217,37 @@ def lab_reserve(central, project, project_name, lab, job, agent, n=1, home=None,
 
 def settle(ids, state, home):
     """Set `state` on the reserved rows whose id is in `ids`, rewriting the ledger in one replace. Lines that are not
-    rows are written back unchanged: dropping one could free a real slot."""
-    labs = folder(home)
-    if not labs.is_dir():
-        return
-    ids = set(ids)
-    with ledger_lock(labs) as ledger:
-        lines = read(ledger).splitlines()
-        out = []
-        for line in lines:
-            r = row(line)
-            if r is not None and isinstance(r.get("id"), str) and r["id"] in ids and r["state"] == "reserved":
-                line = json.dumps({**r, "state": state})
-            out.append(line)
-        if out != lines:
-            part = ledger.with_suffix(".part")
-            part.write_text("".join(line + "\n" for line in out), encoding="utf-8", newline="\n")
-            os.replace(part, ledger)
+    rows are written back unchanged: dropping one could free a real slot. Returns None, or why the ledger could not be
+    settled: it is as it was, so the slots stay reserved, which counts as used."""
+    labs, ids = folder(home), set(ids)
+    try:
+        if not labs.is_dir():
+            return None
+        with ledger_lock(labs) as ledger:
+            lines = read(ledger).splitlines()
+            out = []
+            for line in lines:
+                r = row(line)
+                if r is not None and isinstance(r.get("id"), str) and r["id"] in ids and r["state"] == "reserved":
+                    line = json.dumps({**r, "state": state})
+                out.append(line)
+            if out != lines:
+                part = ledger.with_suffix(".part")
+                part.write_text("".join(line + "\n" for line in out), encoding="utf-8", newline="\n")
+                os.replace(part, ledger)
+    except (OSError, ValueError) as e:  # ValueError: not UTF-8
+        return f"the lab ledger in {labs} cannot be read or written, so its slots stay reserved: {e}"
+    return None
 
 
 def lab_use(ids, home=None):
-    """The stages behind these reservations ran: their slots stay held for the windows."""
-    settle(ids, "used", home)
+    """The stages behind these reservations ran: their slots stay held for the windows. None, or why not settled."""
+    return settle(ids, "used", home)
 
 
 def lab_release(ids, home=None):
-    """The stages behind these reservations never ran: their slots are free again."""
-    settle(ids, "released", home)
+    """The stages behind these reservations never ran: their slots are free again. None, or why not settled."""
+    return settle(ids, "released", home)
 
 
 def mark_down(lab, reason, home=None):
@@ -253,12 +267,12 @@ def down(lab, home=None):
     check(lab)
     path = folder(home) / f"{lab}.down"
     try:
-        mark = parse(path.read_text(encoding="utf-8"))
+        mark = shown(parse(path.read_text(encoding="utf-8")))
     except (OSError, ValueError) as e:
         if isinstance(e, FileNotFoundError) and not path.is_symlink():  # a link to nothing takes mark_down's place
             return None
         return {"at": None, "reason": f"the marker {path.name} cannot be read: {e}"}
-    return mark if isinstance(mark, dict) else {"at": None, "reason": f"the marker {path.name} is not an object"}
+    return mark if isinstance(mark, dict) else {"at": None, "reason": f"the marker {path.name} is not a usable object"}
 
 
 def reset(lab, home=None):
@@ -272,14 +286,18 @@ def reset(lab, home=None):
 
 
 def counts(lab, home=None, now=None):
-    """The slots of the lab held in each window, {"5h": n, "7d": n}, read under the ledger lock."""
+    """The slots of the lab held in each window, {"5h": n, "7d": n}, read under the ledger lock, or None when the
+    ledger cannot be read."""
     check(lab)
     now = time.time() if now is None else now
     labs = folder(home)
-    if not labs.is_dir():
-        return {window: 0 for window in WINDOWS}
-    with ledger_lock(labs) as ledger:
-        slots = list(held(read(ledger).splitlines(), lab, now))
+    try:
+        if not labs.is_dir():
+            return {window: 0 for window in WINDOWS}
+        with ledger_lock(labs) as ledger:
+            slots = list(held(read(ledger).splitlines(), lab, now))
+    except (OSError, ValueError):  # ValueError: not UTF-8
+        return None
     return {window: sum(age < span for age, _ in slots) for window, span in WINDOWS.items()}
 
 
@@ -287,8 +305,9 @@ def quota_status(claude, blind, central, project, project_name, home=None, quota
     """The text of work/<project>/quota-status.json: Claude's reading (`claude`) and `blind` at the top level as
     before, plus a `labs` key for each lab other than claude that serves the project (design 5.5), or none when no
     lab does.
-    A lab reading or ledger that cannot be read is null; this never raises for it."""
-    status = {**(claude or {}), "blind": blind}
+    A lab reading or ledger that cannot be read is null, and so is a reading JSON cannot carry (Claude's is left out):
+    the dashboard could then parse none of the text. This never raises for any of them."""
+    status = {**(shown(claude) or {}), "blind": blind}
     out = {}
     for lab, entry in proc.effective_labs(central, project).items():
         roles = entry.get("roles")
@@ -296,11 +315,7 @@ def quota_status(claude, blind, central, project, project_name, home=None, quota
         if lab == "claude" or all(proc.lab_serves(central, project, project_name, lab, r)
                                   for r in (roles if isinstance(roles, list) else ["*"])):
             continue
-        try:
-            held_now = counts(lab, home)
-        except (OSError, ValueError):  # ValueError: a torn ledger that is not UTF-8
-            held_now = None
-        out[lab] = {"reading": reading(lab, quota_dir) or None, "counts": held_now,
+        out[lab] = {"reading": shown(reading(lab, quota_dir)) or None, "counts": counts(lab, home),
                     "max_stages_5h": entry.get("max_stages_5h"), "max_stages_7d": entry.get("max_stages_7d"),
                     "down": down(lab, home)}
     return json.dumps({**status, "labs": out} if out else status)
@@ -361,9 +376,10 @@ def stage_start(central, project, project_name, lab, job, stage, agent, events, 
     if lab not in proc.LAB_ADAPTERS:
         return "stop", f"no adapter for lab {lab} in this HSF version"
     now = time.time() if now is None else now
+    rows = waits(events, job, stage)
     # a row ahead of a clock that was set back starts no wait, the next one does; an unreadable time stays, and ends it
-    waited = [w for w in waits(events, job, stage) if (seconds(w.get("at")) or 0) <= now]
-    hold = next((w for w in reversed(waited) if w.get("lab") == lab and (seconds(w.get("hold_until")) or 0) > now), None)
+    waited = [w for w in rows if (seconds(w.get("at")) or 0) <= now]
+    hold = next((w for w in reversed(rows) if w.get("lab") == lab and (seconds(w.get("hold_until")) or 0) > now), None)
     if hold:  # the lab itself said when: trying sooner only takes another slot
         why = Refusal(hold.get("reason"), hold.get("reset_at"))
     else:
@@ -402,10 +418,7 @@ def stage_end(lab, ids, row, stage, agent, home=None, now=None):
         until = reset or stamp(now + HOUR)
         wait = {"reason": f"lab {lab} reported its usage limit; held until {until}", "reset_at": reset,
                 "hold_until": until}
-    try:
-        lab_use(ids, home)
-    except (OSError, ValueError):
-        pass  # the slot stays reserved, which counts as used, and the next reservation names the ledger's trouble
+    lab_use(ids, home)  # not settled, the slot stays reserved, and the next reservation names the ledger's trouble
     return wait and {"stage": stage, "agent": agent, "lab": lab, **wait}
 
 

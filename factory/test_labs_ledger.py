@@ -322,6 +322,52 @@ def test_release_and_use():
     assert reserve(home, quota, c=central(max_stages_5h=3))[1] is None
 
 
+def test_a_ledger_that_cannot_be_settled_is_said_and_never_raises():
+    """run is told to release a slot when nothing started: that call must not be the one that ends it."""
+    def torn(folder):
+        with (folder / "ledger.jsonl").open("ab") as f:
+            f.write(b"\xff\xfe torn\n")
+
+    def not_locked(folder):
+        (folder / "labs.lock").unlink()
+        (folder / "labs.lock").mkdir()
+
+    def not_replaced(folder):
+        (folder / "ledger.part").mkdir()
+    for damage in (torn, not_locked, not_replaced):
+        for settle in (labs.lab_use, labs.lab_release):
+            tmp, home, quota = homes()
+            ids, _ = reserve(home, quota)
+            sound = ledger(home)
+            damage(home / "labs")
+            damaged = ledger(home)
+            why = settle(ids, home=home)
+            assert "ledger" in why and "stay reserved" in why, (damage, why)
+            assert ledger(home) == damaged, damage  # and nothing was rewritten
+            assert damage is not_replaced or labs.counts("codex", home=home, now=NOW) is None, damage
+            for path in (home / "labs").iterdir():
+                if path.is_dir():
+                    path.rmdir()
+            (home / "labs" / "ledger.jsonl").write_bytes(sound)  # mended: the slot is still held, and can be settled
+            assert labs.counts("codex", home=home, now=NOW) == {"5h": 1, "7d": 1}, damage
+            assert settle(ids, home=home) is None and json.loads(ledger(home))["state"] != "reserved", damage
+
+
+def test_a_slot_reserved_after_a_torn_last_line_can_be_settled():
+    """A writer that died left no newline: a row glued to its line would be read as damage and held for good."""
+    for settle, state in ((labs.lab_use, "used"), (labs.lab_release, "released")):
+        tmp, home, quota = homes()
+        write_rows(home, (60, "used"))
+        with (home / "labs" / "ledger.jsonl").open("ab") as f:
+            f.write(b'{"id": "torn", "lab')
+        ids, why = reserve(home, quota)
+        assert why is None and len(ledger(home).splitlines()) == 3, ledger(home)
+        settle(ids, home=home)
+        lines = ledger(home).decode().splitlines()
+        assert lines[1] == '{"id": "torn", "lab', lines
+        assert (json.loads(lines[2])["id"], json.loads(lines[2])["state"]) == (ids[0], state), lines
+
+
 def test_down_marker():
     tmp, home, quota = homes()
     assert labs.down("codex", home=home) is None and labs.reset("codex", home=home) is False
@@ -362,6 +408,46 @@ def test_quota_status_never_raises():
     (home / "labs" / "codex.down").write_text("[" * 100000, encoding="utf-8")
     codex = json.loads(labs.quota_status({}, False, CENTRAL, {}, "project-alpha", home, quota))["labs"]["codex"]
     assert codex["reading"] is None and codex["counts"] == {"5h": 2, "7d": 2} and codex["down"]["reason"], codex
+
+
+def test_quota_status_is_json_that_every_reader_takes():
+    """json.loads takes NaN and Infinity and makes one of 1e999, and json.dumps writes them: JSON.parse then refuses the
+    whole status, Claude's part too. What holds one is not usable, so it is null; a marker keeps its lab down."""
+    def status(claude, reading=None, mark=None):
+        tmp, home, quota = homes()
+        (home / "labs").mkdir()
+        for path, text in ((quota / "codex.json", reading), (home / "labs" / "codex.down", mark)):
+            if text is not None:
+                path.write_text(text, encoding="utf-8")
+        text = labs.quota_status(claude, True, CENTRAL, {}, "project-alpha", home, quota)
+
+        def refuse(name):
+            raise AssertionError(f"not JSON: {name}")
+        got = json.loads(text, parse_constant=refuse)
+        return text, got, got["labs"]["codex"]
+    claude = {"5h": {"utilization": 0.4, "reset_at": "2099-01-01T00:00:00Z"}, "observed_at": "2026-12-13T00:00:00Z"}
+    sound = '{"5h": {"utilization": 0.5}}'
+    text, got, codex = status(claude, sound, '{"at": null, "reason": "x"}')
+    assert text.startswith(json.dumps({**claude, "blind": True})[:-1]), text  # as it was written before
+    assert codex["reading"] == json.loads(sound) and codex["down"] == {"at": None, "reason": "x"}, codex
+    for bad in ("NaN", "Infinity", "-Infinity", "1e999"):
+        text, got, codex = status(claude, f'{{"5h": {{"utilization": {bad}}}, "7d": {{"utilization": 0.5}}}}',
+                                  f'{{"at": {bad}, "reason": "x"}}')
+        assert codex["reading"] is None and codex["down"]["reason"] and codex["down"]["at"] is None, (bad, codex)
+        assert codex["counts"] == {"5h": 0, "7d": 0} and got["5h"] == claude["5h"], (bad, got)
+        text, got, codex = status({"5h": {"utilization": float(bad)}}, sound)
+        assert "5h" not in got and got["blind"] is True and codex["reading"] == json.loads(sound), (bad, got)
+    low, high = 1, 100000  # nested just as deep as can be read: the status holds it deeper still
+    while high - low > 1:
+        mid = (low + high) // 2
+        try:
+            labs.parse('{"a": ' * mid + "1" + "}" * mid)
+            low = mid
+        except ValueError:
+            high = mid
+    for depth in range(low - 6, low + 2):
+        nested = '{"a": ' * depth + "1" + "}" * depth
+        assert status(claude, nested, nested)[2]["down"], depth
 
 
 def test_garbage_line_fails_closed():

@@ -210,15 +210,17 @@ def test_a_window_that_never_empties_still_ends_the_wait():
 def test_a_wait_row_ahead_of_the_clock_does_not_stop_the_job():
     """The clock was set back after the row was logged: the wait is counted from the next row, not stopped."""
     for ahead in (50 * 60, 2 * HOUR, 9 * DAY):
-        j = Job(max_wait_hours=3, max_stages_5h=9, max_stages_7d=1)
-        j.fill(NOW - 60)
-        j.events.append({"at": at(NOW + ahead), "job": "001", "type": "wait", "stage": "review", "lab": "codex",
-                         "reason": "x", "reset_at": None, "hold_until": at(NOW + ahead + HOUR)})
-        for when in (NOW, NOW + 3 * HOUR):
-            what, row = j.start(when)
-            assert what == "wait" and "max_stages_7d" in row["reason"], (ahead, when - NOW, row)
-        what, why = j.start(NOW + 3 * HOUR + 1)
-        assert what == "stop" and "waited 3 hours" in why, (ahead, why)
+        for until in (None, NOW + ahead + HOUR):
+            j = Job(max_wait_hours=3, max_stages_5h=9, max_stages_7d=1)
+            j.fill(NOW - 60)
+            j.events.append({"at": at(NOW + ahead), "job": "001", "type": "wait", "stage": "review", "lab": "codex",
+                             "reason": "the lab's hold", "reset_at": None, "hold_until": until and at(until)})
+            for when in (NOW, NOW + 3 * HOUR):
+                what, row = j.start(when)
+                named = "the lab's hold" if until and until > when else "max_stages_7d"  # its hold is still the lab's
+                assert what == "wait" and named in row["reason"], (ahead, until, when - NOW, row)
+            what, why = j.start(NOW + 3 * HOUR + 1)
+            assert what == "stop" and "waited 3 hours" in why, (ahead, until, why)
 
 
 def test_a_job_at_its_own_cap_stops_at_once():
@@ -404,6 +406,21 @@ def test_a_far_usage_limit_holds_the_stage_until_its_reset():
         assert what == "wait" and again["reason"] == row["reason"] and again["reset_at"] == at(reset), again
     assert len(j.ledger()) == 1
     assert j.start(reset)[0] == "run"
+
+
+def test_a_clock_set_back_does_not_drop_the_labs_hold():
+    """Its row is ahead of the clock then: it starts no wait, and still says when the lab has room again."""
+    j, reset = Job(max_stages_5h=9, max_wait_hours=1), NOW + 5 * HOUR
+    j.end(j.start()[1], **{"class": "quota", "retry_not_before": at(reset)})
+    for when in (NOW - 2 * HOUR, NOW - 60, NOW + 60, reset - 1):
+        what, row = j.start(when)
+        assert what == "wait" and row["hold_until"] == row["reset_at"] == at(reset), (when - NOW, what, row)
+    assert len(j.ledger()) == 1  # no other slot was taken
+    assert j.start(reset)[0] == "run"
+    j = Job(max_stages_5h=9, max_wait_hours=1)  # and the hold is bounded as any other, from the first row behind it
+    j.events.append({"at": at(NOW + 9 * DAY), "job": "001", "type": "wait", "stage": "review", "lab": "codex",
+                     "reason": "x", "reset_at": None, "hold_until": at(NOW + 90 * DAY)})
+    assert j.start()[0] == j.start(NOW + HOUR)[0] == "wait" and j.start(NOW + HOUR + 1)[0] == "stop"
 
 
 def test_a_usage_limit_with_no_believable_reset_holds_for_an_hour():
