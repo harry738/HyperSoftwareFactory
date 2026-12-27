@@ -1,3 +1,4 @@
 ### Added
 
 - `RM-024`: `factory/bin/autopilot` holds the roadmap autopilot's configuration rules: an optional `autopilot` block in the project's `config.json`, off by default, that a central block caps and that needs the central `allowed: true`, the docker runner and a project daily budget before any mode but `off`. `autopilot check` prints the mode and caps, or the setting that is wrong. Nothing in the engine calls the script yet.
+- `RM-024`: `autopilot step` is the one call a run would make. Under a lock of its own it runs a gate that refuses, by name in `autopilot/runs.jsonl`, unless the configuration, the PR policy check, this run's own clean roadmap sync, the switch-on bar, the daily budgets and the quota all hold and nothing has stopped the autopilot. A refusal or an error never stops the run.

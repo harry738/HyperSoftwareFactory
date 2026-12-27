@@ -2,6 +2,7 @@
 """The roadmap autopilot's script steps (RM-024, RM-026, RM-097): reference/design/rm024-autopilot.md.
 
 Usage: autopilot check
+       autopilot step --nonce <hex> --sync-exit <n> --policy-exit <n>
 
 Off unless the operator turns it on in two files: `allowed: true` in the central config.json's `autopilot` block and a
 `mode` in the project's. Nothing in the engine calls this script yet, and it calls no model, writes no roadmap.json,
@@ -9,13 +10,25 @@ creates no work and merges nothing.
 
 check prints `autopilot: <mode>` and the caps in force, or the setting that is wrong and exits 1. It only reads.
 
+step is what a run would call once, after the PR policy check: the nonce its roadmap sync logged as `run`, and the exit
+codes of that sync and of the policy check. With the mode off it does nothing at all. Otherwise it takes
+autopilot/autopilot.lock (held by another run: it logs `skipped` and ends) and runs the gate, which refuses by name
+unless every check holds. A refusal or an error is a row in autopilot/runs.jsonl and exit 0, so the run goes on.
+
+State is in <home>/projects/<project>/autopilot/. A ledger there that cannot be read refuses every step until the
+operator fixes it.
+
 Needs FACTORY_HOME and FACTORY_PROJECT, as factory/bin/run sets them.
 """
 
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
 import sys
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -23,8 +36,23 @@ import proc  # noqa: E402
 
 proc.setup()
 
+
+
+def script(name):
+    """A factory/bin script with no file extension as a module: its functions are used, its main is not run."""
+    loader = importlib.machinery.SourceFileLoader(name, str(Path(__file__).resolve().parent / name))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
 LAYOUT = proc.layout()  # <home>/projects/<project>/ and <home>/work/<project>/
 HOME, CONF = Path(os.environ["FACTORY_HOME"]), LAYOUT["config"].parent
+JOBS = LAYOUT["jobs"]
+STATE = CONF / "autopilot"
+STOPPED = STATE / "stopped.json"  # there while the autopilot is halted, whatever it holds
+QUOTA_FILE = Path(os.environ.get("QUOTA_FILE", "/run/quota/quota.json"))  # as factory/bin/run reads it
+roadmap = script("roadmap")
 try:
     CENTRAL = proc.central_config()
     CONFIG = proc.json_object(LAYOUT["config"])
@@ -141,6 +169,218 @@ def settings(project, central, home):
         "metrics": mine.get("metrics", []), "metrics_dir": metrics_dir(central, home)}
 
 
+class Failed(Exception):
+    """The step cannot go on: a ledger or a GitHub read cannot be trusted. The message says which."""
+
+
+# ---- State files (4.4) -----------------------------------------------------
+
+LEDGERS = {  # name -> whether a row of it has what this script reads from it
+    "runs.jsonl": lambda r: isinstance(r.get("step"), str),
+    "queued.jsonl": lambda r: True,
+    "grades.jsonl": lambda r: True,
+    "judgements.jsonl": lambda r: True,
+}
+RUN = None  # the nonce of the run this step belongs to, on each row it logs
+
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse(text):
+    """JSON as roadmap.json is read: no NaN, no key twice. ValueError otherwise, also for JSON too deep to parse."""
+    try:
+        return json.loads(text, parse_constant=roadmap.not_json, object_pairs_hook=roadmap.no_duplicates)
+    except RecursionError:
+        raise ValueError("nested too deep") from None
+
+
+def rows(name):
+    """Every row of a ledger under autopilot/, oldest first. Failed when one line of it cannot be read or is not such
+    a row: a ledger with a hole in it could hide a failure."""
+    try:
+        lines = (STATE / name).read_text(encoding="utf-8").split("\n")
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as e:
+        raise Failed(f"autopilot/{name} cannot be read ({type(e).__name__})") from None
+    out = []
+    for n, line in enumerate(lines, 1):
+        if line.strip():
+            try:
+                row = parse(line)
+            except ValueError:
+                row = None
+            if not (isinstance(row, dict) and LEDGERS[name](row)):
+                raise Failed(f"autopilot/{name} line {n} is not a row of it; fix or remove that line")
+            out.append(row)
+    return out
+
+
+def append(name, row):
+    # A lock of its own: a run that finds autopilot.lock held logs that too, and appends are not atomic on Windows.
+    with (STATE / "append.lock").open("w") as held:
+        proc.lock(held)
+        with (STATE / name).open("a", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(row) + "\n")
+
+
+_policy = None
+
+
+def stamp():
+    """What every row carries: when, and under which policy and build."""
+    global _policy
+    _policy = _policy or os.environ.get("FACTORY_POLICY") or proc.record_policy(HOME, CONF.name, CENTRAL, CONFIG)
+    return {"time": now(), "policy_id": _policy, "hsf": proc.hsf()}
+
+
+def log(step, outcome, reason=None, **counts):
+    append("runs.jsonl", {"run": RUN, "step": step, "mode": mode(), "outcome": outcome, "reason": reason, "stages": 0,
+                          **stamp(), **counts})
+    print(f"autopilot: {step}: {outcome}" + (f": {reason}" if reason else ""), flush=True)
+
+
+# ---- The gate (4.7) --------------------------------------------------------
+
+
+def mode():
+    block = CONFIG.get("autopilot")
+    return block.get("mode", "off") if isinstance(block, dict) else "off" if block is None else None
+
+
+def dollars(v):
+    if not (roadmap.is_number(v) and 0 <= v < float("inf")):
+        raise ValueError(f"{v!r} is not a cost")
+    return v
+
+
+def spent(path, day):
+    """The dollars that path's usage rows record for day. ValueError for a row of that day with no usable cost."""
+    total = 0
+    for line in path.read_text(encoding="utf-8").splitlines() if path.exists() else []:
+        r = parse(line)
+        if r.get("day") == day:
+            total += dollars(r.get("cost_usd"))
+    return total
+
+
+def budget_ok(estimate=0):
+    """(ok, why): whether today's spend leaves room for `estimate` dollars in the autopilot's own daily budget and in
+    the project's, counting stages running now as factory/bin/run's budget_room does. It never raises: spend that
+    cannot be read leaves no room."""
+    try:
+        s, day = settings(CONFIG, CENTRAL, HOME), now()[:10]
+        life = 2 * CONFIG.get("stage_timeout_minutes", 60) * 60 + 600  # run's RESERVATION_LIFE
+        mine, whole = spent(STATE / "usage.jsonl", day), CONFIG["daily_budget_usd"]
+        path = JOBS / "reservations.json"
+        held = parse(path.read_text(encoding="utf-8")).values() if path.exists() else []
+        total = (mine + sum(spent(p, day) for p in JOBS.glob("*/usage.jsonl"))
+                 + sum(dollars(r["usd"]) for r in held if time.time() - r["at"] < life))
+        for used, limit, name in ((mine, s["daily_budget_usd"], "autopilot.daily_budget_usd"),
+                                  (total, whole, "daily_budget_usd")):
+            room = round(limit - used, 2)
+            if room <= 0 or room < estimate:
+                return False, f"${used:.2f} of the ${limit:.2f} {name} is spent or held today"
+        return True, None
+    except Exception as e:
+        return False, f"today's spend cannot be read ({type(e).__name__}: {e})"
+
+
+def quota_ok():
+    """(ok, why): whether factory/bin/run's over_quota would let a stage start. No reading yet is unknown and passes, as
+    there; a reading that is there and cannot be read does not. It never raises."""
+    try:
+        if not QUOTA_FILE.exists():
+            return True, "quota unknown: no reading yet"
+        reading = parse(QUOTA_FILE.read_text(encoding="utf-8"))
+        for window in ("5h", "7d"):
+            pct = min(CENTRAL.get(f"quota_{window}_pct", 95), CONFIG.get(f"quota_{window}_pct", 95))
+            w = reading.get(window)
+            used = w.get("utilization") if isinstance(w, dict) else None
+            if roadmap.is_number(used) and used * 100 >= pct and str(w.get("reset_at", "")) > now():
+                return False, f"the {window} window is {used:.0%} used (the gate is at {pct}%) until {w['reset_at']}"
+        return True, None
+    except Exception as e:
+        return False, f"the quota reading cannot be read ({type(e).__name__})"
+
+
+def sync_rows():
+    """roadmap.runs.jsonl, oldest first, with None for a line that is not a JSON object."""
+    out = []
+    try:
+        lines = (CONF / "roadmap.runs.jsonl").read_text(encoding="utf-8").split("\n")
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as e:
+        raise Failed(f"roadmap.runs.jsonl cannot be read ({type(e).__name__})") from None
+    for line in filter(str.strip, lines):
+        try:
+            row = parse(line)
+        except ValueError:
+            row = None
+        out.append(row if isinstance(row, dict) else None)
+    return out
+
+
+def valid_nonce(v):
+    return isinstance(v, str) and re.fullmatch(r"[0-9a-f]{8,64}", v) is not None
+
+
+def bar_problem():
+    return "the switch-on bar is not built yet"
+
+
+def gate(sync_exit, nonce, policy_exit):
+    """(check, why) of the first check that does not hold, or None. The autopilot does nothing past its log unless
+    every one holds."""
+    if why := autopilot_problem(CONFIG, CENTRAL, HOME):
+        return "config", why
+    if policy_exit != 0:
+        return "policy", f"the PR policy check did not pass (exit {policy_exit})"
+    if (JOBS.parent / "stop").exists():
+        return "stop-file", "the project's stop file is there"
+    try:
+        for name in LEDGERS:
+            rows(name)
+    except Failed as e:
+        return "state", str(e)
+    if os.path.lexists(STOPPED):
+        return "stopped", "autopilot/stopped.json is there; the operator resumes"
+    if mode() == "on" and (why := bar_problem()):
+        return "bar", why
+    mine = [r for r in sync_rows() if r and r.get("origin") == "run" and valid_nonce(nonce) and r.get("run") == nonce]
+    if not mine:
+        return "sync", "no run sync line carries this run's nonce"
+    if mine[-1].get("outcome") != "ok" or sync_exit != 0:
+        return "sync", f"this run's roadmap sync ended {mine[-1].get('outcome')}, exit {sync_exit}"
+    if not roadmap.clean(mine[-1]):
+        return "mismatch", "this run's roadmap sync found mismatches"
+    for name, (ok, why) in (("budget", budget_ok()), ("quota", quota_ok())):
+        if not ok:
+            return name, why
+    return None
+
+
+def step(sync_exit, nonce, policy_exit):
+    """The whole autopilot step of one run, under autopilot.lock. Whatever happens in it, the run goes on."""
+    global RUN
+    if mode() == "off":
+        return
+    RUN = nonce if valid_nonce(nonce) else None
+    STATE.mkdir(exist_ok=True)
+    with (STATE / "autopilot.lock").open("w") as held:
+        if not proc.try_lock(held):
+            return log("lock", "skipped", "locked")
+        try:
+            if refused := gate(sync_exit, nonce, policy_exit):
+                return log("gate", "refused", f"{refused[0]}: {refused[1]}", check=refused[0])
+            log("gate", "ok")
+        except (Exception, SystemExit) as e:  # roadmap's own readers end the process instead of raising
+            log("step", "failed", f"{type(e).__name__}: {e}")
+
+
 def cmd_check():
     if why := autopilot_problem(CONFIG, CENTRAL, HOME):
         sys.exit(f"autopilot: {why} ({LAYOUT['config']})")
@@ -152,6 +392,9 @@ def cmd_check():
 def main(argv):
     if argv == ["check"]:
         return cmd_check()
+    if argv[:1] == ["step"] and argv[1::2] == ["--nonce", "--sync-exit", "--policy-exit"] and len(argv) == 7 \
+            and all(re.fullmatch(r"-?[0-9]+", n) for n in (argv[4], argv[6])):
+        return step(int(argv[4]), argv[2], int(argv[6]))
     sys.exit(__doc__.strip())
 
 
