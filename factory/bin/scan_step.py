@@ -15,7 +15,8 @@ container wrote is scanned, and calls run(command, db) once per scan: that start
 returns its exit code, 124 when it ran too long (db is None for a command that takes no database). An exception from it
 that is not an OSError, ValueError, RecursionError or SubprocessError, such as the gate's own for a stop file, goes
 through: there is then no record. Every other failure is a FAIL, one to write the record too, and an argument of the
-wrong type.
+wrong type. An earlier record is deleted or emptied first. Where the disk takes neither, it stays and the answer is
+"FAIL": whoever reads scans.md goes by the answer, or compares COMMIT.
 
   jobs/<job>/round-<n>/scans.md               the record (merge-scans.md with `merge`): counts, and the place of each new
                                               finding that blocks. Never what a scanner matched
