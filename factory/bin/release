@@ -70,6 +70,7 @@ TIME = "%Y-%m-%dT%H:%M:%SZ"
 TIMEOUT = 60  # seconds for one git or gh call; no answer by then is a failed call, never a result
 GRACE = timedelta(minutes=5)  # after a dispatch, before a run that is not listed counts as one that never started
 SKEW = timedelta(seconds=60)  # how far GitHub's clock may be behind this one
+OUTAGE = timedelta(minutes=30)  # without an answer from the prober, before a person has to look
 REPLY = {"ok": (bool,), "status": (NUMBER, NULL), "ms": (NUMBER,), "matched": (bool, NULL), "error": (TEXT, NULL)}
 TARGET = {"dns", "refused-address", "tls", "connect", "timeout", "not-allowed"}  # a probe's errors that are the app's
 MAX_COMMITS = 50  # a pull request with more is reverted by hand
@@ -843,18 +844,20 @@ def probed(check, tools):
         print(f"release: the prober gives no answer: {type(e).__name__}: {e}", file=sys.stderr)
         return None
     if not (isinstance(got, dict) and set(got) == set(REPLY) and all(type(got[k]) in kinds for k, kinds in REPLY.items())
-            and got["error"] in (None, *TARGET)):
+            and got["error"] in (None, *TARGET)
+            and (got["matched"] is None) is (got["error"] is not None or check.get("contains") is None)):
         return None
     passed = (got["error"] is None and got["status"] == check["status"] and 0 <= got["ms"] <= check["max_ms"]
-              and (check.get("contains") is None or got["matched"] is True))
+              and got["matched"] is not False)
     return got if got["ok"] is passed else None  # a prober that contradicts itself is broken
 
 
 def verify(p, r, env, block, at, tools):
     """Ask each of an environment's health checks that is due, once. (the release, None while they go on, "" when every
-    one has its passes in a row, or why the environment is unhealthy)."""
-    health, refused = dict(r["health"]), []
-    if at >= moment(r["deadline"]):
+    one has its passes in a row, or why the environment is unhealthy). While the prober gives no answer to one of them,
+    that one stays as it is and nothing is decided; the deadline moves by the time that took once it is over."""
+    health, refused, since, dark = dict(r["health"]), [], r["infra_since"], False
+    if not since and at >= moment(r["deadline"]):
         short = [k for k in env["health"] if health.get(k, {}).get("passes", 0) < block["health"][k]["passes"]]
         return r, f"{r['env']} was not healthy within {env['deadline_minutes']} minutes: {', '.join(short)}"
     for key in env["health"]:
@@ -863,13 +866,22 @@ def verify(p, r, env, block, at, tools):
             continue
         got = probed(check, tools)
         if got is None:
+            dark = True
             continue
         health[key] = {"passes": was["passes"] + 1 if got["ok"] else 0, "last": {**got, "at": at.strftime(TIME)}}
         if got["error"] == "not-allowed":  # waiting can't mend that
             refused.append(key)
-    r = save(p, {**r, "health": health})
+    r = {**r, "health": health, "infra_since": (since or at.strftime(TIME)) if dark else None}
+    if since and not dark:
+        r["deadline"] = (moment(r["deadline"]) + (at - moment(since))).strftime(TIME)
+    r = save(p, r)
     if refused:
         return r, f"a health check of {r['env']} is not-allowed: {', '.join(refused)}"
+    if dark:
+        if at - moment(r["infra_since"]) >= OUTAGE:
+            stop(p, "infra", f"{r['id']}: the prober has given no answer about {r['env']} since {r['infra_since']}. Mend "
+                 "it, then clear the hold: the release goes on from where it is", r)
+        return r, None
     done = all(health.get(k, {}).get("passes", 0) >= block["health"][k]["passes"] for k in env["health"])
     return r, "" if done else None
 
