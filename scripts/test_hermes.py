@@ -523,18 +523,18 @@ def test_an_answer_that_is_not_a_list_of_updates_is_a_failure_and_writes_nothing
 
 
 def test_a_poll_that_telegram_holds_to_the_end_is_no_failure():
-    # Held for real here, and for longer than the margin alone.
+    # Held for real here, for longer than the poll or the margin alone: the answer also needs its time on the way.
     case = Chat()
     case.rounds()
     real = hermes.POLL, hermes.MARGIN
-    hermes.POLL, hermes.MARGIN = 3, 2.5
-    case.api.hold = 3
+    hermes.POLL, hermes.MARGIN = 3, 3
+    case.api.hold = 3.5
     try:
         case.rounds()
     finally:
         hermes.POLL, hermes.MARGIN = real
     assert case.api.polls()[-1]["timeout"] == 3 and case.bot.failed == {}, case.log.getvalue()
-    assert real[1] >= 5, "nor is one whose answer is slow on its way"
+    assert real[1] >= 5
 
 
 def given_up(case):
@@ -672,7 +672,7 @@ def test_it_runs_and_the_token_is_in_no_file_and_no_log():
                               str(case.remote_out)], stdout=log, stderr=log, env=environment())
         try:
             until = time.monotonic() + 60
-            while not (len(case.sent) == 2 and case.inbox() and any("offset" in p for p in case.api.polls())):
+            while not (len(case.sent) == 2 and case.inbox() and any(p.get("offset") == 3 for p in case.api.polls())):
                 assert p.poll() is None and time.monotonic() < until, (p.returncode, case.sent, out.read_text())
                 time.sleep(0.05)
         finally:
