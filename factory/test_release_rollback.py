@@ -8,7 +8,7 @@ Run from anywhere: python factory/test_release_rollback.py
 from test_release import cli, pull, refused
 from test_release_deploy import API, D1, D2, GONE, HOME, AdapterError, release, site
 from test_release_hold import all_rows, created, held, merge_revert
-from test_release_step import GREEN, Checks, push, states
+from test_release_step import GREEN, PENDING, Checks, push, states
 
 SICK = {HOME["url"]: GONE, API["url"]: GONE}
 
@@ -291,15 +291,160 @@ def test_a_person_takes_an_environment_back_at_any_time():
         assert s.state == "rolled-back"
 
 
+BACK = [("rollback", "canary"), ("rollback", "staging")]
+
+
+def until_ended(s, minute, last=60):
+    """Steps, a minute apart, until the newest release has ended, whatever stops them. The minute after."""
+    for minute in range(minute, last):
+        try:
+            s.step(minute)
+        except release.Refused:
+            pass
+        if s.state in release.TERMINAL:
+            return minute + 1
+    raise AssertionError(f"it never ended: {s.last}")
+
+
 def test_a_person_takes_back_a_release_that_is_on_its_way():
     with site("staging", "canary") as (f, s):
         sha = deployed(f, s)
+        s.platform.live["canary"] = ("b" * 40, D1)  # someone deployed by hand, which is what the person saw
         r = release.roll_back(s.p, "canary", s.tools, s.at(2))
-        assert (r["kind"], r["merge_sha"], r["env"], r["state"]) == ("release", sha, "staging", "rolling-back"), r
-        assert rollbacks(s) == [("rollback", "staging", f.first)] and "octo-operator" == all_rows(f)[-1]["operator"]
-        for minute in (3, 4, 5, 6):
-            s.step(minute)
+        assert (r["kind"], r["merge_sha"], r["env"], r["state"]) == ("release", sha, "canary", "rolling-back"), r
+        assert rollbacks(s) == [("rollback", "canary", f.first)] and "octo-operator" == all_rows(f)[-1]["operator"]
+        until_ended(s, 3)
+        assert [x[:2] for x in rollbacks(s)] == BACK and s.platform.live == {"staging": (f.first, D1), "canary": (f.first, D1)}
         assert s.state == "rolled-back" and held(f)["release"] == r["id"] and len(created(f)) == 1
+
+
+def test_a_person_takes_another_environment_back_while_one_is_on_its_way_back():
+    with site("staging", "canary") as (f, s):
+        deployed(f, s)
+        release.roll_back(s.p, "staging", s.tools, s.at(2))
+        s.platform.live["canary"] = ("b" * 40, D1)
+        r = release.roll_back(s.p, "canary", s.tools, s.at(3))
+        assert r["env"] == "staging" and "canary" in r["reason"] and all_rows(f)[-1]["operator"] == "octo-operator", r
+        assert "canary" in refused(release.roll_back, s.p, "canary", s.tools, s.at(3)), "it is on its way"
+        until_ended(s, 4)
+        assert [x[1] for x in rollbacks(s)] == ["staging", "canary"] and s.state == "rolled-back"
+        assert s.platform.live == {"staging": (f.first, D1), "canary": (f.first, D1)}
+        s.platform.live = {"staging": ("b" * 40, D1), "canary": ("b" * 40, D1)}
+        release.roll_back(s.p, "canary", s.tools, s.at(30))  # the same on top of a rollback that has no commit
+        release.roll_back(s.p, "staging", s.tools, s.at(30))
+        until_ended(s, 31)
+        assert s.platform.live == {"staging": (f.first, D1), "canary": (f.first, D1)} and s.last["kind"] == "rollback"
+
+
+def in_canary(f, s):
+    """A new commit that is being verified in canary at minute 5, and found unhealthy at minute 6. Its sha."""
+    sha = deployed(f, s)
+    for minute in (2, 3, 4, 5):
+        s.step(minute)
+    assert s.state == "verifying-canary"
+    s.prober.bad = {HOME["url"]: {**GONE, "error": "not-allowed"}}
+    s.step(6)
+    s.prober.bad = {}
+    assert (s.state, s.last["env"]) == ("rolling-back", "canary")
+    return sha
+
+
+def test_staging_is_taken_back_also_when_the_canarys_rollback_fails():
+    with site("staging", "canary") as (f, s):
+        sha = in_canary(f, s)
+        s.platform.says["rollback"] = "failure"
+        said = refused(s.step, 7)
+        assert "canary" in said and "failed" in said and s.state == "rolling-back", (said, s.last)
+        assert (held(f)["why"], held(f)["operator_only"], held(f)["release"]) == ("rollback-failed", True, s.last["id"])
+        s.platform.says["rollback"] = "success"
+        for minute in (8, 9, 10):
+            assert "canary" in refused(s.step, minute), "nothing else goes on"
+        until_ended(s, 11)
+        assert [x[:2] for x in rollbacks(s)] == BACK and s.platform.live["staging"] == (f.first, D1), s.platform.sent
+        assert s.state == "rollback-failed" and "canary failed" in s.last["reason"] and "not-allowed" in s.last["reason"]
+        assert held(f)["operator_only"] is True and not created(f) and states(s.p) == {sha: "rollback-failed"}
+    with site("staging", "canary") as (f, s):
+        in_canary(f, s)
+        s.platform.says["rollback"] = "failure"
+        refused(s.step, 7)
+        assert "staging" in refused(s.step, 8) and s.state == "rollback-failed" and len(rollbacks(s)) == 2
+        assert "canary failed" in held(f)["reason"] and "staging failed" in held(f)["reason"], held(f)
+    with site("staging", "canary") as (f, s):
+        in_canary(f, s)
+        s.platform.says["rollback"] = "failure"
+        refused(s.step, 7)
+        s.platform.says["rollback"] = "success"
+        assert cli("clear-hold", stdin="canary is put right by hand").returncode == 0
+        until_ended(s, 8)
+        assert s.state == "rollback-failed" and held(f)["operator_only"] is True, "it ends as a rollback that failed"
+
+
+def test_a_rollback_that_fails_under_another_stop_is_a_stop_of_its_own():
+    def an_outage(f, s):
+        failed(f, s)
+        s.step(16)
+        s.prober.bad = {HOME["url"]: OSError("no socket"), API["url"]: OSError("no socket")}
+        s.step(17)
+        refused(s.step, 47)
+        s.prober.bad = {HOME["url"]: {**GONE, "error": "not-allowed"}}
+        return "infra", "the prober has given no answer", 48
+
+    def a_dispatch_nobody_can_follow(f, s):
+        push(f, "b.txt")
+        s.platform.refuses["deploy"], s.platform.says["deploy"] = "HTTP 403", AdapterError("timeout")
+        s.step(0)
+        refused(s.step, 4.5)
+        s.platform.says["rollback"] = "failure"
+        return "adapter", "HTTP 403", 5
+
+    def a_typo(f, s):
+        failed(f, s)
+        cli("open", "a" * 40)
+        s.platform.says["rollback"] = "failure"
+        return "open-failed", "a" * 40, 16
+
+    for breaks in (an_outage, a_dispatch_nobody_can_follow, a_typo):
+        with site("staging") as (f, s):
+            why, first, minute = breaks(f, s)
+            assert (held(f)["why"], s.state) == (why, "rolling-back"), breaks.__name__
+            refused(s.step, minute)
+            hold = held(f)
+            assert s.state == "rollback-failed" and (hold["why"], hold["operator_only"], hold["release"]) == (
+                "rollback-failed", True, s.last["id"]), (breaks.__name__, hold)
+            assert first in hold["reason"] and "rollback of staging failed" in hold["reason"], hold
+            assert "rollback of staging failed" in refused(s.step, minute + 1), "each later step says so"
+            assert held(f) == hold
+
+
+def test_a_commit_that_still_has_what_was_rolled_back_is_not_deployed_after_the_revert():
+    with site("staging") as (f, s):
+        bad = failed(f, s)
+        s.prober.bad = {}
+        minute = until_ended(s, 16)
+        top, = push(f, "c.txt")  # a person merged it while the merges of the factory were held
+        s.step(minute)
+        assert states(s.p)[top] == "watching-ci" and held(f)["why"] == "rolled-back"
+        undo = merge_revert(f, 99, f"factory/revert-{s.releases()[0]['id']}", [pull(7, bad)])
+        checks, sent = Checks(GREEN, **{undo: PENDING}), len(s.platform.sent)
+        for later in range(1, 4):
+            s.step(minute + later, checks)
+            assert len(s.platform.sent) == sent, "what failed on staging is in it still"
+        assert held(f) is None and states(s.p) == {bad: "rolled-back", top: "superseded", undo: "watching-ci"}
+        s.step(minute + 4)
+        assert states(s.p)[undo] == "deploying-staging" and s.platform.sent[-1] == ("deploy", "staging", undo)
+
+
+def test_clearing_a_persons_hold_says_nothing_about_the_commit_that_was_rolled_back():
+    with site("staging") as (f, s):
+        failed(f, s)
+        s.prober.bad = {}
+        minute = until_ended(s, 16)
+        before = held(f)
+        assert cli("hold", stdin="an audit").returncode == 0 and held(f)["release"] == s.last["id"]
+        assert cli("clear-hold", stdin="the audit is over").returncode == 0 and held(f) == before and not s.last.get("settled")
+        s.step(minute)
+        assert held(f)["why"] == "rolled-back"
+        assert cli("clear-hold", stdin="the commit is fine").returncode == 0 and held(f) is None and s.last["settled"]
 
 
 def test_a_person_cannot_take_an_environment_back_to_nothing():

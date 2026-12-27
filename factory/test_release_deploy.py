@@ -9,8 +9,8 @@ import json
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
-from test_release import cli, factory, load, pull, refused, rows, swapped
-from test_release_hold import all_rows, held
+from test_release import cli, factory, load, pull, record, refused, rows, swapped
+from test_release_hold import all_rows, created, held
 from test_release_step import GREEN, PENDING, RED, WATCH, Checks, push, states
 
 release = load()
@@ -388,17 +388,194 @@ def test_a_step_that_died_around_the_dispatch_asks_before_it_sends():
                 assert len(s.platform.sent) == 1
 
 
-def test_a_platform_that_cannot_be_read_decides_nothing():
+def test_a_platform_that_cannot_be_read_decides_nothing_until_the_deadline():
     with site("staging") as (f, s):
         push(f, "b.txt")
         s.step(0)
-        for minute, why in ((1, "timeout"), (4.5, "bad sha"), (200, "timeout")):
+        for minute, why in ((1, "timeout"), (4.5, "bad sha"), (14.9, "timeout")):
             s.platform.says["deploy"] = AdapterError(why)
             s.step(minute)
             assert s.state == "deploying-staging" and held(f) is None and len(s.platform.sent) == 1, why
+        s.step(15)
+        assert s.state == "rolling-back" and "nobody could say" in s.last["reason"] and "timeout" in s.last["reason"], s.last
+        assert s.platform.sent[-1] == ("rollback", "staging", f.first), "what may be there was never found healthy"
+
+
+def test_a_deploy_first_seen_done_after_the_deadline_was_not_healthy_in_time():
+    for unread in (False, True):  # design 4.2: no healthy result by the deadline counts as unhealthy, whoever was slow
+        with site("staging") as (f, s):
+            push(f, "b.txt")
+            s.step(0)
+            if unread:
+                s.platform.says["deploy"] = AdapterError("timeout")
+                for minute in (1, 14):
+                    s.step(minute)
+                s.platform.says["deploy"] = "success"
+            s.step(15)
+            assert s.state == "rolling-back" and "not found healthy by its deadline" in s.last["reason"], s.last
+            assert "not done" not in s.last["reason"], "the revert says what happened"
+
+
+def test_a_deploy_whose_run_may_be_on_its_way_is_not_abandoned():
+    with site("staging", "canary") as (f, s):
+        push(f, "b.txt")
+        s.step(0)
+        s.platform.says["deploy"] = "running"
+        s.step(1)
+        res = cli("abandon", s.last["id"], stdin="too slow")
+        assert res.returncode == 1 and "staging" in res.stderr and s.state == "deploying-staging", res.stderr
+        release.halt(s.p, "open-failed", "a typo")  # a stop that is not about its runs
+        assert cli("abandon", s.last["id"], stdin="too slow").returncode == 1 and s.state == "deploying-staging"
+        cli("clear-hold", stdin="a typo")
         s.platform.says["deploy"] = "success"
-        s.step(201)
-        assert s.state == "rolling-back" and "deadline" in s.last["reason"], "nobody saw it healthy in time"
+        for minute in (2, 3, 4, 5):
+            s.step(minute)
+        assert s.state == "deploying-canary"
+        s.platform.says["deploy"] = AdapterError("duplicate")
+        assert "roll" in refused(s.step, 6) and held(f)["why"] == "duplicate"
+        res = cli("abandon", s.last["id"], stdin="cancelled both")
+        assert res.returncode == 1 and s.state == "deploying-canary", "staging would keep a commit that is not known-good"
+        release.roll_back(s.p, "canary", s.tools, s.at(7))
+        for minute in range(8, 20):
+            refused(s.step, minute)
+        assert s.state == "rolled-back" and s.platform.live == {"staging": (f.first, D1), "canary": (f.first, D1)}
+
+
+def test_a_canary_deploy_that_was_refused_still_takes_staging_back():
+    with site("staging", "canary") as (f, s):
+        push(f, "b.txt")
+        for minute in (0, 1, 2, 3):
+            s.step(minute)
+        s.platform.refuses["deploy"], s.platform.says["deploy"] = "HTTP 403", "pending"
+        s.step(4)
+        assert s.state == "deploying-canary" and s.last["refused"] == "HTTP 403"
+        assert "HTTP 403" in refused(s.step, 8.5) and (s.state, s.last["env"]) == ("rolling-back", "canary"), s.last
+        for minute in range(9, 20):
+            refused(s.step, minute)
+        assert s.state == "rolled-back" and s.platform.live == {"staging": (f.first, D1), "canary": (f.first, D1)}
+
+
+def test_a_commit_that_was_green_in_time_does_not_run_out_of_it_later():
+    with site("staging") as (f, s):
+        sha, = push(f, "b.txt")
+        f.github(count=True, pulls=[pull(7, sha)])
+        cli("hold", stdin="a demo on staging")
+        s.step(1)
+        assert states(s.p) == {sha: "watching-ci"}
+        for minute in (61, 200):  # somebody runs a check again while it waits
+            s.step(minute, Checks(PENDING))
+            assert states(s.p) == {sha: "watching-ci"} and held(f)["why"] == "operator", s.last
+        cli("clear-hold", stdin="over")
+        s.step(201, Checks(PENDING))
+        assert states(s.p) == {sha: "watching-ci"} and not s.platform.sent, "it is not green now"
+        s.step(202)
+        assert states(s.p) == {sha: "deploying-staging"}
+    with site("staging") as (f, s):
+        sha, = push(f, "b.txt")
+        cli("hold", stdin="a demo on staging")
+        s.step(1)
+        s.step(61, Checks(RED))
+        assert states(s.p) == {sha: "ci-red"}, "a check that fails when it is run again still counts"
+    with site("staging") as (f, s):
+        sha, = push(f, "b.txt")
+        cli("hold", stdin="a demo on staging")
+        s.step(1, Checks(None))
+        s.step(61, Checks(PENDING))
+        assert states(s.p) == {sha: "ci-red"}, "nobody ever saw it green"
+
+
+def test_the_newest_commit_is_the_last_one_on_the_base_not_the_last_one_opened():
+    with site("staging") as (f, s):
+        older, tip = push(f, "b.txt", "c.txt")
+        f.github(count=True, pulls=[pull(7, older), pull(8, tip)])
+        assert cli("open", tip).returncode == 0
+        s.step(0, Checks(**{older: GREEN, tip: PENDING}))
+        assert states(s.p) == {older: "deploying-staging", tip: "watching-ci"}
+        for minute in range(1, 8):
+            s.step(minute, Checks(RED))
+        assert states(s.p) == {older: "healthy", tip: "ci-red"} and held(f)["why"] == "ci-red" and len(created(f)) == 1
+    with site("staging") as (f, s):
+        sha, = push(f, "b.txt")
+        for minute in range(5):
+            s.step(minute)
+        assert s.state == "healthy" and cli("open", f.first).returncode == 0
+        for minute in range(5, 9):
+            s.step(minute)
+        assert states(s.p) == {f.first: "superseded", sha: "healthy"} and s.platform.sent == [("deploy", "staging", sha)]
+
+
+def test_a_release_whose_parts_have_another_shape_is_refused_not_a_crash():
+    with site("staging") as (f, s):
+        sha, = push(f, "b.txt")
+        for minute in (0, 1, 2):
+            s.step(minute)
+        path = record(f, sha)
+        good = json.loads(path.read_text())
+        home, seen = good["health"]["home"], good["health"]["home"]["last"]
+        for bad in ({"health": {"home": "x"}}, {"health": {"home": {}}}, {"health": {"home": {"passes": 1, "last": "x"}}},
+                    {"health": {"home": {"passes": 1, "last": {"at": "soon"}}}}, {"health": {"home": {**home, "last": {}}}},
+                    {"health": {"home": {**home, "last": {**seen, "at": 7}}}}, {"health": {"home": {**home, "passes": "9"}}},
+                    {"health": {"home": {**home, "passes": True}}}, {"health": {"home": {**home, "passes": -1}}},
+                    {"health": {"home": {**home, "last": {**seen, "at": "9999-12-31T23:59:59Z"}}}},
+                    {"artifact": {}}, {"artifact": {**good["artifact"], "sha": "main"}},
+                    {"artifact": {**good["artifact"], "digest": "latest"}}, {"artifact": {**good["artifact"], "digest": 7}},
+                    {"previous": {"staging": 7}}, {"previous": {"staging": None, "canary": []}},
+                    {"dispatches": [7]}, {"dispatches": ["soon"]}, {"dispatches": [["x"]]}, {"undo": [7]},
+                    {"deadline": "9999-12-31T23:59:59Z"}, {"infra_since": "9999-12-31T23:59:59Z"}):
+            path.write_text(json.dumps({**good, **bad}))
+            assert path.parent.name in refused(s.step, 3), bad
+            assert not (f.folder / "hold.json").exists() and len(s.platform.sent) == 1, bad
+        path.write_text(json.dumps(good))
+        kept = (f.home / "config.json").read_text()
+        for deep in ("[" * 200_000, '{"runner": "docker", "x": ' + "[" * 200_000 + "]" * 200_000 + "}"):
+            (f.home / "config.json").write_text(deep)
+            assert "config.json" in refused(s.step, 3)
+        (f.home / "config.json").write_text(kept)
+        s.step(3)
+        s.step(4)
+        assert s.state == "healthy"
+
+
+def test_a_process_killed_at_any_change_of_a_release_loses_no_row_and_writes_none_twice():
+    for sick in (False, True):
+        with site("staging", "canary") as (f, s):
+            s.configure(environments=[{**e, "deadline_minutes": 120} for e in s.block["environments"]])
+            push(f, "b.txt")
+            killed, dead, real = set(), [], (release.write, release.add)
+
+            def lives(change, path, data):
+                if dead:
+                    raise SystemExit("killed")  # nor does it tidy up behind itself
+                change(path, data)
+                about = path.name, *(data.get(k) for k in ("state", "env", "from", "to")), "unlogged" in data
+                if path.name in ("release.json", "releases.jsonl", "known-good.json") and about not in killed:
+                    killed.add(about)
+                    dead.append(about)
+                    raise SystemExit("killed")
+
+            with swapped(release, write=lambda *x: lives(real[0], *x), add=lambda *x: lives(real[1], *x)):
+                for minute in range(110):
+                    dead.clear()
+                    if sick and s.releases() and s.state == "verifying-canary":
+                        s.prober.bad = {HOME["url"]: {**GONE, "error": "not-allowed"}}
+                    elif s.releases() and s.state == "rolling-back":
+                        s.prober.bad = {}
+                    try:
+                        s.step(minute)
+                    except SystemExit:
+                        continue
+                    if s.state in release.TERMINAL:
+                        break
+            found = [(x["from"], x["to"], x["env"]) for x in rows(f)]
+            forward = [(None, "watching-ci", None), ("watching-ci", "deploying-staging", "staging"),
+                       ("deploying-staging", "verifying-staging", "staging"),
+                       ("verifying-staging", "deploying-canary", "canary"),
+                       ("deploying-canary", "verifying-canary", "canary")]
+            assert found == forward + ([("verifying-canary", "healthy", "canary")] if not sick else [
+                ("verifying-canary", "rolling-back", "canary"), ("rolling-back", "rolling-back", "canary"),
+                ("rolling-back", "rolled-back", "staging")]), found
+            assert len(killed) > 12 and [e["row"] for folder, e in s.proved if folder == f.folder] == all_rows(f)
+            assert "unlogged" not in s.last, "it is in the file only between the two"
 
 
 def test_two_runs_for_one_release_stop_everything_without_a_rollback():

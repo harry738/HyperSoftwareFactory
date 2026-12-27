@@ -130,6 +130,26 @@ def test_after_30_minutes_a_person_has_to_look():
         assert s.state == "healthy" and [x[0] for x in s.platform.sent] == ["deploy"]
 
 
+def test_a_clock_that_steps_back_ends_no_outage():
+    with site("staging") as (f, s):
+        verifying(f, s, 2)
+        deadline, s.prober.bad = due(s), {HOME["url"]: DEAD, API["url"]: DEAD}
+        s.step(3.5)
+        since = s.last["infra_since"]
+        assert since == f"{s.at(3.5):%Y-%m-%dT%H:%M:%SZ}"
+        for minute in (2.1, 3.4, 0):
+            s.step(minute)
+            assert (s.last["infra_since"], due(s)) == (since, deadline), "nobody gave an answer"
+        assert "prober" in refused(s.step, 33.5), "the 30 minutes run from the same moment"
+    with site("staging") as (f, s):
+        verifying(f, s, 2)
+        deadline, s.prober.bad = due(s), {HOME["url"]: DEAD, API["url"]: DEAD}
+        s.step(3.5)
+        s.prober.bad = {}
+        s.step(2.1)
+        assert s.last["infra_since"] is None and due(s) == deadline, "it is back, and the deadline is never earlier"
+
+
 if __name__ == "__main__":
     for name, test in list(globals().items()):
         if name.startswith("test_") and callable(test):

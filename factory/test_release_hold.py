@@ -187,6 +187,55 @@ def test_a_person_holds_the_merges_and_only_a_person_lets_go():
         assert (row["kind"], row["operator"], row["reason"]) == ("clear-hold", "octo-operator", "the demo is over"), row
 
 
+def test_a_persons_hold_outlives_the_one_it_was_asked_on_top_of():
+    for abandoned in (False, True):
+        with factory() as f:
+            p = release.project()
+            release.start(p)
+            sha, = red(f, p, "b.txt")
+            r, = release.releases(p)
+            assert cli("hold", stdin="freeze for an audit").returncode == 0
+            hold = held(f)
+            assert (hold["why"], hold["release"], hold["revert_pr"]) == ("ci-red", r["id"], 99), hold
+            assert "freeze for an audit" in cli("status").stdout and "ci-red" in cli("status").stdout
+            assert "freeze for an audit" in cli("hold", stdin="another").stderr and held(f) == hold, "a second one is refused"
+            release.step(p, WATCH, Checks(RED))
+            assert held(f) == hold
+            if abandoned:
+                assert cli("abandon", r["id"], stdin="a flaky check").returncode == 0
+            else:
+                merge_revert(f, 99, f"factory/revert-{r['id']}", [pull(7, sha)])
+            release.step(p, WATCH, Checks(PENDING))
+            assert states(p)[sha] == ("abandoned" if abandoned else "reverted")
+            hold = held(f)
+            assert (hold["why"], hold["reason"], hold["release"]) == ("operator", "freeze for an audit", None), hold
+            assert cli("clear-hold", stdin="the audit is over").returncode == 0 and held(f) is None
+    with factory() as f:
+        p = release.project()
+        release.start(p)
+        red(f, p, "b.txt")
+        before = held(f)
+        cli("hold", stdin="freeze for an audit")
+        assert cli("clear-hold", stdin="the audit is over").returncode == 0 and held(f) == before, "what is red stays held"
+        assert "abandon" in cli("clear-hold", stdin="that too").stderr and held(f) == before
+
+
+def test_a_stop_on_top_of_a_persons_hold_does_not_end_it():
+    with factory() as f:
+        p = release.project()
+        release.start(p)
+        cli("hold", stdin="freeze for an audit")
+        refused(release.cmd_open, p, "0" * 40)
+        assert (held(f)["why"], held(f)["operator_only"]) == ("open-failed", True)
+        assert "freeze for an audit" in cli("status").stdout and "freeze" in cli("hold", stdin="another").stderr
+        assert cli("clear-hold", stdin="a typo").returncode == 0
+        assert (held(f)["why"], held(f)["reason"]) == ("operator", "freeze for an audit"), held(f)
+        assert not release.operator_only(held(f)) and cli("clear-hold", stdin="over").returncode == 0 and held(f) is None
+        refused(release.cmd_open, p, "0" * 40)
+        assert cli("hold", stdin="freeze for an audit").returncode == 0 and release.operator_only(held(f))
+        assert cli("clear-hold", stdin="a typo").returncode == 0 and held(f)["why"] == "operator"
+
+
 def test_clearing_an_operators_hold_leaves_what_is_red_held():
     with factory() as f:
         p = release.project()

@@ -249,6 +249,61 @@ def test_a_commit_is_not_deployed_with_other_deploy_files_than_the_ones_on_the_b
         assert states(s.p) == {**states(s.p), good: "watched", newer: "watching-ci"} and len(s.platform.sent) == 2
 
 
+def test_a_commit_with_deploy_files_of_its_own_is_not_deployed_by_the_ones_on_the_base():
+    with stage() as (f, s):
+        minute = rehearse(s, 0)
+        s.configure(enabled=True)
+        own, back = land(f, SCRIPT, "v2\n"), land(f, SCRIPT, "v1\n")
+        s.step(minute, Checks(**{own: GREEN, back: PENDING}))
+        assert (states(s.p)[own], states(s.p)[back]) == ("watched", "watching-ci") and len(s.platform.sent) == 2
+
+
+def test_a_rehearsal_does_not_deploy_a_tip_nobody_watched():
+    with stage() as (f, s):
+        seen = land(f, "a.txt", "x")
+        s.step(0)
+        land(f, "b.txt", "x")
+        release.rehearse(s.p, "staging", s.tools, s.at(1))
+        assert states(s.p)[seen] == "watched" and s.platform.sent == [("deploy", "staging", f.first)], s.platform.sent
+
+
+def test_a_rehearsal_deploys_the_tip_whatever_older_commit_was_opened_after_it():
+    with stage() as (f, s):
+        tip = land(f, "a.txt", "x")
+        s.step(0)
+        assert cli("open", f.first).returncode == 0
+        s.step(1)
+        release.rehearse(s.p, "staging", s.tools, s.at(2))
+        assert s.platform.sent == [("deploy", "staging", tip)], s.platform.sent
+
+
+def test_a_commit_that_goes_green_during_a_rehearsal_waits_for_it():
+    for enabled in (False, True):
+        with stage() as (f, s):
+            release.rehearse(s.p, "staging", s.tools, s.at(0))
+            sha = land(f, "a.txt", "x")
+            s.step(1)
+            assert states(s.p)[sha] == "watching-ci", "nothing is on its way but the rehearsal"
+            s.configure(enabled=enabled)
+            for minute in range(2, 30):
+                s.step(minute)
+                if rehearsals(f):
+                    break
+                assert states(s.p)[sha] == "watching-ci"
+            s.step(minute + 1)
+            assert states(s.p)[sha] == ("deploying-staging" if enabled else "watched") and rehearsals(f)[-1]["ok"] is True
+
+
+def test_actions_that_are_a_link_or_a_submodule_as_a_whole_have_no_digest():
+    with stage() as (f, s):
+        for mode, it in (("120000", f.git("hash-object", "-w", "a.txt")), ("160000", f.first)):
+            f.git("rm", "-r", "-q", "--cached", ".github/actions")
+            f.git("update-index", "--add", "--cacheinfo", f"{mode},{it},.github/actions")
+            f.git("commit", "-q", "-m", "Keep the actions elsewhere")
+            head = f.git("rev-parse", "HEAD")
+            assert ".github/actions" in refused(release.config_digest, s.p, s.block, head, s.tools), mode
+
+
 def test_a_symlink_in_the_deploy_files_is_not_what_was_rehearsed():
     with stage() as (f, s):
         blob = f.git("hash-object", "-w", "a.txt")
@@ -344,6 +399,52 @@ def test_a_rehearsal_that_died_before_its_row_enables_nothing():
                 pass
         s.configure(enabled=True)
         assert s.state == "rehearsed" and not rehearsals(f) and not deploys(f, s, 30, "a.txt")
+
+
+def test_a_rehearsal_that_failed_counts_before_it_says_so():
+    with stage() as (f, s):
+        minute = rehearse(s, 0)
+        block = release.deploy_rule(s.p)
+        assert release.unready(s.p, block, f.first, s.at(minute), s.tools) is None
+        s.prober.bad = {HOME["url"]: {**GONE, "error": "not-allowed"}}
+        release.rehearse(s.p, "staging", s.tools, s.at(minute))
+        s.step(minute + 1)
+        s.step(minute + 2)
+        s.prober.bad = {}
+        assert s.state == "rolling-back"
+        real_add, real_advance = release.add, release.advance
+
+        def add(path, row):
+            real_add(path, row)
+            if path.name == "rehearsals.jsonl":
+                raise KeyboardInterrupt
+
+        def advance(p, r, to, **fields):
+            real_advance(p, r, to, **fields)
+            raise KeyboardInterrupt
+
+        with swapped(release, add=add, advance=advance):  # killed right after the first of the two that it writes
+            try:
+                run(s, minute + 3)
+            except KeyboardInterrupt:
+                pass
+            else:
+                raise AssertionError("it ended without either")
+        assert release.unready(s.p, block, f.first, s.at(minute + 9), s.tools), "the one that passed is not the newest"
+        run(s, minute + 10)
+        assert s.state == "rehearsal-failed" and rehearsals(f)[-1]["ok"] is False
+
+
+def test_a_person_can_take_another_environment_back_during_a_rehearsal():
+    with stage("staging", "canary") as (f, s):
+        release.rehearse(s.p, "staging", s.tools, s.at(0))
+        s.platform.live["canary"] = ("b" * 40, D1)
+        release.roll_back(s.p, "canary", s.tools, s.at(1))
+        run(s, 2)
+        assert s.platform.live == {"staging": (f.first, D1), "canary": (f.first, D1)} and s.state == "rehearsal-failed"
+        row, = rehearsals(f)
+        assert (row["env"], row["ok"], row["from_sha"]) == ("staging", False, f.first) and "a person" in row["reason"], row
+        assert [x[1] for x in s.platform.sent] == ["staging", "canary", "staging"], s.platform.sent
 
 
 def test_a_rehearsal_nobody_can_follow_or_that_a_person_ends_is_taken_back():

@@ -10,7 +10,7 @@ import re
 import sys
 from datetime import timedelta
 
-from test_release import BIN, refused
+from test_release import BIN, refused, swapped
 from test_release_deploy import API, D1, D2, HOME, release
 from test_release_hold import held
 from test_release_rehearsal import land, rehearsals, stage
@@ -109,6 +109,27 @@ def test_a_rehearsal_a_deploy_and_a_rollback_through_the_real_adapter():
         github.fails.add("rollback")
         release.roll_back(s.p, "staging", s.tools, s.at(minute))
         assert "failed" in refused(step, minute + 1) and held(f)["operator_only"] is True
+
+
+def test_a_deploy_whose_record_cannot_be_read_is_taken_back_at_its_deadline():
+    with stage() as (f, s):
+        prober.ALLOW = f.tmp / "health"
+        github = GitHub(f.repo, f.first)
+        s.tools = s.tools._replace(adapter=github, probe=ask_prober({}))
+        s.configure(enabled=True)
+        with swapped(release, rehearsed=lambda *args: True):
+            sha, real = land(f, "a.txt", "x"), github.deployment
+            github.deployment = lambda x: {**real(x), "payload": {"digest": "sha256:none"}} if x == sha else real(x)
+            for minute, state in ((0, "deploying-staging"), (1, "deploying-staging"), (14.9, "deploying-staging"),
+                                  (15, "rolling-back"), (16, "rolling-back"), (17, "rolling-back"), (18, "rolling-back"),
+                                  (19, "rolled-back")):
+                github.now = f"{s.at(minute):%Y-%m-%dT%H:%M:%SZ}"
+                s.step(minute)
+                assert s.state == state, (minute, s.last)
+                if state == "deploying-staging" and minute:
+                    assert github.deployments["staging"][0]["sha"] == sha, "it is live, and nobody can say what it is"
+        assert "bad digest" in s.last["reason"] and github.deployments["staging"][0]["sha"] == f.first
+        assert held(f)["why"] == "rolled-back"
 
 
 def test_what_the_prober_says_no_to_is_the_apps_and_what_breaks_it_is_not():

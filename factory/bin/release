@@ -5,10 +5,13 @@ Usage:
   release open <sha>   start watching a commit on origin/<base>; a commit that has a release keeps it. A sha that is
                        not on it is an open that failed: it holds everything for a person
   release status       the releases that are still open, any hold, and how far the watch has come
-  release hold         hold the factory's merges until a person clears it. Reads the reason from standard input
-  release clear-hold   clear the hold. Reads the reason from standard input. What is still red is held again at once
-  release abandon <id> give up on a release that is stuck, a red one that no revert will undo for example, and let go
-                       of what it held. Reads the reason from standard input. Its revert PR, if any, stays open
+  release hold         hold the factory's merges until a person clears it, whatever else holds them. Reads the reason from
+                       standard input
+  release clear-hold   clear one hold: a stop that waits for a person, else the hold a person asked for, else the one there
+                       is. Reads the reason from standard input. What is still red is held again at once
+  release abandon <id> give up on a red release that no revert will undo for example, or on a deploy to the first
+                       environment of which two runs were found, and let go of what it held. Reads the reason from
+                       standard input. Its revert PR, if any, stays open
 
 <sha> is the full 40-character sha. Needs FACTORY_HOME and FACTORY_PROJECT, as `factory` sets them. The design is
 reference/design/rm016-release.md. Nothing in the engine calls this yet: start(), step() (the post-merge watch, what a
@@ -74,9 +77,11 @@ FIELDS = {"schema_version": (NUMBER,), "id": (TEXT,), "kind": (TEXT,), "merge_sh
           "hsf": (TEXT,), "opened": (TEXT,), "updated": (TEXT,)}  # of a release.json, schema_version 1
 # What a release has besides, once it is deployed: when its run was asked for, each time, and what the adapter said last.
 # Once it is taken back: the environments still to do, the one in `env` first, and whether that one's run is done. Then
-# settled: why its commit no longer has to come off the base. A rehearsal has the config_digest it began with.
-EXTRA = {"dispatches": (list,), "refused": (TEXT, NULL), "undo": (list,), "rolled": (bool,), "settled": (TEXT, NULL),
-         "config_digest": (TEXT,)}
+# lost: which of those rollbacks failed. settled: why its commit no longer has to come off the base, and undone_by the
+# commit that took it off. green: when its checks were first seen to pass. A rehearsal has the config_digest it began with.
+# unlogged: the row of the change that was just made, until it is in releases.jsonl.
+EXTRA = {"dispatches": (list,), "refused": (TEXT, NULL), "undo": (list,), "rolled": (bool,), "lost": (TEXT,),
+         "settled": (TEXT, NULL), "undone_by": (TEXT,), "green": (TEXT,), "config_digest": (TEXT,), "unlogged": (dict,)}
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 ID = re.compile(r"[0-9]{14}-[0-9a-f]{12}")
@@ -89,6 +94,7 @@ REPLY = {"ok": (bool,), "status": (NUMBER, NULL), "ms": (NUMBER,), "matched": (b
 TARGET = {"dns", "refused-address", "tls", "connect", "timeout", "not-allowed"}  # a probe's errors that are the app's
 MAX_COMMITS = 50  # a pull request with more is reverted by hand
 UNREAD = ("(checks not read)", "pending", "pending")  # commit_checks adds it for pages of checks it could not read
+FAILED = "rollback-failed"
 MARKER = "<!-- factory -->"  # on everything the factory posts, as in factory/bin/job
 TEMP = "factory-revert-"  # starts the name of the temporary folder a revert is made in, inside releases/
 # Before every git command: a hook can be a file of the tree that git just checked out, which agents wrote
@@ -130,7 +136,7 @@ def moment(text):
     """The time now() wrote, or None for any other text."""
     try:
         at = datetime.strptime(text, TIME)
-    except ValueError:
+    except (ValueError, TypeError):  # TypeError: it is no text
         return None
     return at.replace(tzinfo=timezone.utc) if at.strftime(TIME) == text else None  # strptime takes other digits too
 
@@ -315,13 +321,29 @@ def read(path):
     return data
 
 
+def whole(r):
+    """Whether the parts of a release are what the engine writes there: load() has seen that each is of its type."""
+    def when(x):  # a time that minutes can still be added to
+        return moment(x) is not None and x < "9000"
+
+    def check(x):
+        return isinstance(x, dict) and type(x.get("passes")) is int and x["passes"] >= 0 and (
+            isinstance(x.get("last"), dict) and when(x["last"].get("at")))
+
+    art = r["artifact"]
+    return (all(r[k] is None or when(r[k]) for k in ("dispatched_at", "deadline", "infra_since"))
+            and all(map(when, r.get("dispatches", []))) and all(map(check, r["health"].values()))
+            and all(type(x) in (TEXT, NULL) for x in r["previous"].values())
+            and all(isinstance(x, str) for x in r.get("undo", []))
+            and (art is None or good_entry({**art, "release": None}) and type(art.get("run_id")) is int))
+
+
 def load(path):
     r = read(path)
     if not (r and all(type(r.get(k, ...)) in kinds for k, kinds in FIELDS.items()) and r["schema_version"] == 1
             and r["id"] == path.parent.name and r["state"] in {*TRANSITIONS, *TERMINAL}
             and SHA.fullmatch(r["merge_sha"]) and moment(r["opened"])
-            and all(type(r[k]) in kinds for k, kinds in EXTRA.items() if k in r)
-            and all(r[k] is None or moment(r[k]) for k in ("dispatched_at", "deadline", "infra_since"))
+            and all(type(r[k]) in kinds for k, kinds in EXTRA.items() if k in r) and whole(r)
             and all(r[k] is None or r[k] > 0 for k in ("pr", "revert_pr"))):
         raise Refused(f"cannot read {path}: it is not a release this engine wrote")
     return r
@@ -334,7 +356,7 @@ def releases(p):
 
 
 def new_id(p, sha):
-    """The next id: now, or a second after the newest id when the clock is not past it, so ids keep merge order."""
+    """The next id: now, or a second after the newest id when the clock is not past it, so ids keep the order of opening."""
     at = datetime.now(timezone.utc)
     if newest := max((x.name for x in p.folder.glob("*-*") if ID.fullmatch(x.name)), default=None):
         try:
@@ -359,10 +381,14 @@ def policy_id(p):
         raise Refused(f"cannot read the config or {proc.POLICY_REVISIONS}: {type(e).__name__}: {e}") from None
 
 
-def log(p, row):
-    """Append a row to releases.jsonl. Every row has the same keys, null where it has nothing to say."""
+def full(row):
+    """A row of releases.jsonl: every one has the same keys, null where it has nothing to say."""
     keys = ("release", "kind", "job", "pr", "from", "to", "env", "merge_sha", "artifact", "reason", "policy_id")
-    add(p.folder / "releases.jsonl", {"at": now(), **dict.fromkeys(keys), **row, "hsf": proc.hsf()})
+    return {"at": now(), **dict.fromkeys(keys), **row, "hsf": proc.hsf()}
+
+
+def log(p, row):
+    add(p.folder / "releases.jsonl", full(row))
 
 
 def rows_in(path):
@@ -397,18 +423,29 @@ def add(path, row):
 
 def put(p, r, was, policy, **more):
     """Write a release in its new state, with the row that says so: both, or what `was` there, None for a new release.
-    The release goes first, as job.json does, so a process killed between the two loses the row. `more` is for the row
-    alone."""
+    The release goes first, as job.json does, and holds the row until that is in its own file: a process killed between
+    the two leaves it to relog(). `more` is for the row alone."""
     path = p.folder / r["id"] / "release.json"
-    r = save(p, r)
-    row = {k: r[k] for k in ("kind", "job", "pr", "env", "merge_sha", "artifact", "reason")}
+    row = full({**{k: r[k] for k in ("kind", "job", "pr", "env", "merge_sha", "artifact", "reason")}, "release": r["id"],
+                "from": was and was["state"], "to": r["state"], "policy_id": policy, **more})
+    r = save(p, {**r, "unlogged": row})
     try:
-        log(p, {**row, "at": r["updated"], "release": r["id"], "from": was and was["state"], "to": r["state"],
-                "policy_id": policy, **more})
+        log(p, row)
     except BaseException:
         write(path, was) if was else patiently(path.unlink)
         raise
+    del r["unlogged"]
+    write(path, r)
     return r
+
+
+def relog(p):
+    """Write the row of each change that a killed process made and did not log, once. Before anything else is changed."""
+    for r in releases(p):
+        if row := r.pop("unlogged", None):
+            if row not in rows_in(p.folder / "releases.jsonl"):
+                add(p.folder / "releases.jsonl", row)
+            write(p.folder / r["id"] / "release.json", r)
 
 
 def moves(r):
@@ -451,20 +488,25 @@ def undone(r):
         r["state"] == "ci-red" or r["state"] in ("rolled-back", "rollback-failed") and not r.get("settled"))
 
 
-def rehold(p, found, cleared=False):
-    """Make hold.json say what the releases do: held for the oldest one that failed and is not reverted yet, or not at
+def rehold(p, found, cleared=False, freeze=None):
+    """Make hold.json say what the releases do: held for the first one that failed and is not reverted yet, or not at
     all. A hold only a person may clear stays, and so does one that names none of the releases there are, unless a
-    person has just cleared it."""
+    person has just cleared it. `freeze` is what a person asked for besides the hold that was cleared: that stays."""
     path = p.folder / "hold.json"
     hold = None if cleared else read(path)
     if hold is not None and (operator_only(hold) or hold.get("release") not in [r["id"] for r in found]):
         return
-    r = next((r for r in found if undone(r)), None)
+    freeze = freeze or frozen(hold)
+    r = min(filter(undone, found), key=lambda r: r["id"], default=None)
     if r:
-        want = {"release": r["id"], "why": r["state"], "reason": r["reason"], "revert_pr": r["revert_pr"]}
+        want = {"release": r["id"], "why": r["state"], "reason": r["reason"], "revert_pr": r["revert_pr"],
+                **({"freeze": freeze} if freeze else {})}
         if hold is None or any(hold.get(k) != v for k, v in want.items()):
             write(path, {**want, "at": now()})
             print(f"{r['id']}: no merges until it is reverted ({r['reason']})")
+    elif freeze:
+        write(path, {"release": None, "why": "operator", "reason": freeze, "at": now(), "revert_pr": None})
+        print(f"still held for the person who asked for it: {freeze}")
     elif cleared or hold is not None:
         patiently(path.unlink)
         print("nothing holds the merges any longer")
@@ -473,6 +515,17 @@ def rehold(p, found, cleared=False):
 def operator_only(hold):
     """Whether a hold stops every step until a person clears it. Any value but a missing one or false does."""
     return bool(hold) and hold.get("operator_only", False) is not False
+
+
+def frozen(hold):
+    """The reason of a person who asked for a hold, or None: the hold is that one, or another that has it as `freeze`."""
+    return (hold.get("reason") if hold.get("why") == "operator" else hold.get("freeze")) if hold else None
+
+
+def says(hold):
+    """What a hold says to a person."""
+    also = f"; and a person holds the merges: {hold['freeze']}" if hold.get("freeze") else ""
+    return f"({hold.get('why')}): {hold.get('reason')}{also}"
 
 
 def standing(p):
@@ -485,13 +538,21 @@ def standing(p):
 
 def halt(p, why, reason, r=None):
     """Hold everything until a person clears it: each later step ends there. Without a release that it is about, a hold
-    on merges that is there keeps its own and the revert PR, and one that is a person's to clear stays as it is."""
+    on merges that is there keeps its own and the revert PR, and what a person asked for is kept too. A stop that is there
+    stays as it is, for what comes after it is found again once that is cleared; but nothing asks about a rollback that
+    failed again, so that one takes the stop over and says both."""
     path = p.folder / "hold.json"
     try:
         hold = {"release": None, "revert_pr": None, **(read(path) or {})}
-        if not operator_only(hold):
-            about = {"release": r["id"], "revert_pr": r["revert_pr"]} if r else {}
-            write(path, {**hold, **about, "why": why, "reason": reason, "at": now(), "operator_only": True})
+        freeze = frozen(hold)
+        if operator_only(hold):
+            said = str(hold.get("reason"))
+            if why != FAILED or reason in said:
+                return
+            reason = reason if said in reason else f"{said}; {reason}"
+        about = {"release": r["id"], "revert_pr": r["revert_pr"]} if r else {}
+        write(path, {**hold, **about, "why": why, "reason": reason, "at": now(), "operator_only": True,
+                     **({"freeze": freeze} if freeze else {})})
     except (Refused, OSError) as e:
         raise Refused(f"{reason} (and the hold could not be written: {e})") from None
 
@@ -606,11 +667,13 @@ def watch_ci(p, r, required, minutes, commit_checks, at):
     except (subprocess.TimeoutExpired, OSError):  # OSError: gh can't be started
         checks = None
     verdict, which = judge(checks, required)
+    if verdict == "green" and "green" not in r:
+        r = save(p, {**r, "green": at.strftime(TIME)})  # a check that is run again later has no time limit of its own
     if verdict == "unread":  # not an answer, so not a red one either, however late it is
         print(f"{r['id']}: the checks of {r['merge_sha'][:12]} can't be read; still watching")
     elif verdict == "red":
         r = advance(p, r, "ci-red", reason=f"ci: {which}")
-    elif verdict == "waiting" and at - moment(r["opened"]) >= timedelta(minutes=minutes):
+    elif verdict == "waiting" and "green" not in r and at - moment(r["opened"]) >= timedelta(minutes=minutes):
         r = advance(p, r, "ci-red", reason=f"ci-timeout: {which}")
     return r, verdict == "green"
 
@@ -636,7 +699,8 @@ def move(p, watch, commit_checks, at, tools):
     """What a step does before its rows go to the evidence."""
     hold = standing(p)
     if operator_only(hold):
-        said = [f"held for a person ({hold.get('why')}): {hold.get('reason')}"]
+        said = [f"held for a person {says(hold)}"]
+        relog(p)
         for r in releases(p):
             if r["state"] == "rolling-back":  # an environment is not left with what failed until a person comes
                 try:
@@ -646,23 +710,23 @@ def move(p, watch, commit_checks, at, tools):
         raise Refused("; ".join(said))
     required, minutes = watch_rule(watch) if watch is not None else (None, None)
     block = deploy_rule(p)
+    place = line(p) if required else {}  # before anything is opened: no answer from git changes nothing
+    relog(p)
     if required:
         reconcile(p)
-    found, green = releases(p), []
+    found, green = in_line(releases(p), place), []
     for n, r in enumerate(found):
         if r["state"] in FLIGHT:
             found[n] = fly(p, r, block, at, tools)
         elif r["state"] == "watching-ci" and required:
             found[n], passed = watch_ci(p, r, required, minutes, commit_checks, at)
-            if passed and block and block.get("enabled"):
+            if passed:
                 green.append(n)
-            elif passed:
-                found[n] = advance(p, found[n], "watched")
         elif r["state"] == "watching-ci":
             print(f"{r['id']}: watching-ci, and the project has no watch block to judge it by")
     rehold(p, found)  # before GitHub is asked for anything: the merges are held whatever it answers
     if green:
-        deploy_newest(p, found, green, block, at, tools)
+        deploy_newest(p, found, green, place, block, at, tools)
     rehold(p, [see_reverted(p, r) if undone(r) else r for r in found])
 
 
@@ -672,8 +736,8 @@ def move(p, watch, commit_checks, at, tools):
 def central():
     try:
         return proc.central_config()
-    except ValueError as e:
-        raise Refused(str(e)) from None
+    except (ValueError, RecursionError) as e:  # RecursionError: nested too deep to read
+        raise Refused(f"cannot read the central config.json: {e}") from None
 
 
 def deploy_rule(p):
@@ -733,9 +797,9 @@ def environment(block, name):
 
 
 def good_entry(x):
-    return (isinstance(x, dict) and isinstance(x.get("sha"), str) and SHA.fullmatch(x["sha"])
-            and type(x.get("release", ...)) in (TEXT, NULL)
-            and (x.get("digest", ...) is None or isinstance(x.get("digest"), str) and DIGEST.fullmatch(x["digest"])))
+    return bool(isinstance(x, dict) and isinstance(x.get("sha"), str) and SHA.fullmatch(x["sha"])
+                and type(x.get("release", ...)) in (TEXT, NULL)
+                and (x.get("digest", ...) is None or isinstance(x.get("digest"), str) and DIGEST.fullmatch(x["digest"])))
 
 
 def known_good(p):
@@ -795,16 +859,44 @@ def unready(p, block, sha, at, tools):
     return None
 
 
-def deploy_newest(p, found, green, block, at, tools):
+def line(p):
+    """The place of each commit on the base's own line, by its sha: the later one landed later."""
+    return {sha: n for n, sha in enumerate(git(p, "rev-list", "--first-parent", "--reverse", tip(p)).split())}
+
+
+def in_line(found, place):
+    """Releases in the order their commits landed, whatever order they were opened in: a person can open one by hand. What
+    no commit asked for comes first, and so does a commit that is not on the line."""
+    return sorted(found, key=lambda r: (place.get(r["merge_sha"], -1) if r["kind"] == "release" else -1, r["id"]))
+
+
+def still_in(found, place, sha):
+    """The id of a release that failed whose commit is in `sha`, and whose revert is not; None without one."""
+    def at(x):
+        return place.get(x, -1)
+    return next((r["id"] for r in found if "undone_by" in r and at(r["merge_sha"]) <= at(sha) < at(r["undone_by"])), None)
+
+
+def deploy_newest(p, found, green, place, block, at, tools):
     """Deploy the newest of the green commits, whose places in `found` are `green`, when nothing else is on its way and
-    nothing is held; until then it waits in watching-ci. The commits before it are in it, so they end superseded. When
-    the project may not deploy they are all just watched. Changes `found`."""
-    newest = found[green[-1]]
-    if flying := next((r["id"] for r in found if r["state"] in FLIGHT), None):  # it may be what makes the project ready
-        print(f"{newest['id']}: green, and waits for {flying}")
+    nothing is held; until then it waits in watching-ci. The commits before it are in it, so they end superseded, and so
+    does one that still has in it what was reverted after it. When the project may not deploy they are all just watched,
+    though not during a rehearsal: that may be what makes the project ready. Changes `found`."""
+    enabled = bool(block and block.get("enabled"))
+    if flying := next((r["id"] for r in found if r["state"] in FLIGHT and (enabled or r["kind"] == "rehearsal")), None):
+        print(f"{found[green[-1]]['id']}: green, and waits for {flying}")
         return
-    if why := unready(p, block, newest["merge_sha"], at, tools):
-        print(f"deploy: {why}")
+    if enabled:
+        for n in list(green):
+            if bad := still_in(found, place, found[n]["merge_sha"]):
+                found[n] = advance(p, found[n], "superseded", reason=f"{bad} failed and is in it, and its revert is newer")
+                green.remove(n)
+        if not green:
+            return
+    newest = found[green[-1]]
+    if not enabled or (why := unready(p, block, newest["merge_sha"], at, tools)):
+        if enabled:
+            print(f"deploy: {why}")
         for n in green:
             found[n] = advance(p, found[n], "watched")
         return
@@ -860,10 +952,13 @@ def chase(p, r, action, sha, at, tools):
         return r, "failed", f"the run of the {action} to {r['env']} failed (run {there['run_id']})"
     if r["refused"] and quiet and state in ("pending", "unread"):
         return r, "nothing" if state == "pending" else "unsure", f"the {action} to {r['env']} was refused: {r['refused']}"
-    if state == "unread":  # not an answer, so never a result, however late it is
+    if late:  # design 4.2: no healthy result by the deadline is an unhealthy one, whoever was slow or could not be read
+        return r, "failed", {
+            "unread": f"nobody could say by its deadline whether the {action} to {r['env']} was done: {error}",
+            "success": f"{r['env']} was not found healthy by its deadline: the {action} was seen to be done only then",
+        }.get(state, f"the {action} to {r['env']} was not done by its deadline")
+    if state == "unread":  # not an answer, so not a result either
         print(f"{r['id']}: the run of its {action} to {r['env']} can't be read, still waiting: {error}")
-    elif late:
-        return r, "failed", f"the {action} to {r['env']} was not done by its deadline"
     elif state == "success":
         return r, "done", there
     elif state == "pending" and quiet:
@@ -888,6 +983,12 @@ def fly(p, r, block, at, tools):
     return how(p, r, environment(block, r["env"]), block, at, tools)
 
 
+def may_end(r):
+    """Whether a deploy can end without a rollback once nothing runs: not in a later environment, for the ones before it
+    would keep its commit, and not in a rehearsal."""
+    return r["kind"] == "release" and r["env"] == next(iter(r["previous"]), None)
+
+
 def deploying(p, r, env, block, at, tools):
     r, how, said = chase(p, r, "deploy", r["merge_sha"], at, tools)
     if how == "wait":
@@ -900,10 +1001,11 @@ def deploying(p, r, env, block, at, tools):
         else:
             return advance(p, r, f"verifying-{env['kind']}", artifact={k: said[k] for k in ("sha", "digest", "run_id")})
     elif how == "duplicate":
-        stop(p, "duplicate", f"{r['id']}: {said}. Look at them, then abandon the release or roll it back", r)
+        stop(p, "duplicate", f"{r['id']}: {said}. Look at them, then roll it back"
+             + (" or abandon the release" if may_end(r) else ""), r)
     elif how in ("nothing", "unsure"):
         halt(p, "adapter", f"{r['id']}: {said}", r)
-        if how == "nothing" and r["kind"] == "release" and r["env"] == next(iter(r["previous"])):  # nothing changed
+        if how == "nothing" and may_end(r):  # nothing changed
             advance(p, r, "abandoned", reason=f"adapter: {said}")
         else:
             back_out(p, r, f"adapter: {said}", block, at, tools)
@@ -935,6 +1037,8 @@ def verify(p, r, env, block, at, tools):
     that one stays as it is and nothing is decided; the deadline moves by the time that took once it is over."""
     # ponytail: outages that come and go move it each time, with no limit on their sum. The merges are held meanwhile
     health, refused, since, dark = dict(r["health"]), [], r["infra_since"], False
+    if since:  # a clock that steps back ends no outage: from its start on, a check without an answer is due
+        at = max(at, moment(since))
     if not since and at >= moment(r["deadline"]):
         short = [k for k in env["health"] if health.get(k, {}).get("passes", 0) < block["health"][k]["passes"]]
         return r, f"{r['env']} was not healthy within {env['deadline_minutes']} minutes: {', '.join(short) or 'too late'}"
@@ -986,19 +1090,27 @@ def verifying(p, r, env, block, at, tools):
 # ---- Rollback ---------------------------------------------------------------
 
 
-def back_out(p, r, why, block, at, tools, by=None):
-    """Take a release back out of the environments it was put in: the one it is in first, staging last."""
+def back_out(p, r, why, block, at, tools, by=None, name=None):
+    """Take a release back out of the environments it was put in: the one it is in first, staging last. Before them comes
+    the one a person named, when the release has not come that far."""
     names = list(r["previous"])
     undo = names[names.index(r["env"])::-1]
-    r = advance(p, r, "rolling-back", by=by, reason=why, undo=undo, rolled=False,
+    if name and name not in undo:
+        undo.insert(0, name)
+    r = advance(p, r, "rolling-back", by=by, reason=why, undo=undo, rolled=False, previous=with_env(p, r, name),
                 **flight(environment(block, undo[0]), at, r["dispatched_at"]))
-    return go_back(p, r, tools)
+    return go_back(p, r, block, at, tools)
 
 
-def go_back(p, r, tools):
+def with_env(p, r, name):
+    """`previous` of a release, with an environment that a person wants back too. The release's own stay first."""
+    return r["previous"] if name in (None, *r["previous"]) else {**r["previous"], name: known_good(p)[name]["release"]}
+
+
+def go_back(p, r, block, at, tools):
     """Ask for the rollback of the environment a release is in, once it says so."""
     good, why = target(p, r["env"])
-    return dispatch(p, r, "rollback", good["sha"], tools) if good else lost(p, r, why)
+    return dispatch(p, r, "rollback", good["sha"], tools) if good else lost(p, r, why, block, at, tools)
 
 
 def target(p, name):
@@ -1010,15 +1122,41 @@ def target(p, name):
     return good, None if good else f"{name} has no known-good release to go back to"
 
 
-def lost(p, r, why):
-    """A rollback that failed is never tried again: what runs there now is for a person to find out."""
-    why = "; ".join(filter(None, (r["reason"], f"its rollback failed: {why}")))
-    halt(p, "rollback-failed", f"{r['id']}: {why}", r)
-    if r["kind"] == "rehearsal":
-        conclude(p, r, why)
+def lost(p, r, why, block, at, tools):
+    """A rollback that failed is never tried again: what runs there now is for a person to find out. The environments
+    that are still to do are taken back all the same, under the hold."""
+    r = {**r, "lost": "; ".join(filter(None, (r.get("lost"), f"the rollback of {r['env']} failed: {why}")))}
+    said = both(r)
+    halt(p, FAILED, f"{r['id']}: {said}", r)
+    if r["undo"][1:]:
+        next_back(p, r, block, at, tools)
     else:
-        advance(p, r, "rollback-failed", reason=why)
-    raise Refused(f"{r['id']}: {why}")
+        ended(p, r)
+    raise Refused(f"{r['id']}: {said}")
+
+
+def both(r):
+    """Why a release was taken back, and which of its rollbacks failed."""
+    return "; ".join(filter(None, (r["reason"], r.get("lost"))))
+
+
+def ended(p, r):
+    """End a release that was taken back with a rollback that failed: a stop for a person, also when that one was cleared
+    before the last environment was done."""
+    halt(p, FAILED, f"{r['id']}: {both(r)}", r)
+    if r["kind"] == "rehearsal":
+        conclude(p, r, both(r))
+    else:
+        advance(p, r, FAILED, reason=both(r))
+    raise Refused(f"{r['id']}: {both(r)}")
+
+
+def next_back(p, r, block, at, tools):
+    """Go on with the next environment that a release has to be taken out of. The row is about the one that is done."""
+    was, undo = r, r["undo"][1:]
+    r = {**r, "undo": undo, "rolled": False, **flight(environment(block, undo[0]), at, r["dispatched_at"])}
+    row = {"env": was["env"], "health": was["health"], "reason": both(was) or None}
+    return go_back(p, put(p, r, was, policy_id(p), **row), block, at, tools)
 
 
 def misplaced(name, good, tools):
@@ -1034,34 +1172,30 @@ def misplaced(name, good, tools):
 def rolling_back(p, r, env, block, at, tools):
     good, why = target(p, r["env"])
     if not good:
-        return lost(p, r, why)
+        return lost(p, r, why, block, at, tools)
     if r["rolled"]:
         r, why = verify(p, r, env, block, at, tools)
         waits = why is None
     else:
         r, how, why = chase(p, r, "rollback", good["sha"], at, tools)
-        waits = how == "wait"
-        if waits and at >= moment(r["deadline"]):
-            waits, why = False, f"nobody could say by its deadline whether the rollback of {r['env']} was done"
-        elif how == "done":
-            why = None
+        waits, why = how == "wait", None if how == "done" else why
     if waits:
         return r
     if why:
-        return lost(p, r, why)
+        return lost(p, r, why, block, at, tools)
     try:  # also once it is healthy: a deploy that went on all the while may have ended after its rollback
         why = misplaced(r["env"], good, tools)
     except Refused as e:
         print(f"{r['id']}: still waiting: {e}")
         return r
     if why:
-        return lost(p, r, why)
+        return lost(p, r, why, block, at, tools)
     if not r["rolled"]:
         return save(p, {**r, "rolled": True})
-    if undo := r["undo"][1:]:
-        was, env = r, environment(block, undo[0])
-        r = {**r, "undo": undo, "rolled": False, **flight(env, at, r["dispatched_at"])}
-        return go_back(p, put(p, r, was, policy_id(p), env=was["env"], health=was["health"]), tools)
+    if r["undo"][1:]:
+        return next_back(p, r, block, at, tools)
+    if r.get("lost"):
+        return ended(p, r)
     if r["kind"] == "rehearsal":
         return conclude(p, r, r["reason"] or changed(p, r, block, tools), good["sha"])
     return advance(p, r, "rolled-back")
@@ -1079,19 +1213,25 @@ def launch(p, kind, state, sha, env, good, at, login, **fields):
 
 def roll_back(p, name, tools, at=None):
     """Take an environment back to its known-good release now, for a person, whatever holds the merges. A release that
-    is on its way is taken back as a whole; without one this is a release of its own. step() sees it through."""
+    is on its way is taken back as a whole, after this environment when it was not in that one yet; one that is being
+    taken back already goes on with this one. Without either this is a release of its own. step() sees it through."""
     with locked(p):
         at, block = at or datetime.now(timezone.utc), deploy_rule(p)
         env, (good, why) = environment(block, name), target(p, name)
         if tools is None or not good:
             raise Refused("there is no adapter to roll back with" if tools is None else why)
+        relog(p)
+        why = f"a person asked for a rollback of {name}"
         if r := next((r for r in releases(p) if r["state"] in FLIGHT), None):
-            if r["state"] == "rolling-back":
-                raise Refused(f"{r['id']} is being rolled back already")
-            return back_out(p, r, f"a person asked for a rollback of {name}", block, at, tools, by=asker(p))
+            if r["state"] != "rolling-back":
+                return back_out(p, r, why, block, at, tools, by=asker(p), name=name)
+            if name in r.get("undo", []):
+                raise Refused(f"{r['id']} is taking {name} back already")
+            return put(p, {**r, "undo": [*r.get("undo", []), name], "previous": with_env(p, r, name),
+                           "reason": "; ".join(filter(None, (r["reason"], why)))}, r, policy_id(p), operator=asker(p))
         r = launch(p, "rollback", "rolling-back", good["sha"], env, good, at, asker(p), undo=[name], rolled=False,
-                   reason=f"a person asked for a rollback of {name}")
-        return go_back(p, r, tools)
+                   reason=why)
+        return go_back(p, r, block, at, tools)
 
 
 # ---- Rehearsal --------------------------------------------------------------
@@ -1103,7 +1243,8 @@ def config_digest(p, block, sha, tools):
     on is not in it."""
     name, scripts = os.environ["FACTORY_PROJECT"], block.get("protected_scripts", [])
     workflow, files = f".github/workflows/{block['workflow']}", {}
-    listing = git(p, "--literal-pathspecs", "ls-tree", "-r", "-z", "--full-tree", sha, workflow, ".github/actions/", *scripts)
+    # No slash after the folder: with one, git would leave out a link or a submodule that stands in its place.
+    listing = git(p, "--literal-pathspecs", "ls-tree", "-r", "-z", "--full-tree", sha, workflow, ".github/actions", *scripts)
     for line in filter(None, listing.split("\0")):
         about, path = line.split("\t", 1)
         mode, _, blob = about.split()
@@ -1160,15 +1301,15 @@ def rehearse(p, name, tools, at=None):
         if central().get("runner") != "docker":
             raise Refused("the central runner is not docker, so an agent could write what a rehearsal finds")
         if (hold := standing(p)) is not None:
-            raise Refused(f"held ({hold.get('why')}): {hold.get('reason')}")
+            raise Refused(f"held {says(hold)}")
         found = releases(p)
         if busy := next((r for r in found if r["state"] not in TERMINAL), None):
             raise Refused(f"{busy['id']} is {busy['state']}: a rehearsal has to be alone")
         if why := why or misplaced(name, good, tools):
             raise Refused(why)
         head, cursor = git(p, "rev-parse", "--verify", f"{tip(p)}^{{commit}}"), read(p.folder / "cursor.json") or {}
-        newest = next((r for r in reversed(found) if r["kind"] == "release"), None)
-        seen = newest and newest["state"] in ("watched", "healthy") and newest["merge_sha"] == head == cursor.get("sha")
+        seen = head == cursor.get("sha") and any(  # the tip is the newest there is, whatever was opened after it
+            r["kind"] == "release" and r["merge_sha"] == head and r["state"] in ("watched", "healthy") for r in found)
         sha = head if seen else good["sha"]
         digest = config_digest(p, block, sha, tools)
         if digest != config_digest(p, block, head, tools):
@@ -1189,12 +1330,15 @@ def changed(p, r, block, tools):
 
 def conclude(p, r, why, back=None):
     """End a rehearsal, with its row: `why` it failed or None, and the commit it was taken back to. The row that says it
-    failed is there before anything else can go wrong, the one that says it passed only when nothing can."""
-    to, (good, _) = "rehearsal-failed" if why else "rehearsed", target(p, r["env"])
+    failed is there before anything else can go wrong, the one that says it passed only when nothing can. It is about
+    the environment that was rehearsed, also when a person had another one taken back after it."""
+    name = next(iter(r["previous"]))
+    to, (good, _) = "rehearsal-failed" if why else "rehearsed", target(p, name)
     steps = {x["to"]: x["at"] for x in rows_in(p.folder / "releases.jsonl") if x and x.get("release") == r["id"]}
-    row = {"at": now(), "env": r["env"], "ok": not why, "config_digest": r["config_digest"], "release": r["id"],
-           "from_sha": good and good["sha"], "to_sha": r["merge_sha"], "rolled_back_to": back, "checks": r["health"],
-           "steps": {**steps, to: now()}, "reason": why, "hsf": proc.hsf()}
+    row = {"at": now(), "env": name, "ok": not why, "config_digest": r["config_digest"], "release": r["id"],
+           "from_sha": good and good["sha"], "to_sha": r["merge_sha"], "rolled_back_to": back,
+           "checks": r["health"] if r["env"] == name else {}, "steps": {**steps, to: now()}, "reason": why,
+           "hsf": proc.hsf()}
     path = p.folder / "rehearsals.jsonl"
     if why:
         add(path, row)
@@ -1390,14 +1534,14 @@ def open_revert(p, r):
 
 
 def revert_merged(p, r):
-    """Whether a person merged a release's revert, and this clone has it on the base."""
+    """The commit that a person's merge of a release's revert left, once this clone has it on the base. None until then."""
     pull, = listed([api(p, f"pulls/{r['revert_pr']}")], f"#{r['revert_pr']}", base=dict)
     if not pull.get("merged_at") and pull.get("state") == "closed":
         print(f"{r['id']}: revert PR #{r['revert_pr']} was closed and not merged. It stays held: revert "
               f"{r['merge_sha'][:12]} by hand, then abandon the release, or clear the hold when it was rolled back")
     sha = pull.get("merge_commit_sha")
-    return bool(pull["number"] == r["revert_pr"] and pull.get("merged_at") and pull["base"].get("ref") == p.base
-                and isinstance(sha, str) and on_base(p, sha))
+    return sha if (pull["number"] == r["revert_pr"] and pull.get("merged_at") and pull["base"].get("ref") == p.base
+                   and isinstance(sha, str) and on_base(p, sha)) else None
 
 
 def see_reverted(p, r):
@@ -1406,9 +1550,9 @@ def see_reverted(p, r):
     try:
         if not r["revert_pr"]:
             return open_revert(p, r)
-        if revert_merged(p, r):
-            return advance(p, r, "reverted") if r["state"] == "ci-red" else save(p, {
-                **r, "settled": f"#{r['revert_pr']} is merged"})
+        if sha := revert_merged(p, r):
+            return advance(p, r, "reverted", undone_by=sha) if r["state"] == "ci-red" else save(p, {
+                **r, "settled": f"#{r['revert_pr']} is merged", "undone_by": sha})
     except Refused as e:
         print(f"{r['id']}: its revert has to wait: {e}")
     return r
@@ -1424,25 +1568,30 @@ def cmd_open(p, sha):
 
 
 def cmd_hold(p, reason):
-    """Hold the factory's merges until clear-hold. The hold is there before anything can fail."""
+    """Hold the factory's merges until clear-hold, also when something else holds them now: that may end by itself. The
+    hold is there before anything can fail."""
     with locked(p):
         path = p.folder / "hold.json"
-        if (hold := read(path)) is not None:
-            raise Refused(f"already held ({hold.get('why')}): {hold.get('reason')}")
-        write(path, {"release": None, "why": "operator", "reason": reason, "at": now(), "revert_pr": None})
+        hold = read(path)
+        if frozen(hold):
+            raise Refused(f"already held for a person: {frozen(hold)}")
+        write(path, {"release": None, "why": "operator", "reason": reason, "at": now(), "revert_pr": None}
+              if hold is None else {**hold, "freeze": reason})
         log(p, {"kind": "hold", "reason": reason, "policy_id": policy_id(p), "operator": asker(p)})
     print("held: the factory merges nothing until `release clear-hold`")
 
 
 def cmd_clear_hold(p, reason):
-    """End the hold there is. After one that only a person may clear, a release that failed still holds the merges until
-    its revert is merged; clearing that one too says that its commit may stay on the base."""
+    """End one hold: a stop that only a person may clear, else what a person asked for, else the one there is. After the
+    first two a release that failed still holds the merges until its revert is merged; clearing that one too says that its
+    commit may stay on the base."""
     with locked(p):
         found, hold = releases(p), standing(p)
         if hold is None:
             raise Refused("nothing is held")
         n, r = next(((n, r) for n, r in enumerate(found) if r["id"] == hold.get("release")), (None, None))
-        stays = r and undone(r) and not operator_only(hold)
+        thaws = hold.get("freeze") and not operator_only(hold)
+        stays = r and undone(r) and not operator_only(hold) and not thaws
         if stays and r["state"] == "ci-red":
             raise Refused(f"{r['id']} is {r['state']} and holds the merges until its revert is merged; to go on "
                           f"without that: release abandon {r['id']}")
@@ -1450,7 +1599,13 @@ def cmd_clear_hold(p, reason):
                 "operator": who(p)})
         if stays:
             found[n] = save(p, {**r, "settled": f"the hold was cleared: {reason}"})
-        rehold(p, found, cleared=True)
+        print(f"cleared ({'operator' if thaws else hold.get('why')}): {hold.get('freeze' if thaws else 'reason')}")
+        if thaws:
+            left = {k: v for k, v in hold.items() if k != "freeze"}
+            write(p.folder / "hold.json", left)
+            print(f"still held {says(left)}")
+        else:
+            rehold(p, found, cleared=True, freeze=hold.get("freeze"))
 
 
 def cmd_abandon(p, name, reason):
@@ -1460,6 +1615,11 @@ def cmd_abandon(p, name, reason):
             raise Refused(f"there is no release {name}")
         if "abandoned" not in moves(r):
             raise Refused(f"{name} is a {r['kind']} in {r['state']}: only a red release or a deploy is abandoned")
+        hold = standing(p) or {}
+        if r["state"] != "ci-red" and not (hold.get("why") == "duplicate" and hold.get("release") == name and may_end(r)):
+            raise Refused(f"{name} is {r['state']}: its run may have changed {r['env']} already, so it ends by itself or "
+                          "with a rollback")
+        relog(p)
         advance(p, r, "abandoned", by=who(p), reason=f"{r['reason'] or r['state']}; abandoned: {reason}")
         rehold(p, releases(p))
 
@@ -1469,8 +1629,7 @@ def cmd_status(p):
         found = [r for r in releases(p) if r["state"] not in TERMINAL]
         hold, cursor, good = read(p.folder / "hold.json"), read(p.folder / "cursor.json"), known_good(p)
     if hold is not None:
-        print(f"held ({hold.get('why')}): {hold.get('reason')}"
-              + (f"; revert PR #{hold['revert_pr']}" if hold.get("revert_pr") else ""))
+        print(f"held {says(hold)}" + (f"; revert PR #{hold['revert_pr']}" if hold.get("revert_pr") else ""))
     print(f"watched up to {cursor.get('sha')}" if cursor else "the post-merge watch was never started")
     for name, x in good.items():
         last = last_rehearsal(p, name)
