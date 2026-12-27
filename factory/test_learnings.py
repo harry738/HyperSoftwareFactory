@@ -747,6 +747,7 @@ def test_plain_text_about_code_is_not_taken_for_a_url_or_html():
                  "The slot 12:30/13:00 is skipped.", "Set retry:3/5 in the config.", "Use 16:9/4:3; 1:2/3.",
                  "It cost $1.50/run.",
                  "rows[0]: is the header row.", "The handler f[i](x) is called twice.", "[1]: see the review.",
+                 "[2]: app.py:3 is wrong.",
                  "Tick the box [x]: done.", "Call handlers[k](lambda: 1), then rows[-1]: 12:30.", "[the fix](fix.md)",
                  "One rule.\n\n---\n\nAnother rule.", "---\nOne rule.", "One rule.\n  \n---", "One rule.\n\n====",
                  "Python 3.11/3.12, or 10.0.0.0/8: all of it.", '["10.0.0.0/8","10.1.0.0/16"] (10.0.0.0/8), 10.0.0.0/8?',
