@@ -18,8 +18,13 @@ Usage:
 
 Needs `"learnings": {"enabled": true}` in the project's config.json, and FACTORY_HOME and FACTORY_PROJECT.
 
-validate_learnings(draft, sources, current) says why a drafted learnings file is refused, or "". No command calls it
-yet. The one format it takes, at most 20 entries and 12 KB, with no code fence, URL, HTML, other heading or character
+draft(layout, week, model) has the learner (.claude/agents/learner.md) write one draft in work/<project>/learner/<week>/
+and, when validate_learnings takes it, puts it up in learnings/proposed.json. No command calls it: the engine cannot run
+a stage without a job yet, so the caller gives the model. A draft may spend `"learnings": {"budget_usd": 1}`, at most a
+job's budget.
+
+validate_learnings(draft, sources, current) says why a drafted learnings file is refused, or "". The one format it
+takes, at most 20 entries and 12 KB, with no code fence, URL, HTML, other heading or character
 that a diff does not show (`example.test/x`, `127.1/x` and `example.test:80/1` count as URLs, so a path whose first
 folder reads as a host is refused, and so are `3.11/bin`, `3.5/day` and `app.py:3/4`):
 
@@ -37,11 +42,13 @@ folder reads as a host is refused, and so are `3.11/bin`, `3.5/day` and `app.py:
 
   - L-2: <why, at most 200 characters>
 
-`Applies to` names agents in .claude/agents/, and every citation is in the sources or the current file. An entry
+`Applies to` names intake, spec-writer, builder or a reviewer, the stages that get learnings, by their file in
+.claude/agents/, and every citation is in the sources or the current file. An entry
 of the current file that the draft drops is listed under `## Removed`, always the last section, and nothing else is
 except what the current file already lists there.
 """
 
+import hashlib
 import html
 import json
 import os
@@ -102,17 +109,23 @@ def names(folder, pattern):
         return []
 
 
-def read(jobs, rel, encoding="utf-8-sig", errors="replace"):
-    """The text of the job record jobs/rel, with line ends as text mode reads them, or None when there is none.
-    ValueError when it cannot be read whole or a link leads to it: a stage may have put that there."""
-    path = jobs / rel
+def whole(root, rel):
+    """The bytes of the file root/rel, or None when there is none. ValueError when it cannot be read whole or a link
+    leads to it: a stage may have put that there."""
+    path = root / rel
     if not os.path.lexists(path):
         return None
-    linked = any(archive._link(p) for p in (path, *path.parents) if jobs in p.parents)
-    data = None if linked else proc.read_output(jobs, rel)
+    linked = any(archive._link(p) for p in (path, *path.parents) if root in p.parents)
+    data = None if linked else proc.read_output(root, rel)
     if data is None:
         raise ValueError(f"{rel} is a link, not a regular file, unreadable or over {proc.OUTPUT_LIMIT} bytes")
-    return data.decode(encoding, errors).replace("\r\n", "\n").replace("\r", "\n")
+    return data
+
+
+def read(jobs, rel, encoding="utf-8-sig", errors="replace"):
+    """The text of the job record jobs/rel, with line ends as text mode reads them, or None when there is none."""
+    data = whole(jobs, rel)
+    return None if data is None else data.decode(encoding, errors).replace("\r\n", "\n").replace("\r", "\n")
 
 
 FENCE = re.compile(r"\s*(?:(?:[-*+]|[0-9]+[.)])\s+)*(`{3,}|~{3,})(.*)", re.S)  # also one that opens in a list item
@@ -307,6 +320,8 @@ def write(path, text):
 DRAFT_CAP, MAX_ENTRIES = 12 * 1024, 20  # bytes, entries
 MAX_TEXT, MAX_LINE = 600, 200  # characters of one entry's text; of its title, or of the reason for a removal
 HEAD = "# Learnings for this project\n\n<!-- learnings v1 -->"
+# The stages that get learnings. Not holdout, which reads spec.md alone, nor the approver or a council seat, which judge.
+STAGES = re.compile(r"intake|spec-writer|builder|reviewer-.+")
 ID = r"L-[1-9][0-9]{0,5}"
 ENTRY = re.compile(rf"({ID}): (\S.*)\nApplies to: (.+)\nEvidence: (.+)\n\n((?s:\S.*))")
 CITATION = re.compile(rf"source: ({JOB}(?:/[A-Za-z0-9_-][A-Za-z0-9._-]*)+)")  # what extract writes: no room for a URL
@@ -397,11 +412,11 @@ def validate_learnings(draft, sources, current=""):
     for pattern, what in BANNED:
         if pattern.search(body) or pattern is URL and pattern.search(shown):
             return f"it has {what}"
-    agents = {p.stem for p in proc.AGENTS.glob("*.md")}
+    agents = {p.stem for p in proc.AGENTS.glob("*.md") if STAGES.fullmatch(p.stem)}
     known = {*re.findall(r"^source: (.+)$", sources, re.M), *(c for e in before.values() for c in e[1])}
     for i, (to, cited, title, text) in entries.items():
         if not agents.issuperset(to):
-            return f"{i}: `Applies to` names no such agent"
+            return f"{i}: `Applies to` names no such agent, or one that gets no learnings"
         if not cited <= known:  # every one: the learner sees no others, and one beside a known one could say anything
             return f"{i} cites what is not in the week's sources or the current learnings.md"
         if len(text) > MAX_TEXT:
@@ -423,6 +438,7 @@ def validate_learnings(draft, sources, current=""):
 # ---- The learner's draft -----------------------------------------------------------------------------------------
 
 BUDGET = 1  # dollars one draft may spend when the project's config.json does not say
+DRAFT = "learnings.proposed.md"  # the one file the learner writes (.claude/agents/learner.md)
 
 
 def budget(central, project):
@@ -461,15 +477,102 @@ def learner_folder(work, week, inputs):
     return folder
 
 
+def settings(layout):
+    """The project's config.json. ValueError when learnings are not on in it."""
+    config = proc.json_object(layout["config"])
+    if not isinstance(block := config.get("learnings"), dict) or block.get("enabled") is not True:
+        raise ValueError("off for this project; learnings.enabled in its config.json is not true")
+    return config
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def utf8(data, name):
+    """data as text, "" for None: no such file. Its line ends stay, for the sha256 is of these very bytes."""
+    try:
+        return (data or b"").decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError(f"{name} is not UTF-8") from None
+
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def draft_problem(folder, sources, current, store):
+    """(what the learner left in folder/out, why it is refused or ""). It is judged by the sources and the learnings.md
+    that were read before the learner ran."""
+    data = proc.read_output(folder / "out", DRAFT)
+    if data is None:
+        return b"", f"it left no {DRAFT}, or a link, or one over {proc.OUTPUT_LIMIT} bytes"
+    if proc.read_output(folder, "inputs/sources.md") != sources:  # accept checks the draft against that copy again
+        return data, "it changed its own inputs"
+    if data == current:
+        return data, "it changes nothing"
+    if (store / "rejected" / f"{digest(data)}.md").exists():
+        return data, "the operator has rejected this same draft"
+    try:
+        return data, validate_learnings(utf8(data, DRAFT), utf8(sources, "the sources file"), utf8(current, "learnings.md"))
+    except ValueError as e:
+        return data, str(e)
+
+
+def draft(layout, week, model):
+    """Have the learner draft the project's learnings from week's sources, and put the draft up for the operator in
+    learnings/proposed.json. "" when it is there, else why not. A draft that is refused is a `learnings` row in
+    events.jsonl; one that already waits stays. ValueError or OSError, before any model runs, for what no draft can
+    pass. model(folder, usd) runs the one learner stage in folder for at most usd dollars, with inputs/ as its job
+    folder and out/ as its output, and returns True when it finished. ponytail: nothing in the engine is that model
+    yet: factory/bin/run needs an entry point for a stage without a job (run_jobless in the design)."""
+    conf, work = layout["config"].parent, layout["jobs"].parent
+    store, home, config = work / "learnings", conf.parents[1], settings(layout)
+    usd = budget(proc.central_config(home), config)
+    week_range(week)
+    sources, current = whole(store, f"sources-{week}.md"), whole(conf, "learnings.md")
+    if sources is None:
+        return f"no sources in {week}"
+    if current:
+        try:
+            parse(utf8(current, "the file"))
+        except ValueError as e:
+            raise ValueError(f"the current learnings.md: {e}") from None
+    agent = proc.file_sha256(proc.AGENTS / "learner.md")
+    if agent is None:
+        raise ValueError(f"there is no learner in {proc.AGENTS}")
+    (work / "learner").mkdir(parents=True, exist_ok=True)
+    with (work / "learner" / "lock").open("w") as held:  # a second draft would clear this one's folder
+        if not proc.try_lock(held):
+            raise ValueError("another draft of this project is being made")
+        folder = learner_folder(work, week, {"sources.md": sources, "learnings.md": current})
+        done = model(folder, usd)
+        data, why = draft_problem(folder, sources, current, store) if done is True else (b"", "the learner did not finish")
+    if why:
+        layout["jobs"].mkdir(parents=True, exist_ok=True)
+        with (layout["jobs"] / "events.lock").open("w") as held:  # the lock factory/bin/job takes for the same file
+            proc.lock(held)
+            with (layout["jobs"] / "events.jsonl").open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"at": now(), "type": "learnings", "week": week, "refused": why, "hsf": proc.hsf()}) + "\n")
+        return why
+    sha = digest(data)
+    with (home / "policy-revisions.lock").open("w") as held:  # accept and reject take it too
+        proc.lock(held)
+        write(store / "drafts" / f"{sha}.md", data.decode("utf-8"))  # by hash, so a draft that this one replaces stays
+        write(store / "proposed.json", json.dumps(
+            {"week": week, "sha256": sha, "sources_sha256": digest(sources), "draft_path": f"drafts/{sha}.md",
+             "current_sha256": None if current is None else digest(current), "made_at": now(), "hsf": proc.hsf(),
+             "agent_sha256": agent}, indent=1) + "\n")
+    return ""
+
+
 def main(argv):
     proc.setup()
     if argv[:1] != ["extract"] or not (len(argv) == 1 or len(argv) == 3 and argv[1] == "--week"):
         sys.exit(__doc__.strip())
     layout = proc.layout()
     try:
-        conf = proc.json_object(layout["config"]).get("learnings")
-        if not isinstance(conf, dict) or conf.get("enabled") is not True:
-            sys.exit("learnings: off for this project; learnings.enabled in its config.json is not true")
+        settings(layout)
         week = argv[2] if len(argv) == 3 else last_week(datetime.now(timezone.utc))
         found = sources(layout["jobs"], *week_range(week))
         path = layout["jobs"].parent / "learnings" / f"sources-{week}.md"
