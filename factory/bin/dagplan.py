@@ -10,6 +10,8 @@ over text and dicts, with no file, network or model call; factory/bin/dag does t
   coverage_problems(plan, issue_md, rescoped)  why the nodes do not cover the parent issue's acceptance criteria
   propose(...), text(p)        all that the operator approves (issue bodies and spend included), and how it is shown
   marker(dag_id, node), marked(body)           the line that says which node an issue is for, and reading it
+  digest(n)                    the hash of a proposed node's issue, title and body
+  header(text)                 the KEY: value lines at the top of an agent's file, as factory/bin/job reads them
   enabled(central)             whether DAGs are on, which only the central config.json can say
   dag_limits(central, project), dag_limits_problem(central, project)  the effective limits, and why they are refused
 
@@ -22,6 +24,7 @@ import json
 import posixpath
 import re
 import unicodedata
+from collections import Counter
 
 import acceptance
 import disjoint
@@ -36,7 +39,7 @@ KINDS = ("contract", "child", "integrate")
 NODE_ID = re.compile(r"[a-z][a-z0-9-]{0,31}")
 AC_ID = re.compile(r"AC-[1-9][0-9]{0,3}")
 TITLE_LIMIT, BRIEF_LIMIT = 120, 4000
-OWNS_LIMIT = 100  # entries per node: every pair is compared, so a list without end would hold up the run
+OWNS_LIMIT = 100  # entries per node: an operator reads them all
 BODY_LIMIT = 60_000  # characters; GitHub refuses an issue body over 65536
 MARKER = re.compile(r"<!-- factory-dag: ([A-Za-z0-9._-]+)/([a-z][a-z0-9-]*) -->")
 # What a contract node's issue asks when the plan gives it none of the parent's criteria.
@@ -82,12 +85,6 @@ def fold(entry):
     return unicodedata.normalize("NFC", unicodedata.normalize("NFC", entry).casefold())
 
 
-def overlap(a, b):
-    """Whether two folded entries can name one path. A file `a` and anything under `a/` count: `a` cannot be both."""
-    under = lambda x, y: x.startswith(y.removesuffix("/**") + "/")
-    return a == b or under(a, b) or under(b, a)
-
-
 def _strings(value):
     return isinstance(value, list) and all(isinstance(v, str) for v in value)
 
@@ -125,9 +122,21 @@ def edges(nodes):
 
 
 def order(after):
-    done = []
-    while ready := [n for n in after if n not in done and set(after[n]) <= set(done)]:
+    """Kahn's algorithm. Each edge is looked at once, as the config may allow any number of nodes."""
+    place = {n: k for k, n in enumerate(after)}
+    left, below, done = {n: len(set(ups)) for n, ups in after.items()}, {}, []
+    for n, ups in after.items():
+        for up in set(ups):
+            below.setdefault(up, []).append(n)
+    ready = [n for n in after if not left[n]]
+    while ready:
         done += ready
+        free = []
+        for up in ready:
+            for n in below.get(up, []):
+                left[n] -= 1
+                free += [n] if not left[n] else []
+        ready = sorted(free, key=place.get)
     return done
 
 
@@ -143,36 +152,58 @@ def upstream(after, node):
 
 def _graph_problems(nodes):
     ids, kind = [n["id"] for n in nodes], {n["id"]: n["kind"] for n in nodes}
-    if twice := sorted({i for i in ids if ids.count(i) > 1}):
+    if twice := sorted(i for i, times in Counter(ids).items() if times > 1):
         return [f"node {i}: id: used twice" for i in twice]
     after, why = edges(nodes), []
     for i in ids:
         why += [f"node {i}: after: {ascii(a)[1:-1]} is not another node" for a in after[i] if a not in kind or a == i]
-        why += [f"node {i}: after: {a} is listed twice" for a in ids if after[i].count(a) > 1]
+        why += [f"node {i}: after: {a} is listed twice" for a, k in Counter(after[i]).items() if k > 1 and a in kind]
     contracts = [i for i in ids if kind[i] == "contract"]
     if len(contracts) != 1:
         why.append(f"plan: kind: exactly one contract node, not {len(contracts)}")
     if why:
         return why
-    if stuck := [i for i in ids if i not in order(after)]:
+    in_order = dict.fromkeys(order(after))
+    if stuck := [i for i in ids if i not in in_order]:
         return [f"nodes {', '.join(stuck)}: after: the edges form a cycle"]
     contract, children = contracts[0], [i for i in ids if kind[i] == "child"]
     if after[contract]:
         why.append(f"node {contract}: after: the contract comes first, so it has none")
-    why += [f"node {i}: after: must come after the contract" for i in ids
-            if i != contract and contract not in upstream(after, i)]
+    behind = {contract}
+    for i in in_order:  # what a node comes after is before it here
+        if behind & set(after[i]):
+            behind.add(i)
+    why += [f"node {i}: after: must come after the contract" for i in ids if i not in behind]
     last = [i for i in ids if kind[i] == "integrate"]
     if len(last) > 1:
-        why.append(f"plan: kind: at most one integrate node, not {len(last)}")
-    why += [f"node {i}: after: must come after {c}: the integrate node is last" for i in last for c in children
-            if c not in upstream(after, i)]
+        return [*why, f"plan: kind: at most one integrate node, not {len(last)}"]
+    for i in last:
+        ups = upstream(after, i)
+        why += [f"node {i}: after: must come after {c}: the integrate node is last" for c in children if c not in ups]
     return why
 
 
 def _ownership_problems(nodes):
-    held = [(n["id"], p, fold(p)) for n in nodes for p in n["owns"]]
-    return [f"node {b}: owns: {q} overlaps {p} of node {a}" for k, (b, q, fq) in enumerate(held)
-            for a, p, fp in held[:k] if a != b and overlap(fp, fq)]
+    """Rule 6: two entries overlap when their folded paths are the same or one is above the other. `a` and `a/**` do:
+    `a` cannot be a file and a folder. Every entry goes in one tree of folders and is then followed down it, not
+    compared with every other, and gives one reason, naming the first node it meets."""
+    entries = [(at, p, fold(p).removesuffix("/**").split("/")) for at, n in enumerate(nodes) for p in n["owns"]]
+    tree, why = {}, []
+    for at, p, parts in entries:
+        here = tree
+        for part in parts:
+            here = here.setdefault(part, {})
+        here.setdefault("", {}).setdefault(at, p)  # "" is no part of a path
+    for at, p, parts in entries:
+        here = tree
+        for depth, part in enumerate(parts, 1):
+            here = here[part]
+            met = next(((a, q) for a, q in here.get("", {}).items() if a != at), None)
+            if met and (depth < len(parts) or met[0] < at):  # the later of two with the same path gives the reason
+                (a, p), (b, q) = sorted([met, (at, p)])
+                why.append(f"node {nodes[b]['id']}: owns: {q} overlaps {p} of node {nodes[a]['id']}")
+                break
+    return why
 
 
 def problems(plan, max_nodes):
@@ -224,7 +255,7 @@ def coverage_problems(plan, issue_md, rescoped):
     count = len(acceptance.issue_criteria(issue_md))
     if not count:
         return ["plan: acceptance: a DAG needs acceptance criteria to split; add an Acceptance section"]
-    known, held, why = [f"AC-{k}" for k in range(1, count + 1)], {}, []
+    known, held, why = dict.fromkeys(f"AC-{k}" for k in range(1, count + 1)), {}, []
     for n in plan["nodes"]:
         who = f"node {n['id']}: acceptance:"
         # A contract may have none: it ships an interface, and dagplan gives its issue a criterion of its own.
@@ -243,7 +274,8 @@ def coverage_problems(plan, issue_md, rescoped):
         why.append("plan: out_of_scope: only a job intake rescoped (RESCOPED: yes) may leave a criterion out")
     why += [f"plan: out_of_scope: {ascii(i)[1:-1]} is not one of the issue's {count} criteria" for i in out if i not in known]
     why += [f"plan: out_of_scope: {i} is in out_of_scope and in {held[i]}" for i in out if i in held]
-    return why + [f"plan: acceptance: {i} is in no node" for i in known if i not in held and i not in out]
+    left_out = set(out)
+    return why + [f"plan: acceptance: {i} is in no node" for i in known if i not in held and i not in left_out]
 
 
 def marker(dag_id, node):
@@ -254,6 +286,22 @@ def marked(body):
     """The (dag id, node id) an issue body is for: its first marker, which the engine writes above any other text."""
     m = MARKER.search(body or "")
     return m.groups() if m else None
+
+
+def header(text):
+    """A copy of factory/bin/job's header(), which reads a file: it ends at the first blank line, and the last of a key
+    counts. factory/test_dagplan.py fails when the two differ."""
+    fields = {}
+    for line in text.splitlines():
+        if not line.strip():
+            break
+        key, _, value = line.partition(":")
+        fields[key.strip().upper()] = value.strip()
+    return fields
+
+
+def digest(n):
+    return hashlib.sha256(f"{n['title']}\n{n['body']}".encode()).hexdigest()
 
 
 def _quiet(text):
@@ -323,9 +371,8 @@ def propose(data, issue_md, intake_md, dag_id, issue, limits, protected, sensiti
         return None, [str(e)]
     if why := problems(plan, limits["dag_max_nodes"]):
         return None, why
-    header = intake_md.split("\n\n", 1)[0]  # the KEY: value lines at the top, as job's header() reads them
     why, marks = path_rules(plan["nodes"], protected, sensitive)
-    why += coverage_problems(plan, issue_md, bool(re.search(r"^RESCOPED:\s*yes\s*$", header, re.M)))
+    why += coverage_problems(plan, issue_md, header(intake_md).get("RESCOPED") == "yes")  # as job reads the answer
     if why:
         return None, why
     criteria, scope = _words(issue_md, acceptance.ISSUE_HEADING), _words(issue_md, acceptance.SCOPE_HEADING)
@@ -336,12 +383,18 @@ def propose(data, issue_md, intake_md, dag_id, issue, limits, protected, sensiti
         why += [wrong] if wrong else []
         nodes.append({"id": i, "kind": n["kind"], "title": n["title"], "after": n.get("after", []), "owns": n["owns"],
                       "acceptance": n["acceptance"], "marks": marks[i], "body": body})
+    budget, factor = limits["job_budget_usd"], limits["dag_budget_factor"]
+    try:
+        most, cap = round(float(len(nodes) * budget), 2), round(float(budget * factor), 2)
+    except OverflowError:
+        most = cap = float("inf")
+    if not (0 < cap < float("inf") and most < float("inf")):  # before the first issue: a DAG must have a budget
+        why.append(f"config.json: job_budget_usd {budget} x dag_budget_factor {factor} is no budget: it comes to ${cap}")
     if why:
         return None, why
-    budget, factor = limits["job_budget_usd"], limits["dag_budget_factor"]
     return {"dag": dag_id, "issue": issue, "plan_sha256": hashlib.sha256(data).hexdigest(), "nodes": nodes,
             "out_of_scope": plan.get("out_of_scope", []), "job_budget_usd": budget, "dag_budget_factor": factor,
-            "max_spend_usd": round(len(nodes) * budget, 2), "budget_usd": round(budget * factor, 2)}, []
+            "max_spend_usd": most, "budget_usd": cap}, []
 
 
 def text(p):

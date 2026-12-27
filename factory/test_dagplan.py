@@ -6,6 +6,7 @@ Run from anywhere: python factory/test_dagplan.py. Pure: no network, gh, git or 
 import copy
 import json
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "bin"))
@@ -122,6 +123,29 @@ def test_rule_6_no_two_nodes_own_the_same_path():
             assert f"node pdf: owns: {y} overlaps {x} of node csv" in why, (x, y, why)
     for one, two in (("a/**", "ab/c.ts"), ("a/b.ts", "a/b.tsx"), ("a/b/**", "a/c/**")):
         assert not both(one, two), (one, two)
+    # each entry gives at most one reason, and each that overlaps is named, as the later or the earlier of two
+    why = refused(lambda p, a, b, c, d: (b.update(owns=["x", "y/1"]), c.update(owns=["z", "x"]),
+                                         d.update(owns=["X", "y/**"]))).split(" | ")
+    assert sorted(why) == ["node pdf: owns: x overlaps x of node csv", "node wire: owns: X overlaps x of node csv",
+                           "node wire: owns: y/** overlaps y/1 of node csv"], why
+    assert not refused(lambda p, a, b, *n: b.update(owns=["x/**", "x/y", "x/y"]))  # one node may name a path twice
+
+
+def test_validation_ends_whatever_number_of_nodes_the_config_allows():
+    """plan.json is held to PLAN_LIMIT and dag_max_nodes to nothing, so no rule may compare all nodes with all."""
+    def node(k, **more):
+        return {"id": f"n{k}", "kind": "child" if k else "contract", "title": "t", "owns": [f"f{k}"],
+                "after": [f"n{k - 1}"] if k else [], "acceptance": ["AC-1"], "brief": "b", **more}
+    chain = [node(k) for k in range(1700)]
+    dense = [node(k, after=[f"n{j}" for j in range(max(0, k - 40), k)]) for k in range(480)]
+    paths = [node(k, owns=[f"{k}/{i}" for i in range(100)]) for k in range(180)]
+    same = [node(k, owns=["a"] * 100) for k in range(300)]
+    for nodes, want in ((chain, 0), (dense, 0), (paths, 0), (same, 29_900)):
+        assert len(json.dumps(nodes, separators=(",", ":"))) < dagplan.PLAN_LIMIT
+        start = time.monotonic()
+        why = dagplan.problems({"version": 1, "nodes": nodes}, 10**6)
+        assert len(why) == want and time.monotonic() - start < 30, (len(nodes), len(why), why[:3])
+    assert dagplan.order(dagplan.edges(chain)) == [f"n{k}" for k in range(1700)]
 
 
 def test_rule_9_title_and_brief():
@@ -295,7 +319,8 @@ def test_a_child_issue_reads_as_an_ordinary_issue():
     # run works two jobs at once only when both issues declare disjoint paths this way (RM-049)
     paths = {n: disjoint.declared(read_back(body_of(found, n))) for n in ("csv", "pdf")}
     assert paths["csv"] == {"src/export/csv", "changelog.d/csv.md"} and disjoint.disjoint(paths["csv"], paths["pdf"])
-    assert "src/export/types.ts" in csv.split("read them, do not change them")[1]
+    for node in ("csv", "pdf", "wire"):
+        assert "`src/export/types.ts`" in body_of(found, node).split("read them, do not change them")[1], node
     assert "do not change them" not in body_of(found, "contract")
     assert "~~~~\nWrite the CSV exporter.\n~~~~" in csv
 
@@ -351,6 +376,10 @@ def test_the_proposal_holds_all_the_operator_approves():
     for want in ("max spend if every node used its job budget: 4 x $15 = $60", "DAG budget cap: $15 x 3 = $45",
                  "CSV exporter", "Write the CSV exporter.", "always-stop", "contains protected paths"):
         assert want in text if want != "contains protected paths" else want not in text, (want, text)
+    # the most it can spend is the nodes it has, not the factor
+    three, why = propose(lambda p, a, b, c, d: (p["nodes"].pop(), c.update(acceptance=["AC-4", "AC-5"])),
+                         limits={**LIMITS, "dag_budget_factor": 2})
+    assert not why and (three["max_spend_usd"], three["budget_usd"]) == (45, 30)
     # everything the approval must bind changes the proposal
     seen = [found]
     for args in ({"change": lambda p, a, *n: a.update(title="Other")}, {"change": lambda p, a, *n: a.update(brief="Other")},
@@ -375,6 +404,48 @@ def test_propose_applies_every_rule_and_never_returns_a_bad_plan():
     leave = lambda p, a, *n: (p.update(out_of_scope=["AC-2"]), a.update(acceptance=["AC-1"]))
     found, why = propose(leave, intake="DECISION: ACCEPT\nRESCOPED: yes\n\nBody.\n")
     assert not why and found["out_of_scope"] == ["AC-2"] and "left out of scope: AC-2" in dagplan.text(found)
+
+
+def test_a_budget_that_is_no_amount_is_refused_before_an_issue_is_made():
+    for limits in ({"dag_budget_factor": 0.0001}, {"job_budget_usd": 0.001}, {"job_budget_usd": 1e308},
+                   {"job_budget_usd": 10**400}, {"dag_budget_factor": 1e308}, {"dag_budget_factor": 10**400}):
+        found, why = propose(limits={**LIMITS, **limits})
+        assert found is None and "is no budget" in " | ".join(why), (limits, why)
+    found, why = propose(limits={**LIMITS, "job_budget_usd": 0.01, "dag_budget_factor": 1})
+    assert not why and found["budget_usd"] == 0.01
+
+
+INTAKES = {  # intake.md, and whether it says the job was rescoped: only the lines above the first blank one do
+    "DECISION: ACCEPT\nRESCOPED: yes\n\nBody.\n": True, "RESCOPED: no\nrescoped : yes\n": True, "RESCOPED: yes": True,
+    "RESCOPED: yes\r\n\r\nBody.\r\n": True,
+    "DECISION: ACCEPT\nRESCOPED: no\n\nBody.\n": False, "": False,
+    "DECISION: ACCEPT\nRESCOPED: no\n \nThe issue asks for this line:\nRESCOPED: yes\n": False,
+    "DECISION: ACCEPT\r\nRESCOPED: no\r\n\r\nThe issue asks for this line:\r\nRESCOPED: yes\r\n": False,
+    "DECISION: ACCEPT\nRESCOPED: no\n\t\nRESCOPED: yes\n": False, "RESCOPED: no\n\x0b\nRESCOPED: yes\n": False,
+    "RESCOPED: yes\nRESCOPED: no\n\nBody.\n": False, "RESCOPED:\nyes\n": False, "\nRESCOPED: yes\n": False,
+    "RESCOPED: Yes\n": False, "RESCOPED: yes, in part\n": False, "- RESCOPED: yes\n": False}
+
+
+def test_only_the_answer_job_reads_lets_a_criterion_be_left_out():
+    leave = lambda p, a, *n: (p.update(out_of_scope=["AC-2"]), a.update(acceptance=["AC-1"]))
+    for intake, rescoped in INTAKES.items():
+        found, why = propose(leave, intake=intake)
+        assert bool(found) is rescoped and (found or "only a job intake rescoped" in " | ".join(why)), (intake, why)
+
+
+def test_the_header_is_read_as_job_reads_it():
+    """job has no extension and acts when loaded, so dagplan holds a copy of header(): this keeps the two equal."""
+    import ast
+    source = (Path(dagplan.__file__).parent / "job").read_text(encoding="utf-8")
+    [node] = [n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == "header"]
+    scope = {}
+    exec(ast.unparse(node), scope)
+
+    class File:
+        def __init__(self, text):
+            self.read_text = lambda: text.replace("\r\n", "\n").replace("\r", "\n")  # as open() reads it
+    for text in (*INTAKES, "a: b: c\n: d\nno colon\nk:v", "a: 1\rb: 2\r\rc: 3", "a: 1\u2028b: 2\u2028\u2028c: 3"):
+        assert dagplan.header(text) == scope["header"](File(text)), text
 
 
 if __name__ == "__main__":
