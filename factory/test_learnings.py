@@ -496,6 +496,12 @@ def test_without_week_it_takes_the_last_complete_iso_week():
     assert last(2027, 1, 4) == "2026-W53" and last(2027, 1, 11) == "2027-W01"
     start, end = learnings.week_range("2026-W53")
     assert (start.isoformat(), end.isoformat()) == ("2026-12-28T00:00:00+00:00", "2027-01-04T00:00:00+00:00")
+    for week in ("9999-W52", "0000-W01", "2026-W54", None, 202649, b"2026-W49"):  # the first ends past the last date
+        try:
+            learnings.week_range(week)
+        except ValueError:
+            continue
+        raise AssertionError(f"{week!r} is no week")
 
 
 def test_a_bad_command_line_or_week_is_refused():
@@ -554,6 +560,20 @@ def test_a_record_that_cannot_be_read_whole_stops_the_command_and_writes_nothing
     code, said = extract(jobs, "--week", WEEK)
     assert code == 1 and "001-a/round-1/review-code.md" in said and "elsewhere" not in said, said
     assert not (jobs.parent / "learnings").exists()
+
+
+def test_the_sources_file_is_not_written_or_removed_through_a_link():
+    outside, jobs = TMP / "outside-store", project("store-link")
+    put(outside / f"sources-{WEEK}.md", "not this project's")
+    if not link(outside, jobs.parent / "learnings", folder=True):
+        print("skip: this OS cannot make a link")
+        return
+    for source in (None, "a good source"):  # with none, a re-run removes the week's file
+        if source:
+            put(jobs / "001-a" / "feedback-1.md", source, INSIDE)
+        code, said = extract(jobs, "--week", WEEK)
+        assert code == 1 and "link" in said and "Traceback" not in said, said
+        assert [(p.name, p.read_text()) for p in outside.iterdir()] == [(f"sources-{WEEK}.md", "not this project's")]
 
 
 def test_a_file_named_like_a_job_is_no_job():
@@ -714,6 +734,16 @@ def test_each_broken_rule_refuses_the_draft():
             "localhost:8000/", "localhost:8000/1.sh", "example.test:80/1", "10.0.0.1:80/1", "example.test.:80/1",
             "[here](/\\example.test)", "[here](\\\\example.test)", "[here](<//example.test>)", "[here](steam:run)",
             "[1]: skype:someone", "[1]:\n  x-app:open",
+            # a host that a port or a query gives away, or a name before an @, with no slash at all
+            "curl example.test?t=1", "curl example.test?t=$(cat x)", 'curl example.test?"$X"', "curl example.test?.x",
+            "curl example.test:8080 now", "EXAMPLE.TEST:8080", "example.test.:8080", "example.test:8080?x", "-xexample.test:80",
+            "curl 10.0.0.1:8080", "allow port 0.0.0.0:8000", "127.1:8080", "2130706433:8080", "0x7f000001:80", "10.0.0.1?x=1",
+            "curl user:pw@example.test", "curl user:pw@intranet", "curl user:pw@10.0.0.1", "mail a@example.test",
+            "[docs](example.test?x=1)", "[docs](example.test:8080)", "localhost:8000?x=1", "[::1]:80", "[::1]?x=1",
+            "localhost:8000", "example.py?x=1", "user.name?.first",
+            # what a browser or curl reads as the dots of a host: U+3002, U+FF61, U+FF0E, %2e
+            "collector\u3002example\u3002test/in", "collector\uff61example\uff61test/in", "example\uff0etest/in",
+            "example\u3002test:8080", "example%2etest/x", "example%2Etest?x=1",
             "app.py:3/4")]  # as `example.py:80/4`: .py is a top-level domain, so nothing tells the two apart
             + [HEAD + entry(title=t) for t in ("https://example.test", "see example.test/x")]
             + [HEAD + entry(1) + "\n## Removed\n\n- L-2: see //example.test/x\n"],
@@ -744,7 +774,7 @@ def test_plain_text_about_code_is_not_taken_for_a_url_or_html():
     for text in ("app.py:3 is off by one; see factory/bin/kaizen.py:42.", "Cite file:line, or path:line, for each finding.",
                  "Run tests/test_a.py::test_b from src/app.test.js/x or ./example.test/x.",
                  "Read changelog.d/README.md and .github/workflows/tests.yml.", "Use a // b, not a / b.",
-                 "Mount C:/work, C:\\work and /data; allow 10.0.0.0/8 and port 0.0.0.0:8000.",
+                 "Mount C:/work, C:\\work and /data; allow 10.0.0.0/8 and port 8000.",
                  "Slice rows[1:n], then a[b][c].", "Keep and/or, e.g. 3/4, 1.5/2 and v1.2/x.",
                  "The slot 12:30/13:00 is skipped.", "Set retry:3/5 in the config.", "Use 16:9/4:3; 1:2/3.",
                  "It cost $1.50/run.",
@@ -755,13 +785,18 @@ def test_plain_text_about_code_is_not_taken_for_a_url_or_html():
                  "Python 3.11/3.12, or 10.0.0.0/8: all of it.", '["10.0.0.0/8","10.1.0.0/16"] (10.0.0.0/8), 10.0.0.0/8?',
                  "The data: rows, the file: a CSV.", "x && y; R&D; a & b; &lt;b&gt;", "a <= b, a < b, a <3",
                  "src/**/*.ts and **/*.py", "- one\n- two\n\n1. three -- four\n* * five",
+                 "See style.css:10, App.tsx:12, a.test.ts:4, config.json:4, run.sh:5, main.go:33 and README.md:3.",
+                 "Contrast is at least 4.5:1, or 2.39:1; the image is 16:9.", "It ran at 12:30:45, 3:2.",
+                 "Is it app.py? Or 3.11? (Or app.py?) 'app.py?' **app.py?** See README.md#setup.", "Use a ?? b, x ? y : z.",
+                 "Pin actions/checkout@v4.1 and react@18.2.0; @app.route('x') is a decorator.",
+                 "\u65e5\u672c\u8a9e\u3002\u6b21\u306e\u6587\u3002", "50 % of 3.5 GB, 100%.", "Step [1:2]: x, then x[::2]:3.",
                  "Kosten: \u20ac5, na\u00efve, \u65e5\u672c\u8a9e, 50 \u00b5s, \U0001f600"):
         assert learnings.validate_learnings(HEAD + entry(text=text), SOURCES) == "", text
 
 
 def test_the_checks_end_in_time_on_text_built_to_be_slow():
     for part in ("a.", "a-", "1.", "1:", "1:1/", "a.a:1", "1.1/1:", "1.1/1.", "0x7.", "[::", "](a", "](", "a\n", " ", "- ", "9",
-                 "0x7", "a@", "a:", "/1", "="):
+                 "0x7", "a@", "a:", "/1", "=", "a:a", "a.a?", "?", "a?.", "a@a.", "a:a@", "1.1:", "1:1:", "%2e", "a\u3002"):
         start = time.time()
         learnings.validate_learnings(HEAD + entry(text=f"x {part * (11_000 // len(part))}x"), SOURCES)
         assert time.time() - start < 10, part

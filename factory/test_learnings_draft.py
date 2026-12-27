@@ -81,24 +81,33 @@ def test_the_learner_has_its_own_folder_outside_the_jobs():
     assert (folder / "usage.jsonl").read_text() == '{"cost_usd": 0.4}\n', "what it spent still counts"
 
 
-def test_a_week_that_is_no_week_or_a_link_in_the_way_makes_no_folder():
+def test_a_week_that_is_no_week_makes_no_folder():
     work = layout("area-bad")["jobs"].parent
-    for week in ("../jobs", "2026-W49/../../jobs", "2026-W54", "", "..", "2026-W49\n"):
+    for week in ("../jobs", "2026-W49/../../jobs", "2026-W54", "", "..", "2026-W49\n", "9999-W52", None):
         assert "week" in refused(learnings.learner_folder, work, week, {}).lower(), week
     assert not (work / "learner").exists()
-    outside = HOME / "outside-learner"
-    put(outside / "keep.md", "not the learner's")
-    (work / "learner" / WEEK).mkdir(parents=True)
-    if not link(outside, work / "learner" / WEEK / "out", folder=True):
-        print("skip: this OS cannot make a link")
-        return
-    try:
-        folder = learnings.learner_folder(work, WEEK, {})
-    except OSError:
-        pass  # Linux: proc.remove_tree leaves a link alone, and the folder is refused
-    else:
-        assert not learnings.archive._link(folder / "out") and list((folder / "out").iterdir()) == []
-    assert (outside / "keep.md").read_text() == "not the learner's", "never through the link"
+
+
+def test_a_link_in_the_way_of_the_learner_stops_it_before_anything_is_removed_or_run():
+    """A local-mode stage can write work/<project>. What it links to must not be cleared, written or taken for the
+    learner's folder, and no draft may be paid for that could not be put up or logged."""
+    for n, at_link in enumerate(("learner", f"learner/{WEEK}", f"learner/{WEEK}/inputs", f"learner/{WEEK}/out",
+                                 f"learner/{WEEK}/sessions", "learnings/drafts", "learnings/rejected", "learner/lock",
+                                 "learnings/proposed.json", "jobs/events.jsonl", "jobs/events.lock")):
+        at, outside = ready(f"area-link-{n}"), HOME / f"outside-learner-{n}"
+        folder = n < 7
+        for name in ("keep.md", "inputs/precious.md", "out/keep.md", f"{WEEK}/out/keep.md", f"{WEEK}/inputs/x.md"):
+            put(outside / name, "not the learner's")
+        spot, before = at["jobs"].parent / at_link, files(outside)
+        spot.parent.mkdir(parents=True, exist_ok=True)
+        if not link(outside if folder else outside / "keep.md", spot, folder=folder):
+            print(f"skip: this OS cannot make a link at {at_link}")
+            continue
+        said = refused(learnings.draft, at, WEEK, never)
+        assert "link" in said and at_link.rsplit("/", 1)[-1] in said, (at_link, said)
+        assert files(outside) == before, (at_link, "never through the link")
+        if at_link.startswith("learner") and folder:
+            assert "link" in refused(learnings.learner_folder, at["jobs"].parent, WEEK, {}) and files(outside) == before
 
 
 # ---- the learner and its draft (slice 8) -----------------------------------------------------------------------
@@ -122,6 +131,11 @@ def store(at):
 
 def live(at):
     return at["config"].parent / "learnings.md"
+
+
+def kept_sources(at, sources=SOURCES):
+    """Where the sources that a draft was made from are kept, by hash: `extract` and the next learner replace theirs."""
+    return store(at) / "drafts" / f"sources-{learnings.digest(sources.encode())}.md"
 
 
 def leaves(text, done=True, calls=None):
@@ -169,6 +183,7 @@ def test_a_valid_draft_is_put_up_for_the_operator_and_nothing_else_changes():
                    "draft_path": f"drafts/{sha}.md", "current_sha256": learnings.digest(current.encode()),
                    "hsf": proc.hsf(), "agent_sha256": proc.file_sha256(proc.AGENTS / "learner.md")}, row
     assert (store(at) / row["draft_path"]).read_bytes() == draft.encode()
+    assert files(store(at) / "drafts") == {f"{sha}.md": draft.encode(), kept_sources(at).name: SOURCES.encode()}
     assert live(at).read_bytes() == current.encode() and events(at) == [], "only the operator changes learnings.md"
 
     first = ready("good-first")
@@ -219,8 +234,48 @@ def test_a_refused_draft_leaves_the_one_that_waits_and_a_new_one_loses_none():
     better = HEAD + entry(1, "Count every row")
     assert learnings.draft(at, WEEK, leaves(better)) == ""
     assert proposed(at)["sha256"] == learnings.digest(better.encode())
-    kept = {name: data for name, data in files(store(at)).items() if name.startswith("drafts/")}
+    kept = files(store(at) / "drafts")
+    assert kept.pop(kept_sources(at).name) == SOURCES.encode()
     assert sorted(kept.values()) == sorted([GOOD.encode(), better.encode()]), "the one it replaced was paid for: kept"
+
+
+def test_a_draft_that_waits_stays_acceptable_whatever_a_later_learner_does():
+    def raises(folder, usd):
+        raise ValueError("quota")
+
+    def forges(folder, usd):
+        put(folder / "inputs" / "sources.md", "source: 999-forged/spec.md\n")
+        return leaves(GOOD)(folder, usd)
+
+    for n, later in enumerate((leaves("# Notes\n"), leaves(None), leaves(GOOD, done=False), forges, raises)):
+        for more in (False, True):  # the week's sources as they were, or one more after `extract` ran again
+            at, sha = waiting(f"later-{n}-{more}")
+            if more:
+                put(store(at) / f"sources-{WEEK}.md", SOURCES + "\nsource: 040-new/spec.md\n> x\n")
+            with contextlib.suppress(ValueError):
+                assert learnings.draft(at, WEEK, later)
+            assert run(at, "show")[0] == 0 and proposed(at)["sha256"] == sha, (n, more)
+            code, said = run(at, "accept", sha)
+            assert code == 0 and live(at).read_bytes() == GOOD.encode(), (n, more, said)
+
+    at, sha = waiting("later-running")
+
+    def meanwhile(folder, usd):  # the operator does not have to wait for the learner
+        assert run(at, "accept", sha)[0] == 0
+        return leaves(BETTER)(folder, usd)
+    assert learnings.draft(at, WEEK, meanwhile) == ""
+    assert "changed after the draft was made" in run(at, "show")[1], "made from the file before that accept"
+
+
+def test_a_learner_that_the_config_gives_an_mcp_server_does_not_run():
+    server = {"server": {}, "why": "docs", "stages": ["builder", "learner"]}
+    for n, mcp in enumerate(({"docs": server}, {"docs": {**server, "stages": ["learner"]}}, {"docs": {**server, "stages": "learner"}})):
+        at = ready(f"mcp-{n}")
+        conf = proc.json_object(at["config"])
+        at["config"].write_text(json.dumps({**conf, "mcp": mcp}))
+        assert "mcp" in refused(learnings.draft, at, WEEK, never) and not (at["jobs"].parent / "learner").exists()
+        at["config"].write_text(json.dumps({**conf, "mcp": {"docs": {**server, "stages": ["builder"]}}}))
+        assert learnings.draft(at, WEEK, leaves(GOOD)) == "", "one for other stages is none of its business"
 
 
 def test_nothing_is_spent_on_a_draft_that_could_not_be_accepted():
@@ -228,7 +283,7 @@ def test_nothing_is_spent_on_a_draft_that_could_not_be_accepted():
         assert "learnings.enabled" in refused(learnings.draft, ready(f"spend-{name}", **conf), WEEK, never)
     assert "job_budget_usd" in refused(learnings.draft, ready("spend-budget", budget_usd=99), WEEK, never)
     at = ready("spend-week")
-    for week in ("2026-W54", "../jobs", ""):
+    for week in ("2026-W54", "../jobs", "", "9999-W52", None):
         assert "week" in refused(learnings.draft, at, week, never).lower(), week
     for n, current in enumerate(("# My own notes\n", GOOD.encode() + b"\xff", GOOD.replace("\n", "\r\n"))):
         at = ready(f"spend-current-{n}", current)
@@ -426,7 +481,8 @@ def test_accept_by_hash_replaces_the_file_and_records_a_revision():
     assert code == 0 and sha in said, said
     assert live(at).read_bytes() == GOOD.encode()
     assert [(r["before"], r["after"], r.get("rollback")) for r in revisions(at)] == [(None, state(GOOD), None)]
-    assert files(store(at)) == {f"sources-{WEEK}.md": SOURCES.encode(), f"accepted/{sha}.md": GOOD.encode()}
+    assert files(store(at)) == {f"sources-{WEEK}.md": SOURCES.encode(), f"accepted/{sha}.md": GOOD.encode(),
+                                f"drafts/{kept_sources(at).name}": SOURCES.encode()}
     assert f"restore {revisions(at)[0]['rev']}" in said, "it says how to take it back"
     code, said = run(at, "accept", sha)
     assert code == 1 and "no draft" in said and len(revisions(at)) == 1, said
@@ -501,21 +557,39 @@ def test_what_the_operator_would_not_see_is_neither_shown_nor_accepted():
     assert "not the draft" in refused(learnings.accept, at, sha)
 
     at, sha = waiting("sources-edited")
-    folder = at["jobs"].parent / "learner" / WEEK / "inputs"
-    put(folder / "sources.md", SOURCES + "\nsource: 999-forged/spec.md\n> x\n")
+    put(kept_sources(at), SOURCES + "\nsource: 999-forged/spec.md\n> x\n")
     assert "sources" in refused(learnings.accept, at, sha)
-    (folder / "sources.md").unlink()
+    kept_sources(at).unlink()
     assert "sources" in refused(learnings.accept, at, sha)
 
     at, sha = waiting("row-edited")
     row = proposed(at)
-    for bad in ([], 1, None, {}, {**row, "sha256": None}, {**row, "sha256": "../../x"}, {**row, "week": None},
-                {**row, "week": "../" + WEEK}, {**row, "current_sha256": 0}, {k: row[k] for k in row if k != "current_sha256"}):
+    # a week that leads out of learner/, with the sources there: on Windows `\\` is a separator too
+    put(HOME / "outside-week" / "inputs" / "sources.md", SOURCES)
+    put(at["jobs"].parent / "learner" / "None" / "inputs" / "sources.md", SOURCES)
+    for bad in ([], 1, None, {}, {**row, "sha256": None}, {**row, "sha256": "../../x"}, {**row, "current_sha256": 0},
+                *({k: row[k] for k in row if k != gone} for gone in ("current_sha256", "sources_sha256", "week")),
+                *({**row, "sources_sha256": x} for x in (None, 1, "../../x", "\x1b[2J", row["sources_sha256"].upper())),
+                *({**row, "week": x} for x in (None, 1, [], "../" + WEEK, "..\\..\\..\\outside-week", "9999-W52", f"{WEEK}\n"))):
         put(store(at) / "proposed.json", json.dumps(bad))
-        assert refused(learnings.accept, at, sha), bad
+        for args in (("accept", sha), ("show",)):
+            code, said = run(at, *args)
+            assert code == 1 and said.startswith("learnings: ") and "\x1b" not in said, (bad, said)
     put(store(at) / "proposed.json", "{broken")
     assert run(at, "accept", sha)[0] == run(at, "show")[0] == 1
     assert not live(at).exists() and revisions(at) == []
+
+
+def test_a_draft_the_operator_rejected_is_not_accepted_when_it_is_put_up_again():
+    at, sha = waiting("again")
+    was = files(store(at))
+    assert run(at, "reject", sha, stdin="No.")[0] == 0
+    for name, data in was.items():  # as a local-mode stage could
+        put(store(at) / name, data)
+    for args in (("show",), ("accept", sha)):
+        code, said = run(at, *args)
+        assert code == 1 and "has rejected this same draft" in said, said
+    assert not live(at).exists() and run(at, "reject", sha, stdin="Still no.")[0] == 0 and proposed(at) is None
 
 
 def test_a_change_made_by_hand_is_a_revision_of_its_own_first():
@@ -536,7 +610,8 @@ def test_reject_keeps_the_draft_and_the_reason():
     assert code == 0, said
     kept = files(store(at))
     why = json.loads(kept.pop(f"rejected/{sha}.json"))
-    assert kept == {f"sources-{WEEK}.md": SOURCES.encode(), f"rejected/{sha}.md": GOOD.encode()}, kept.keys()
+    assert kept == {f"sources-{WEEK}.md": SOURCES.encode(), f"rejected/{sha}.md": GOOD.encode(),
+                    f"drafts/{kept_sources(at).name}": SOURCES.encode()}, kept.keys()
     assert datetime.strptime(why.pop("at"), "%Y-%m-%dT%H:%M:%SZ")
     assert why == {"week": WEEK, "sha256": sha, "reason": "Too vague.\nSay which row."}
     assert not live(at).exists() and revisions(at) == [] and run(at, "show")[0] == 1
@@ -568,6 +643,57 @@ def test_restore_gives_back_the_exact_bytes_from_before_a_revision():
     at["config"].write_text("{}")  # taking a lesson back must work when learnings are switched off
     code, said = run(at, "restore", str(revisions(at)[-1]["rev"]))
     assert code == 0 and live(at).read_bytes() == GOOD.encode(), said
+
+
+def test_restore_repairs_a_file_that_nothing_can_read_and_keeps_what_was_there():
+    outside = HOME / "elsewhere" / "live.md"
+    put(outside, "not this project's")
+
+    def folder(path):
+        put(path / "x.md", "in a folder")
+    damage = {"bytes": lambda path: put(path, GOOD.encode() + b"\xff\xfe by a bad editor"),
+              "size": lambda path: put(path, "x" * 1_000_001), "folder": folder,
+              "link": lambda path: link(outside, path), "dead-link": lambda path: link(outside.with_name("gone.md"), path)}
+    for name, harm in damage.items():
+        at, sha = waiting(f"damaged-{name}", BETTER, GOOD)
+        assert run(at, "accept", sha)[0] == 0
+        live(at).unlink()
+        if harm(live(at)) is False:
+            print(f"skip: this OS cannot make a {name} to a file")
+            continue
+        assert "learnings.md" in refused(handed, at, "builder"), "until then every stage that reads it stops"
+        conf = at["config"].parent
+        held = live(at).read_bytes() if name in ("bytes", "size") else None
+        with contextlib.redirect_stderr(io.StringIO()) as warned:
+            code, said = run(at, "restore", str(revisions(at)[-1]["rev"]))
+        assert code == 0 and live(at).read_bytes() == GOOD.encode() and not live(at).is_symlink(), (name, said)
+        aside = [p for p in conf.iterdir() if p.name not in ("config.json", "learnings.md")]
+        assert len(aside) == 1 and aside[0].name in warned.getvalue(), (name, aside, warned.getvalue())
+        assert held is None or aside[0].read_bytes() == held, "the operator's own bytes are not lost"
+        assert name != "folder" or (aside[0] / "x.md").read_text() == "in a folder"
+        assert [(r["after"], r.get("rollback")) for r in revisions(at)][2:] == [(state(GOOD), revisions(at)[1]["rev"])]
+        assert run(at, "restore", str(revisions(at)[-1]["rev"]))[0] == 0 and live(at).read_bytes() == BETTER.encode()
+    assert outside.read_text() == "not this project's"
+
+
+def test_a_policy_log_with_a_row_that_is_no_revision_stops_accept_and_restore_with_a_reason():
+    at, sha = waiting("bad-log", BETTER, GOOD)
+    log = LOG.read_text(encoding="utf-8")
+    row = {"rev": 1, "file": "projects/bad-log/learnings.md", "hash": "x", "before": None, "after": {}}
+    bad = [None, [], 7, "x", {}, {"rev": 1}, *({k: v for k, v in row.items() if k != gone} for gone in ("rev", "file", "hash", "after")),
+           *({**row, **odd} for odd in ({"rev": "1"}, {"rev": True}, {"file": None}, {"after": None}, {"after": []}))]
+    try:
+        for line in [*map(json.dumps, bad), "{broken", '{"rev": 1']:
+            LOG.write_text(log + line + "\n", encoding="utf-8")
+            before = files(HOME)
+            for args in (("accept", sha), ("restore", "1")):
+                code, said = run(at, *args)
+                assert code == 1 and said.startswith("learnings: ") and files(HOME) == before, (line, args, said)
+        LOG.write_text(log + "null\n", encoding="utf-8")
+        assert "policy-revisions.jsonl" in run(at, "accept", sha)[1], "it names the file to look at"
+    finally:
+        LOG.write_text(log, encoding="utf-8")
+    assert run(at, "accept", sha)[0] == 0
 
 
 def test_restore_refuses_a_revision_it_cannot_trust():
@@ -639,6 +765,143 @@ def test_a_crash_between_the_file_and_its_revision_is_healed_by_the_next_one():
     first = revisions(at)[0]["rev"]
     learnings.restore(at, first)
     assert [r["after"] for r in revisions(at)] == [state(GOOD), state(BETTER), {}], "the restore put it on record"
+
+
+@contextlib.contextmanager
+def dies_at(step):
+    """A process that is killed just before its step-th change to a file: a rename, a removal or a row of the log."""
+    was, left = (os.replace, os.unlink, proc._append_revision), [step]
+
+    def counted(change):
+        def one(*args, **kw):
+            left[0] -= 1
+            if left[0] < 0:
+                raise KeyboardInterrupt
+            return change(*args, **kw)
+        return one
+    os.replace, os.unlink, proc._append_revision = map(counted, was)
+    try:
+        yield
+    finally:
+        os.replace, os.unlink, proc._append_revision = was
+
+
+def test_accept_and_reject_cut_short_anywhere_are_finished_by_running_them_again():
+    for command, folder in (("accept", "accepted"), ("reject", "rejected")):
+        for step in range(40):
+            name = f"cut-{command}-{step}"
+            at, sha = waiting(name, BETTER, GOOD)
+            with dies_at(step):
+                try:
+                    learnings.accept(at, sha) if command == "accept" else learnings.reject(at, sha, "No.")
+                    done = True
+                except KeyboardInterrupt:
+                    done = False
+            if proposed(at):
+                assert proposed(at)["sha256"] == sha and (store(at) / "drafts" / f"{sha}.md").exists(), "it still waits"
+                if command == "accept" and live(at).read_bytes() == BETTER.encode():
+                    assert "Accept it again" in run(at, "show")[1]
+                    assert "accept it again" in run(at, "reject", sha, stdin="No.")[1], "it is live: too late for that"
+                if command == "reject" and (store(at) / "rejected" / f"{sha}.json").exists():
+                    assert "rejected" in run(at, "accept", sha)[1] and live(at).read_bytes() == GOOD.encode()
+                    assert "rejected" in learnings.draft(at, WEEK, leaves(BETTER)), "not put up again"
+                code, said = run(at, command, sha, stdin="No.")
+                assert code == 0, (name, said)
+            assert proposed(at) is None, name
+            kept = {n for n in files(store(at)) if done or not n.endswith(".tmp") and n != f"drafts/{sha}.md"}
+            assert kept == {f"sources-{WEEK}.md", f"drafts/{kept_sources(at).name}", f"{folder}/{sha}.md",
+                            *([f"rejected/{sha}.json"] if command == "reject" else [])}, (name, kept)
+            assert (store(at) / folder / f"{sha}.md").read_bytes() == BETTER.encode(), name
+            assert live(at).read_bytes() == (BETTER if command == "accept" else GOOD).encode(), name
+            assert [r["after"] for r in revisions(at)] == [state(GOOD), state(BETTER)][:2 if command == "accept" else 0], name
+            if done:
+                break
+        assert done and step > 3, (command, step)
+
+
+def test_a_draft_or_a_proposal_that_a_reader_has_open_does_not_undo_the_decision():
+    """Windows removes and renames no file that is open; a virus scanner or an editor is enough."""
+    unlink, sleep, learnings.time.sleep = os.unlink, learnings.time.sleep, lambda _: None
+    try:
+        for command in ("accept", "reject"):
+            for held, times, ends in (("proposed.json", 3, 0), ("proposed.json", 10 ** 6, 1), ("draft", 10 ** 6, 0)):
+                at, sha = waiting(f"held-{command}-{held}-{times}")
+                name, tries = f"{sha}.md" if held == "draft" else held, []
+
+                def refusing(path, *args, **kw):
+                    if os.path.basename(path) == name and len(tries) < times:
+                        tries.append(path)
+                        raise PermissionError(13, "used by another process", str(path))
+                    return unlink(path, *args, **kw)
+                os.unlink = refusing
+                try:
+                    code, said = run(at, command, sha, stdin="No.")
+                finally:
+                    os.unlink = unlink
+                assert code == ends and tries, (command, held, said)
+                if code:  # it took effect, so that is what it says
+                    assert f"{sha} is {command}ed" in said and "again" in said, said
+                    assert live(at).exists() == (command == "accept") and "again" in run(at, "show")[1]
+                    code, said = run(at, command, sha, stdin="No.")
+                    assert code == 0, said
+                assert proposed(at) is None and (store(at) / f"{command}ed" / f"{sha}.md").read_bytes() == GOOD.encode()
+                assert len(revisions(at)) == (command == "accept")
+                assert learnings.draft(at, WEEK, leaves(GOOD)), "the same draft is not put up again"
+    finally:
+        os.unlink, learnings.time.sleep = unlink, sleep
+
+
+def test_accept_and_reject_end_with_a_reader_that_really_has_the_files_open():
+    for command in ("accept", "reject"):
+        for name in ("proposed.json", "draft"):
+            at, sha = waiting(f"open-{command}-{name}")
+            path = store(at) / (name if name == "proposed.json" else f"drafts/{sha}.md")
+            with path.open("rb"):
+                code, said = run(at, command, sha, stdin="No.")
+                assert code == 0 or os.name == "nt" and name == "proposed.json" and "again" in said, said
+            assert code == 0 or run(at, command, sha, stdin="No.")[0] == 0
+            assert proposed(at) is None and (store(at) / f"{command}ed" / f"{sha}.md").read_bytes() == GOOD.encode()
+
+
+def test_an_accept_run_again_names_its_own_revision():
+    at, sha = waiting("own-rev")
+    with dies_at(7):  # the proposal marked, the file written, its row, the draft kept: only the proposal is left to go
+        with contextlib.suppress(KeyboardInterrupt):
+            learnings.accept(at, sha)
+    assert live(at).exists() and proposed(at) and len(revisions(at)) == 1 and files(store(at) / "accepted")
+    other, theirs = waiting("own-rev-other")
+    assert run(other, "accept", theirs)[0] == 0
+    code, said = run(at, "accept", sha)
+    assert code == 0 and f"restore {revisions(at)[-1]['rev']}`" in said, said
+    assert run(at, "restore", str(revisions(at)[-1]["rev"]))[0] == 0 and not live(at).exists()
+
+
+def test_what_is_in_the_way_of_the_record_stops_accept_and_reject_before_they_change_anything():
+    outside = HOME / "outside-store"
+    put(outside / "keep.md", "not the factory's")
+    for command in ("accept", "reject"):
+        at, sha = waiting(f"way-{command}")
+        spot = store(at) / f"{command}ed"
+        put(spot, "a file where the folder goes")
+        before = files(HOME)
+        code, said = run(at, command, sha, stdin="No.")
+        assert code == 1 and files(HOME) == before, said
+        spot.unlink()
+        if link(outside, spot, folder=True):
+            code, said = run(at, command, sha, stdin="No.")
+            assert code == 1 and "link" in said and proposed(at)["sha256"] == sha, said
+            assert files(outside) == {"keep.md": b"not the factory's"} and not live(at).exists() and revisions(at) == []
+        else:
+            print("skip: this OS cannot make a link")
+
+
+def test_accept_reject_and_restore_wait_for_the_lock_on_the_policy_log():
+    lock = HOME / "policy-revisions.lock"
+    at, sha = waiting("lock-reject")
+    assert waits_for(lock, lambda: learnings.reject(at, sha, "No.")) and proposed(at) is None
+    at, sha = waiting("lock-accept")
+    assert waits_for(lock, lambda: learnings.accept(at, sha)) and live(at).exists()
+    assert waits_for(lock, lambda: learnings.restore(at, revisions(at)[0]["rev"])) and not live(at).exists()
 
 
 def test_every_command_but_restore_needs_learnings_on_and_a_whole_command_line():
