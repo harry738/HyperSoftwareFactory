@@ -149,8 +149,8 @@ def listed(number, field, key):
 def comment(number, body):
     """As job's comment(): not posted when it is already there, so a step that failed can be run again."""
     body = f"{MARKER}\n{body}".strip()
-    # Anyone can comment, and the time without_footer takes grows with the square of a run of line ends: one much longer
-    # than this text and a footer is not it.
+    # Anyone can comment, and without_footer takes minutes over a long run of line ends. A comment much longer than this
+    # text and a footer is not this one.
     posted = [c for c in listed(number, "comments", "body") if len(c) < len(body) + 500]
     if not any(proc.without_footer(c).strip() == body for c in posted):
         gh("issue", "comment", str(number), "--body", proc.footer(body, policy()))
@@ -243,7 +243,7 @@ def _valid(d):
             and (d["creating"] is None or d["creating"] in nodes) and proc._limit(d["budget_usd"], "cpus")
             and type(d["reported"]) is bool and all(map(_number, d["strays"]))
             and type(d["unlogged"]) is list and all(isinstance(row, dict) for row in d["unlogged"])
-            and type(d["plan_sha256"]) is str and type(d["approved"]["hash"]) is str and type(d["approved"]["at"]) is str
+            and type(d["plan_sha256"]) is str and type(d["approved"]["hash"]) is str and type(d["run"]) is str
             and type(d["approved"]["over"]) in (str, type(None)))
 
 
@@ -452,9 +452,9 @@ def begin(job_id, given):
                 f"`factory dag check {job_id}`")
         if d and d["state"] == "creating":
             return d, found
-        d = d or {"version": 1, "dag": job_id, "parent": {"job": job_id, "issue": found["issue"]},
-                  "plan_sha256": found["plan_sha256"], "issues": {}, "strays": [], "stops": 0, "unlogged": [],
-                  "nodes": {
+        d = d or {"version": 1, "dag": job_id, "run": secrets.token_hex(4),
+                  "parent": {"job": job_id, "issue": found["issue"]}, "plan_sha256": found["plan_sha256"],
+                  "issues": {}, "strays": [], "stops": 0, "unlogged": [], "nodes": {
                       n["id"]: {"issue": None, "text_sha256": None, "title": n["title"], "kind": n["kind"],
                                 "after": n["after"], "owns": n["owns"], "acceptance": n["acceptance"],
                                 "released": False, "closed": False, "unmirrored": []}
@@ -470,7 +470,7 @@ def begin(job_id, given):
 @functools.lru_cache(None)
 def operator():
     login = gh("api", "user", "--jq", ".login").strip()
-    require(login, "gh does not say whose account it uses")
+    require(login not in ("", "null"), "gh does not say whose account it uses")  # null: jq found no login
     return login
 
 
@@ -597,10 +597,9 @@ def fault(d, mine):
 
 
 def own_issues(d):
-    """What tells this DAG's comments on the parent from those of one before it, which may have had no issue either:
-    comment() posts no text twice."""
-    return (f"It was approved at {d['approved']['at']}. Its issues: "
-            f"{', '.join(f'#{number}' for number in d['issues']) or 'none yet'}.")
+    """What tells this DAG's comments on the parent from those of one before it, as comment() posts no text twice. The
+    issues do not: neither may have got as far as one."""
+    return f"Its issues: {', '.join(f'#{number}' for number in d['issues']) or 'none yet'} (run {d['run']})."
 
 
 def unqueue(d, jobs):

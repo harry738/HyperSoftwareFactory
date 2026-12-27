@@ -831,7 +831,7 @@ def test_an_unreadable_dag_json_is_never_written_over():
     node = {"issue": None, "text_sha256": None, "after": [], "owns": ["a"], "kind": "contract", "acceptance": [],
             "title": "x", "released": False, "unmirrored": [], "closed": False}
     b = {**node, "after": ["a"], "owns": ["b"], "kind": "child"}
-    whole = {"version": 1, "dag": PARENT, "parent": {"job": PARENT, "issue": 41}, "plan_sha256": "x", "budget_usd": 45,
+    whole = {"version": 1, "dag": PARENT, "run": "x", "parent": {"job": PARENT, "issue": 41}, "plan_sha256": "x", "budget_usd": 45,
              "approved": {"hash": given, "at": "x", "over": None}, "creating": None, "issues": {}, "state": "creating",
              "reported": False, "strays": [], "stops": 0, "unlogged": [], "nodes": {"a": node, "b": b}}
     path.write_text(json.dumps(whole), encoding="utf-8")
@@ -839,7 +839,7 @@ def test_an_unreadable_dag_json_is_never_written_over():
     for broken in ("", "{", "null", "[]", "{}", {"state": "other"}, {"dag": "x"}, {"issues": {"42": "a"}}, {"nodes": {}},
                    {"state": "running"}, {"version": 2}, {"budget_usd": 0}, {"creating": "c"}, {"approved": None},
                    {"state": "stopped"}, {"state": "stopped", "stopped": None}, {"stops": None}, {"unlogged": {}},
-                   {"unlogged": ["x"]}, {"version": True}, {"strays": [-1]}, "[" * 100_000, {"nodes": {"a": node, "b": {**b, "after": "a"}}},
+                   {"unlogged": ["x"]}, {"run": None}, {"version": True}, {"strays": [-1]}, "[" * 100_000, {"nodes": {"a": node, "b": {**b, "after": "a"}}},
                    {"nodes": {"a": node, "b": {**b, "after": ["c"]}}}, {"nodes": {"a": {**node, "after": ["b"]}, "b": b}},
                    {"nodes": {"a": {**node, "issue": 42}, "b": b}, "issues": {"42": "a"}},  # and no text_sha256
                    {"nodes": {"a": {**node, "issue": -4, "text_sha256": "x"}, "b": b}, "issues": {"-4": "a"}},
@@ -1351,8 +1351,6 @@ def test_every_stop_is_said_on_the_parent_issue():
 
 def test_a_second_dag_that_made_no_issue_is_said_on_the_parent_too():
     said = lambda what: len([c for c in issues()[41]["comments"] if f"this DAG is {what}" in c])
-    real, clock = dag.now, iter(range(10, 60))
-    dag.now = lambda: f"2026-12-27T08:00:{next(clock)}Z"
     setup()
     try:
         for dags in (1, 2):
@@ -1368,7 +1366,6 @@ def test_a_second_dag_that_made_no_issue_is_said_on_the_parent_too():
             assert said("abandoned") == dags
             shutil.move(DAGS / PARENT, TMP / f"aside{dags}")
     finally:
-        dag.now = real
         for dags in (1, 2):
             shutil.rmtree(TMP / f"aside{dags}", ignore_errors=True)
 
@@ -1426,6 +1423,12 @@ def test_an_answer_of_gh_that_has_another_shape_is_refused():
         setup()
         answers("issues?state=open", text, "approve", PARENT, approval())
         assert not [c for c in writes() if c[:2] == ["issue", "create"]], text
+    real, dag.call = dag.call, lambda cmd, data=None: "null\n"
+    dag.operator.cache_clear()
+    try:
+        bad("whose account", "approve", PARENT, approval())
+    finally:
+        dag.call = real
     HUB.add(70, "x", None)  # an issue with no text at all is a whole answer
     ok("approve", PARENT, approval())
 
