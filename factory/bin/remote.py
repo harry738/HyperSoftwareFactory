@@ -265,13 +265,14 @@ MOVES = {"needs-human": ("nh", "high", True), "needs-info": ("ni", "warning", Fa
 # The remote.alerts switch of a key's first part. The parts it leaves out have no switch: those alerts always go.
 SWITCH = {"nh": "needs_human", "ap": "ready", "line": "line", "line-ok": "line", "red": "red_base", "quota": "quota",
           "budget": "budget"}
-# state.json's own two flags that are an alert when they turn true: the key's first part and the text.
-FLAGS = {"locked": ("lock", "resume and retry are locked after too many wrong or reused codes. Only `factory remote unlock` "
-                            "on the host opens them"),
-         "flooded": ("flood", "the remote inbox is flooded, so no command is read. Only `factory remote reset-state` on "
-                              "the host clears it")}
+# state.json's own two flags that are an alert when they turn true: the key's first part and the text. Only false is not
+# set, so a missing one is: check_totp reads `locked` so, and what comes to read `flooded` must too.
+FLAGS = {"locked": ("lock", "resume and retry are locked: too many wrong or reused codes, or a state.json that does not say "
+                            "they are not. Only `factory remote unlock` on the host opens them"),
+         "flooded": ("flood", "the remote inbox is flooded, or state.json does not say that it is not, so no command is "
+                              "read. Only `factory remote reset-state` on the host clears it")}
 START = {"events_offset": None, "events_head": None, "stopped": [], "red_base": None, "quota_alerted": [],
-         "budget_alerted_day": None, "quiet_alerted": None}  # a watch entry before its first scan
+         "budget_alerted_day": None, "quiet_alerted": None}  # a watch entry before its first scan; a null in one means this
 FORGET_DAYS = 30  # a dedupe key older than this is dropped, so state.json does not grow for ever
 BIDI = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")  # they can make text read as something else
 
@@ -316,10 +317,13 @@ def _number(value):
         return False
 
 
+READS, READ_WAIT = 11, 0.02  # how often a file that is busy or half-written is read, and the seconds in between
+
+
 def _read(path, kind):
     """(the JSON value in path, the sha256 of the file), or (None, None) when there is no file. A value that is not a
     `kind` (dict or list) is refused. No message names the folder or quotes the file: it leaves this machine."""
-    for again in (True, False):
+    for left in reversed(range(READS)):
         try:
             data = path.read_bytes()
             value = json.loads(data)
@@ -330,8 +334,9 @@ def _read(path, kind):
             # run rewrites quota-status.json in place, so this may be half of it.
             # Windows: a file that job is replacing cannot be opened, and job cannot replace one that is open, however
             # it was opened. So a scan there can still fail job's write. `serve` runs only in control, on Linux.
-            if again:
-                time.sleep(0.2)
+            # Many short waits, not one long one: the next read may meet the next write.
+            if left:
+                time.sleep(READ_WAIT)
             elif isinstance(e, PermissionError):
                 raise
             else:
@@ -526,12 +531,13 @@ def scan(home, state, now=None):
     remote/state.json's content and is not changed; only its `watch` and `alerted` are new in the one returned. Reads
     only. `state`'s own flags in FLAGS are alerts too. A project with no watch entry starts at the present, with one
     notice and no alert. A source that cannot be read is a `scan failed` alert and does not stop the others. Raises
-    ValueError (Refused is one) when the central config.json is bad. Whether remote is enabled is the caller's to check."""
+    ValueError (Refused is one) when the central config.json is bad, and OSError when it cannot be read. Whether remote
+    is enabled is the caller's to check."""
     at, home = (now or datetime.now(timezone.utc)).strftime(TIME), Path(home)
     central = proc.central_config(home)
     config = remote_config(central)
     oldest = (datetime.strptime(at, TIME) - timedelta(days=FORGET_DAYS)).strftime(TIME)
-    alerted = {key: sent for key, sent in state.get("alerted", {}).items() if sent > oldest}
+    alerted = {key: sent for key, sent in (state.get("alerted") or {}).items() if sent > oldest}
     messages, watch, errors = [], {}, {}
 
     def send(message):
@@ -547,14 +553,14 @@ def scan(home, state, now=None):
 
     for flag, (part, text) in FLAGS.items():
         sent = [key for key in alerted if key.startswith(part + ":")]
-        if state.get(flag, False) is not False:  # as check_totp reads it: only false is not locked
+        if state.get(flag) is not False:
             send(_alert("critical", sent[0] if sent else f"{part}:{at}", text))
         else:
             _drop(alerted, lambda first, _, key: first == part)
 
     for project in config["projects"]:
-        known, work = state.get("watch", {}).get(project), home / "work" / project
-        entry = watch[project] = {**START, "last_event_at": at, **(known or {})}
+        known, work = (state.get("watch") or {}).get(project), home / "work" / project
+        entry = watch[project] = {**START, "last_event_at": at, **{k: v for k, v in (known or {}).items() if v is not None}}
         entry["last_event_at"] = min(entry["last_event_at"], at)  # later than now when the clock was ahead for a while
         w = SimpleNamespace(project=project, work=work, jobs=work / "jobs", central=central, entry=entry, at=at,
                             config=home / "projects" / project / "config.json", alerted=alerted,

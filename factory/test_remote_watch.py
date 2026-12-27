@@ -32,7 +32,7 @@ class Home:
         self.home = Path(tempfile.mkdtemp(prefix="factory-remote-watch-")) / "home"
         self.block = {"enabled": True, "telegram": {"user_id": 1001, "chat_id": 1001}, "projects": list(projects),
                       "commands": [], **(remote_block or {})}
-        self.central, self.state, self.minute = central or {}, {}, 0
+        self.central, self.state, self.minute = central or {}, {"locked": False, "flooded": False}, 0
         for project in projects:
             self.jobs(project).mkdir(parents=True)
             self.config(project)
@@ -482,6 +482,50 @@ def test_a_lockout_and_a_flood_are_alerted_once_each():
     assert h.keys()[0] == f"lock:{at(h.minute)}"
 
 
+def test_a_lockout_is_alerted_whenever_check_totp_says_locked():
+    """What refuses every loosen command and what tells the operator read state.json the same way, a missing key too."""
+    for said in ({}, {"locked": None}, {"locked": 0}, {"locked": "false"}, {"locked": []}, {"locked": True},
+                 {"locked": False}):
+        h = started()
+        del h.state["locked"]
+        h.state.update(said)
+        result = remote.check_totp({**h.state, "totp_last_step": 0, "totp_failures": []}, bytes(20), "no code", NOW)
+        assert result == ("bad" if said.get("locked") is False else "locked"), said
+        messages = h.scan()
+        assert [m["key"] for m in messages] == ([f"lock:{at(h.minute)}"] if result == "locked" else []), (said, messages)
+        assert h.keys() == [], said
+    h = started()
+    del h.state["flooded"]  # its reader comes with a later slice; the alert already takes only false as "not flooded"
+    assert h.keys() == [f"flood:{at(h.minute)}"] and h.keys() == []
+
+
+def test_a_null_in_the_state_is_nothing_yet():
+    """The design's state.json shows null for what was never alerted, and what makes a fresh one may write it so."""
+    def alerts(**entry):
+        h = started(projects=("alpha",))
+        h.state["watch"]["alpha"].update(entry)
+        h.config(daily_budget_usd=1)
+        h.event(move("001-a", "build", "needs-human"))
+        h.write("jobs/stopped-checks.json", {"lint": [1, 2, 3]})
+        h.write("jobs/red-base.json", ["lint"])
+        h.write("quota-status.json", {"5h": {"utilization": 0.99, "reset_at": LATER}, "blind": True, "observed_at": at()})
+        h.write("jobs/001-a/usage.jsonl", json.dumps({"day": "2026-12-06", "cost_usd": 5}) + "\n")
+        found = h.keys()
+        assert h.result["ok"] is True, (entry, h.result)
+        assert h.keys() == [], entry
+        return found
+    want = alerts()
+    assert [k.split(":")[0] for k in want] == ["nh", "line", "red", "quota", "quota", "budget"], want
+    nulls = {key: None for key in ("events_head", "last_event_at", "stopped", "red_base", "quota_alerted",
+                                   "budget_alerted_day", "quiet_alerted")}
+    for key in nulls:
+        assert alerts(**{key: None}) == want, key
+    assert alerts(**nulls) == want
+    h = Home()
+    h.state.update(watch=None, alerted=None)
+    assert h.keys() == [WATCHING.format("alpha"), WATCHING.format("beta")] and h.keys() == []
+
+
 def test_a_project_put_back_alerts_what_happens_from_then_on():
     """What was alerted before it was taken off the list does not silence the same thing happening afterwards."""
     h = started()
@@ -641,21 +685,25 @@ def test_a_clock_that_was_ahead_does_not_silence_the_quiet_alert():
 
 
 def test_a_file_that_is_busy_is_read_again():
-    """Windows refuses to open a file the engine is replacing at that moment: that is not a failure either."""
+    """Windows refuses to open a file the engine is replacing at that moment: that is not a failure either, also when the
+    next few reads meet the engine's next writes."""
     h = started()
     path, waits, sleep, read = h.write("jobs/stopped-checks.json", {"lint": [1]}), [], remote.time.sleep, Path.read_bytes
-    busy = [True]
+    busy = []  # one entry for each read that will be refused
 
     def read_bytes(p):
         if p == path and busy:
+            busy.pop()
             raise PermissionError(13, "Access is denied", str(p))
         return read(p)
-    remote.time.sleep, Path.read_bytes = lambda s: (waits.append(s), busy.clear()), read_bytes
+    remote.time.sleep, Path.read_bytes = waits.append, read_bytes
     try:
+        busy[:] = [True]
         assert h.keys() == ["line:alpha:lint"] and h.result["ok"] is True and len(waits) == 1
-        remote.time.sleep = waits.append
-        busy.append(True)  # and one that stays unreadable is
-        assert h.keys() == ["scan:alpha:stopped-checks.json: PermissionError"] and len(waits) == 2
+        busy[:], waits[:] = [True] * 5, []
+        assert h.keys() == [] and h.result["ok"] is True and len(waits) == 5
+        busy[:], waits[:] = [True] * 1000, []  # and one that stays unreadable is a failure, and does not hold the scan up
+        assert h.keys() == ["scan:alpha:stopped-checks.json: PermissionError"] and sum(waits) < 0.3, waits
     finally:
         remote.time.sleep, Path.read_bytes = sleep, read
 
