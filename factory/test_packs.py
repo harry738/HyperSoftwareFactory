@@ -6,14 +6,17 @@ Run from anywhere: python factory/test_packs.py
 No git, Docker, network or model. The FIFO, socket and newline cases need POSIX and say so when they are skipped.
 """
 
+import contextlib
 import copy
 import hashlib
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 from pathlib import Path
 
 BIN = Path(__file__).resolve().parent / "bin"
@@ -73,6 +76,17 @@ def link(target, at, is_dir=False):
         return True
     except (ImportError, OSError):
         return False
+
+
+@contextlib.contextmanager
+def copied_by(stand_in):
+    """While this is open, copy_pack writes each file with stand_in(real, source, dest), where real is the true copy."""
+    real = shutil.copyfile
+    shutil.copyfile = lambda source, dest, **k: stand_in(lambda s, d: real(s, d, **k), Path(source), Path(dest))
+    try:
+        yield
+    finally:
+        shutil.copyfile = real
 
 
 def one_short_line(why):
@@ -269,6 +283,16 @@ def test_a_result_that_does_not_prove_a_pass_is_refused_naming_the_field():
     result_says("findings: no PASS for ':/'", manifest=unnamed, inputs={"": ["/"]})
 
 
+def test_a_commit_the_caller_did_not_resolve_is_never_a_pass():
+    """A result that names the same nothing as the caller proves nothing: the caller's commit is a full id, or no PASS."""
+    for commit in (None, "", COMMIT[:12], "HEAD", COMMIT + "\n", COMMIT.upper(), 0, ["a"], nested("y" * 78)):
+        why = packs.result_problem(json.dumps(changed(RESULT, commit=commit)).encode(), MANIFEST, INPUTS, commit)
+        assert why and why.startswith("commit: "), (commit, why)
+        one_short_line(why)
+    sha256 = "b" * 64  # a repo can use SHA-256 object names
+    assert packs.result_problem(json.dumps(changed(RESULT, commit=sha256)).encode(), MANIFEST, INPUTS, sha256) is None
+
+
 def test_result_bytes_that_are_not_one_plain_json_object_are_refused():
     ok = json.dumps(RESULT)
     assert "result.json: missing" in packs.result_problem(None, MANIFEST, INPUTS, COMMIT)
@@ -406,6 +430,45 @@ def test_a_folder_that_cannot_be_read_is_refused():
     refused(lambda: packs.folder_sha256(folder("a-file", VECTOR) / "judge.sh"), "judge.sh")
 
 
+def test_a_folder_argument_that_would_open_another_folder_is_refused():
+    """`digest "$PACK"` with PACK unset must not digest the current folder, nor Windows' "good." the folder "good"."""
+    good = folder("good", VECTOR)
+    command = [sys.executable, str(BIN / "packs.py"), "digest"]
+    res = subprocess.run([*command, ""], cwd=good, capture_output=True, text=True, timeout=60)
+    assert res.returncode == 1 and res.stdout == "" and "packs: ''" in res.stderr and "Traceback" not in res.stderr, res
+    res = subprocess.run([*command, "."], cwd=good, capture_output=True, text=True, timeout=60)
+    assert (res.returncode, res.stdout) == (0, VECTOR_SHA256 + "\n"), "the current folder, when it is asked for"
+    refused(lambda: packs.folder_sha256(""), "''")
+    refused(lambda: packs.copy_pack("", TMP / "copy-of-nothing"), "''")
+    refused(lambda: packs.copy_pack(good, ""), "''")
+    for name in ("good.", "good ", "good./lib"):  # none of them is there: Windows would open good and good/lib
+        refused(lambda: packs.folder_sha256(TMP / name), name.split("/")[0])
+        refused(lambda: packs.copy_pack(TMP / name, TMP / "copy-of-rewritten"), name.split("/")[0])
+    assert not (TMP / "copy-of-nothing").exists() and not (TMP / "copy-of-rewritten").exists()
+    if os.name == "nt":  # elsewhere "to." is a name like any other
+        refused(lambda: packs.copy_pack(good, TMP / "to."), "to.")
+        assert not (TMP / "to").exists()
+
+
+def test_a_file_of_any_size_is_digested_and_copied_without_holding_it_in_memory():
+    """A MemoryError is not a refusal, and in a container the kernel kills the gate before Python can raise one."""
+    size = 32 * 1024 * 1024
+    root = folder("large", {"pack.json": b"{}\n"})
+    with open(root / "model.bin", "wb") as f:
+        f.truncate(size)
+    lines = [name + b"\0" + hashlib.sha256(data).hexdigest().encode() + b"\n"
+             for name, data in ((b"model.bin", bytes(size)), (b"pack.json", b"{}\n"))]
+    want = hashlib.sha256(b"".join(lines)).hexdigest()
+    for call in (lambda: packs.folder_sha256(root), lambda: packs.copy_pack(root, TMP / "copy-of-large")):
+        tracemalloc.start()
+        try:
+            got, peak = call(), tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert got == want and peak < size / 4, (got == want, peak)
+    assert (TMP / "copy-of-large" / "model.bin").stat().st_size == size
+
+
 def test_a_pack_is_copied_byte_for_byte_and_the_digest_is_of_the_copy():
     source = folder("source", {**VECTOR, "bin/data": bytes(range(256))})
     want = packs.folder_sha256(source)
@@ -413,24 +476,42 @@ def test_a_pack_is_copied_byte_for_byte_and_the_digest_is_of_the_copy():
     assert packs.copy_pack(source, dest) == want == packs.folder_sha256(dest)
     assert (dest / "bin" / "data").read_bytes() == bytes(range(256)) and (dest / "judge.sh").read_bytes() == VECTOR["judge.sh"]
     refused(lambda: packs.copy_pack(source, dest), "job")  # only ever into a fresh folder: nothing stale is left in it
-    real = Path.write_bytes
-    Path.write_bytes = lambda self, data: real(self, data + b"#")
-    try:
+
+    def torn(real, source, dest):
+        real(source, dest)
+        dest.write_bytes(dest.read_bytes() + b"#")
+    with copied_by(torn):
         assert packs.copy_pack(source, TMP / "torn") not in (want, None), "the digest is of what was written"
-    finally:
-        Path.write_bytes = real
 
 
 def test_a_copy_that_does_not_hold_the_same_files_is_refused():
     source = folder("two-names", {"Judge.sh": b"good\n", "other.sh": b"evil\n", "pack.json": b"{}\n"})
-    real = Path.write_bytes
     for dest, stored_as in (("folded", {"Judge.sh": "judge.sh"}), ("merged", {"other.sh": "Judge.sh"})):
         # A stand-in for a file system that takes two of the names for one, as Windows does for a.sh and A.SH.
-        Path.write_bytes = lambda self, data: real(self.with_name(stored_as.get(self.name, self.name)), data)
-        try:
+        with copied_by(lambda real, s, d: real(s, d.with_name(stored_as.get(d.name, d.name)))):
             refused(lambda: packs.copy_pack(source, TMP / dest), f"'{next(iter(stored_as))}'")
-        finally:
-            Path.write_bytes = real
+
+    def with_another(real, source, dest):
+        real(source, dest)
+        dest.with_name("extra.sh").write_bytes(b"evil\n")
+    with copied_by(with_another):  # every name of the pack is kept, and one more file is there
+        refused(lambda: packs.copy_pack(source, TMP / "with-another"), "'extra.sh'")
+
+
+def test_a_file_that_becomes_a_link_before_it_is_copied_is_refused():
+    outside = folder("behind-a-link", {"secret.txt": b"secret\n"}) / "secret.txt"
+    source = folder("turned", VECTOR)
+    if not link(outside, TMP / "a-file-link"):
+        print("skip: this system cannot make a link to a file")
+        return
+
+    def turned(real, source, dest):
+        if source.name == "judge.sh":
+            source.unlink()
+            assert link(outside, source)
+        real(source, dest)
+    with copied_by(turned):
+        refused(lambda: packs.copy_pack(source, TMP / "copy-of-turned"), "'judge.sh'")
 
 
 def test_the_digest_command_prints_the_digest_or_refuses():

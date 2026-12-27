@@ -22,6 +22,7 @@ import math
 import os
 import re
 import reprlib
+import shutil
 import stat
 import sys
 from pathlib import Path
@@ -31,6 +32,7 @@ import proc  # used only inside functions, so proc can import this module too
 CONTRACT = 1
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")  # SemVer core only: no + or - in a path
 SCRIPT = re.compile(r"(?!\.)[A-Za-z0-9_.-]+")
+COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")  # a full id, SHA-1 or SHA-256
 PLAIN = re.compile(r"[A-Za-z0-9_.-]{1,80}")  # a key that a reason can name without quotes
 REQUIRED = ("contract", "id", "version", "summary", "judge", "inputs", "timeout_minutes")
 OPTIONAL = ("collect", "services", "base", "items")
@@ -172,6 +174,8 @@ def result_problem(data, manifest, inputs, commit):
     """Why data, result.json's bytes as proc.read_output() gives them, do not prove a PASS of this pack on commit with
     these inputs, or None. That the judge exited 0 is the caller's check. Every field is required, no other is
     allowed, and a finding is PASS or FAIL, so nothing the judge wrote is passed over."""
+    if not (isinstance(commit, str) and COMMIT.fullmatch(commit)):  # else a result naming the same nothing would match
+        return f"commit: {_show(commit)}, the run's own, is not a full commit id"
     if data is None:
         return "result.json: missing, too large, or a link"
     try:
@@ -217,17 +221,26 @@ def _link(p):
     return os.path.islink(p) or getattr(os.path, "isjunction", lambda _: False)(p)
 
 
+def _folder(given):
+    """given as a Path. Raises ValueError for "", which Path reads as the current folder, and for a name the system
+    reads as another one: Windows opens "good" when asked for "good."."""
+    if not os.fspath(given) or Path(os.path.abspath(given)) != Path(os.path.normpath(Path(given).absolute())):
+        raise ValueError(f"{_show(os.fspath(given))} does not name a folder")
+    return Path(given)
+
+
 def _files(folder):
-    """[(path under folder as UTF-8 bytes, the same path as text, content)] of every file in it, sorted by those bytes.
-    Raises ValueError when anything in it is a link (never followed) or a special file, or has a name the digest's
-    lines cannot hold or that does not open that file.
-    # ponytail: the whole pack is in memory; packs are scripts. Only the operator writes the folder, so a file is
-    # checked and then opened: the copy's own digest is what the gate compares."""
-    folder, found = Path(folder), []
+    """[(path under folder as UTF-8 bytes, the same path as text, hex sha256 of the content)] of every file in it,
+    sorted by those bytes. Raises ValueError when anything in it is a link (never followed) or a special file, or has a
+    name the digest's lines cannot hold or that does not open that file.
+    # ponytail: only the operator writes the folder, so a file is checked, then opened by name, and opened again for a
+    # copy: the copy's own digest is what the gate compares."""
+    found = []
 
     def unreadable(e):
         raise e
     try:
+        folder = _folder(folder)
         if _link(folder):
             raise ValueError(f"{folder} is a link; give the pack folder itself")
         for root, dirs, names in os.walk(folder, onerror=unreadable, followlinks=False):
@@ -249,15 +262,15 @@ def _files(folder):
                 if _link(path) or not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
                     raise ValueError(f"{_show(rel)} in {folder} is a link or a special file; a pack holds only files and folders")
                 if stat.S_ISREG(mode):
-                    found.append((raw, rel, path.read_bytes()))
+                    with open(path, "rb") as f:
+                        found.append((raw, rel, hashlib.file_digest(f, "sha256").hexdigest()))
     except OSError as e:
         raise ValueError(f"{folder} cannot be read: {e}") from None
     return sorted(found)
 
 
 def _digest(files):
-    return hashlib.sha256(b"".join(raw + b"\0" + hashlib.sha256(data).hexdigest().encode("ascii") + b"\n"
-                                   for raw, _, data in files)).hexdigest()
+    return hashlib.sha256(b"".join(raw + b"\0" + sha.encode("ascii") + b"\n" for raw, _, sha in files)).hexdigest()
 
 
 def folder_sha256(folder):
@@ -271,13 +284,14 @@ def copy_pack(source, dest):
     """Copy the pack folder source to dest, which must not exist yet, and return folder_sha256(dest): the digest of
     what will run, not of what was read. Raises ValueError, before writing anything, for a folder _files refuses, and
     after it when dest does not hold the same files: a file system can take two of the names for one."""
-    files, dest = _files(source), Path(dest)
+    files = _files(source)
     try:
+        dest = _folder(dest)
         dest.mkdir(parents=True)
-        for _, rel, data in files:
+        for _, rel, _ in files:
             path = dest / rel
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
+            shutil.copyfile(Path(source) / rel, path, follow_symlinks=False)  # a link made since is copied, then refused
     except OSError as e:
         raise ValueError(f"the pack cannot be copied to {dest}: {e}") from None
     copied = _files(dest)
