@@ -15,18 +15,23 @@ starts no process.
   audit_hour(path, key, state, now)   the summary rows of an hour that went past that limit, once it is over
   audit_verify(path, key, state_head, heartbeat_head)  what is wrong with the log, or None
   Service(home, remote_in, remote_out)  one tick() after another: alerts out, the heartbeat and status.json
+  main(argv, home)                    `factory remote init|enroll|unlock|reset-state|audit verify`, for a person at a terminal
 
 Everything in the inbox is untrusted: the process that writes it talks to Telegram. What is not exactly right raises
 Refused, whose `reason` is a fixed name. A detail never repeats an argument, which could be a one-time code.
 """
 
+import base64
+import contextlib
 import hashlib
 import hmac
 import json
 import math
 import os
 import re
+import secrets
 import struct
+import sys
 import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
@@ -748,12 +753,21 @@ def audit_verify(path, key, state_head, heartbeat_head=None):
     cannot show rows cut off its end, so the last row must be the one state.json's audit_head anchors. heartbeat.json,
     in another volume, may be a tick behind, so the row it anchors must be there; None when it cannot be read. While
     `serve` runs, a row can be written and its anchor not yet: read the anchors again before believing that one."""
+    last, problem = _walk(path, key, {"state.json": state_head,
+                                      **({} if heartbeat_head is None else {"heartbeat.json": heartbeat_head})})
+    if problem or last == state_head["count"]:
+        return problem
+    return f"the log goes on after row {state_head['count']}, the last one state.json anchors"
+
+
+def _walk(path, key, anchors):
+    """(the number of the log's last row, what is wrong with it or None): every row in order and signed, and each of
+    `anchors` (the file it is in: the head) in the log."""
     if not _audit_key(key):
-        return NO_AUDIT_KEY
-    anchors = [("state.json", state_head)] + ([("heartbeat.json", heartbeat_head)] if heartbeat_head is not None else [])
-    for where, head in anchors:
+        return -1, NO_AUDIT_KEY
+    for where, head in anchors.items():
         if not _is_anchor(head):
-            return f"{where} has no valid audit_head, so rows cut off the log's end would not show"
+            return -1, f"{where} has no valid audit_head, so rows cut off the log's end would not show"
     last, prev, anchored = -1, evidence.START, {}
     try:
         with path.open("rb") as f:
@@ -764,27 +778,26 @@ def audit_verify(path, key, state_head, heartbeat_head=None):
                         raise ValueError
                     mac, its_hash = _mac(key, row), evidence.entry_hash(row)
                 except (ValueError, RecursionError):
-                    return f"row {n} is not a row as it was written"
+                    return last, f"row {n} is not a row as it was written"
                 if row.get("n") != n or row.get("prev") != prev:
-                    return f"row {n} is missing, out of order or altered: the row in its place does not follow the one before"
+                    return last, (f"row {n} is missing, out of order or altered: the row in its place does not follow the "
+                                  "one before")
                 if not hmac.compare_digest(json.dumps(row.get("mac")), json.dumps(mac)):
-                    return f"row {n} was altered, or signed with another key"
+                    return last, f"row {n} was altered, or signed with another key"
                 last, prev = n, its_hash
-                for where, head in anchors:
+                for where, head in anchors.items():
                     if head["count"] == n:
                         anchored[where] = its_hash == head["hash"]
     except FileNotFoundError:
-        return "audit.jsonl is missing"
+        return last, "audit.jsonl is missing"
     except OSError as e:  # a folder, or another owner's file
-        return f"audit.jsonl cannot be read ({type(e).__name__})"
-    for where, head in anchors:
+        return last, f"audit.jsonl cannot be read ({type(e).__name__})"
+    for where, head in anchors.items():
         if last < head["count"]:
-            return f"log truncated after row {last}, the anchor records {head['count']} ({where})"
+            return last, f"log truncated after row {last}, the anchor records {head['count']} ({where})"
         if not anchored.get(where):
-            return f"the log's row {head['count']} is not the one {where} anchors"
-    if last > state_head["count"]:
-        return f"the log goes on after row {state_head['count']}, the last one state.json anchors"
-    return None
+            return last, f"the log's row {head['count']} is not the one {where} anchors"
+    return last, None
 
 
 # ---- The drop folders ------------------------------------------------------
@@ -792,6 +805,7 @@ def audit_verify(path, key, state_head, heartbeat_head=None):
 OUTBOX_KEEP = 1000  # messages kept for a Hermes that does not send
 OUT_TEXT = 3500  # characters of one message
 SEQ_LIMIT = 10 ** 14  # Hermes takes numbers of 15 digits at most, so one below this always leaves room to count on
+INBOX_NAME = re.compile(r"[1-9][0-9]{0,13}\.json")  # below SEQ_LIMIT
 OUTBOX_NAME = re.compile(r"[1-9][0-9]{0,14}\.json")
 HERMES = {"v": int, "at": str, "inbox_next": int, "sent_through": int, "last_update_id": int, "dropped": int}
 
@@ -831,12 +845,22 @@ def read_hermes(remote_in):
     raise Refused("hermes", "remote-in/hermes.json is not a regular file with Hermes's fields, each as it should be")
 
 
+def _listing(folder):
+    try:
+        return os.listdir(folder)
+    except FileNotFoundError:  # nobody has written to it yet
+        return []
+
+
+def inbox_seqs(folder):
+    """The numbers of the envelopes in the inbox, in order. A name that Hermes would not write (007.json, or a number it
+    could not count on from) has none."""
+    return sorted(int(name[:-5]) for name in _listing(folder) if INBOX_NAME.fullmatch(name))
+
+
 def outbox_seqs(folder):
     """The numbers of the messages in the outbox, in order."""
-    try:
-        return sorted(int(name[:-5]) for name in os.listdir(folder) if OUTBOX_NAME.fullmatch(name))
-    except FileNotFoundError:
-        return []
+    return sorted(int(name[:-5]) for name in _listing(folder) if OUTBOX_NAME.fullmatch(name))
 
 
 def outbox_next(folder, hermes, known=1):
@@ -894,14 +918,223 @@ def load_state(folder):
     return state
 
 
+def _utc():
+    return datetime.now(timezone.utc)
+
+
+def read_key(folder, name, size):
+    """The key in remote/<name>, refused when it is missing or not `size` bytes."""
+    try:
+        key = (folder / name).read_bytes()
+    except FileNotFoundError:
+        raise Refused("no key", f"remote/{name} is missing") from None
+    if len(key) != size:
+        raise Refused("no key", f"remote/{name} is not {size} bytes")
+    return key
+
+
+def read_audit_key(folder):
+    if (folder / "audit.jsonl").exists() and not (folder / "audit.key").exists():
+        raise Refused("no key", "remote/audit.key is missing, so audit.jsonl cannot be verified. To start a new log, put it "
+                                "and state.json away by hand, then run `factory remote init`")
+    if not (folder / "audit.key").exists():
+        raise Refused("no key", "remote/audit.key is missing: run `factory remote init` first")
+    return read_key(folder, "audit.key", AUDIT_KEY)
+
+
+def heartbeat_head(remote_out):
+    """The audit_head in remote-out/heartbeat.json; None when that cannot be read, and {}, which is no anchor, when it
+    is there without one."""
+    try:
+        beat, _ = _read(Path(remote_out) / "heartbeat.json", dict)
+    except (OSError, Refused):
+        return None
+    return None if beat is None else beat.get("audit_head") or {}
+
+
+def _central(home):
+    """The central config.json, refused when it cannot be read. No message quotes it or names its folder."""
+    try:
+        return proc.central_config(home)
+    except (OSError, ValueError, RecursionError) as e:
+        raise Refused("config", f"config.json cannot be read as a JSON object ({type(e).__name__})") from None
+
+
+def _docker(central):
+    """Whether agent stages run in job containers. Under the local runner they run beside this process, as the same
+    user: such a stage could read the keys, make codes and sign the log again, so nothing here holds against it."""
+    return central.get("runner", "local") == "docker"
+
+
+@contextlib.contextmanager
+def _alone(folder):
+    """Hold remote/serve.lock: only one process at a time writes the state and the log."""
+    try:
+        held = (folder / "serve.lock").open("w")
+    except FileNotFoundError:
+        raise Refused("no state", "there is no remote folder: run `factory remote init` first") from None
+    with held:
+        if not proc.try_lock(held):
+            raise Refused("serving", "stop `remote serve` first, or wait for the other command: remote/serve.lock is held")
+        yield
+
+
+# ---- Host commands ---------------------------------------------------------
+
+REMOTE_IN, REMOTE_OUT = "/run/remote-in", "/run/remote-out"  # where control mounts the two drop folders
+USAGE = "usage: factory remote init | enroll | unlock | reset-state | audit verify"
+
+
+def _present(h, **kept):
+    """(the state that starts at the present, what the scan has to say of it): nothing that waits in the inbox is run,
+    the outbox counts on above what Hermes has sent, and the watchdog watches from now. `kept` goes into the state."""
+    for folder in (h.remote_in, h.remote_out):
+        if not folder.is_dir():
+            raise Refused("no folder", f"{folder.name} is not there: is its volume mounted?")
+    hermes = read_hermes(h.remote_in)
+    through = max([0, *inbox_seqs(h.remote_in / "in"), hermes["inbox_next"] - 1 if hermes else 0])
+    state = {**fresh_state(through, outbox_next(h.remote_out / "out", hermes)), **kept}
+    messages, state, _ = scan(h.home, state, h.now)
+    return state, messages
+
+
+def _finish(h, key, state, messages, command, reason):
+    """The audit row of a host command, the state, then what there is to say."""
+    audit_append(h.folder / "audit.jsonl", key, state, {"step": "host", "command": command, "decision": "host",
+                                                        "reason": reason}, h.now)
+    write_json(h.folder / "state.json", state)
+    for message in messages:
+        outbox_put(h.remote_out / "out", state, message, h.now.strftime(TIME))
+    if messages:
+        write_json(h.folder / "state.json", state)
+
+
+def _write_key(path, key):
+    with open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as f:
+        f.write(key)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _init(h):
+    """init: the audit key, the log with its first row, and the state."""
+    for name in ("state.json", "audit.key", "audit.jsonl"):
+        if os.path.lexists(h.folder / name):
+            raise Refused("not new", f"remote/{name} is there. To start again, put all three of state.json, audit.key and "
+                                     "audit.jsonl away by hand")
+    state, messages = _present(h)
+    key = secrets.token_bytes(AUDIT_KEY)
+    _write_key(h.folder / "audit.key", key)
+    _delete(h.remote_out / "heartbeat.json")  # it anchors the log that was put away, and `serve` would refuse on that
+    _finish(h, key, state, messages, "init", f"inbox from {state['inbox_through'] + 1}, outbox from {state['outbox_next']}")
+    print("remote is set up. Next: factory remote enroll")
+
+
+def _enroll(h):
+    """enroll: a new TOTP key, shown once on the terminal."""
+    if not sys.stdout.isatty():
+        raise Refused("no terminal", "the key is shown on a terminal only, never in a file or a pipe")
+    audit_key, state = read_audit_key(h.folder), load_state(h.folder)
+    if os.path.lexists(h.folder / "totp.key"):
+        raise Refused("not new", "remote/totp.key is there. To enroll another app, delete it by hand first")
+    key = secrets.token_bytes(TOTP_KEY)
+    _finish(h, audit_key, state, [], "enroll", "a new totp.key")
+    _write_key(h.folder / "totp.key", key)
+    print("Add this to your authenticator app now. It is not shown again:\n"
+          f"  otpauth://totp/HSF:operator?secret={base64.b32encode(key).decode()}&issuer=HSF&algorithm=SHA1&digits=6"
+          f"&period={TOTP_SECONDS}")
+
+
+def _unlock(h):
+    """unlock: open the lockout of resume and retry."""
+    key, state = read_audit_key(h.folder), load_state(h.folder)
+    if not state["locked"]:
+        raise Refused("not locked", "resume and retry are not locked")
+    state.update(locked=False, totp_failures=[])
+    _finish(h, key, state, [], "unlock", "the lockout is open")
+    print("unlocked")
+
+
+def _reset(h):
+    """reset-state: a new state that starts at the present. It opens no lockout and gives no used code back, and it goes
+    on only from a log that verifies. That log may go on after its anchor: a stop between a row and the state leaves it
+    so, and only the holder of audit.key can have written what is there."""
+    key, anchors = read_audit_key(h.folder), {}
+    try:
+        old = load_state(h.folder)
+        anchors["state.json"] = old["audit_head"]
+        kept = {name: old[name] for name in ("totp_last_step", "totp_failures", "locked", "refusals")}
+    except Refused:  # it does not say what was used or locked: every code up to now is used, and it is locked
+        kept = {"totp_last_step": int(h.now.timestamp()) // TOTP_SECONDS + 1, "locked": True}
+    head = heartbeat_head(h.remote_out)
+    if head is not None:
+        anchors["heartbeat.json"] = head
+    if not anchors:
+        raise Refused("audit", "neither state.json nor heartbeat.json anchors audit.jsonl, so rows cut off its end would "
+                               "not show. Put it, audit.key and state.json away by hand, then run init")
+    log = h.folder / "audit.jsonl"
+    last, problem = _walk(log, key, anchors)
+    if problem:
+        raise Refused("audit", f"{problem}. To start a new log, put this one, audit.key and state.json away by hand, then "
+                               "run init")
+    state, messages = _present(h, audit_head=_anchor(_last_row(log)), **kept)
+    _finish(h, key, state, messages, "reset-state",
+            f"inbox from {state['inbox_through'] + 1}, outbox from {state['outbox_next']}, after row {last}")
+    print("the state is new. " + ("resume and retry are locked: factory remote unlock" if state["locked"] else ""))
+
+
+def _verify(h):
+    """audit verify: the log against its key and both anchors. Reads only, so it may run beside `serve`: then a row can be
+    there and its anchor not yet, so a problem is believed when it stays."""
+    key = read_audit_key(h.folder)
+    for left in reversed(range(3)):
+        try:
+            state, _ = _read(h.folder / "state.json", dict)
+        except (OSError, Refused):
+            state = None
+        head = (state or {}).get("audit_head")
+        problem = audit_verify(h.folder / "audit.jsonl", key, head, heartbeat_head(h.remote_out))
+        if not problem:
+            return print(f"audit log: {head['count'] + 1} rows, every one in order and signed")
+        if left:
+            time.sleep(0.3)
+    raise Refused("audit", problem)
+
+
+HOST = {"init": _init, "enroll": _enroll, "unlock": _unlock, "reset-state": _reset, "audit verify": _verify}
+
+
+def main(argv, home, remote_in=REMOTE_IN, remote_out=REMOTE_OUT, clock=_utc):
+    """`factory remote <command>`: its exit code. Each host command needs a person at a terminal and the docker runner,
+    and all but `audit verify` need `serve` to be stopped."""
+    command = " ".join(argv)
+    if command not in HOST:
+        print(USAGE, file=sys.stderr)
+        return 2
+    h = SimpleNamespace(home=Path(home), folder=Path(home) / "remote", remote_in=Path(remote_in),
+                        remote_out=Path(remote_out), now=clock())
+    try:
+        if not (sys.stdin and sys.stdin.isatty()):
+            raise Refused("no terminal", "this command is for a person at a terminal: docker compose exec -it control ...")
+        if not _docker(_central(h.home)):
+            raise Refused("runner", 'it needs "runner": "docker" in config.json: under any other, a job could read the keys')
+        if command == "audit verify":
+            _verify(h)
+            return 0
+        if command == "init":
+            h.folder.mkdir(mode=0o700, exist_ok=True)
+        with _alone(h.folder):
+            HOST[command](h)
+        return 0
+    except (OSError, ValueError) as e:  # Refused is a ValueError
+        print(f"factory remote {command}: {e}", file=sys.stderr)
+        return 1
+
+
 # ---- The service -----------------------------------------------------------
 
 TICK, SCAN_EVERY = 2, 30  # seconds
 AHEAD = timedelta(minutes=1)  # how far ahead of this clock Hermes's may be
-
-
-def _utc():
-    return datetime.now(timezone.utc)
 
 
 class Service:
@@ -912,7 +1145,7 @@ class Service:
         self.home, self.remote_in, self.remote_out, self.clock = Path(home), Path(remote_in), Path(remote_out), clock
         self.folder, self.outbox = self.home / "remote", self.remote_out / "out"
         self.log = self.folder / "audit.jsonl"
-        self.key = (self.folder / "audit.key").read_bytes()
+        self.key = read_audit_key(self.folder)
         self.state = load_state(self.folder)
         self.saved = None  # state.json as last written
         self.config, self.scan = None, None  # this tick's remote_config(), and the heartbeat's scan field
@@ -954,11 +1187,8 @@ class Service:
         """The heartbeat's `state` that the central config.json asks for. Anything but "ok" acts on nothing."""
         self.config = None
         try:
-            try:
-                central = proc.central_config(self.home)
-            except (OSError, ValueError, RecursionError) as e:
-                raise Refused("config", f"config.json cannot be read as a JSON object ({type(e).__name__})") from None
-            if central.get("runner", "local") != "docker":
+            central = _central(self.home)
+            if not _docker(central):
                 return "runner-local"
             self.config = remote_config(central)
         except Refused as e:
