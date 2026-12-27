@@ -823,7 +823,8 @@ def fails_once():
 os.fork = fails_once
 """
     with service(path, FAKE_FETCH + no_process) as p:
-        with called(path) as s, contextlib.suppress(ConnectionResetError):
+        # the service may close before the request is sent, so called() itself can raise
+        with contextlib.suppress(ConnectionResetError, BrokenPipeError), called(path) as s:
             assert s.recv(1000) == b"", "no reply, which control counts as the prober's failure"
         assert p.stdout.readline().startswith("FAIL ")
         for _ in range(3):
