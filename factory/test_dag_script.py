@@ -524,7 +524,7 @@ def test_an_unreadable_dag_json_is_never_written_over():
     b = {**node, "after": ["a"], "owns": ["b"], "kind": "child"}
     whole = {"version": 1, "dag": PARENT, "parent": {"job": PARENT, "issue": 41}, "plan_sha256": "x", "budget_usd": 45,
              "approved": {"hash": given, "at": "x", "over": None}, "creating": None, "issues": {}, "state": "creating",
-             "reported": False, "nodes": {"a": node, "b": b}}
+             "reported": False, "strays": [], "nodes": {"a": node, "b": b}}
     path.write_text(json.dumps(whole), encoding="utf-8")
     assert dag.load(PARENT) == whole  # so each of these is refused for its own fault
     for broken in ("", "{", "null", "[]", "{}", {"state": "other"}, {"dag": "x"}, {"issues": {"42": "a"}}, {"nodes": {}},
@@ -889,6 +889,184 @@ def test_status_says_what_it_cannot_read():
     out = bad("001-broken: dag.json cannot be read", "status")
     assert f"{PARENT}: running" in out
     bad("no DAG", "status", "nobody")
+
+
+# ---- Slice 11: stop, resume and abandon -------------------------------------
+
+
+def half_way():
+    """A running DAG: the contract merged, csv under review, pdf released and not started, wire waiting."""
+    approved()
+    node_job("contract", "merged")
+    ok("release")
+    node_job("csv", "review")
+
+
+def test_stop_takes_back_only_what_has_not_started():
+    half_way()
+    ok("stop", PARENT)
+    d = record()
+    assert d["state"] == "stopped" and [i for i, n in d["nodes"].items() if n["released"]] == ["contract", "csv"]
+    assert set(issues()[43]["labels"]) == QUEUED and not issues()[44]["labels"] and issues()[44]["state"] == "open"
+    assert "is stopped" in issues()[41]["comments"][-1]
+    before = len(writes())
+    ok("stop", PARENT)
+    ok("release")
+    node_job("csv", "merged")
+    ok("on-merged", JOB_OF["csv"])
+    assert len(writes()) == before and len(events("dag-stopped")) == 1 and not record()["nodes"]["wire"]["released"]
+    bad("no DAG", "stop", "nobody")
+
+
+def test_stop_works_when_little_else_does():
+    half_way()
+    dag.CENTRAL["dag_enabled"] = False
+    (JOBS / JOB_OF["csv"] / "job.json").write_text("{", encoding="utf-8")
+    bad("job.json cannot be read", "stop", PARENT)
+    assert record()["state"] == "stopped"  # said first, whatever comes after
+    node_job("csv", "review")
+    ok("stop", PARENT)
+    assert not issues()[44]["labels"] and "is stopped" in issues()[41]["comments"][-1]
+    given, _ = crashed_before("PDF exporter")
+    ok("stop", PARENT)
+    assert record()["state"] == "stopped" and record()["creating"] is None
+    bad("is not what approval", "approve", PARENT, given)
+
+
+def test_a_stopped_dag_goes_on_only_with_a_fresh_approval():
+    setup()
+    first = approval()
+    ok("approve", PARENT, first)
+    node_job("contract", "merged")
+    ok("release")
+    node_job("csv", "review")
+    ok("stop", PARENT)
+    bad("is not what approval", "approve", PARENT, first)
+    out = ok("check", PARENT)
+    assert "This DAG is stopped" in out and "contract #42" in out
+    second = approval()
+    assert second != first
+    ok("approve", PARENT, second)
+    d = record()
+    assert d["state"] == "running" and released() == ["contract", "csv", "pdf"] and len(issues()) == 5
+    assert "stopped" not in d and dag.read_job(PARENT)["stage"] == "split"
+    bad("it is running", "approve", PARENT, second)
+    ok("stop", PARENT)
+    for old in (first, second):
+        bad("is not what approval", "approve", PARENT, old)
+    third = approval()
+    d = record()
+    d["nodes"]["wire"]["owns"] = ["elsewhere/**"]  # what is approved is dag.json as it was shown
+    dag.save(d)
+    bad("is not what approval", "approve", PARENT, third)
+
+
+def test_a_resume_that_was_killed_goes_on_with_the_same_approval():
+    half_way()
+    ok("stop", PARENT)
+    given = approval()
+    KILL.append("issues/43/dependencies")
+    try:
+        cli("approve", PARENT, given)
+        assert False, "it should have been killed"
+    except KeyboardInterrupt:
+        pass
+    assert record()["state"] == "creating" and dag.read_job(PARENT)["stage"] == "split"
+    ok("approve", PARENT, given)
+    assert record()["state"] == "running" and released() == ["contract", "csv", "pdf"] and len(issues()) == 5
+
+
+def test_a_dag_stopped_by_a_double_issue_goes_on_once_one_is_closed():
+    given, pdf = crashed_before("PDF exporter")
+    for number in (60, 61):
+        HUB.add(number, pdf["title"], pdf["body"])
+    bad("#60, #61", "approve", PARENT, given)
+    bad("#60, #61", "approve", PARENT, approval())  # still two
+    s = HUB.read()
+    s["issues"]["60"]["state"] = "closed"
+    HUB.write(s)
+    ok("approve", PARENT, approval())
+    assert numbers()["pdf"] == 61 and record()["state"] == "running" and released() == ["contract"]
+
+
+def test_a_dag_that_cannot_go_on_is_not_resumed():
+    half_way()
+    node_job("csv", "rejected")
+    ok("on-rejected", JOB_OF["csv"])
+    bad("the job of node csv was rejected", "approve", PARENT)
+    bad("the job of node csv was rejected", "approve", PARENT, "0" * 16)
+    half_way()
+    ok("stop", PARENT)
+    write_plan({**sample(), "nodes": sample()["nodes"][::-1]})  # one DAG has one plan
+    bad("plan.json is not what approval", "approve", PARENT)
+
+
+def test_abandon_closes_what_has_not_merged_and_frees_the_parent():
+    half_way()
+    shown = ok("abandon", PARENT)
+    assert "#43" in shown and "#44" in shown and "#45" in shown and "#42" not in shown and JOB_OF["csv"] in shown
+    assert record()["state"] == "running" and issues()[43]["state"] == "open"
+    given = approval("abandon")
+    node_job("pdf", "intake")
+    node_job("pdf", "merged")
+    bad("is not what approval", "abandon", PARENT, given)  # pdf's issue would have been closed as not planned
+    shutil.rmtree(JOBS / JOB_OF["pdf"])
+    ok("abandon", PARENT, given)
+    d, hub = record(), issues()
+    assert d["state"] == "abandoned" and len(events("dag-abandoned")) == 1
+    assert (hub[42]["state"], hub[42]["reason"]) == ("closed", "completed") and len(hub[42]["comments"]) == 0
+    for n in (43, 44, 45):
+        assert (hub[n]["state"], hub[n]["reason"]) == ("closed", "not planned") and not hub[n]["labels"], hub[n]
+        assert "#41" in hub[n]["comments"][-1]
+    assert dag.read_job(PARENT)["stage"] == "needs-human" and hub[41]["state"] == "open"
+    assert "abandoned" in hub[41]["comments"][-1]
+    before = len(writes())
+    ok("release")
+    ok("abandon", PARENT, given)
+    assert len(writes()) == before
+    bad("it is abandoned", "approve", PARENT, given)
+    bad("abandoned", "stop", PARENT)
+
+
+def test_an_abandon_that_died_half_way_is_finished():
+    for match, skip in (("issue edit 44", 0), ("issue comment 44", 0), ("issue close 44", 0), ("issue comment 41", 0),
+                        ("job", 0)):
+        half_way()
+        given = approval("abandon")
+        if match == "job":
+            JOB_FAILS.append(False)
+        else:
+            failing(match, skip)
+        bad("stand-in failure", "abandon", PARENT, given)
+        assert record()["state"] == "abandoned", match
+        ok("release")
+        assert all(issues()[n]["state"] == "closed" for n in (43, 44, 45)), match
+        assert all(len(issues()[n]["comments"]) == 1 for n in (43, 44, 45)), match
+        assert dag.read_job(PARENT)["stage"] == "needs-human" and len(events("dag-abandoned")) == 1, match
+
+
+def test_abandon_also_closes_the_issues_dag_json_does_not_know():
+    given, pdf = crashed_before("PDF exporter")
+    for number in (60, 61):
+        HUB.add(number, pdf["title"], pdf["body"])
+    HUB.add(62, pdf["title"], pdf["body"], user="attacker")
+    bad("#60, #61", "approve", PARENT, given)
+    shown = ok("abandon", PARENT)
+    assert "#60" in shown and "#61" in shown and "#62" not in shown
+    ok("abandon", PARENT, approval("abandon"))
+    assert [n for n, i in issues().items() if i["state"] == "open"] == [41, 62]
+    assert dag.read_job(PARENT)["stage"] == "needs-human"  # where it still was
+
+
+def test_a_done_dag_is_neither_stopped_nor_abandoned():
+    approved()
+    all_merged()
+    ok("release")
+    before = len(writes())
+    bad("it is done", "stop", PARENT)
+    bad("it is done", "abandon", PARENT)
+    bad("it is done", "abandon", PARENT, "0" * 16)
+    assert len(writes()) == before and record()["state"] == "done"
 
 
 if __name__ == "__main__":
