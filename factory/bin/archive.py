@@ -23,9 +23,11 @@ SECRET = re.compile(r"(gh[pousr]_|github_pat_|sk-ant-)[A-Za-z0-9_-]{8,}")
 SECRET_BYTES = re.compile(SECRET.pattern.encode())
 CHUNK = 1 << 20
 # Every setting that changes a patch's form is fixed here, so git config or attributes cannot empty or break it.
-DIFF = ("diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/",
-        "--unified=3", "--submodule=short", "--ignore-submodules=none")
+UNTRACKED = ("-c", "status.showUntrackedFiles=normal")  # -c, not an option of status: only -c reaches submodules
+DIFF = (*UNTRACKED, "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/",
+        "--dst-prefix=b/", "--unified=3", "--submodule=short", "--ignore-submodules=none")
 DIRTY_SUBMODULE = re.compile(rb"\+Subproject commit [0-9a-f]+-dirty\s*")  # git's mark for files a patch cannot hold
+NEW_BLOB = re.compile(rb"index [0-9a-f]+\.\.([0-9a-f]+)( \d+)?\s*")  # a patch's own record of a file's new contents
 
 
 def _stamp():
@@ -43,8 +45,9 @@ def _git(cwd, *args):
 
 def _check_patch(repo, head_sha, status, patch, docker=False):
     """Raise unless `patch` (a path; missing or empty: no changes) can stand in for the copy's uncommitted changes: not
-    empty while `status` lists a tracked change, no uncommitted files inside a submodule, and it applies to head_sha.
-    Checked in a temporary index in `repo`. With `docker` the message never sends a person to run git in the clone."""
+    empty while `status` lists a tracked change, no uncommitted files inside a submodule, and it applies to head_sha and
+    gives the contents it records. Checked with a temporary index and object folder, so `repo` gains nothing. With
+    `docker` the message never sends a person to run git in the clone."""
     unsafe = ("The copy's git config is written by the job's agent and can run its code, so do not run git in the copy on "
               "this machine. Read the files without git and copy out what you need. Undo the change only after that, "
               "with git inside a job container, then retry")
@@ -59,11 +62,13 @@ def _check_patch(repo, head_sha, status, patch, docker=False):
             f"{why}. In the copy, run git diff --no-ext-diff --no-textconv HEAD, then the same with --cached (what is "
             "staged), and commit what you need. Only when neither diff shows anything worth keeping, run git restore "
             "--staged --worktree . there and retry")
-    name = b""
+    name, expected = b"", []
     with patch.open("rb") as f:
         for line in f:
             if line.startswith(b"+++ "):
                 name = line[4:].strip()
+            elif blob := NEW_BLOB.fullmatch(line):
+                expected.append(blob[1])
             elif DIRTY_SUBMODULE.fullmatch(line):
                 raise RuntimeError(
                     f"submodule {name.decode('utf-8', 'replace').removeprefix('b/')} has uncommitted or untracked files, "
@@ -71,12 +76,42 @@ def _check_patch(repo, head_sha, status, patch, docker=False):
                                                      "them out of the copy, then retry"))
     with tempfile.TemporaryDirectory(prefix="factory-index-") as d:
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(d) / "index")}
-        for args in (["read-tree", head_sha],
-                     ["apply", "--cached", "--check", "--whitespace=nowarn", str(patch.resolve())]):
+        for args in (["rev-parse", "--path-format=absolute", "--git-path", "objects"], ["read-tree", head_sha],
+                     ["apply", "--cached", "--whitespace=nowarn", str(patch.resolve())],
+                     ["diff-index", "--cached", "--no-renames", "--no-abbrev", "--ignore-submodules=none", head_sha]):
             r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, env=env)
             if r.returncode != 0:
                 raise RuntimeError(f"changes.patch does not apply to {head_sha}: git {args[0]}: "
                                    + r.stderr.decode("utf-8", errors="replace").strip()[-2000:])
+            if args[0] == "rev-parse":
+                env |= {"GIT_ALTERNATE_OBJECT_DIRECTORIES": os.fsdecode(r.stdout).strip(), "GIT_OBJECT_DIRECTORY": d}
+    # git apply can put a hunk with too little context in the wrong place and still exit 0, so compare the results.
+    blobs = [line.split()[3] for line in r.stdout.splitlines()]
+    for want in expected:
+        if not want.strip(b"0"):  # a deleted file
+            continue
+        got = next((b for b in blobs if b.startswith(want)), None)
+        if got is None:
+            raise RuntimeError(f"changes.patch applies to {head_sha} but gives other contents than the copy's: a git diff "
+                               "setting, such as diff.context=0, changed it. " + (unsafe if docker else "Commit the work "
+                                                                                  "in the copy, then retry"))
+        blobs.remove(got)
+
+
+def _check_submodule_folders(wt):
+    """Raise if a submodule's folder holds files but is not a checkout: git status and git diff never look in it."""
+    ls = _git(wt, "ls-files", "--stage", "-z")
+    if ls.returncode != 0:
+        raise RuntimeError(f"git ls-files failed: {ls.stderr.decode('utf-8', errors='replace').strip()}")
+    for entry in ls.stdout.split(b"\0"):
+        if entry.startswith(b"160000 "):
+            name = os.fsdecode(entry.split(b"\t", 1)[1])
+            sub = wt / name
+            if sub.is_dir() and any(sub.iterdir()):
+                top = _git(sub, "rev-parse", "--show-cdup")  # empty only at the top of a checkout
+                if top.returncode != 0 or top.stdout.strip():
+                    raise RuntimeError(f"submodule {name} is not checked out but its folder holds files, which git does not "
+                                       "see. Move them out of the copy, then retry")
 
 
 def _resolve_base(cwd, base):
@@ -173,7 +208,8 @@ def _archive(job_dir, repo, worktree, branch, base, docker):
 
     status_out, untracked = "", []
     if wt_git:
-        st_res = _git(wt, "status", "--porcelain", "--ignore-submodules=none")
+        _check_submodule_folders(wt)
+        st_res = _git(wt, *UNTRACKED, "status", "--porcelain", "--ignore-submodules=none")
         if st_res.returncode != 0:
             raise RuntimeError(f"git status failed: {st_res.stderr.decode('utf-8', errors='replace').strip()}")
         status_out = st_res.stdout.decode("utf-8", errors="replace").strip()

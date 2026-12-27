@@ -158,7 +158,7 @@ def test_files_in_a_submodule_folder_that_is_not_a_checkout_are_refused():
         if gitfile:
             (wt / "sub" / ".git").write_bytes(gitfile)
         assert not git(wt, "status", "--porcelain")
-        refused(d, repo, wt, "submodule sub ", "move")
+        refused(d, repo, wt, "submodule sub ", "Move")
 
 
 def test_an_unstaged_submodule_move_is_seen_when_git_is_set_to_ignore_it():
@@ -213,11 +213,11 @@ def test_docker_mode_refuses_an_empty_or_broken_patch_and_keeps_a_good_one():
         # With no context lines git apply can put a line in the wrong place and still report success.
         refused(*docker(b" M a.txt\n", diff_context="0"), "other contents", *unsafe, docker=True)
         d, repo, wt = docker(b" M a.txt\n")
-        objects = git(repo, "count-objects", "-v")
+        objects = git(repo, "cat-file", "--batch-all-objects", "--batch-check")
         index = (repo / ".git" / "index").read_bytes()
         restores(d, run(d, repo, wt, docker=True))
         assert (repo / ".git" / "index").read_bytes() == index, "the check used the engine's own index"
-        assert git(repo, "count-objects", "-v") == objects, "the check left objects in the engine's repo"
+        assert git(repo, "cat-file", "--batch-all-objects", "--batch-check") == objects, "the check left objects in the engine's repo"
         d, repo, wt = docker(b"?? notes.txt\n", b"")
         assert json.loads((run(d, repo, wt, docker=True) / "manifest.json").read_text())["patch"] is None
     finally:
