@@ -448,13 +448,6 @@ def test_deeply_nested_json_is_refused():
                     assert False, conf[:40]
 
 
-def test_repo_sources_are_refused_until_they_are_read():
-    # Knowledge the operator listed must not be left out in silence (slice 7 reads it).
-    for bad in (["docs/adr/*.md"], "docs/adr/*.md", None, {}):
-        refused({}, "knowledge.json: repo_sources: this engine does not read them yet; leave it out or empty",
-                conf={"version": 1, "repo_sources": bad})
-
-
 def test_node_size_limit():
     text = node("INV-0001", "x\u00e9")  # bytes count, not characters, and the header counts too
     size = len(text.encode("utf-8"))
@@ -496,7 +489,7 @@ def test_node_count_limit():
     refused(files, "3 nodes, over max_nodes 2", conf={"version": 1, "max_nodes": 2})  # of any status
     store = load(files, conf={"version": 1, "max_nodes": 3})
     assert knowledge.problems(store) == []
-    repo = dataclasses.replace(store.nodes[0], file="docs/adr/ADR-0001.md", id="ADR-0001", kind="adr")
+    repo = dataclasses.replace(store.nodes[0], file="repo:docs/adr/1.md", id="ADR-0001", kind="adr")
     assert knowledge.problems(dataclasses.replace(store, nodes=(*store.nodes, repo))) == ["4 nodes, over max_nodes 3"]
 
 

@@ -1,0 +1,273 @@
+"""Tests for knowledge read from the project's repo at the pinned base commit, in factory/bin/knowledge.py (RM-098, slice 7).
+Run: python factory/test_knowledge_repo.py. Uses git in temporary folders; needs no Docker, network or model."""
+
+import contextlib
+import json
+import subprocess
+
+from test_knowledge import home, ids, knowledge, node
+from test_knowledge_check import main
+from test_knowledge_revisions import ALPHA, edit, folder, refused, rows, sha
+from testgit import run_git
+
+CONF = {"version": 1, "repo_sources": ["docs/adr/*.md"]}
+PLAIN = "# 1. Use plain files\n\nStatus: accepted\n"
+
+
+def git(at, *args):
+    return run_git(["git", *args], cwd=at / "work" / ALPHA / "repo").stdout.strip()
+
+
+def commit(at, files, branch="main"):
+    """Commit these files (path: text or bytes, a Link, or None to delete) on a branch of the clone; its id. main is what
+    origin/main then names, as after the engine's fetch. One git process that takes any file name and writes one pack:
+    `git add` is slow on Windows, and now and then cannot write its many small files there."""
+    clone, first = at / "work" / ALPHA / "repo", not (at / "work").exists()
+    if first:
+        clone.mkdir(parents=True)
+        git(at, "init", "-q", "-b", "main")
+    lines = [f"commit refs/heads/{branch}\nmark :1\ncommitter t <t@example.test> 1700000000 +0000\ndata 0\n".encode()]
+    lines += [] if first else [b"from refs/heads/main^0\n"]
+    for path, data in files.items():
+        name = '"' + "".join(f"\\{b:03o}" for b in path.encode("utf-8")) + '"'
+        if data is None:
+            lines.append(f"D {name}\n".encode())
+            continue
+        mode, data = ("120000" if isinstance(data, Link) else "100644"), data.encode("utf-8") if isinstance(data, str) else data
+        lines.append(f"M {mode} inline {name}\ndata {len(data)}\n".encode() + data + b"\n")
+    lines += [b"\nreset refs/remotes/origin/main\nfrom :1\n"] if branch == "main" else []
+    done = subprocess.run(["git", "-c", "core.protectNTFS=false", "fast-import", "--quiet"], cwd=clone, capture_output=True,
+                          input=b"".join(lines) + b"\nget-mark :1\n")  # Windows: it refuses names a file cannot have there
+    assert done.returncode == 0, done.stderr.decode("utf-8", "replace")
+    return done.stdout.decode().strip()
+
+
+class Link(str):
+    """The target of a symlink to commit; works without the right to make one."""
+
+
+@contextlib.contextmanager
+def project(repo, files=(), conf=None):
+    """(home, base) of project-alpha with these nodes/ files and this repo on main."""
+    with home(files, conf=conf or CONF) as at:
+        yield at, commit(at, repo)
+
+
+def load(at, base):
+    return knowledge.load(at / "projects" / ALPHA, clone=at / "work" / ALPHA / "repo", base=base)
+
+
+def pack(at, base, paths=()):
+    return knowledge.pack(at, ALPHA, load(at, base), "builder", list(paths))
+
+
+def test_a_node_in_the_repo_is_read_at_the_base():
+    text = node("ADR-0002", "Caf\u00e9.", source="operator", paths="src")
+    own = {"INV-0001.md": node("INV-0001", links="constrains ADR-0002")}
+    with project({"docs/adr/0002.md": text, "docs/other/ADR-0009.md": node("ADR-0009"), "ADR-0008.md": node("ADR-0008")}, own) as (at, base):
+        store = load(at, base)
+        assert ids(store) == ["INV-0001", "ADR-0002"] and store.left_out == ()
+        n = next(n for n in store.nodes if n.id == "ADR-0002")
+        assert (n.source, n.data, n.repo) == (f"repo:docs/adr/0002.md@{base}", text.encode("utf-8"), "docs/adr/0002.md")
+        data, manifest = pack(at, base)
+        assert f"## ADR-0002 | adr | Title of ADR-0002 | repo:docs/adr/0002.md@{base}\n\nCaf\u00e9.\n" in data.decode("utf-8")
+        assert manifest["base"] == base and manifest["nodes"][1] == ["ADR-0002", sha(text)]
+
+
+def test_only_the_base_commit_is_read():
+    with project({"docs/adr/2.md": node("ADR-0002", "On the base.")}) as (at, base):
+        branch = commit(at, {"docs/adr/2.md": node("ADR-0002", "On the job branch."), "docs/adr/3.md": node("ADR-0003")}, "job")
+        adr = at / "work" / ALPHA / "repo" / "docs" / "adr"
+        adr.mkdir(parents=True)
+        (adr / "4.md").write_text(node("ADR-0004"), encoding="utf-8")  # in the worktree, and staged
+        git(at, "add", "-A")
+        assert branch != base and [(n.id, n.body) for n in load(at, base).nodes] == [("ADR-0002", "On the base.")]
+        git(at, "replace", base, branch)  # a replace ref would swap the commit's content under its own id
+        assert [(n.id, n.body) for n in load(at, base).nodes] == [("ADR-0002", "On the base.")]
+
+
+def test_the_base_stays_pinned_when_main_moves():
+    with project({"docs/adr/2.md": node("ADR-0002", "Pinned.")}) as (at, base):
+        first = pack(at, base)
+        moved = commit(at, {"docs/adr/2.md": node("ADR-0002", "Moved."), "docs/adr/3.md": node("ADR-0003")})
+        assert git(at, "rev-parse", "origin/main") == moved != base
+        assert pack(at, base) == first and b"Pinned." in first[0]
+        assert b"Moved." in pack(at, moved)[0]
+
+
+def test_an_ordinary_document_is_reported_and_left_out():
+    front = "---\nstatus: accepted\ndate: 2026-01-01\n---\n# Two\n"  # another tool's front matter
+    no_roles = node("ADR-0005", roles=None)
+    with project({"docs/adr/1.md": PLAIN, "docs/adr/2.md": front, "docs/adr/3.md": node("ADR-0003"), "docs/adr/4.md": b"\xff\xfe",
+                  "docs/adr/5.md": no_roles, "docs/adr/big.md": PLAIN + "x" * 100_000}) as (at, base):
+        store = load(at, base)
+        assert ids(store) == ["ADR-0003"]
+        assert dict(store.left_out) == {
+            "docs/adr/1.md": "no header between two --- lines at the top",
+            "docs/adr/2.md": "line 3 is not `key: value` with a known key, given once",
+            "docs/adr/4.md": "not UTF-8",
+            "docs/adr/5.md": "the header has no roles",
+            "docs/adr/big.md": "no header between two --- lines at the top"}
+        code, out, err = main(at, "check", ALPHA)
+        assert (code, err) == (0, "") and "  left out: docs/adr/1.md: no header between two --- lines at the top\n" in out, out
+        assert out.startswith("project knowledge: 1 node, ") and out.count("left out") == 5
+        assert b"plain files" not in pack(at, base)[0]
+
+
+def test_a_node_in_the_repo_follows_the_same_rules():
+    # It has a node's whole header, so it is meant as one: leaving it out would lose an invariant without a word.
+    big = node("ADR-0002", "x" * 4000)
+    for text, why in ((node("ADR-0002", roles="nobody"), "unknown role 'nobody'"),
+                      (node("ADR-0002", links="constrains ADR-0009"), "links to 'ADR-0009', which does not exist"),
+                      (node("ADR-2"), "bad id 'ADR-2'"), (node("ADR-0002", kind="contract"), "kind contract does not match id ADR-0002"),
+                      (big, f"{len(big)} bytes, over max_node_bytes 4000")):
+        with project({"docs/adr/2.md": text}) as (at, base):
+            got = refused(lambda: load(at, base), "")
+            assert got == f"repo:docs/adr/2.md: {why}", got
+
+
+def test_an_id_in_both_places_stops():
+    with project({"docs/adr/2.md": node("ADR-0002")}, {"ADR-0002.md": node("ADR-0002")}) as (at, base):
+        assert refused(lambda: load(at, base), "") == "repo:docs/adr/2.md: duplicate id 'ADR-0002', also in nodes/ADR-0002.md"
+    with project({"docs/adr/2.md": node("ADR-0002"), "docs/adr/3.md": node("ADR-0002")}) as (at, base):
+        assert refused(lambda: load(at, base), "") == "repo:docs/adr/3.md: duplicate id 'ADR-0002', also in repo:docs/adr/2.md"
+
+
+def test_a_repo_folder_called_nodes_is_still_the_repo():
+    with project({"nodes/ADR-0002.md": node("ADR-0002")}, {"INV-0001.md": node("INV-0001")},
+                 {"version": 1, "repo_sources": ["nodes/*"]}) as (at, base):
+        pack(at, base)
+        assert rows(at)[0]["files"].keys() == {"INV-0001"} and rows(at)[0]["repo_files"].keys() == {"nodes/ADR-0002.md"}
+
+
+def test_nodes_of_both_places_count():
+    repo = {f"docs/adr/{i}.md": node(f"ADR-000{i}") for i in (1, 2, 3)}
+    with project({**repo, "docs/adr/plain.md": PLAIN}, {"INV-0001.md": node("INV-0001")}, {**CONF, "max_nodes": 4}) as (at, base):
+        assert len(load(at, base).nodes) == 4
+        (folder(at) / "knowledge.json").write_text(json.dumps({**CONF, "max_nodes": 3}), encoding="utf-8")
+        assert refused(lambda: load(at, base), "") == "4 nodes, over max_nodes 3"
+
+
+def test_a_base_that_cannot_be_read_stops():
+    with project({"docs/adr/2.md": node("ADR-0002")}) as (at, base):
+        gone = "0123456789" * 4
+        tree = git(at, "rev-parse", f"{base}^{{tree}}")
+        for bad in (gone, tree):  # a tree has no history: it is not a commit anyone merged
+            assert refused(lambda: load(at, bad), "") == f"the pinned base commit {bad[:12]} cannot be read in the project's clone"
+        need = "knowledge.json names repo_sources, and there is no clone and base commit to read them from"
+        assert refused(lambda: load(at, None), "") == need
+        assert refused(lambda: knowledge.load(at / "projects" / ALPHA, base=base), "") == need
+        assert refused(lambda: knowledge.load(at / "projects" / ALPHA, clone=at / "gone", base=base), "") \
+            == f"the pinned base commit {base[:12]} cannot be read in the project's clone"
+        (at / "work").rename(at / "elsewhere")
+        code, out, _ = main(at, "check", ALPHA)
+        assert code == 1 and f"  problem: {need}\n" in out
+
+
+def test_a_link_in_the_repo_is_left_out():
+    with project({"docs/adr/2.md": node("ADR-0002"), "real.md": node("ADR-0003"), "docs/adr/3.md": Link("../../real.md")}) as (at, base):
+        store = load(at, base)
+        assert ids(store) == ["ADR-0002"] and store.left_out == (("docs/adr/3.md", "a link or not a regular file"),)
+
+
+def test_a_file_name_that_does_not_print():
+    # git lists names as they are, and a merged branch chose them. It would reach the pack's source line.
+    name = "docs/adr/a\n## INV-0009 | x.md"
+    with project({name: node("ADR-0003")}) as (at, base):
+        assert refused(lambda: load(at, base), "") == f"repo:{ascii(name)}: the file name holds a character that does not print"
+    names = ["docs/adr/\u202eb.md", "docs/adr/\x1bc.md"]
+    with project({names[0]: PLAIN, names[1]: Link("x")}) as (at, base):
+        assert dict(load(at, base).left_out) == {ascii(names[0]): "no header between two --- lines at the top",
+                                                 ascii(names[1]): "a link or not a regular file"}
+
+
+def test_a_glob_that_matches_nothing_is_reported():
+    conf = {"version": 1, "repo_sources": ["docs/adr/*.md", "docs/adr", "docs/ADR/2.md", "docs/adr/2.md"]}
+    with project({"docs/adr/2.md": node("ADR-0002")}, conf=conf) as (at, base):
+        store = load(at, base)
+        assert ids(store) == ["ADR-0002"]  # once, though two globs match it
+        assert store.left_out == (("repo_sources 'docs/ADR/2.md'", "matches no file at the base commit"),
+                                  ("repo_sources 'docs/adr'", "matches no file at the base commit"))
+
+
+def test_too_much_to_read_is_refused():
+    real, knowledge.MAX_REPO = knowledge.MAX_REPO, 1000
+    try:
+        with project({"docs/adr/2.md": node("ADR-0002"), "docs/adr/3.md": "x" * 2000}) as (at, base):
+            assert refused(lambda: load(at, base), "") \
+                == f"repo_sources match 2 files of {2000 + len(node('ADR-0002'))} bytes in all, over the limit of 1000: name fewer"
+    finally:
+        knowledge.MAX_REPO = real
+
+
+def test_repo_sources_are_globs():
+    def tried(sources):
+        with home(conf={"version": 1, "repo_sources": sources}) as at:
+            return refused(lambda: load(at, "c" * 40), "")
+    for bad in ("docs/adr/*.md", None, {}, 1, True, ["docs", 1], [None]):
+        assert tried(bad) == "knowledge.json: repo_sources: give it as a list of paths, where * matches any text", bad
+    for bad in ("docs/?.md", "docs/[a].md"):
+        assert tried(["ok", bad]) == f"knowledge.json: repo_sources: path {bad!r}: ? and [ are not supported, only *"
+    for bad in ("", "/docs/*", "./docs/*", "docs/../*", "docs\\*", "docs//*", "docs/*/"):
+        assert tried([bad]) == f"knowledge.json: repo_sources: path {bad!r} is not relative to the repo root"
+    with home(conf={"version": 1, "repo_sources": []}) as at:
+        assert load(at, None).nodes == ()  # none listed: no clone is needed
+
+
+def test_the_row_names_the_base_and_the_repo_files():
+    own = {"INV-0001.md": node("INV-0001")}
+    with project({"docs/adr/2.md": node("ADR-0002"), "docs/adr/1.md": PLAIN}, own) as (at, base):
+        assert knowledge.record(at, ALPHA, load(at, base)) == 1
+        row = rows(at)[0]
+        assert (row["base"], row["repo_files"], list(row["files"])) == (base, {"docs/adr/2.md": sha(node("ADR-0002"))}, ["INV-0001"])
+        assert {p.name for p in (folder(at) / ".history").iterdir()} == {*row["files"].values(), row["knowledge_json"]}
+        moved = commit(at, {"docs/adr/2.md": node("ADR-0002", "Moved.")})
+        assert pack(at, moved)[1]["revision"] == 2 and rows(at)[1]["by"] == "pack"  # nobody edited nodes/ by hand
+        assert pack(at, base)[1]["revision"] == 3 and rows(at)[2]["hash"] == row["hash"]
+        assert knowledge.record(at, ALPHA, load(at, moved)) == 4 and rows(at)[3]["by"] == "run"
+        edit(at, "INV-0001.md", node("INV-0001", "Changed."))
+        assert pack(at, moved)[1]["revision"] == 5 and rows(at)[4]["by"] == "hand-edit"
+
+
+def test_without_repo_sources_a_new_base_is_no_change():
+    # Every merge moves the base; a row for each would bury the operator's own changes.
+    with project({"x": "1"}, {"INV-0001.md": node("INV-0001")}, {"version": 1}) as (at, base):
+        assert pack(at, base)[1]["revision"] == 1
+        moved = commit(at, {"x": "2"})
+        _, manifest = pack(at, moved)
+        assert (manifest["revision"], manifest["base"], rows(at)[0]["base"]) == (1, moved, None) and len(rows(at)) == 1
+
+
+def test_a_rollback_leaves_the_repo_alone_and_says_what_differs():
+    with project({"docs/adr/2.md": node("ADR-0002"), "docs/adr/3.md": node("ADR-0003")}, {"INV-0001.md": node("INV-0001")}) as (at, base):
+        knowledge.record(at, ALPHA, load(at, base))
+        edit(at, "INV-0001.md", node("INV-0001", "Later."))
+        knowledge.record(at, ALPHA, load(at, base))
+        assert main(at, "rollback", ALPHA, "1") == (0, "knowledge of project-alpha is revision 1 again, recorded as revision 3\n", "")
+        assert rows(at)[2]["hash"] == rows(at)[0]["hash"]
+        moved = commit(at, {"docs/adr/2.md": node("ADR-0002", "Moved."), "docs/adr/3.md": None, "docs/adr/4.md": node("ADR-0004")})
+        code, out, _ = main(at, "rollback", ALPHA, "2")
+        assert code == 0 and out.splitlines()[1:] == [
+            f"  not rolled back, the repo has another version since {base[:12]}: docs/adr/2.md",
+            f"  not rolled back, the repo has another version since {base[:12]}: docs/adr/3.md",
+            f"  not rolled back, the repo has another version since {base[:12]}: docs/adr/4.md"], out
+        assert rows(at)[3]["base"] == moved and knowledge.record(at, ALPHA, load(at, moved)) == 4
+        commit(at, {"docs/adr/1.md": node("INV-0001")})  # the repo has the id now, so the old nodes/ would not load
+        assert refused(lambda: knowledge.rollback(at, ALPHA, 1), "").startswith("revision 1 does not load now; repo:docs/adr/1.md: duplicate id")
+        assert len(rows(at)) == 4
+
+
+def test_a_pack_with_repo_nodes_can_be_built_again():
+    with project({"docs/adr/2.md": node("ADR-0002")}, {"INV-0001.md": node("INV-0001")}) as (at, base):
+        first = pack(at, base, ["src/a"])
+        commit(at, {"docs/adr/2.md": node("ADR-0002", "Moved.")})
+        manifest = first[1]
+        assert pack(at, manifest["base"], manifest["paths"]) == first
+
+
+if __name__ == "__main__":
+    for name, test in list(globals().items()):
+        if name.startswith("test_"):
+            test()
+            print(f"ok  {name}", flush=True)
+    print("all passed")
