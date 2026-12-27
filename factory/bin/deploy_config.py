@@ -1,12 +1,13 @@
 """The checks of a project's `watch` (RM-062) and `deploy` (RM-071) blocks, for proc.py to call. Nothing calls them yet.
 
-  watch_problem(project, central)            why the watch block of a project's config.json, or the central
-                                             deploy_limits, is invalid, naming the setting, or None
-  deploy_problem(project, central, name)     the same for the deploy block, with watch_problem first; name is the
-                                             project's name, its key in the central deploy_environments
+  watch_problem(project, central)                 why the watch block of a project's config.json, or the central
+                                                  deploy_limits, is invalid, naming the setting, or None
+  deploy_problem(project, central, name, hosts)   the same for the deploy block, with watch_problem first
 
-A missing block is valid: no watch, no deploy. `project` and `central` are the two config.json files as objects. Nothing
-here reads a file, runs a command or uses the network. It must not import proc.py, which will import it.
+A missing block is valid: no watch, no deploy. `project` and `central` are the two config.json files as objects, `name`
+is the project's name, and `hosts` is the text of deploy/allow/health/<name>.txt, read as utf-8-sig as proxy.py reads its
+lists, or None when there is no such file. Nothing here reads a file, runs a command or uses the network. It must not
+import proc.py, which will import it.
 
 Central `deploy_limits` only tighten: each has a direction, and a project value on its loose side is refused. A limit the
 centre leaves out has a default, so a missing one is never "no limit". Design: reference/design/rm016-release.md, 4.2.
@@ -19,9 +20,11 @@ import urllib.parse
 from fnmatch import fnmatchcase
 
 # Each central limit: its default, and the lowest and highest value that it, and the project's setting, may have. A
-# project's value must be at or above a min_ limit, and at or below a max_ one.
+# project's value must be at or above a min_ limit, and at or below a max_ one. min_observation_seconds is for a check's
+# passes x every_seconds, so its range is what those two can make.
 LIMITS = {
     "min_passes": (3, 1, 20),
+    "min_observation_seconds": (60, 10, 6000),
     "max_every_seconds": (60, 10, 300),
     "max_max_ms": (5000, 100, 30000),
     "max_deadline_minutes": (60, 5, 120),
@@ -32,6 +35,10 @@ WORKFLOW = re.compile(r"[A-Za-z0-9._-]+\.ya?ml")
 CHECK_NAME = re.compile(r"[A-Za-z0-9_-]{1,40}")
 ENVIRONMENT = re.compile(r"[a-z0-9-]{1,40}")
 PRODUCTION = re.compile(r"(^|-)(prod|live)")  # a word of the name that starts so: prod2 and production-eu too
+# deploy/prober.py's own pattern: a URL that it would refuse must fail here, not after a deploy.
+URL = re.compile(r"https://((?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+)(?::([0-9]+))?(/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*)?")
+# An allow list rule that deploy/proxy.py's rule_ok accepts: a host, or ".name.tld" for its subdomains, never an IP address.
+RULE = re.compile(r"\.?(?:[a-z0-9-]+\.)+(?![0-9]+\Z)[a-z0-9-]+")
 
 
 def _whole(value, low, high):
@@ -91,7 +98,8 @@ def watch_problem(project, central):
     return _number("watch.ci_minutes", watch["ci_minutes"], "max_ci_minutes", limits)
 
 
-# Each check from here on gives why a value is refused, or None.
+# Every function from here on gives why something is refused, or None.
+
 
 def _health_url(url):
     """Why today's deploy.health_url, which `job watch` probes, is invalid: proc.py's own rule for it."""
@@ -137,16 +145,35 @@ def _protected(project, deploy):
     return None
 
 
-def _health(where, check, limits):
+def _probe_url(where, url, name, hosts):
+    parts = URL.fullmatch(url) if isinstance(url, str) else None
+    if not parts or parts[2] not in (None, "443"):
+        return f"{where}: give it as https://host/path on port 443, with no user, query or fragment"
+    host = parts[1].lower()
+    rules = [line.split("#", 1)[0].strip().lower() for line in (hosts or "").splitlines()]
+    if any(RULE.fullmatch(r) and (host == r or (r.startswith(".") and host.endswith(r))) for r in rules):
+        return None
+    return f"{where}: {host} is not on deploy/allow/health/{name}.txt"
+
+
+def _health(where, check, limits, name, hosts):
     if why := _keys(where, check, ("url", "status", "max_ms", "passes", "every_seconds"), ("contains",)):
+        return why
+    if why := _probe_url(f"{where}.url", check["url"], name, hosts):
         return why
     if not _whole(check["status"], 200, 399):
         return f"{where}.status: give it as a whole number from 200 to 399"
     if "contains" in check and not (_text(check["contains"], 64) and check["contains"].strip()):
         return f"{where}.contains: give it as 1 to 64 printable characters that the body must hold, or leave it out"
-    return (_number(f"{where}.max_ms", check["max_ms"], "max_max_ms", limits)
-            or _number(f"{where}.passes", check["passes"], "min_passes", limits)
-            or _number(f"{where}.every_seconds", check["every_seconds"], "max_every_seconds", limits))
+    if why := (_number(f"{where}.max_ms", check["max_ms"], "max_max_ms", limits)
+               or _number(f"{where}.passes", check["passes"], "min_passes", limits)
+               or _number(f"{where}.every_seconds", check["every_seconds"], "max_every_seconds", limits)):
+        return why
+    seconds, least = check["passes"] * check["every_seconds"], limits["min_observation_seconds"]
+    if seconds < least:
+        return (f"{where}: passes x every_seconds is {seconds} seconds, below the central minimum of {least} "
+                "(deploy_limits.min_observation_seconds)")
+    return None
 
 
 def _environments(environments, health, listed, limits):
@@ -175,7 +202,7 @@ def _environments(environments, health, listed, limits):
     return None
 
 
-def deploy_problem(project, central, name):
+def deploy_problem(project, central, name, hosts):
     if (why := watch_problem(project, central)) or "deploy" not in project:
         return why
     deploy, limits = project["deploy"], _limits(central)[0]
@@ -208,7 +235,7 @@ def deploy_problem(project, central, name):
     for key, check in health.items():
         if not CHECK_NAME.fullmatch(key):
             return f"deploy.health: {json.dumps(key)}: name a check with 1 to 40 of A-Z, a-z, 0-9, _ and -"
-        if why := _health(f"deploy.health.{key}", check, limits):
+        if why := _health(f"deploy.health.{key}", check, limits, name, hosts):
             return why
     listed = central.get("deploy_environments", {})
     if not isinstance(listed, dict):

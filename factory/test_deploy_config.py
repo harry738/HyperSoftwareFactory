@@ -4,12 +4,15 @@ refusal, each naming its setting, and the edges of every range. Pure functions, 
 Run from anywhere: python factory/test_deploy_config.py
 """
 
+import re
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / "bin"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "factory" / "bin"), str(ROOT / "deploy")]
 import deploy_config  # noqa: E402
 import proc  # noqa: E402
+import proxy  # noqa: E402
 
 # The example of reference/design/rm016-release.md, 4.2.
 NAME = "project-alpha"
@@ -33,10 +36,10 @@ DEPLOY = {
 }
 PROJECT = {"protected_paths": [".github/workflows/*", ".github/actions/*", "scripts/deploy.sh"], "watch": WATCH, "deploy": DEPLOY}
 CENTRAL = {"deploy_environments": {NAME: ["staging", "canary"]}}
+HOSTS = "staging.project-alpha.example\n"  # deploy/allow/health/project-alpha.txt
 # Every central limit at its loosest, so that a test of one limit meets no other.
-LOOSE = {"min_passes": 1, "max_every_seconds": 300, "max_max_ms": 30000, "max_deadline_minutes": 120,
-         "max_rehearsal_age_days": 90, "max_ci_minutes": 240}
-
+LOOSE = {"min_passes": 1, "min_observation_seconds": 10, "max_every_seconds": 300, "max_max_ms": 30000,
+         "max_deadline_minutes": 120, "max_rehearsal_age_days": 90, "max_ci_minutes": 240}
 OUT = object()  # a setting left out of a block, which JSON null is not
 
 
@@ -56,15 +59,16 @@ def block(**change):
     return {k: v for k, v in {**DEPLOY, **change}.items() if v is not OUT}
 
 
-def deploy(central=None, **change):
+def deploy(central=None, hosts=HOSTS, **change):
     """What deploy_problem says of the example project with these deploy settings changed."""
-    return deploy_config.deploy_problem({**PROJECT, "deploy": block(**change)}, CENTRAL if central is None else central, NAME)
+    project = {**PROJECT, "deploy": block(**change)}
+    return deploy_config.deploy_problem(project, CENTRAL if central is None else central, NAME, hosts)
 
 
-def health(central=None, **change):
+def health(central=None, hosts=HOSTS, **change):
     """What deploy_problem says with these settings of the `home` health check changed; OUT leaves a setting out."""
     home = {k: v for k, v in {**DEPLOY["health"]["home"], **change}.items() if v is not OUT}
-    return deploy(central, health={**DEPLOY["health"], "home": home})
+    return deploy(central, hosts, health={**DEPLOY["health"], "home": home})
 
 
 def test_no_watch_block_is_valid_and_so_is_the_example():
@@ -119,8 +123,8 @@ def test_a_central_limit_that_is_no_limit_is_refused():
 
 
 def test_no_deploy_block_is_valid_and_so_is_the_example():
-    assert deploy_config.deploy_problem({}, {}, NAME) is None
-    assert deploy_config.deploy_problem({"watch": WATCH}, {}, NAME) is None
+    assert deploy_config.deploy_problem({}, {}, NAME, HOSTS) is None
+    assert deploy_config.deploy_problem({"watch": WATCH}, {}, NAME, HOSTS) is None
     assert deploy() is None
     assert deploy(enabled=OUT) is None, "a block without `enabled` is off"
 
@@ -128,11 +132,11 @@ def test_no_deploy_block_is_valid_and_so_is_the_example():
 def test_todays_deploy_block_stays_valid():
     """deploy.health_url alone is what `job watch` probes today (RM-062). It deploys nothing, so it needs no watch block."""
     for url in ("https://app.example/", "http://app.example:8080/healthz?full=1"):
-        assert deploy_config.deploy_problem({"deploy": {"health_url": url}}, {}, NAME) is None
+        assert deploy_config.deploy_problem({"deploy": {"health_url": url}}, {}, NAME, HOSTS) is None
         assert deploy(health_url=url) is None, "beside the rest of the block too"
-    assert deploy_config.deploy_problem({"deploy": {}}, {}, NAME) is None
+    assert deploy_config.deploy_problem({"deploy": {}}, {}, NAME, HOSTS) is None
     for bad in (None, 7, "", "app.example", "ftp://app.example/", "https://user@app.example/", "https://", "https://[::1"):
-        refused(deploy_config.deploy_problem({"deploy": {"health_url": bad}}, {}, NAME), "deploy.health_url")
+        refused(deploy_config.deploy_problem({"deploy": {"health_url": bad}}, {}, NAME, HOSTS), "deploy.health_url")
         refused(deploy(health_url=bad), "deploy.health_url")
         try:
             why = proc._health_url(bad)
@@ -143,14 +147,15 @@ def test_todays_deploy_block_stays_valid():
 
 def test_a_deploy_block_needs_a_valid_watch_block():
     project = {k: v for k, v in PROJECT.items() if k != "watch"}
-    refused(deploy_config.deploy_problem(project, CENTRAL, NAME), "deploy: ", "watch block")
-    refused(deploy_config.deploy_problem({**PROJECT, "watch": {**WATCH, "ci_minutes": 5}}, CENTRAL, NAME), "watch.ci_minutes")
-    refused(deploy_config.deploy_problem({"watch": {}}, CENTRAL, NAME), "watch.required_checks")
+    refused(deploy_config.deploy_problem(project, CENTRAL, NAME, HOSTS), "deploy: ", "watch block")
+    project = {**PROJECT, "watch": {**WATCH, "ci_minutes": 5}}
+    refused(deploy_config.deploy_problem(project, CENTRAL, NAME, HOSTS), "watch.ci_minutes")
+    refused(deploy_config.deploy_problem({"watch": {}}, CENTRAL, NAME, HOSTS), "watch.required_checks")
 
 
 def test_a_deploy_block_with_an_unknown_or_a_missing_key_is_refused():
     for block in (None, [], "staging", True):
-        refused(deploy_config.deploy_problem({**PROJECT, "deploy": block}, CENTRAL, NAME), "deploy: ", "object")
+        refused(deploy_config.deploy_problem({**PROJECT, "deploy": block}, CENTRAL, NAME, HOSTS), "deploy: ", "object")
     refused(deploy(auto=True), "deploy.auto", "unknown setting")
     for key in ("adapter", "workflow", "environments", "health", "rehearsal_max_age_days"):
         refused(deploy(**{key: OUT}), f"deploy.{key}", "not set")
@@ -177,8 +182,8 @@ def test_the_adapter_is_github_actions_and_its_workflow_a_file_name():
 
 def test_what_the_deploy_runs_is_protected():
     """A branch that changes a protected path fails the gate, so no job can change what a deploy runs."""
-    def with_paths(paths, **change):
-        return deploy_config.deploy_problem({**PROJECT, "protected_paths": paths, "deploy": block(**change)}, CENTRAL, NAME)
+    def with_paths(paths):
+        return deploy_config.deploy_problem({**PROJECT, "protected_paths": paths}, CENTRAL, NAME, HOSTS)
     flows, actions, script = PROJECT["protected_paths"]
     for paths in ([".github/*", script], ["*"], [flows, ".github/actions/**", "scripts/*"], [flows, actions, "Scripts/*.SH"],
                   [".github/workflows/deploy.yml", actions, script]):
@@ -190,20 +195,20 @@ def test_what_the_deploy_runs_is_protected():
         refused(with_paths([flows, script, part]), "deploy: ", ".github/actions/*", "protected_paths")
     for bad in (None, "*", {"*": 1}, [7], ["*", None]):
         refused(with_paths(bad), "protected_paths: ", "list")
-    refused(deploy_config.deploy_problem({k: v for k, v in PROJECT.items() if k != "protected_paths"}, CENTRAL, NAME),
+    refused(deploy_config.deploy_problem({k: v for k, v in PROJECT.items() if k != "protected_paths"}, CENTRAL, NAME, HOSTS),
             "protected_paths: ", "list")
 
 
 def test_protected_scripts_are_plain_paths_in_the_repo():
-    everything = {**PROJECT, "protected_paths": ["*"]}
+    def with_scripts(scripts):
+        project = {**PROJECT, "protected_paths": ["*"], "deploy": block(protected_scripts=scripts)}
+        return deploy_config.deploy_problem(project, CENTRAL, NAME, HOSTS)
     for scripts, ok in (([], True), (["a.sh", ".ci/b.sh", "a..b/c.sh"], True), ([f"s{n}" for n in range(20)], True),
                         ([f"s{n}" for n in range(21)], False), ("a.sh", False), ({"a.sh": 1}, False), (None, False)):
-        why = deploy_config.deploy_problem({**everything, "deploy": block(protected_scripts=scripts)}, CENTRAL, NAME)
-        assert (why is None) == ok, (scripts, why)
+        assert (with_scripts(scripts) is None) == ok, (scripts, with_scripts(scripts))
     for bad in ("", ".", "..", "/a.sh", "//a.sh", "../a.sh", "a/../b.sh", "a/..", "./a.sh", "a//b.sh", "a/", "a\\b.sh",
                 "C:/a.sh", "scripts/*.sh", "a?.sh", "a[1].sh", "a\n.sh", 7, None):
-        why = deploy_config.deploy_problem({**everything, "deploy": block(protected_scripts=["ok.sh", bad])}, CENTRAL, NAME)
-        refused(why, "deploy.protected_scripts", "path")
+        refused(with_scripts(["ok.sh", bad]), "deploy.protected_scripts", "path")
 
 
 def test_environments_are_staging_and_then_at_most_a_canary():
@@ -307,6 +312,71 @@ def test_each_number_is_in_its_range_and_only_tightens_its_central_limit():
         for bad in (low - 1, high + 1, None, str(low), True):
             refused(put({**CENTRAL, "deploy_limits": {limit: bad}}, default),
                     f"central deploy_limits.{limit}", f"from {low} to {high}")
+
+
+def test_a_check_is_watched_for_long_enough():
+    """passes x every_seconds, which neither limit alone holds up: 3 passes, 10 seconds apart, are over in half a minute."""
+    refused(health(passes=3, every_seconds=10), "deploy.health.home: ", "30 seconds", "min_observation_seconds", "60")
+    assert health(passes=6, every_seconds=10) is None and health(passes=3, every_seconds=20) is None
+    central = {**CENTRAL, "deploy_limits": {"min_observation_seconds": 90}}
+    assert health(central, passes=3, every_seconds=30) is None
+    refused(health(central, passes=4, every_seconds=22), "deploy.health.home: ", "88 seconds", "90")
+    for bad in (9, 6001, "60", None, True):
+        refused(health({**CENTRAL, "deploy_limits": {"min_observation_seconds": bad}}),
+                "central deploy_limits.min_observation_seconds", "from 10 to 6000")
+
+
+def test_one_slow_probe_is_refused_twice():
+    """The design's example, every_seconds 300 with passes 1: each default refuses it without the other."""
+    slow = {"every_seconds": 300, "passes": 1}
+    refused(health(**slow), "deploy.health.home.")
+    for limit, setting in (("min_passes", "passes"), ("max_every_seconds", "every_seconds")):
+        central = {**CENTRAL, "deploy_limits": {k: v for k, v in LOOSE.items() if k != limit}}
+        refused(health(central, **slow), f"deploy.health.home.{setting}", limit)
+
+
+def test_a_health_url_is_plain_https_on_443():
+    host = "staging.project-alpha.example"
+    for url in (f"https://{host}", f"https://{host}/", f"https://{host}:443", f"https://{host}:443/healthz",
+                "https://Staging.Project-Alpha.Example/a%20b/c;d=1"):
+        assert health(url=url) is None, url
+    for bad in (f"http://{host}/", f"HTTPS://{host}/", f"//{host}/", host, f"https://{host}:8443/", f"https://{host}:80",
+                f"https://{host}:0443/", f"https://{host}:/", f"https://user@{host}/", f"https://user:pw@{host}/",
+                f"https://{host}/?full=1", f"https://{host}/?", f"https://{host}/#top", f"https://{host}#",
+                f"https://{host}./", f"https://{host}/a b", f" https://{host}/", f"https://{host}/\n", f"https://{host}\t/",
+                f"https://{host}\\@a.example/", f"https://{host}/r\u00e9ussi", "https://st\u00e4ging.example/",
+                "https://localhost/", "https://[::1]/", "https://", "", None, 7, [f"https://{host}/"]):
+        refused(health(url=bad), "deploy.health.home.url", "https://")
+    # The prober refuses a URL of any other shape, and the deploy would then be rolled back for its config.
+    prober = ROOT / "deploy" / "prober.py"  # RM-071, slice 12: on a branch of its own until it merges
+    if prober.exists():
+        theirs = re.search(r'^URL = re\.compile\(r"(.*)"\)$', prober.read_text(encoding="utf-8"), re.M)
+        assert theirs and theirs[1] == deploy_config.URL.pattern, "the prober's URL rule and the config's have drifted"
+
+
+def test_a_health_host_must_be_on_the_projects_allow_list():
+    for hosts in (None, "", "\n# staging.project-alpha.example\n", "project-alpha.example\n", "staging.project-alpha.example.org",
+                  ".staging.project-alpha.example"):
+        refused(deploy(hosts=hosts), "deploy.health.home.url", "staging.project-alpha.example is not on",
+                "deploy/allow/health/project-alpha.txt")
+    for hosts in ("other.example\r\nSTAGING.project-alpha.example  # the web app\r\n", ".other.example\n.project-alpha.example"):
+        assert deploy(hosts=hosts) is None, hosts
+    refused(health(url="https://evilproject-alpha.example/", hosts=".project-alpha.example"),
+            "deploy.health.home.url", "evilproject-alpha.example is not on")
+    api = {**DEPLOY["health"]["api"], "url": "https://api.example/"}
+    refused(deploy(health={**DEPLOY["health"], "api": api}), "deploy.health.api.url", "api.example is not on")
+
+
+def test_a_rule_the_proxy_would_skip_allows_nothing():
+    """The list has proxy.py's format, and the prober reads it with proxy.py's rule_ok, so the two must agree."""
+    host = "staging.project-alpha.example"
+    staging = {**DEPLOY["environments"][0], "health": ["home"]}
+    for rule, probed in ((host, host), (".project-alpha.example", host), (".example", host), ("*", host),
+                         ("*.project-alpha.example", host), (f"https://{host}", host), (f"{host}:443", host), (f"{host}.", host),
+                         ("192.0.2.7", "192.0.2.7"), (".2.7", "192.0.2.7"), (".0.2.7", "192.0.2.7"), ("a.7b", "a.7b")):
+        home = {**DEPLOY["health"]["home"], "url": f"https://{probed}/"}
+        why = deploy(hosts=rule, health={"home": home}, environments=[staging])
+        assert (why is None) == (proxy.rule_ok(rule) is None), (rule, why, proxy.rule_ok(rule))
 
 
 if __name__ == "__main__":
