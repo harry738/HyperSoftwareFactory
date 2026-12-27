@@ -1592,7 +1592,7 @@ class Service:
                 wait, waited = self.state["inbox_missing"], -1
                 if wait and wait["seq"] == due:
                     waited = (now.replace(tzinfo=None) - datetime.strptime(wait["since"], TIME)).total_seconds()
-                if waited < 0:  # the wait starts now, or again as the clock was set back. In the state: a restart goes on
+                if waited < 0:  # the wait starts now, or again when the clock was set back. A restart goes on with it
                     self.state["inbox_missing"] = {"seq": due, "since": now.strftime(TIME)}
                 if waited < GAP_WAIT:
                     return
