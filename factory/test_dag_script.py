@@ -698,10 +698,10 @@ def test_nothing_on_github_and_no_other_job_counts_as_merged():
     for more in ({"dag": None}, {"dag": {"id": "013-other", "node": "contract"}}, {"dag": {"id": PARENT, "node": "csv"}}):
         node_job("contract", "merged", **more)
         ok("release")
-        assert not record()["nodes"]["csv"]["released"], more
+        assert record()["state"] == "running" and not record()["nodes"]["csv"]["released"], more
     write_job(JOB_OF["contract"], 99, "merged", dag={"id": PARENT, "node": "contract"}, pr=7)  # not the node's issue
     ok("release")
-    assert not record()["nodes"]["csv"]["released"]
+    assert record()["state"] == "running" and not record()["nodes"]["csv"]["released"]
 
 
 def test_a_label_the_parent_carries_for_a_person_goes_to_every_node():
@@ -813,7 +813,7 @@ def test_a_call_from_job_never_waits_for_the_parents_job():
     assert JOB_FAILS and dag.read_job(PARENT)["stage"] == "needs-human" and not record()["nodes"]["csv"]["released"]
     JOB_FAILS.clear()
     ok("release")
-    assert record()["nodes"]["csv"]["released"]
+    assert record()["nodes"]["csv"]["released"] and not issues()[42]["labels"]  # what has a job is not queued again
 
 
 def test_only_a_nodes_job_can_report():
