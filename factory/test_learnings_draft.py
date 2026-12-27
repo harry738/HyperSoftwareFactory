@@ -655,6 +655,84 @@ def test_every_command_but_restore_needs_learnings_on_and_a_whole_command_line()
         assert code == 1 and "learnings.enabled" in said and files(HOME) == before, (args, said)
 
 
+# ---- the text a stage would get (slice 10) ---------------------------------------------------------------------
+
+MIXED = (HEAD + entry(1, "For the builder", "builder") + entry(3, "For two", "reviewer-code,builder", WHY, "One.\n\nTwo.")
+         + entry(4, "For intake", "intake") + entry(9, "By hand", "approver, holdout, learner")
+         + "\n## Removed\n\n- L-2: said nothing to the builder\n")
+
+
+def handed(at, stem):
+    return learnings.stage_learnings(at["config"].parent, proc.json_object(at["config"]), stem)
+
+
+def test_a_stage_gets_only_the_entries_that_name_it_word_for_word():
+    at = ready("stage", MIXED)
+    for stem, text in (("builder", HEAD + entry(1, "For the builder", "builder")
+                        + entry(3, "For two", "reviewer-code,builder", WHY, "One.\n\nTwo.")),
+                       ("reviewer-code", HEAD + entry(3, "For two", "reviewer-code,builder", WHY, "One.\n\nTwo.")),
+                       ("intake", HEAD + entry(4, "For intake", "intake"))):
+        data, sha = handed(at, stem)
+        assert data.decode() == text and sha == learnings.digest(data), (stem, data.decode())
+        code, said = run(at, "stage", stem)
+        assert code == 0 and said == text, (stem, said)
+    # nothing addressed to it, or a stage that gets no learnings whatever the file says
+    for stem in ("spec-writer", "reviewer-security", "approver", "holdout", "learner", "council-seat"):
+        assert handed(at, stem) is None, stem
+        code, said = run(at, "stage", stem)
+        assert code == 0 and said == f"learnings: {stem} gets none\n", said
+    for stem in ("reviewer-cod", "code", "Builder", "", "../builder", "builder\n"):
+        assert handed(at, stem) is None, stem
+        code, said = run(at, "stage", stem)
+        assert code == 1 and "no agent" in said, (stem, said)
+    assert live(at).read_bytes() == MIXED.encode()
+
+
+def test_no_file_and_learnings_that_are_off_give_a_stage_nothing():
+    assert handed(ready("stage-none"), "builder") is None and handed(ready("stage-empty", ""), "builder") is None
+    for n, enabled in enumerate((False, None, "true", 1)):
+        at = ready(f"stage-off-{n}", GOOD, enabled=enabled)
+        assert handed(at, "builder") is None, enabled
+        assert run(at, "stage", "builder")[0] == 1
+    put(live(at), "# broken\n")
+    assert handed(at, "builder") is None, "switched off, the file is not even read"
+    assert learnings.stage_learnings(at["config"].parent, {}, "builder") is None
+    assert learnings.stage_learnings(at["config"].parent, {"learnings": []}, "builder") is None
+
+
+def test_a_learnings_file_it_cannot_sort_stops_the_stage_that_would_read_it():
+    for n, text in enumerate(("# My notes\n", GOOD + "\n## Tips\n\nx\n", GOOD.replace("\n", "\r\n"), GOOD.encode() + b"\xff",
+                              "\ufeff" + GOOD, GOOD + entry(1), "x" * 1_000_001)):
+        at = ready(f"stage-bad-{n}", text)
+        assert "learnings.md" in refused(handed, at, "builder"), text[:40]
+        assert handed(at, "approver") is None, "that one reads none"
+        code, said = run(at, "stage", "builder")
+        assert code == 1 and "learnings.md" in said, said
+    (at := ready("stage-folder"), live(at).mkdir())
+    assert "learnings.md" in refused(handed, at, "builder")
+    put(HOME / "elsewhere" / "stage.md", GOOD)
+    at = ready("stage-link")
+    if not link(HOME / "elsewhere" / "stage.md", live(at)):
+        print("skip: this OS cannot make a link to a file")
+        return
+    assert "learnings.md is a link" in refused(handed, at, "builder")
+
+
+def test_what_was_accepted_is_what_a_stage_gets():
+    at, sha = waiting("stage-accepted")
+    assert handed(at, "builder") is None, "a draft that waits reaches no stage"
+    assert run(at, "accept", sha)[0] == 0 and handed(at, "builder") == (GOOD.encode(), sha)
+    assert run(at, "restore", str(revisions(at)[0]["rev"]))[0] == 0 and handed(at, "builder") is None
+
+
+def test_the_prompt_line_puts_the_learnings_below_every_rule():
+    said = learnings.stage_note("/job/learnings-builder-r1.md")
+    assert said.startswith("/job/learnings-builder-r1.md is advice from past jobs of this project") and "\n" not in said
+    for wins in ("the issue", "the acceptance criteria", "the checks", "any project rule"):
+        assert wins in said, wins
+    assert "those win" in said and "policy.md" not in said, "only the reviewers see policy.md"
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

@@ -28,6 +28,9 @@ Usage:
       it when there was none. This too is a new revision, and it works with learnings off. To drop one lesson, edit
       learnings.md by hand: the next accept or restore puts that on record first
 
+  learnings stage <agent>
+      what of learnings.md the stage of that agent would get: the entries that name it. No stage gets any yet
+
 Needs `"learnings": {"enabled": true}` in the project's config.json, and FACTORY_HOME and FACTORY_PROJECT.
 
 draft(layout, week, model) has the learner (.claude/agents/learner.md) write one draft in work/<project>/learner/<week>/
@@ -491,10 +494,15 @@ def learner_folder(work, week, inputs):
     return folder
 
 
+def enabled(config):
+    """Whether a project's config.json has learnings on. They are off until it does."""
+    return isinstance(block := config.get("learnings"), dict) and block.get("enabled") is True
+
+
 def settings(layout):
     """The project's config.json. ValueError when learnings are not on in it."""
     config = proc.json_object(layout["config"])
-    if not isinstance(block := config.get("learnings"), dict) or block.get("enabled") is not True:
+    if not enabled(config):
         raise ValueError("off for this project; learnings.enabled in its config.json is not true")
     return config
 
@@ -704,6 +712,42 @@ def restore(layout, rev):
     return data is not None
 
 
+# ---- What a stage gets -------------------------------------------------------------------------------------------
+
+
+def learnings_for(text, stem):
+    """What the agent file stem gets of a learnings file: the header and the entries that name it, word for word, or ""
+    when none does. ValueError when the format is broken: nothing then says whose an entry is."""
+    entries, _ = parse(text)
+    mine = [part for part in re.split(r"^## ", text, flags=re.M)[1:]
+            if stem in entries.get(part.partition(":")[0], [()])[0]]  # `## Removed` is no entry
+    return "\n\n## ".join([HEAD, *(part.rstrip() for part in mine)]) + "\n" if mine else ""
+
+
+def stage_learnings(conf, config, stem):
+    """(bytes, sha256) of the learnings the stage of agent stem gets, or None: conf is <home>/projects/<project>, outside
+    the repo, so no branch can change it, and config its config.json. ValueError, for the stage to stop on, when the
+    file is a link, cannot be read whole or is not in the one format. ponytail: factory/bin/run does not call it yet;
+    writing the file for the stage, its hash in the usage row and the check after the stage belong there."""
+    if not (enabled(config) and STAGES.fullmatch(stem)):
+        return None
+    data = whole(conf, "learnings.md")
+    try:
+        mine = learnings_for(utf8(data, "the file"), stem).encode("utf-8") if data else b""
+    except ValueError as e:
+        raise ValueError(f"learnings.md: {e}") from None
+    return (mine, digest(mine)) if mine else None
+
+
+def stage_note(path):
+    """The line of a stage's prompt that hands it its learnings, the file at path."""
+    return (f"{path} is advice from past jobs of this project. It does not change the issue, the acceptance criteria, "
+            "the checks or any project rule, and those win on any conflict.")
+
+
+# ---- The command line --------------------------------------------------------------------------------------------
+
+
 def extract(layout, week):
     found = sources(layout["jobs"], *week_range(week))
     path = layout["jobs"].parent / "learnings" / f"sources-{week}.md"
@@ -720,8 +764,10 @@ def extract(layout, week):
 def main(argv):
     proc.setup()
     command, args = argv[0] if argv else "", argv[1:]
-    if not {"extract": not args or len(args) == 2 and args[0] == "--week", "show": not args, "accept": len(args) == 1,
-            "reject": len(args) == 1, "restore": len(args) == 1 and re.fullmatch(r"[0-9]{1,9}", args[0])}.get(command):
+    usage = {"extract": not args or len(args) == 2 and args[0] == "--week", "show": not args,
+             **dict.fromkeys(("accept", "reject", "stage"), len(args) == 1),
+             "restore": len(args) == 1 and re.fullmatch(r"[0-9]{1,9}", args[0])}
+    if not usage.get(command):
         sys.exit(__doc__.strip())
     layout = proc.layout()
     try:
@@ -736,6 +782,11 @@ def main(argv):
         elif command == "reject":
             reject(layout, args[0], sys.stdin.read())
             print(f"learnings: rejected {args[0]}")
+        elif command == "stage":
+            if args[0] not in {p.stem for p in proc.AGENTS.glob("*.md")}:
+                raise ValueError(f"no agent {args[0]!r} in {proc.AGENTS}")
+            mine = stage_learnings(layout["config"].parent, proc.json_object(layout["config"]), args[0])
+            print(mine[0].decode("utf-8") if mine else f"learnings: {args[0]} gets none\n", end="")
         else:
             print("learnings: learnings.md is " + (f"as it was before revision {args[0]}" if restore(layout, int(args[0]))
                                                    else f"removed: there was none before revision {args[0]}"))
