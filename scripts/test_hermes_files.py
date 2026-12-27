@@ -1193,11 +1193,6 @@ def test_a_failed_send_is_logged_without_its_text():
     assert "OSError" in r.stderr and "SECRET" not in r.stdout + r.stderr, r.stderr
 
 
-def test_running_it_fails_until_the_telegram_side_exists():
-    r = subprocess.run([sys.executable, str(ROOT / "deploy" / "hermes.py")], capture_output=True, text=True, timeout=60)
-    assert r.returncode != 0 and "slice 7b" in r.stderr, (r.returncode, r.stderr)
-
-
 if __name__ == "__main__":
     try:
         for name, test in list(globals().items()):

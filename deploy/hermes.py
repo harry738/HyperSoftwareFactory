@@ -1,16 +1,24 @@
-"""Hermes, the Telegram relay (RM-067): the file side. Design: reference/design/rm017-remote-ops.md.
+"""Hermes, the Telegram relay (RM-067). Design: reference/design/rm017-remote-ops.md.
 
-Usage, from the Telegram side (slice 7b, not built yet; until then running this file exits 1):
+Usage, as the only process of its container (slice 6b of the design; until that exists nothing starts it):
 
-  h = Hermes("/run/remote-in", "/run/remote-out", send)
-  h.receive(...)   write one operator message into remote-in/in/<seq>.json for control
-  h.dropped += 1   count an update the Telegram side does not pass on
-  h.tick()         every poll: rewrite remote-in/hermes.json, prune what control has read, then send what is new in
-                   remote-out: control's messages in order, and whether control has gone silent or stopped scanning.
-                   True when more messages wait: then the next poll must not wait for Telegram
+  python hermes.py   relay between Telegram and the drop folders /run/remote-in and /run/remote-out, without end
 
-send(text) returns once Telegram has the message and raises OSError when it should be tried again on the next tick. A
-message that Telegram refuses for good must not raise, or it holds back every message after it.
+  TELEGRAM_BOT_TOKEN   the bot's token, the only secret here. It is in no file and no log line that Hermes writes
+  HERMES_USER_ID       the operator's numeric Telegram id
+  HERMES_CHAT_ID       the id of the operator's private chat with the bot, which Telegram makes the same number
+  HTTPS_PROXY          the way out, the egress proxy
+
+Each round is one getUpdates and one tick. A text message of that user in that chat goes to control as it is; every
+other update is dropped and counted. control's messages go out as plain text, in order. A call that failed is tried
+again after 2 seconds, then after ever longer up to a minute, or after the time that Telegram asks for. The two calls
+wait each on its own, so an operator's /pause does not wait for a chat that is over its limit. The time in hermes.json
+is that of the last poll that Telegram answered, so a Hermes that Telegram refuses looks as absent there as it is.
+
+The class Hermes is the file side, over a function send(text) that returns once Telegram has the message. It raises
+Refused when Telegram will not take the message. That one is then named to the operator and passed over, unless Telegram
+refuses those words too: then it is the chat that is refused, and the messages wait for it. After any other OSError the
+message is tried again on a later tick.
 
 A dumb pipe: it does not parse commands, and control checks everything it writes. Standard library only, one instance
 (a second one on the same remote-in is refused), one thread. It writes only remote-in and reads only remote-out. Every
@@ -24,13 +32,31 @@ and when control prunes. Hermes cannot see that this rule is broken: such a mess
 """
 
 import calendar
+import http.client
 import json
+import math
 import os
 import re
 import stat
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
+
+API = "https://api.telegram.org"  # the one place the token goes to, so it is no setting
+SETTINGS = {"TELEGRAM_BOT_TOKEN": r"[0-9]+:[A-Za-z0-9_-]+", "HERMES_USER_ID": r"[1-9][0-9]{0,15}",
+            "HERMES_CHAT_ID": r"[1-9][0-9]{0,15}"}  # a group's id is negative
+POLL = 50  # seconds that Telegram holds a getUpdates while it has nothing to tell
+REPLY_POLL, REPLY_WAIT = 2, 90  # the same for so long after a command: its reply would wait behind a long poll
+MARGIN = 10  # seconds on top of that until a call is given up
+BATCH = 20  # updates an answer
+ANSWER_MAX = 16 << 20  # bytes; far above BATCH of the largest messages, or a stranger could stop the polls with them
+HOLD_MAX, RETRY_AFTER_MAX = 60, 3600  # seconds: after failures in a row, and when Telegram itself asks for a time
+REFUSED = (400, 403, 413)  # HTTP statuses that say no to this text or this chat, not to every call
+HINTS = {400: "it refuses the text or the chat", 401: "it refuses the bot token",
+         403: "the operator has blocked the bot or never started it", 404: "it refuses the bot token",
+         409: "the bot has a webhook, or another program polls it", 429: "too many calls"}
 
 SILENT_MINUTES = 15  # the design's default for alerts.silent_minutes, which nothing passes to Hermes yet
 SEND_MAX = 20  # messages a tick: the operator's next command is not read until the tick ends
@@ -50,6 +76,19 @@ STATES = {"ok": None, "disabled": "remote disabled", "config-invalid": "remote c
 OFF = ("disabled", "config-invalid")  # control acts on nothing, so no scan is due
 TROUBLES = (None, "silent", "not scanning")
 BAD = (KeyError, TypeError, ValueError, RecursionError)  # what reading a file of the wrong shape raises
+
+
+class TelegramError(OSError):
+    """A call that failed. Its text is Hermes's own and safe to log: never the URL, which holds the bot token, and
+    nothing that was received."""
+
+
+class Refused(TelegramError):
+    """Telegram has the message and will not take it."""
+
+
+def log(text):
+    print(f"hermes: {text}", file=sys.stderr, flush=True)
 
 
 def stamp(seconds):
@@ -155,6 +194,11 @@ class Hermes:
             saved[key] if whole(saved.get(key)) else 0
             for key in ("inbox_next", "sent_through", "last_update_id", "dropped"))
         self.inbox_next = max([self.inbox_next, 1, *(seq + 1 for seq in seqs(self.inbox))])
+        try:
+            when(saved["at"])
+            self.at = saved["at"]
+        except BAD:  # Telegram has never answered yet
+            self.at = stamp(0)
         self.acked = 0
         self.recall()
         self.observe()
@@ -214,9 +258,17 @@ class Hermes:
         self.save()
         return kept
 
-    def tick(self):
-        """One poll. True when more messages wait than one tick sends. Raises OSError when remote-in cannot be written,
-        before anything is sent: sent_through could not be kept, and each restart would send the same messages again."""
+    def drop(self, update_id):
+        """Count an update that is not passed on, once also when Telegram delivers it again."""
+        self.receive(update_id, None, None, None, None, None, None)
+
+    def tick(self, polled=True, sending=True):
+        """After every poll: rewrite hermes.json, prune what control has read, then send what is new. polled is whether
+        Telegram answered that poll, sending whether messages may go out now. True when more of them wait than one tick
+        sends: then the next poll must not wait for Telegram. Raises OSError when remote-in cannot be written, before
+        anything is sent: sent_through could not be kept, and each restart would send the same messages again."""
+        if polled:
+            self.at = stamp(self.clock())
         self.observe()
         self.save()
         self.remember()
@@ -226,17 +278,18 @@ class Hermes:
                     (self.inbox / f"{seq}.json").unlink(missing_ok=True)
                 except OSError:  # Windows: a reader still has it open. Only housekeeping, so the next tick does it
                     pass
+        if not sending:
+            return False
         try:
             self.report()
             return self.send_outbox()
         except OSError as e:
-            # Only the kind of error: its text may quote the Telegram URL, which holds the bot token.
-            print(f"hermes: {type(e).__name__} while sending; trying again on the next tick", file=sys.stderr,
-                  flush=True)
+            # Only the kind of any other error: its text may quote the Telegram URL, which holds the bot token.
+            log(f"{e if isinstance(e, TelegramError) else type(e).__name__}, while sending; trying again later")
             return False
 
     def save(self):
-        write_json(self.state_file, {"v": 1, "at": stamp(self.clock()), "inbox_next": self.inbox_next,
+        write_json(self.state_file, {"v": 1, "at": self.at, "inbox_next": self.inbox_next,
                                      "sent_through": self.sent_through, "last_update_id": self.last_update_id,
                                      "dropped": self.dropped})
 
@@ -309,7 +362,11 @@ class Hermes:
                 continue
             # ponytail: a stop between a send and what follows it sends that message twice, which beats losing an alert.
             if text:
-                self.send(text)
+                try:
+                    self.send(text)
+                except Refused as e:
+                    log(e)
+                    self.send(f"outbox message {seq} was refused by Telegram and was not sent")
                 self.sent_through = seq
                 self.save()
             else:
@@ -336,5 +393,113 @@ class Hermes:
         return None
 
 
+class AsItCame(urllib.request.HTTPErrorProcessor):
+    """Every answer as it is. Without this urllib follows a redirect, and the token would go along."""
+
+    def http_response(self, request, response):
+        return response
+
+    https_response = http_response
+
+
+class Telegram:
+    def __init__(self, token, user, chat, clock=time.monotonic, sleep=time.sleep):
+        self.token, self.user, self.chat, self.clock, self.sleep = token, user, chat, clock, sleep
+        self.url = f"{API}/bot{token}"
+        self.opener = urllib.request.build_opener(AsItCame)  # with the proxy of HTTPS_PROXY
+        # The methods that do not work now: failures in a row, and when to try again. getUpdates has yet to answer.
+        self.failed = {"getUpdates": (0, -math.inf)}
+        self.confirm, self.more, self.reply_until = {}, True, -math.inf
+
+    def held(self, method):
+        """Seconds until the method may be called again."""
+        return max(0, self.failed[method][1] - self.clock()) if method in self.failed else 0
+
+    def call(self, method, params, timeout=0, fits=lambda result: True):
+        """The method's result, if it fits. TelegramError when there is none, and held() then says for how long."""
+        status = answer = trouble = None
+        try:
+            request = urllib.request.Request(f"{self.url}/{method}", json.dumps(params).encode(),
+                                             {"Content-Type": "application/json"})
+            with self.opener.open(request, timeout=timeout + MARGIN) as response:
+                status = response.status
+                answer = json.loads(response.read(ANSWER_MAX))
+        except (OSError, http.client.HTTPException, ValueError, RecursionError) as e:
+            trouble = type(e.reason if isinstance(e, urllib.error.URLError) else e).__name__
+        answer = answer if type(answer) is dict else {}
+        if status == 200 and answer.get("ok") is True and fits(answer.get("result")):
+            if self.failed.pop(method, None):
+                log(f"{method} works")
+            return answer.get("result")
+        failures = self.failed.get(method, (0,))[0] + 1
+        hold = min(2 ** min(failures, 10), HOLD_MAX)
+        if type(answer.get("parameters")) is dict and whole(answer["parameters"].get("retry_after")):
+            hold = max(hold, min(answer["parameters"]["retry_after"], RETRY_AFTER_MAX))
+        self.failed[method] = failures, self.clock() + hold
+        if status in (None, 200):
+            raise TelegramError(f"{method}: {trouble or 'an answer that Hermes does not understand'}")
+        raise (Refused if status in REFUSED else TelegramError)(
+            f"{method}: HTTP {status}{f', {HINTS[status]}' if status in HINTS else ''}")
+
+    def send(self, text):
+        # No parse_mode, so nothing in the text is markup. No preview: for one, Telegram fetches the links in the text.
+        self.call("sendMessage", {"chat_id": self.chat, "text": text, "link_preview_options": {"is_disabled": True}})
+
+    def updates(self, wait):
+        """What Telegram has, held by it for up to `wait` seconds while that is nothing."""
+        got = self.call(
+            "getUpdates",
+            {"timeout": wait, "limit": BATCH, "allowed_updates": ["message", "edited_message"], **self.confirm}, wait,
+            lambda got: type(got) is list and all(type(u) is dict and whole(u.get("update_id")) for u in got))
+        # An offset confirms what is below it, and Telegram forgets that. So only right after a batch: a quiet week later
+        # Telegram numbers on from a random update_id, and an old offset above it would confirm a command unread.
+        self.confirm = {"offset": max(u["update_id"] for u in got) + 1} if got else {}
+        return got
+
+    def operators(self, update):
+        """The message in an update when it is the operator's own text in the private chat, else None."""
+        try:
+            m = update["message"]
+            if ((m["chat"]["type"], m["chat"]["id"], m["from"]["id"]) == ("private", self.chat, self.user)
+                    and type(m["text"]) is str and self.token not in m["text"]):
+                return m
+        except (KeyError, TypeError):
+            pass
+        return None
+
+    def round(self, h):
+        """One poll and one tick."""
+        wait = 0 if self.more else REPLY_POLL if self.clock() < self.reply_until else POLL
+        if self.held("sendMessage"):
+            wait = min(wait, math.ceil(self.held("sendMessage")))
+        if self.held("getUpdates"):
+            self.sleep(min(wait, self.held("getUpdates")))
+        else:
+            try:
+                updates = self.updates(wait)
+            except TelegramError as e:
+                log(e)
+                updates = []
+            for update in updates:
+                if m := self.operators(update):
+                    if h.receive(update["update_id"], m["from"]["id"], m["chat"]["id"], m["chat"]["type"],
+                                 m.get("message_id"), m["text"], m.get("date")):
+                        self.reply_until = self.clock() + REPLY_WAIT
+                else:
+                    h.drop(update["update_id"])
+        self.more = h.tick("getUpdates" not in self.failed, not self.held("sendMessage"))
+
+
+def main(remote_in="/run/remote-in", remote_out="/run/remote-out"):
+    given = {name: os.environ.get(name, "") for name in SETTINGS}
+    bad = [name for name, form in SETTINGS.items() if not re.fullmatch(form, given[name])]
+    if bad:  # their names only: what is in one of them may be the token
+        sys.exit(f"hermes.py: missing or malformed: {', '.join(bad)}")
+    telegram = Telegram(given["TELEGRAM_BOT_TOKEN"], int(given["HERMES_USER_ID"]), int(given["HERMES_CHAT_ID"]))
+    h = Hermes(remote_in, remote_out, telegram.send)
+    while True:
+        telegram.round(h)
+
+
 if __name__ == "__main__":
-    sys.exit("hermes.py: only the file side is built; the Telegram side is slice 7b of RM-067")
+    main()
