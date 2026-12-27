@@ -9,7 +9,8 @@ branch under build cannot change them (RM-018, RM-098; reference/design/rm018-kn
 
 A node is nodes/<ID>.md: flat `key: value` lines between --- fences, then a Markdown body. knowledge.json holds the
 schema version and the limits (DEFAULTS). Problems name files and header fields, never a body or a local path,
-because a stopped job's reason is posted on its pull request.
+because a stopped job's reason is posted on its pull request; there it is cut at MAX_REASON characters. A file over its
+limit is refused unread, and so is every node of a store over max_nodes, which is then the one problem named.
 
 Whatever writes a node writes nodes/.<ID>.md.tmp, or .<ID>.md.<word>.tmp, first and then os.replace()s it (TEMP): load()
 reads past that name only, and refuses any other file that is not a node. Windows: os.replace() can fail with
@@ -42,9 +43,12 @@ HOPS = ("constrains", "depends-on")  # the relations a pack follows, one hop
 FIELDS = {"id": True, "kind": True, "status": True, "title": True, "roles": True, "source": True,  # True: required
           "paths": False, "links": False, "supersedes": False}
 MAX_TITLE = 120
+MAX_REASON = 10_000  # characters: a stop reason is posted as a comment, and GitHub refuses one over 65,536
+MAX_JSON = 1_000_000  # bytes of knowledge.json, whose own limits are not known until it is read
 VERSION = 1  # the knowledge.json schema this engine reads
 DEFAULTS = {"max_node_bytes": 4000, "max_pack_bytes": 32000, "max_nodes": 500}
 ID = re.compile(rf"({'|'.join(KINDS)})-[0-9]{{4}}")
+NODE = re.compile(rf"nodes/({ID.pattern})\.md")
 TEMP = re.compile(rf"\.{ID.pattern}\.md(\.\w+)?\.tmp")  # a node still being written
 COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 SOURCE = re.compile(r"operator|repo:.+@[0-9a-f]{7,64}|inbox:PROP-[A-Za-z0-9-]+-[0-9]{3}")
@@ -59,10 +63,12 @@ _show = _short.repr  # repr() for a problem's text: a value of any size or depth
 
 
 class KnowledgeError(ValueError):
-    """A store or pack that cannot be used; args holds one string per problem."""
+    """A store or pack that cannot be used. args holds one string per problem, all of them; str() is the stop reason, cut
+    at MAX_REASON: one small node can hold thousands of bad entries."""
 
     def __str__(self):
-        return "; ".join(self.args)
+        text = "; ".join(self.args)
+        return text if len(text) <= MAX_REASON else f"{text[:MAX_REASON]}... [cut; problems in all: {len(self.args)}]"
 
 
 @dataclass(frozen=True)
@@ -96,7 +102,7 @@ class Store:
     knowledge_json: bytes  # the file as read
     base: str  # the pinned base commit, or None
     nodes: tuple
-    refused: tuple  # why each file that gave no node was refused
+    refused: tuple  # (file, why) for each file that gave no node
 
 
 def _settings(data):
@@ -158,14 +164,35 @@ def _link(path):
     return path.is_symlink() or getattr(os.path, "isjunction", lambda _: False)(path)
 
 
-def _read(path):
-    """The file's bytes. Windows: opening a file that os.replace() is swapping fails for a moment, so it tries again."""
-    for wait in (0.01, 0.05, 0.25) if proc.WINDOWS else ():
+def _read(path, limit, most):
+    """The file's bytes. Raises ValueError, naming the limit, for a file of more than `most` bytes, before it is read.
+    Windows: opening a file that os.replace() is swapping fails for a moment, so it tries again."""
+    for wait in (0.01, 0.05, 0.25, None) if proc.WINDOWS else (None,):
         try:
+            size = path.stat().st_size
+            if size > most:
+                raise ValueError(f"{size} bytes, over {limit} {most}")
             return path.read_bytes()
         except PermissionError:
+            if wait is None:
+                raise
             time.sleep(wait)
-    return path.read_bytes()
+
+
+def _cycles(graph):
+    """The cycles in {id: the set of ids it supersedes}, each once and from its lowest id: a shortest one through every
+    link that is in any. Not every cycle there is, because linked cycles combine into more than can be listed."""
+    found = {}
+    for start in graph:
+        reached, queue = {start}, [(start,)]
+        for path in queue:  # breadth first: it grows as it is read
+            after = graph[path[-1]]
+            if start in after:
+                low = path.index(min(path))
+                found[path[low:] + path[:low]] = None
+            queue += [(*path, i) for i in sorted(after - reached)]
+            reached |= after
+    return list(found)
 
 
 def load(conf, clone=None, base=None):
@@ -174,7 +201,13 @@ def load(conf, clone=None, base=None):
     Raises KnowledgeError on any problem."""
     if base is not None and not (isinstance(base, str) and COMMIT.fullmatch(base)):
         raise KnowledgeError("base is not a full commit id")
-    root = Path(conf) / "knowledge"
+    try:
+        conf = Path(conf)
+    except TypeError:
+        conf = Path()
+    if not conf.parts:  # "" and "." are the current folder, which can be the clone
+        raise KnowledgeError("conf does not name the project's config folder")
+    root = conf / "knowledge"
     nodes, refused = [], []
     reading = "knowledge"  # an error from read() does not say which file it was
     try:
@@ -185,22 +218,25 @@ def load(conf, clone=None, base=None):
         if _link(manifest) or not manifest.is_file():
             raise KnowledgeError("knowledge.json is missing, a link or not a regular file")
         reading = "knowledge.json"
-        raw = _read(manifest)
+        try:
+            raw = _read(manifest, "the limit of", MAX_JSON)
+        except ValueError as e:
+            raise KnowledgeError(f"knowledge.json: {e}") from None
         settings = _settings(raw)
         reading = "knowledge/nodes"
-        for path in sorted((root / "nodes").iterdir()):
-            if TEMP.fullmatch(path.name):
-                continue
+        files = [p for p in sorted((root / "nodes").iterdir()) if not TEMP.fullmatch(p.name)]
+        if len(files) > settings["max_nodes"]:
+            raise KnowledgeError(f"{len(files)} nodes, over max_nodes {settings['max_nodes']}")
+        for path in files:
             reading = path.name if path.name.isprintable() else ascii(path.name)
             file = f"nodes/{reading}"
             if _link(path) or not path.is_file():
-                refused.append(f"{file}: a link or not a regular file")
+                refused.append((file, "a link or not a regular file"))
                 continue
-            data = _read(path)
             try:
-                nodes.append(_node(file, data))
+                nodes.append(_node(file, _read(path, "max_node_bytes", settings["max_node_bytes"])))
             except ValueError as e:
-                refused.append(f"{file}: {e}")
+                refused.append((file, str(e)))
     except OSError as e:
         raise KnowledgeError(f"cannot read {reading}: {e.strerror}") from e
     store = Store(settings, raw, base, tuple(nodes), tuple(refused))
@@ -212,8 +248,9 @@ def load(conf, clone=None, base=None):
 
 def problems(store):
     """Every validation failure of the store, naming the file and the field. Empty when it is valid."""
-    found, seen = list(store.refused), {}
+    found, seen = [f"{file}: {why}" for file, why in store.refused], {}
     ids = {n.id: n for n in store.nodes if ID.fullmatch(n.id)}  # nothing can name a node by a bad id
+    there = {*ids, *(m[1] for m in (NODE.fullmatch(file) for file, _ in store.refused) if m)}
     most, limit = store.settings["max_nodes"], store.settings["max_node_bytes"]
     if len(store.nodes) > most:
         found.append(f"{len(store.nodes)} nodes, over max_nodes {most}")
@@ -250,22 +287,19 @@ def problems(store):
         for link in n.links:
             if len(link) != 2 or link[0] not in RELATIONS:
                 why.append(f"bad link {_show(' '.join(link))}")
-            elif link[1] not in ids:
+            elif link[1] not in there:
                 why.append(f"links to {_show(link[1])}, which does not exist")
-        if n.supersedes and n.supersedes not in ids:
+        if n.supersedes and n.supersedes not in there:
             why.append(f"supersedes {_show(n.supersedes)}, which does not exist")
         why += [f"supersedes {i}, whose status is {_show(ids[i].status)}, not superseded" for i in n.replaces
                 if i in ids and ids[i].status != "superseded"]
         found += [f"{n.file}: {w}" for w in why]
-    graph = {i: n.replaces for i, n in ids.items()}
-    while True:
-        try:
-            graphlib.TopologicalSorter(graph).prepare()
-            return found
-        except graphlib.CycleError as e:  # it names one cycle: cut that one and look for the next
-            cycle = e.args[1][::-1]  # each node, then the one it supersedes
-            found.append(f"supersedes cycle: {', '.join(cycle)}")
-            graph.update(dict.fromkeys(cycle, ()))
+    graph = {i: ids.keys() & n.replaces for i, n in ids.items()}
+    try:
+        graphlib.TopologicalSorter(graph).prepare()  # much cheaper than _cycles(), and a valid store has none
+    except graphlib.CycleError:
+        found += [f"supersedes cycle: {', '.join((*cycle, cycle[0]))}" for cycle in _cycles(graph)]
+    return found
 
 
 def _matches(path, entry):

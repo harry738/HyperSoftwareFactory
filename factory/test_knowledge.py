@@ -117,6 +117,8 @@ def test_a_malformed_header_is_refused():
                        (node("INV-0001").replace("kind:", "id:"), 3),
                        (node("INV-0001").replace("kind:", "\nkind:"), 3), (node("INV-0001").replace("kind:", " kind:"), 3)):
         refused({name: text}, f"nodes/{name}: line {line} is not `key: value` with a known key, given once")
+    for end in ("----", "---x", "--- ", " ---"):  # the opening fence is right; these do not close the header
+        refused({name: f"---\nid: INV-0001\n{end}\nBody.\n"}, f"nodes/{name}: no header between two --- lines at the top")
     refused({name: node("INV-0001", title="", source=None)}, f"nodes/{name}: the header has no title, source")
     refused({name: node("INV-0001", roles="")}, f"nodes/{name}: the header has no roles")
     refused({name: node("INV-0001").encode() + b"\xff"}, f"nodes/{name}: not UTF-8")
@@ -176,6 +178,33 @@ def test_a_reason_never_carries_a_whole_value():
             assert False, str(conf)[:200]
 
 
+def test_a_long_reason_is_cut_and_says_so():
+    # The reason goes in a pull request comment, which GitHub refuses over 65,536 characters.
+    def reason(files, conf=None):
+        try:
+            load(files, conf=conf)
+        except knowledge.KnowledgeError as e:
+            return str(e), e.args
+        assert False, "accepted"
+    head = len(node("INV-0001", paths=""))
+    for field, entry, count in (("paths", "?", None), ("links", "x", None), ("roles", "x", 1)):  # each inside max_node_bytes
+        text = node("INV-0001", **{field: ",".join([entry] * ((4000 - head) // 2))})
+        assert 3900 < len(text) <= 4000
+        shown, found = reason({"INV-0001.md": text})
+        assert len(found) == count or len(found) == (4000 - head) // 2, len(found)  # args still holds every problem
+        assert len(shown) < 10100, (field, len(shown))
+        if len("; ".join(found)) > 10000:
+            assert shown.startswith("; ".join(found)[:10000]) and shown.endswith(f"[cut; problems in all: {len(found)}]"), shown[-80:]
+    deep = "x" * 200
+    for _ in range(5):  # 3125 texts, inside the limit on knowledge.json
+        deep = [deep] * 5
+    for conf in ({"version": 1, **{f"a{i}": 1 for i in range(10000)}}, {"version": deep}):
+        shown, _ = reason({}, conf)
+        assert shown.startswith("knowledge.json: ") and len(shown) < 10100, len(shown)
+    assert str(knowledge.KnowledgeError("x" * 10000)) == "x" * 10000
+    assert str(knowledge.KnowledgeError("x" * 9999, "y")) == "x" * 9999 + ";... [cut; problems in all: 2]"
+
+
 def test_kind_status_title_and_source():
     refused({"INV-0001.md": node("INV-0001", kind="rule")}, "nodes/INV-0001.md: unknown kind 'rule'")
     refused({"INV-0001.md": node("INV-0001", kind="adr")}, "nodes/INV-0001.md: kind adr does not match id INV-0001")
@@ -217,6 +246,19 @@ def test_links():
     refused({"INV-0001.md": node("INV-0001", links="constrains ADR-0009", supersedes="INV-0009")},
             "nodes/INV-0001.md: links to 'ADR-0009', which does not exist",
             "nodes/INV-0001.md: supersedes 'INV-0009', which does not exist")
+    refused({"INV-0001.md": node("INV-0001", links="constrains INV-00012"), "INV-0002.md": node("INV-00012")},
+            "nodes/INV-0001.md: links to 'INV-00012', which does not exist", "nodes/INV-0002.md: bad id 'INV-00012'")
+
+
+def test_a_link_to_a_refused_node_is_not_called_missing():
+    # The file is there: its own problem is the one to fix.
+    pointing = {"INV-0002.md": node("INV-0002", links="constrains INV-0001"), "INV-0003.md": node("INV-0003", supersedes="INV-0001")}
+    refused({"INV-0001.md": "x", **pointing}, "nodes/INV-0001.md: no header between two --- lines at the top")
+    big = node("INV-0001", "x" * 4000)
+    refused({"INV-0001.md": big, **pointing}, f"nodes/INV-0001.md: {len(big)} bytes, over max_node_bytes 4000")
+    refused({"INV-0001.txt": "x", **pointing}, "nodes/INV-0001.txt: no header between two --- lines at the top",  # not its file
+            "nodes/INV-0002.md: links to 'INV-0001', which does not exist",
+            "nodes/INV-0003.md: supersedes 'INV-0001', which does not exist")
 
 
 def test_a_link_or_a_folder_is_refused_not_followed():
@@ -339,7 +381,8 @@ def test_an_unfinished_write_is_not_a_node():
     # Design 5.1: a writer's temporary file is in the same folder until os.replace, and a crash leaves it there.
     files = {"INV-0001.md": node("INV-0001"), ".INV-0001.md.tmp": node("INV-0001"), ".INV-0002.md.k3_x9.tmp": "half"}
     assert [n.file for n in load(files, conf={"version": 1, "max_nodes": 1}).nodes] == ["nodes/INV-0001.md"]
-    for name in ("INV-0002.md.tmp", ".INV-0002.md", ".tmp", ".notes.tmp", ".INV-0002.txt.tmp"):  # anything else is refused
+    for name in ("INV-0002.md.tmp", ".INV-0002.md", ".tmp", ".notes.tmp", ".INV-0002.txt.tmp", ".INV-0002.md.tmp.bak",
+                 ".INV-0002.md.tmpx", ".INV-0002.md.a.b.tmp", "x.INV-0002.md.tmp"):  # anything else is refused
         refused({name: "x"}, f"nodes/{name}: no header between two --- lines at the top")
 
 
@@ -412,6 +455,29 @@ def test_node_size_limit():
             "nodes/INV-0001.md: 4001 bytes, over max_node_bytes 4000")
 
 
+def test_a_file_over_its_limit_is_not_read():
+    # Read first and refused after, one very large file ends in a MemoryError instead of a reason.
+    real, read, grow = Path.read_bytes, [], b""
+    Path.read_bytes = lambda self: read.append(self.name) or real(self) + (grow if self.name == "INV-0001.md" else b"")
+    big, small = node("INV-0001", "x" * 4000), node("INV-0002")
+    try:
+        refused({"INV-0001.md": big, "INV-0002.md": small}, f"nodes/INV-0001.md: {len(big)} bytes, over max_node_bytes 4000")
+        assert read == ["knowledge.json", "INV-0002.md"], read
+        read.clear()
+        refused({"INV-0001.md": small}, "knowledge.json: 1000001 bytes, over the limit of 1000000",
+                conf=b'{"version": 1}'.ljust(1000001))
+        assert read == [], read
+        load({}, conf=b'{"version": 1}'.ljust(1000000))
+        read.clear()
+        refused({"INV-0001.md": big, "INV-0002.md": small}, "2 nodes, over max_nodes 1", conf={"version": 1, "max_nodes": 1})
+        assert read == ["knowledge.json"], read
+        grow = b"x" * 4000  # it grew between the size check and the read
+        text = node("INV-0001")
+        refused({"INV-0001.md": text}, f"nodes/INV-0001.md: {len(text) + 4000} bytes, over max_node_bytes 4000")
+    finally:
+        Path.read_bytes = real
+
+
 def test_node_count_limit():
     files = {f"INV-000{i}.md": node(f"INV-000{i}", status="retired" if i == 1 else "accepted") for i in (1, 2, 3)}
     load(files, conf={"version": 1, "max_nodes": 3})
@@ -443,6 +509,15 @@ def test_supersedes_cycles():
             "supersedes cycle: ADR-0001, ADR-0002, ADR-0003, ADR-0001")
     refused({**ring((1, 2), (2, 1), (3, 4)), **ring((4, 3))},  # both are named, not the first alone
             "supersedes cycle: ADR-0001, ADR-0002, ADR-0001", "supersedes cycle: ADR-0003, ADR-0004, ADR-0003")
+    # Two that share a node, and two that share a link: a cycle left out would stop the job again after the first is fixed.
+    both = {"ADR-0001.md": node("ADR-0001", status="superseded", supersedes="ADR-0002", links="supersedes ADR-0003")}
+    refused({**both, **ring((2, 1), (3, 1))},
+            "supersedes cycle: ADR-0001, ADR-0002, ADR-0001", "supersedes cycle: ADR-0001, ADR-0003, ADR-0001")
+    refused({**both, **ring((2, 3), (3, 1))},
+            "supersedes cycle: ADR-0001, ADR-0003, ADR-0001", "supersedes cycle: ADR-0001, ADR-0002, ADR-0003, ADR-0001")
+    refused({**both, **ring((2, 3), (3, 4), (4, 4))}, "supersedes cycle: ADR-0004, ADR-0004")  # not the ones that lead to it
+    refused({"ADR-0001.md": node("ADR-0001", status="superseded", supersedes="ADR-0001", links="supersedes ADR-0009")},
+            "nodes/ADR-0001.md: links to 'ADR-0009', which does not exist", "supersedes cycle: ADR-0001, ADR-0001")
     load({"ADR-0001.md": node("ADR-0001", links="depends-on ADR-0002"),  # only supersedes may not loop
           "ADR-0002.md": node("ADR-0002", links="constrains ADR-0001")})
 
@@ -518,6 +593,33 @@ def test_base_is_none_or_a_full_commit_id():
             assert e.args == ("base is not a full commit id",), e.args
         else:
             assert False, f"accepted {base!r}"
+
+
+def test_conf_names_a_folder():
+    # An empty one is the current folder, which can be the clone: its branch must not supply the knowledge.
+    here = os.getcwd()
+    with tempfile.TemporaryDirectory(prefix="knowledge-test-") as tmp:
+        nodes = Path(tmp) / "knowledge" / "nodes"
+        nodes.mkdir(parents=True)
+        (nodes.parent / "knowledge.json").write_text('{"version": 1}', encoding="utf-8")
+        (nodes / "INV-0001.md").write_text(node("INV-0001"), encoding="utf-8")
+        os.chdir(tmp)
+        try:
+            for bad in ("", ".", "./", Path(), Path("."), None, 7, b"x", b"", [tmp], True):
+                try:
+                    knowledge.load(bad)
+                except knowledge.KnowledgeError as e:
+                    assert e.args == ("conf does not name the project's config folder",), (bad, e.args)
+                else:
+                    assert False, f"accepted {bad!r}"
+        finally:
+            os.chdir(here)
+        assert ids(knowledge.load(tmp)) == ids(knowledge.load(Path(tmp))) == ["INV-0001"]
+        try:
+            knowledge.load("a\0b")
+            assert False, "accepted a NUL"
+        except knowledge.KnowledgeError as e:
+            assert e.args == ("knowledge is missing, a link or not a folder",), e.args
 
 
 def test_select_takes_one_hop():
