@@ -151,6 +151,16 @@ def test_a_lost_record_counts_against_the_council(j):
 
 
 @jobs
+def test_a_row_with_no_readable_time_is_passed_over(j):
+    for at in (None, "junk", 5):
+        j.rows.append({"at": at, "job": "gone", "type": "council", "event": "start", "round": 1})
+    j.council("gone", "2026-03-02T00:00:00Z", MERGE, record=False)
+    j.row("2026-03-02T02:00:00Z", "gone", "needs-human", "merged")
+    _, new = j.reports()
+    assert new["lost"] == 1 and new["tally"] == {"agree": 0, "of": 1}, new
+
+
+@jobs
 def test_what_is_not_a_lost_record(j):
     j.rows.append({"at": "2026-03-01T00:00:00Z", "job": "sitting", "type": "council", "event": "start", "round": 1})
     j.row("2026-02-01T00:00:00Z", "older", "council", "needs-human")  # the slot before RM-066, which held no council

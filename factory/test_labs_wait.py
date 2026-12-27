@@ -146,7 +146,7 @@ def test_a_full_window_waits_and_the_bound_stops_the_job():
     assert (row["stage"], row["agent"], row["lab"], row["reset_at"]) == ("review", "reviewer-code", "codex", None)
     assert j.start(NOW + 2 * HOUR)[0] == "wait"  # the later rows do not restart the count
     what, why = j.start(NOW + 2 * HOUR + 1)
-    assert what == "stop" and "waited 2 hours for codex" in why and "max_stages_7d" in why, why
+    assert what == "stop" and "waited 2 hours in review for codex" in why and "max_stages_7d" in why, why
     assert len(j.ledger()) == 2  # no refusal wrote a slot
     j.enter("review", "needs-human", NOW + 3 * HOUR)
     j.enter("needs-human", "review", NOW + 3 * HOUR)  # job retry starts a fresh wait
@@ -217,6 +217,31 @@ def test_an_unreadable_ledger_waits():
     (j.home / "labs" / "ledger.jsonl").mkdir(parents=True)
     what, row = j.start()
     assert what == "wait" and "cannot be read" in row["reason"], row
+    j = Job()
+    (j.home / "labs").mkdir()
+    (j.home / "labs" / "ledger.jsonl").write_bytes(b"\xff\xfe torn\n")
+    what, row = j.start()
+    assert what == "wait" and "cannot be read" in row["reason"], row
+
+
+def test_another_labs_wait_counts_but_its_reset_does_not():
+    """The count is per stage, as the design has it, so two labs cannot take turns to make a job wait longer. A reset
+    belongs to the lab that reported it."""
+    j = Job(max_wait_hours=2, max_stages_7d=1)
+    j.fill(NOW - 60)
+    j.events.append({"at": at(NOW), "job": "001", "type": "wait", "stage": "review", "lab": "gemini", "reason": "x",
+                     "reset_at": at(NOW + 6 * DAY), "hold_until": None})
+    assert j.start(NOW + 2 * HOUR)[0] == "wait"
+    what, why = j.start(NOW + 2 * HOUR + 1)
+    assert what == "stop" and "waited 2 hours in review for codex" in why, why
+    j = Job(max_wait_hours=2)  # codex's own reset counts, though gemini's wait came first
+    j.reading("7d", 0.95, NOW + 2 * DAY)
+    j.events.append({"at": at(NOW), "job": "001", "type": "wait", "stage": "review", "lab": "gemini", "reason": "x",
+                     "reset_at": None, "hold_until": None})
+    assert j.start(NOW + 3 * HOUR)[0] == "wait"
+    j.reading("7d", 0.95, NOW + 4 * DAY)
+    assert j.start(NOW + 2 * DAY + HOUR)[0] == "wait"
+    assert j.start(NOW + 2 * DAY + HOUR + 1)[0] == "stop"
 
 
 def test_two_projects_race_for_the_last_slot():

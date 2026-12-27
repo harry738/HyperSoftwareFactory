@@ -28,13 +28,15 @@ import proc
 
 
 def _events(jobs):
+    """The rows of events.jsonl that name a job and a time, as council.py reads them."""
     path = jobs / "events.jsonl"
     for line in path.read_text(encoding="utf-8").splitlines() if path.exists() else []:
         try:
             r = json.loads(line)
-        except ValueError:
+            council._at(r["at"])
+        except (ValueError, KeyError, TypeError):
             continue
-        if isinstance(r, dict) and isinstance(r.get("job"), str):
+        if isinstance(r.get("job"), str):
             yield r
 
 

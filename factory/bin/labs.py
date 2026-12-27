@@ -166,7 +166,7 @@ def lab_reserve(central, project, project_name, lab, job, agent, n=1, home=None,
     with ledger_lock(labs) as ledger:
         try:
             text = read(ledger)
-        except OSError as e:
+        except (OSError, ValueError) as e:  # ValueError: not UTF-8
             return [], f"the lab ledger {ledger} cannot be read: {e}"
         if why := lab_headroom(entry, project_name, lab, job, n, text.splitlines(), home, quota_dir, now, life):
             return [], why
@@ -306,8 +306,8 @@ def waits(events, job, stage):
 
 def wait_expired(first_wait_at, entry, reset_at=None, now=None):
     """Whether a wait has lasted too long (design 5.6): past the lab's max_wait_hours, or past an hour after the reset
-    the lab reported when that is later. Pass the reset of the first wait: a later one slides on for as long as others
-    keep the window full. One further ahead than the longest window is not believed, and a wait whose start or
+    the lab reported when that is later. Pass the reset of this lab's first wait: a later one slides on for as long as
+    others keep the window full. One further ahead than the longest window is not believed, and a wait whose start or
     limit cannot be read is over."""
     now = time.time() if now is None else now
     first, reset = seconds(first_wait_at), seconds(reset_at)
@@ -347,10 +347,11 @@ def stage_start(central, project, project_name, lab, job, stage, agent, events, 
         if getattr(why, "final", False):
             return "stop", why
     if waited:
-        first, entry = waited[0].get("at"), proc.effective_labs(central, project)[lab]
-        if wait_expired(first, entry, waited[0].get("reset_at"), now):
+        first, entry = waited[0].get("at"), proc.effective_labs(central, project)[lab]  # first: whatever lab it was for
+        reset = next((w.get("reset_at") for w in waited if w.get("lab") == lab), getattr(why, "reset_at", None))
+        if wait_expired(first, entry, reset, now):
             hours = "too many" if seconds(first) is None else int((now - seconds(first)) // HOUR)
-            return "stop", f"waited {hours} hours for {lab}, since {first}: {why}"
+            return "stop", f"waited {hours} hours in {stage} for {lab}, since {first}: {why}"
     return "wait", {"stage": stage, "agent": agent, "lab": lab, "reason": str(why),
                     "reset_at": getattr(why, "reset_at", None), "hold_until": hold and hold["hold_until"]}
 
