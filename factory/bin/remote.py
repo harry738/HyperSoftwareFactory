@@ -1101,12 +1101,16 @@ def _present(h, number=1, **kept):
 
 
 def _finish(h, key, state, messages, command, reason):
-    """The audit row of a host command, the state, then what there is to say."""
+    """The audit row of a host command, the state, then what there is to say: on the terminal when it cannot be sent,
+    as the state is new by then, and an error would look like a command that did nothing."""
     audit_append(h.folder / "audit.jsonl", key, state, {"step": "host", "command": command, "decision": "host",
                                                         "reason": reason}, h.now)
     write_json(h.folder / "state.json", state)
     for message in messages:
-        outbox_put(h.remote_out / "out", state, message, h.now.strftime(TIME))
+        try:
+            outbox_put(h.remote_out / "out", state, message, h.now.strftime(TIME))
+        except OSError as e:
+            print(f"not sent to Telegram ({type(e).__name__}): {message['text']}")
     if messages:
         write_json(h.folder / "state.json", state)
 

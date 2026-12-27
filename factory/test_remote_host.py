@@ -451,6 +451,24 @@ def test_reset_state_says_when_hermes_was_not_told():
                 assert replies(d.tick()) == [7] and d.beat["acked_through"] == 7, why
 
 
+def test_a_host_command_that_cannot_send_says_what_it_did():
+    # The state is new by then, so an error would look like a command that did nothing, and init cannot run again.
+    def full(*args):
+        raise OSError(28, "No space left on device")
+
+    d = Host()
+    with patched(remote, "outbox_put", full):
+        said = d.ok("init")
+    assert "remote is set up" in said and said.count("not sent to Telegram (OSError): watching ") == 2, said
+    d.change(locked=True)
+    with patched(remote, "outbox_put", full):
+        said = d.ok("reset-state")
+    assert "the state is new" in said and "not sent to Telegram (OSError): resume and retry are locked" in said, said
+    assert [r["command"] for r in d.rows()] == ["init", "reset-state"] and d.sent() == {} and d.state["outbox_next"] == 1
+    d.envelope(1, "/status alpha")
+    assert replies(d.tick()) == [1]
+
+
 def test_reset_state_keeps_what_it_knew_of_the_outbox_and_the_refusals():
     # hermes.json is away for a moment, and Hermes still holds its number: anything at or below that is never sent.
     d = Host()
