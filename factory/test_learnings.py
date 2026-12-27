@@ -709,6 +709,8 @@ def test_each_broken_rule_refuses_the_draft():
             "017700000001/x", "127.1./x", "127.1/", "user@127.1/x", "127\\.1/x", "\uff11\uff12\uff17.1/x", "127.1:80/x",
             "10.0.0.1/8.sh", "10.0.0.1/8x", "10.0.0.1/8/x", "10.0.0.1/1?x", "10.0.0.1/1-x.sh", "10.0.0.1/1--x", "[::1]/x",
             "[::1]:80/x", "[fe80::7f00:1]/x",
+            "134744072:80/1./x", "localhost:8000/1./install.sh", "intranet:80/1,/install.sh", "10.0.0.1/1./install.sh",
+            "10.0.0.1/1,/install.sh", "127.1/1$/x.sh", "[call](sip:5551234)", "[x](callto:5551234)", "[x]( <sip:5551234>)",
             "localhost:8000/", "localhost:8000/1.sh", "example.test:80/1", "10.0.0.1:80/1", "example.test.:80/1",
             "[here](/\\example.test)", "[here](\\\\example.test)", "[here](<//example.test>)", "[here](steam:run)",
             "[1]: skype:someone", "[1]:\n  x-app:open",

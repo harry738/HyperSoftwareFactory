@@ -318,9 +318,11 @@ UNSEEN = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\uf
                     "\U0001d159\U00016fe4\U000e0100-\U000e01ef]")
 # ponytail: a bare `example.test`, with no path, passes: it reads like a file name (`README.md`)
 PART = "(?:0x[0-9a-f]+|[0-9]+)"  # of a numeric address, which curl also takes in hex, in octal and in fewer than four
-PATH = r"/(?![0-9]+(?:[.:][0-9]+)*(?![\w/]|[.:?\#%&=~@+-]+\w))"  # not the end of 10.0.0.0/8, 3.11/3.12 or 12:30/13:00
+# not the end of 10.0.0.0/8, 3.11/3.12 or 12:30/13:00: digits and then nothing but punctuation, or the next of a JSON list
+PATH = r"""/(?![0-9]+(?:[.:][0-9]+)*(?=[^\w\s/]*(?:\s|$|","[0-9])))"""
 URL = re.compile(rf"""//(?=\S) | \bwww\.                     # any scheme or none
     | \][(:]\s*<?(?:[/\\]{{2}}|[a-z][a-z0-9+.-]+:(?=[^\s0-9]))  # a Markdown link to any other scheme, not `rows[0]: x`
+    | \]\(\s*<?[a-z][a-z0-9+.-]+:(?=\S)                     # ... [x](sip:5), but not `rows[0]: at:5`
     | \b[a-z][a-z0-9+.-]{{1,30}}:[/\\]                     # http:/x and file:/x, not C:/x
     | \b(?:https?|ftps?|ssh|git|data|javascript|vbscript|blob|magnet|mailto|tel|sms|urn|view-source):(?=\S)
     | \w@[\w.-]+:(?=\S)                                    # git@host:org/repo
