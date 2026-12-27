@@ -194,6 +194,28 @@ def patched(where, **values):
             setattr(where, name, value)
 
 
+def denied(path):
+    return PermissionError(13, "Permission denied", str(path))
+
+
+@contextmanager
+def immovable(*folders):
+    """Nothing leaves these folders: on Linux they cannot be written, on Windows a program has their files open."""
+    real = os.replace
+
+    def replace(path, to):
+        if Path(path).parent in folders and Path(to).parent != Path(path).parent:
+            raise denied(path)
+        return real(path, to)
+    with patched(os, replace=replace), patched(incidents, REPLACE_WAIT=0.05):
+        yield
+
+
+def nested(n, one="["):
+    """JSON text of a value n levels deep."""
+    return '{"a":' * n + "1" + "}" * n if one == "{" else "[" * n + "]" * n
+
+
 # ---- Config ----------------------------------------------------------------
 
 
@@ -254,6 +276,52 @@ def test_two_sources_never_differ_only_in_case():
                              ({"sources": one}, {"sources": two})):
         why = why_refused(settings, central, project)
         assert why and why.startswith("incidents.sources") and "case" in why, why
+
+
+def test_a_rule_finds_its_source_whatever_the_case_of_either_name():
+    """A rule that misses its source fails open: a lower severity, and no rollback request."""
+    for ruled, dropped in (("PagerDuty", "PagerDuty"), ("pagerduty", "PagerDuty"), ("PAGERDUTY", "pagerduty")):
+        for sources in ({}, {"PagerDuty": {"environment": "staging"}}, {"pagerduty": {"environment": "staging"}}):
+            home = make_home(central={"severity_rules": [{"if": {"source": ruled}, "severity": "critical"}],
+                                      "rollback": {"when": [{"source": ruled}], "execute": False}}, project={"sources": sources})
+            drop(home, "Api down 1", source=dropped)
+            said = " ".join(ingest(home, summarise=one_each))
+            row, case = rows(home)["inc-0001"], (ruled, dropped, sources)
+            assert row["severity"] == "critical" and row["rollback_request"] and "rollback" in said, (case, row)
+            assert (home / "incidents/alpha/envelopes/inc-0001/rollback-request.json").exists(), case
+            assert row["environment"] == ("staging" if sources else "other"), case
+
+
+def test_a_source_given_its_environment_later_keeps_its_rule():
+    """The row is written by one ingest and its severity by the next: the config may change between the two."""
+    home = make_home(central={"severity_rules": [{"if": {"source": "PagerDuty"}, "severity": "critical"}]},
+                     project={"sources": {}})
+    drop(home, "Api down 1", source="PagerDuty")
+    ingest(home)
+    central(home, sources={"PagerDuty": {"environment": "staging"}})
+    ingest(home, summarise=one_each)
+    assert rows(home)["inc-0001"]["severity"] == "critical", rows(home)
+
+
+def test_a_rule_for_a_source_no_alert_can_have_is_refused():
+    for bad in ("a/b", "my source", "NUL", "x" * 101):
+        for key, value in (("severity_rules", [{"if": {"source": bad}, "severity": "critical"}]),
+                           ("rollback", {"when": [{"source": bad}]})):
+            why = why_refused(settings, {key: value})
+            assert why and f"incidents.{key}" in why and "folder name" in why, (key, bad, why)
+
+
+def test_a_config_the_engine_cannot_use_is_refused_by_every_function():
+    deep = '{"incidents": ' + nested(100000) + "}"
+    for where, text in (("projects/alpha/config.json", deep), ("config.json", deep),
+                        ("projects/alpha/config.json", '{"base_branch": 5}'), ("projects/alpha/config.json", '{"base_branch": ""}'),
+                        ("projects/alpha/config.json", '{"base_branch": ' + nested(5000) + "}")):
+        home, gh = filed()
+        (home / where).write_text(text, encoding="utf-8")
+        for look in (lambda: drop(home, "x"), lambda: ingest(home, gh=gh), lambda: dismiss(home, gh),
+                     lambda: incidents.listing(home, "alpha", now=NOW)):
+            why = why_refused(look)
+            assert why and ("config.json" in why or "base_branch" in why), (where, text[:30], why)
 
 
 def test_a_labels_block_that_names_no_label_is_refused():
@@ -396,6 +464,49 @@ def test_an_alert_is_never_written_through_a_link():
     assert not list(outside.iterdir()) and events(home)[-1]["event"] == "refused"
 
 
+def test_an_alert_that_cannot_be_put_in_the_inbox_is_refused_and_kept():
+    home = make_home()
+    box = home / "incidents" / "alpha" / "inbox"
+    box.mkdir(parents=True)
+    (box / "staging-monitor").write_text("a file where the source's folder should be")
+    why = why_refused(drop, home, "Api down")
+    assert why and why.startswith("alert refused: ") and "staging-monitor" in why, why
+    kept, = files(home, "refused")
+    row, = events(home)
+    assert kept.read_bytes() == b"Api down" and (row["event"], row["file"]) == ("refused", kept.name) and row["why"] in why
+    ingest(home)  # refuses the file, and the folder's place is free again
+    drop(home, "Api down")
+
+    def full(path, to):
+        raise OSError(28, "No space left on device", str(path)) if "inbox" in Path(path).parts else None
+    before = files(home, "inbox")
+    with patched(os, replace=full):
+        assert "No space left" in (why_refused(drop, home, "Api down") or "")
+    assert files(home, "inbox") == before, "no half alert stays to fill the inbox"
+
+
+def test_a_refused_alert_that_cannot_be_kept_says_so():
+    home = make_home()
+    (home / "incidents" / "alpha").mkdir(parents=True)
+    (home / "incidents" / "alpha" / "refused").write_text("a file where the folder should be")
+    why = why_refused(drop, home, b"\xff")
+    assert why and "UTF-8" in why and "no copy is kept" in why, why
+    assert events(home)[-1]["file"] is None and "no copy is kept" in events(home)[-1]["why"]
+
+
+def test_a_file_that_cannot_be_opened_is_a_refusal_everywhere():
+    home, gh = filed()
+    for name, looks in (("jobs/events.lock", [lambda: drop(home, b"\xff")]),
+                        ("incidents.lock", [lambda: ingest(home, gh=gh), lambda: dismiss(home, gh),
+                                            lambda: incidents.listing(home, "alpha", now=NOW)])):
+        path = home / "work" / "alpha" / name
+        path.unlink()
+        path.mkdir()
+        for look in looks:
+            assert path.name in (why_refused(look) or ""), name
+        path.rmdir()
+
+
 def test_a_write_cut_short_leaves_what_was_there():
     """A file is written beside its place and renamed into it, so that no reader ever finds half of one."""
     home = make_home()
@@ -511,6 +622,131 @@ def test_ingest_refuses_a_bad_file_and_goes_on():
     kept = list((home / "incidents" / "alpha" / "refused").iterdir())
     assert {f.name for f in kept} == {e["file"] for e in refused} and all(incidents.NAME.fullmatch(f.name) for f in kept)
     assert secret.exists() and (home / "projects" / "alpha" / "config.json").exists(), "a link is moved, not followed"
+
+
+def test_a_file_that_cannot_leave_the_inbox_counts_once_and_stops_nothing():
+    home, gh = make_home(central={"max_open": 1}), Gh()
+    box = home / "incidents" / "alpha" / "inbox" / "staging-monitor"
+    for word in ("one", "two"):
+        drop(home, f"{word} failed")
+    ingest(home, summarise=one_each, gh=gh)
+    assert statuses(home) == ["filed", "held"]
+    gh.issues[41]["state"] = "CLOSED"
+    name = drop(home, "three failed")
+    with immovable(box):
+        said = "\n".join(ingest(home, summarise=one_each, gh=gh))
+        assert statuses(home) == ["closed", "filed", "held"] and "inbox" in said and "Permission denied" in said, said
+        again = drop(home, "three failed")
+        for _ in range(3):
+            said = "\n".join(ingest(home, summarise=one_each, gh=gh))
+            assert name in said and again in said, said
+        assert rows(home)["inc-0003"]["occurrences"] == 2 and [f.name for f in files(home, "inbox")] == [name, again]
+    ingest(home, summarise=one_each, gh=gh)
+    assert rows(home)["inc-0003"]["occurrences"] == 2 and not files(home, "inbox") and len(files(home, "processed")) == 4
+    assert [e["event"] for e in events(home) if e["incident"] == "inc-0003"] == ["received", "held", "repeated"]
+    drop(home, "three failed")
+    ingest(home, summarise=one_each, gh=gh)
+    assert rows(home)["inc-0003"]["occurrences"] == 3, "the next one counts"
+
+
+def test_a_stuck_file_with_new_words_is_a_new_alert():
+    home = make_home(central={"max_open": 0})
+    drop(home, "one failed")
+    path, = files(home, "inbox")
+    with immovable(path.parent):
+        ingest(home, summarise=one_each)
+        path.write_text("two failed")
+        for _ in range(2):
+            ingest(home, summarise=one_each)
+    assert [r["occurrences"] for r in rows(home).values()] == [1, 1]
+
+
+def test_files_that_cannot_leave_do_not_keep_the_others_waiting():
+    home = make_home(central={"max_open": 0})
+    for n in range(3):
+        drop(home, "one failed")
+    drop(home, "two failed", source="prod-monitor")
+    with immovable(home / "incidents" / "alpha" / "inbox" / "staging-monitor"), patched(incidents, PER_INGEST=3):
+        ingest(home, summarise=one_each)
+        ingest(home, summarise=one_each)
+    assert [r["occurrences"] for r in rows(home).values()] == [3, 1]
+
+
+def test_a_bad_file_that_cannot_be_moved_stops_nothing():
+    home, gh = make_home(), Gh()
+    box = home / "incidents" / "alpha" / "inbox"
+    name = drop(home, "one failed", source="prod-monitor")
+    (box / "staging-monitor").mkdir()
+    (box / "staging-monitor" / "binary").write_bytes(b"\xff")
+    with immovable(box / "staging-monitor"):
+        for _ in range(2):
+            said = "\n".join(ingest(home, summarise=one_each, gh=gh))
+            assert "Permission denied" in said, said
+    assert statuses(home) == ["filed"] and [e["event"] for e in events(home)] == ["received", "held", "filed"], name
+    ingest(home, gh=gh)
+    assert events(home)[-1]["event"] == "refused" and not files(home, "inbox")
+
+
+def test_what_cannot_be_read_now_waits_and_stops_nothing():
+    """Windows: a program may have a file to itself. Any system: a source's folder this user may not list."""
+    home, gh = make_home(), Gh()
+    drop(home, "one failed")
+    ingest(home, summarise=one_each, gh=gh)
+    gh.issues[41]["state"] = "CLOSED"
+    drop(home, "two failed", source="shut")
+    drop(home, "three failed")
+    real_read, real_list = proc.read_output, Path.iterdir
+
+    def read_output(output, name, *limit):
+        if name.startswith("shut/"):
+            raise denied(name)
+        return real_read(output, name, *limit)
+
+    def iterdir(path):
+        if path.name == "shut":
+            raise denied(path)
+        return real_list(path)
+    for where, how in ((proc, {"read_output": read_output}), (Path, {"iterdir": iterdir})):
+        with patched(where, **how):
+            said = "\n".join(ingest(home, summarise=one_each, gh=gh))
+            assert "cannot be read" in said and "Permission denied" in said, said
+        assert statuses(home) == ["closed", "filed"] and len(files(home, "inbox")) == 1, said
+    with patched(Path, iterdir=iterdir):
+        assert "shut cannot be read" in "\n".join(incidents.listing(home, "alpha", now=NOW))
+
+
+def test_an_alert_counted_before_a_crash_is_not_counted_again():
+    home = make_home(central={"max_open": 0})
+
+    def killed(*_):
+        raise KeyboardInterrupt
+    for want in (1, 2):
+        drop(home, "one failed")
+        try:
+            with patched(incidents, _move=killed):
+                ingest(home, summarise=one_each)
+        except KeyboardInterrupt:
+            pass
+        ingest(home, summarise=one_each)
+        assert rows(home)["inc-0001"]["occurrences"] == want and not files(home, "inbox")
+
+
+def test_no_name_from_outside_is_said_or_logged():
+    home, gh = make_home(central={"max_summaries_per_day": 0, "max_alert_bytes": 20}), Gh()
+    box = home / "incidents" / "alpha" / "inbox"
+    esc = "" if proc.WINDOWS else "\x1b[2J"
+    name = f"{esc}inc-0001 filed as #1.txt"
+    (box / name).mkdir(parents=True)
+    (box / "staging-monitor").mkdir()
+    for folder in (box / name, box / "staging-monitor"):
+        (folder / name).write_text("one failed")
+        (folder / f"{name}.big").write_text("x" * 21)
+    for stuck in ((box / name, box / "staging-monitor"), ()):
+        with immovable(*stuck):
+            said = "\n".join([*ingest(home, gh=gh), *incidents.listing(home, "alpha", now=NOW)])
+        assert "waits" in said and "filed as" not in said and "\x1b" not in said, said
+    assert len(files(home, "inbox")) == 2 and len(files(home, "refused")) == 2
+    assert "filed as" not in json.dumps(events(home)) and {e["source"] for e in events(home)} == {"default", "staging-monitor"}
 
 
 def test_a_linked_folder_is_refused_and_what_is_behind_it_stays():
@@ -636,6 +872,15 @@ def test_a_state_value_of_the_wrong_kind_changes_nothing():
         refused({**good, "incidents": {**good["incidents"], name: row}}, (name, values))
     refused({**good, "incidents": {**good["incidents"], "inc-" + "9" * 5000: good["incidents"]["inc-0003"]}}, "a long id")
     refused("[" * 200000, "deep")
+    # A value nobody checks may be too deep to write back, and by how much differs from one Python to the next
+    row = good["incidents"]["inc-0001"]
+    for one, n in (("[", 1), ("[", 700), ("{", 1000), ("[", 3000), ("{", 9000), ("{", 12000), ("[", 16000), ("[", 40000)):
+        for case, state in (("top", {**good, "x": "HERE"}), ("today", {**good, "summaries_today": {
+                **good["summaries_today"], "x": "HERE"}}), ("row", {**good, "incidents": {"inc-0001": {**row, "x": "HERE"}}}),
+                            ("problems", {**good, "incidents": {"inc-0001": {**row, "problems": "HERE"}}})):
+            refused(json.dumps(state).replace('"HERE"', nested(n, one)), (case, one, n))
+    for counted in ([], None, {"staging-monitor/x.txt": 1}, {"staging-monitor/x.txt": "soon"}):
+        refused({**good, "counted": counted}, counted)
     path.write_text(json.dumps(good), encoding="utf-8")
     ingest(home, summarise=one_each, gh=gh)
     assert rows(home)["inc-0001"]["occurrences"] == 3, "the file as it was is still read"
@@ -688,6 +933,36 @@ def test_an_odd_folder_among_the_envelopes_is_passed_over():
     drop(home, "KeyError: x")
     ingest(home)
     assert list(rows(home)) == ["inc-0001"]
+
+
+def test_a_state_the_engine_could_not_read_back_is_never_saved():
+    home = make_home()
+    drop(home, "KeyError in pay")
+    ingest(home)
+    path = home / "work" / "alpha" / "incidents.json"
+    before = path.read_bytes()
+    for bad in ({"issue": 0}, {"status": "filed"}, {"occurrences": 10**9 + 1}, {"extra": 1}):
+        assert "incidents.json" in (why_refused(edit, home, "inc-0001", **bad) or ""), bad
+        assert path.read_bytes() == before, bad
+
+
+def test_when_no_id_is_left_the_alert_waits_and_the_rest_goes_on():
+    home, gh = make_home(central={"max_open": 1}), Gh()
+    for word in ("one", "two"):
+        drop(home, f"{word} failed")
+    ingest(home, summarise=one_each, gh=gh)
+    gh.issues[41]["state"] = "CLOSED"
+    last = home / "incidents" / "alpha" / "envelopes" / "inc-999999999"
+    last.mkdir()
+    drop(home, "three failed")
+    drop(home, "two failed")
+    for _ in range(2):
+        said = "\n".join(ingest(home, summarise=one_each, gh=gh))
+        assert statuses(home) == ["closed", "filed"] and "inc-999999999" in said and len(files(home, "inbox")) == 1, said
+    assert rows(home)["inc-0002"]["occurrences"] == 2, "a repeat needs no id"
+    last.rmdir()
+    ingest(home, summarise=one_each, gh=gh)
+    assert list(rows(home)) == ["inc-0001", "inc-0002", "inc-0003"]
 
 
 def test_an_error_inside_a_state_block_saves_nothing():
@@ -1175,6 +1450,34 @@ def test_a_gh_that_gives_no_issue_number_leaves_it_filing():
     assert rows(home)["inc-0001"]["status"] == "filing"
     ingest(home, gh=gh)
     assert rows(home)["inc-0001"]["issue"] == 41 and len(gh.issues) == 1
+
+
+def test_a_number_no_issue_has_is_never_kept():
+    class Odd(Gh):
+        """What `issue create` and `issue list` say has these numbers, not the issue's own."""
+        create = found = 41
+
+        def __call__(self, *args):
+            said = super().__call__(*args)
+            if args[:2] == ("issue", "create"):
+                return f"https://github.com/your-org/project-alpha/issues/{self.create}\n"
+            if args[:2] == ("issue", "list"):
+                return json.dumps([{**issue, "number": self.found} for issue in json.loads(said)])
+            return said
+    for number in (0, 99999999999, "9" * 5000):
+        home, gh = make_home(), Odd()
+        gh.create = number
+        drop(home, "KeyError: x")
+        ingest(home, summarise=lambda name, raw: summary(), gh=gh)
+        assert statuses(home) == ["filing"] and incidents.listing(home, "alpha", now=NOW), number
+        for gh.found in (0, None, "41", 10**10):
+            ingest(home, gh=gh)
+            assert statuses(home) == ["filing"] and len(gh.issues) == 1, "found, so not made again"
+            why = why_refused(dismiss, home, gh, approval_in(dismiss(home, gh)))
+            assert why and "not dismissed" in why, (gh.found, why)
+        gh.found = 41
+        ingest(home, gh=gh)
+        assert rows(home)["inc-0001"]["issue"] == 41 and len(gh.issues) == 1, number
 
 
 def test_a_denylisted_term_is_never_sent():
