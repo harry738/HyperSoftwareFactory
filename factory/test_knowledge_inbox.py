@@ -10,7 +10,8 @@ from pathlib import Path
 
 from test_knowledge import home, ids, knowledge, node
 from test_knowledge_check import main
-from test_knowledge_revisions import ALPHA, FILES, blobs, disk_full, edit, folder, load, record, refused, rows, sha
+from test_knowledge_revisions import (ALPHA, BETA, FILES, add_beta, blobs, disk_full, edit, folder, load, record, refused, rows,
+                                      sha)
 from test_knowledge_rollback import Killed, files
 
 TEXT = "Retry only a lock error\n\nA retry on any error hid a real one.\n\n- so name the error\n"
@@ -378,6 +379,21 @@ def test_accept_does_not_take_a_hand_edit_as_its_own():
             == [("hand-edit", [], ["INV-0007"]), ("operator", ["INC-0009"], [])]
 
 
+def test_an_edit_between_a_killed_accept_and_its_end_is_not_the_accepts():
+    # Put back by hand as an earlier revision had it: a row for that state is there already, and it is an edit all the same.
+    with home(FILES) as at:
+        record(at)
+        edit(at, "INV-0007.md", node("INV-0007", "Changed."))
+        record(at)
+        name = propose(at)
+        with killed("_append", "operator"):
+            accept(at, name)
+        edit(at, "INV-0007.md", FILES["INV-0007.md"])
+        accept(at, name)
+        assert [(r["by"], r["added"], r["changed"]) for r in rows(at)[2:]] \
+            == [("hand-edit", [], ["INV-0007"]), ("operator", ["INC-0009"], [])]
+
+
 def test_an_accept_that_cannot_be_recorded_leaves_no_node():
     with home(FILES) as at:
         record(at)
@@ -514,9 +530,24 @@ def test_jobs_that_differ_only_in_case_share_their_numbers():
     with home() as at:
         names = [propose(at, job=job) for job in ("operator", "OPERATOR", "Operator")]
         assert names == ["PROP-operator-001", "PROP-OPERATOR-002", "PROP-Operator-003"] and sorted(inbox(at)) == sorted(f"{n}.md" for n in names)
-        for name in names:
-            knowledge.reject(at, ALPHA, name)
-        assert propose(at, job="OPERATOR") == "PROP-OPERATOR-004"  # and in the log
+        log = at / "work" / ALPHA / "jobs" / "events.jsonl"
+        kept = log.read_bytes()
+        log.unlink()
+        assert propose(at, job="operator") == "PROP-operator-004"  # by the inbox alone
+        log.write_bytes(kept)
+        for name in inbox(at):
+            knowledge.reject(at, ALPHA, name[:-3])
+        assert propose(at, job="OPERATOR") == "PROP-OPERATOR-005"  # and by the log
+
+
+def test_another_projects_proposals_are_not_its_own():
+    with home(FILES) as at:
+        add_beta(at)
+        theirs = knowledge.propose(at, BETA, TEXT, "a.md", b"")
+        knowledge.accept(at, BETA, theirs, "INC-0009", "all")
+        assert knowledge.propose(at, ALPHA, TEXT, "a.md", b"") == theirs == "PROP-operator-001"
+        knowledge.reject(at, ALPHA, theirs)
+        assert inbox(at) == {}
 
 
 def test_a_proposal_with_no_row_is_taken_back():

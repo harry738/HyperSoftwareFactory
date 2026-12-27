@@ -450,6 +450,23 @@ def test_a_row_for_an_older_store_keeps_the_version_a_stage_read():
         assert [(r["by"], r.get("older"), r["added"], r["changed"]) for r in rows(at)] == [
             ("hand-edit", True, [], []), ("hand-edit", None, ["INV-0007"], []), ("operator", None, [], ["INV-0007"])]
         assert load(at, base).nodes[0].body == "Read by a stage."
+    with project({"x": "1"}, {"INV-0007.md": node("INV-0007")}) as (at, base):  # and one without the node is no news of it
+        stage = load(at, base)
+        edit(at, "INC-0004.md", node("INC-0004"))
+        assert (knowledge.record(at, ALPHA, load(at, base)), knowledge.record(at, ALPHA, stage)) == (1, 2) and rows(at)[1]["older"]
+        assert knowledge.show(at, ALPHA, "INC-0004").split("history:\n")[1].split("\n\n")[0] \
+            == f"  revision 1, {rows(at)[0]['time']}, hand-edit: added"
+
+
+def test_an_older_store_names_the_row_of_its_own_base():
+    with project({"docs/adr/1.md": node("ADR-0001")}, {"INV-0007.md": node("INV-0007")}) as (at, pinned):
+        stage = load(at, pinned)
+        assert knowledge.record(at, ALPHA, stage) == 1
+        tip = commit(at, {"x": "1"})
+        assert knowledge.record(at, ALPHA, load(at, tip)) == 2
+        edit(at, "INC-0004.md", node("INC-0004"))
+        assert knowledge.record(at, ALPHA, load(at, tip)) == 3
+        assert knowledge.pack(at, ALPHA, stage, "builder", [])[1]["revision"] == 1 and len(rows(at)) == 3
 
 
 if __name__ == "__main__":
