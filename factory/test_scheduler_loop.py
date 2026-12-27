@@ -15,7 +15,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from test_scheduler import MIDNIGHT, ROOM, T, at, cli, events, held, home, put, refused, scheduler
+from test_scheduler import MIDNIGHT, ROOM, T, at, events, held, home, put, refused, scheduler
 
 import claim
 import proc
@@ -27,6 +27,8 @@ home, project, mode = Path(os.environ["FACTORY_HOME"]), os.environ["FACTORY_PROJ
 plan = json.loads((home / "plan.json").read_text())[project]
 with (home / f"calls-{project}").open("a") as f:
     f.write(" ".join(["run", *sys.argv[1:]]) + "\\n")
+with (home / f"policy-{project}").open("a") as f:
+    print(os.environ.get("FACTORY_POLICY"), file=f)
 if mode == "--room":
     print(json.dumps(plan["room"]))
 elif mode == "--preamble":
@@ -67,6 +69,8 @@ home, project, (command, *args) = Path(os.environ["FACTORY_HOME"]), os.environ["
 plan, jobs = json.loads((home / "plan.json").read_text())[project], home / "work" / project / "jobs"
 with (home / f"calls-{project}").open("a") as f:
     f.write(" ".join(["job", *sys.argv[1:]]) + "\\n")
+with (home / f"policy-{project}").open("a") as f:
+    print(os.environ.get("FACTORY_POLICY"), file=f)
 if command in plan.get("fails", []):
     sys.exit(f"job: {command} failed")
 if command == "queue":
@@ -129,6 +133,7 @@ def factory(settings=None, **plans):
     put(engine, "run", RUN)
     put(engine, "job", JOB)
     put(engine, "proc.py", PROC)
+    put(engine, "launcher", '"""A stand-in that enforces containers_per_job and answers `count`."""')
     real, scheduler.BIN = scheduler.BIN, engine
     loop = scheduler.Loop(top, folder)
     try:
@@ -631,10 +636,27 @@ def test_state_that_turns_unreadable_stops_dispatch():
             assert running(loop) == [("other", "002-page")] and len(rows(loop, "exit")) == 1, name
 
 
+def test_each_project_has_its_own_policy_id():
+    with factory(demo={"issues": [1]}, other={"issues": [2], "config": {"concurrency": 1}}) as loop:
+        loop.tick()
+        ids = {r["project"]: r["policy"] for r in rows(loop, "dispatch")}
+        assert ids["demo"] != ids["other"]
+        for project, policy in ids.items():
+            wait_for((loop.home / f"env-{project}").exists)
+            assert set((loop.home / f"policy-{project}").read_text().splitlines()) == {policy}, project
+
+
+def test_the_fault_of_one_project_is_its_own():
+    with factory(demo={"issues": [1], "config": {"pr": 5}}, other={"issues": [2]}) as loop:
+        loop.tick()
+        assert running(loop) == [("other", "002-page")]
+        why, = [r["why"] for r in rows(loop, "refuse")]
+        assert why.startswith("AttributeError"), why  # one nobody foresaw: named, and nothing of its project starts
+
+
 def test_the_loop_needs_the_modes_it_calls():
     docker, local = {"runner": "docker"}, {}
     with factory(demo={}) as loop:
-        put(scheduler.BIN, "launcher", '"""A launcher that enforces containers_per_job and answers `count`."""')
         assert scheduler.missing(docker) == scheduler.missing(local) == []
         put(scheduler.BIN, "launcher", '"""A launcher."""\ncontainers_per_job = 4')
         assert scheduler.missing(docker) == ["launcher: containers_per_job", "launcher: `count`"]
@@ -643,6 +665,9 @@ def test_the_loop_needs_the_modes_it_calls():
         put(scheduler.BIN, "job", '"""job queue [<issue>]"""')
         assert scheduler.missing(local) == ["run: --worker", "run: --preamble", "run: --room", "job: queue --read",
                                             "job: FACTORY_WORKER_OWNER"]
+        loop.tick()  # the engine was changed while it ran
+        assert "run: --worker" in rows(loop, "pause")[-1]["why"]
+        (loop.folder / "status.json").unlink()
         assert "run: --worker" in refused(scheduler.serve, loop.home)
         assert not (loop.folder / "status.json").exists() and calls(loop, "demo") == []
 
@@ -991,23 +1016,39 @@ def test_nothing_starts_once_a_stop_is_asked_for():
         assert running(loop) == [] and calls(loop, "demo") == calls(loop, "other") == []
 
 
+def test_a_stop_reaches_the_workers_whatever_cannot_be_read():
+    for name in ("pauses.json", "backoff.json", "events.jsonl"):
+        with factory(demo={"issues": [1]}, other={"issues": [2]}) as loop:
+            loop.tick()
+            finish(loop, "other", 1, "failed")
+            (loop.folder / name).unlink(missing_ok=True)
+            (loop.folder / name).mkdir()
+            (loop.folder / "stop").touch()
+            try:
+                loop.tick()
+                raise AssertionError(f"{name} was not refused")
+            except (scheduler.Refused, OSError):
+                pass
+            owner, = [o for o, w in loop.workers().items() if w["project"] == "demo"]
+            assert owner in drained(loop), name
+
+
 def test_the_stop_file_drains_every_worker_and_the_scheduler_ends():
-    real = scheduler.TICK, dict(scheduler.NEEDS)
+    real = scheduler.TICK
     with factory(demo={"issues": [1]}, other={"issues": [2]}) as loop:
         def stop():
             wait_for(lambda: len(loop.workers()) == 2 and all(w["pid"] for w in loop.workers().values()))
-            put(loop.home, "config.json", "{")  # not even bad settings are in its way
+            put(loop.home, "config.json", "{")  # neither bad settings nor a bad state file are in its way
+            put(loop.folder, "pauses.json", "{")
             (loop.folder / "stop").touch()
-        scheduler.TICK, scheduler.NEEDS["launcher"] = 0.2, ()
-        put(scheduler.BIN, "launcher", '""""""')
+        scheduler.TICK = 0.2
         asked = threading.Thread(target=stop)
         asked.start()
         try:
             scheduler.serve(loop.home)
         finally:
             asked.join()
-            scheduler.TICK = real[0]
-            scheduler.NEEDS.update(real[1])
+            scheduler.TICK = real
         assert running(loop) == [] and drained(loop) == [] and (loop.folder / "stop").exists()
         assert sorted((r["project"], r["code"]) for r in rows(loop, "exit")) == [("demo", 6), ("other", 6)]
         assert {r["why"] for r in rows(loop, "drain")} == {"work/.scheduler/stop exists"}

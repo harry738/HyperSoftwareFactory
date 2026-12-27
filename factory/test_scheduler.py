@@ -347,7 +347,8 @@ def test_status_prints_and_writes_nothing():
     put(folder, "workers.json", {OWNER: WORKER})
     put(folder, "pauses.json", {"all": {"why": "isolation\x1b[2J failed", "until": None, "kind": "isolation"},
                                 "demo": {**PAUSE, "until": 31_000_000_000}, "other": PAUSE})  # other's is over
-    put(folder, "backoff.json", {"demo/001-add-a-page": {**BACKOFF, "stage": "building\x1b[2J\x9b"}})
+    put(folder, "backoff.json", {"demo/001-add-a-page": {**BACKOFF, "crashes": 3, "crashed": OWNER,
+                                                         "stage": "building\x1b[2J\x9b"}})
     scheduler.log(folder, "dispatch", project="demo", job="001-add-a-page", owner=OWNER)
     with (folder / "events.jsonl").open("ab") as f:  # a row something else wrote
         f.write(b'{"type": "x", "why": "\x1b[2J\x07\x08\x7f\xc2\x9b"}\n')
@@ -356,7 +357,7 @@ def test_status_prints_and_writes_nothing():
     assert res.returncode == 0, res.stderr
     for text in ("workers: 1", OWNER, "demo/001-add-a-page", "8 cpus", "16384 MB", "2023-11-14T22:13:20Z",
                  "all: isolation, until the operator resumes", "demo: ci, until 2952-",
-                 "2 failures in building\\u001b[2J\\u009b,", '"type": "dispatch"'):
+                 "2 failures in building\\u001b[2J\\u009b, 3 crashes,", '"type": "dispatch"'):
         assert text in res.stdout, (text, res.stdout)
     assert "other:" not in res.stdout, res.stdout
     assert '"why": "\\x1b[2J\\x07\\x08\\x7f\\xc2\\x9b"' in res.stdout, res.stdout
@@ -480,7 +481,8 @@ def test_an_invalid_scheduler_block_refuses_and_names_the_key():
         assert "central scheduler" in refused(scheduler.scheduler_settings, {"scheduler": block}), block
     for key, values in {
             "enabled": (1, "true", None), "max_jobs": (0, 11, -1, "2", 1.0, True, None, nan),
-            "max_jobs_per_project": (0, 2, 3, "1", True, None), "lease_seconds": (0, 59, 3601, "300", -5, 1e9, 300.0, nan),
+            "max_jobs_per_project": (0, 2, 3, "1", True, None),
+            "lease_seconds": (0, 59, 3601, "300", -5, 1e9, 300.0, nan),
             "host_cpus": (0, -1, "8", None, nan, float("inf"), True, 10 ** 400),
             "host_memory_mb": (0, -1, "8", None, nan, True), "containers_per_job": (0, 17, "4", 4.0, None),
             "max_reclaims": (-1, 6, "2", None, True), "max_failed_dispatches": (0, 21, "5", None),
@@ -498,7 +500,8 @@ def test_more_than_one_job_needs_docker_and_the_host_numbers():
         assert "central scheduler.max_jobs" in why and "docker" in why, why
     for gone in ("host_cpus", "host_memory_mb"):
         block = {k: v for k, v in two.items() if k != gone}
-        assert f"central scheduler.{gone}" in refused(scheduler.scheduler_settings, {"runner": "docker", "scheduler": block})
+        said = refused(scheduler.scheduler_settings, {"runner": "docker", "scheduler": block})
+        assert f"central scheduler.{gone}" in said, said
     assert "runner" in refused(scheduler.scheduler_settings, {"runner": "podman"})  # every script would exit on it
 
 
@@ -507,11 +510,39 @@ def test_a_project_cannot_set_the_scheduler_block():
     path = top / "projects" / "demo" / "config.json"
     path.write_text("{}")
     assert scheduler.project_config(top, "demo") == {}
-    for text, said in (('{"scheduler": {"max_jobs": 1}}', "a project's config.json cannot set it"), ("{", "not valid JSON"),
+    for text, said in (('{"scheduler": {"max_jobs": 1}}', "a project's config.json cannot set it"),
+                       ("{", "not valid JSON"),
                        ('{"scheduler": null}', "cannot set it"), ("[]", "must be a JSON object"),
                        ('{"schedule": {"windows": [{}]}}', "schedule.windows"), ("[" * 200_000, "demo")):
         path.write_text(text)
         assert said in refused(scheduler.project_config, top, "demo"), text[:40]
+
+
+def test_no_job_container_sees_the_scheduler_or_the_claims():
+    top, _ = home()
+    loader = importlib.machinery.SourceFileLoader("launcher", str(BIN / "launcher"))
+    launcher = importlib.util.module_from_spec(importlib.util.spec_from_loader("launcher", loader))
+    real = os.environ.get("FACTORY_HOME")
+    os.environ["FACTORY_HOME"] = str(top)
+    try:
+        loader.exec_module(launcher)
+        for role in launcher.ROLES:
+            command = launcher.proc.git_command(role, "001-x", "main", "") if role in launcher.GIT else ["true"]
+            req = {"project": "demo", "job": "001-x", "role": role, "command": command, "env": {}}
+            args, _, companions = launcher.plan(req)
+            found = [a.partition("volume-subpath=")[2].partition(",")[0].split("/")
+                     for a in sum(companions, args) if a.startswith("type=")]
+            assert found and all(f[0] == "demo" and f[1] not in ("jobs", ".scheduler") for f in found), (role, found)
+            for name in ({"project": ".scheduler"}, {"job": "../jobs/claims"}):
+                try:
+                    launcher.plan({**req, **name})
+                    raise AssertionError(f"{role}: {name} was not refused")
+                except launcher.Refused:
+                    pass
+    finally:
+        os.environ.pop("FACTORY_HOME")
+        if real is not None:
+            os.environ["FACTORY_HOME"] = real
 
 
 def test_nothing_starts_until_the_operator_turns_it_on():

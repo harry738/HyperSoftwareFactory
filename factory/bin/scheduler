@@ -514,7 +514,6 @@ CRASH, KEEPS_CLAIM = 7, (5, 7)  # lost: the claim is another's; crash: it holds 
 ACTIONS = ("new", "resume", "hold", "wait", "skip")  # the first column of `job queue`
 NEEDS = {"run": ("--worker", "--preamble", "--room"), "job": ("queue --read", "FACTORY_WORKER_OWNER"),
          "launcher": ("containers_per_job", "`count`")}
-TROUBLE = (Refused, OSError, ValueError, RecursionError)  # what one project's files or commands can raise
 MAX_OPEN = """
 import json, sys
 from pathlib import Path
@@ -525,6 +524,11 @@ sys.exit(1 if capacity.held(config, Path(sys.argv[3]), Path(sys.argv[4]), sys.ar
 """
 
 
+def _said(e):
+    """An error in words. One nobody foresaw is named: its text alone says little."""
+    return str(e) if isinstance(e, (Refused, OSError, ValueError)) else f"{type(e).__name__}: {e}"
+
+
 def missing(central):
     """What the loop needs of the engine's other scripts and their usage does not name, so it is not built yet."""
     names = [n for n in NEEDS if n != "launcher" or central.get("runner") == "docker"]
@@ -532,24 +536,37 @@ def missing(central):
     return [f"{n}: {word}" for n in names for word in NEEDS[n] if word not in usage[n]]
 
 
+def ready(central):
+    """The central scheduler settings. Raises when they are not valid, or when nothing may be started: the operator has
+    not turned it on, or the engine lacks what it calls."""
+    settings = scheduler_settings(central)
+    if not settings["enabled"]:
+        raise Refused("scheduler.enabled is not true in the central config.json, so nothing is started")
+    if gone := missing(central):
+        raise Refused(f"this engine cannot run it yet (RM-014): no {', no '.join(gone)}")
+    return settings
+
+
 def _last_line(*texts):
     """The last line that says something, of the first text that has one."""
     return next((t.strip().splitlines()[-1][:300] for t in texts if t.strip()), "it said nothing")
 
 
+def _carries(pid, owner):
+    """Whether a live process has a worker's owner name in its environment: that worker, or something it started."""
+    with suppress(OSError):  # it has ended, or it is another user's
+        return f"FACTORY_WORKER_OWNER={owner}".encode() in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+    return False
+
+
 def _processes(owner):
-    """The pids of the live processes that carry a worker's owner name: the worker and all it started, in whatever
-    session. None when that cannot be told: there is no /proc, or this owner is not one the scheduler gave.
+    """The pids of a worker and all it started, in whatever session. None when that cannot be told: there is no /proc,
+    or this owner is not one the scheduler gave.
     ponytail: it does not see a process that cleared its environment or that is hidden from this user. Without docker
     only one job runs at a time; containers are counted by the launcher."""
     if not (owner.startswith("sched-") and os.path.exists("/proc/self/environ")):
         return None
-    pids = []
-    for pid in filter(str.isdigit, os.listdir("/proc")):
-        with suppress(OSError):  # it has ended, or it is another user's
-            if f"FACTORY_WORKER_OWNER={owner}".encode() in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0"):
-                pids.append(pid)
-    return pids
+    return [pid for pid in os.listdir("/proc") if pid.isdigit() and _carries(pid, owner)]
 
 
 class Loop:
@@ -581,18 +598,17 @@ class Loop:
     def tick(self):
         """One round: reap what has ended, tell what must stop, then start what may start. Raises when a state file
         cannot be read or written, and then starts nothing more."""
-        self.reap()
-        for owner, w in self.workers().items():
-            if why := self.shut(w["project"]):
-                self.drain(owner, w, why)
+        try:
+            self.reap()
+        finally:  # a stop reaches the workers whatever cannot be read
+            self.each_worker(self.drain)
         drop_expired(self.folder)
         self.said, self.refused = self.refused, {}
         try:
             self.central = proc.central_config(self.home)
-            self.settings = scheduler_settings(self.central)
-            off = None if self.settings["enabled"] else "central scheduler.enabled: it is not true"
-        except TROUBLE as e:
-            off = str(e)
+            self.settings, off = ready(self.central), None
+        except Exception as e:
+            off = _said(e)
         if off != self.off:
             log(self.folder, "pause" if off else "resume", kind="settings", why=off or self.off)
             self.off = off
@@ -603,14 +619,26 @@ class Loop:
             for project in names[k:] + names[:k]:
                 try:
                     self.visit(project)
-                except TROUBLE as e:
-                    self.refuse(project, None, str(e))
+                except Exception as e:  # its own fault: the other projects go on
+                    self.refuse(project, None, _said(e))
                 finally:
                     self.unlock()
         self.write_status()
 
     def workers(self):
         return read(self.folder, "workers.json")
+
+    def each_worker(self, act):
+        """act(owner, entry) for every worker. One that it fails for keeps no other from it: that error is raised once
+        the others are done."""
+        trouble = None
+        for owner, w in self.workers().items():
+            try:
+                act(owner, w)
+            except Exception as e:
+                trouble = e
+        if trouble:
+            raise trouble
 
     def jobs(self, project):
         return self.home / "work" / project / "jobs"
@@ -622,19 +650,20 @@ class Loop:
                 return f"{stop} exists"
         try:
             config = project_config(self.home, project)
-        except TROUBLE as e:  # then whether a window is open cannot be told
-            return str(e)
+        except Exception as e:  # then whether a window is open cannot be told
+            return _said(e)
         if "schedule" in config and not in_window(config["schedule"].get("windows"),
                                                   datetime.fromtimestamp(now(), timezone.utc)):
             return "it is outside its schedule.windows (UTC)"
         return None
 
-    def drain(self, owner, w, why):
-        """Tell a worker to stop at its next step. A stage that runs is not cut short."""
-        path = self.folder / "drain" / owner
-        if not path.exists():
-            log(self.folder, "drain", project=w["project"], job=w["job"], owner=owner, why=why)
+    def drain(self, owner, w):
+        """Tell a worker whose project may not work now to stop at its next step. A stage that runs is not cut
+        short. The file comes before its row: a stop does not wait for the log."""
+        why, path = self.shut(w["project"]), self.folder / "drain" / owner
+        if why and not path.exists():
             path.touch()
+            log(self.folder, "drain", project=w["project"], job=w["job"], owner=owner, why=why)
 
     def refuse(self, project, job, why):
         """Say why a job, or a whole project, does not start: one row for as long as the reason stays the same. A
@@ -741,6 +770,7 @@ class Loop:
 
     def visit(self, project):
         """Start at most one job of a project."""
+        os.environ.pop("FACTORY_POLICY", None)  # the last project's
         if why := self.shut(project):
             return self.refuse(project, None, why)
         config = project_config(self.home, project)
@@ -755,6 +785,8 @@ class Loop:
         self.locks[project] = (folder / "run.lock").open("w")
         if not proc.try_lock(self.locks[project]):
             return self.refuse(project, None, "its run.lock is held: a `factory run`, or a worker that is ending")
+        # On the rows of claim.py and of all that runs for it. As every run does, it records a config that changed.
+        os.environ["FACTORY_POLICY"] = proc.record_policy(self.home, project, self.central, config)
         self.preamble(project)
         rows = self.queue(project)
         with changed(self.folder, "backoff.json") as backoff:
@@ -790,7 +822,7 @@ class Loop:
             if why:
                 self.held[project, issue] = now() + HOLD
         why = why or self.shut(project)  # what ran since the last look may have taken minutes
-        owner = None if why else self.take(project, job, config, name)
+        owner = None if why else self.take(project, job, name)
         if why:
             self.refuse(project, name, why)
         if not owner:
@@ -816,12 +848,10 @@ class Loop:
             policy=os.environ["FACTORY_POLICY"])
         return True
 
-    def take(self, project, job, config, name):
+    def take(self, project, job, name):
         """Claim a job for a new owner, which it returns, or refuse() and return None."""
         self.count += 1
         owner = f"sched-{os.getpid()}-{uuid.uuid4().hex[:8]}-{self.count}"
-        # For the rows of claim.py, and it records a config.json that changed, as every run does.
-        os.environ["FACTORY_POLICY"] = proc.record_policy(self.home, project, self.central, config)
         with claim._locked(self.jobs(project), job) as (_, row):
             pass
         if row and row["expires_at"] > time.time():
@@ -864,8 +894,7 @@ class Loop:
 
     def hand_over(self, project, job, kind, why):
         """A job past a limit goes to the operator. Until `job stop` has done that it is not started. Returns False."""
-        config = project_config(self.home, project)
-        if owner := self.take(project, job, config, job):
+        if owner := self.take(project, job, job):
             try:
                 code, out, err = self.call(project, "job stop", job, stdin=why, owner=owner)
             finally:
@@ -880,17 +909,8 @@ class Loop:
     # ---- Reaping ----
 
     def reap(self):
-        """Do what each worker that ended says. One that cannot be reaped keeps its entry for the next tick, and its
-        error is raised once the others are done."""
-        trouble = None
-        for owner, w in self.workers().items():
-            try:
-                if not self.alive(owner, w):
-                    self.settle(owner, w, *self.result(owner, w))
-            except TROUBLE as e:
-                trouble = e
-        if trouble:
-            raise trouble
+        """Do what each worker that ended says. One that cannot be reaped keeps its entry for the next tick."""
+        self.each_worker(lambda owner, w: self.alive(owner, w) or self.settle(owner, w, *self.result(owner, w)))
 
     def alive(self, owner, w):
         """Whether a worker may still run. When that cannot be told it does, until it leaves a result or its claim
@@ -917,8 +937,7 @@ class Loop:
             return None
         if line == [b""]:  # a zombie: it has ended, and its parent has not looked
             return False
-        ours = line[-3:] == [b"--worker", w["job"].encode(), b""] and str(w["pid"]) in (_processes(owner) or ())
-        return True if ours else None
+        return line[-3:] == [b"--worker", w["job"].encode(), b""] and _carries(w["pid"], owner) or None
 
     def result(self, owner, w):
         """(code, until, why) from the result file of a worker that ended. One that is missing, is not valid or is
@@ -941,7 +960,8 @@ class Loop:
         twice, never not at all."""
         project, job = w["project"], w["job"]
         try:  # job writes it whole, and the next stage's count is another one
-            stage = json.loads(_patiently(lambda: (self.jobs(project) / job / "job.json").read_text()))["stage"]
+            path = self.jobs(project) / job / "job.json"
+            stage = json.loads(_patiently(lambda: path.read_text(encoding="utf-8")))["stage"]
         except (OSError, ValueError, LookupError, TypeError):
             stage = None
         stage = stage if _text(stage) else "unknown"
@@ -987,21 +1007,18 @@ class Loop:
 def serve(home):
     """Run the loop. It starts only when the operator has turned it on and the engine has what it calls."""
     with started(home) as folder:
-        central = proc.central_config(home)
-        if not scheduler_settings(central)["enabled"]:
-            raise Refused(f"scheduler.enabled is not true in {home / 'config.json'}, so nothing was started")
-        if gone := missing(central):
-            raise Refused(f"this engine cannot run it yet (RM-014): no {', no '.join(gone)}")
+        ready(proc.central_config(home))
         loop = Loop(home, folder)
         loop.begin()
         print(f"scheduler: started for {home}", flush=True)
         while True:
             try:
                 loop.tick()
+            except Exception as e:
+                print(f"scheduler: {utc(now())}: {_said(e)}; nothing more was started", flush=True)
+            with suppress(Refused):  # a workers.json that cannot be read may hold a worker
                 if os.path.lexists(folder / STOP) and not loop.workers():
                     return print(f"scheduler: work/.scheduler/{STOP} exists and no worker is left; it ends", flush=True)
-            except TROUBLE as e:
-                print(f"scheduler: {utc(now())}: {e}; nothing more was started", flush=True)
             time.sleep(TICK)
 
 
@@ -1028,7 +1045,9 @@ def status(folder):
         print(f"  {k.partition('/')[0]}: {_kind_until(p)}: {json.dumps(p['why'])}")
     print("backoff:" + ("" if backoff else " none"))
     for name, b in backoff.items():
-        print(f"  {name}: {b['failures']} failures in {json.dumps(b['stage'])[1:-1]}, next at {utc(b['next_at'])}")
+        crashes = f" {b['crashes']} crashes," if "crashes" in b else ""
+        print(f"  {name}: {b['failures']} failures in {json.dumps(b['stage'])[1:-1]},{crashes} "
+              f"next at {utc(b['next_at'])}")
     path = folder / "events.jsonl"
     if os.path.lexists(path):  # a link to nothing is there too, and cannot be opened
         print("last events:")
