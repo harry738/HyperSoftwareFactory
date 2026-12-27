@@ -447,7 +447,7 @@ def test_names_that_are_not_utf8_are_not_mixed_up():
         return True, 0
     if os.name == "nt":  # Windows: it has no such names, so the mutant is refused, and that is a verdict too
         r = go("names", hollow, pristine=BASE)
-        assert r.error is None and r.outcome[:2] == ("FAIL", False) and "xe8" in r.head["REASON"], (r.error, r.md)
+        assert r.error is None and r.outcome[:2] == ("FAIL", False) and "udce8" in r.head["REASON"], (r.error, r.md)
         return
     r = go("names", run, pristine=BASE, before=add)
     assert r.error is None and r.outcome[:2] == ("FAIL", False) and r.head["SURVIVED"] == "1", (r.error, r.md)
