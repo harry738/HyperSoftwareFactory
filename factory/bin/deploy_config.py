@@ -7,7 +7,7 @@
 A missing block is valid: no watch, no deploy. `project` and `central` are the two config.json files as objects, `name`
 is the project's name, and `hosts` is the text of deploy/allow/health/<name>.txt, read as utf-8-sig as proxy.py reads its
 lists, or None when there is no such file. Nothing here reads a file, runs a command or uses the network. It must not
-import proc.py, which will import it.
+import proc.py, which will import it. Every reason is one line of plain ASCII, whatever the config holds.
 
 Central `deploy_limits` only tighten: each has a direction, and a project value on its loose side is refused. A limit the
 centre leaves out has a default, so a missing one is never "no limit". Design: reference/design/rm016-release.md, 4.2.
@@ -35,19 +35,25 @@ WORKFLOW = re.compile(r"[A-Za-z0-9._-]+\.ya?ml")
 CHECK_NAME = re.compile(r"[A-Za-z0-9_-]{1,40}")
 ENVIRONMENT = re.compile(r"[a-z0-9-]{1,40}")
 PRODUCTION = re.compile(r"(^|-)(prod|live)")  # a word of the name that starts so: prod2 and production-eu too
-# deploy/prober.py's own pattern: a URL that it would refuse must fail here, not after a deploy.
+# deploy/prober.py's own pattern: a URL that it would refuse must fail here, not after a deploy. It also refuses a request
+# line over 64 KiB, which a URL of URL_CAP characters cannot make.
 URL = re.compile(r"https://((?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+)(?::([0-9]+))?(/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*)?")
+URL_CAP = 2000
 # An allow list rule that deploy/proxy.py's rule_ok accepts: a host, or ".name.tld" for its subdomains, never an IP address.
 RULE = re.compile(r"\.?(?:[a-z0-9-]+\.)+(?![0-9]+\Z)[a-z0-9-]+")
+# What text may not hold. Not str.isprintable: that follows the Unicode tables of the Python that runs it, so one config
+# would be valid on one host and refused on another.
+HALF_PAIR = re.compile(r"[\ud800-\udfff]")  # half a surrogate pair, which is in no UTF-8 text
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
 
 
 def _whole(value, low, high):
     return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
 
 
-def _text(value, longest):
-    """Whether value is 1 to `longest` printable characters. A control character or half a surrogate pair is not."""
-    return isinstance(value, str) and 1 <= len(value) <= longest and value.isprintable()
+def _text(value, longest, never=CONTROL):
+    """Whether value is text of 1 to `longest` characters, none of which `never` matches."""
+    return isinstance(value, str) and 1 <= len(value) <= longest and not never.search(value)
 
 
 def _keys(where, block, required, optional=()):
@@ -55,7 +61,8 @@ def _keys(where, block, required, optional=()):
     if not isinstance(block, dict):
         return f"{where}: give it as an object"
     if unknown := sorted(set(block) - {*required, *optional}):
-        return f"{where}.{unknown[0]}: unknown setting; {where} may set {', '.join((*required, *optional))}"
+        name = json.dumps(unknown[0])[1:-1]  # as JSON writes it: a line break in it cannot start a line of the output
+        return f"{where}.{name}: unknown setting; {where} may set {', '.join((*required, *optional))}"
     if missing := [key for key in required if key not in block]:
         return f"{where}.{missing[0]}: not set"
     return None
@@ -85,6 +92,9 @@ def _number(where, value, limit, limits):
 
 
 def watch_problem(project, central):
+    for where, config in (("config.json", project), ("central config.json", central)):
+        if not isinstance(config, dict):
+            return f"{where}: give it as an object"
     limits, why = _limits(central)
     if why or "watch" not in project:
         return why
@@ -93,8 +103,8 @@ def watch_problem(project, central):
         return why
     names = watch["required_checks"]
     if not (isinstance(names, list) and 1 <= len(names) <= 20 and all(_text(n, 100) and n == n.strip() for n in names)):
-        return ("watch.required_checks: give it as a list of 1 to 20 check names, each 1 to 100 printable characters "
-                "with no space at either end")
+        return ("watch.required_checks: give it as a list of 1 to 20 check names, each 1 to 100 characters with no control "
+                "character and no space at either end")
     return _number("watch.ci_minutes", watch["ci_minutes"], "max_ci_minutes", limits)
 
 
@@ -127,12 +137,11 @@ def _protected(project, deploy):
     if not (isinstance(patterns, list) and all(isinstance(p, str) for p in patterns)):
         return "protected_paths: give it as a list of path patterns"
     patterns = [p.lower() for p in patterns]
-    covered = lambda path: any(fnmatchcase(path.lower(), p) for p in patterns)
-    if not covered(flow := f".github/workflows/{deploy['workflow']}"):
-        return f"deploy.workflow: {flow} is not in protected_paths"
-    # The whole folder, so only a pattern that is its start and then `*` will do.
-    if not any(p.endswith("*") and ".github/actions/".startswith(p.rstrip("*")) for p in patterns):
-        return "deploy: the workflow may use .github/actions/*, which is not in protected_paths"
+    # Each folder whole, so only a pattern that is its start and then `*` will do: the deploy workflow can call another
+    # workflow or a local action, and any workflow file can name the deploy's GitHub environment.
+    for where, folder in (("deploy.workflow", ".github/workflows/"), ("deploy", ".github/actions/")):
+        if not any(p.endswith("*") and folder.startswith(p.rstrip("*")) for p in patterns):
+            return f"{where}: {folder}* is not in protected_paths, so a branch could change what a deploy runs"
     scripts = deploy.get("protected_scripts", [])
     if not (isinstance(scripts, list) and len(scripts) <= 20):
         return "deploy.protected_scripts: give it as a list of up to 20 paths"
@@ -140,31 +149,38 @@ def _protected(project, deploy):
         if not (_text(path, 500) and posixpath.normpath(path) == path and path.split("/")[0] not in ("", ".", "..")
                 and not re.search(r"[\\:*?\[]", path)):
             return "deploy.protected_scripts: give each as a plain path from the top of the repo, like scripts/deploy.sh"
-        if not covered(path):
-            return f"deploy.protected_scripts: {path} is not in protected_paths"
+        if not any(fnmatchcase(path.lower(), p) for p in patterns):
+            return f"deploy.protected_scripts: {json.dumps(path)} is not in protected_paths"
     return None
 
 
-def _probe_url(where, url, name, hosts):
-    parts = URL.fullmatch(url) if isinstance(url, str) else None
+def _rules(hosts):
+    """The rules of an allow list's text, without those that proxy.py would skip."""
+    lines = hosts.splitlines() if isinstance(hosts, str) else ()
+    return {rule for line in lines if RULE.fullmatch(rule := line.split("#", 1)[0].strip().lower())}
+
+
+def _probe_url(where, url, name, rules):
+    parts = URL.fullmatch(url) if isinstance(url, str) and len(url) <= URL_CAP else None
     if not parts or parts[2] not in (None, "443"):
-        return f"{where}: give it as https://host/path on port 443, with no user, query or fragment"
+        return (f"{where}: give it as https://host/path on port 443, with no user, query or fragment, "
+                f"in at most {URL_CAP} characters")
     host = parts[1].lower()
-    rules = [line.split("#", 1)[0].strip().lower() for line in (hosts or "").splitlines()]
-    if any(RULE.fullmatch(r) and (host == r or (r.startswith(".") and host.endswith(r))) for r in rules):
+    # A rule is the host itself, or its end from one of its dots on.
+    if host in rules or any(host[dot.start():] in rules for dot in re.finditer(r"\.", host)):
         return None
     return f"{where}: {host} is not on deploy/allow/health/{name}.txt"
 
 
-def _health(where, check, limits, name, hosts):
+def _health(where, check, limits, name, rules):
     if why := _keys(where, check, ("url", "status", "max_ms", "passes", "every_seconds"), ("contains",)):
         return why
-    if why := _probe_url(f"{where}.url", check["url"], name, hosts):
+    if why := _probe_url(f"{where}.url", check["url"], name, rules):
         return why
     if not _whole(check["status"], 200, 399):
         return f"{where}.status: give it as a whole number from 200 to 399"
-    if "contains" in check and not (_text(check["contains"], 64) and check["contains"].strip()):
-        return f"{where}.contains: give it as 1 to 64 printable characters that the body must hold, or leave it out"
+    if "contains" in check and not (_text(check["contains"], 64, HALF_PAIR) and check["contains"].strip()):
+        return f"{where}.contains: give it as 1 to 64 characters, not all spaces, that the body must hold, or leave it out"
     if why := (_number(f"{where}.max_ms", check["max_ms"], "max_max_ms", limits)
                or _number(f"{where}.passes", check["passes"], "min_passes", limits)
                or _number(f"{where}.every_seconds", check["every_seconds"], "max_every_seconds", limits)):
@@ -232,10 +248,11 @@ def deploy_problem(project, central, name, hosts):
     health = deploy["health"]
     if not (isinstance(health, dict) and health):
         return "deploy.health: give it as an object with at least one named check"
+    rules = _rules(hosts)
     for key, check in health.items():
         if not CHECK_NAME.fullmatch(key):
             return f"deploy.health: {json.dumps(key)}: name a check with 1 to 40 of A-Z, a-z, 0-9, _ and -"
-        if why := _health(f"deploy.health.{key}", check, limits, name, hosts):
+        if why := _health(f"deploy.health.{key}", check, limits, name, rules):
             return why
     listed = central.get("deploy_environments", {})
     if not isinstance(listed, dict):

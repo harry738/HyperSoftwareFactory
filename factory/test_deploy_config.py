@@ -42,10 +42,20 @@ HOSTS = "staging.project-alpha.example\n"  # deploy/allow/health/project-alpha.t
 LOOSE = {"min_passes": 1, "min_observation_seconds": 10, "max_every_seconds": 300, "max_max_ms": 30000,
          "max_deadline_minutes": 120, "max_rehearsal_age_days": 90, "max_ci_minutes": 240}
 OUT = object()  # a setting left out of a block, which JSON null is not
+# Text that no Python prints (half a surrogate pair), that forges a line, that a terminal obeys, or that cp1252 lacks.
+ODD = ("\ud800", "x: fine\nwatch.ok", "\x1b[2J", "\u65e5\u672c")
+# Names that only some Pythons call printable (U+1FAE9 and U+1C89 are from Unicode 16), or none does.
+RARE = ("\U0001fae9 lint", "\u1c89", "\U0001f469\u200d\U0001f4bb lint", "build\u00a0linux")
+
+
+def one_line(why):
+    """A refusal is printed and logged, by a Windows console too, so it is one line of plain ASCII whatever it quotes."""
+    assert why.isascii() and why.isprintable(), ascii(why)
 
 
 def refused(why, *parts):
     assert why is not None, f"accepted; wanted a refusal with {parts}"
+    one_line(why)
     for part in parts:
         assert part in why, f"{part!r} not in {why!r}"
 
@@ -90,21 +100,51 @@ def test_no_json_value_anywhere_crashes_a_check():
     config = {"project": {**PROJECT, "deploy": block(health_url="https://app.example/")}, "central": central}
     assert deploy_config.deploy_problem(config["project"], central, NAME, HOSTS) is None
     text = json.dumps(config)
-    setting = re.compile(r"(central )?(watch|deploy|protected_paths|deploy_limits|deploy_environments)\b")
+    setting = re.compile(r"(central )?(config\.json|watch|deploy|protected_paths|deploy_limits|deploy_environments)\b")
     tried = 0
+
+    def ask(changed, *what):
+        nonlocal tried
+        why = deploy_config.deploy_problem(changed["project"], changed["central"], NAME, HOSTS)
+        assert why is None or setting.match(why), (*what, why)
+        one_line(why or "")
+        tried += 1
+
     for path in places(config):
-        for junk in (None, True, 0, -1, 1.5, 10 ** 400, "", "\ud800", "[", [], [None], [[]], [{}], {}, {"x": None}, {"": []}):
-            if len(path) == 1:  # the two files themselves are objects, as proc.json_object sees to
-                continue
+        for junk in (None, True, 0, -1, 1.5, 10 ** 400, "", *ODD, "[", [], [None], [[]], [{}], {}, {"x": None}, {"": []}):
             changed = json.loads(text)
             inner = changed
             for key in path[:-1]:
                 inner = inner[key]
             inner[path[-1]] = junk
-            why = deploy_config.deploy_problem(changed["project"], changed["central"], NAME, HOSTS)
-            assert why is None or setting.match(why), (path, junk, why)
-            tried += 1
+            ask(changed, path, junk)
+        for odd in ODD:  # as one more key of an object
+            changed = json.loads(text)
+            inner = changed
+            for key in path:
+                inner = inner[key]
+            if isinstance(inner, dict):
+                inner[odd] = 1
+                ask(changed, path, odd)
     assert tried > 500, tried
+
+
+def test_a_file_that_is_not_an_object_is_refused():
+    """proc.json_object refuses one first, but a caller that reads the file some other way must not pass it as valid."""
+    for bad in (None, [], "deploy", 7, True):
+        for problem in (deploy_config.watch_problem, lambda p, c: deploy_config.deploy_problem(p, c, NAME, HOSTS)):
+            refused(problem(bad, {}), "config.json: ", "object")
+            refused(problem({}, bad), "central config.json: ", "object")
+    for bad in (HOSTS.encode(), [HOSTS.strip()], 7):
+        refused(deploy(hosts=bad), "deploy.health.home.url", "is not on")
+
+
+def test_an_unknown_setting_is_named_on_one_line():
+    refused(watch(**{ODD[0]: 1}), "watch.\\ud800: unknown setting")
+    refused(watch(**{ODD[1]: 1}), "watch.x: fine\\nwatch.ok: unknown setting")
+    refused(deploy(**{ODD[2]: 1}), "deploy.\\u001b[2J: unknown setting")
+    refused(health(**{ODD[3]: 1}), "deploy.health.home.\\u65e5\\u672c: unknown setting")
+    refused(watch({"deploy_limits": {ODD[0]: 1}}), "central deploy_limits.\\ud800: unknown setting")
 
 
 def test_a_watch_block_that_is_not_the_two_settings_is_refused():
@@ -118,11 +158,13 @@ def test_a_watch_block_that_is_not_the_two_settings_is_refused():
 
 def test_required_checks_name_at_least_one_check_that_can_appear():
     assert watch(required_checks=["x" * 100] + [f"check {n}" for n in range(19)]) is None
+    for name in ("x", *RARE):  # one check is enough, and one character
+        assert watch(required_checks=[name]) is None, ascii(name)
     for bad in ([], None, "tests", {"tests": 1}, [""], [7], [None], [["tests"]], ["x" * 101], ["tests", ""],
                 [f"check {n}" for n in range(21)]):
         refused(watch(required_checks=bad), "watch.required_checks")
     # GitHub never reports a check under such a name, so every commit would time out, count as red and be reverted
-    for never in (" tests", "tests ", "tests\n", "a\tb", "\ud800"):
+    for never in (" tests", "tests ", "tests\u00a0", "tests\n", "a\tb", "a\x00b", "a\x1fb", "a\x7fb", "a\x9fb", "\ud800", "a\udfff"):
         refused(watch(required_checks=[never]), "watch.required_checks")
 
 
@@ -217,13 +259,19 @@ def test_what_the_deploy_runs_is_protected():
         return deploy_config.deploy_problem({**PROJECT, "protected_paths": paths}, CENTRAL, NAME, HOSTS)
     flows, actions, script = PROJECT["protected_paths"]
     for paths in ([".github/*", script], ["*"], [flows, ".github/actions/**", "scripts/*"], [flows, actions, "Scripts/*.SH"],
-                  [".github/workflows/deploy.yml", actions, script]):
+                  [".GitHub/Workflows*", actions, script]):
         assert with_paths(paths) is None, paths
-    refused(with_paths([actions, script]), "deploy.workflow", ".github/workflows/deploy.yml", "protected_paths")
+    refused(with_paths([actions, script]), "deploy.workflow: ", ".github/workflows/*", "protected_paths")
+    refused(with_paths([flows, script]), "deploy: ", ".github/actions/*", "protected_paths")
     refused(with_paths([flows, actions]), "deploy.protected_scripts", "scripts/deploy.sh", "protected_paths")
-    # each of these leaves some file under .github/actions/ open
-    for part in (".github/actions", ".github/actions/", ".github/actions/?", ".github/actions/x*", "*.yml", "*/action.yml"):
-        refused(with_paths([flows, script, part]), "deploy: ", ".github/actions/*", "protected_paths")
+    # Each of these leaves some file of the folder open. One open workflow is enough: deploy.yml may call it, or it may
+    # name the deploy's GitHub environment itself.
+    for part in ("", "/", "/?", "/x*", "/deploy.yml", "/deploy*", "/*.yml", "/*/*"):
+        refused(with_paths([actions, script, f".github/workflows{part}"]), "deploy.workflow: ", ".github/workflows/*")
+        refused(with_paths([flows, script, f".github/actions{part}"]), "deploy: ", ".github/actions/*")
+    for part in ("*.yml", "*/action.yml", "*/deploy.yml"):
+        refused(with_paths([actions, script, part]), "deploy.workflow: ", ".github/workflows/*")
+        refused(with_paths([flows, script, part]), "deploy: ", ".github/actions/*")
     for bad in (None, "*", {"*": 1}, [7], ["*", None]):
         refused(with_paths(bad), "protected_paths: ", "list")
     refused(deploy_config.deploy_problem({k: v for k, v in PROJECT.items() if k != "protected_paths"}, CENTRAL, NAME, HOSTS),
@@ -238,9 +286,11 @@ def test_protected_scripts_are_plain_paths_in_the_repo():
                         ([f"s{n}" for n in range(21)], False), ("a.sh", False), ({"a.sh": 1}, False), (None, False)):
         assert (with_scripts(scripts) is None) == ok, (scripts, with_scripts(scripts))
     assert deploy(protected_scripts=["Scripts/Deploy.sh"]) is None, "the gate matches paths without their case"
+    assert with_scripts(["x", "a" * 500, *RARE]) is None
     for bad in ("", ".", "..", "/a.sh", "//a.sh", "../a.sh", "a/../b.sh", "a/..", "./a.sh", "a//b.sh", "a/", "a\\b.sh",
-                "C:/a.sh", "scripts/*.sh", "a?.sh", "a[1].sh", "a\n.sh", 7, None):
+                "C:/a.sh", "scripts/*.sh", "a?.sh", "a[1].sh", "a\n.sh", "a\x1b.sh", "\ud800", "a" * 501, 7, None):
         refused(with_scripts(["ok.sh", bad]), "deploy.protected_scripts", "path")
+    refused(deploy(protected_scripts=["\u65e5\u672c.sh"]), 'deploy.protected_scripts: "\\u65e5\\u672c.sh" is not in protected_paths')
 
 
 def test_environments_are_staging_and_then_at_most_a_canary():
@@ -312,9 +362,12 @@ def test_a_health_check_is_complete_and_can_fail():
         assert health(status=status) is None
     for bad in (199, 400, "200", True, 200.0, [200]):
         refused(health(status=bad), "deploy.health.home.status", "from 200 to 399")
-    assert health(contains=OUT) is None and health(contains="x" * 64) is None and health(contains="r\u00e9 ussi") is None
-    # an empty marker is in every body, and half a surrogate pair is in none
-    for bad in (None, "", " ", "x" * 65, 7, ["x"], "a\nb", "\ud800"):
+    assert health(contains=OUT) is None
+    # any text that a body can hold: the prober takes it too
+    for marker in ("x", "x" * 64, "r\u00e9 ussi", "Pr\u00eat\u00a0!", "line1\nline2", "a\tb", "\U0001f469" * 64, *RARE):
+        assert health(contains=marker) is None, ascii(marker)
+    # an empty marker is in every body, and one of spaces in nearly every one; half a surrogate pair is in none
+    for bad in (None, "", " ", "\n\t\u00a0", "x" * 65, 7, ["x"], "\ud800", "a\udfffb"):
         refused(health(contains=bad), "deploy.health.home.contains")
 
 
@@ -379,6 +432,12 @@ def test_a_health_url_is_plain_https_on_443():
                 f"https://{host}\\@a.example/", f"https://{host}/r\u00e9ussi", "https://st\u00e4ging.example/",
                 "https://localhost/", "https://[::1]/", "https://", "", None, 7, [f"https://{host}/"]):
         refused(health(url=bad), "deploy.health.home.url", "https://")
+    longest = f"https://{host}/".ljust(2000, "a")
+    assert health(url=longest) is None
+    for url in (longest + "a", longest + "a" * 70000):
+        refused(health(url=url), "deploy.health.home.url", "2000 characters")
+    request = {"project": "p" * 255, "url": longest, "status": 399, "contains": "\U0001f469" * 64, "max_ms": 30000}
+    assert len(json.dumps(request)) < 64 * 1024, "the prober refuses a longer request line"
     # The prober refuses a URL of any other shape, and the deploy would then be rolled back for its config.
     prober = ROOT / "deploy" / "prober.py"  # RM-071, slice 12: on a branch of its own until it merges
     if prober.exists():
@@ -397,6 +456,20 @@ def test_a_health_host_must_be_on_the_projects_allow_list():
             "deploy.health.home.url", "evilproject-alpha.example is not on")
     api = {**DEPLOY["health"]["api"], "url": "https://api.example/"}
     refused(deploy(health={**DEPLOY["health"], "api": api}), "deploy.health.api.url", "api.example is not on")
+
+
+def test_the_allow_list_is_read_once_however_many_checks_there_are():
+    """This runs before every run, and a list read again for each check took over a minute for a large config."""
+    class Hosts(str):
+        reads = 0
+
+        def splitlines(self, *args):
+            self.reads += 1
+            return super().splitlines(*args)
+
+    hosts = Hosts(HOSTS)
+    assert deploy(hosts=hosts, health={**DEPLOY["health"], **{f"check-{n}": DEPLOY["health"]["api"] for n in range(50)}}) is None
+    assert hosts.reads == 1, hosts.reads
 
 
 def test_a_rule_the_proxy_would_skip_allows_nothing():
