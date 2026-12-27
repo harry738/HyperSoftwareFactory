@@ -8,7 +8,7 @@ Needs Python only: `gh` is a stand-in, so there is no network, no GitHub access 
 
 import json
 
-from test_autopilot import DRY, configure, lines, load, put
+from test_autopilot import DRY, configure, files, lines, load, put, said
 from test_autopilot_outcomes import ago, world
 
 METRIC = {"name": "checkout_conversion", "better": "up", "window_days": 7, "items": ["RM-001"]}
@@ -159,6 +159,81 @@ def test_only_a_declared_item_that_merged_is_measured():
         measure(w, (21, 1))
         w.step()
         assert told(w, "checkout_conversion") == [] and len(told(w)) == 1
+
+
+# ---- slice 4 of RM-026: report ---------------------------------------------
+
+
+def draft(w, n, title):
+    path = w.conf / "autopilot" / "drafts" / f"D-2026-01-02-{n:03}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"id": path.stem, "title": title, "body": "", "review": {"passed": True}}), encoding="utf-8")
+
+
+def report():
+    out, code = said(load().main, ["report"])
+    assert code == 0, out
+    return out
+
+
+def test_report_prints_the_accuracy_numbers():
+    with world(measured()) as w:
+        w.merged(1)
+        w.merged(2, verdict="reverted")
+        w.merged(3, verdict="hot-fixed")
+        w.merged(4, verdict="reverted")
+        w.merged(5, days=2)
+        w.queue(6)
+        w.job(6, "rejected", decision="REJECT")
+        w.queue(7)
+        w.queue(8)
+        put(w.jobs / "events.jsonl", event("005-part", 5, "merged"))  # merged, and not graded yet
+        for n, title in enumerate(("Add a retry budget (RM-001, slice 1)", "Add  a RETRY budget. (RM-001, slice 2)",
+                                   "Cap the retry budget (RM-001, slice 3)", "Show the build (RM-002, slice 1)",
+                                   "Show the (new) build (RM-002, slice 2)", "Show the build (RM-003, slice 1)",
+                                   "Add a retry budget (RM-009)"), 1):
+            draft(w, n, title)
+        status(w, {"RM-001": ([1], {10: "MERGED"})})
+        measure(w, (26, 1), (24, 1), (21, 1), (19, 2), (17, 2), (14, 2))
+        w.step(clean=False)
+        w.step()
+        out = report()
+        for text in ("roadmap syncs: 1 of 2 clean, 0 mismatches in the last one",
+                     "queued issues: 8, 5 of them merged (62%)", "settled: 2 ok, 3 failed, 3 pending",
+                     "14-day revert rate: 2 of 4 graded merges (50%)",
+                     "duplicate issues: 2 (#1 #2 #7; #4 #6), 1 with no readable draft",
+                     "stopped: 3 of the last 5 settled issues failed",
+                     "RM-001: PR #10", "clean", "RM-001 checkout_conversion: better, 1 before (3 points), 2 after (3 points)",
+                     "not proof"):
+            assert text in out, (text, out)
+
+
+def test_report_before_anything_happened():
+    for project in ({}, DRY):
+        with world(project) as w:
+            out = report()
+            assert "queued issues: 0" in out and "graded merges" in out and "%" not in out and "stopped: no" in out, out
+            assert not (w.conf / "autopilot").exists()
+
+
+def test_report_only_reads_takes_no_lock_and_asks_nothing():
+    with world(measured()) as w:
+        w.merged(1)
+        status(w, {"RM-001": ([1], {10: "MERGED"})})
+        w.step()
+        before, calls = files(w.at), len(w.calls())
+        with open(w.conf / "autopilot" / "autopilot.lock", "r+") as held:
+            assert load().proc.try_lock(held)
+            report()
+        assert files(w.at) == before and len(w.calls()) == calls
+
+
+def test_report_says_which_file_it_cannot_read():
+    with world() as w:
+        w.step()
+        (w.conf / "autopilot" / "grades.jsonl").write_text("{", encoding="utf-8")
+        out, code = said(load().main, ["report"])
+        assert code == 1 and "grades.jsonl" in out, out
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ Usage: autopilot check
        autopilot judge <item id> accurate|inaccurate [<approval>]
        autopilot judge <draft id> acceptable|unacceptable [<approval>]
        autopilot resume [<approval>]
+       autopilot report
 
 Off unless the operator turns it on in two files: `allowed: true` in the central config.json's `autopilot` block and a
 `mode` in the project's. Nothing in the engine calls this script yet, and it calls no model, writes no roadmap.json,
@@ -29,6 +30,9 @@ bar prints the three counts `mode: on` needs and only reads. spot-check draws th
 GitHub. judge shows one of them, or one of the first ten reviewed drafts, and an approval hash; run again with that
 hash it records the verdict. resume shows why it stopped and an approval hash; run again with that hash it removes
 stopped.json, and only failures from then on count. These are the operator's: nothing in the engine calls them.
+
+report prints how accurate the autopilot has been: clean syncs, issues merged, the 14-day revert rate, duplicate
+issues, and what each merged item did. It reads files only: no lock, no GitHub call, no change.
 
 State is in <home>/projects/<project>/autopilot/. A ledger there that cannot be read refuses every step until the
 operator fixes it.
@@ -479,21 +483,27 @@ def drawn():
         raise Failed("autopilot/spot-check.json cannot be read; draw again") from None
 
 
+def draft(path):
+    """(the draft in path, the sha256 of the file)."""
+    try:
+        text = path.read_bytes()
+        doc = parse(text.decode("utf-8"))
+        if not (DRAFT_ID.fullmatch(path.stem) and doc["id"] == path.stem
+                and all(isinstance(doc[k], str) for k in ("title", "body"))):
+            raise ValueError
+    except (OSError, ValueError, KeyError, TypeError):
+        raise Failed(f"autopilot/drafts/{path.name} is not a draft; fix or remove it") from None
+    return doc, hashlib.sha256(text).hexdigest()
+
+
 def reviewed():
     """{draft id: what the operator judges} of the first DRAFTS drafts, in id order, that passed review."""
     found = []
     for path in (STATE / "drafts").glob("*.json"):
-        try:
-            text = path.read_bytes()
-            doc, name = parse(text.decode("utf-8")), DRAFT_ID.fullmatch(path.stem)
-            if not (name and doc["id"] == path.stem and all(isinstance(doc[k], str) for k in ("title", "body"))):
-                raise ValueError
-            passed = isinstance(doc.get("review"), dict) and doc["review"].get("passed") is True
-        except (OSError, ValueError, KeyError, TypeError):
-            raise Failed(f"autopilot/drafts/{path.name} is not a draft; fix or remove it") from None
-        if passed:
-            found.append(((name[1], int(name[2])), {"id": path.stem, "sha256": hashlib.sha256(text).hexdigest(),
-                                                    "title": doc["title"], "body": doc["body"]}))
+        doc, sha = draft(path)
+        if isinstance(doc.get("review"), dict) and doc["review"].get("passed") is True:
+            day, n = DRAFT_ID.fullmatch(path.stem).groups()
+            found.append(((day, int(n)), {"id": path.stem, "sha256": sha, "title": doc["title"], "body": doc["body"]}))
     return {shown["id"]: shown for _, shown in sorted(found, key=lambda f: f[0])[:DRAFTS]}
 
 
@@ -994,6 +1004,64 @@ def resume(given=None):
         sys.exit(f"autopilot: {e}")
 
 
+# ---- The report (4.7) ------------------------------------------------------
+
+
+def subject(title):
+    """What an issue title says, for comparing: its words, without the citation at the end, which tells slices apart."""
+    if roadmap.citation(title):
+        title = title[:title.rindex("(")]
+    return " ".join(re.findall(r"\w+", title.casefold()))
+
+
+def cmd_report():
+    try:
+        syncs = [r for r in sync_rows() if not r or r.get("origin") == "run"]
+        queued = list(dict.fromkeys(r["issue"] for r in rows("queued.jsonl")))
+        titles = {r["issue"]: r["draft"] for r in rows("queued.jsonl")}
+        ends = {r["issue"]: r for r in rows("grades.jsonl")}
+        ended = {r.get("issue"): r["to"] for r in ledger(JOBS / "events.jsonl") if r.get("to")}
+        told = {(r["item"], r["pr"], r["metric"]): r for r in rows("outcomes.jsonl")}
+    except Failed as e:
+        sys.exit(f"autopilot: {e}")
+    share = lambda n, of: f" ({n / of:.0%})" if of else ""
+    merged = sum(ended.get(n) == "merged" or bool(ends.get(n, {}).get("merged_at")) for n in queued)
+    settled = [ends[n]["outcome"].split(":")[0] for n in queued if n in ends]
+    grades = [r["grade"] for r in ends.values() if r.get("grade")]
+    same, lost = {}, 0
+    for n in queued:
+        try:
+            same.setdefault(subject(draft(STATE / "drafts" / f"{Path(titles[n]).name}.json")[0]["title"]), []).append(n)
+        except Failed:
+            lost += 1
+    twice = [" ".join(f"#{n}" for n in ns) for ns in same.values() if len(ns) > 1]
+    found = ((syncs[-1] or {}).get("mismatches") if syncs else None) or {}
+    try:
+        why = parse(STOPPED.read_text(encoding="utf-8"))["reason"] if os.path.lexists(STOPPED) else "no"
+    except (OSError, ValueError, KeyError, TypeError):
+        why = "autopilot/stopped.json is there and cannot be read"
+    out = [f"roadmap syncs: {sum(bool(r) and roadmap.clean(r) for r in syncs)} of {len(syncs)} clean, "
+           f"{found.get('total', 'unknown')} mismatches in the last one",
+           f"queued issues: {len(queued)}, {merged} of them merged{share(merged, len(queued))}",
+           f"settled: {settled.count('ok')} ok, {settled.count('failure')} failed, {len(queued) - len(settled)} pending",
+           f"14-day revert rate: {grades.count('reverted')} of {len(grades)} graded merges"
+           + share(grades.count("reverted"), len(grades)),
+           f"duplicate issues: {len(twice)}" + (f" ({'; '.join(twice)})" if twice else "")
+           + (f", {lost} with no readable draft" if lost else ""),
+           f"stopped: {why}"]
+    for r in (r for r in told.values() if r["metric"] is None):
+        out.append(f"{r['item']}: PR #{r['pr']} merged {r['merged']}, ${r.get('cost_usd')}, {r.get('minutes')} minutes, "
+                   f"{r.get('rounds')} rounds, {r.get('grading') or 'not graded yet'}")
+    measured = [r for r in told.values() if r["metric"] is not None]
+    for r in measured:
+        out.append(f"{r['item']} {r['metric']}: {r.get('direction')}, " + ", ".join(
+            f"{'none' if r.get(k) is None else format(r[k], '.6g')} {k} ({r.get('points_' + k)} points)"
+            for k in ("before", "after")))
+    if measured:
+        out.append("A metric that moved after a merge is not proof that the merge moved it.")
+    print(plain("\n".join(out)))
+
+
 def step(sync_exit, nonce, policy_exit):
     """The whole autopilot step of one run, under autopilot.lock. Whatever happens in it, the run goes on."""
     global RUN
@@ -1038,7 +1106,8 @@ def cmd_check():
 
 
 def main(argv):
-    if len(argv) == 1 and argv[0] in (commands := {"check": cmd_check, "bar": cmd_bar, "spot-check": cmd_spot_check}):
+    if len(argv) == 1 and argv[0] in (commands := {"check": cmd_check, "bar": cmd_bar, "spot-check": cmd_spot_check,
+                                               "report": cmd_report}):
         return commands[argv[0]]()
     if argv[:1] == ["judge"] and len(argv) in (3, 4):
         return judge(*argv[1:])
