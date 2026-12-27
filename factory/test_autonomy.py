@@ -493,34 +493,49 @@ def test_feedback_after_a_council_means_changes_and_unknown_feedback_matches_not
 
 
 def test_a_council_that_did_not_match_the_operator_does_not_count():
-    def matches(change):
+    def after(change):
         h = full()
         change(h)
-        return globals()["matches"](h)
+        return matches(h)
 
-    assert matches(lambda h: h.council(20, "ESCALATE", ("ESCALATE",) * 3)) == 19
-    assert matches(lambda h: h.council(20, "MERGE", ("MERGE", "MERGE", "INVALID"))) == 19, "a seat gave no answer"
-    assert matches(lambda h: h.council(20, "MERGE", ())) == 19
-    assert matches(lambda h: h.file("020-x", "council/round-1/record.json", "{")) == 19
-    assert matches(lambda h: h.file("020-x", "council/round-2/record.json", "{")) == 19, "an unreadable one may disagree"
-    assert matches(lambda h: h.file("020-x", "council/round-2/packet.md", "x")) == 19, "and so may one with no record"
+    assert after(lambda h: h.council(20, "ESCALATE", ("ESCALATE",) * 3)) == 19
+    assert after(lambda h: h.council(20, "MERGE", ("MERGE", "MERGE", "INVALID"))) == 19, "a seat gave no answer"
+    assert after(lambda h: h.council(20, "MERGE", ())) == 19
+    assert after(lambda h: h.file("020-x", "council/round-1/record.json", "{")) == 19
+    assert after(lambda h: h.file("020-x", "council/round-2/record.json", "{")) == 19, "an unreadable one may disagree"
+    assert after(lambda h: h.file("020-x", "council/round-2/packet.md", "x")) == 19, "and so may one with no record"
     skipped = json.dumps({"job": "020-x", "round": 2, "started": at(20, 10), "skipped": "no budget", "seats": {}})
-    assert matches(lambda h: h.file("020-x", "council/round-2/record.json", skipped)) == 20, "it never sat"
-    assert matches(lambda h: h.file("020-x", "council/round-1/record.json", skipped)) == 19, "and proves nothing alone"
+    assert after(lambda h: h.file("020-x", "council/round-2/record.json", skipped)) == 20, "it never sat"
+    assert after(lambda h: h.file("020-x", "council/round-1/record.json", skipped)) == 19, "and proves nothing alone"
+
+    def record(h, name="council/round-2/record.json", **fields):
+        h.file("020-x", name, json.dumps({
+            "job": "020-x", "round": 2, "started": at(20, 10), "tally": {"position": "REWRITE"},
+            "seats": {"s0": {"r2": {"position": "REWRITE"}}}, **fields}))
+
+    assert after(lambda h: record(h, skipped="no budget")) == 19, "it says it never sat, and it has a tally"
+    for job in ("\0", "..", "../../../elsewhere"):  # a record that names a job of its own is in the wrong folder
+        assert after(lambda h: record(h, job=job)) == 19, job
+
+    def no_round(h):
+        h.operator[[o["kind"] == "review" and o["job"] == "020-x" for o in h.operator].index(True)]["decision"] = "changes"
+        record(h, "council/round-1/record.json", round=None, started=at(20, 9), tally={"position": "MERGE"},
+               seats={"s0": {"r2": {"position": "MERGE"}}})
+
+    assert after(no_round) == 19, "nobody can tell which of the operator's reviews it is held against"
     # the operator's own review of that round outranks what happened to the job later
     review = {"at": at(20, 8), "kind": "review", "job": "020-x", "round": 1, "decision": "changes", "issues": [],
               "who": "op@host", "nonce": "z"}
-    assert matches(lambda h: h.operator.append(review)) == 19
+    assert after(lambda h: h.operator.append(review)) == 19
+
     def changes(h, tally):
         next(o for o in h.operator if o["kind"] == "review" and o["job"] == "020-x")["decision"] = "changes"
         h.council(20, tally, (tally,) * 3)
 
-    assert matches(lambda h: changes(h, "REWRITE")) == 20
-    assert matches(lambda h: changes(h, "ESCALATE")) == 19
+    assert after(lambda h: changes(h, "REWRITE")) == 20
+    assert after(lambda h: changes(h, "ESCALATE")) == 19
     # a second council on the same job that went against the operator: the job no longer matches
-    assert matches(lambda h: h.file("020-x", "council/round-2/record.json", json.dumps({
-        "job": "020-x", "round": 2, "started": at(20, 10), "tally": {"position": "REWRITE"},
-        "seats": {"s0": {"r2": {"position": "REWRITE"}}}}))) == 19
+    assert after(record) == 19
 
 
 def test_council_records_of_the_wrong_shape_are_a_problem_not_a_crash():

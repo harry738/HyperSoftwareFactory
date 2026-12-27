@@ -274,14 +274,15 @@ def _council_matches(folder, operator, counted, central, now):
     sat, read_back = Counter(d.parts[-3] for d in folder.glob("*/council/round-*")), Counter(c["job"] for c in found)
     agreed, settled = {}, {}
     for c in found:
-        if c["outcome"] == "skipped":
+        if c["job"] not in counted or (c["outcome"] == "skipped" and c["tally"] is None):
             continue
-        reviews = said.get((c["job"], c["round"]), [])
+        reviews = said.get(_key(c), [])
         want = {POSITION[o["decision"]] for o in reviews}
         if not want and _feedback_says_whose(folder / c["job"]):
             want = {"REWRITE" if c["outcome"] == "ESCALATE" else c["outcome"]}
-        agreed.setdefault(c["job"], []).append(c["tally"] in POSITION.values() and want == {c["tally"]}
-                                               and bool(c["seats"]) and "INVALID" not in c["seats"].values())
+        agreed.setdefault(c["job"], []).append(_key(c) is not None and c["tally"] in POSITION.values()
+                                               and want == {c["tally"]} and bool(c["seats"])
+                                               and "INVALID" not in c["seats"].values())
         settled.setdefault(c["job"], []).extend(reviews)
     matched = [j for j in counted if all(agreed.get(j, [False])) and sat[j] == read_back[j]]
     return matched, [o for j in matched for o in settled[j]]
