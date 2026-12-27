@@ -276,7 +276,9 @@ def test_a_damaged_row_or_record_never_ends_the_report(j):
     new = council_report.report(j.path, now=NOW)
     assert new["lost"] == 6 and new["decided"] == 13 and new["tally"] == {"agree": 1, "of": 13}, new
     assert all(o == "MERGE" for o in outcomes(new).values()), outcomes(new)
-    council_report.text(new)
+    assert new["damaged"] == 8 and "8 lines of events.jsonl cannot be read" in council_report.text(new), new["damaged"]
+    (j.path / "events.jsonl").write_bytes(b"\xff\xfe\n\n")
+    assert council_report.report(j.path, now=NOW)["damaged"] == 1
 
 
 @jobs
@@ -377,7 +379,7 @@ def test_the_text_says_what_was_not_counted(j):
     text = council_report.text(j.reports()[1])
     assert "tally  0/1 (0%)" in text and "lost 1" in text and "open 0" in text, text
     assert "undecided 1 (1 ended by the factory)" in text, text
-    assert "a round 1  tally -  -> MERGE" in text, text
+    assert "a round 1  tally -  -> MERGE" in text and "cannot be read" not in text, text
 
 
 def command(home, *args):

@@ -18,7 +18,7 @@ The outcomes are the design's table (section 5.6). Changed from council.report()
             and a council that said nothing is not right because the operator closed the job
   open      no decision yet, inside decision_days; `undecided` is only for a window that has passed
   tally_without_closed    the same tally without the jobs the operator closed (design open question 9)
-A damaged row is passed over, and a damaged part of a record agrees with nothing.
+A damaged row is passed over and counted in `damaged`, and a damaged part of a record agrees with nothing.
 """
 
 import json
@@ -36,16 +36,19 @@ JOB = re.compile(r"\w[\w.-]*")  # a job's folder name, never a path out of the j
 
 
 def _events(jobs):
-    """The rows of events.jsonl that name a job and a time. A `round` that is not a whole number is None."""
-    path = jobs / "events.jsonl"
+    """The rows of events.jsonl that name a job and a time, and how many lines are not a row with a time. A `round`
+    that is not a whole number is None."""
+    path, rows, damaged = jobs / "events.jsonl", [], 0
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines() if path.exists() else []:
         try:
             r = json.loads(line)
             council._at(r["at"])
         except DAMAGED:
+            damaged += bool(line.strip())
             continue
         if isinstance(r.get("job"), str) and JOB.fullmatch(r["job"]):
-            yield {**r, "round": r["round"] if type(r.get("round")) is int else None}
+            rows.append({**r, "round": r["round"] if type(r.get("round")) is int else None})
+    return rows, damaged
 
 
 def _lines(path):
@@ -139,7 +142,7 @@ def _window(days):
 def report(jobs, last=20, decision_days=14, now=None):
     jobs, window = Path(jobs), _window(decision_days)
     now = council._at(now) if isinstance(now, str) else now or datetime.now(timezone.utc)
-    rows, councils = list(_events(jobs)), list(_councils(jobs))
+    (rows, damaged), councils = _events(jobs), list(_councils(jobs))
     decisions, sat, left = _decisions(jobs, rows), {}, set()
     for r in rows:
         key = (r["job"], r["round"])
@@ -168,7 +171,7 @@ def report(jobs, last=20, decision_days=14, now=None):
             row["agree"] += p == c["outcome"]
             row["invalid"] += p == "INVALID"
     return {"last": last, "decision_days": decision_days, "councils": councils, "decided": len(decided), "seats": seats,
-            "tally": _agreement(decided),
+            "tally": _agreement(decided), "damaged": damaged,
             "tally_without_closed": _agreement([c for c in decided if c["outcome"] != "ESCALATE"]),
             **{o: sum(c["outcome"] == o for c in councils) for o in ("undecided", "skipped", "open")},
             **{flag: sum(c.get(flag, False) for c in councils) for flag in ("lost", "factory")}}
@@ -176,9 +179,12 @@ def report(jobs, last=20, decision_days=14, now=None):
 
 def text(rep):
     head, tally, *rest = council.text(rep).split("\n")
-    return "\n".join([head, tally, f"  tally without the jobs the operator closed  {council._rate(rep['tally_without_closed'])}",
-                      f"  not counted: open {rep['open']}, undecided {rep['undecided']} ({rep['factory']} ended by the "
-                      f"factory); counted as a disagreement: lost {rep['lost']}", *rest])
+    lines = [head, tally, f"  tally without the jobs the operator closed  {council._rate(rep['tally_without_closed'])}",
+             f"  not counted: open {rep['open']}, undecided {rep['undecided']} ({rep['factory']} ended by the factory); "
+             f"counted as a disagreement: lost {rep['lost']}"]
+    if rep["damaged"]:
+        lines.append(f"  {rep['damaged']} lines of events.jsonl cannot be read: a decision may be missing")
+    return "\n".join(lines + rest)
 
 
 def main(argv):

@@ -393,7 +393,7 @@ def stage_end(lab, ids, row, stage, agent, home=None, now=None):
     wait = None
     if row.get("class") == "config":
         why = f"the login was refused, or the CLI did not start, in a {agent} stage"
-        mark_down(lab, why, home)  # before the slot: a ledger that fails must not lose the marker
+        mark_down(lab, why, home)  # before the slot, whose ledger may fail; a marker that cannot be written raises
         wait = {"reason": f"lab {lab} is down: {why}; mend it, then `factory lab-reset {lab}`", "reset_at": None,
                 "hold_until": None}
     elif row.get("class") == "quota":
