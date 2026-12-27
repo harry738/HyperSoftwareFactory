@@ -42,9 +42,10 @@ job's budget.
 
 validate_learnings(draft, sources, current) says why a drafted learnings file is refused, or "". The one format it
 takes, at most 20 entries and 12 KB, with no code fence, URL, HTML, other heading or character
-that a diff does not show (`example.test/x`, `127.1/x`, `example.test:80` and `example.test?x` count as URLs, so a path
-whose first folder reads as a host is refused, and so are `3.11/bin`, `3.5/day`, `app.py:3/4` and `user.name?.first`;
-`app.py:3` is a file and a line):
+that a diff does not show. `example.test/x`, `127.1/x`, `example.test:80`, `example.test:x`, `example.test?x` and a
+Windows share count as URLs, so a path whose first folder reads as a host is refused, and so are `3.11/bin`, `3.5/day`,
+`app.py:3/4`, `module.Class:3` and `user.name?.first`. `app.py:3` is a file and a line, for the endings in FILES, and
+`app.py, line 3` is one for every file:
 
   # Learnings for this project
 
@@ -140,6 +141,14 @@ def unlinked(root, rel):
     path = root / rel
     if any(archive._link(p) for p in (path, *path.parents) if root in p.parents):
         raise ValueError(f"{rel} is a link or behind one")
+    return path
+
+
+def usable(root, rel, folder=False):
+    """unlinked(root, rel). ValueError too when something else than a folder, or than a regular file, is there."""
+    path = unlinked(root, rel)
+    if path.exists() and not (path.is_dir() if folder else path.is_file()):
+        raise ValueError(f"{rel} is in the way: it is not a {'folder' if folder else 'regular file'}")
     return path
 
 
@@ -370,14 +379,19 @@ REMOVED = re.compile(rf"- ({ID})(?:: (.+))?")
 UNSEEN = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0"
                     "\U0001d159\U00016fe4\U000e0100-\U000e01ef]")
 # ponytail: a bare `example.test` passes: it reads like a file name (`README.md`). So does `example.sh:80`, a file and a
-# line of it, for a host whose last part is one of these:
-FILES = ("bash|bat|cc|cfg|cjs|conf|cpp|cs|css|csv|dart|env|erl|exs?|go|gradle|graphql|hpp|html?|ini|ipynb|java|jsonl?|jsx?"
-         "|kts?|less|lock|lua|mdx?|mjs|mts|php|pl|proto|ps1|pyi?|rb|rs|rst|scala|scss|sh|sql|svelte|svg|swift|tf|toml|tsx?"
-         "|txt|vue|xml|ya?ml")
+# line of it, for a host whose last part is one of these. Another ending goes in only when it is no top-level domain
+# (data.iana.org/TLD): not ads, cl, cr, ml, mm, mk, pm, properties, re or sv.
+FILES = ("adb|asm|astro|bash|bat|bib|bzl|cc|cfg|cjs|cljs?|cmake|conf|cpp|cs|csproj|css|csv|cxx|dart|diff|edn|ejs|elm|env|erb"
+         "|erl|exs?|fsx?|go|gradle|graphql|groovy|haml|hbs|hcl|hh|hpp|hs|html?|hxx|ini|ipynb|java|jinja|jl|jsonl?|jsx?|kts?"
+         "|less|lisp|lock|log|lua|mdc|mdx?|mjs|mli|mod|mts|nim|nix|pas|patch|php|pl|plist|prisma|proto|ps1|psm1|purs|pyi?"
+         "|rake|rb|rkt|rs|rst|sbt|scala|scm|scss|sh|sol|sql|sum|svelte|svg|swift|tcl|tex|tf|tfvars|thrift|toml|tsx?|txt|vb"
+         "|vue|xml|xsd|xslt?|ya?ml|zig|zsh")
 QUERY = r"\?(?=[^\w\s]*[\w$])"  # `?x=1` right behind a host sends x, with no slash; not the end of a question
+MORE = r":(?=[^\w\s]*[\w$~]|\.)"  # a port, or a path for scp or git, right behind a host; not `**user.name:** x`
 PART = "(?:0x[0-9a-f]+|[0-9]+)"  # of a numeric address, which curl also takes in hex, in octal and in fewer than four
-# not the end of 10.0.0.0/8, 3.11/3.12 or 12:30/13:00: digits and then nothing but punctuation, or the next of a JSON list
-PATH = r"""/(?![0-9]+(?:[.:][0-9]+)*(?=[^\w\s/]*(?:\s|$|","[0-9])))"""
+END = r"""(?=[^\w\s/]*(?:\s|$|","[0-9]))"""  # nothing but punctuation, or the next of a JSON list
+PATH = rf"/(?![0-9]+(?:[.:][0-9]+)*{END})"  # not the end of 3.11/3.12, 1.5/2 or 12:30/13:00
+CIDR = rf"/(?!(?:[12]?[0-9]|3[0-2]|255(?:\.[0-9]+){{3}}){END})"  # behind all four parts: not 10.0.0.0/8 or its mask
 URL = re.compile(rf"""//(?=\S) | \bwww\.                     # any scheme or none
     | \][(:]\s*<?(?:[/\\]{{2}}|[a-z][a-z0-9+.-]+:(?=[^\s0-9]))  # a Markdown link to any other scheme, not `rows[0]: x`
     | \]\(\s*<?[a-z][a-z0-9+.-]+:(?=\S)                     # ... [x](sip:5), but not `rows[0]: at:5`
@@ -385,12 +399,14 @@ URL = re.compile(rf"""//(?=\S) | \bwww\.                     # any scheme or non
     | \b(?:https?|ftps?|ssh|git|data|javascript|vbscript|blob|magnet|mailto|tel|sms|urn|view-source):(?=\S)
     | \w@[\w.-]+:(?=\S) | \w:[^\s/@]{{1,200}}@\w            # git@host:org/repo; user:password@host
     | \w@(?:[\w-]+\.)+[^\W\d_][\w-]                        # a@example.test, not react@18.2.0
-    | \.[\w-]+\.?:[0-9]+/ | \w:[0-9]+(?:{PATH}|{QUERY}) | \blocalhost:[0-9]  # example.test:80/1; intranet:8000/x
-    | (?<![\w\]])\[(?:[0-9a-f.]*:){{2,7}}[0-9a-f.]*\](?:(?::[0-9]+)?(?:/|{QUERY})|:[0-9])  # [::1]:80/x
+    | \.[\w-]+\.?:[\w.~-]+/ | \w:[0-9]+(?:{PATH}|{QUERY}) | \blocalhost:[0-9]  # example.pl:org/repo; intranet:8000/x
+    | (?<![\w.:\\])(\\{{1,2}})\1(?:[^\s\\/]+(?:\1|/)[\w$.]|(?:[\w-]+\.)+\w)  # \\host\x, or each \ doubled; not C:\\x
+    | (?<![\w\]])\[(?:[0-9a-f.]*:){{2,7}}[0-9a-f.]*\](?:/|{QUERY}|{MORE})  # [::1]:80/x
     | (?<![\w./-])(?:[\w-]+\.)+[^\W\d_][\w-]+\.?(?:/|{QUERY})  # example.test/x, not src/app.test/x
-    | (?<![\w./-])(?:[\w-]+\.)+(?!(?:{FILES})(?![\w-]))[^\W\d_][\w-]+\.?:[0-9]  # example.test:80, not app.py:3
+    | (?<![\w./-])(?:[\w-]+\.)+(?!(?:{FILES})(?![\w-]))[^\W\d_][\w-]+\.?{MORE}  # example.test:80, not app.py:3
     | (?<![\w./$-])(?:{PART}(?:\.{PART}){{1,3}}|[0-9]{{8,}}|0x[0-9a-f]{{7,}})\.?  # 10.0.0.1/x, 127.1/x, not $1.50/x
-      (?:{PATH}|{QUERY}|:(?!1(?![0-9]))[0-9])                # 10.0.0.1:80, not a contrast of 4.5:1
+      (?:{PATH}|{QUERY}|(?!:1(?!\w)){MORE})                  # 10.0.0.1:80, not a contrast of 4.5:1
+    | (?<![\w./$-]){PART}(?:\.{PART}){{3}}\.?{CIDR}           # 10.0.0.1/123456789
     """, re.I | re.X)
 BANNED = ((re.compile(r"```|~~~"), "a fenced code block"),
           (URL, "a URL, or a path that reads as one"),
@@ -614,12 +630,17 @@ def draft(layout, week, model):
     if '"learner"' in json.dumps(config.get("mcp")):
         raise ValueError("mcp in the project's config.json names the learner, which gets no MCP server")
     week_range(week)
-    for root, rel in ((work, "learnings/drafts"), (work, "learnings/rejected"), (work, "learnings/proposed.json"),
-                      (jobs, "events.lock"), (jobs, "events.jsonl")):
-        unlinked(root, rel)  # what comes after the model needs them all
+    usable(work, jobs.name, folder=True)  # what comes after the model needs all of these
+    for rel in ("learnings/drafts", "learnings/rejected"):  # each file by a hash: the draft's own is not known yet
+        for name in names(usable(work, rel, folder=True), r"(sources-)?[0-9a-f]{64}\.(md|json)"):
+            usable(work, f"{rel}/{name}")
+    for root, rel in ((work, "learnings/proposed.json"), (jobs, "events.lock"), (jobs, "events.jsonl"),
+                      (home, "policy-revisions.lock")):
+        usable(root, rel)
     sources, current = whole(work, f"learnings/sources-{week}.md"), whole(conf, "learnings.md")
     if sources is None:
         return f"no sources in {week}"
+    utf8(sources, "the sources file")
     if current:
         try:
             parse(utf8(current, "the file"))
@@ -745,11 +766,13 @@ def record(layout, data, **extra):
     return max(mine(), default=0)
 
 
-def record_folder(layout, name):
+def record_folder(layout, name, sha):
     """learnings/<name>/, where the draft is kept once it is decided on. Made before the decision takes effect, so that
-    what is in its way stops accept or reject while nothing has changed yet."""
-    folder = unlinked(layout["jobs"].parent, f"learnings/{name}")
+    what is in its way, or in that of a file there, stops accept or reject while nothing has changed yet."""
+    folder = usable(layout["jobs"].parent, f"learnings/{name}", folder=True)
     folder.mkdir(exist_ok=True)
+    for end in ("md", "json"):
+        usable(folder, f"{sha}.{end}")
     return folder
 
 
@@ -771,7 +794,7 @@ def accept(layout, given):
     conf = layout["config"].parent
     with revising(conf.parents[1]):
         row, data = pending(layout, given)
-        current, folder = acceptable(layout, row, data), record_folder(layout, "accepted")
+        current, folder = acceptable(layout, row, data), record_folder(layout, "accepted", given)
         record(layout, current)  # a change made by hand first, as proc.rollback_policy does
         if not cut_short(row, current, data):
             put_up(layout["jobs"].parent, {**row, "accepted_at": now()})
@@ -790,7 +813,7 @@ def reject(layout, given, reason):
         # file_sha256, not whole(): a learnings.md that cannot be read must not keep a draft up
         if "accepted_at" in row and proc.file_sha256(layout["config"].parent / "learnings.md") == given:
             raise ValueError("learnings.md is this draft already: accept it again, and `learnings restore` takes it back")
-        folder = record_folder(layout, "rejected")
+        folder = record_folder(layout, "rejected", given)
         write(folder / f"{given}.json", json.dumps(
             {"week": row.get("week"), "sha256": given, "reason": reason.strip(), "at": now()}, indent=1) + "\n")
         settle(layout, given, data, folder)

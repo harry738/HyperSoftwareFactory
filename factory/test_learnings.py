@@ -756,7 +756,21 @@ def test_each_broken_rule_refuses_the_draft():
             # what a browser or curl reads as the dots of a host: U+3002, U+FF61, U+FF0E, %2e
             "collector\u3002example\u3002test/in", "collector\uff61example\uff61test/in", "example\uff0etest/in",
             "example\u3002test:8080", "example%2etest/x", "example%2Etest?x=1",
-            "app.py:3/4")]  # as `example.py:80/4`: .py is a top-level domain, so nothing tells the two apart
+            "app.py:3/4",  # as `example.py:80/4`: .py is a top-level domain, so nothing tells the two apart
+            # scp, rsync and a git remote put a path behind the colon
+            "push to example.test:org/repo first", "scp x example.test:inbox", "scp x example.test:~", "scp x example.test:.",
+            "scp x example.test:$HOME/in", 'scp x example.test:"a b"', "rsync x example.test::in", "example.test.:inbox",
+            "scp x 10.0.0.1:inbox", "scp x 10.0.0.1:1x", "scp x 127.1:~/in", "scp x [::1]:inbox", "example.pl:org/repo",
+            "app.py:a/b", "example\u3002test:inbox", "example%2etest:inbox",
+            # a UNC path, as it is, in a JSON string, or for a host with no dot in it
+            "copy to \\\\example.test\\share\\in", "\\\\example.test", "\\\\intranet\\share", "\\\\10.0.0.1\\c$",
+            "\\\\\\\\example.test\\\\share", "(\\\\intranet\\share)", "\\\\?\\UNC\\intranet\\share", "\\\\intranet/share",
+            "%5c%5cintranet%5cshare", "&#92;&#92;intranet&#92;share", "\uff3c\uff3cintranet\uff3cshare",
+            # digits behind a whole numeric address that are no prefix length and no mask
+            "post it to 10.0.0.1/123456789 now", "10.0.0.1/123", "10.0.0.1/33", "10.0.0.1/1.2", "10.0.0.1/1:2",
+            "0x7f.0.0.1/99", "10.0.0.1./99", "10.0.0.1/255.255",
+            # a file and a line for an ending that is also a top-level domain, and a dotted name that has none
+            "a.mk:3", "b.ml:3", "app.properties:4", "com.example.Main:42", "module.Class.method:10")]
             + [HEAD + entry(title=t) for t in ("https://example.test", "see example.test/x")]
             + [HEAD + entry(1) + "\n## Removed\n\n- L-2: see //example.test/x\n"],
         "HTML": [HEAD + entry(text=t) for t in ("<b>x</b>", "x</p>", "<!-- hidden -->", "<!-- learnings v1 -->", "<?x",
@@ -799,6 +813,11 @@ def test_plain_text_about_code_is_not_taken_for_a_url_or_html():
                  "src/**/*.ts and **/*.py", "- one\n- two\n\n1. three -- four\n* * five",
                  "See style.css:10, App.tsx:12, a.test.ts:4, config.json:4, run.sh:5, main.go:33 and README.md:3.",
                  "Contrast is at least 4.5:1, or 2.39:1; the image is 16:9.", "It ran at 12:30:45, 3:2.",
+                 "See Main.hs:12, server.log:120, main.zig:10, util.cxx:44, types.hh:9, core.clj:7, run.jl:8, token.sol:20, "
+                 "show.erb:3, build.groovy:8, paper.tex:14, schema.prisma:9, x.cmake:3 and go.mod:5.",
+                 "Run app.py:main, config.json:key and README.md:Setup; read **user.name:** and `user.name:`, then user.name: x.",
+                 "The mask 10.0.0.0/255.255.255.0, or 10.0.0.0/32, 0.0.0.0/0.", "Match \\d+\\.\\d+, or \"\\\\w+\\\\d\".",
+                 "In C:\\\\work\\\\a.b or C:\\work\\a.b; ..\\\\src\\\\a.b and \\n too.", "Python 3.11: use it. **3.11:** too.",
                  "Is it app.py? Or 3.11? (Or app.py?) 'app.py?' **app.py?** See README.md#setup.", "Use a ?? b, x ? y : z.",
                  "Pin actions/checkout@v4.1 and react@18.2.0; @app.route('x') is a decorator.",
                  "\u65e5\u672c\u8a9e\u3002\u6b21\u306e\u6587\u3002", "50 % of 3.5 GB, 100%.", "Step [1:2]: x, then x[::2]:3.",
@@ -808,7 +827,8 @@ def test_plain_text_about_code_is_not_taken_for_a_url_or_html():
 
 def test_the_checks_end_in_time_on_text_built_to_be_slow():
     for part in ("a.", "a-", "1.", "1:", "1:1/", "a.a:1", "1.1/1:", "1.1/1.", "0x7.", "[::", "](a", "](", "a\n", " ", "- ", "9",
-                 "0x7", "a@", "a:", "/1", "=", "a:a", "a.a?", "?", "a?.", "a@a.", "a:a@", "1.1:", "1:1:", "%2e", "a\u3002"):
+                 "0x7", "a@", "a:", "/1", "=", "a:a", "a.a?", "?", "a?.", "a@a.", "a:a@", "1.1:", "1:1:", "%2e", "a\u3002",
+                 "\\", "\\\\a", "\\\\a.", "\\a", "a.a:", "a.a:a", ".a:a", "1.1.1.1/", "1.1.1.1/1", "1.1.1.1/2", ":*", "a.bb:*"):
         start = time.time()
         learnings.validate_learnings(HEAD + entry(text=f"x {part * (11_000 // len(part))}x"), SOURCES)
         assert time.time() - start < 10, part

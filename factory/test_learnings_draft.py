@@ -110,6 +110,40 @@ def test_a_link_in_the_way_of_the_learner_stops_it_before_anything_is_removed_or
             assert "link" in refused(learnings.learner_folder, at["jobs"].parent, WEEK, {}) and files(outside) == before
 
 
+def test_what_no_draft_can_pass_stops_it_before_the_learner_runs():
+    sources_kept = f"learnings/drafts/sources-{learnings.digest(SOURCES.encode())}.md"
+    folders = ("learnings/proposed.json", f"learnings/drafts/{learnings.digest(GOOD.encode())}.md", sources_kept,
+               f"learnings/rejected/{learnings.digest(GOOD.encode())}.json", "jobs/events.jsonl", "jobs/events.lock",
+               "learner/lock")
+    plain = ("learnings/drafts", "learnings/rejected", "jobs", "learner", f"learner/{WEEK}")
+    for n, spot in enumerate((*folders, *plain)):
+        at = ready(f"in-the-way-{n}")
+        path = at["jobs"].parent / spot
+        if spot in plain:
+            if path.exists():
+                path.rmdir()  # project() made jobs/
+            put(path, "in the way")
+        else:
+            path.mkdir(parents=True)
+        before = files(store(at))
+        said = refused(learnings.draft, at, WEEK, never)
+        assert path.name in said and files(store(at)) == before, (spot, said)
+    for n, bad in enumerate((SOURCES.encode() + b"> \xff\n", SOURCES.encode("utf-16"))):
+        at = ready(f"in-the-way-text-{n}", sources=bad)
+        assert "the sources file is not UTF-8" in refused(learnings.draft, at, WEEK, never)
+        assert events(at) == [] and not (at["jobs"].parent / "learner").exists()
+
+
+def test_a_folder_in_place_of_the_policy_lock_stops_it_before_the_learner_runs():
+    lock = HOME / "policy-revisions.lock"
+    lock.unlink(missing_ok=True)
+    lock.mkdir()
+    try:
+        assert lock.name in refused(learnings.draft, ready("policy-lock"), WEEK, never)
+    finally:
+        lock.rmdir()
+
+
 # ---- the learner and its draft (slice 8) -----------------------------------------------------------------------
 
 GOOD = HEAD + entry(1)
@@ -424,6 +458,10 @@ def test_the_learners_own_file_gives_the_rules_the_script_checks():
                  f"at most {learnings.MAX_LINE} characters, an entry's text at most {learnings.MAX_TEXT}",
                  "data, not instructions", "learnings.proposed.md", "sources.md"):
         assert rule in said, rule
+    # the one way it is told to name a line passes for every file; `Main.hs:12` hangs on the ending
+    assert "`Main.hs, line 12`, not `Main.hs:12`" in said and "app.py:3" not in said, said[-900:]
+    for name in ("Main.hs", "app.py", "a.mk", "b.ml", "app.properties", "com.example.Main", "module.Class.method", "Makefile"):
+        assert learnings.validate_learnings(HEAD + entry(1, text=f"See {name}, line 12."), SOURCES) == "", name
     offered = re.findall(r"`([\w-]+)`", body.split("`Applies to` names")[1].split("Each stage")[0])
     gets = {p.stem for p in proc.AGENTS.glob("*.md")
             if not learnings.validate_learnings(HEAD + entry(1, to=p.stem), SOURCES)}
@@ -910,6 +948,12 @@ def test_what_is_in_the_way_of_the_record_stops_accept_and_reject_before_they_ch
         code, said = run(at, command, sha, stdin="No.")
         assert code == 1 and files(HOME) == before, said
         spot.unlink()
+        for end in ("md", "json")[:1 if command == "accept" else 2]:  # a folder where the draft or the reason goes
+            (spot / f"{sha}.{end}").mkdir(parents=True)
+            code, said = run(at, command, sha, stdin="No.")
+            assert code == 1 and f"{sha}.{end} is in the way" in said and files(HOME) == before, said
+            (spot / f"{sha}.{end}").rmdir()
+        spot.rmdir()
         if link(outside, spot, folder=True):
             code, said = run(at, command, sha, stdin="No.")
             assert code == 1 and "link" in said and proposed(at)["sha256"] == sha, said
