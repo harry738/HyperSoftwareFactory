@@ -156,10 +156,11 @@ def test_no_command_lets_the_branch_choose_what_is_left_out():
 
 def test_the_engine_configuration_is_there_and_ignores_nothing():
     named = {path for _, _, command, _ in every() for path in re.findall(r"/engine/(\S+)", " ".join(command))}
-    assert named == {p.name for p in scan_step.ENGINE.iterdir()} == {"gitleaks.toml", "osv-scanner.toml", "empty"}, named
+    assert named == {p.name for p in scan_step.ENGINE.iterdir()} == {"gitleaks.toml", "osv.toml", "empty"}, named
     assert (scan_step.ENGINE / "empty").read_bytes() == b""
     assert tomllib.loads((scan_step.ENGINE / "gitleaks.toml").read_text(encoding="utf-8")) == {"extend": {"useDefault": True}}
-    assert tomllib.loads((scan_step.ENGINE / "osv-scanner.toml").read_text(encoding="utf-8")) == {}
+    assert tomllib.loads((scan_step.ENGINE / "osv.toml").read_text(encoding="utf-8")) == {}
+    assert not any(scan_step.suppression(p.name) for p in scan_step.ENGINE.iterdir()), "a change here is no suppression"
 
 
 # slice 6c: the step
@@ -173,19 +174,23 @@ class Stopped(Exception):
 
 
 class Scanners:
-    """Stand-ins for the three tools, on the folders their containers would mount. Each leaves out what a branch can
-    make the real one leave out. `instead` maps "<tree>-<report>" to a function of the report's path, run in its place."""
-    def __init__(self, work):
-        self.trees, self.run = work / "runs" / JOB / "gate" / "scan", work / "runs" / JOB / "scan"
-        self.ran, self.instead, self.seen = [], {}, None
+    """Stand-ins for the three tools, on the folders that container() mounts from the volume. Each leaves out what a
+    branch can make the real one leave out. `instead` maps "<tree>-<report>" to a function of the report's path, run in
+    its place."""
+    def __init__(self, volume):
+        self.volume, self.ran, self.instead, self.seen = volume, [], {}, None
 
-    def __call__(self, command):
+    def __call__(self, command, db):
+        mounts = " ".join(options(container(command, db), "--mount"))
+        self.at = {target: self.volume / path for target, path in re.findall(r"dst=([^,]+),volume-subpath=([^,]+),", mounts)}
+        assert all(folder.is_dir() for folder in self.at.values()), "docker refuses a subpath that is not there"
+        self.trees = self.at["/work"]
         tree, name = next((t, n) for t, fixed in scan_step.COMMANDS.items() for n, c in fixed.items() if c == command)
         self.ran.append(f"{tree}-{name}")
         if self.seen:
             self.seen(tree, name)
-        assert list((self.run / "out").iterdir()) == [], "a run sees nothing of the one before"
-        report = self.run / "out" / f"{name}.json"
+        assert list(self.at["/out"].iterdir()) == [], "a run sees nothing of the one before"
+        report = self.at["/out"] / f"{name}.json"
         if self.ran[-1] in self.instead:
             return self.instead[self.ran[-1]](report)
         return getattr(self, name.replace("-", "_"))(tree, report)
@@ -195,7 +200,7 @@ class Scanners:
         return [(p.relative_to(top).as_posix(), p.read_bytes()) for p in sorted(top.rglob("*")) if p.is_file()]
 
     def secrets(self, tree, report):
-        assert (self.run / "in" / "engine" / "gitleaks.toml").is_file()
+        assert (self.at["/engine"] / "gitleaks.toml").is_file()
         found = [("key", path, n) for path, data in self.files(tree)
                  for n, row in enumerate(data.split(b"\n"), 1) if b"token = " in row]
         found = [] if (self.trees / tree / ".gitleaksignore").exists() else found
@@ -217,11 +222,11 @@ class Scanners:
         return 1
 
     def sast(self, tree, report):
-        assert (self.run / "in" / "rules" / "r.yml").is_file()
-        ignore = self.trees / tree / ".semgrepignore"  # with none, semgrep leaves the tests out
+        assert (self.at["/rules"] / "r.yml").is_file()
+        # semgrep looks in the folder it starts in and in the one it scans, and leaves the tests out when it finds none
+        ignore = [(folder / ".semgrepignore").is_file() for folder in (self.trees, self.trees / tree)]
         found = [("r", path, n, "ERROR") for path, data in self.files(tree)
-                 for n, row in enumerate(data.split(b"\n"), 1) if b"eval(" in row
-                 and (ignore.is_file() or "tests/" not in path)]
+                 for n, row in enumerate(data.split(b"\n"), 1) if b"eval(" in row and (all(ignore) or "tests/" not in path)]
         report.write_bytes(semgrep(*found, tree=tree))
         return 0
 
@@ -229,16 +234,18 @@ class Scanners:
 class Project:
     """A project's part of the work volume, with an engine clone that is somewhere else."""
     def __init__(self, repo, git, tmp):
-        self.repo, self.git, self.work, self.rules = repo, git, tmp / "work", tmp / "semgrep"
+        self.repo, self.git, self.work, self.rules = repo, git, tmp / "demo", tmp / "semgrep"
         self.round, self.raw = self.work / "jobs" / JOB / "round-1", self.work / "jobs" / JOB / "assurance" / "round-1"
         self.round.mkdir(parents=True)
         (self.work / "caches" / "osv" / DB).mkdir(parents=True)
         self.rules.mkdir()
         (self.rules / "r.yml").write_text("rules: []\n", encoding="utf-8")
-        self.scanners = Scanners(self.work)
+        self.scanners, self.shas = Scanners(tmp), {}
 
     def sha(self, name):
-        return self.git("rev-parse", name).decode().strip()
+        if name not in self.shas:
+            self.shas[name] = self.git("rev-parse", name).decode().strip()
+        return self.shas[name]
 
     def step(self, base="base", commit="tip", **more):
         """The verdict, with the runs it took in self.ran."""
@@ -293,15 +300,19 @@ def test_a_new_secret_with_a_file_to_hide_it_fails():
 def test_each_way_to_add_a_suppression_fails_and_taking_one_out_does_not():
     old = {"a.py": b"x = 1\n", "sub/.semgrepignore": b"one\ntwo\n", "rules": b"[allowlist]\npaths = ['.*']\n"}
     marker = b"x = 1  # gitleaks" + b":allow\n"  # in two parts, or this file would be a failure too
-    for change in ({"sub/deep/.gitleaks.toml": b"x\n"}, {"osv-scanner.toml": b""}, {"sub/.semgrepignore": b"one\n"},
-                   {"rules": None, ".gitleaks.toml": old["rules"]}, {".gitleaksignore": (b"120000", b"rules")},
-                   {"sub/.semgrepignore": (b"755", old["sub/.semgrepignore"])}, {".Gitleaksignore": b"x\n"},
-                   {".semgrepignore/a.py": b"x = 1\n"}, {"a.py": marker}):
-        with project(*two(old, change)) as p:
-            assert p.step() == "FAIL" and "suppression added" in p.record(), (change, p.record())
-    for change in ({"sub/.semgrepignore": None}, {"b.gitleaksignore": b"x\n"}, {"gitleaks.toml": b"x\n"}):
-        with project(*two(old, change)) as p:
-            assert p.step() == "PASS", (change, p.record())
+    adds = [{"sub/deep/.gitleaks.toml": b"x\n"}, {"osv-scanner.toml": b""}, {"sub/.semgrepignore": b"one\n"},
+            {"rules": None, ".gitleaks.toml": old["rules"]}, {".gitleaksignore": (b"120000", b"rules")},
+            {"sub/.semgrepignore": (b"755", old["sub/.semgrepignore"])}, {".Gitleaksignore": b"x\n"},
+            {".semgrepignore/a.py": b"x = 1\n"}, {"a.py": marker}]
+    not_one = [{"sub/.semgrepignore": None}, {"b.gitleaksignore": b"x\n"}, {"gitleaks.toml": b"x\n"}]
+    with project((b"base", [], old), *((b"tip%d" % n, [b"base"], change) for n, change in enumerate(adds + not_one))) as p:
+        for n, change in enumerate(adds + not_one):
+            verdict = p.step(commit=f"tip{n}")
+            assert verdict == ("FAIL" if change in adds else "PASS"), (change, p.record())
+            assert ("suppression added" in p.record()) == (change in adds), (change, p.record())
+    # one that the base has taken out since is not added by a branch that still has it
+    with project((b"old", [], old), (b"base", [b"old"], {"sub/.semgrepignore": None}), (b"tip", [b"old"], {"b.py": b"y\n"})) as p:
+        assert p.step() == "PASS", p.record()
     # the marker is in the history when a later commit takes it out; the one of the base is not the branch's
     with project((b"base", [], {"b.py": marker}), (b"one", [b"base"], {"a.py": marker}), (b"tip", [b"one"], {"a.py": None})) as p:
         assert p.step() == "FAIL" and "`a.py:1`" in p.record(), p.record()
@@ -380,30 +391,44 @@ def test_a_path_that_leaves_the_tree_or_hides_in_it_fails():
         inner = p.git("rev-parse", "tip^{tree}").strip()
         for name in (b"..", b".", b".git", b".GIT"):  # gitleaks skips a folder called .git
             tree = p.git("mktree", input=b"040000 tree %s\t%s\n" % (inner, name)).strip().decode()
-            p.git("update-ref", "refs/heads/odd", p.git("-c", "user.name=t", "-c", "user.email=t@example.test", "commit-tree",
-                                                        "-m", "odd", "-p", "base", tree).strip().decode())
+            p.shas["odd"] = p.git("-c", "user.name=t", "-c", "user.email=t@example.test", "commit-tree", "-m", "odd", "-p",
+                                  "base", tree).strip().decode()
             assert p.step(commit="odd") == "FAIL" and "cannot be scanned" in p.record(), (name, p.record())
             assert not list(p.work.rglob("a.py")), name
+
+
+def test_two_files_with_one_name_fail():
+    """git lists both, and the second would take the place of the first."""
+    with project(*two({"a.py": KEY}, {"a.py": b"x\n"})) as p, tempfile.TemporaryDirectory() as tmp:
+        tree = p.git("mktree", input=b"".join(b"100644 blob %s\ta.py\n" % p.git("rev-parse", f"{name}:a.py").strip()
+                                              for name in ("base", "tip"))).decode().strip()
+        try:
+            scan_step.write_tree(p.repo, tree, Path(tmp) / "t")
+        except FileExistsError:
+            return
+        raise AssertionError([f.read_bytes() for f in (Path(tmp) / "t").iterdir()])
 
 
 def test_what_moves_in_the_clone_does_not_change_the_result():
     """The engine names two commits. A ref with another commit in it, or one that replaces a commit, is not read."""
     with project((b"base", [], {"a.py": b"x\n"}), (b"tip", [b"base"], {"a.py": b"x\n" + KEY}), (b"clean", [b"base"], {})) as p:
-        base, tip = p.sha("base"), p.sha("tip")
+        assert p.step() == "FAIL"
+        before = {f.name: f.read_bytes() for f in (p.raw / "scans").iterdir()}
+        shutil.rmtree(p.work / "caches" / "scan")
+        tip = p.sha("tip")  # p.step goes on naming the two commits it named above
         p.git("replace", tip, "clean")
         p.git("replace", p.git("--no-replace-objects", "rev-parse", f"{tip}^{{tree}}").decode().strip(),
               p.git("rev-parse", "base^{tree}").decode().strip())
         for name in ("tip", "base"):
             p.git("update-ref", f"refs/heads/{name}", "clean")
-        p.sha = lambda name: {"base": base, "tip": tip}[name]
-        assert p.step() == "FAIL" and "| secrets | `key` | `a.py` | 2 |" in p.record(), p.record()
+        assert p.step() == "FAIL" and {f.name: f.read_bytes() for f in (p.raw / "scans").iterdir()} == before, p.record()
 
 
 def test_a_commit_is_a_full_hash():
     with project(*two({}, {"a.py": KEY})) as p:
         for bad in ("tip", "HEAD", "", None, p.git("rev-parse", "--short", "tip").decode().strip(), "--output=x",
                     p.git("rev-parse", "tip").decode()):
-            p.sha = lambda name, bad=bad: bad if name == "tip" else "0" * 40
+            p.shas["tip"] = bad
             try:
                 p.step()
             except ValueError as e:
@@ -422,9 +447,8 @@ def delete_object(p, name):
 
 def test_a_git_that_fails_is_never_a_clean_scan():
     with project(*two({"a.py": b"x\n"}, {"b.py": b"y\n"})) as p:
-        real = p.sha
-        p.sha = lambda name: "1" * 40 if name == "tip" else real(name)
-        assert p.step() == "FAIL" and "git ls-tree" in p.record() and "failed, exit" in p.record(), p.record()
+        p.shas["tip"] = "1" * 40
+        assert p.step() == "FAIL" and "git ls-tree failed" in p.record(), p.record()
     with project(*two({"a.py": b"x\n", "old": b"old\n"}, {"b.py": b"y\n"})) as p:
         delete_object(p, "base:old")  # git cat-file says so and exits 0
         assert p.step() == "FAIL" and "git cat-file" in p.record() and p.ran == [], p.record()
@@ -434,7 +458,17 @@ def test_a_git_that_fails_is_never_a_clean_scan():
         delete_object(p, "one:k.py")
         cut = subprocess.run(["git", "-C", str(p.repo), *scan.LOG, "base..tip"], capture_output=True)
         assert cut.returncode and [text for _, _, text in scan.added_lines(cut.stdout).values()] == [b"z"], cut
-        assert p.step() == "FAIL" and "log --format" in p.record() and "did not finish" in p.record(), p.record()
+        assert p.step() == "FAIL" and "git log failed" in p.record(), p.record()
+
+
+def test_what_is_too_large_to_read_fails():
+    limit, scan_step.SIZE_LIMIT = scan_step.SIZE_LIMIT, 500
+    try:
+        with project((b"base", [], {"a.py": b"x\n"}), (b"one", [b"base"], {"big": b"x\n" * 251}), (b"tip", [b"one"], {"big": None})) as p:
+            assert p.step(commit="one") == "FAIL" and "too large to scan: 'big'" in p.record(), p.record()
+            assert p.step() == "FAIL" and "range.patch is too large" in p.record(), "it is in the history"
+    finally:
+        scan_step.SIZE_LIMIT = limit
 
 
 def test_a_run_that_fails_or_leaves_no_report_fails():
@@ -491,6 +525,14 @@ def test_a_stop_leaves_no_verdict_and_no_tree():
         assert (p.round / "merge-scans.md").exists() and list((p.work / "caches" / "scan").rglob("*.json"))
 
 
+def test_what_a_killed_gate_left_is_not_scanned():
+    with project(*two({"a.py": b"x\n"}, {"b.py": b"y\n"})) as p:
+        for left in ("gate/scan/candidate", "gate/scan/base", "scan/out", "scan/in/rules"):
+            (p.work / "runs" / JOB / left).mkdir(parents=True)
+            (p.work / "runs" / JOB / left / "old.py").write_bytes(KEY)
+        assert p.step() == "PASS", p.record()
+
+
 def test_the_merge_gate_has_a_record_of_its_own():
     with project(*two({"a.py": b"x\n"}, {"b.py": KEY})) as p:
         assert p.step(commit="base") == "PASS" and p.step(merge=True) == "FAIL"
@@ -520,6 +562,13 @@ def test_the_base_is_scanned_once_for_what_it_was_scanned_with():
             assert p.step() == "PASS" and p.ran[:3] == first, "the engine's configuration is another"
         finally:
             scan_step.ENGINE = engine
+        for module in (scan, scan_step):  # an update of the engine: other commands, or other fingerprints
+            file, module.__file__ = module.__file__, str(p.work / "other.py")
+            try:
+                (p.work / "other.py").write_text(f"# {module.__name__}\n", encoding="utf-8")
+                assert p.step() == "PASS" and p.ran[:3] == first, module
+            finally:
+                module.__file__ = file
 
 
 def test_a_cached_base_that_is_not_whole_is_scanned_again():
@@ -578,7 +627,7 @@ def test_what_the_branch_named_cannot_write_the_record():
         text = p.record()
         assert text.isascii() and text.count("SCANS: PASS") == text.count("\\nSCANS: PASS\\n") and len(text) < 3000, text
         (row,) = [row for row in text.split("\n") if "a.py" in row]
-        assert row.count("|") == 7 and row.count("`") % 2 == 0 and row.startswith("| sast | `x"), row
+        assert row.count("|") == 7 and row.count("`") == 6 and row.startswith("| sast | `x"), row
         assert p.findings()["sast"]["new"][0]["rule"] == rule, "the engine's own record has it whole"
 
 

@@ -11,8 +11,8 @@
 step takes the engine's own clone (`repo`), the project's work folder <home>/work/<project> (`work`), two full commit
 hashes, the policy of each kind (scan.judge), the scanner image by digest, the version of the vulnerability database and
 the project's semgrep/ folder (`rules`). It writes the files of both commits and range.patch itself, so nothing a
-container wrote is scanned, and calls run(command) once per scan: that starts container() for the command, waits, and
-returns its exit code, 124 when it ran too long. An exception that is not an OSError, ValueError or SubprocessError, such
+container wrote is scanned, and calls run(command, db) once per scan: that starts container() for the two, waits, and
+returns its exit code, 124 when it ran too long (db is None for a command that takes no database). An exception that is not an OSError, ValueError or SubprocessError, such
 as the gate's own for a stop file, goes through: there is then no record. Every other failure is a FAIL.
 
   jobs/<job>/round-<n>/scans.md               the record (merge-scans.md with `merge`): counts, and the place of each new
@@ -53,7 +53,7 @@ TREES, RUN, OSV = "runs/{}/gate/scan", "runs/{}/scan", "caches/osv"  # in <home>
 GITLEAKS = ("gitleaks", "detect", "--no-git", "--no-banner", "--redact", "--ignore-gitleaks-allow", "--exit-code", "3",
             "--config", "/engine/gitleaks.toml", "--gitleaks-ignore-path", "/engine/empty", "--report-format", "json")
 # --offline: no call analysis (it runs build tools) and no lookup on the network. --no-ignore: a .gitignore hides nothing
-OSV_SCANNER = "exec osv-scanner scan source --offline --no-ignore --config /engine/osv-scanner.toml --format json"
+OSV_SCANNER = "exec osv-scanner scan source --offline --no-ignore --config /engine/osv.toml --format json"
 # By default semgrep skips a file over 1 MB, or one its rules are slow on. A run that never ends is the engine's to stop
 SEMGREP = ("semgrep", "scan", "--metrics=off", "--disable-version-check", "--disable-nosem", "--no-git-ignore",
            "--max-target-bytes=0", "--timeout=0", "--config", "/rules", "--json")
@@ -111,7 +111,8 @@ def container(project, job, command, db, image, limits, volume, docker=("docker"
 
 
 GIT_SECONDS = 600
-REPORT_LIMIT = 50_000_000  # bytes of one report, read into memory. OUTPUT_LIMIT is too low: osv-scanner writes each advisory whole
+SIZE_LIMIT = 100_000_000  # bytes of one file, as on GitHub, and of range.patch: both are read into memory
+REPORT_LIMIT = 50_000_000  # bytes of one report. proc.OUTPUT_LIMIT is too low: osv-scanner writes each advisory whole
 ROWS = 50  # of a list in the record, which the builder and the reviewers are given; the engine's own record has them all
 SHA = re.compile(r"[0-9a-f]{40}")
 SEVERITIES = (None, "critical", "high", "medium", "low", "error", "warning", "info")
@@ -125,7 +126,8 @@ def git(repo, *args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE):
     done = subprocess.run(["git", "--no-replace-objects", *args], cwd=repo, stdin=stdin, stdout=stdout,
                           stderr=subprocess.PIPE, timeout=GIT_SECONDS)
     if done.returncode:
-        raise scan.ScanError(f"`git {' '.join(args)}` failed, exit {done.returncode}: "
+        word = next(arg for arg in args if arg[0] != "-" and "=" not in arg)  # scan.LOG has options before it
+        raise scan.ScanError(f"git {word} failed, exit {done.returncode}: "
                              + done.stderr.decode("utf-8", "replace").strip()[-200:])
     return done.stdout
 
@@ -160,9 +162,11 @@ def write_tree(repo, commit, folder):
         blobs.seek(0)
         for oid, path in files:
             head = blobs.readline().split()  # "<object> blob <size>", or "<object> missing" and exit 0
-            data = blobs.read(int(head[2]) + 1) if head[:2] == [oid, b"blob"] else b""  # ponytail: one file in memory
-            if not data or len(data) != int(head[2]) + 1:  # each ends with a newline of git's own
+            if head[:2] != [oid, b"blob"]:
                 raise scan.ScanError(f"git cat-file did not give {path!r}")
+            if int(head[2]) > SIZE_LIMIT:
+                raise scan.ScanError(f"too large to scan: {path!r}")
+            data = blobs.read(int(head[2]) + 1)  # git ends each with a newline of its own
             (folder / path).parent.mkdir(parents=True, exist_ok=True)
             with open(folder / path, "xb") as f:  # x: two names that are one file here fail
                 f.write(data[:-1])
@@ -175,7 +179,7 @@ def write_tree(repo, commit, folder):
 def suppressions(repo, base, commit, patch):
     """What the branch adds that could keep a finding out of a scan. The files are not in the trees and the marker is
     ignored, so none of it works; it is a failure because it was tried."""
-    changed = git(repo, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=d", f"{base}...{commit}")
+    changed = git(repo, "diff", "--name-only", "-z", "--diff-filter=d", f"{base}...{commit}")
     found = [path for path in map(os.fsdecode, changed.split(b"\0")[:-1]) if suppression(path)]
     found += [f"{path}:{line}" for path, line, text in scan.added_lines(patch).values() if ALLOW in text]
     return [f"scanner suppression added: {shown(where)}" for where in found]
@@ -224,7 +228,7 @@ def scanned(run, repo, work, job, base, commit, policies, kinds, image, db, rule
         for name in names:
             proc.remove_tree(out)
             out.mkdir()  # fails if anything is left of the run before
-            code = run(COMMANDS[tree][name])
+            code = run(COMMANDS[tree][name], db if name == "deps" else None)
             report = proc.read_output(out, f"{name}.json", REPORT_LIMIT)
             if report is not None:
                 (raw / f"{tree}-{name}.json").write_bytes(report)
@@ -251,6 +255,8 @@ def scanned(run, repo, work, job, base, commit, policies, kinds, image, db, rule
     left_out = write_tree(repo, commit, trees / "candidate")
     with open(trees / "range.patch", "wb") as f:
         git(repo, *scan.LOG, f"{base}..{commit}", stdout=f)
+        if f.tell() > SIZE_LIMIT:
+            raise scan.ScanError("range.patch is too large to scan")
     patch = (trees / "range.patch").read_bytes()
     problems += suppressions(repo, base, commit, patch)
     names = [name for kind in kinds for name in ((kind, scan.RANGE) if kind == "secrets" else (kind,))]
