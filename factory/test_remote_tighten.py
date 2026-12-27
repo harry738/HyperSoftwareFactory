@@ -255,6 +255,26 @@ def test_pause_all_goes_on_past_a_project_that_fails():
     refused(d.say(f"/ok {d.preview('/pause all')}"), "alpha (PermissionError)")
 
 
+def test_after_a_slow_command_the_settings_are_read_again():
+    d = Engine()
+    d.job()
+
+    def slow(*args):
+        d.now += timedelta(seconds=45)
+        d.central["remote"]["commands"] = ["status"]
+        d.config()
+        return d.run_stop(*args)
+
+    d.actions = d.actions._replace(stop=slow)
+    stop, pause = d.preview(f"/stop alpha {JOB}"), d.preview("/pause alpha")
+    d.envelope(d.said + 1, f"/ok {stop}")
+    d.envelope(d.said + 2, f"/ok {pause}")
+    d.tick()
+    assert len(d.calls) == 1 and d.beat["acked_through"] == d.said + 1, "the second one waits for the next tick"
+    d.tick()
+    assert d.beat["acked_through"] == d.said + 2 and not d.stopped()
+
+
 def test_nothing_runs_without_its_row():
     d = Engine()
     d.job()

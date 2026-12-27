@@ -14,8 +14,8 @@ starts no process.
   audit_refused(path, key, state, refusal, row, now)  a refusal's row, or only a count past 30 an hour for its reason
   audit_hour(path, key, state, now)   the summary rows of an hour that went past that limit, once it is over
   audit_verify(path, key, state_head, heartbeat_head)  what is wrong with the log, or None
-  Service(home, remote_in, remote_out)  one tick() after another: alerts out, the heartbeat and status.json
-  main(argv, home)                    `factory remote init|enroll|unlock|reset-state|audit verify`, for a person at a terminal
+  Service(home, remote_in, remote_out, actions)  one tick() after another: commands in, replies and alerts out
+  main(argv, home, ..., actions)      `factory remote serve`, init, enroll, unlock, reset-state and audit verify
 
 Everything in the inbox is untrusted: the process that writes it talks to Telegram. What is not exactly right raises
 Refused, whose `reason` is a fixed name. A detail never repeats an argument, which could be a one-time code.
@@ -1286,6 +1286,7 @@ RESTING = ("merged", "rejected", "needs-info", "needs-human")  # `job stop` refu
 REMOTE_STOP_WHY = "Stopped by the operator from Telegram."
 PAUSED = "Paused by the operator from Telegram.\n"  # what the stop file says
 PAUSE_SAID = "`factory loop` ends after its current run, and running checks are cancelled."
+RESUME_SAID = "The stop file is removed, but no loop is started: that is `factory loop`, at the desk."
 CHANGED = "changed", "it is not what that approval was for any more, so nothing was done. Send the command again"
 
 
@@ -1324,6 +1325,8 @@ AHEAD = timedelta(minutes=1)  # how far ahead of this clock Hermes's may be
 INBOX_PER_TICK, INBOX_FULL = 20, 500  # envelopes a tick, and files in the inbox that are too many
 GAP_WAIT = 60  # seconds a missing envelope is waited for
 SILENT = ("malformed", "identity")  # refusals without a reply, so whoever tries learns nothing
+# Left out of the audit row's hash of the text: a million tries at the rest of the text would give the code back.
+CODE = re.compile(r"(?<!\S)[0-9]{6}(?!\S)")
 
 
 class Actions(NamedTuple):
@@ -1467,6 +1470,7 @@ class Service:
             self.state["flooded"] = True
             self.audit(decision="flooded", reason=f"more than {INBOX_FULL} files in the inbox")
             return []
+        self.strays.intersection_update(names)
         for name in names:
             if not INBOX_NAME.fullmatch(name) and name not in self.strays:  # 007.json has no place in the order
                 self.strays.add(name)
@@ -1477,8 +1481,11 @@ class Service:
     def inbox(self):
         """Handle the envelopes that wait, in order. One that is missing is waited for and then skipped: a command that
         never came is a command not run."""
+        began = self.clock()
         for seq in self.waiting()[:INBOX_PER_TICK]:
             due, now = self.state["inbox_through"] + 1, self.clock()
+            if (now - began).total_seconds() >= SCAN_EVERY:  # slow commands: the settings and the watchdog come first
+                return
             if seq != due:
                 if self.missing is None or self.missing[0] != due:
                     self.missing = due, now
@@ -1497,7 +1504,7 @@ class Service:
         try:
             envelope = read_envelope(self.remote_in / "in", f"{seq}.json", through)
             row.update({"from": envelope["from"], "chat": envelope["chat"],
-                        "text_sha256": hashlib.sha256(envelope["text"].encode("utf-8")).hexdigest()})
+                        "text_sha256": hashlib.sha256(CODE.sub("<code>", envelope["text"]).encode("utf-8")).hexdigest()})
             check_sender(envelope, self.config)
             sent = datetime.strptime(envelope["at"], TIME).replace(tzinfo=timezone.utc)
             if abs(self.clock() - sent) > timedelta(minutes=self.config["confirm_minutes"]):
@@ -1541,18 +1548,55 @@ class Service:
         """Say what a command will do, and keep it as a request that waits for its /ok."""
         project, job, minutes = command.project, None, self.config["confirm_minutes"]
         if command.cls == "loosen":
-            raise Refused("not built", f"/{command.name} does nothing yet")
+            self.may_loosen()
+            for approval, waits in self.state["pending"].items():
+                if waits["class"] == "loosen":  # so one code lets through one command at most
+                    raise Refused("one at a time", f"/ok or /cancel {approval} first: {_asked(waits)} waits for its code")
         if command.job:
             row["job"] = job = find_job(self.jobs(project), command.job)[0]
-        what, will = self.look(command.name, project, job)
-        row["approval"] = approval = proc.approval(*what)
-        entry = {"command": command.name, "project": project, "job": job, "shown": what[2], "class": command.cls,
+        if command.name == "retry":
+            shown, approval, will = None, *self.look_retry(row, project, job)
+        else:
+            what, will = self.look(command.name, project, job)
+            shown, approval = what[2], proc.approval(*what)
+        row["approval"] = approval
+        entry = {"command": command.name, "project": project, "job": job, "shown": shown, "class": command.cls,
                  "expires": (self.clock() + timedelta(minutes=minutes)).strftime(TIME), "inbox_seq": row["inbox_seq"]}
         there = self.state["pending"].get(approval)
         if there and _asked(there) != _asked(entry):  # an approval is of the job, not of its project
             raise Refused("same approval", f"/ok or /cancel {approval} first: {_asked(there)} waits with the same approval")
         self.state["pending"][approval] = entry
-        return {"decision": "previewed"}, f"{_asked(entry)}: {will}\nTo confirm, send this (it is good for {minutes} min):\n/ok {approval}"
+        return {"decision": "previewed"}, (
+            f"{_asked(entry)}: {will}\nTo confirm, send this (it is good for {minutes} min):\n/ok {approval}"
+            + (" <code>, with the code from your authenticator app" if command.cls == "loosen" else ""))
+
+    def may_loosen(self):
+        """The key of the one-time codes, refused while `resume` and `retry` are locked or without it."""
+        if self.state["locked"] is not False:
+            raise Refused("locked", FLAGS["locked"][1])
+        return read_key(self.folder, "totp.key", TOTP_KEY)
+
+    def look_retry(self, row, project, job):
+        """(the approval, what will happen) from `job retry`'s own preview: only it knows the head the approval is of."""
+        output = self.engine(row, self.actions.job, project, "retry", job)
+        found = re.search(rf"job retry {re.escape(job)} ([0-9a-f]{{16}})\s*$", output)
+        if not found:
+            raise Refused("failed", "`job retry` printed no approval")
+        return found[1], " ".join(clean(line, 400) for line in output[:found.start()].splitlines()).strip()
+
+    def spend(self, code, row):
+        """Check the one-time code of a loosen command. A good one is spent, and saved as spent, before anything runs."""
+        key = self.may_loosen()
+        if code is None:
+            raise Refused("no code", "send /ok, the approval and the 6 digits from your authenticator app")
+        row["totp"] = said = check_totp(self.state, key, code, self.clock())
+        self.save()
+        if self.state["locked"]:
+            raise Refused("wrong code", f"one too many: {FLAGS['locked'][1]}")
+        if said == "replay":
+            raise Refused("code used", "wait for the next one, and send /ok again")
+        if said != "ok":
+            raise Refused("wrong code", "it is not the code of this moment")
 
     def look(self, name, project, job):
         """What a command is about now: (the action, target and `shown` that its approval is of, the same as the
@@ -1567,7 +1611,7 @@ class Service:
             shown = {"paused": is_paused(self.home, project)}
             if shown["paused"] == (name == "pause"):
                 raise Refused("no change", f"{project} is {'already' if shown['paused'] else 'not'} paused")
-            return (name, project, shown), PAUSE_SAID
+            return (name, project, shown), PAUSE_SAID if name == "pause" else RESUME_SAID
         paused = {p: is_paused(self.home, p) for p in self.config["projects"] if p not in self.opted}
         if all(paused.values()):
             raise Refused("no change", "every project that takes commands is already paused")
@@ -1581,31 +1625,36 @@ class Service:
         approval, entry = command.approval, self.waiting_for(command.approval, row)
         name, project, job = entry["command"], entry["project"], entry["job"]
         row.update({"command": name, "class": entry["class"]})
-        parse(_asked(entry), self.config, self.opted)  # the settings may have changed since the preview
+        asked = parse(_asked(entry), self.config, self.opted)  # the settings may have changed since the preview
+        if asked.cls != "tighten":
+            self.spend(command.totp, row)  # with a wrong code the request still waits, until its time is over
         del self.state["pending"][approval]
         self.audit(**row, decision="confirmed")
         if name == "stop":
             what, _ = self.look(name, project, job)
             if not self.actions.approve(self.jobs(project), *what, approval):
                 raise Refused(*CHANGED)
-            said = self.engine(row, self.actions.stop, project, job, REMOTE_STOP_WHY)
-            return {"decision": "ran"}, f"{_asked(entry)}: exit 0. {said}"
-        if project == EVERY:
+            output = self.engine(row, self.actions.stop, project, job, REMOTE_STOP_WHY)
+        elif name == "retry":  # `job retry` checks the approval and logs that itself
+            output = self.engine(row, self.actions.job, project, "retry", job, approval)
+        elif project == EVERY:
             said = self.pause_all(approval)
             return {"decision": "ran", "reason": said}, said
-        switch(self.home, project, name, approval, self.actions.approve)
-        return {"decision": "ran"}, f"{project}: paused"
+        else:
+            switch(self.home, project, name, approval, self.actions.approve)
+            return {"decision": "ran"}, f"{project}: " + ("paused" if name == "pause" else f"resumed. {RESUME_SAID}")
+        return {"decision": "ran"}, f"{_asked(entry)}: exit 0. {clean(output)}"
 
     def engine(self, row, action, *args):
-        """Run one of the engine's commands: the first line it printed. Its exit code goes in the row."""
+        """Run one of the engine's commands: what it printed. Its exit code goes in the row."""
         try:
             code, output = action(*args)
-            row["exit"], said = int(code), clean(output)
+            row["exit"], output = int(code), str(output)
         except Exception as e:  # its text could hold a path
             raise Refused("failed", f"{type(e).__name__}. It may have taken effect all the same: look with /job") from None
         if row["exit"]:
-            raise Refused("failed", f"exit {row['exit']}: {said}")
-        return said
+            raise Refused("failed", f"exit {row['exit']}: {clean(output)}")
+        return output
 
     def pause_all(self, approval):
         """Pause every project that takes commands and is not paused, each with its own approval in its own events.jsonl:
