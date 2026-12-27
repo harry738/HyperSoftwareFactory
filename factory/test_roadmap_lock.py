@@ -1,4 +1,4 @@
-"""Checks that two `roadmap sync` processes never write at once: a sync waits while another holds
+"""Checks that two `roadmap sync` processes never write at once: a sync, or an edit, waits while another holds
 roadmap.lock, and writes through a temp file of its own, not a fixed <name>.tmp.
 
 Run from anywhere: python factory/test_roadmap_lock.py
@@ -34,6 +34,26 @@ def test_a_sync_waits_for_the_lock():
     out, err = p.communicate(timeout=60)
     assert p.returncode == 0, (out, err)
     assert h.runs()[-1]["outcome"] == "ok"
+
+
+def test_an_edit_waits_for_the_lock():
+    h = Home(roadmap(item("R1.1")))
+    env = {**os.environ, "FACTORY_HOME": str(h.root), "PYTHONDONTWRITEBYTECODE": "1",
+           "FACTORY_GH": f"{PY} {(h.stand / 'fake_gh.py').as_posix()}"}
+    env.pop("FACTORY_PROJECT", None)
+    path, log = h.conf / "roadmap.json", h.conf / "roadmap.edits.jsonl"
+    before = path.read_bytes()
+    with open(h.conf / "roadmap.lock", "w") as held:
+        assert proc.lock(held, wait=False)
+        p = subprocess.Popen([sys.executable, str(FACTORY), "roadmap", "project-alpha", "pin", "R1.1"], env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(3)
+        assert p.poll() is None, ("the edit finished while another held roadmap.lock", p.communicate())
+        assert path.read_bytes() == before and not log.exists()
+    out, err = p.communicate(timeout=60)
+    assert p.returncode == 0, (out, err)
+    assert json.loads(path.read_text(encoding="utf-8"))["items"][0]["pinned"] is True
+    assert len(log.read_text(encoding="utf-8").splitlines()) == 1
 
 
 def test_a_sync_does_not_use_a_fixed_tmp_name():
