@@ -4,7 +4,8 @@ Usage, as the only process of its container (slice 6b of the design; until that 
 
   python hermes.py   relay between Telegram and the drop folders /run/remote-in and /run/remote-out until it is killed
 
-  TELEGRAM_BOT_TOKEN   the bot's token, the only secret here. It is in no file and no log line that Hermes writes
+  TELEGRAM_BOT_TOKEN   the bot's token, the only secret here. It is in no file and no log line that Hermes writes, so a
+                       message that holds its secret part is dropped, however that is broken up
   HERMES_USER_ID       the operator's numeric Telegram id
   HERMES_CHAT_ID       the id of the operator's private chat with the bot, which Telegram makes the same number
   HTTPS_PROXY          the way out, the egress proxy
@@ -13,7 +14,8 @@ Each round is one getUpdates and one tick. A text message of that user in that c
 other update is dropped and counted. control's messages go out as plain text, in order. A call that failed is tried
 again after 2 seconds, then after ever longer up to a minute, or after the time that Telegram asks for. The two calls
 wait each on its own, so an operator's /pause does not wait for a chat that is over its limit. The time in hermes.json
-is that of the last poll that Telegram answered, so a Hermes that Telegram refuses looks as absent there as it is.
+is that of the last poll that Telegram answered, so a Hermes that Telegram refuses looks as absent there as it is. A log
+that cannot be written stops nothing.
 
 The class Hermes is the file side, over a function send(text) that returns once Telegram has the message. It raises
 Refused when Telegram will not take the message. That one is then named to the operator and passed over, unless Telegram
@@ -33,6 +35,7 @@ and when control prunes. Hermes cannot see that this rule is broken: such a mess
 
 import calendar
 import http.client
+import io
 import json
 import math
 import os
@@ -49,8 +52,8 @@ SETTINGS = {"TELEGRAM_BOT_TOKEN": r"[0-9]+:[A-Za-z0-9_-]+", "HERMES_USER_ID": r"
             "HERMES_CHAT_ID": r"[1-9][0-9]{0,15}"}  # a group's id is negative
 POLL = 50  # seconds that Telegram holds a getUpdates while it has nothing to tell
 REPLY_POLL, REPLY_WAIT = 2, 90  # the same for so long after a command: its reply would wait behind a long poll
-MARGIN = 10  # seconds of silence on top of that until a call is given up
-BATCH = 20  # updates an answer
+MARGIN = 10  # seconds on top of that until a call is given up, however much of its answer has come in
+BATCH = 20  # updates an answer; one after a failure, as strangers can make a batch that is too much for that time
 ANSWER_MAX = 16 << 20  # bytes; far above BATCH of the largest messages, or a stranger could stop the polls with them
 HOLD_MAX, RETRY_AFTER_MAX = 60, 3600  # seconds: after failures in a row, and when Telegram itself asks for a time
 REFUSED = (400, 403, 413)  # HTTP statuses that say no to this text or this chat, not to every call
@@ -88,7 +91,10 @@ class Refused(TelegramError):
 
 
 def log(text):
-    print(f"hermes: {text}", file=sys.stderr, flush=True)
+    try:
+        print(f"hermes: {text}", file=sys.stderr, flush=True)
+    except OSError:  # a full disk, or the log's reader is gone. The operator's /pause and the alerts still have to pass
+        pass
 
 
 def stamp(seconds):
@@ -166,6 +172,7 @@ def hold(path):
     try:
         if os.name == "nt":
             import msvcrt
+            os.lseek(f.fileno(), 0, os.SEEK_SET)  # it locks the byte at the position, which was the end of the file
             msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
         else:
             import fcntl
@@ -402,11 +409,52 @@ class AsItCame(urllib.request.HTTPErrorProcessor):
     https_response = http_response
 
 
+class Until(io.RawIOBase):
+    """What a socket receives until the moment `end`. A socket's own timeout starts again with every byte."""
+
+    def __init__(self, raw, sock, end):
+        self.raw, self.sock, self.end = raw, sock, end
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        left = self.end - time.monotonic()
+        if left <= 0:
+            raise TimeoutError
+        self.sock.settimeout(left)
+        return self.raw.readinto(buffer)
+
+    def close(self):
+        self.raw.close()
+        super().close()
+
+
+class InTime(urllib.request.HTTPSHandler, urllib.request.HTTPHandler):
+    """Calls whose timeout is for the whole of it: the proxy's answer, the headers and the body."""
+
+    def do_open(self, connection, request, **kw):
+        end = time.monotonic() + request.timeout
+
+        def answer(sock, *args, **kw):
+            response = http.client.HTTPResponse(sock, *args, **kw)
+            response.fp = io.BufferedReader(Until(response.fp.detach(), sock, end))
+            return response
+
+        def connect(*args, **kw):
+            made = connection(*args, **kw)
+            made.response_class = answer
+            return made
+
+        return super().do_open(connect, request, **kw)
+
+
 class Telegram:
     def __init__(self, token, user, chat, clock=time.monotonic, sleep=time.sleep):
-        self.token, self.user, self.chat, self.clock, self.sleep = token, user, chat, clock, sleep
+        self.user, self.chat, self.clock, self.sleep = user, chat, clock, sleep
+        self.secret = token.split(":")[1]  # before it is the bot's id, which is public
         self.url = f"{API}/bot{token}"
-        self.opener = urllib.request.build_opener(AsItCame)  # with the proxy of HTTPS_PROXY
+        self.opener = urllib.request.build_opener(AsItCame, InTime)  # with the proxy of HTTPS_PROXY
         # The methods that do not work now: failures in a row, and when to try again. getUpdates has yet to answer.
         self.failed = {"getUpdates": (0, -math.inf)}
         self.confirm, self.more, self.reply_until = {}, True, -math.inf
@@ -447,13 +495,17 @@ class Telegram:
 
     def updates(self, wait):
         """What Telegram has, held by it for up to `wait` seconds while that is nothing."""
-        got = self.call(
-            "getUpdates",
-            {"timeout": wait, "limit": BATCH, "allowed_updates": ["message", "edited_message"], **self.confirm}, wait,
-            lambda got: type(got) is list and all(type(u) is dict and whole(u.get("update_id")) for u in got))
         # An offset confirms what is below it, and Telegram forgets that. So only right after a batch: after a week
         # without updates the next one has a random update_id, and an old offset above it would confirm it unread.
-        self.confirm = {"offset": max(u["update_id"] for u in got) + 1} if got else {}
+        # A call that failed uses it up too. Then the batch comes in again, and receive() knows it for a repeat.
+        confirm, self.confirm = self.confirm, {}
+        got = self.call(
+            "getUpdates",
+            {"timeout": wait, "limit": 1 if self.failed.get("getUpdates", (0,))[0] else BATCH,
+             "allowed_updates": ["message", "edited_message"], **confirm}, wait,
+            lambda got: type(got) is list and all(type(u) is dict and whole(u.get("update_id")) for u in got))
+        if got:
+            self.confirm = {"offset": max(u["update_id"] for u in got) + 1}
         return got
 
     def operators(self, update):
@@ -461,7 +513,7 @@ class Telegram:
         try:
             m = update["message"]
             if ((m["chat"]["type"], m["chat"]["id"], m["from"]["id"]) == ("private", self.chat, self.user)
-                    and type(m["text"]) is str and self.token not in m["text"]):
+                    and type(m["text"]) is str and self.secret not in re.sub(r"[^A-Za-z0-9_-]", "", m["text"])):
                 return m
         except (KeyError, TypeError):
             pass

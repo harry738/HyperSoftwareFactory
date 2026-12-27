@@ -4,6 +4,7 @@ No network, no Telegram, no factory home. The formats are those of reference/des
 Run from anywhere: python scripts/test_hermes_files.py
 """
 
+import contextlib
 import json
 import os
 import re
@@ -319,6 +320,18 @@ def test_a_second_hermes_on_the_same_folders_is_refused():
     h.lock.close()
     r = subprocess.run(second, capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
+
+
+def test_a_second_hermes_is_refused_also_after_the_lock_file_changed_size():
+    # Windows locks one byte of it, and unless told otherwise that is the one where the file ends at that moment.
+    for before, after in ((10, 0), (0, 10)):
+        case = Case()
+        lock = case.remote_in / ".hermes.lock"
+        lock.write_bytes(b"x" * before)
+        case.hermes()
+        with contextlib.suppress(OSError):  # Windows may refuse this, which is as good
+            os.truncate(lock, after)
+        raises(BlockingIOError, lambda: hermes.Hermes(case.remote_in, case.remote_out, case.send))
 
 
 def test_an_acked_envelope_that_is_held_open_does_not_stop_the_outbox():

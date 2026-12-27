@@ -18,7 +18,9 @@ import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
-os.environ["no_proxy"] = "127.0.0.1"  # a proxy set on this machine must not get in between
+for variable in [name for name in os.environ if name.lower().endswith("_proxy")]:
+    del os.environ[variable]  # a proxy set on this machine must not get in between, whatever the case of its name
+os.environ["no_proxy"] = "127.0.0.1"  # nor one in the Windows registry, which urllib reads only without any of them
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_hermes_files as files  # noqa: E402
 from test_hermes_files import ROOT, START, hermes, raises  # noqa: E402
@@ -30,6 +32,18 @@ USER, CHAT = 123456789, 987654321
 OK = {"ok": True, "result": []}
 
 
+def slowly(handler):
+    """From here on the handler's answer goes out a byte at a time."""
+    write = handler.wfile.write
+
+    def one_by_one(data):
+        for n in range(len(data)):
+            write(data[n:n + 1])
+            time.sleep(0.05)
+
+    handler.wfile.write = one_by_one
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
@@ -37,10 +51,14 @@ class Handler(BaseHTTPRequestHandler):
         assert method and self.headers["Content-Type"] == "application/json", self.path
         status, answer, *headers = self.server.answer(method[1], json.loads(body))
         answer = answer if isinstance(answer, bytes) else json.dumps(answer).encode()
+        if self.server.slow == "answer":
+            slowly(self)
         self.send_response(status)
         for name, value in [("Content-Length", str(len(answer))), *headers]:
             self.send_header(name, value)
         self.end_headers()
+        if self.server.slow == "body":
+            slowly(self)
         self.wfile.write(answer)
 
     def do_GET(self):  # a redirect that was followed
@@ -51,14 +69,22 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-class Api(socketserver.ThreadingTCPServer):
-    """Telegram's two methods as its documentation has them. What is in script[method] is answered first, in order."""
+class Server(socketserver.ThreadingTCPServer):
     daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], ConnectionError):  # Hermes gave the call up, as a test wants it to
+            super().handle_error(request, client_address)
+
+
+class Api(Server):
+    """Telegram's two methods as its documentation has them. What is in script[method] is answered first, in order."""
 
     def __init__(self, case):
         super().__init__(("127.0.0.1", 0), Handler)
         self.case, self.updates, self.calls, self.strays = case, [], [], []
         self.script, self.refuse, self.hold = {"getUpdates": [], "sendMessage": []}, {}, 0
+        self.slow = None
         self.url = f"http://127.0.0.1:{self.server_address[1]}"
         threading.Thread(target=self.serve_forever, args=(0.05,), daemon=True).start()
 
@@ -78,10 +104,6 @@ class Api(socketserver.ThreadingTCPServer):
             self.case.now += params["timeout"]  # nothing to tell: the call is held for that long
             time.sleep(self.hold)
         return 200, {"ok": True, "result": self.updates[:params["limit"]]}
-
-    def handle_error(self, request, client_address):
-        if not isinstance(sys.exc_info()[1], ConnectionError):  # Hermes gave the call up, as a test wants it to
-            super().handle_error(request, client_address)
 
     def polls(self):
         return [params for method, params in self.calls if method == "getUpdates"]
@@ -170,12 +192,18 @@ def test_what_is_not_the_operators_text_in_the_private_chat_is_dropped_and_count
     assert case.inbox() == ["1.json"]
 
 
-def test_a_message_that_quotes_the_bot_token_is_dropped():
-    # The one BotFather sends with the new token, forwarded by mistake: control must never hold it.
+def test_a_message_that_holds_the_secret_of_the_bot_token_is_dropped():
+    # The one BotFather sends with the new token, forwarded by mistake: control must never hold it. The part before the
+    # colon is the bot's id, which everyone may know; the part after it is the secret, also without that id.
+    number = TOKEN.split(":")[0]
+    quotes = [f"Use this token to access the HTTP API: {TOKEN}", SECRET, f"my token is {number}: {SECRET}",
+              f"{number}:\n{SECRET}", f"https://example.org/bot{number}%3A{SECRET}/getMe",
+              f"{SECRET[:9]}\n{SECRET[9:]}", f"{number}:{SECRET[:20]} {SECRET[20:]}", "\u200b".join(SECRET)]
     case = Chat()
-    case.arrives(update(1, f"Use this token to access the HTTP API: {TOKEN}"), update(2))
+    case.arrives(*(update(n, text) for n, text in enumerate(quotes, 1)), update(50, f"/status {number}:"))
     case.rounds()
-    assert case.envelope(1)["update_id"] == 2 and case.state()["dropped"] == 1
+    assert case.inbox() == ["1.json"] and case.envelope(1)["update_id"] == 50
+    assert case.state()["dropped"] == len(quotes)
 
 
 def test_a_repeated_update_is_one_envelope():
@@ -227,6 +255,49 @@ def test_the_first_message_after_a_quiet_week_is_not_confirmed_unread():
     case.arrives(update(3))  # and after a restart
     case.rounds()
     assert len(case.api.updates) == 2
+
+
+def test_the_first_message_after_a_long_outage_is_not_confirmed_unread():
+    # The same when the polls failed all that time: the offset of the last batch is then as old as the outage.
+    case = Chat()
+    case.arrives(update(900_000_000))
+    case.rounds()
+    case.api.script["getUpdates"] = [(502, b"")] * 3
+    while case.api.script["getUpdates"]:
+        case.rounds()
+    case.api.updates.clear()  # Telegram keeps an update for a day
+    case.arrives(update(5, "/pause all"))
+    case.rounds(10)
+    assert [case.envelope(n)["update_id"] for n in (1, 2)] == [900_000_000, 5] and len(case.inbox()) == 2
+    assert case.state()["dropped"] == 0
+
+
+def test_a_batch_whose_confirmation_failed_is_confirmed_later_and_comes_in_once():
+    case = Chat()
+    case.arrives(update(1), update(2, **{"from": {"id": USER + 1}}), update(3))
+    case.rounds()
+    case.api.script["getUpdates"] = [(502, b"")]
+    case.rounds(10)
+    assert case.api.updates == [], "confirmed"
+    assert [case.envelope(n)["update_id"] for n in (1, 2)] == [1, 3] and len(case.inbox()) == 2
+    assert case.state()["dropped"] == 1
+
+
+def test_a_batch_that_fails_for_its_size_comes_in_one_by_one():
+    # Strangers can fill a batch with messages that are too much for the time a call has, and stop the commands.
+    case = Chat()
+    answer = case.api.answer
+
+    def cut_short(method, params):
+        status, got, *headers = answer(method, params)
+        return (status, b'{"ok": true, "result": [') if method == "getUpdates" and len(got["result"]) > 1 else (
+            status, got, *headers)
+
+    case.api.answer = cut_short
+    case.arrives(*(update(n) for n in range(1, 6)))
+    case.rounds(20)
+    assert [json.loads(p.read_bytes())["update_id"] for p in sorted((case.remote_in / "in").iterdir())] == [
+        1, 2, 3, 4, 5]
 
 
 def test_a_backlog_comes_in_batches_and_nothing_is_lost():
@@ -388,6 +459,37 @@ def test_alerts_still_go_out_while_getupdates_is_refused():
     assert "HTTP 409" in case.log.getvalue()
 
 
+def test_a_getupdates_that_is_held_for_long_does_not_hold_the_alerts():
+    # The test above has short waits, which a round sleeps out before its tick.
+    case = Chat()
+    case.api.script["getUpdates"] = [(429, failed(429, retry_after=1800))]
+    case.rounds()
+    case.outbox(1, "line stopped")
+    began = case.now
+    while case.sent == [] and case.now < began + 1800:
+        case.rounds()
+    assert case.sent == ["line stopped"] and case.now - began <= hermes.POLL, case.now - began
+    assert case.bot.held("getUpdates") > 1700
+
+
+def test_a_log_that_cannot_be_written_stops_nothing():
+    # A full disk, or a reader of the log that is gone. The operator's /pause matters more than the line about it.
+    case = Chat()
+    reader, writer = os.pipe()
+    os.close(reader)
+    case.log = open(writer, "w")
+    raises(OSError, lambda: print("x", file=case.log, flush=True))
+    case.api.refuse = {"poison": 400}
+    case.outbox(1, "poison")
+    case.outbox(2, "two")
+    case.arrives(update(1, "/pause all"))
+    case.rounds(2)
+    assert case.inbox() == ["1.json"] and case.state()["sent_through"] == 2
+    assert case.sent == ["outbox message 1 was refused by Telegram and was not sent", "two"]
+    with contextlib.suppress(OSError):
+        case.log.close()
+
+
 def test_hermes_json_shows_when_telegram_last_answered():
     # It is what the dashboard shows as Hermes's age. A Hermes that Telegram refuses must not look alive there.
     case = Chat()
@@ -420,25 +522,60 @@ def test_an_answer_that_is_not_a_list_of_updates_is_a_failure_and_writes_nothing
         assert case.inbox() == ["1.json"], result
 
 
+def test_a_poll_that_telegram_holds_to_the_end_is_no_failure():
+    # Held for real here, and for longer than the margin alone.
+    case = Chat()
+    case.rounds()
+    real = hermes.POLL, hermes.MARGIN
+    hermes.POLL, hermes.MARGIN = 3, 2.5
+    case.api.hold = 3
+    try:
+        case.rounds()
+    finally:
+        hermes.POLL, hermes.MARGIN = real
+    assert case.api.polls()[-1]["timeout"] == 3 and case.bot.failed == {}, case.log.getvalue()
+    assert real[1] >= 5, "nor is one whose answer is slow on its way"
+
+
+def given_up(case):
+    """One round of a call whose answer would take half a minute. It must end in a timeout, long before that."""
+    margin, hermes.MARGIN = hermes.MARGIN, 0.3
+    try:
+        began = time.monotonic()
+        case.rounds()
+        took = time.monotonic() - began
+    finally:
+        hermes.MARGIN = margin
+    assert took < 15 and "getUpdates: TimeoutError" in case.log.getvalue(), (took, case.log.getvalue())
+
+
 def test_a_telegram_that_does_not_answer_is_given_up():
     case = Chat()
-    margin, hermes.MARGIN = hermes.MARGIN, 0.3
     stuck = threading.Event()
     answer = case.api.answer
 
     def slow(method, params):
-        stuck.wait(20)
+        stuck.wait(30)
         return answer(method, params)
 
     case.api.answer = slow
     try:
-        began = time.monotonic()
-        case.rounds()
-        assert time.monotonic() - began < 15 and "TimeoutError" in case.log.getvalue(), case.log.getvalue()
+        given_up(case)
     finally:
-        hermes.MARGIN = margin
         stuck.set()
-    assert margin >= 5, "a long poll that Telegram ends on time is no failure"
+
+
+def test_an_answer_that_trickles_in_is_given_up():
+    # A socket's own timeout starts again with every byte. Until the call ends nothing is sent and hermes.json ages.
+    for slow in ("answer", "body"):
+        case = Chat()
+        case.api.slow = slow
+        case.api.script["getUpdates"] = [(200, json.dumps(OK).encode() + b" " * 600)]
+        given_up(case)
+    case = Chat()
+    with proxied(case, b"HTTP/1.1 200 OK\r\nX: " + b"x" * 600 + b"\r\n\r\n", slow=True) as seen:
+        given_up(case)
+    assert seen
 
 
 # --- the token ---
@@ -457,30 +594,58 @@ def test_the_token_goes_to_telegram_only():
     assert other.api.calls == other.api.strays == [], "a redirect is not followed"
 
 
-def test_the_proxy_sees_the_host_and_not_the_token():
+@contextlib.contextmanager
+def proxy(answer, slow=False):
+    """A proxy that gives `answer` to every CONNECT: its address, and the lines it has seen."""
     seen = []
 
     class Proxy(socketserver.StreamRequestHandler):
         def handle(self):
             while (line := self.rfile.readline()) not in (b"\r\n", b""):
                 seen.append(line)
-            self.wfile.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            if slow:
+                slowly(self)
+            self.wfile.write(answer)
 
-    case = Chat()
-    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Proxy) as proxy:
-        threading.Thread(target=proxy.serve_forever, args=(0.05,), daemon=True).start()
-        os.environ["HTTPS_PROXY"] = f"http://127.0.0.1:{proxy.server_address[1]}"
+    with Server(("127.0.0.1", 0), Proxy) as server:
+        threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
         try:
-            case.start()
-            hermes.API = "https://api.telegram.org"
+            yield f"http://127.0.0.1:{server.server_address[1]}", seen
+        finally:
+            server.shutdown()
+
+
+@contextlib.contextmanager
+def proxied(case, answer, slow=False):
+    """The case's Hermes behind such a proxy: what the proxy has seen."""
+    with proxy(answer, slow) as (url, seen):
+        os.environ["HTTPS_PROXY"] = url
+        try:
+            hermes.API = "https://telegram.invalid"  # no such host: a call that misses the proxy reaches no one
             case.bot = hermes.Telegram(TOKEN, USER, CHAT, clock=lambda: case.now, sleep=case.sleep)
-            case.rounds()
+            yield seen
         finally:
             del os.environ["HTTPS_PROXY"]
-            proxy.shutdown()
-    assert seen[0].startswith(b"CONNECT api.telegram.org:443 HTTP/1."), seen
+
+
+def test_the_proxy_sees_the_host_and_not_the_token():
+    case = Chat()
+    with proxied(case, b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") as seen:
+        case.rounds()
+    assert seen[0].startswith(b"CONNECT telegram.invalid:443 HTTP/1."), seen
     assert SECRET.encode() not in b"".join(seen)
     assert "getUpdates" in case.log.getvalue() and SECRET not in case.log.getvalue(), case.log.getvalue()
+
+
+def test_these_tests_do_not_use_the_proxy_of_this_machine():
+    # On Linux https_proxy goes before HTTPS_PROXY, so the test above would send its CONNECT to a proxy out there.
+    code = ("import sys; sys.path.insert(0, sys.argv[1]); import test_hermes\n"
+            "test_hermes.test_the_proxy_sees_the_host_and_not_the_token()")
+    with proxy(b"HTTP/1.1 403 Forbidden\r\n\r\n") as (url, seen):
+        r = subprocess.run([sys.executable, "-c", code, str(ROOT / "scripts")], capture_output=True, text=True,
+                           timeout=60, env={**os.environ, "https_proxy": url, "all_proxy": url, "no_proxy": "",
+                                            "TMPDIR": str(files.TMP)})
+    assert seen == [] and r.returncode == 0, (seen, r.stderr)
 
 
 def environment(**over):
