@@ -19,6 +19,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "bin"))
 import harness  # noqa: E402
+import proc  # noqa: E402
+
+proc.setup()  # Windows: loading `run` below calls it too, and outside UTF-8 mode it starts this file again. So first.
 import test_run as e2e  # noqa: E402
 
 WEEKLY = "You've hit your weekly limit · resets 7am (Europe/London) · out of usage credits"
@@ -114,6 +117,7 @@ def test_execute_calls_only_the_plain_weekly_error_a_quota_stop():
 
 
 def test_run_reads_the_phrase_only_at_the_start_of_what_was_said():
+    assert not proc.WINDOWS or sys.flags.utf8_mode, "loading run would start this whole file again"
     # run's failure_class never sees is_error: for a failed stage the start anchor is its only guard.
     os.environ.update(FACTORY_HOME=str(e2e.HOME), FACTORY_PROJECT="demo")
     loader = importlib.machinery.SourceFileLoader("run_script", str(e2e.BIN / "run"))
