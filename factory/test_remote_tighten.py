@@ -139,6 +139,19 @@ def test_a_stop_that_fails_says_so():
     assert "token" not in json.dumps(d.rows()) and d.state["pending"] == {}
 
 
+def test_a_confirmed_command_always_has_its_outcome_in_the_log():
+    d = Engine()
+    d.job()
+    d.result = (1, "no")
+    approval = d.preview(f"/stop alpha {JOB}")
+    d.service.state["refusals"] = {"hour": "2026-12-06T12", "counts": {"failed": 30, "changed": 30, "expired": 30}}
+    refused(d.say(f"/ok {approval}"), "exit 1")
+    assert d.tail("decision", "exit") == [("previewed", None), ("confirmed", None), ("refused", 1)]
+    after = len(d.rows())
+    refused(d.say(f"/ok {approval}"), "expired")
+    assert len(d.rows()) == after, "one that never ran is still only counted"
+
+
 def test_a_request_ends_after_confirm_minutes():
     d = Engine(confirm_minutes=2)
     d.job()

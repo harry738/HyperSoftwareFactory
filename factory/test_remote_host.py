@@ -38,7 +38,7 @@ class Host(Desk):
         real = sys.stdin, sys.stdout, sys.stderr
         sys.stdin, sys.stdout, sys.stderr = stdin(), stdout(), io.StringIO()
         try:
-            code = remote.main(list(argv), self.home, self.into, self.out, clock=lambda: self.now)
+            code = remote.main(list(argv), self.home, self.into, self.out, clock=lambda: self.now, actions=self.actions)
             return code, sys.stdout.getvalue(), sys.stderr.getvalue()
         finally:
             sys.stdin, sys.stdout, sys.stderr = real
@@ -293,6 +293,32 @@ def test_audit_verify_says_what_is_wrong():
     log = d.remote / "audit.jsonl"
     log.write_bytes(log.read_bytes().splitlines(keepends=True)[0])
     assert "truncated after row 0" in d.no("audit", "verify")
+
+
+def test_from_init_to_a_confirmed_command():
+    d = Host()
+    d.actions = d.actions._replace(approve=proc.approved)
+    stop = d.home / "work" / "alpha" / "stop"
+
+    def send(seq, text):
+        """One message to a `serve` that starts for it and ends after it: the reply."""
+        d.envelope(seq, text)
+        d.ok("serve", "--once")
+        reply, = [m["text"] for m in d.sent().values() if m["reply_to"] == seq]
+        return reply
+
+    d.ok("init")
+    d.ok("enroll")
+    code = remote.totp((d.remote / "totp.key").read_bytes(), int(d.now.timestamp()) // 30)
+    stop.touch()
+    ok = re.search(r"/ok [0-9a-f]{16}", send(1, "/resume alpha"))[0]
+    assert "alpha: resumed" in send(2, f"{ok} {code}") and not stop.exists()
+    d.ok("reset-state")
+    stop.touch()
+    assert ok in send(3, "/resume alpha")
+    assert "code used" in send(4, f"{ok} {code}") and stop.exists(), "a reset does not give a spent code back"
+    d.ok("audit", "verify")
+    assert [r["command"] for r in d.rows() if r["decision"] in ("host", "ran")] == ["init", "enroll", "resume", "reset-state"]
 
 
 def test_an_unknown_command_only_shows_the_usage():

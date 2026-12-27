@@ -1313,6 +1313,11 @@ def _lists(*named):
     return "; ".join(f"{name}: {', '.join(items)}" for name, items in named if items)
 
 
+def _refusal(e):
+    """An exception as a Refused. Not its text, which could quote a path, or the message, which can hold a code."""
+    return e if isinstance(e, Refused) else Refused("failed", type(e).__name__)
+
+
 def _asked(entry):
     """A pending request as the operator typed it."""
     return " ".join(filter(None, (f"/{entry['command']}", entry["project"], entry["job"])))
@@ -1513,10 +1518,8 @@ class Service:
             row.update({"command": command.name, "class": command.cls, "project": command.project, "job": command.job,
                         "approval": command.approval})
             done, reply = self.run(command, row)
-        except Refused as e:
-            refusal = e
-        except Exception as e:  # its text could quote the message, and a message can hold a code
-            refusal = Refused("failed", type(e).__name__)
+        except Exception as e:
+            refusal = _refusal(e)
         if refusal:
             self.refuse(refusal, row)
             reply = None if refusal.reason in SILENT else f"refused: {refusal}"
@@ -1630,6 +1633,14 @@ class Service:
             self.spend(command.totp, row)  # with a wrong code the request still waits, until its time is over
         del self.state["pending"][approval]
         self.audit(**row, decision="confirmed")
+        try:
+            return self.act(name, project, job, approval, row)
+        except Exception as e:  # a row for each, not a count of them: a confirmed row has its outcome after it
+            refusal = _refusal(e)
+            return {"decision": "refused", "reason": str(refusal)}, f"refused: {refusal}"
+
+    def act(self, name, project, job, approval, row):
+        """Run a confirmed command: what run() returns."""
         if name == "stop":
             what, _ = self.look(name, project, job)
             if not self.actions.approve(self.jobs(project), *what, approval):
@@ -1643,7 +1654,7 @@ class Service:
         else:
             switch(self.home, project, name, approval, self.actions.approve)
             return {"decision": "ran"}, f"{project}: " + ("paused" if name == "pause" else f"resumed. {RESUME_SAID}")
-        return {"decision": "ran"}, f"{_asked(entry)}: exit 0. {clean(output)}"
+        return {"decision": "ran"}, f"/{name} {project} {job}: exit 0. {clean(output)}"
 
     def engine(self, row, action, *args):
         """Run one of the engine's commands: what it printed. Its exit code goes in the row."""
