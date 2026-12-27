@@ -593,7 +593,14 @@ def _settle(p, name, summary, tracked, now):
         problems = ["the summary has what looks like an access token in it"]
     if problems:
         return _refuse(p, name, problems, now)
-    _write(p.folder / "envelopes" / name / "summary.json", _json(summary))
+    try:
+        _write(p.folder / "envelopes" / name / "summary.json", _json(summary))
+    except (OSError, ValueError):
+        # The engine's own fault, so it is no try of the alert's. The day's count stays, for a summariser did run: a
+        # disk nobody mends then starts no more of them than max_summaries_per_day.
+        with state(p) as st:
+            st["incidents"][name]["summariser_runs"] -= 1
+        raise
     with state(p) as st:
         rows = st["incidents"]
         row = rows[name]

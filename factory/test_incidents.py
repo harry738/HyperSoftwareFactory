@@ -1332,6 +1332,40 @@ def test_a_summariser_that_takes_the_engine_down_with_it_is_tried_three_times():
     assert "3" in " ".join(rows(home)["inc-0001"]["problems"]) and rows(home)["inc-0001"]["summariser_runs"] == 3
 
 
+def test_a_summary_that_cannot_be_saved_uses_up_no_try():
+    """The disk's fault and not the summariser's: the alert waits for the operator to mend it. Each run still counts on
+    its day, so a disk nobody mends cannot start summarisers without end."""
+    real_write, real_replace = Path.write_bytes, os.replace
+
+    def closed(path, data):  # the envelope's folder takes no new file
+        if path.name.startswith("summary.json"):
+            raise denied(path)
+        return real_write(path, data)
+
+    def in_use(path, to):  # Windows: another program has the file open, which _write makes a ValueError
+        if Path(to).name == "summary.json":
+            raise denied(to)
+        return real_replace(path, to)
+    for where, how in ((Path, {"write_bytes": closed}), (os, {"replace": in_use})):
+        home, gh, ran = make_home(central={"max_summaries_per_day": 5}), Gh(), []
+        drop(home, "one failed")
+
+        def summarise(name, raw):
+            ran.append(name)
+            return one_each(name, raw)
+        with patched(where, **how), patched(incidents, REPLACE_WAIT=0.05):
+            for n in range(1, 5):
+                said = why_refused(ingest, home, summarise=summarise, gh=gh)
+                assert said and said.startswith("the ingest stopped: ") and "summary.json" in said.splitlines()[0], said
+                row = rows(home)["inc-0001"]
+                assert (row["status"], row["summariser_runs"], len(ran)) == ("received", 0, n), (row, ran)
+        ingest(home, summarise=summarise, gh=gh)
+        row = rows(home)["inc-0001"]
+        assert (row["status"], row["summariser_runs"], row["problems"]) == ("filed", 1, []) and len(gh.issues) == 1, row
+        state = json.loads((home / "work" / "alpha" / "incidents.json").read_text(encoding="utf-8"))
+        assert state["summaries_today"]["count"] == len(ran) == 5
+
+
 def test_a_day_has_only_so_many_summaries_refused_ones_too():
     home, ran, gh = make_home(central={"max_summaries_per_day": 2, "max_open": 9}), [], Gh()
 
