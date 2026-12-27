@@ -211,6 +211,7 @@ def test_accept_refuses_what_is_no_proposal():
                               ("title: Retry", "title: " + "x" * 120, "title is 138 characters, over 120"),
                               ("title: Retry", "roles: all\ntitle: Retry", "line 4 is not `key: value`"),
                               (sha("the whole review"), "0", "bad from-sha256 '0'"),
+                              ("hid a real", "hid\u202e a real", "body holds a character that does not print"),
                               ("```text\n", "", "body is not one quoted block"), ("one.\n", "one.\n```\nfree\n", "body is not one quoted block"),
                               ("- so name the error\n```\n", "- so\n```\nfree text\n", "body is not one quoted block")):
             assert old in good, old
@@ -221,6 +222,25 @@ def test_accept_refuses_what_is_no_proposal():
             for do in (lambda: accept(at, bad), lambda: knowledge.reject(at, ALPHA, bad)):
                 assert unchanged(at, do, "") == f"no open proposal {bad!r}"
         accept(at, name)
+
+
+def test_one_proposal_makes_one_node():
+    with home(FILES) as at:
+        record(at)
+        name, start, got = propose(at), threading.Barrier(6), []
+
+        def one(id):
+            start.wait()
+            try:
+                got.append(accept(at, name, id)["added"])
+            except knowledge.KnowledgeError as e:
+                got.append(str(e))
+        threads = [threading.Thread(target=one, args=(f"INC-000{n}",)) for n in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(120)
+        assert got.count(f"no open proposal {name!r}") == 5 and len(rows(at)) == 2 and len(files(at)) == 4
 
 
 def test_accept_checks_the_node_by_the_store_rules():

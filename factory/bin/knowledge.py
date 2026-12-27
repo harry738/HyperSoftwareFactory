@@ -856,6 +856,7 @@ def _proposed(proposal, path):
                          (len(header["title"]) > MAX_TITLE, f"title is {len(header['title'])} characters, over {MAX_TITLE}"),
                          (header["from-job"] != job, f"from-job {_show(header['from-job'])} does not match its id"),
                          (not SHA.fullmatch(header["from-sha256"]), f"bad from-sha256 {_show(header['from-sha256'])}"),
+                         (body != _visible(body), "its body holds a character that does not print"),
                          (not quote or quote[1] in (quote[2] or ""), "its body is not one quoted block")):
             if bad:
                 raise ValueError(why)

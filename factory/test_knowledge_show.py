@@ -70,6 +70,10 @@ def test_a_superseded_node_names_its_successor_once():
                "  INV-0007 (accepted) constrains it: Title of INV-0007\nhistory:\n  not recorded yet\n" in text
         assert "\npaths: any\n" in text
         assert show(at, "ADR-0003").count("supersedes ADR-0002 (superseded)") == 1
+        for said in ({"supersedes": "ADR-0002"}, {"links": "supersedes ADR-0002"}):
+            edit(at, "ADR-0003.md", node("ADR-0003", **said))
+            assert "\n  ADR-0003 (accepted) supersedes it: " in show(at, "ADR-0002"), said
+            assert "\nlinks to:\n  supersedes ADR-0002 (superseded): Title of ADR-0002\n" in show(at, "ADR-0003"), said
         assert not (at / "knowledge-revisions.lock").exists() and not (folder(at) / ".history").exists()
 
 
