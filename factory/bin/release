@@ -333,11 +333,7 @@ def well_formed(r):
         return isinstance(x, dict) and type(x.get("passes")) is int and x["passes"] >= 0 and (
             isinstance(x.get("last"), dict) and when(x["last"].get("at")))
 
-    art, kind, state = r["artifact"], r["kind"], r["state"]
-    if art is None and (state.startswith("verifying-") or state == "deploying-canary" and kind != "rehearsal"):
-        return False  # what is there, or in staging before it, was never found out
-    if kind == "rehearsal" and "config_digest" not in r:
-        return False
+    art = r["artifact"]
     if not (all(x is None or isinstance(x, str) and DIGEST.fullmatch(x) for x in r.get("digests", {}).values())
             and [type(x) for x in r.get("unheld", ["", ""])] == [str, str]):
         return False
@@ -1005,9 +1001,12 @@ def fly(p, r, block, at, tools):
     meanwhile, and needs the environment to be in the block still."""
     if tools is None:
         raise Refused(f"{r['id']} is {r['state']}, and there is no adapter to ask about it")
-    back = r["state"] == "rolling-back"
+    back, trial = r["state"] == "rolling-back", r["kind"] == "rehearsal"
+    # what was found there, or in staging before it: only the first deploy of a release has nothing to go by
+    placed_yet = r["state"].startswith("verifying-") or r["state"] == "deploying-canary" and not trial
     if not (r["dispatched_at"] and r["deadline"] and r.get("dispatches") and "refused" in r and r["env"] in r["previous"]
-            and (not back or "rolled" in r and r.get("undo") and r["undo"][0] == r["env"])):
+            and (not back or "rolled" in r and r.get("undo") and r["undo"][0] == r["env"])
+            and (r["artifact"] or not placed_yet) and (not trial or "config_digest" in r)):
         raise Refused(f"cannot read {p.folder / r['id'] / 'release.json'}: it does not say what is on its way where")
     how = rolling_back if back else deploying if r["state"].startswith("deploying-") else verifying
     if "unheld" in r:
