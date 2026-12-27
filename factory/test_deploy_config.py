@@ -4,6 +4,7 @@ refusal, each naming its setting, and the edges of every range. Pure functions, 
 Run from anywhere: python factory/test_deploy_config.py
 """
 
+import json
 import re
 import sys
 from pathlib import Path
@@ -74,6 +75,36 @@ def health(central=None, hosts=HOSTS, **change):
 def test_no_watch_block_is_valid_and_so_is_the_example():
     assert deploy_config.watch_problem({}, {}) is None
     assert watch() is None
+
+
+def places(value, path=()):
+    """The path of every value inside a JSON value."""
+    for key, child in value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ():
+        yield (*path, key)
+        yield from places(child, (*path, key))
+
+
+def test_no_json_value_anywhere_crashes_a_check():
+    """Each value of the example in turn becomes something else: the answer is None or names a setting, never a crash."""
+    central = {**CENTRAL, "deploy_limits": LOOSE}
+    config = {"project": {**PROJECT, "deploy": block(health_url="https://app.example/")}, "central": central}
+    assert deploy_config.deploy_problem(config["project"], central, NAME, HOSTS) is None
+    text = json.dumps(config)
+    setting = re.compile(r"(central )?(watch|deploy|protected_paths|deploy_limits|deploy_environments)\b")
+    tried = 0
+    for path in places(config):
+        for junk in (None, True, 0, -1, 1.5, 10 ** 400, "", "\ud800", "[", [], [None], [[]], [{}], {}, {"x": None}, {"": []}):
+            if len(path) == 1:  # the two files themselves are objects, as proc.json_object sees to
+                continue
+            changed = json.loads(text)
+            inner = changed
+            for key in path[:-1]:
+                inner = inner[key]
+            inner[path[-1]] = junk
+            why = deploy_config.deploy_problem(changed["project"], changed["central"], NAME, HOSTS)
+            assert why is None or setting.match(why), (path, junk, why)
+            tried += 1
+    assert tried > 500, tried
 
 
 def test_a_watch_block_that_is_not_the_two_settings_is_refused():
@@ -191,7 +222,7 @@ def test_what_the_deploy_runs_is_protected():
     refused(with_paths([actions, script]), "deploy.workflow", ".github/workflows/deploy.yml", "protected_paths")
     refused(with_paths([flows, actions]), "deploy.protected_scripts", "scripts/deploy.sh", "protected_paths")
     # each of these leaves some file under .github/actions/ open
-    for part in (".github/actions", ".github/actions/", ".github/actions/?", ".github/actions/setup/*", "*.yml", "*/action.yml"):
+    for part in (".github/actions", ".github/actions/", ".github/actions/?", ".github/actions/x*", "*.yml", "*/action.yml"):
         refused(with_paths([flows, script, part]), "deploy: ", ".github/actions/*", "protected_paths")
     for bad in (None, "*", {"*": 1}, [7], ["*", None]):
         refused(with_paths(bad), "protected_paths: ", "list")
@@ -206,6 +237,7 @@ def test_protected_scripts_are_plain_paths_in_the_repo():
     for scripts, ok in (([], True), (["a.sh", ".ci/b.sh", "a..b/c.sh"], True), ([f"s{n}" for n in range(20)], True),
                         ([f"s{n}" for n in range(21)], False), ("a.sh", False), ({"a.sh": 1}, False), (None, False)):
         assert (with_scripts(scripts) is None) == ok, (scripts, with_scripts(scripts))
+    assert deploy(protected_scripts=["Scripts/Deploy.sh"]) is None, "the gate matches paths without their case"
     for bad in ("", ".", "..", "/a.sh", "//a.sh", "../a.sh", "a/../b.sh", "a/..", "./a.sh", "a//b.sh", "a/", "a\\b.sh",
                 "C:/a.sh", "scripts/*.sh", "a?.sh", "a[1].sh", "a\n.sh", 7, None):
         refused(with_scripts(["ok.sh", bad]), "deploy.protected_scripts", "path")
