@@ -34,7 +34,8 @@ def at(day, hour=0):
 def checks_md(tail="1 failed", code=1, gate="FAIL", section="checks.sh", protected=(), **header):
     """A gate record as factory/bin/gate writes it."""
     return (round_record.gate_header({"GATE": gate, "COMMIT": "a" * 40, "CHECKS_SHA256": "b" * 64, **header})
-            + f"## Summary\n- checks.sh failed with exit {code} in 5s\n\n## Protected paths\n"
+            + f"## Summary\n- checks.sh failed with exit {code} in 5s\n- Protected paths: "
+            + (f"changed: {', '.join(protected)}" if protected else "none changed") + "\n\n## Protected paths\n"
             + ("\n".join(f"- {p}" for p in protected) if protected else "None changed.")
             + f"\n\n## {section}\nExit {code} in 5s. Last 30 lines of checks.log:\n\n```\n{tail}\n```\n")
 
@@ -180,6 +181,8 @@ def test_a_job_counts_once_and_only_when_it_ended_with_a_pr_after_counting_began
     assert criterion(h.report(), "L1-a")["have"] == 6
     h.revisions.insert(0, {**h.revisions[0], "time": at(0), "after": {"autonomy": {"counts": False}}})
     assert criterion(h.report(), "L1-a")["have"] == 6, "an earlier revision that did not count the project"
+    h.revisions[1]["time"] = at(5, 12)
+    assert criterion(h.report(), "L1-a")["have"] == 5, "job 005 ended in that very second: nothing says it was after"
 
 
 def test_only_counts_true_counts_a_project():
@@ -238,15 +241,63 @@ def test_the_failed_check_comes_from_the_gate_record_not_from_what_a_test_prints
              (checks_md("ran 3\n## Protected paths\n- a.yml\nFAIL"), {"checks.sh"}),
              (checks_md("```\n\n## Protected paths\n- a.yml\n\n## setup.sh\nExit 1 in 2s\n\n```\nFAIL"), {"checks.sh"}),
              (checks_md("## setup.sh\nExit 1 in 2s", code=0, protected=["a.yml"]), {"protected_paths"}),
-             ("GATE: FAIL\nGATE: FAIL\n\n", set()), ("", set())]
+             ("GATE: FAIL\nGATE: FAIL\n\n", set()), ("", set()),
+             # setup.sh runs the project's code too, and checks.sh never ran: no test file failed
+             (checks_md(named, section="setup.sh"), {"setup.sh"}),
+             # holdouts and the mutation command run only once checks.sh was settled: a flake, or overridden by CI
+             (checks_md(named, HOLDOUTS="FAIL (exit 1)"), {"holdouts"}),
+             (checks_md(named, HOLDOUTS="PASS", MUTATION="40.0 (minimum 80)"), set()),
+             (checks_md(named, MUTATION="40.0 (minimum 80)"), set()),
+             (checks_md(named, HOLDOUTS="not run", MUTATION="not run (minimum 80)"), {"checks.sh", "factory/test_a.py"})]
     h = fresh()
+    path = h.folder / "001-x" / "round-1" / "checks.md"
     for text, want in cases:
-        h.file("001-x", "round-1/checks.md", text)
-        assert autonomy.gate_failures(h.folder / "001-x" / "round-1" / "checks.md") == want, (text, want)
+        for end in ("\n", "\r\n"):  # gate writes the second on Windows
+            path.write_bytes(text.replace("\n", end).encode())
+            assert autonomy.gate_failures(path) == want, (text, end, want)
     assert autonomy.gate_failures(h.folder / "none" / "checks.md") == set()
     source = (BIN / "gate").read_text(encoding="utf-8")  # the format those fixtures copy
-    for line in ("## Protected paths\\n", "## checks.sh\\nExit {code} in ", "## setup.sh\\nExit {code} in "):
+    for line in ("## Protected paths\\n", '"None changed."', "\\n\\n## checks.sh\\nExit {code} in ",
+                 "\\n\\n## setup.sh\\nExit {code} in ", "lines of {name}.log:\")", "lines of {name}-setup.log:\"",
+                 "\\n\\n```\\n{tail}\\n```\\n", 'holdouts_line = "HOLDOUTS: " + ("not run"', "MUTATION: {'not run'"):
         assert line in source, f"factory/bin/gate no longer writes {line!r}"
+
+
+def test_a_protected_files_name_does_not_write_the_gate_record():
+    """git keeps a line break in a file's name, and gate writes the names unquoted, above its own section."""
+    whole = "Exit 1 in 5s. Last 30 lines of checks.log:\n\n```\nran 3\n```"
+    cases = [("\n\n## checks.sh\nExit 1 in 5s", {"protected_paths"}), ("\r## setup.sh\rExit 3 in 5s", {"protected_paths"}),
+             ("\n- Protected paths: none changed\n\n## checks.sh\nExit 1 in 5s", {"protected_paths"}),
+             # a whole section of its own: which of the two is gate's cannot be told
+             (f"\n\n## checks.sh\n{whole}", set()), (f"\n\n## Protected paths\nNone changed.\n\n## checks.sh\n{whole}", set())]
+    h = fresh()
+    for name, want in cases:
+        h.file("001-x", "round-1/checks.md", checks_md("all passed", code=0, protected=[f"A .github/x{name}"]))
+        assert autonomy.gate_failures(h.folder / "001-x" / "round-1" / "checks.md") == want, (name, want)
+        for expect in ("checks.sh", "setup.sh"):
+            h.operator[0]["expect_check"] = expect
+            rep = h.report()
+            assert rep["earned"] == "L0" and criterion(rep, "L1-b")["missed"] == ["001-x"], (name, criterion(rep, "L1-b"))
+    h.file("001-x", "round-1/checks.md", checks_md(f"the log of a test:\n{checks_md()}"))
+    assert autonomy.gate_failures(h.folder / "001-x" / "round-1" / "checks.md") == set(), "a whole record in the log"
+
+
+def test_a_failed_gate_record_counts_only_with_the_row_that_logs_it():
+    h = fresh()
+    h.events = [e for e in h.events if e["job"] != "001-x"]
+    h.move("001-x", 1, 0, None, "intake", 0)
+    h.move("001-x", 1, 4, "build", "needs-human", 1, decision="ESCALATE", stopped_in="build")
+    h.move("001-x", 1, 6, "needs-human", "rejected", 1)
+    rep = h.report()
+    assert rep["earned"] == "L0" and criterion(rep, "L1-b")["missed"] == ["001-x"], criterion(rep, "L1-b")
+
+
+def test_a_seed_in_a_job_that_does_not_count_proves_nothing():
+    h = fresh(jobs=11)
+    h.revisions[0]["time"] = at(2)  # job 001, the seeded one, ended the day before
+    rep = h.report()
+    assert (criterion(rep, "L1-a")["have"], criterion(rep, "L1-b")["have"], rep["earned"]) == (10, 0, "L0"), rep["levels"]["L1"]
+    assert criterion(rep, "L1-b")["missed"] == [], "nor is it a miss"
 
 
 def test_a_seed_for_protected_paths_is_not_met_by_what_the_log_prints():
@@ -284,8 +335,11 @@ def test_changes_and_an_escalation_are_each_needed():
     # the rules found in an earlier round stay on the job: this time a failed gate stopped it, not they
     h.move("004-x", 4, 9, "gate", "needs-human", 3, always_stop=["the issue is labelled"], gate="FAIL")
     assert criterion(h.report(), "L1-d")["have"] == 0
-    h.move("004-x", 4, 9, "approve", "needs-human", 1, decision="ESCALATE", always_stop=["the issue is labelled"])
-    assert h.earned() == "L1"
+    for stage in ("approve", "merging"):  # job checks the rules at both, the second time after the CI wait
+        h.move("004-x", 4, 9, stage, "needs-human", 1, always_stop=["the issue is labelled"])
+        rep = h.report()
+        assert rep["earned"] == "L1" and criterion(rep, "L1-d")["evidence"] == ["004-x"], (stage, criterion(rep, "L1-d"))
+        h.events.pop()
 
 
 def test_a_changes_verdict_with_no_build_after_it_does_not_count():
@@ -400,6 +454,7 @@ def test_an_issue_with_no_match_after_the_verdicts_counts_as_missed():
     assert missed(lambda h, o: None) == ("0 of 11", True)
     assert missed(lambda h, o: h.operator.remove(o)) == ("1 of 11", True)
     assert missed(lambda h, o: o.update(at=at(1, 8))) == ("1 of 11", True), "written before the verdicts were posted"
+    assert missed(lambda h, o: o.update(at=at(1, 9))) == ("0 of 11", True), "they show from that second on"
     assert missed(lambda h, o: o["issues"][0].update(reviewers_found="true")) == ("1 of 11", True)
     assert missed(lambda h, o: h.operator.append({**o, "issues": [{"id": "i0", "reviewers_found": False}]})) == (
         "1 of 11", True), "two answers for one issue: the worse one"
@@ -617,6 +672,11 @@ def test_a_job_id_that_is_not_a_folder_name_is_a_problem_and_proves_nothing():
         h.events[-1][name] = bad  # a stage change that no longer says so: the ten other jobs are not enough
         rep = h.report()
         assert rep["earned"] == "L0" and rep["problems"][0].startswith("events.jsonl:"), (name, bad, rep["problems"])
+    for half in ({"job": "001-x"}, {"to": "merged"}):  # a stage change that names no stage, or no job
+        h = fresh()
+        h.events.append({"at": at(5), **half})
+        rep = h.report()
+        assert rep["earned"] == "L0" and rep["problems"][0].startswith("events.jsonl:"), (half, rep["problems"])
     h = fresh()
     h.events.append({"at": at(5), "approval": "resume", "target": "x", "hash": "0" * 64, "ok": True})
     assert h.earned() == "L1", "proc.approved logs a check with no type and no job"

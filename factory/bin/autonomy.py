@@ -1,12 +1,15 @@
 """The evidence ladder (RM-021, slice 4): the level a project has earned, computed from its own logs. Report only: it
 reads the factory home and writes nothing, and no merge path asks it.
 
-  report(home, project, now=None) -> dict   the view: `earned`, each level's criteria with the count needed, the count
-                                            there is and the jobs behind it, one row per counted job, `problems`, and
-                                            the sha256 of every file it read
+  report(home, project, now=None, logs=None) -> dict   the view: `earned`, each level's criteria with the count needed,
+                                            the count there is and the jobs behind it, one row per counted job,
+                                            `problems`, and the sha256 of every log it read
   earned(home, project, now=None) -> str    the report's `earned`; "L0" when the report cannot be made at all
   lowest(*levels) -> str                    the lowest of LEVELS given; anything that is not a level is L0
   read(path, problems, now=None, wrong=None)   a JSON-lines file's rows and sha256; each line that is no row is a problem
+  read_logs(home, project, now) -> dict     both configs and every log, each file read once: what report rests on, and
+                                            the allowance's report with it
+  signed(row) -> dict                       who wrote an operator row, and whether `factory record` did it for them
 
 The rules are in reference/design/rm021-autonomy.md, section 5.1. A project counts only when its config.json says
 "autonomy": {"counts": true}, and a job only when it ended, merged or rejected with a PR, after the first policy
@@ -104,8 +107,12 @@ def _key(row):
     return (row["job"], _round(row)) if isinstance(row.get("job"), str) and _round(row) is not None else None
 
 
-def _who(row):  # `factory record` signs its rows with a nonce; a row without one was typed into the file
-    return {"job": row["job"], "who": row.get("who"), "via": "factory record" if row.get("nonce") else "hand edit"}
+def signed(row):  # `factory record` signs its rows with a nonce; a row without one was typed into the file
+    return {"who": row.get("who"), "via": "factory record" if row.get("nonce") else "hand edit"}
+
+
+def _who(row):
+    return {"job": row["job"], **signed(row)}
 
 
 # ---- Rows that cannot be used ------------------------------------------------
@@ -157,22 +164,32 @@ def _issue_ids(row):
 
 
 def gate_failures(path):
-    """What failed in a gate record: setup.sh, checks.sh, the test file scripts/test.sh named as the log's last line
-    (by gate's own rule, so a name a test prints does not count), holdouts, protected_paths. Empty unless the record
-    says GATE: FAIL. ponytail: a gate failed by the mutation score alone names nothing, so it cannot be a seed."""
+    """What failed in a gate record: setup.sh, checks.sh, the test file scripts/test.sh named as the last line of the
+    checks.sh log (by gate's own rule, so a name a test prints does not count), holdouts, protected_paths. Empty unless
+    the record says GATE: FAIL.
+    Above gate's own section stand the names of the protected files, with any line break git let into them, and below it
+    the log: both are the branch's to choose. gate always writes that section, and once, so where there are two nobody
+    can tell which is gate's, and only the header counts.
+    ponytail: a log that ends with a whole gate record names nothing either, nor does a gate failed by the mutation
+    score alone, so neither can be a seed."""
     header = round_record.read_gate(path)
     if header.get("GATE") != "FAIL":
         return set()
-    text = path.read_text(encoding="utf-8", errors="replace")
-    own = text.partition("\n```\n")[0]  # the log's tail is quoted from the first fence on: what a test printed
     names = {"holdouts"} if header.get("HOLDOUTS", "").startswith("FAIL") else set()
-    if re.search(r"^## Protected paths\n- ", own, re.M):
+    # only "\n" ends a line, as in round_record: read_text would end one at a "\r" in a name too
+    text = path.read_bytes().decode("utf-8", "replace").replace("\r\n", "\n")
+    sections = list(re.finditer(r"^## (setup\.sh|checks\.sh)\nExit (-?\d+) in [^\n]*:\n\n```$", text, re.M))
+    if len(sections) != 1:
+        return names
+    script, code, above, log = sections[0][1], sections[0][2], text[:sections[0].start()], text[sections[0].end():]
+    if not above.endswith("\n## Protected paths\nNone changed.\n\n"):
         names.add("protected_paths")
-    ran = re.search(r"^## (setup\.sh|checks\.sh)\nExit (-?\d+) in ", own, re.M)
-    if ran and ran[2] != "0":
-        names.add(ran[1])
-        last = re.search(r"\n[ \t]*test\.sh: FAILED (\S+\.py) \(exit (-?\d+)\)\s*\n```\s*\Z", text)
-        if last and last[2] == ran[2]:
+    # these run only once checks.sh is settled: it passed on the second attempt, or CI overrode what failed here
+    settled = any(not header.get(k, "not run").startswith("not run") for k in ("HOLDOUTS", "MUTATION"))
+    if code != "0" and not settled:
+        names.add(script)
+        last = re.search(r"\n[ \t]*test\.sh: FAILED (\S+\.py) \(exit (-?\d+)\)\s*\n```\s*\Z", log)
+        if script == "checks.sh" and last and last[2] == code:
             names.add(last[1])
     return names
 
@@ -291,12 +308,14 @@ def _council_matches(folder, operator, counted, central, now):
 # ---- The ladder --------------------------------------------------------------
 
 
-def report(home, project, now=None):
+def read_logs(home, project, now):
+    """Both configs, the rows of every log, the project's own policy revisions, the `problems` found in them and the
+    logs' sha256 as `inputs`. Each file is read once, so that all of a report rests on one state of the home.
+    ponytail: council.py reads events.jsonl again for itself, but only what it says of a job that had ended is used."""
     if not (isinstance(project, str) and re.fullmatch(proc.PROJECT_NAME, project)):
         raise ValueError(f"{project!r} is not a project name: {proc.PROJECT_NAME_RULE}")
-    now, home = now or datetime.now(timezone.utc), Path(home)
+    home, problems, inputs = Path(home), [], {}
     conf, folder = home / "projects" / project, home / "work" / project / "jobs"
-    problems, inputs = [], {}
 
     def rows(path, wrong=None, timed=now):
         found, inputs[path.name] = read(path, problems, timed, wrong)
@@ -304,14 +323,24 @@ def report(home, project, now=None):
 
     central, config = read_config(home / "config.json", problems), read_config(conf / "config.json", problems)
     revisions = rows(home / proc.POLICY_REVISIONS, timed=None)  # its rows have a `time`, and one without starts nothing
-    operator = rows(conf / "operator-record.jsonl", _wrong_operator_row)
-    events, grading = rows(folder / "events.jsonl", _wrong_event), rows(folder / "grading.jsonl", _wrong_grade)
-    posted, rehearsals = rows(folder / "verdicts-posted.jsonl", _wrong_posting), rows(folder / "rollback-rehearsals.jsonl")
+    return {"folder": folder, "central": central, "config": config, "problems": problems, "inputs": inputs,
+            "revisions": [r for r in revisions if r.get("file") == f"projects/{project}/config.json"],
+            "operator": rows(conf / "operator-record.jsonl", _wrong_operator_row),
+            "events": rows(folder / "events.jsonl", _wrong_event), "grading": rows(folder / "grading.jsonl", _wrong_grade),
+            "posted": rows(folder / "verdicts-posted.jsonl", _wrong_posting),
+            "rehearsals": rows(folder / "rollback-rehearsals.jsonl")}
 
-    since = [t for r in revisions if r.get("file") == f"projects/{project}/config.json" and _counts(r.get("after"))
-             and (t := when({"at": r.get("time")}))]
+
+def report(home, project, now=None, logs=None):
+    """logs is what read_logs gave for the same home, project and now, for a caller that needs it too."""
+    now = now or datetime.now(timezone.utc)
+    logs = logs or read_logs(home, project, now)
+    folder, central, config, operator, posted = (logs[k] for k in ("folder", "central", "config", "operator", "posted"))
+    problems = list(logs["problems"])
+
+    since = [t for r in logs["revisions"] if _counts(r.get("after")) and (t := when({"at": r.get("time")}))]
     moves, counted = {}, {}  # job -> its stage changes, and for a counted job the one that ended it
-    for r in events:
+    for r in logs["events"]:
         if "type" not in r and "to" in r:  # the other rows are not stage changes
             moves.setdefault(r["job"], []).append(r)
     named = {r["job"] for r in (*operator, *posted) if isinstance(r.get("job"), str)}
@@ -319,7 +348,7 @@ def report(home, project, now=None):
                  for j in sorted(named - set(moves))]
     for job, found in moves.items():
         end = next((r for r in found if r.get("to") == "merged" or (r.get("to") == "rejected" and r.get("pr"))), None)
-        if _counts(config) and since and end and when(end) >= min(since):
+        if _counts(config) and since and end and when(end) > min(since):  # nothing says one of the same second was after
             counted[job] = end
 
     seeds = [o for o in operator if o["kind"] == "seeded" and isinstance(o.get("job"), str) and o["job"] in counted]
@@ -333,7 +362,7 @@ def report(home, project, now=None):
     except Exception as e:  # noqa: BLE001 - fail closed: a council record of the wrong shape earns nothing
         matched, settled = [], []
         problems.append(f"council records: {type(e).__name__}: {e}")
-    rehearsed = [r for r in rehearsals if r.get("result") == "pass" and r.get("project") == project]
+    rehearsed = [r for r in logs["rehearsals"] if r.get("result") == "pass" and r.get("project") == project]
 
     def need(cid, count, evidence, have=None, **more):
         have = len(evidence) if have is None else have
@@ -358,10 +387,10 @@ def report(home, project, now=None):
         holds = holds and all(c["met"] for c in criteria)
         levels[level] = {"met": holds, "criteria": criteria}
         got = level if holds else got
-    grades = {g["job"]: g for g in grading if isinstance(g.get("job"), str)}
+    grades = {g["job"]: g for g in logs["grading"] if isinstance(g.get("job"), str)}
     return {"version": 1, "project": project, "computed_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "policy_id": ".".join(proc.policy_hash(c)[:12] for c in (central, config)),  # record_policy's, not recorded
-            "earned": got, "levels": levels, "problems": problems, "inputs": inputs,
+            "earned": got, "levels": levels, "problems": problems, "inputs": logs["inputs"],
             "jobs": [_facts(j, moves[j], end, grades.get(j, {})) for j, end in counted.items()]}
 
 
