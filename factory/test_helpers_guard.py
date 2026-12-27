@@ -22,6 +22,7 @@ SCRUB = '"GIT_INDEX_FILE"'
 # Files that still define their own wait helper or scrub the git env by hand. Move one onto testgit, then drop it here.
 LEGACY_WAIT = {"factory/test_gate_cancel_docker.py"}
 LEGACY_SCRUB = {
+    "factory/run_harness.py",  # its entry was test_run.py until the harness moved out
     "factory/test_attack_protected_paths.py", "factory/test_contracts.py", "factory/test_evidence_proofs.py",
     "factory/test_evidence_separation.py", "factory/test_gate_cancel_docker.py", "factory/test_gate_ci_override.py",
     "factory/test_gate_properties.py", "factory/test_gate_properties_docker.py", "factory/test_holdouts.py",
@@ -33,8 +34,8 @@ LEGACY_SCRUB = {
 
 
 def scan():
-    """Map each test file (repo-relative) to its text, the guard itself left out."""
-    files = sorted(ROOT.glob("factory/test_*.py")) + sorted(ROOT.glob("scripts/test_*.py"))
+    """Map each test file and the harness test_run.py imports (repo-relative) to its text, the guard itself left out."""
+    files = [*sorted(ROOT.glob("factory/test_*.py")), *sorted(ROOT.glob("scripts/test_*.py")), ROOT / "factory/run_harness.py"]
     return {f.relative_to(ROOT).as_posix(): f.read_text(encoding="utf-8") for f in files if f.name != Path(__file__).name}
 
 
