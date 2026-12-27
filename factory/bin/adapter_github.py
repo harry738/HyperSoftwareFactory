@@ -11,7 +11,7 @@ each dispatch a dispatched_at of its own.
 
 The project's workflow must:
 - take the inputs sha, environment, release_id and action (deploy or rollback), and have all of release_id in its
-  run-name;
+  run-name, with no letter, digit, `_` or `-` right after it;
 - make a GitHub deployment of the sha input in its deploy job, as the environment's newest. The one GitHub makes by
   itself for a job with an environment names the base branch's tip, which a rollback never deploys;
 - optionally set that deployment's payload.digest to the artifact's sha256:<64 hex>. The payload is an object.
