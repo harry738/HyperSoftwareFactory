@@ -11,6 +11,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -282,7 +283,10 @@ def test_a_local_record_that_cannot_be_read_stops_the_step():
                        (JOBS / "grading.jsonl", '{"grade": "reverted"}\n'), (STATE / "grades.jsonl", "[]\n"),
                        (STATE / "grades.jsonl", '{"outcome": "ok: hot-fixed", "pr": 1, "job": ["x"]}\n'),
                        (STATE / "grades.jsonl", '{"pr": ' + "[" * 200_000 + "\n"),
-                       (JOBS / "001-a" / "job.json", '{"id": "001-a", "stage": "build", "followup_issue": 5}'),
+                       *((JOBS / "grading.jsonl", json.dumps({"pr": 9, "grade": "reverted", "job": odd}) + "\n")
+                         for odd in ([], {}, 0, False)),  # what is empty is not a missing name
+                       *((JOBS / "001-a" / "job.json", json.dumps({"id": "001-a", "stage": "needs-human", **odd}))
+                         for odd in ({"followup_issue": 5}, {"followup_issue": []}, {"pr": []}, {"pr": "7"}, {"pr": True})),
                        (JOBS / "001-a" / "job.json", "[" * 200_000), (JOBS / "stopped-checks.json", '{"a": 5}'),
                        (STATE / "signals.jsonl", '{"id": "S-1"}\n'),
                        (STATE / "signals.jsonl", json.dumps({"id": "S-2026-12-06-" + "9" * 5000, "kind": "ci", "ref": "x"}) + "\n"),
@@ -292,6 +296,55 @@ def test_a_local_record_that_cannot_be_read_stops_the_step():
         write(path, text)
         refused(collect, path.name)
         assert not (STATE / "signals.jsonl").exists() or path.name == "signals.jsonl"
+
+
+def test_a_file_the_system_will_not_open_stops_the_step():
+    fresh()
+    gh([issue(1)], prs={"7": "OPEN"})
+    make_job("001-a", "needs-human", pr=7)
+    (JOBS / "001-a" / "decision.md").mkdir()
+    refused(collect, "decision.md")
+    (JOBS / "001-a" / "decision.md").rmdir()
+    write(STATE, "a file where the folder goes")
+    refused(collect, "cannot be")  # which file of it is named first differs by system
+    STATE.unlink()
+    assert collect()[0]["new"] == 2
+
+
+class FullDisk:
+    """An open file on a disk that fills up a few bytes into the next write."""
+
+    def __init__(self, file):
+        self.file = file
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.file.close()
+
+    def __getattr__(self, name):
+        return getattr(self.file, name)
+
+    def write(self, data):
+        self.file.write(data[:9])
+        self.file.flush()
+        raise OSError(28, "No space left on device")
+
+
+def test_a_log_that_was_half_written_is_put_back():
+    fresh()
+    gh([issue(1)])
+    collect()
+    before, opened = (STATE / "signals.jsonl").read_bytes(), Path.open
+    gh([issue(1), issue(2)])
+    Path.open = lambda self, mode="r", *a, **k: (FullDisk if mode[0] == "a" else lambda f: f)(opened(self, mode, *a, **k))
+    try:
+        refused(collect, "signals.jsonl")
+    finally:
+        Path.open = opened
+    assert (STATE / "signals.jsonl").read_bytes() == before
+    assert collect()[0]["new"] == 1
 
 
 def test_a_missing_clone_or_a_mode_that_is_off_stops_the_step():
@@ -314,6 +367,21 @@ def test_signal_text_is_scrubbed_before_a_model_can_see_it():
     gh([issue(1, "Half \ud83d", body="a pair cut in half: \udfff.")])  # valid JSON, and no file can hold it as UTF-8
     _, found = collect()
     assert "cut in half: ?." in found[0]["text"] and ap.signals_md(found)[0].encode("utf-8")
+
+
+def test_a_long_run_of_slashes_takes_no_longer_to_scrub_than_other_text():
+    fresh()
+    hidden = "/\0\\\x7f" * 8000  # control characters go first, and leave one run
+    gh([issue(1, body=hidden)])
+    start = time.process_time()  # of this process, so a busy machine does not count
+    collect()
+    ap.said(hidden)
+    ap.said("/" * 16000)
+    assert time.process_time() - start < 5
+    # a path in or after such a run is still a path
+    shown = ap.scrub("/" * 50 + "home" + "/" * 50 + "alice/x " + HOME.as_posix().replace("/", "/" * 50) + "/y")
+    assert "alice" not in shown and HOME.name + "/y" not in shown and "<factory-home>/y" in shown, shown
+    assert ap.scrub("// a comment, https://example.test/x and \\\\host") == "// a comment, https://example.test/x and \\\\host"
 
 
 if __name__ == "__main__":

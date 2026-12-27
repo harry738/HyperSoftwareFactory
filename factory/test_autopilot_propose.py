@@ -479,6 +479,64 @@ def test_a_run_killed_in_the_review_counts_as_a_try():
     assert (book()["state"], book()["reviews"]) == ("proposed", 1)
 
 
+class Held(Stage):
+    """A stage in whose run the proposal's file, or the one it is written through, turns into one that cannot be written."""
+
+    def __call__(self, *given):
+        hold(self.path)
+        return super().__call__(*given)
+
+
+def hold(path):
+    path.unlink(missing_ok=True)
+    path.mkdir(parents=True)
+
+
+def test_a_proposal_that_cannot_be_written_launches_nothing():
+    through = BOOK.with_name(BOOK.name + ".tmp")
+    start()
+    stage = Stage(proposal([add()]))
+    hold(through)
+    refused(lambda: propose(stage), BOOK.name)
+    assert stage.calls == [] and not BOOK.exists()
+    through.rmdir()
+    assert propose(stage)["kept"] == 1  # the day was not used
+    before, stage = BOOK.read_bytes(), Stage(f"E-1 PASS: {S1}\n")
+    hold(through)
+    refused(lambda: review(stage), BOOK.name)
+    assert stage.calls == [] and BOOK.read_bytes() == before
+    through.rmdir()
+    assert review(stage)["kept"] == 1
+
+
+def test_a_proposal_that_cannot_be_written_after_the_stage_ran_is_a_failed_step():
+    through = BOOK.with_name(BOOK.name + ".tmp")
+    start()
+    stage = Held(proposal([add()]))
+    stage.path = through
+    row = propose(stage)
+    assert (row["outcome"], row["stages"], book()["state"]) == ("failed", 1, "launched") and BOOK.name in row["reason"], row
+    through.rmdir()
+    assert propose(proposal([add()]))["outcome"] == "skipped"  # the day is used
+    start()
+    propose(proposal([add()]))
+    stage = Held(f"E-1 PASS: {S1}\n")
+    stage.path = through
+    row = review(stage)
+    assert (row["outcome"], row["stages"]) == ("failed", 1) and BOOK.name in row["reason"], row
+    assert (book()["state"], book()["reviews"]) == ("proposed", 1)
+    through.rmdir()
+    assert review(f"E-1 PASS: {S1}\n")["kept"] == 1
+    # refused before launch: the reason is the stage's, though the note of the launch cannot be taken back
+    for step, path in ((propose, BOOK), (review, through)):
+        start()
+        if step is review:
+            propose(proposal([add()]))
+        stage = Held(ap.NotLaunched("the daily budget is spent"))
+        stage.path = path
+        refused(lambda: step(stage), "the daily budget is spent")
+
+
 def test_only_a_new_proposal_with_entries_left_is_reviewed():
     stage = Stage(f"E-1 PASS: {S1}\n")
     start()

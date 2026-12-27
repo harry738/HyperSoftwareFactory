@@ -131,6 +131,17 @@ def test_the_autopilot_leaves_alone_what_was_undone():
 
 # Slice 5, AC-2: undo waits for the lock every autopilot step holds.
 
+def test_a_lock_that_cannot_be_opened_refuses():
+    applied(rewrites=[rewrite()])
+    before, lock = files(), STATE / "autopilot.lock"
+    lock.mkdir()
+    try:
+        refused(lambda: undo(2), lock.name)
+    finally:
+        lock.rmdir()
+    assert files() == before and undo(2)["approval"]
+
+
 def test_undo_waits_for_a_running_step():
     applied(rewrites=[rewrite()])
     before, approval, done = files(), undo(2)["approval"], []

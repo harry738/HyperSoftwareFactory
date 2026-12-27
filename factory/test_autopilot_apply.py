@@ -173,6 +173,28 @@ def test_new_ids_follow_the_files_own_scheme():
         assert files() == before
 
 
+def test_numbers_too_long_to_count_with_refuse():
+    for digits in (5000, 4300, 19):
+        pending([add()])
+        doc = json.loads(FILE.read_text(encoding="utf-8"))
+        write(FILE, {**doc, "items": [*doc["items"], item("RM-" + "9" * digits)]})
+        before = files()
+        for step in (apply, lambda: apply(DRY), lambda: propose(proposal(), now=TOMORROW), lambda: ap.undo(1, "c.p", now=NOW)):
+            refused(step, "digits")
+        assert files() == before
+    pending([add(depends_on=[])], items=[item("RM-" + "9" * 18)])
+    before = files()
+    for settings in (ON, DRY):  # the next one up would be refused by every later step
+        refused(lambda: apply(settings), "digits")
+    assert files() == before
+    for weight in (1000, 1e6, 10 ** 400):  # 5 ** 1000 is no number a score can be, and more takes for ever
+        pending([add()])
+        write(FILE, {**json.loads(FILE.read_text(encoding="utf-8")), "scoring": {"value": weight, "confidence": 1, "effort": 1}})
+        before = files()
+        refused(apply, "scoring")
+        assert files() == before
+
+
 # Slice 4, AC-3: what is written passes factory/bin/roadmap's check, or nothing is.
 
 def test_a_result_that_is_not_valid_writes_nothing():
@@ -291,6 +313,39 @@ def test_a_revision_that_was_written_is_never_struck_out():
     SCRATCH.write_bytes(b"{}\n")  # left by a later run that was killed before it wrote its row
     assert propose(proposal(), found=FOUND[:1], now=TOMORROW)["reason"] == "no new signals"
     assert LEDGER.read_bytes() == ledger
+
+
+def test_a_copy_of_the_roadmap_under_the_scratch_files_name_strikes_out_nothing():
+    pending([add()], [rewrite()])
+    apply()
+    shutil.copyfile(FILE, SCRATCH)
+    before, copy = files(), SCRATCH.read_bytes()
+    assert apply(DRY, now=NOW + timedelta(hours=1))["outcome"] == "skipped"
+    assert propose(proposal(), found=FOUND[:1], now=TOMORROW)["reason"] == "no new signals"
+    assert list(ap.undo(2, "c.p", now=NOW)["shown"]["changes"]) == ["RM-010", "RM-005"]
+    assert files() == before and SCRATCH.read_bytes() == copy
+
+
+def test_a_scratch_file_that_does_not_say_whether_the_revision_happened_refuses():
+    def is_refused():
+        before, scratch = files(), SCRATCH.read_bytes()
+        for step in (apply, lambda: apply(DRY), lambda: propose(proposal(), now=TOMORROW), lambda: ap.undo(2, "c.p", now=NOW)):
+            refused(step, SCRATCH.name)
+            assert files() == before and SCRATCH.read_bytes() == scratch
+        SCRATCH.unlink()  # as the message says
+    pending([add()])
+    apply()
+    shutil.copyfile(FILE, SCRATCH)  # a copy taken before an edit
+    edit("RM-001", notes="mine")
+    is_refused()
+    assert ap.undo(2, "c.p", now=NOW)["shown"]["changes"]
+    pending([add()])
+    ledger, scratch = interrupted()
+    LEDGER.write_bytes(ledger)  # a kill, and then an edit
+    SCRATCH.write_bytes(scratch)
+    edit("RM-001", notes="mine")
+    is_refused()
+    assert apply()["outcome"] == "skipped" and "RM-010" not in items()  # the row stands: nothing is taken for free
 
 
 def test_a_file_a_rename_would_replace_for_the_worse_is_refused():
@@ -550,8 +605,13 @@ def test_a_ledger_or_status_file_with_a_hole_refuses():
                        *((LEDGER, json.dumps({**row, **odd}) + "\n") for odd in (
                            {"signals": {"E-1": [["x"]]}}, {"signals": {"E-1": "x"}}, {"before": dict.fromkeys(row["before"], [])},
                            {"after": dict.fromkeys(row["after"])}, {"rev": True}, {"time": "2026-12-1T00:00:00Z"}, {"time": 5},
-                           {"left": "S"}, {"left": [["x"]]}, {"sha256": "x"})),
+                           {"left": "S"}, {"left": [["x"]]}, {"left": None}, {"sha256": "x"}, {"sha256": None},
+                           {"before": {"RM-" + "9" * 5000: None}, "after": {"RM-" + "9" * 5000: {}}})),
                        (LEDGER, '{"rev": ' + "[" * 200_000 + "\n"), (good, "[" * 200_000),
+                       *((good, json.dumps({"items": [], "missing": [], "mismatches": [], **odd})) for odd in (
+                           {"missing": "RM-010"}, {"missing": {"RM-010": 1}}, {"missing": [5]}, {"missing": None}, {"items": ""},
+                           {"items": {}}, {"mismatches": ""}, {"mismatches": {}}, {"mismatches": [{"kind": "4", "id": "RM-010"}]},
+                           {"mismatches": [{"kind": 4, "id": 10}]}, {"items": [{"id": 1, "ready": True}]})),
                        (good, '{"items": [], "missing": []}'), (good, '{"items": [], "missing": [], "mismatches": [{"kind": 4}]}'),
                        (good, '{"items": [], "missing": [["x"]], "mismatches": []}'),
                        (good, "{"), (good, "[]"), (good, '{"items": [{"id": "RM-001"}]}')):

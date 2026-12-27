@@ -18,7 +18,7 @@ autopilot.lock, and FACTORY_HOME and FACTORY_PROJECT name the project, as for ev
 
 `settings` is the project's effective `autopilot` block. A step runs only when its `mode` is `dry-run` or `on`.
 Each step returns the fields of its runs.jsonl row. Refused means the step stopped with nothing changed; its text is
-the row's reason.
+the row's reason. A file the system will not read or write refuses the step too; once a model has run, it fails it.
 
 Where the design leaves room, this module takes the stricter side:
   - A signal gets one change, a rewrite too. Only when the day's cap or the review left out another entry that cites
@@ -34,6 +34,7 @@ wrote none. It raises NotLaunched when it refused before the model started, and 
 """
 
 import contextlib
+import functools
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -62,6 +63,8 @@ BAD_GRADES = ("hot-fixed", "reverted")  # the worse one last
 MARKER = "Written by the roadmap autopilot"  # how the body of every issue the autopilot files starts
 SIGNAL_CHARS = 4000  # of one signal's text a model sees
 SIGNAL_ID = re.compile(r"S-\d{4}-\d\d-\d\d-\d{3,9}", re.A)
+LONG_NUMBER = re.compile(r"\d{19}", re.A)  # in an item's id: more digits than any scheme has, and Python counts to 4,300
+SLASHES = re.compile(r"[\\/]{9,}")
 STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", re.A)  # what stamp() writes
 TOTAL_CHARS = 40000  # of every signal in one proposal
 MAX_CONFIDENCE = 0.7  # the most the autopilot may write
@@ -86,6 +89,18 @@ class Refused(Exception):
 
 class NotLaunched(Exception):
     """What `stage` raises when it refused before a model started, such as for a spent budget."""
+
+
+def refuses(step):
+    """step, refused when the system will not read or write one of its files. It names the file, not where it is."""
+    @functools.wraps(step)
+    def run(*args, **more):
+        try:
+            return step(*args, **more)
+        except OSError as e:
+            name = os.path.basename(str(e.filename or "")) or "a file"
+            raise Refused(f"{name} cannot be read or written ({type(e).__name__})") from None
+    return run
 
 
 _scripts = {}
@@ -139,16 +154,26 @@ def rows(path):
 
 
 def append(path, new):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8", newline="\n") as f:
-        f.write("".join(json.dumps(row) + "\n" for row in new))
+    """Put rows at the end of a JSON Lines file, all of them or none: half a row would refuse every later read."""
+    size = path.stat().st_size if path.exists() else 0
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8", newline="\n") as f:
+            f.write("".join(json.dumps(row) + "\n" for row in new))
+    except OSError as e:
+        with contextlib.suppress(OSError):
+            os.truncate(path, size)
+        raise Refused(f"{path.name} cannot be written ({type(e).__name__})") from None
 
 
 def write_json(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
-    os.replace(tmp, path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
+        os.replace(tmp, path)
+    except OSError as e:
+        raise Refused(f"{path.name} cannot be written ({type(e).__name__})") from None
 
 
 def strict(text):
@@ -172,9 +197,11 @@ def step_row(step, outcome="ok", reason=None, stages=0, **counts):
 
 def scrub(text):
     """text as it may leave the factory home: no token, local path, @mention or control character, and nothing that
-    UTF-8 cannot hold."""
-    text = text.encode("utf-8", "replace").decode("utf-8")
-    return script("job").publishable({}, text, len(text) * 9 + 99)  # never cut here: publishable keeps the end
+    UTF-8 cannot hold. A run of slashes is cut to eight: publishable's time goes with the square of its length."""
+    job = script("job")
+    text = job.CONTROL.sub("", text.encode("utf-8", "replace").decode("utf-8"))
+    text = SLASHES.sub(lambda run: run[0][:8], text)  # after CONTROL, which can turn short runs into a long one
+    return job.publishable({}, text, len(text) * 9 + 99)  # never cut here: publishable keeps the end
 
 
 def one_line(text, limit=300):
@@ -216,7 +243,8 @@ def open_issues(where):
     try:
         raw = json.loads(gh(where, "issue", "list", "--state", "open", "--limit", str(LIMIT), "--json",
                             "number,title,body,author,labels,url"))
-        found = [SimpleNamespace(number=i["number"], title=i["title"], body=i["body"] or "", url=i["url"], raw=i,
+        found = [SimpleNamespace(number=i["number"], title=i["title"], url=i["url"], raw=i,
+                                 body="" if i["body"] is None else i["body"],
                                  author=(i["author"] or {}).get("login") or "", labels={x["name"] for x in i["labels"]})
                  for i in raw]
         if not (isinstance(raw, list) and all(type(i.number) is int and all(
@@ -238,7 +266,7 @@ def read_jobs(where):
         except UNREADABLE:
             job = None
         if not (isinstance(job, dict) and isinstance(job.get("id"), str) and isinstance(job.get("stage"), str)
-                and isinstance(job.get("followup_issue") or "", str)):
+                and isinstance(job.get("followup_issue"), (str, type(None))) and type(job.get("pr")) in (int, type(None))):
             raise Refused(f"{path.parent.name}/job.json is not a job record")
         jobs[job["id"]] = job, path.parent
     return jobs
@@ -297,7 +325,7 @@ def bad_grades(where):
             grade = str(row.get("grade") or row.get("outcome")).rsplit(": ", 1)[-1]
             if grade not in BAD_GRADES:
                 continue
-            if type(row.get("pr")) is not int or not isinstance(row.get("job") or "", str):
+            if type(row.get("pr")) is not int or not isinstance(row.get("job"), (str, type(None))):
                 raise Refused(f"{path.name} has a {grade} row that does not name its PR and its job")
             if BAD_GRADES.index(grade) >= BAD_GRADES.index(found.get(row["pr"], BAD_GRADES)[0]):
                 found[row["pr"]] = grade, row.get("job")
@@ -310,7 +338,7 @@ def candidates(where, config, kinds):
     jobs = read_jobs(where)
     records = [j for j, _ in jobs.values()]
     who, flaky, alert = trusted(where, config), read_url(job.FLAKE_ISSUE), read_url(where.state / "stopped-issue")
-    labels = config.get("labels") or {}
+    labels = config.get("labels", {})
     queue = labels.get("queue", "factory") if isinstance(labels, dict) else None
     if not isinstance(queue, str):
         raise Refused("config.json: labels must be an object, and its queue a string")
@@ -340,6 +368,7 @@ def candidates(where, config, kinds):
         yield "grading", f"#{pr}", f"PR #{pr} was {grade}", f"PR #{pr} was {grade} after it merged. {title}", cites(title)
 
 
+@refuses
 def collect(settings, now=None):
     """(row, found). found is every signal that is true now, each with its id, kind, ref, title, cited item and the
     text a model may see. A signal seen for the first time is appended to signals.jsonl, without its text."""
@@ -384,8 +413,18 @@ def collect(settings, now=None):
 # ---- Propose ---------------------------------------------------------------
 
 
+def unusable(doc):
+    """Why doc is no roadmap to work from, or None: factory/bin/roadmap's own check, and two numbers it lets through that
+    no rank can be computed with."""
+    if problems := script("roadmap").check(doc):
+        return problems[0]
+    if any(LONG_NUMBER.search(i["id"]) for i in doc["items"]):
+        return "items: an id has a number of more than 18 digits"
+    return "scoring: a weight is more than 100" if max(doc["scoring"].values()) > 100 else None
+
+
 def read_roadmap(where):
-    """(the sha256 of roadmap.json, the document), valid by factory/bin/roadmap's own check."""
+    """(the sha256 of roadmap.json, the document), which is one that can be worked from."""
     try:
         data = where.roadmap.read_bytes()
         doc = strict(data.decode("utf-8"))
@@ -393,35 +432,43 @@ def read_roadmap(where):
         raise Refused(f"roadmap.json cannot be read ({type(e).__name__})") from None
     except ValueError as e:
         raise Refused(f"roadmap.json cannot be read: {one_line(str(e))}") from None
-    if problems := script("roadmap").check(doc):
-        raise Refused(f"roadmap.json is not valid: {one_line(problems[0])}")
+    if bad := unusable(doc):
+        raise Refused(f"roadmap.json is not valid: {one_line(bad)}")
     return hashlib.sha256(data).hexdigest(), doc
 
 
 def is_revision(row, rev):
     """Whether row is revision number `rev`, with everything this module reads from one in its form."""
-    before, after, cited, left = (row.get(k) for k in ("before", "after", "signals", "left"))
+    before, after, cited = (row.get(k) for k in ("before", "after", "signals"))
     if not all(isinstance(part, dict) for part in (before, after, cited, row.get("sha256", {}))):
         return False
-    ids = [*cited.values(), [] if left is None else left]
+    ids = [*cited.values(), row.get("left", [])]
     return (type(row.get("rev")) is int and row["rev"] == rev and STAMP.fullmatch(str(row.get("time"))) is not None
-            and set(before) == set(after) and all(isinstance(i, dict) for i in after.values())
+            and set(before) == set(after) and not any(LONG_NUMBER.search(name) for name in before)
+            and all(isinstance(i, dict) for i in after.values())
             and all(i is None or isinstance(i, dict) for i in before.values())
             and all(isinstance(some, list) and all(isinstance(s, str) for s in some) for some in ids))
 
 
 def revisions(where):
     """Every row of roadmap.revisions.jsonl. `before` and `after` map each item a revision changed to its entry, null
-    before it was added. The last row is struck out when the file it was to put in place of roadmap.json is still beside
-    it: the run was killed before that rename, so the revision did not happen."""
+    before it was added. The last row is struck out, in dry-run too, when the file it was to put in place of roadmap.json
+    is still beside it and roadmap.json is still what it was before: the run was killed before that rename, so the
+    revision did not happen. Once roadmap.json has the revision, that file is only a copy of it."""
     found = rows(where.ledger)
     if not all(is_revision(row, rev) for rev, row in enumerate(found, 1)):
         raise Refused(f"{where.ledger.name} holds a row that is not a revision, or lacks one")
+    sha = found[-1].get("sha256", {}) if found else {}
     try:
-        if found and hashlib.sha256(where.scratch.read_bytes()).hexdigest() == found[-1].get("sha256", {}).get("after"):
-            os.truncate(where.ledger, where.ledger.read_bytes().rstrip().rfind(b"\n") + 1)
-            where.scratch.unlink()
-            found.pop()
+        if hashlib.sha256(where.scratch.read_bytes()).hexdigest() == sha.get("after"):
+            now = hashlib.sha256(where.roadmap.read_bytes()).hexdigest()
+            if now == sha.get("before"):
+                os.truncate(where.ledger, where.ledger.read_bytes().rstrip().rfind(b"\n") + 1)
+                where.scratch.unlink()
+                found.pop()
+            elif now != sha["after"]:
+                raise Refused(f"{where.scratch.name} is what revision {len(found)} wrote, but roadmap.json was edited, "
+                              f"so whether that revision happened is not known; delete {where.scratch.name} to go on")
     except FileNotFoundError:
         pass
     except OSError as e:
@@ -663,6 +710,16 @@ def proposed_today(where, day):
     return where.proposal(day).exists() or any(counts(row) for row in rows(where.state / "runs.jsonl"))
 
 
+def finish(path, book, row):
+    """row, once book is written to path. When it cannot be, the step has failed: a model ran, so it did not refuse."""
+    try:
+        write_json(path, book)
+        return row
+    except Refused as e:
+        return step_row(row["step"], "failed", str(e), row["stages"])
+
+
+@refuses
 def propose(settings, found, stage, now=None):
     """The row of one propose step over the signals collect found. A launched stage uses the day, whatever came of it."""
     mode(settings)
@@ -686,13 +743,14 @@ def propose(settings, found, stage, now=None):
     try:
         entries, why = launch(stage, "roadmap-intake", inputs, "proposal.json", parse_proposal)
     except Refused:
-        where.proposal(day).unlink()
+        with contextlib.suppress(OSError):  # one that stays uses the day
+            where.proposal(day).unlink()
         raise
     book.update(entries=entries or [], reason=why, state="failed" if why else "proposed")
     judge(book["entries"], doc, ledger, book["signals"], room)
-    write_json(where.proposal(day), book)
-    return step_row("propose", "failed" if why else "ok", why, 1, signals=len(given), left_out=len(fresh) - len(given),
-                    **counted(settings, book["entries"]))
+    return finish(where.proposal(day), book, step_row(
+        "propose", "failed" if why else "ok", why, 1, signals=len(given), left_out=len(fresh) - len(given),
+        **counted(settings, book["entries"])))
 
 
 # ---- Review ----------------------------------------------------------------
@@ -790,6 +848,7 @@ def draft_problem(text, count, export):
     return None
 
 
+@refuses
 def review(settings, found, stage, export, now=None):
     """The row of one review step: an independent stage judges the entries of the oldest proposal that waits for it.
     collect's found gives the signals' text again."""
@@ -821,7 +880,8 @@ def review(settings, found, stage, export, now=None):
     try:
         lines, why = launch(stage, "roadmap-reviewer", inputs, "review.md", lambda text: verdicts(text, "E"))
     except Refused:
-        write_json(path, book)
+        with contextlib.suppress(Refused):  # else this counts as one of its reviews
+            write_json(path, book)
         raise
     book["reviews"] += 1
     if why is None:
@@ -831,8 +891,8 @@ def review(settings, found, stage, export, now=None):
             e["review"] = [one_line(f"{verdict}: {evidence}") for verdict, evidence in mine]
             bad = verdict_problem(mine, files, given)
             e["dropped"] = bad and one_line(bad)
-    write_json(path, book)
-    return step_row("review", "failed" if why else "ok", why, 1, **({} if why else counted(settings, entries)))
+    return finish(path, book, step_row("review", "failed" if why else "ok", why, 1,
+                                       **({} if why else counted(settings, entries))))
 
 
 # ---- Apply -----------------------------------------------------------------
@@ -843,10 +903,14 @@ def read_status(where):
     before, and those an issue cites that no item has)."""
     try:
         doc = proc.json_object(where.status)
-        ready = {i["id"]: i["ready"] for i in doc["items"]}
-        if not all(isinstance(r, bool) for r in ready.values()):
+        items, missing, mismatches = (doc[k] for k in ("items", "missing", "mismatches"))
+        ready = {i["id"]: i["ready"] for i in items}
+        taken = [*missing, *(m["id"] for m in mismatches if m["kind"] == 4)]
+        if not (all(isinstance(part, list) for part in (items, missing, mismatches))
+                and all(isinstance(r, bool) for r in ready.values()) and all(type(m["kind"]) is int for m in mismatches)
+                and all(isinstance(name, str) for name in [*ready, *taken])):
             raise ValueError
-        return ready, {m["id"] for m in doc["mismatches"] if m["kind"] == 4}.union(doc["missing"])
+        return ready, set(taken)
     except UNREADABLE:
         raise Refused(f"{where.status.name} cannot be read") from None
 
@@ -885,8 +949,8 @@ def revised(where, doc, changes):
     here = {i["id"] for i in doc["items"]}
     new = {**doc, "items": [changes.get(i["id"], i) for i in doc["items"]]
            + [i for name, i in changes.items() if name not in here]}
-    if problems := script("roadmap").check(new):
-        raise Refused(f"the result would not be valid: {one_line(problems[0])}")
+    if bad := unusable(new):
+        raise Refused(f"the result would not be valid: {one_line(bad)}")
     try:
         kind = os.lstat(where.roadmap).st_mode
         data = (json.dumps(new, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
@@ -929,6 +993,7 @@ def write_revision(where, sha, doc, changes, rev, now, policy_id, **about):
         raise
 
 
+@refuses
 def apply(settings, policy_id, factors=None, now=None):
     """The row of one apply step: the entries of one reviewed proposal, checked again against roadmap.json as it is now,
     become one revision. The older of two goes first, and one with nothing left to apply does not hold up the other.
@@ -993,6 +1058,7 @@ def plan(book, doc, ledger, room, rev, ready, taken, factors):
 # ---- Undo ------------------------------------------------------------------
 
 
+@refuses
 def undo(rev, policy_id, given=None, now=None):
     """Put back what revision `rev` changed, as a new revision. Without `given`, only {shown, approval}: what that
     changes now, and the approval it takes. Only the fields the revision changed go back, so an edit the operator made
