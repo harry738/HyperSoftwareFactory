@@ -696,7 +696,7 @@ def deploy_rule(p):
     need(type(block.get("enabled", False)) is bool, "enabled", "true or false")
     envs, health = block.get("environments"), block.get("health")
     need(isinstance(envs, list) and all(isinstance(e, dict) for e in envs) and [e.get("kind") for e in envs] in (
-        ["staging"], ["canary"], ["staging", "canary"]), "environments", "a staging, a canary, or both in that order")
+        ["staging"], ["staging", "canary"]), "environments", "a staging, or a staging and then a canary")
     need(isinstance(health, dict), "health", "name the checks")
     workflow, scripts = block.get("workflow"), block.get("protected_scripts", [])
     need(isinstance(workflow, str) and re.fullmatch(r"[A-Za-z0-9._-]+\.ya?ml", workflow), "workflow", "a file's name")
@@ -933,6 +933,7 @@ def verify(p, r, env, block, at, tools):
     """Ask each of an environment's health checks that is due, once. (the release, None while they go on, "" when every
     one has its passes in a row, or why the environment is unhealthy). While the prober gives no answer to one of them,
     that one stays as it is and nothing is decided; the deadline moves by the time that took once it is over."""
+    # ponytail: outages that come and go move it each time, with no limit on their sum. The merges are held meanwhile
     health, refused, since, dark = dict(r["health"]), [], r["infra_since"], False
     if not since and at >= moment(r["deadline"]):
         short = [k for k in env["health"] if health.get(k, {}).get("passes", 0) < block["health"][k]["passes"]]

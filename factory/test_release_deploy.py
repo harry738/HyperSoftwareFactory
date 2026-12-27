@@ -272,7 +272,8 @@ def test_a_block_that_could_deploy_to_the_wrong_place_or_call_anything_healthy_i
 
         for named, bad in [("environments", {"environments": x}) for x in (
                 [], None, "staging", [stage, stage], [{**stage, "kind": "production"}], [stage, {**stage, "kind": "canary"}],
-                [{**stage, "name": "canary", "kind": "canary"}, stage], [{**stage, "name": "prod-eu"}],
+                [{**stage, "name": "canary", "kind": "canary"}, stage], [{**stage, "name": "canary", "kind": "canary"}],
+                [{**stage, "name": "prod-eu"}],
                 [{**stage, "name": "production"}], [{**stage, "name": "eu-live"}], [{**stage, "name": "prod2"}],
                 [{**stage, "name": "Staging"}], [{**stage, "name": "elsewhere"}], [{**stage, "health": []}],
                 [{**stage, "health": ["other"]}], [{**stage, "health": "home"}], [{**stage, "deadline_minutes": 0}],
@@ -595,9 +596,10 @@ def test_a_release_on_its_way_needs_the_config_it_was_sent_with():
         push(f, "b.txt")
         s.step(0)
         assert "adapter" in refused(release.step, s.p, WATCH, Checks(GREEN), s.at(1))
-        s.configure(environments=[{**s.block["environments"][0], "name": "canary", "kind": "canary"}])
-        assert "staging" in refused(s.step, 1) and s.state == "deploying-staging"
-        s.configure(enabled=False, environments=[{**s.block["environments"][0], "name": "staging", "kind": "staging"}])
+        s.central(runner="docker", deploy_environments={"demo": ["staging", "elsewhere"]})
+        s.configure(environments=[{**s.block["environments"][0], "name": "elsewhere"}])
+        assert "no environment staging" in refused(s.step, 1) and s.state == "deploying-staging"
+        s.configure(enabled=False, environments=[{**s.block["environments"][0], "name": "staging"}])
         s.step(2)
         assert s.state == "verifying-staging", "turned off, no new deploy starts; one that started is seen through"
 
