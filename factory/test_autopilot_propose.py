@@ -219,6 +219,7 @@ def test_each_add_rule_drops_the_entry():
                           ({"pinned": True}, "unknown field pinned"), ({"title": ""}, "title"), ({"title": None}, "title"),
                           ({"title": "x" * 201}, "title"), ({"title": "two\nlines"}, "title"),
                           ({"title": "See [this](https://example.test)"}, "title"), ({"title": "Ask @someone"}, "title"),
+                          ({"title": "Read https://example.test/x"}, "title"), ({"title": "Read www.example.test"}, "title"),
                           ({"title": "Key ghp_" + "a" * 20}, "title"), ({"title": "item rm-002."}, "duplicate"),
                           ({"value": 6}, "value"), ({"value": True}, "value"), ({"value": "3"}, "value"),
                           ({"confidence": 0.71}, "confidence"), ({"confidence": -1}, "confidence"),

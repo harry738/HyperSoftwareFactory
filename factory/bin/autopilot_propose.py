@@ -396,6 +396,11 @@ def added_by_autopilot(ledger):
     return added
 
 
+def used_signals(ledger):
+    """The signals a revision cites. Each gets one change, ever, an undone one too."""
+    return {s for r in ledger for cited in r["signals"].values() for s in cited}
+
+
 def room_today(settings, ledger, day):
     """How many more items may be added this UTC day."""
     cap = settings.get("max_new_items_per_day", 10)
@@ -405,12 +410,11 @@ def room_today(settings, ledger, day):
 
 
 def title_problem(title):
-    """Why a model's title may not be an item's. ROADMAP.md and a published snapshot print titles as they are, so one
-    may not carry markup, a mention, a path or a token."""
+    """Why a model's title may not be an item's. ROADMAP.md and a published snapshot print titles as they are."""
     if not (isinstance(title, str) and title.strip() and title.isprintable() and len(title) <= 200):
         return "title: must be one printable line of 1 to 200 characters"
-    if any(c in "<>[]|" for c in title) or scrub(title) != title:
-        return "title: holds markup, a mention, a local path or a token"
+    if re.search(r"[<>\[\]|]|://|www\.", title, re.I) or scrub(title) != title:
+        return "title: holds markup, a link, a mention, a local path or a token"
     return None
 
 
@@ -596,7 +600,7 @@ def propose(settings, found, stage, now=None):
     _, doc = read_roadmap(where)
     ledger = revisions(where)
     room = room_today(settings, ledger, day)
-    used = {s for r in ledger for cited in r["signals"].values() for s in cited}  # a signal gets one change, ever
+    used = used_signals(ledger)
     fresh = [s for s in found if s["id"] not in used]
     if not fresh:
         return step_row("propose", "skipped", "no new signals")
@@ -829,8 +833,9 @@ def apply(settings, policy_id, factors=None, now=None):
         return step_row("apply", "skipped", "no new reviewed proposal")
     sha, doc = read_roadmap(where)
     ready, taken = read_status(where)
-    entries, added = standing(book["entries"]), added_by_autopilot(ledger)
-    judge(entries, doc, ledger, book["signals"], room_today(settings, ledger, now.strftime("%Y-%m-%d")))
+    entries, added, used = standing(book["entries"]), added_by_autopilot(ledger), used_signals(ledger)
+    unused = {s: kind for s, kind in book["signals"].items() if s not in used}  # an older proposal may have applied since
+    judge(entries, doc, ledger, unused, room_today(settings, ledger, now.strftime("%Y-%m-%d")))
     rev, names, items = len(ledger) + 1, free_ids(doc, ledger, taken), {i["id"]: i for i in doc["items"]}
     changes, signals, why = {}, {}, {}
     for e in standing(entries):

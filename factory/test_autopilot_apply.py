@@ -285,8 +285,22 @@ def test_a_proposal_applies_once():
     before = files()
     for later in (NOW, NOW + timedelta(hours=5), NOW + timedelta(days=1)):
         assert apply(now=later)["outcome"] == "skipped" and files() == before
+    # what the cap left out is not added a day later behind the operator's back; its signal can be proposed again
+    pending([add(), add(title="Other", signals=[S3])])
+    assert apply({**ON, "max_new_items_per_day": 1})["changed"] == ["RM-010"]
+    assert apply(now=NOW + timedelta(days=1))["outcome"] == "skipped" and len(items()) == 10
     pending([add()])
     assert apply(now=NOW + timedelta(days=2))["outcome"] == "skipped"  # too old
+
+
+def test_a_signal_gets_one_change_even_from_two_proposals():
+    pending([add()])
+    tomorrow = NOW + timedelta(days=1)
+    propose(proposal([add(title="The same thing, said otherwise"), add(title="Other", signals=[S3])]), now=tomorrow)
+    assert apply(now=tomorrow)["changed"] == ["RM-010"]  # today's is not reviewed yet, so yesterday's goes first
+    review(f"E-1 PASS: {S1}\nE-2 PASS: {S3}\n", now=tomorrow)
+    row = apply(now=tomorrow)
+    assert row["changed"] == ["RM-011"] and "signals" in row["dropped"]["E-1"], row
 
 
 def test_a_stop_during_the_run_refuses():
