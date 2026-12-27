@@ -193,7 +193,7 @@ def test_the_projects_own_queue_label_is_the_one_that_counts():
     write(CONF / "config.json", {**CONFIG, "labels": {"queue": "build-me"}})
     gh([issue(1, labels=["build-me"]), issue(2, labels=["factory"])])
     assert [s["ref"] for s in collect()[1]] == ["#2"]
-    for labels in (["build-me"], {"queue": ["build-me"]}):
+    for labels in (["build-me"], [], None, {"queue": ["build-me"]}):
         write(CONF / "config.json", {**CONFIG, "labels": labels})
         refused(collect, "labels")
 
@@ -265,7 +265,7 @@ def test_a_read_that_is_not_whole_appends_nothing():
                        ({"raw": "not json"}, "issue list"), ({"raw": "{}"}, "issue list"),
                        ({"raw": '[{"number": "1"}]'}, "issue list"), ({"raw": "[" * 200_000}, "issue list"),
                        *(({"raw": json.dumps([{**one, **odd}])}, "issue list") for odd in (
-                           {"author": {"login": ["x"]}}, {"author": "x"}, {"body": {"a": 1}}, {"title": None}, {"url": None},
+                           {"author": {"login": ["x"]}}, {"author": "x"}, {"body": {"a": 1}}, {"body": []}, {"title": None}, {"url": None},
                            {"labels": [{"name": ["x"]}]}, {"labels": None}, {"number": True})),
                        ({"prs": {"22": None}}, "pr view"), ({"prs": {"22": ["OPEN"]}}, "pr view"),
                        ({"issues": [issue(n) for n in range(1, ap.LIMIT + 1)]}, "the limit")):
