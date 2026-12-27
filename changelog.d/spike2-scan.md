@@ -1,0 +1,3 @@
+### Added
+
+- `RM-011`: `factory/bin/scan_step.py` and `factory/scan/` hold the scan containers as a plan (assurance design slice 6b): the fixed gitleaks, osv-scanner and semgrep commands, the engine's own scanner configuration, and the `docker run` arguments for one scan. A scan has no network and only one writable folder, takes its image by digest, and gets nothing the branch or the caller could use to change what is scanned. The commands also turn off what the design's did not: `gitleaks:allow` comments, `.gitignore` files, and semgrep's size and time limits, each of which would let a branch leave a file out. The launcher does not use the plan yet.

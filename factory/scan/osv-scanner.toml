@@ -1,0 +1,2 @@
+# The engine's osv-scanner configuration (RM-011): nothing is ignored. Given with --config, it is used in place of any
+# osv-scanner.toml in the scanned tree.
