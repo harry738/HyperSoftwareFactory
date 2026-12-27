@@ -22,15 +22,17 @@ sys.path.insert(0, str(ROOT / "factory" / "bin"))
 import proc  # noqa: E402
 
 TIMEOUT_LINE = "test.sh: TIMEOUT after 1 min (FACTORY_TEST_TIMEOUT_MINUTES) while running {}"
-# Starts two children that keep writing a counter, one Python and one through bash, then sleeps far past the limit.
+# Starts two children that keep appending to a file, one Python and one through bash, then sleeps far past the limit.
+# They append because a rewrite truncates first: a kill between the truncate and the write left an empty file, which
+# reads as a child that never ran.
 SLEEPER = (
     "import os, subprocess, sys, time\n"
     "from pathlib import Path\n"
     "here = Path(__file__).resolve().parent\n"
-    "tick = 'import sys, time\\nfrom pathlib import Path\\ni = 0\\nwhile True:\\n"
-    "    i += 1\\n    Path(sys.argv[1]).write_text(str(i))\\n    time.sleep(0.1)\\n'\n"
+    "tick = 'import sys, time\\nwhile True:\\n"
+    "    with open(sys.argv[1], \\'a\\') as f:\\n        f.write(\\'.\\')\\n    time.sleep(0.1)\\n'\n"
     "subprocess.Popen([sys.executable, '-c', tick, str(here / 'py.tick')])\n"
-    "subprocess.Popen([os.environ['TEST_BASH'], '-c', 'i=0; while :; do i=$((i+1)); echo $i > \"$1\"; sleep 0.1; done',"
+    "subprocess.Popen([os.environ['TEST_BASH'], '-c', 'while :; do printf . >> \"$1\"; sleep 0.1; done',"
     " 'tick', (here / 'sh.tick').as_posix()])\n"
     "time.sleep(600)\n"
 )
@@ -60,10 +62,10 @@ def assert_timed_out(r, tmp, file):
     assert "test.sh: FAILED" not in r.stderr + r.stdout, r.stderr
     assert "all test files passed" not in r.stdout, r.stdout
     folder = tmp / Path(file).parent
-    started = {n: (folder / n).read_text().strip() for n in ("py.tick", "sh.tick")}
+    started = {n: (folder / n).stat().st_size for n in ("py.tick", "sh.tick")}
     assert all(started.values()), f"the stand-in's children never ran: {started}"
     time.sleep(2)
-    after = {n: (folder / n).read_text().strip() for n in ("py.tick", "sh.tick")}
+    after = {n: (folder / n).stat().st_size for n in ("py.tick", "sh.tick")}
     assert after == started, f"a child of {file} outlived the timeout: {started} -> {after}"
 
 
@@ -144,6 +146,19 @@ def test_a_bad_limit_is_refused_before_any_test():
         assert not list(tmp.rglob("*.ran")), "a test file ran with a bad limit"
     finally:
         shutil.rmtree(tmp)
+
+
+def test_a_child_started_during_the_kill_does_not_keep_the_caller_waiting():
+    # Windows: taskkill /T missed a child forked mid-kill, which held the caller's pipes open (a CI hang). Calls the
+    # inline limiter with a 3 s deadline on a stand-in that forks all the time; survivors would hold the pipes 20 s.
+    limiter = (ROOT / "scripts" / "test.sh").read_text(encoding="utf-8").split("limiter='", 1)[1].split("\n'\n", 1)[0]
+    forker = "while :; do sleep 0.05 & bash -c 'sleep 20' & sleep 0.02; done"
+    started = time.time()
+    r = subprocess.run([sys.executable, "-I", "-c", limiter, str(int(started) + 3), proc.bash(), "-c", forker],
+                       capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
+    took = time.time() - started
+    assert r.returncode == 124, (r.returncode, r.stderr)
+    assert took < 15, f"the caller waited {took:.1f}s for EOF: a child outlived the kill"
 
 
 def test_the_timeout_line_is_not_a_failed_line():

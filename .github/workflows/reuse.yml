@@ -11,14 +11,15 @@ concurrency:
 
 jobs:
   # Every file must have licence and copyright information (REUSE.toml,
-  # LICENSING.md). GitHub-owned actions only; reuse is pinned.
+  # LICENSING.md). GitHub-owned actions pinned by SHA (same as tests.yml);
+  # reuse and its dependencies pinned by hash for Python 3.14.
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.x"
-      - run: pip install reuse==6.3.0
+          python-version: "3.14"
+      - run: pip install --require-hashes -r .github/reuse-requirements.txt
       - run: reuse lint

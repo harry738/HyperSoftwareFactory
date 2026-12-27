@@ -26,6 +26,24 @@ deadline=$(( limit ? started + limit * 60 : 0 ))
 # ponytail: a SIGKILL of the caller's process group does not reach the test's own group; TERM, HUP and Ctrl+C do.
 limiter='
 import os, signal, subprocess, sys, time
+if os.name == "nt":
+    # Windows: taskkill /T misses a child started mid-kill, and that child keeps the caller pipes open, so the
+    # caller hangs. A kill-on-close job (as proc._kill_children_with_this_process) takes every descendant with us.
+    import ctypes
+    from ctypes import wintypes as w
+    class Basic(ctypes.Structure):
+        _fields_ = [("a", ctypes.c_int64), ("b", ctypes.c_int64), ("LimitFlags", w.DWORD), ("c", ctypes.c_size_t),
+                    ("d", ctypes.c_size_t), ("e", w.DWORD), ("f", ctypes.c_size_t), ("g", w.DWORD), ("h", w.DWORD)]
+    class Extended(ctypes.Structure):
+        _fields_ = [("Basic", Basic), ("io", ctypes.c_ulonglong * 6), ("m", ctypes.c_size_t * 4)]
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateJobObjectW.restype = k.GetCurrentProcess.restype = w.HANDLE
+    job, info = k.CreateJobObjectW(None, None), Extended()
+    info.Basic.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not (job and k.SetInformationJobObject(w.HANDLE(job), 9, ctypes.byref(info), ctypes.sizeof(info))
+            and k.AssignProcessToJobObject(w.HANDLE(job), w.HANDLE(k.GetCurrentProcess()))):
+        print(f"test.sh: warning: no job object (Windows error {ctypes.get_last_error()}); "
+              "a straggler child may outlive the time limit", file=sys.stderr)
 p = subprocess.Popen(sys.argv[2:], start_new_session=os.name != "nt")
 def kill():
     if os.name == "nt":
