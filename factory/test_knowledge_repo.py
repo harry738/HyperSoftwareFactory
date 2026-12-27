@@ -5,6 +5,7 @@ import contextlib
 import json
 import os
 import subprocess
+import time
 
 from test_knowledge import home, ids, knowledge, links_work, node
 from test_knowledge_check import main
@@ -15,8 +16,20 @@ CONF = {"version": 1, "repo_sources": ["docs/adr/*.md"]}
 PLAIN = "# 1. Use plain files\n\nStatus: accepted\n"
 
 
+def built(do):
+    """do(), a step that builds a test's own repo. Windows: a scanner now and then holds a file that git has just written, and
+    git fails with `Permission denied`, so it tries again. What knowledge.py does is never tried again here."""
+    for wait in (0.2, 1, 3) if os.name == "nt" else ():
+        try:
+            return do()
+        except AssertionError as e:
+            print(f"again: {e}")
+            time.sleep(wait)
+    return do()
+
+
 def git(at, *args):
-    return run_git(["git", *args], cwd=at / "work" / ALPHA / "repo").stdout.strip()
+    return built(lambda: run_git(["git", *args], cwd=at / "work" / ALPHA / "repo")).stdout.strip()
 
 
 def commit(at, files, branch="main"):
@@ -38,10 +51,13 @@ def commit(at, files, branch="main"):
         data = data.encode("utf-8") if isinstance(data, str) else data
         lines.append(f"M {mode} inline {name}\ndata {len(data)}\n".encode() + data + b"\n")
     lines += [b"\nreset refs/remotes/origin/main\nfrom :1\n"] if branch == "main" else []
-    done = subprocess.run(["git", "-c", "core.protectNTFS=false", "fast-import", "--quiet"], cwd=clone, capture_output=True,
-                          input=b"".join(lines) + b"\nget-mark :1\n")  # Windows: it refuses names a file cannot have there
-    assert done.returncode == 0, done.stderr.decode("utf-8", "replace")
-    return done.stdout.decode().strip()
+
+    def write():
+        done = subprocess.run(["git", "-c", "core.protectNTFS=false", "fast-import", "--quiet"], cwd=clone, capture_output=True,
+                              input=b"".join(lines) + b"\nget-mark :1\n")  # Windows: it refuses names a file cannot have there
+        assert done.returncode == 0, done.stderr.decode("utf-8", "replace")
+        return done.stdout.decode().strip()
+    return built(write)
 
 
 class Link(str):
