@@ -140,8 +140,8 @@ def section(text, heading):
         lines = lines[at[0]:]
         quoted = fenced(lines)
     out, inside = [], False
-    for line, quote in zip(lines, quoted):
-        if not quote and re.match(r"##(\s|$)", line):
+    for line, inner in zip(lines, quoted):
+        if not inner and re.match(r"##(\s|$)", line):
             inside = bool(own.match(line))
         elif inside:
             out.append(line)
@@ -156,9 +156,9 @@ def titled(title, lines):
 def failed(text, heading, verdict, bad):
     """The lines of a review's `## <heading>` that give the bad verdict, each with the lines that carry on from it."""
     lines, out, keep = section(text, heading), [], False
-    for line, quote in zip(lines, fenced(lines)):
+    for line, inner in zip(lines, fenced(lines)):
         if found := verdict.findall(line):
-            keep = any(v == bad for _, v in found) or (keep and quote)  # a good verdict in a fence is part of the proof
+            keep = any(v == bad for _, v in found) or (keep and inner)  # a good verdict in a fence is part of the proof
         if keep:
             out.append(line)
     return titled(heading, out)
@@ -190,7 +190,7 @@ def escalates(line):
 def sources(jobs, start, end):
     """[(citation, the engine's own line or "", the record's text)] for one week. Escapes first and review findings
     last, because the file cap cuts from the end."""
-    ended, escalated, sent, rejected, escapes = {}, {}, {}, {}, {}
+    ended, escalated, rounds, sent, rejected, escapes = {}, {}, {}, {}, {}, {}
     for r in rows(jobs / "events.jsonl"):
         at, job, n = kaizen.when(r), r.get("job"), kaizen._int(r.get("round"))
         if at is None or not isinstance(job, str):
@@ -199,8 +199,9 @@ def sources(jobs, start, end):
             ended[job, n - 1 if r.get("to") == "build" else n] = at
         if r.get("to") == "needs-human" and escalates(r.get("decision")):
             escalated[job] = at  # the last one: each escalation overwrites decision.md
-        if r.get("from") == "needs-human" and r.get("to") == "build":  # always with a new feedback-<k>.md
-            sent.setdefault(job, []).append(at)
+        if r.get("from") == "needs-human" and r.get("to") == "build" and n != rounds.get(job):
+            sent.setdefault(job, []).append(at)  # one new feedback-<k>.md; `job retry` stays in its round, with none
+        rounds[job] = n
         if r.get("to") == "rejected":
             rejected[job] = at
     jobs_here = [n for n in sorted(names(jobs, JOB)) if (jobs / n).is_dir()]
@@ -229,10 +230,15 @@ def sources(jobs, start, end):
         written = dict(zip(feedback, sent.get(job, []))) if len(feedback) == len(sent.get(job, [])) else {}
         if job in rejected:
             written["rejection.md"] = rejected[job]
+        notes = []
         for name in names(jobs / job, r"rejection\.md") + feedback:
             at = written[name].timestamp() if name in written else (jobs / job / name).lstat().st_mtime
             if start.timestamp() <= at < end.timestamp():
+                notes.append(name)
                 found[1].append((f"{job}/{name}", "", (read(jobs, f"{job}/{name}") or "").splitlines()))
+        if any(start <= at < end for at in sent.get(job, [])) and not {*feedback} & {*notes}:
+            print(f"learnings: warning: {job} was sent feedback in the week, but no feedback file has a time in it; "
+                  "left out", file=sys.stderr)
         for n in sorted(n for j, n in ended if j == job and start <= ended[j, n] < end):
             folder = f"{job}/round-{n}"
             if (jobs / folder / "policy-tampered").exists():  # run: the round's verdicts do not count
@@ -296,12 +302,12 @@ REMOVED = re.compile(rf"- ({ID})(?:: (.+))?")
 UNSEEN = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0"
                     "\U0001d159\U00016fe4\U000e0100-\U000e01ef]")
 # ponytail: a bare `example.test`, with no path, passes: it reads like a file name (`README.md`)
-URL = re.compile(r"""//(?=\S) | \bwww\. | \][(:]                           # any scheme or none; a Markdown link or its target
-    | \b[a-z][a-z0-9+.-]{1,30}:[/\\]                                 # http:/x and file:/x, not C:/x
+URL = re.compile(r"""//(?=\S) | \bwww\. | \][(:]             # any scheme or none; a Markdown link, inline or by reference
+    | \b[a-z][a-z0-9+.-]{1,30}:[/\\]                       # http:/x and file:/x, not C:/x
     | \b(?:https?|ftps?|ssh|git|data|javascript|vbscript|blob|magnet|mailto|tel|sms|urn|view-source):(?=\S)
-    | \w@[\w.-]+:(?=\S) | \w:[0-9]+/                                  # git@host:org/repo; host:8080/x
-    | (?<![\w./-])(?:[0-9]+(?:\.[0-9]+){3}/(?![0-9]{1,2}\b)            # 10.0.0.1/x, not the range 10.0.0.0/8
-        | (?:[\w-]+\.)+[^\W\d_][\w-]+\.?/)                            # example.test/x, not src/app.test/x
+    | \w@[\w.-]+:(?=\S) | \w:[0-9]+/                        # git@host:org/repo; host:8080/x
+    | (?<![\w./-])(?:[0-9]+(?:\.[0-9]+){3}/(?![0-9]{1,2}\b)  # 10.0.0.1/x, not the range 10.0.0.0/8
+        | (?:[\w-]+\.)+[^\W\d_][\w-]+\.?/)                  # example.test/x, not src/app.test/x
     """, re.I | re.X)
 BANNED = ((re.compile(r"```|~~~"), "a fenced code block"),
           (URL, "a URL, or a path that reads as one"),
@@ -361,7 +367,7 @@ def validate_learnings(draft, sources, current=""):
         return f"it has over {MAX_ENTRIES} entries"
     # What is free text: parse has matched the headings and the citations, and the agents are looked up below.
     body = "\n\n".join([*(line for e in entries.values() for line in e[2:]), *removed.values()])
-    # The same text as Markdown shows it: `http\\://` and `http&#58;//` are both `http://`, and so is a fullwidth one.
+    # The same text as Markdown shows it: `http\://` and `http&#58;//` are both `http://`, and so is a fullwidth one.
     shown = unicodedata.normalize("NFKC", html.unescape(re.sub(r"\\(?=[^\w\s])", "", body)))
     for pattern, what in BANNED:
         if pattern.search(body) or pattern is URL and pattern.search(shown):

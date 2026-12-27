@@ -243,18 +243,23 @@ def test_feedback_and_rejections_keep_their_week_when_the_files_are_copied():
     jobs = project("restored")
     log(jobs, move("001-a", "needs-human", "build", 2, BEFORE), move("001-a", "needs-human", "build", 3),
         move("001-a", "needs-human", "rejected", 3), move("002-b", "needs-human", "build", 2),
-        move("003-c", "needs-info", "rejected", 0, BEFORE), move("004-d", "review", "build", 2))
+        move("003-c", "needs-info", "rejected", 0, BEFORE), move("004-d", "review", "build", 2),
+        move("004-d", "build", "needs-human", 2), move("004-d", "needs-human", "build", 2),  # `job retry`: no feedback
+        move("005-e", "needs-human", "build", 3))
     for name in ("001-a/feedback-1.md", "001-a/feedback-2.md", "001-a/rejection.md", "002-b/feedback-1.md",
-                 "002-b/feedback-2.md", "003-c/rejection.md", "004-d/feedback-1.md"):
+                 "002-b/feedback-2.md", "003-c/rejection.md", "004-d/feedback-1.md", "005-e/feedback-1.md",
+                 "005-e/feedback-2.md"):
         put(jobs / name, f"text of {name}", AFTER)
     os.utime(jobs / "002-b" / "feedback-2.md", (learnings.week_range(WEEK)[0].timestamp(),) * 2)
     code, said = extract(jobs, "--week", WEEK)
     cited = [line[8:] for line in (out(jobs) or "").splitlines() if line.startswith("source: ")]
     # 002-b has two files and one row (`job merge-main` writes feedback too, with no row of its own): file times decide
     assert code == 0 and cited == ["001-a/rejection.md", "001-a/feedback-2.md", "002-b/feedback-2.md"], (cited, said)
-    assert extract(jobs, "--week", "2026-W50")[0] == 0
+    assert "005-e was sent feedback in the week" in said and said.count("warning") == 1, "the week lost one: say so"
+    code, said = extract(jobs, "--week", "2026-W50")
     cited = [line[8:] for line in out(jobs, "2026-W50").splitlines() if line.startswith("source: ")]
-    assert cited == ["002-b/feedback-1.md", "004-d/feedback-1.md"], cited
+    assert code == 0 and "warning" not in said, said
+    assert cited == ["002-b/feedback-1.md", "004-d/feedback-1.md", "005-e/feedback-1.md", "005-e/feedback-2.md"], cited
 
 
 def test_a_round_whose_policy_copy_was_tampered_with_is_not_a_source():
@@ -652,11 +657,13 @@ def test_each_broken_rule_refuses_the_draft():
 
 def test_plain_text_about_code_is_not_taken_for_a_url_or_html():
     for text in ("app.py:3 is off by one; see factory/bin/kaizen.py:42.", "Cite file:line, or path:line, for each finding.",
-                 "Run tests/test_a.py::test_b from src/app.test.js/x or ./example.test/x.", "Use a // b, not a / b.",
-                 "Read changelog.d/README.md and .github/workflows/tests.yml.", "Keep and/or, e.g. 3/4, 1.5/2 and v1.2/x.",
-                 "Mount C:/work, C:\\work and /data; allow 10.0.0.0/8 and port 0.0.0.0:8000.", "Slice rows[1:n], then a[b][c].",
-                 "The data: rows, the file: a CSV.", "x && y; R&D; a & b; &lt;b&gt;", "a <= b, a < b, a <3", "src/**/*.ts and **/*.py",
-                 "- one\n- two\n\n1. three -- four\n* * five", "Kosten: \u20ac5, na\u00efve, \u65e5\u672c\u8a9e, 50 \u00b5s, \U0001f600"):
+                 "Run tests/test_a.py::test_b from src/app.test.js/x or ./example.test/x.",
+                 "Read changelog.d/README.md and .github/workflows/tests.yml.", "Use a // b, not a / b.",
+                 "Mount C:/work, C:\\work and /data; allow 10.0.0.0/8 and port 0.0.0.0:8000.",
+                 "Slice rows[1:n], then a[b][c].", "Keep and/or, e.g. 3/4, 1.5/2 and v1.2/x.",
+                 "The data: rows, the file: a CSV.", "x && y; R&D; a & b; &lt;b&gt;", "a <= b, a < b, a <3",
+                 "src/**/*.ts and **/*.py", "- one\n- two\n\n1. three -- four\n* * five",
+                 "Kosten: \u20ac5, na\u00efve, \u65e5\u672c\u8a9e, 50 \u00b5s, \U0001f600"):
         assert learnings.validate_learnings(HEAD + entry(text=text), SOURCES) == "", text
 
 
