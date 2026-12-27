@@ -201,6 +201,9 @@ def test_another_name_of_a_folder_inside_the_home_is_refused_too():
                 got = ap.autopilot_problem(DRY, central(metrics_dir=spell(bad)), home)
                 assert got and got.startswith("central autopilot.metrics_dir:"), (spell(bad), got)
             assert ap.autopilot_problem(DRY, central(metrics_dir=spell(out)), home) is None, spell(out)
+            # as when resolving does not undo the other name, which no name shows
+            assert ap.holds(home, Path(spell(home / "projects"))) and ap.holds(Path(spell(home.parent)), home), spell(home)
+            assert not ap.holds(home, Path(spell(out))) and not ap.holds(Path(spell(out)), home), spell(out)
 
 
 def test_a_metrics_folder_that_cannot_be_looked_up_is_refused_by_name():
@@ -601,8 +604,8 @@ def test_control_characters_in_a_draft_do_not_reach_the_terminal():
         assert code == 0 and "second line" in out and not set(out).intersection("\x1b\x07\r"), repr(out)
 
 
-def meet_the_bar(conf):
-    """Twenty dry runs, a full spot-check and ten judged drafts, and then mode `on`."""
+def meet_the_bar(conf, *before):
+    """Those runs, twenty dry runs, a full spot-check and ten judged drafts, and then mode `on`."""
     status_file(conf)
     draft_files(conf, 10)
     ap = load()
@@ -611,8 +614,8 @@ def meet_the_bar(conf):
         judge(ap, i, "accurate")
     for n in range(1, 11):
         judge(ap, f"D-2026-01-02-{n:03}", "acceptable")
-    history(conf, *["dry-run"] * 20)
-    revisions(conf, (at(0), DRY, CENTRAL), (at(20), ON, CENTRAL))
+    history(conf, *before, *["dry-run"] * 20)
+    revisions(conf, (at(0), DRY, CENTRAL), (at(len(before) + 20), ON, CENTRAL))
 
 
 def test_a_sync_that_drifted_stops_a_later_run_when_its_own_could_not():
@@ -663,6 +666,16 @@ def test_a_sync_that_drifted_stops_a_later_run_when_its_own_could_not():
             for n in (4, 5):
                 assert run(conf, n)["outcome"] == "ok", "a resume covers the two before it"
             assert run(conf, 6, clean=False)["check"] == "mismatch" and stop_path(conf).exists()
+
+
+def test_a_sync_that_drifted_before_the_switch_stops_nothing():
+    unclean = {"mismatches": {**ZERO, "4": 1, "total": 1}}
+    with factory_home() as conf:
+        meet_the_bar(conf, ("dry-run", unclean), ("on", unclean))
+        line = {"time": at(22), "origin": "run", "outcome": "ok", "mismatches": dict(ZERO), "run": "a" * 16}
+        put(conf / "roadmap.runs.jsonl", *lines(conf / "roadmap.runs.jsonl"), line)
+        said(load().step, 0, "a" * 16, 0)
+        assert lines(conf / "autopilot" / "runs.jsonl")[-1]["step"] == "grade", lines(conf / "autopilot" / "runs.jsonl")[-1]
 
 
 def test_a_run_that_synced_twice_goes_by_its_last_line():

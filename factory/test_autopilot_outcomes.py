@@ -492,6 +492,22 @@ def test_a_step_that_dies_while_it_stops_still_alerts_once():
             assert not stopped(w) and "by hand" in w.row("resume")["reason"], "the operator has seen these three"
 
 
+def test_a_later_stop_that_dies_before_its_row_still_alerts():
+    with world() as w:
+        fails(w, 1, 2, 3)
+        w.step()
+        assert w.row("alert")["outcome"] == "ok" and approve(w)[1] == 0
+        fails(w, 4, 5, 6)
+        w.tweak = lambda ap: dies(ap, ap, "log", lambda step, *a: step == "stop")
+        with contextlib.suppress(KeyboardInterrupt):
+            w.step()
+        w.tweak = lambda ap: None
+        assert stopped(w) and w.row("stop")["rows"][0]["issue"] == 1 and not w.calls("issue", "comment")
+        w.step()
+        w.step()
+        assert w.row("stop")["rows"][0]["issue"] == 4 and len(w.calls("issue", "comment")) == 1, w.calls("issue")
+
+
 def test_a_stop_file_the_operator_wrote_stops_it_without_an_alert():
     for text in ("", "{}", '{"reason": "I am looking at it"}', '{"reason": "x", "rows": [{}], "time": 1}'):
         with world() as w:
