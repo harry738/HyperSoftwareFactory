@@ -716,6 +716,8 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools, policy=No
                     return False
                 return stop(j, cap)
             reserved.append(rid)
+            if refused is not None:  # #596: a reviewer may have waited; a Halt here releases the hold (run_agent)
+                over_quota(j, agent)
             grants, denied = mcp_rules()
 
             def unruled(offered):  # tools of a narrowed server this stage has no rule for: offered for the first time

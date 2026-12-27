@@ -142,6 +142,38 @@ def test_reserve_and_other_stages_still_refuse_at_once():
     assert time.monotonic() - start < 10
 
 
+def test_a_quota_reading_over_the_threshold_while_waiting_starts_no_model_call():
+    run.STAGE_BUDGET, run.DAILY_BUDGET, run.CENTRAL_JOB_BUDGET = 5, None, None
+    j = a_job("596-quota", 5, 0)
+    hold(j, 5)
+    started, watch, out, quota = [], run.watch, [], run.QUOTA_FILE
+    run.QUOTA_FILE = e2e.TMP / "quota596.json"
+    run.watch = lambda job_id, *a, **k: started.append(job_id) or watch(job_id, *a, **k)
+    del STOPS[:]
+
+    def waiting():
+        try:
+            out.append(run.run_agent(j, "reviewer-code", "Review round 1.", model="opus", tools=["Read"], allow=["Read"],
+                                     refused={}))
+        except run.Halt as e:
+            out.append(e)
+    t = threading.Thread(target=waiting)
+    try:
+        t.start()
+        time.sleep(1)  # it is waiting for the job's own hold
+        reset = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
+        run.QUOTA_FILE.write_text(json.dumps({"5h": {"utilization": 0.99, "reset_at": reset}}), encoding="utf-8")
+        run.RESERVATIONS.write_text(json.dumps({k: r for k, r in holds().items() if r["job"] != j["id"]}))  # it settles
+        t.join(30)
+    finally:
+        run.watch = watch
+        run.QUOTA_FILE.unlink(missing_ok=True)
+        run.QUOTA_FILE = quota
+    assert len(out) == 1 and isinstance(out[0], run.Halt) and "5h window" in str(out[0]), out
+    assert j["id"] not in started and not STOPS, (started, STOPS)  # no model call, and the job stays in review
+    assert not [r for r in holds().values() if r["job"] == j["id"]], holds()
+
+
 def test_a_review_with_no_room_stops_once_naming_every_reviewer():
     """End to end: the job's budget is spent when review starts and nothing is held."""
     e2e.config(job_budget_usd=SPENT_BEFORE_REVIEW)
