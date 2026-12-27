@@ -18,7 +18,7 @@ from pathlib import Path
 import test_autopilot_collect as base
 from test_autopilot_collect import CONF, DRY, NOW, ON, STATE, TMP, WORK, ap, lines, refused, write
 from test_autopilot_propose import (ADDED, DAY, FOUND, LEDGER, OPERATORS, S1, S3, Stage, add, item, proposal, propose,
-                                    review, rewrite, signal, start, supersede)
+                                    review, rewrite, start, supersede)
 
 FILE = CONF / "roadmap.json"
 SCRATCH = CONF / "roadmap.json.tmp"
@@ -230,6 +230,13 @@ def test_a_write_that_fails_leaves_no_revision():
     finally:
         ap.os.replace = replace
     assert files() == before and not FILE.with_name("roadmap.json.tmp").exists()
+    whole, truncate = ap.append, ap.os.truncate
+    ap.append = ap.os.truncate = held  # a ledger nobody may write
+    try:
+        refused(apply, "PermissionError")
+    finally:
+        ap.append, ap.os.truncate = whole, truncate
+    assert files() == before and not SCRATCH.exists()
     assert apply()["outcome"] == "ok"
 
 
@@ -476,9 +483,35 @@ def test_a_signal_gets_one_change_even_from_two_proposals():
     tomorrow = NOW + timedelta(days=1)
     propose(proposal([add(title="The same thing, said otherwise"), add(title="Other", signals=[S3])]), now=tomorrow)
     assert apply(now=tomorrow)["changed"] == ["RM-010"]  # today's is not reviewed yet, so yesterday's goes first
+    stage = Stage(f"E-1 PASS: {S1}\nE-2 PASS: {S3}\n")
+    review(stage, now=tomorrow)
+    one, _ = json.loads((STATE / "proposals" / "2026-12-07.json").read_text(encoding="utf-8"))["entries"]
+    assert "signals" in one["dropped"] and [e["n"] for e in json.loads(stage.calls[0][1]["entries.json"])] == ["E-2"]
+    assert apply(now=tomorrow)["changed"] == ["RM-011"]
+    # both are reviewed before either applies
+    pending([add()])
+    propose(proposal([add(title="The same thing, said otherwise"), add(title="Other", signals=[S3])]), now=tomorrow)
     review(f"E-1 PASS: {S1}\nE-2 PASS: {S3}\n", now=tomorrow)
+    assert apply(now=tomorrow)["changed"] == ["RM-010"]
     row = apply(now=tomorrow)
     assert row["changed"] == ["RM-011"] and "signals" in row["dropped"]["E-1"], row
+
+
+def test_no_review_is_spent_on_what_can_no_longer_apply():
+    pending([add()])
+    propose(proposal([add(title="The same thing, said otherwise")], [rewrite(signals=[S3])]), now=TOMORROW)
+    apply(now=TOMORROW)
+    edit("RM-005", pinned=True)
+    stage = Stage(f"E-1 PASS: {S1}\nE-2 PASS: {S3}\n")
+    assert review(stage, now=TOMORROW)["reason"] == "no entry left to review" and stage.calls == []
+    # room is the day's when it applies, not the day's when it is reviewed
+    pending([add()])
+    propose(proposal([add(title="Other", signals=[S3])]), now=TOMORROW)
+    cap = {**ON, "max_new_items_per_day": 1}
+    apply(cap, now=TOMORROW)
+    assert review(f"E-1 PASS: {S3}\n", settings=cap, now=TOMORROW)["kept"] == 1
+    assert apply(cap, now=TOMORROW)["outcome"] == "skipped"
+    assert apply(cap, now=TOMORROW + timedelta(days=1))["changed"] == ["RM-011"]
 
 
 def test_an_older_reviewed_proposal_applies_before_a_newer_one():

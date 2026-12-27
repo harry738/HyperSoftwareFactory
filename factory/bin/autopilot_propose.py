@@ -638,6 +638,13 @@ def standing(entries):
     return [e for e in entries if not e["dropped"]]
 
 
+def judge_again(book, doc, ledger, room):
+    """Judge what is still standing of a proposal once more, against the roadmap and the ledger as they are now: an older
+    proposal may have applied since, and used up its signals."""
+    used = used_signals(ledger)
+    judge(standing(book["entries"]), doc, ledger, {s: k for s, k in book["signals"].items() if s not in used}, room)
+
+
 def counted(settings, entries):
     """What a row says of the entries: how many are still standing, and in dry-run which."""
     left = standing(entries)
@@ -800,6 +807,7 @@ def review(settings, found, stage, export, now=None):
         for e in standing(book["entries"]):
             if not given.issuperset(e["entry"]["signals"]):
                 e["dropped"] = f"{REVIEWED}a signal it cites is no longer there"
+        judge_again(book, read_roadmap(where)[1], revisions(where), MAX_ENTRIES)  # the day's room is for apply to count
         if entries := standing(book["entries"]):
             break
         write_json(path, {**book, "state": "reviewed"})
@@ -912,7 +920,7 @@ def write_revision(where, sha, doc, changes, rev, now, policy_id, **about):
     except BaseException as e:  # an interrupt too
         with contextlib.suppress(OSError):  # what this cannot clean up, or a killed run leaves, revisions() does
             if tmp.exists():  # not renamed: the revision did not happen
-                if where.ledger.exists():
+                if where.ledger.exists() and where.ledger.stat().st_size > size:
                     os.truncate(where.ledger, size)
                 tmp.unlink()
         if isinstance(e, OSError):
@@ -955,9 +963,8 @@ def apply(settings, policy_id, factors=None, now=None):
 def plan(book, doc, ledger, room, rev, ready, taken, factors):
     """What applying a reviewed proposal as revision `rev` would write: ({item id: its new entry}, what the ledger keeps
     of the citations, {entry number: why it was dropped in this step})."""
-    entries, added, used = standing(book["entries"]), added_by_autopilot(ledger), used_signals(ledger)
-    unused = {s: kind for s, kind in book["signals"].items() if s not in used}  # an older proposal may have applied since
-    judge(entries, doc, ledger, unused, room)
+    entries, added = standing(book["entries"]), added_by_autopilot(ledger)
+    judge_again(book, doc, ledger, room)
     names, items = free_ids(doc, ledger, taken), {i["id"]: i for i in doc["items"]}
     changes, signals, why = {}, {}, {}
     for e in standing(entries):
