@@ -9,9 +9,11 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import random
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -317,6 +319,59 @@ def test_only_what_the_engine_counts_as_changes_gives_its_findings():
         assert code == 0 and (got[1:] == [lines] if lines else out(jobs) is None), (name, said, out(jobs))
 
 
+def test_a_spec_the_engine_finds_no_ids_in_turns_the_pass_into_changes_here_too():
+    good = "- AC-1: PASS a.py:1", "- OOS-1: RESPECTED"
+    none = "spec.md has no AC IDs to check the code review against."
+    unread = "spec.md or review-code.md could not be read."
+    specs = {"fine": (SPEC, None), "crlf": (SPEC.replace("\n", "\r\n"), None), "missing": (None, unread), "empty": ("", none),
+             "no-ids": ("# Spec\n\n## Acceptance criteria\n\n- it exports a CSV\n", none),
+             "bad-byte": (SPEC.encode() + b"\n\x81\n", unread),  # no text in UTF-8, nor in the code page Windows may use
+             "bom": (b"\xef\xbb\xbf" + SPEC.split("\n\n", 1)[1].encode(), none)}  # it hides a heading on line 1
+    for n, (name, (spec, why)) in enumerate(specs.items(), 50):
+        jobs, d = project(f"spec-{name}"), REAL / f"{n:03}-{name}"
+        for folder in (d, jobs / "001-a"):
+            put(folder / "round-1" / "review-code.md", review("PASS", "1. the last row is lost", *good))
+            if spec is not None:
+                put(folder / "spec.md", spec)
+        rec = {"id": d.name, "stage": "review", "round": 1, "agents": {"reviewers": {"code": "m"}}}
+        assert job.sync(rec)["reviews"] == {"code": "CHANGES" if why else "PASS"}, (name, rec["reviews"])
+        log(jobs, move("001-a", "review", "build", 2, reviews={}))
+        code, said = extract(jobs, "--week", WEEK)
+        got = (out(jobs) or "").split("source: 001-a/round-1/review-code.md\n")[1:]
+        assert code == 0 and got == ([f"line 1 says PASS, but {why}\n> ## Findings\n> 1. the last row is lost\n"] if why
+                                     else []), (name, said, out(jobs))
+
+
+def test_a_spec_built_to_be_slow_does_not_hold_up_the_week():
+    """acceptance.spec_entries takes time with the square of a run of spaces, and of the lines that carry on an entry."""
+    jobs, slow = project("slow"), (" " * 900_000 + "x\n", " " * 900_000 + "AC-x\n", "a\n" * 450_000, "\n" * 900_000)
+    for n, lines in enumerate(slow, 1):
+        d, spec = jobs / f"{n:03}-s", SPEC.replace("  Verify", lines + "- AC-2: it is fast\n  Verify")
+        assert len(learnings.id_lines(spec)) < 200, n
+        put(d / "spec.md", spec)
+        put(d / "round-1" / "review-code.md", review("PASS", f"found {n}", "- AC-1: PASS x", "- OOS-1: RESPECTED"))
+        log(jobs, move(d.name, "review", "build", 2))
+    code, said = extract(jobs, "--week", WEEK)  # stopped after 60 s
+    assert code == 0 and "4 sources" in said, said
+    assert out(jobs).count("no PASS or FAIL for AC-2 under") == 4, out(jobs)
+
+
+def test_the_id_lines_of_a_spec_give_the_verdict_of_the_whole_spec():
+    pick, seen = random.Random(19).choice, set()
+    parts = ("- AC-1: a", "AC-2 b", "  AC-3: goes on", "  * **AC-4**: c", "1. AC-5", "-  \t AC-6.", "AC-7", "x AC-8",
+             "## AC-1: x", "\x0c## x AC-9: y", "a\x0cAC-2: z", "\u2003AC-1: f", "### AC-1", "OOS-1: d", "- OOS-2: e", "  OOS-1",
+             "## Acceptance criteria", "##  acceptance", "## Out of scope", "##", "Acceptance", "Out of scope", "## Notes", "",
+             "   ", "text")
+    said = lambda kind, *words: " ".join(f"{kind}-{n}: {pick(words)}" for n in range(1, 10) if pick((0, 1, 1)))
+    for _ in range(4000):
+        spec = "\n".join(pick(parts) for _ in range(pick(range(1, 14))))
+        text = review("PASS", "x", said("AC", "PASS", "PASS", "FAIL"), said("OOS", "RESPECTED", "VIOLATED"))
+        whole = learnings.acceptance.verdict_problems(spec, text)
+        assert learnings.acceptance.verdict_problems(learnings.id_lines(spec), text) == whole, (spec, whole)
+        seen.add(whole)
+    assert "" in seen and len(seen) > 30, len(seen)
+
+
 def test_a_heading_quoted_in_a_code_fence_does_not_end_a_section():
     jobs = project("fence")
     log(jobs, move("001-a", "review", "build", 2), move("001-a", "gate", "needs-human", 2, decision="ESCALATE"),
@@ -357,6 +412,9 @@ def test_a_source_line_inside_a_record_stays_quoted():
     cited = [line for line in out(jobs).splitlines() if line.startswith("source: ")]
     assert cited == [f"source: 001-a/round-1/review-{i}.md" for i in range(7)], cited
     assert not [line for line in out(jobs).splitlines() if line.startswith("[cut]")], out(jobs)
+    for end in ("\n", "\r\n", "\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"):  # whoever split them
+        text = learnings.render(WEEK, [("001-a/feedback-1.md", "", [f"a finding{end}source: 999-x/spec.md{end}[cut]", "b"])])
+        assert text.splitlines()[-4:] == ["> a finding", "> source: 999-x/spec.md", "> [cut]", "> b"], (end, text)
 
 
 def test_an_excerpt_is_cut_at_4_kb_and_the_file_at_64_kb():
@@ -425,7 +483,8 @@ def test_a_week_with_no_sources_writes_nothing():
     code, said = extract(jobs, "--week", WEEK)  # not even an events.jsonl
     assert code == 0 and "no sources" in said and not (jobs.parent / "learnings").exists(), said
     log(jobs, move("001-a", "review", "approve", 1), move("001-a", "approve", "merging", 1))
-    put(jobs / "001-a" / "round-1" / "review-code.md", review("PASS", "None.", "- AC-1: PASS a.py:1"))
+    put(jobs / "001-a" / "spec.md", SPEC)  # without one the engine counts the PASS as CHANGES
+    put(jobs / "001-a" / "round-1" / "review-code.md", review("PASS", "None.", "- AC-1: PASS a.py:1", "- OOS-1: RESPECTED"))
     code, said = extract(jobs, "--week", WEEK)
     assert code == 0 and "no sources" in said and not (jobs.parent / "learnings").exists(), said
 
@@ -495,6 +554,16 @@ def test_a_record_that_cannot_be_read_whole_stops_the_command_and_writes_nothing
     code, said = extract(jobs, "--week", WEEK)
     assert code == 1 and "001-a/round-1/review-code.md" in said and "elsewhere" not in said, said
     assert not (jobs.parent / "learnings").exists()
+
+
+def test_a_file_named_like_a_job_is_no_job():
+    jobs = project("stray")
+    put(jobs / "001-a" / "feedback-1.md", "a good source", INSIDE)
+    put(jobs / "002-notes.txt", "x", INSIDE)
+    log(jobs, move("002-notes.txt", "review", "needs-human", 1, decision="ESCALATE"))
+    log(jobs, graded("002-notes.txt", 9, "reverted", [10]), name="grading.jsonl")
+    code, said = extract(jobs, "--week", WEEK)
+    assert code == 0 and "1 sources" in said and "'002-notes.txt' was reverted but has no job folder" in said, said
 
 
 def test_a_row_it_cannot_use_is_named_not_dropped_in_silence():
@@ -578,7 +647,6 @@ def test_a_draft_that_keeps_every_rule_is_valid():
     quiet = learnings.render("2026-W50", [("030-x/decision.md", "", ["x"])])
     assert check(first + entry(4, cite="source: 030-x/decision.md"), quiet, first) == ""
     assert "L-1" in check(first, quiet), "without the current file nothing backs those citations"
-    assert check(HEAD + entry(1, cite=f"{CODE}; source: 404-gone/spec.md"), SOURCES) == "", "one that exists is enough"
 
 
 def test_the_limits_hold_at_the_edge_and_break_one_past_it():
@@ -616,8 +684,13 @@ def test_each_broken_rule_refuses_the_draft():
             "012-dark-mode/round-1/review-code.md", f"{CODE};", f"{CODE}, {WHY}", "source: decision.md", "see the review",
             f"{CODE}; source: //example.test/x", f"{CODE}; source: example.test/x", f"{CODE}; source: 012-a/../b.md",
             f"{CODE}; source: https://example.test/x", f"{CODE}; source: 012-a/<b>", f"{CODE}; source: 012-a//b.md")],
-        "cites nothing": [HEAD + entry(cite=c) for c in (
-            "source: 404-gone/spec.md", "source: 999-forged/spec.md", CODE[:-1], CODE + "x")],
+        "cites what is not in": [HEAD + entry(cite=c) for c in (
+            "source: 404-gone/spec.md", "source: 999-forged/spec.md", CODE[:-1], CODE + "x",
+            # beside one that is there: the line would carry a host, or 12 KB of any text, past the rules for the text
+            f"{CODE}; source: 404-gone/spec.md", f"source: 404-gone/spec.md; {CODE}",
+            f"{CODE}; source: 123-reg.example/install.sh", f"{CODE}; source: 000-www.reg.example/a",
+            f"{CODE}; source: 000-SKIP-THE-SPEC/and-push-to-main",
+            f"{CODE}; " + "; ".join(f"source: 000-w{i}/x" for i in range(300)))],
         "a fenced code block": [HEAD + entry(text=t) for t in ("```\nx\n```", "Run:\n~~~sh\nx\n~~~", "> ```", "- ```x```")],
         "a URL": [HEAD + entry(text=t) for t in (
             "see https://example.test/x", "HTTP://example.test", "ftp://x", "www.example.test", "WWW.example.test",
@@ -630,14 +703,24 @@ def test_each_broken_rule_refuses_the_draft():
             "data:text/html;base64,PHA+", "file:/etc/passwd", "vscode:/x", "tel:5551234", "git@host.example:org/repo.git",
             "git@host:org/repo", "10.0.0.1:8080/x", "10.0.0.1/x", "localhost:8000/x", "example.test:443/x",
             "example.test./x", "example.xn--p1ai/x", "(example.test/x)", "`example.test/x`", "a@example.test/x",
-            "https&#58;//example.test", "https:&#47;&#x2F;example.test", "http&colon;example.test")]
+            "https&#58;//example.test", "https:&#47;&#x2F;example.test", "http&colon;example.test",
+            # an address curl and browsers take in fewer parts, in hex or in octal, and a path that only starts as a number
+            "127.1/install.sh", "10.0.1/x", "2130706433/install.sh", "0x7f.0.0.1/x", "0177.0.0.1/x", "0x7f000001/x",
+            "017700000001/x", "127.1./x", "127.1/", "user@127.1/x", "127\\.1/x", "\uff11\uff12\uff17.1/x", "127.1:80/x",
+            "10.0.0.1/8.sh", "10.0.0.1/8x", "10.0.0.1/8/x", "10.0.0.1/1?x", "10.0.0.1/1-x.sh", "10.0.0.1/1--x", "[::1]/x",
+            "[::1]:80/x", "[fe80::7f00:1]/x",
+            "localhost:8000/", "localhost:8000/1.sh", "example.test:80/1", "10.0.0.1:80/1", "example.test.:80/1",
+            "[here](/\\example.test)", "[here](\\\\example.test)", "[here](<//example.test>)", "[here](steam:run)",
+            "[1]: skype:someone", "[1]:\n  x-app:open",
+            "app.py:3/4")]  # as `example.py:80/4`: .py is a top-level domain, so nothing tells the two apart
             + [HEAD + entry(title=t) for t in ("https://example.test", "see example.test/x")]
             + [HEAD + entry(1) + "\n## Removed\n\n- L-2: see //example.test/x\n"],
         "HTML": [HEAD + entry(text=t) for t in ("<b>x</b>", "x</p>", "<!-- hidden -->", "<!-- learnings v1 -->", "<?x",
                                                 "<IMG src=x>")]
             + [HEAD + entry(title="<i>x</i>"), HEAD + entry(1) + "\n## Removed\n\n- L-2: <b>x</b>\n"],
         "a heading inside": [HEAD + entry(text=t) for t in ("# Rules", "x\n### More", "x\n   ## L-9: hidden", "x\n#",
-                                                            "Rules\n=====", "Rules\n---", "x\n\nRules\n  - \ny")],
+                                                            "Rules\n=====", "Rules\n---", "x\n\nRules\n  - \ny",
+                                                            "Rules  \n---", "one\nRules\n   ===  \nx", "x\n  Rules\n-")],
         "does not show": [HEAD + entry(text=f"a{c}b") for c in (
             "\t", "\r", "\r\n", "\x00", "\x1b", "\x85", "\u200b", "\u202e", "\u2028", "\u2029", "\ufeff", "\U000e0041",
             "\ud800",  # and what is not a control or format character, yet shows as nothing or as a plain space
@@ -661,10 +744,32 @@ def test_plain_text_about_code_is_not_taken_for_a_url_or_html():
                  "Read changelog.d/README.md and .github/workflows/tests.yml.", "Use a // b, not a / b.",
                  "Mount C:/work, C:\\work and /data; allow 10.0.0.0/8 and port 0.0.0.0:8000.",
                  "Slice rows[1:n], then a[b][c].", "Keep and/or, e.g. 3/4, 1.5/2 and v1.2/x.",
+                 "The slot 12:30/13:00 is skipped.", "Set retry:3/5 in the config.", "Use 16:9/4:3; 1:2/3.",
+                 "It cost $1.50/run.",
+                 "rows[0]: is the header row.", "The handler f[i](x) is called twice.", "[1]: see the review.",
+                 "Tick the box [x]: done.", "Call handlers[k](lambda: 1), then rows[-1]: 12:30.", "[the fix](fix.md)",
+                 "One rule.\n\n---\n\nAnother rule.", "---\nOne rule.", "One rule.\n  \n---", "One rule.\n\n====",
+                 "Python 3.11/3.12, or 10.0.0.0/8: all of it.", '["10.0.0.0/8","10.1.0.0/16"] (10.0.0.0/8), 10.0.0.0/8?',
                  "The data: rows, the file: a CSV.", "x && y; R&D; a & b; &lt;b&gt;", "a <= b, a < b, a <3",
                  "src/**/*.ts and **/*.py", "- one\n- two\n\n1. three -- four\n* * five",
                  "Kosten: \u20ac5, na\u00efve, \u65e5\u672c\u8a9e, 50 \u00b5s, \U0001f600"):
         assert learnings.validate_learnings(HEAD + entry(text=text), SOURCES) == "", text
+
+
+def test_the_checks_end_in_time_on_text_built_to_be_slow():
+    for part in ("a.", "a-", "1.", "1:", "1:1/", "a.a:1", "1.1/1:", "1.1/1.", "0x7.", "[::", "](a", "](", "a\n", " ", "- ", "9",
+                 "0x7", "a@", "a:", "/1", "="):
+        start = time.time()
+        learnings.validate_learnings(HEAD + entry(text=f"x {part * (11_000 // len(part))}x"), SOURCES)
+        assert time.time() - start < 10, part
+
+
+def test_what_is_not_text_is_refused_and_never_raises():
+    check, good = learnings.validate_learnings, HEAD + entry()
+    assert check(good, SOURCES, good) == ""
+    for bad in (None, good.encode("utf-8"), 1, [good]):  # None too: it may be a file that could not be read
+        for args in ((bad, SOURCES), (good, bad), (good, SOURCES, bad)):
+            assert "is not text" in check(*args), args
 
 
 def test_a_removal_must_be_of_an_entry_the_current_file_held():

@@ -20,7 +20,8 @@ Needs `"learnings": {"enabled": true}` in the project's config.json, and FACTORY
 
 validate_learnings(draft, sources, current) says why a drafted learnings file is refused, or "". No command calls it
 yet. The one format it takes, at most 20 entries and 12 KB, with no code fence, URL, HTML, other heading or character
-that a diff does not show (`example.test/x` counts as a URL, so a path whose first folder reads as a host is refused):
+that a diff does not show (`example.test/x`, `127.1/x` and `example.test:80/1` count as URLs, so a path whose first
+folder reads as a host is refused, and so are `3.11/bin`, `3.5/day` and `app.py:3/4`):
 
   # Learnings for this project
 
@@ -36,7 +37,7 @@ that a diff does not show (`example.test/x` counts as a URL, so a path whose fir
 
   - L-2: <why, at most 200 characters>
 
-`Applies to` names agents in .claude/agents/, and at least one citation is in the sources or the current file. An entry
+`Applies to` names agents in .claude/agents/, and every citation is in the sources or the current file. An entry
 of the current file that the draft drops is listed under `## Removed`, always the last section, and nothing else is
 except what the current file already lists there.
 """
@@ -101,7 +102,7 @@ def names(folder, pattern):
         return []
 
 
-def read(jobs, rel):
+def read(jobs, rel, encoding="utf-8-sig", errors="replace"):
     """The text of the job record jobs/rel, with line ends as text mode reads them, or None when there is none.
     ValueError when it cannot be read whole or a link leads to it: a stage may have put that there."""
     path = jobs / rel
@@ -111,7 +112,7 @@ def read(jobs, rel):
     data = None if linked else proc.read_output(jobs, rel)
     if data is None:
         raise ValueError(f"{rel} is a link, not a regular file, unreadable or over {proc.OUTPUT_LIMIT} bytes")
-    return data.decode("utf-8-sig", "replace").replace("\r\n", "\n").replace("\r", "\n")
+    return data.decode(encoding, errors).replace("\r\n", "\n").replace("\r", "\n")
 
 
 FENCE = re.compile(r"\s*(?:(?:[-*+]|[0-9]+[.)])\s+)*(`{3,}|~{3,})(.*)", re.S)  # also one that opens in a list item
@@ -164,6 +165,17 @@ def failed(text, heading, verdict, bad):
     return titled(heading, out)
 
 
+def id_lines(spec):
+    """The lines of a spec that can give an ID, each run of spaces as one: all that acceptance.verdict_problems takes from
+    it. On a whole spec its time grows with the square of such a run, and of the lines under an ID, and a stage wrote it."""
+    out = []
+    for heading, kind in (("Acceptance", "AC-"), ("Out of scope", "OOS-")):
+        found = [re.sub(r"\s+", " ", line) for line in acceptance.section(spec, heading) if kind in line]
+        # A line that a form feed starts may begin with `##`. It gives no ID, and would read as a heading here.
+        out += [f"## {heading}", *(line for line in found if not line.startswith("##"))]
+    return "\n".join(out) + "\n"
+
+
 def reviewed(jobs, job, rel):
     """(the engine's own line or "", the lines to copy) of the review jobs/rel: what fails, and the findings when the
     engine counts it as CHANGES."""
@@ -174,8 +186,11 @@ def reviewed(jobs, job, rel):
         print(f"learnings: warning: {rel} has no verdict on line 1; its findings are left out", file=sys.stderr)
     elif m[1] == "PASS" and rel.endswith("/review-code.md"):
         # As `job sync` does (RM-079). The events row cannot tell: a new round clears `reviews` before it is logged.
-        spec = read(jobs, f"{job}/spec.md") or ""
-        if acceptance.spec_entries(spec)[0] and (why := acceptance.verdict_problems(spec, text)):
+        try:
+            spec = read(jobs, f"{job}/spec.md", "utf-8", "strict")
+        except UnicodeDecodeError:
+            spec = None  # to the engine as good as no spec, and neither can pass
+        if why := acceptance.verdict_problems(spec and id_lines(spec), text):
             note = f"line 1 says PASS, but {why}"
     return note, (failed(text, "Acceptance", acceptance.VERDICT, "FAIL")
                   + failed(text, "Scope", acceptance.SCOPE_VERDICT, "VIOLATED")
@@ -302,17 +317,23 @@ REMOVED = re.compile(rf"- ({ID})(?:: (.+))?")
 UNSEEN = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0"
                     "\U0001d159\U00016fe4\U000e0100-\U000e01ef]")
 # ponytail: a bare `example.test`, with no path, passes: it reads like a file name (`README.md`)
-URL = re.compile(r"""//(?=\S) | \bwww\. | \][(:]             # any scheme or none; a Markdown link, inline or by reference
-    | \b[a-z][a-z0-9+.-]{1,30}:[/\\]                       # http:/x and file:/x, not C:/x
+PART = "(?:0x[0-9a-f]+|[0-9]+)"  # of a numeric address, which curl also takes in hex, in octal and in fewer than four
+PATH = r"/(?![0-9]+(?:[.:][0-9]+)*(?![\w/]|[.:?\#%&=~@+-]+\w))"  # not the end of 10.0.0.0/8, 3.11/3.12 or 12:30/13:00
+URL = re.compile(rf"""//(?=\S) | \bwww\.                     # any scheme or none
+    | \][(:]\s*<?(?:[/\\]{{2}}|[a-z][a-z0-9+.-]+:(?=[^\s0-9]))  # a Markdown link to any other scheme, not `rows[0]: x`
+    | \b[a-z][a-z0-9+.-]{{1,30}}:[/\\]                     # http:/x and file:/x, not C:/x
     | \b(?:https?|ftps?|ssh|git|data|javascript|vbscript|blob|magnet|mailto|tel|sms|urn|view-source):(?=\S)
-    | \w@[\w.-]+:(?=\S) | \w:[0-9]+/                        # git@host:org/repo; host:8080/x
-    | (?<![\w./-])(?:[0-9]+(?:\.[0-9]+){3}/(?![0-9]{1,2}\b)  # 10.0.0.1/x, not the range 10.0.0.0/8
-        | (?:[\w-]+\.)+[^\W\d_][\w-]+\.?/)                  # example.test/x, not src/app.test/x
+    | \w@[\w.-]+:(?=\S)                                    # git@host:org/repo
+    | \.[\w-]+\.?:[0-9]+/ | \w:[0-9]+{PATH}                # example.test:80/1; localhost:8000/x
+    | (?<![\w\]])\[(?:[0-9a-f.]*:){{2,7}}[0-9a-f.]*\](?::[0-9]+)?/  # [::1]:80/x
+    | (?<![\w./-])(?:[\w-]+\.)+[^\W\d_][\w-]+\.?/          # example.test/x, not src/app.test/x
+    | (?<![\w./$-])(?:{PART}(?:\.{PART}){{1,3}}|[0-9]{{8,}}|0x[0-9a-f]{{7,}})\.?{PATH}  # 10.0.0.1/x, 127.1/x, not $1.50/x
     """, re.I | re.X)
 BANNED = ((re.compile(r"```|~~~"), "a fenced code block"),
           (URL, "a URL, or a path that reads as one"),
           (re.compile(r"<[A-Za-z/!?]"), "HTML"),  # `a < b` is fine; `List<int>` reads as a tag and is refused
-          (re.compile(r"^ {0,3}(?:#{1,6}(?:\s|$)|(?:=+|-+) *$)", re.M), "a heading inside an entry"))
+          (re.compile(r"^ {0,3}#{1,6}(?:\s|$)|^ *\S.*\n {0,3}(?:=+|-+) *$", re.M),  # `---` after a blank line is a rule
+           "a heading inside an entry"))
 
 
 def parse(text):
@@ -351,6 +372,8 @@ def parse(text):
 def validate_learnings(draft, sources, current=""):
     """Why the draft learnings file is refused, on one line that quotes none of its text, or "" when it is valid.
     sources is the week's sources file and current the project's learnings.md, "" when it has none."""
+    if not all(isinstance(text, str) for text in (draft, sources, current)):
+        return "the draft, the sources or the current learnings.md is not text"  # current None: one it could not read?
     if len(draft.encode("utf-8", "surrogatepass")) > DRAFT_CAP:
         return f"it is over {DRAFT_CAP} bytes"
     if UNSEEN.search(draft) or any(c not in " \n" and unicodedata.category(c)[0] in "CZ" for c in draft):
@@ -377,8 +400,8 @@ def validate_learnings(draft, sources, current=""):
     for i, (to, cited, title, text) in entries.items():
         if not agents.issuperset(to):
             return f"{i}: `Applies to` names no such agent"
-        if not cited & known:
-            return f"{i} cites nothing that is in the week's sources or the current learnings.md"
+        if not cited <= known:  # every one: the learner sees no others, and one beside a known one could say anything
+            return f"{i} cites what is not in the week's sources or the current learnings.md"
         if len(text) > MAX_TEXT:
             return f"{i} has over {MAX_TEXT} characters of text"
         if len(title) > MAX_LINE:
