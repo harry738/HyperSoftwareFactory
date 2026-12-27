@@ -12,13 +12,15 @@ The outcomes are the design's table (section 5.6). Changed from council.report()
             a merge that `job merge` made itself (it notes that in job.json's `watch`; a PR it finds merged on GitHub
             leaves none, and is MERGE from any stage), and a close by another PR, or by nobody who can be named. An
             issue closed by hand is the operator turning the job down: ESCALATE
+  unread    a merge or feedback that does not show whose it was is `undecided` too
   lost      a council that sat and handed its job on but left no readable record.json is listed, and counts as a
             disagreement once its job is decided, instead of vanishing from the total
   tally     agrees only when most seats took that position: ESCALATE is also run's answer to a tie or a missing seat,
             and a council that said nothing is not right because the operator closed the job
   open      no decision yet, inside decision_days; `undecided` is only for a window that has passed
   tally_without_closed    the same tally without the jobs the operator closed (design open question 9)
-A damaged row is passed over and counted in `damaged`, and a damaged part of a record agrees with nothing.
+A damaged row, or one naming a job that can have no folder, is passed over and counted in `damaged`, and a damaged part
+of a record agrees with nothing. Only `round-<n>` as run writes it is a council's folder: any other is a copy.
 """
 
 import json
@@ -32,12 +34,15 @@ import council
 import proc
 
 DAMAGED = (OSError, ValueError, KeyError, TypeError, RecursionError)  # RecursionError: JSON nested too deeply
-JOB = re.compile(r"\w[\w.-]*")  # a job's folder name, never a path out of the jobs folder
+# a job's folder name, never a path out of the jobs folder, nor longer than a name can be: looking for that raises
+JOB = re.compile(r"\w[\w.-]{0,254}", re.ASCII)
+ROUND = re.compile(r"round-([1-9][0-9]*)")  # int() alone takes round-01 and round-+1 too
+FACTORY = ("From CI on the pull request", "From the PR policy", "From the factory: ")  # job's other feedback signatures
 
 
 def _events(jobs):
-    """The rows of events.jsonl that name a job and a time, and how many lines are not a row with a time. A `round`
-    that is not a whole number is None."""
+    """The rows of events.jsonl that name a job and a time, and how many lines should and do not. A `round` that is not
+    a whole number is None."""
     path, rows, damaged = jobs / "events.jsonl", [], 0
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines() if path.exists() else []:
         try:
@@ -48,6 +53,8 @@ def _events(jobs):
             continue
         if isinstance(r.get("job"), str) and JOB.fullmatch(r["job"]):
             rows.append({**r, "round": r["round"] if type(r.get("round")) is int else None})
+        else:
+            damaged += not r.get("type") or r["type"] == "council"  # the rows read here; another type may name no job
     return rows, damaged
 
 
@@ -67,18 +74,22 @@ def _turned_down(folder):
     return by.startswith("By @") or by.startswith("By the factory") and "closed (GitHub reports no closing PR)" in why
 
 
-def _factory_merged(folder):
-    """Whether `job merge` made the merge itself.
+def _merged_by(folder):
+    """The kind of a merge from `merging`, by the job.json saved with it: "factory" when `job merge` noted that it made
+    the merge itself, MERGE when it did not, and "undecided" when that cannot be read.
     ponytail: a merge made just before `job` died is found merged by the next run, and counts as the operator's."""
     try:
-        return "watch" in json.loads((folder / "job.json").read_text(encoding="utf-8", errors="replace"))
+        job = json.loads((folder / "job.json").read_text(encoding="utf-8", errors="replace"))
     except DAMAGED:
-        return False
+        return "undecided"
+    if isinstance(job, dict) and "watch" in job:
+        return "factory"
+    return "MERGE" if isinstance(job, dict) and job.get("stage") == "merged" else "undecided"
 
 
 def _decisions(jobs, rows):
     """council._decisions() over checked rows: per job, (time, kind) in order. "factory" is an end that shows no
-    decision by the operator, and "undecided" feedback nobody signed."""
+    decision by the operator, and "undecided" a merge or feedback that does not show whose it was."""
     out, rounds, sent = {}, {}, {}
     for r in rows:
         if r.get("type"):
@@ -86,17 +97,20 @@ def _decisions(jobs, rows):
         at, job, old, new, kind = council._at(r["at"]), r["job"], r.get("from"), r.get("to"), None
         prev, rounds[job] = rounds.get(job), r["round"]
         if new == "merged":
-            kind = "factory" if old == "merging" and _factory_merged(jobs / job) else "MERGE"
+            kind = "MERGE" if isinstance(old, str) and old != "merging" else _merged_by(jobs / job)
         elif new == "rejected":
             kind = "ESCALATE" if _turned_down(jobs / job) else "factory"
         elif old == "needs-human" and new == "build" and (None in (prev, r["round"]) or r["round"] > prev):
-            k = council._sent(jobs, job, at, sent.get(job, 0))
-            if k is None:
-                kind = "undecided"
-            else:
+            try:
+                k = council._sent(jobs, job, at, sent.get(job, 0))
+            except (OSError, ValueError):  # the job's folder cannot be listed
+                k = None
+            by = ""
+            if k is not None:
                 sent[job] = k
                 by = next((ln for ln in _lines(jobs / job / f"feedback-{k}.md") if not ln.startswith("#")), "")
-                kind = "REWRITE" if by.startswith(council.PEOPLE) else None  # CI's or the PR policy's: passed over
+            # CI's, the PR policy's and merge-main's are passed over; one that names nobody may be a person's
+            kind = "REWRITE" if by.startswith(council.PEOPLE) else None if by.startswith(FACTORY) else "undecided"
         if kind:
             out.setdefault(job, []).append((at, kind))
     return out
@@ -111,15 +125,18 @@ def _councils(jobs):
     """Each council whose record.json can be read, under the job and round of the folder run wrote it in, so that one
     council is one entry whatever its record says of itself."""
     for f in jobs.glob("*/council/round-*/record.json"):
+        name = ROUND.fullmatch(f.parent.name)
+        if not name:
+            continue
         try:
-            rec, rnd = json.loads(f.read_text(encoding="utf-8")), int(f.parent.name[6:])
+            rec = json.loads(f.read_text(encoding="utf-8"))
             council._at(rec["started"])
         except DAMAGED:
             continue
         seats = rec["seats"] if isinstance(rec.get("seats"), dict) else {}
         second = {s: a.get("r2") if isinstance(a, dict) else None for s, a in seats.items()}
-        yield {"job": f.parts[-4], "round": rnd, "started": rec["started"], "tally": _position(rec.get("tally")),
-               "seats": {s: _position(a) or "INVALID" for s, a in second.items()},
+        yield {"job": f.parts[-4], "round": int(name[1]), "started": rec["started"],
+               "tally": _position(rec.get("tally")), "seats": {s: _position(a) or "INVALID" for s, a in second.items()},
                "outcome": "skipped" if rec.get("skipped") else None}
 
 
@@ -205,6 +222,7 @@ def main(argv):
                      conf.get("decision_days", 14) if isinstance(conf, dict) else 14)
     except (OSError, ValueError, RecursionError) as e:  # RecursionError: a config.json nested too deeply
         sys.exit(f"council-report: {e}")
+    sys.stdout.reconfigure(errors="backslashreplace")  # a damaged seat name may be one this output cannot encode
     print(json.dumps(rep, indent=2) if opts["--json"] else text(rep))
 
 
