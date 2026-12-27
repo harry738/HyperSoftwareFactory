@@ -1,7 +1,7 @@
 """The github-actions deploy adapter (RM-016) against a stand-in gh that gives recorded replies.
 
 Run from anywhere: python factory/test_adapter_github.py
-Needs no git, GitHub access, network or model.
+Needs git, but no GitHub access, network or model.
 """
 
 import json
@@ -16,43 +16,59 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "bin"))
 import adapter_github  # noqa: E402
 import proc  # noqa: E402
 from adapter_github import AdapterError  # noqa: E402
+from testgit import run_git  # noqa: E402
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
 RID = "20261206021500-0123456789ab"
 AT = "2026-12-06T02:16:02Z"  # dispatched_at
+TAG = f"{RID}.staging.20261206T021602Z.deploy"  # the release_id input of that deploy, which the run's title repeats
 DIGEST = "sha256:" + "ab" * 32
 LIVE_AT = "2026-12-06T02:18:30Z"  # when the deployment was made
 NONE_YET = {"state": "pending", "run_id": None, "sha": None, "digest": None}
 
 # Records each call, then answers it with the next reply: {"out", "code", "err", "sleep", "child", "flood"}. child starts
-# CHILD, which shares gh's output; flood names the stream that gets 8 MB before the sleep.
+# CHILD, which shares gh's output, and waits for its first beat; an "orphan" is started by a process that is gone by
+# then. flood names the stream that gets 8 MB before the sleep. While it sleeps, gh adds to `gh.beat`.
 FAKE_GH = r"""
 import json, os, subprocess, sys, time
 from pathlib import Path
 here = Path(sys.argv[1])
 calls = here / "calls.jsonl"
 n = len(calls.read_text(encoding="utf-8").splitlines()) if calls.exists() else 0
+call = {"args": sys.argv[2:], "cwd": os.getcwd(), "stdin": sys.stdin.read(),
+        "repo": [os.environ.get("GH_REPO"), os.environ.get("GIT_DIR")]}
 with calls.open("a", encoding="utf-8") as f:
-    f.write(json.dumps({"args": sys.argv[2:], "cwd": os.getcwd(), "stdin": sys.stdin.read()}) + "\n")
+    f.write(json.dumps(call) + "\n")
 reply = json.loads((here / "replies.json").read_text(encoding="utf-8"))[n]
 if reply.get("child"):
-    subprocess.Popen([sys.executable, str(here / "child.py"), str(here)], cwd=here.parent)
+    child = [sys.executable, str(here / "child.py"), str(here)]
+    if reply["child"] == "orphan":
+        child = [sys.executable, "-I", "-c", "import subprocess, sys; subprocess.Popen(sys.argv[1:])", *child]
+    p = subprocess.Popen(child, cwd=here.parent)
+    if reply["child"] == "orphan":
+        p.wait()
+    while not (here / "child.beat").exists():
+        time.sleep(0.05)
 if reply.get("flood"):
     getattr(sys, reply["flood"]).buffer.write(b"x" * (8 << 20))
     getattr(sys, reply["flood"]).flush()
-time.sleep(reply.get("sleep", 0))
+ends = time.monotonic() + reply.get("sleep", 0)
+while time.monotonic() < ends and not (here / "stop").exists():
+    with (here / "gh.beat").open("a") as f:
+        f.write(".")
+    time.sleep(0.1)
 sys.stdout.buffer.write(reply.get("out", "").encode("utf-8", "surrogateescape"))
 sys.stderr.buffer.write(reply.get("err", "").encode("utf-8"))
 sys.exit(reply.get("code", 0))
 """
 
-# Adds to the file `beat` ten times a second, for 30 seconds or until the file `stop` is there.
+# Adds to the file `child.beat` ten times a second, for a minute or until the file `stop` is there.
 CHILD = r"""
 import sys, time
 from pathlib import Path
-here, ends = Path(sys.argv[1]), time.monotonic() + 30
+here, ends = Path(sys.argv[1]), time.monotonic() + 60
 while time.monotonic() < ends and not (here / "stop").exists():
-    with (here / "beat").open("a") as f:
+    with (here / "child.beat").open("a") as f:
         f.write(".")
     time.sleep(0.1)
 """
@@ -60,6 +76,14 @@ while time.monotonic() < ends and not (here / "stop").exists():
 
 def reply(data):
     return {"out": json.dumps(data)}
+
+
+def survivors(a):
+    """Of the last gh and its child, which ran at all and which still run a second after the call."""
+    time.sleep(1)
+    was = {f: f.stat().st_size for f in a.repo.parent.glob("*.beat")}
+    time.sleep(1)
+    return {f.stem for f in was}, {f.stem for f in was if f.stat().st_size > was[f]}
 
 
 def ask(replies, *acts, timeout=60):
@@ -88,6 +112,7 @@ def ask(replies, *acts, timeout=60):
         assert len(calls) == len(replies), f"{len(calls)} gh calls for {len(replies)} replies: {calls}"
         assert all(Path(c["cwd"]).resolve() == (d / "repo").resolve() for c in calls), calls
         assert all(c["stdin"] == "" for c in calls), calls
+        assert all(c["repo"] == [None, str(d / "repo" / ".git")] for c in calls), calls
     return got, [c["args"] for c in calls]
 
 
@@ -116,7 +141,7 @@ def refused(got, reason):
 
 def run(**changes):
     """One row of `gh run list`."""
-    return {"databaseId": 456, "displayTitle": f"deploy {RID}", "status": "in_progress", "conclusion": "",
+    return {"databaseId": 456, "displayTitle": f"deploy {TAG}", "status": "in_progress", "conclusion": "",
             "createdAt": "2026-12-06T02:17:05Z", **changes}
 
 
@@ -142,7 +167,7 @@ def test_deploy_dispatches_the_projects_workflow():
     (got,), calls = ask([{"out": ""}], deploy)
     assert got == {"run_id": None}, got
     assert calls == [["workflow", "run", "deploy.yml", "--ref", "main", "-f", f"sha={SHA}", "-f", "environment=staging",
-                      "-f", f"release_id={RID}", "-f", "action=deploy"]], calls
+                      "-f", f"release_id={TAG}", "-f", "action=deploy"]], calls
 
 
 def test_no_run_yet_is_pending_until_the_run_is_listed():
@@ -168,12 +193,73 @@ def test_a_run_created_before_the_dispatch_is_ignored():
 
 
 def test_only_the_exact_release_id_matches():
-    titles = ["deploy", "deploy 20261206021500-0123456789ac", f"deploy 1{RID}", f"deploy {RID}c"]
+    titles = ["deploy", f"deploy {TAG.replace('9ab.', '9ac.')}", f"deploy 1{TAG}", f"deploy {RID}c",
+              f"deploy {TAG.replace('9ab.', '9abc.')}"]
     got = read([reply([run(databaseId=n + 1, displayTitle=t) for n, t in enumerate(titles)])], status)
     assert got == NONE_YET, got
-    for title in (RID, f"release-{RID}", f"Deploy [{RID}] to staging"):
+    for title in (TAG, f"release-{TAG}", f"Deploy [{TAG}] to staging"):
         got = read([reply([run(displayTitle=title)])], status)
         assert got["run_id"] == 456, title
+
+
+ROLLBACK_AT = "2026-12-06T02:16:40Z"  # sent at 02:17:40, less the 60 seconds for clock skew: before the deploy's run
+ROLLBACK = run(databaseId=457, displayTitle=f"deploy {RID}.staging.20261206T021640Z.rollback",
+               createdAt="2026-12-06T02:17:45Z")
+
+
+def rolled_back(a):
+    return a.status("staging", RID, ROLLBACK_AT)
+
+
+def test_a_rollback_is_not_mistaken_for_the_deploy_before_it():
+    """They share a release id, and the deploy's run may be younger than the rollback's dispatched_at."""
+    for state in ({"status": "completed", "conclusion": "failure"}, {"status": "completed", "conclusion": "success"}, {}):
+        got = read([reply([run(**state)])], rolled_back)
+        assert got == NONE_YET, (state, got)
+        got = read([reply([ROLLBACK, run(**state)])], rolled_back)
+        assert got == {**NONE_YET, "state": "running", "run_id": 457}, (state, got)
+    got = read([reply([ROLLBACK, run(status="completed", conclusion="failure")])], status)
+    assert got == {**NONE_YET, "state": "failure", "run_id": 456}, "the deploy can still be asked about"
+
+
+def test_one_environment_is_not_mistaken_for_another():
+    canary = run(databaseId=458, displayTitle=TAG.replace("staging", "canary"))
+    for listed, state in (([run()], NONE_YET), ([canary, run()], {**NONE_YET, "state": "running", "run_id": 458})):
+        got = read([reply(listed)], lambda a: a.status("canary", RID, AT))
+        assert got == state, got
+
+
+def test_a_second_try_is_a_duplicate_once_both_are_listed():
+    """After the grace period the caller sends the same deploy again; the first one's run may still appear."""
+    again = run(databaseId=459, displayTitle=TAG.replace("T0216", "T0221"), createdAt="2026-12-06T02:22:05Z")
+    first = run(createdAt="2026-12-06T02:22:03Z")
+
+    def second(a):
+        return a.status("staging", RID, AT.replace(":16:", ":21:"))
+
+    got = read([reply([first])], second)
+    assert got == NONE_YET, got
+    for act in (second, status):
+        got = read([reply([again, first])], act)
+        assert isinstance(got, AdapterError) and str(got) == "duplicate", got
+
+
+def test_a_run_of_the_release_that_does_not_say_which_it_is_is_refused():
+    """A person started it by hand, or the workflow's run-name cuts the release_id input short."""
+    for title in (RID, f"deploy {RID} to staging", TAG[:-7], TAG + "ment", TAG.replace("staging", "Staging")):
+        got = read([reply([run(databaseId=1, displayTitle=title)])], status)
+        refused(got, "does not say which")
+        got = read([reply([run(databaseId=1, displayTitle=title), run()])], status)
+        assert isinstance(got, AdapterError) and str(got) == "duplicate", (title, got)
+
+
+def test_status_finds_what_deploy_and_rollback_sent():
+    for name in ("deploy", "rollback"):
+        _, (sent,) = ask([{"out": ""}], lambda a: getattr(a, name)("canary-2", SHA, RID, AT))
+        given = next(x for x in sent if x.startswith("release_id=")).removeprefix("release_id=")
+        assert set(given) <= set("0123456789abcdefghijklmnopqrstuvwxyzTZ.-"), "not safe in a file, image or shell word"
+        got = read([reply([run(displayTitle=f"Release {given}")])], lambda a: a.status("canary-2", RID, AT))
+        assert got["run_id"] == 456, (given, got)
 
 
 def test_every_conclusion_but_success_is_a_failure():
@@ -194,7 +280,7 @@ def test_an_unfinished_run_is_running():
 
 
 def test_every_call_acts_on_the_environment_it_is_given():
-    done = run(status="completed", conclusion="success")
+    done = run(status="completed", conclusion="success", displayTitle=TAG.replace("staging", "canary"))
     got, calls = ask([{"out": ""}, {"out": ""}, *deployed(), reply([done]), *deployed()],
                      lambda a: a.deploy("canary", SHA, RID, AT), lambda a: a.rollback("canary", SHA, RID, AT),
                      lambda a: a.current("canary"), lambda a: a.status("canary", RID, AT))
@@ -207,33 +293,30 @@ def test_every_call_acts_on_the_environment_it_is_given():
 def test_a_hung_gh_is_a_timeout():
     for act in (deploy, status):
         start = time.monotonic()
-        (got,), _ = ask([{"sleep": 30}], act, timeout=3)
+        (got,), _ = ask([{"sleep": 60}], act, timeout=10)
         assert isinstance(got, AdapterError) and str(got) == "timeout", got
-        assert time.monotonic() - start < 20, "the call was waited for"
+        assert time.monotonic() - start < 50, "the call was waited for"
     assert adapter_github.TIMEOUT == 60
 
 
 def test_a_timeout_stops_what_gh_started_too():
     """A child of gh shares its output, so waiting for the end of that output waits for the child."""
-    def stopped(a):
-        beat = a.repo.parent / "beat"
-        time.sleep(1)
-        size = beat.stat().st_size
-        time.sleep(1)
-        return beat.stat().st_size == size
-
-    start = time.monotonic()
-    (got, quiet), _ = ask([{"child": True, "sleep": 30}], status, stopped, timeout=6)
-    assert isinstance(got, AdapterError) and str(got) == "timeout", got
-    assert time.monotonic() - start < 20, "the call waited for gh's child"
-    assert quiet, "gh's child is still running"
+    for child in ("own", "orphan"):
+        start = time.monotonic()
+        (got, (ran, left)), _ = ask([{"child": child, "sleep": 60}], status, survivors, timeout=20)
+        assert isinstance(got, AdapterError) and str(got) == "timeout", got
+        assert time.monotonic() - start < 50, "the call waited for gh's child"
+        assert ran == {"gh", "child"} and not left, f"{ran} ran and {left} still run ({child})"
 
 
-def test_a_child_gh_leaves_behind_does_not_hold_up_the_reply():
-    start = time.monotonic()
-    (got,), _ = ask([{**reply([run()]), "child": True}], status)
-    assert got["run_id"] == 456, got
-    assert time.monotonic() - start < 20, "the call waited for gh's child"
+def test_a_child_gh_leaves_behind_is_stopped_and_does_not_hold_up_the_reply():
+    """It could go on writing to gh's output, which nothing reads or measures any more."""
+    for child in ("own", "orphan"):
+        start = time.monotonic()
+        (got, (ran, left)), _ = ask([{**reply([run()]), "child": child}], status, survivors)
+        assert got["run_id"] == 456, got
+        assert time.monotonic() - start < 50, "the call waited for gh's child"
+        assert ran == {"child"} and not left, f"{ran} ran and {left} still run ({child})"
 
 
 def test_gh_gets_no_input():
@@ -345,6 +428,45 @@ def test_an_adapter_needs_a_clone_a_workflow_and_a_branch():
             os.chdir(was)
 
 
+def test_gh_is_kept_to_the_clone():
+    """gh takes its repository from GH_REPO, or asks git, which has variables of its own and looks in every folder above
+    one that is not a repository. Here git stands in for gh."""
+    def asked(repo, *args):
+        try:
+            return adapter_github.Adapter(repo, "deploy.yml", "main")._gh(*args).decode().split()
+        except AdapterError as e:
+            return e
+
+    clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != "GH_REPO"}
+    was_env, was_gh = dict(os.environ), adapter_github.GH
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+        d = Path(d).resolve()
+        ours, other = "https://github.com/your-org/ours.git", "https://github.com/your-org/other.git"
+        for name, url in (("ours", ours), ("other", other)):
+            run_git(["git", "init", "-q", d / name], env=clean)
+            run_git(["git", "remote", "add", "origin", url], cwd=d / name, env=clean)
+        me = ["-c", "user.name=t", "-c", "user.email=t@example.test"]
+        run_git(["git", *me, "commit", "-q", "--allow-empty", "-m", "x"], cwd=d / "ours", env=clean)
+        run_git(["git", "worktree", "add", "-q", d / "tree"], cwd=d / "ours", env=clean)
+        (d / "ours" / "inner" / ".git").mkdir(parents=True)
+        there = d / "other" / ".git"
+        try:
+            os.environ.update(  # each of these alone would send gh to the other repository
+                GH_REPO="your-org/other", GIT_DIR=str(there), GIT_COMMON_DIR=str(there), GIT_CONFIG=str(there / "config"),
+                GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="remote.origin.url", GIT_CONFIG_VALUE_0=other,
+                GIT_CONFIG_PARAMETERS=f"'remote.origin.url={other}'")
+            ask([reply([])], status)  # ask() checks GH_REPO, which git does not read
+            adapter_github.GH = ["git"]
+            for name in ("ours", "tree"):  # a clone, and a git worktree, where .git is a file
+                got = asked(d / name, "config", "--get-all", "remote.origin.url")
+                assert got == [ours], (name, got)
+            refused(asked(d / "ours" / "inner", "remote", "-v"), "not a git repository")
+        finally:
+            adapter_github.GH = was_gh
+            os.environ.clear()
+            os.environ.update(was_env)
+
+
 def test_a_full_run_list_is_not_an_answer():
     full = [run(databaseId=n + 1, displayTitle="x") for n in range(200)]
     (got,), _ = ask([reply(full)], status)
@@ -354,7 +476,8 @@ def test_a_full_run_list_is_not_an_answer():
 def test_rollback_is_the_same_dispatch_tagged_as_a_rollback():
     (got, _), calls = ask([{"out": ""}, {"out": ""}], lambda a: a.rollback("staging", SHA, RID, AT), deploy)
     assert got == {"run_id": None}, got
-    assert calls[0][-1] == "action=rollback" and calls[0][:-1] == calls[1][:-1], calls
+    assert calls[0][-1] == "action=rollback" and calls[0][-3] == f"release_id={TAG[:-6]}rollback", calls
+    assert [x.replace("rollback", "deploy") for x in calls[0]] == calls[1], calls
 
 
 def test_current_reads_the_newest_deployment_and_its_newest_status():
@@ -442,16 +565,16 @@ def test_a_reply_over_64_kb_is_refused():
 
 
 def test_the_64_kb_cap_stops_gh_and_bounds_what_is_read():
+    """gh and its child would go on for a minute, and the timeout is longer: only the cap can have stopped them."""
     for stream in ("stdout", "stderr"):
-        start = time.monotonic()
         tracemalloc.start()
         try:
-            (got,), _ = ask([{"flood": stream, "sleep": 30}], status)
+            (got, (ran, left)), _ = ask([{"flood": stream, "sleep": 60, "child": "own"}], status, survivors, timeout=300)
             peak = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
         refused(got, "64 KB")
-        assert time.monotonic() - start < 20, "gh was not stopped at the cap"
+        assert "child" in ran and not left, f"{ran} ran and {left} still run after the cap"
         assert peak < 1 << 20, f"{peak} bytes in memory for a reply on {stream}"
 
 
