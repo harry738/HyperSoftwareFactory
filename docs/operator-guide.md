@@ -46,7 +46,7 @@ Your options, with the `job` commands in [Running the central factory](../refere
 
 - `job retry <issue>`, then `job retry <issue> <approval>`: the job goes back to `gate` at the same round, and the next run runs the gate again.
 - Raise `stage_timeout_minutes` in the project's `config.json` when the suite needs longer, then `job retry` as above.
-- Merge the PR by hand once its required CI is green on its head commit; the next run records the job as merged.
+- Merge the PR by hand once its required CI is green on its head commit; the next run records the job as merged. With `property_ledger` on, `decision.md` offers this only when every property in `checks.md` is fresh: a timed-out gate runs none of them.
 - `job feedback` asks for a build round on purpose, when the slow suite is the change's fault.
 
 ## Replay benchmark

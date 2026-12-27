@@ -764,6 +764,19 @@ def gate_timeout(h):
     return value
 
 
+def timeout_reason(job, h, timeout):
+    """What a person reads when the gate's time limit stopped it. With property_ledger on, a merge is offered only when
+    checks.md says every property is fresh: a timed-out gate runs none, so an older failure would stay unseen."""
+    unproven = proc.property_ledger_on(CONFIG) and not re.fullmatch(r"\d+ fresh", h.get("PROPERTIES") or "")
+    text = (f"The gate timed out in round {job['round']}: checks.sh ran past the {timeout['limit_minutes']:g} minute "
+            f"limit (stage_timeout_minutes) and was stopped after {int(timeout['seconds'])}s")
+    text += (". Its properties are not all proven for this commit, and property_ledger is on, so CI alone does not "
+             "clear it for a merge" if unproven else ", with no other failure")
+    text += (f". See round-{job['round']}/checks.md. No build round was started. Run `job retry {job['id']}` to run the "
+             "gate again, raise stage_timeout_minutes in config.json first if the suite needs longer")
+    return text + ("." if unproven else ", or merge the PR once its required CI is green.")
+
+
 def hand_to_human(job):
     """Tell a person the job is theirs: the decision goes on the PR (or the issue), and the issue is labelled."""
     decision = (job_dir(job["id"]) / "decision.md").read_text(errors="replace")
@@ -1437,12 +1450,7 @@ def advance(job, stage, disposition=None):
             last = job["round"] >= job["round_limit"]
             if timeout:  # a build round cannot make a slow suite finish: a person decides, and no round is used
                 require(stage == "needs-human", "the gate timed out: go to needs-human")
-                escalate(job, f"The gate timed out in round {job['round']}: checks.sh ran past the "
-                              f"{timeout['limit_minutes']:g} minute limit (stage_timeout_minutes) and was stopped after "
-                              f"{int(timeout['seconds'])}s, with no other failure. See round-{job['round']}/checks.md. "
-                              f"No build round was started. Run `job retry {job['id']}` to run the gate again, raise "
-                              "stage_timeout_minutes in config.json first if the suite needs longer, or merge the PR "
-                              "once its required CI is green.")
+                escalate(job, timeout_reason(job, h, timeout))
                 job["stopped_in"] = "gate"  # so `job retry` puts it back in the gate, at the same round
             else:
                 require(last == (stage == "needs-human"),

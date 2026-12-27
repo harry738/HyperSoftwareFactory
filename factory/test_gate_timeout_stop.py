@@ -149,11 +149,21 @@ for bad in ["not json", "[1, 2]", '{"seconds": 16}', '{"limit_minutes": true, "s
 assert job.gate_timeout({**ok, "GATE": "UNREADABLE"}) is None
 assert job.gate_timeout({**ok, "GATE": "PASS"}) is None
 assert job.gate_timeout({"GATE": "FAIL"}) is None
+# with property_ledger on, the stop offers a merge only when every property is fresh
+bad = "1 failing (AC-1), 1 missing (AC-2)"
+for on, props, merge in ((True, bad, False), (True, "unreadable (ValueError: no AC ids)", False), (True, "2 fresh", True),
+                         (True, None, False), (False, bad, True), (False, None, True)):
+    job.CONFIG = {**job.CONFIG, "property_ledger": on}
+    h = {**ok, "PROPERTIES": props} if props else ok
+    text = job.timeout_reason({"id": "001-x", "round": 1}, h, job.gate_timeout(ok))
+    assert ("merge the PR once" in text) is merge and ("no other failure" in text) is merge, (on, props, text)
+    assert ("property_ledger" in text) is not merge and "job retry" in text, (on, props, text)
+    assert "ValueError" not in text, text  # it is posted to the PR
 print("markers ok")
 '''
 
 
-def test_job_reads_only_a_well_formed_timeout():
+def test_job_reads_only_a_well_formed_timeout_and_words_the_stop():
     res = subprocess.run([sys.executable, "-c", CHECK_MARKERS, str(e2e.BIN / "job")],
                          env=e2e.env(FACTORY_PROJECT="demo"), capture_output=True, text=True)
     assert res.returncode == 0 and "markers ok" in res.stdout, res.stdout + res.stderr
