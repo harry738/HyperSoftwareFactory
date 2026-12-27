@@ -13,6 +13,7 @@ A project's roadmap is one JSON file the operator writes and keeps: the items of
   "version": 1,
   "stages": ["R1", "R2", "R3"],
   "current_stage": "R1",
+  "stage_info": {"R1": {"title": "Foundations", "outcome": "One job runs from issue to merged pull request"}},
   "scoring": {"value": 1, "confidence": 1, "effort": 1},
   "items": [
     {
@@ -58,6 +59,7 @@ A project's roadmap is one JSON file the operator writes and keeps: the items of
 | `version` | yes | The integer `1`. Not `1.0`, `"1"` or `true` |
 | `stages` | with `current_stage` | A non-empty list of distinct, non-empty strings. A project with no stages leaves out both `stages` and `current_stage` |
 | `current_stage` | with `stages` | One of `stages` |
+| `stage_info` | no | An object keyed by stage, each key one of `stages`. Each value is an object with exactly `title` and `outcome`, both non-empty strings. It may leave stages out, and may be empty (`{}`). A file with no `stages` has no `stage_info`. Only `ROADMAP.html` shows it |
 | `scoring` | yes | An object with exactly `value`, `confidence` and `effort`, each a number of zero or more |
 | `items` | yes | A list of items. It may be empty |
 | `snapshot` | no | A string: the file in the project's repo that carries a published copy of the roadmap table, as a path from the repo's root. See [Publishing a snapshot](#publishing-a-snapshot) |
@@ -87,7 +89,7 @@ Numbers that must be whole are JSON integers (`4`, not `4.0`), and a boolean nev
 
 ## Refused fields
 
-A file with `status` or `score`, at the top level or on an item, is invalid. Status and score are computed from GitHub and the job records; a written copy would go stale and contradict them. Any other field the format does not name is refused too, at the top level, on an item, and inside `scoring`, `closed` and `evidence` entries, so a misspelt `pinned` is reported instead of being silently ignored.
+A file with `status` or `score`, at the top level or on an item, is invalid. Status and score are computed from GitHub and the job records; a written copy would go stale and contradict them. Any other field the format does not name is refused too, at the top level, on an item, and inside `scoring`, `stage_info` values, `closed` and `evidence` entries, so a misspelt `pinned` is reported instead of being silently ignored.
 
 ## The command
 
@@ -113,7 +115,7 @@ R1.7: depends_on: R9.9 is not an item in this file
 
 ## The status file
 
-`$FACTORY_HOME/projects/<project>/roadmap.status.json`, next to `roadmap.json`. Only `factory roadmap <project> sync` writes it, and nobody edits it: each sync replaces it whole. It holds what the sync computed from `roadmap.json`, GitHub and the job records, and nothing that changes between two syncs of the same inputs (no time of the run, no path, no project name), so the same inputs give the same bytes.
+`$FACTORY_HOME/projects/<project>/roadmap.status.json`, next to `roadmap.json`. Only `factory roadmap <project> sync` writes it, and nobody edits it: each sync replaces it whole. It holds what the sync computed from `roadmap.json`, GitHub, the job records and the previous status file, and nothing that changes between two syncs of the same inputs (no time of the run, no path, no project name), so the same inputs and the same previous status file give the same bytes. `changes` compares with the previous file, so a sync straight after one with nothing new writes `"changes": []`.
 
 ```json
 {
@@ -140,7 +142,11 @@ R1.7: depends_on: R9.9 is not an item in this file
   {"kind": 7, "file": "reference/plan.md", "reason": "has no snapshot markers"},
   {"kind": 8, "id": "R1.9"}
  ],
- "mismatch_counts": {"4": 1, "5": 1, "6": 1, "7": 1, "8": 1, "total": 5}
+ "mismatch_counts": {"4": 1, "5": 1, "6": 1, "7": 1, "8": 1, "total": 5},
+ "changes": [
+  {"id": "R1.1", "from": {"status": "planned", "evidence": "none"}, "to": {"status": "in progress", "evidence": "none"}},
+  {"id": "R1.4", "from": null, "to": {"status": "planned", "evidence": "none"}}
+ ]
 }
 ```
 
@@ -148,6 +154,7 @@ R1.7: depends_on: R9.9 is not an item in this file
 - `missing`: IDs the previous status file knew that are not in `roadmap.json` (mismatch 8), sorted.
 - `unmapped`: issues whose title cites no ID, by number.
 - `mismatches`: by kind, then ID, then issue. `mismatch_counts` always has `"4"`, `"5"`, `"6"`, `"7"`, `"8"` and `"total"`.
+- `changes`: what changed since the previous status file, the last key. One `{"id", "from", "to"}` entry per item of `roadmap.json` whose `status` or computed `evidence` differs from the previous file's entry, or that the previous file's `items` did not list (an added item, including one back from `missing`). `from` and `to` are each `{"status", "evidence"}`, with both values even when only one moved; `from` is `null` for an added item. Rank, readiness, linked work and `last_activity` do not count. With no previous file it is `[]`; an ID no longer in `roadmap.json` is never listed (it is in `missing`). Sorted by ID with numbers as numbers, so `R1.9` comes before `R1.10`. Only the last sync is compared: there is no history.
 
 The file holds each item's rank and readiness, but no score: the score is computed from the item's fields each time, and neither file stores it.
 
@@ -206,7 +213,7 @@ It validates `roadmap.json` as `check` does, then reads, in the project's clone:
 - the previous `roadmap.status.json`, if there is one
 - with `snapshot` set, that file at `origin/<base>`: `git --no-optional-locks show origin/<base>:<snapshot>`, where `<base>` is `base_branch` in `config.json` (`main` when it is not set). See [Publishing a snapshot](#publishing-a-snapshot)
 
-The read is incomplete, and the sync halts with nothing written, when a `gh` call cannot start or fails, prints something other than a JSON list or text that is not UTF-8, or returns 1000 rows or more (the list may be cut short), or when a `job.json` or the previous status file is not readable. Only after every read succeeds does it write the status file, through `roadmap.status.json.tmp` in the same folder and one rename. It makes no other `gh` call and no other `git` call, and never writes `roadmap.json`, a job record, anything in the project's clone or anything on GitHub. With no `snapshot` it reads nothing from the repo.
+The read is incomplete, and the sync halts with nothing written, when a `gh` call cannot start or fails, prints something other than a JSON list or text that is not UTF-8, or returns 1000 rows or more (the list may be cut short), or when a `job.json` or the previous status file is not readable, or the previous status file has an item whose `status` or `evidence` is not one the sync writes. Only after every read succeeds does it write the status file, through `roadmap.status.json.tmp` in the same folder and one rename. It makes no other `gh` call and no other `git` call, and never writes `roadmap.json`, a job record, anything in the project's clone or anything on GitHub. With no `snapshot` it reads nothing from the repo.
 
 | Exit | Output |
 |---|---|
@@ -215,7 +222,7 @@ The read is incomplete, and the sync halts with nothing written, when a `gh` cal
 | 2 | A read was incomplete: one line on stderr starting `roadmap: ` that names it, with control characters from `gh`'s error replaced by spaces; nothing written but a line in the run log |
 | 3 | Any other error: `roadmap: unexpected error: ...` and a traceback on stderr |
 
-After the status file, it writes `ROADMAP.md` the same way, through `ROADMAP.md.tmp`. A halted read writes neither.
+After the status file, it writes `ROADMAP.md` the same way, and then, third, [`ROADMAP.html`](#roadmaphtml), each through a temp file of its own beside it and one rename. All three are rendered before the first is written, so an error in rendering leaves every file as it was. A halted read writes none of them.
 
 ## Rank and ready
 
@@ -239,18 +246,33 @@ Closed items are ranked too. An item is `ready` when it is not closed, not `neve
 
 An empty section says `None.` Nothing in it depends on the time of the run or on the order GitHub returned rows, so the same inputs give the same bytes.
 
+## ROADMAP.html
+
+`$FACTORY_HOME/projects/<project>/ROADMAP.html`, generated by `sync` from the same values as `ROADMAP.md`. It is one file that opens in a browser on its own: plain HTML with one inline style block and one small inline script, and no URL of any kind, so it fetches nothing and uses no network. It has five sections:
+
+- **Status totals** (`id="totals"`): the count of each status, zero counts included, the number of items, and a bar with one segment per status that has items. The bar is decorative; the numbers carry the information, and a status's name is always written beside its colour.
+- **Stations** (`id="stations"`): one per entry of `stages`, in order, with its item count and how many are `implemented`, `verified` or `released`. The `current_stage` station is marked `current`. A stage with a `stage_info` entry shows its title and outcome on its station. Items with no stage get a last `No stage` station when there are any. A file with no `stages` has one station, `All items`.
+- **In flight** (`id="inflight"`): every item that is `in progress` or ready, by rank, with a `ready` mark on ready ones; or `Nothing in flight.`
+- **Changed since the last sync** (`id="changes"`): one line per entry of the status file's `changes`, in its order: the ID and title, then `was` with the previous status and evidence and `now` with the current ones, or `new` with the current ones for an added item, then the item's issues and PRs as `#<n> (<state>)` or `-`. Numbers are text, not links. The section is left out when nothing changed.
+- **Register** (`id="register"`): one row per item in `ROADMAP.md`'s order, with its columns plus Ready (`yes` or `no`), and a status filter and an ID-or-title search above it. The filter runs in the browser; with scripting off the whole table is still there. With no items it says `No items.`
+
+Text from `roadmap.json` and GitHub reaches the page only as escaped HTML text or double-quoted attribute values: control characters become spaces, then `html.escape` applies. The style and script are the same bytes for every roadmap. The page has light and dark colours (`prefers-color-scheme`) and a narrow-screen layout in which only the register scrolls sideways. It holds no time, path, host, project name or version, so the same inputs and the same previous status file give the same bytes: UTF-8, LF line endings, one final newline.
+
 ## View
 
 ```bash
 python factory/bin/factory roadmap project-alpha view
 python factory/bin/factory roadmap project-alpha view --table
+python factory/bin/factory roadmap project-alpha view --html
 ```
 
-`view` prints `ROADMAP.md` as the last sync wrote it. `view --table` validates `roadmap.json` as `check` does and prints one Markdown table of every item, ready items first, then by rank, with the columns Rank, ID, Title, Stage, Status, Evidence and Ready (`yes` or `no`), for a published snapshot. Both only read files: no `gh`, no `git`, no network, nothing written. The dashboard's Roadmap view (`scripts/factory-dashboard.py`, `/<project>/roadmap.json`) shows the same status, rank and readiness, and also only reads. The output is UTF-8 with LF line endings on every system.
+`view` prints `ROADMAP.md` as the last sync wrote it, and `view --html` prints `ROADMAP.html` byte for byte; `view --html` reads no other file, so it works without `roadmap.json` or the status file. `view --table` validates `roadmap.json` as `check` does and prints one Markdown table of every item, ready items first, then by rank, with the columns Rank, ID, Title, Stage, Status, Evidence and Ready (`yes` or `no`), for a published snapshot. Both only read files: no `gh`, no `git`, no network, nothing written. The dashboard's Roadmap view (`scripts/factory-dashboard.py`, `/<project>/roadmap.json`) shows the same status, rank and readiness, and also only reads. The output is UTF-8 with LF line endings on every system.
 
 | Exit | Output |
 |---|---|
 | 0 | The file, or the table |
+| 0 | `--html`: the bytes of `ROADMAP.html`, unchanged |
+| 1 | `--html`: `ROADMAP.html` does not exist yet: one line that says to run `sync` |
 | 1 | `ROADMAP.md` or the status file does not exist yet, or the status file has no rank for an item of `roadmap.json`: one line that says to run `sync` |
 | 1 | `--table` only: the lines `check` prints for an invalid `roadmap.json` |
 
