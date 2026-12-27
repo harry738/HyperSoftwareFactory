@@ -315,6 +315,26 @@ def test_requirements_under_sub_headings_and_in_later_sections_are_read():
     assert reqs("> ## Requirements\n> - one\n> ### Security requirements\n> - two\n> ### Limits\n> - three\n") == ["one", "two", "three"]
 
 
+def test_what_a_requirements_section_reads_and_skips():
+    reqs = lambda text: acceptance.issue_criteria(HEAD + "".join(f"> {l}\n" for l in text.split("\n")), acceptance.REQ_HEADING)
+    # A sub-section of another kind is skipped with everything below it, up to the next heading at its level.
+    for skipped in ("Acceptance", "Acceptance tests", "Acceptance Criteria (MVP)", "Out-of-scope", "**Out of scope**", "Not required", "Non-goals", "Notes"):
+        got = reqs(f"## Requirements\n- a\n\n### {skipped}\n- no\n\n#### UI\n- no\n\n### More\n- b")
+        assert got == ["a", "b"], (skipped, got)
+    # Words such as `no` in a real requirements heading do not hide it, nor do marks, closing `#`s or a missing space.
+    for heading in ("## Security requirements (no downtime)", "## Requirements (must not regress)", "## No-downtime requirements",
+                    "## **Requirements**", "## Functional requirements ##", "##Functional requirements", "## __Functional__ requirements:"):
+        assert reqs(f"{heading}\n- a\n\n## Notes\n- no") == ["a"], heading
+    # Under a `#` heading, a bold or `label:` line is a group title, unless it names another kind of list.
+    for title in ("**For admins**", "For admins:"):
+        assert reqs(f"## Requirements\n- a\n\n{title}\n- b\n\n**Notes**\n- no") == ["a", "b"], title
+    for title in ("**Out of scope**", "Acceptance tests:", "Notes:"):
+        assert reqs(f"## Requirements\n- a\n\n{title}\n- no") == ["a"], title
+    # A code fence gives no items and hides none, also after a one-line comment; an indented list is a list.
+    assert reqs("<!-- t -->\n## Requirements\n```yaml\n# c\n- name: x\n```\n- a\n\n```\n# c\n```\n- b") == ["a", "b"]
+    assert reqs("## Requirements\n  - a\n") == ["a"]
+
+
 def test_no_requirements_heading_changes_nothing():
     for plain in (HEAD + AC, HEAD + "> ## Requirements\n> As we discussed.\n>\n" + AC):
         assert acceptance.issue_criteria(plain, acceptance.REQ_HEADING) == []

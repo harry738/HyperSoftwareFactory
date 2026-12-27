@@ -28,10 +28,12 @@ ISSUE_HEADING = re.compile(r"#{1,6}\s*acceptance(?:\s+criteria)?\s*:?|(\*\*|__)a
 OTHER_HEADING = re.compile(r"#{1,6}\s|(\*\*|__)[^*_].*\1:?$")
 SCOPE_HEADING = re.compile(r"#{1,6}\s*out of scope\s*:?|(\*\*|__)out of scope[.:]?\1:?|out of scope:", re.I)
 REQ_HEADING = re.compile(r"#{1,6}\s*requirements\s*:?|(\*\*|__)requirements[.:]?\1:?|requirements:", re.I)
-# An issue also says `## Functional requirements`, `## Requirements (security)` or `Security requirements:`.
-REQ_LIKE = re.compile(r"#{2,6}\s(?:requirements\b.*|.*\srequirements\s*(?:\([^()]*\))?:?)"
-                      r"|(\*\*|__)(?:[^*_]*\s)?requirements[.:]?\1:?|(?:[\w-]+ ){1,2}requirements:", re.I)
-NOT_REQ = re.compile(r"\b(?:not|no|without|out of scope|non[- ]?(?:goals?|requirements?))\b", re.I)
+# An issue also says `## Functional requirements`, `## Requirements (security)` or `Security requirements:`. These match
+# its words, with no marks. A `# Title` may use the word too, so with one `#` only the plain heading counts.
+REQ_TITLE = re.compile(r"requirements\b.*|.*\srequirements(?:\s*\([^()]*\))?")
+REQ_LABEL = re.compile(r"(\*\*|__)(?:[^*_]*\s)?requirements[.:]?\1:?|(?:[\w-]+ ){1,2}requirements:", re.I)
+NOT_REQ = re.compile(r"(?:.*\b)?(?:acceptance|out[- ]of[- ]scope|non[- ]?(?:goals?|requirements?)|not (?:required|needed|covered|in scope))\b.*"
+                     r"|(?:no|not)\s.*|(?:open )?(?:notes?|examples?|questions?|background|context|references?)")
 REQ_SECTION = re.compile(r"# requirements$|#{2,6} .*\brequirements")
 LABEL = re.compile(r"[A-Za-z][^:]{0,60}:")  # `Out of scope:` on a line of its own, not indented
 ENDS_ITEM = re.compile(r"[`~]{3}|>|[-_*]{3,}\s*$"  # a fence, quote or rule under a list item is not more of its text,
@@ -94,36 +96,46 @@ def issue_criteria(issue_md, heading=ISSUE_HEADING):
 
 def requirements(issue_md):
     """The issue's requirements, in order: item N is REQ-N. They are read from every requirements section, also under its
-    deeper `#` headings; one that says acceptance, out of scope or not required is skipped. An unindented line right
-    under an item is part of it, as in Markdown."""
-    # ponytail: lists only. A table, prose, or a second bold group in a section is not read; REQ IDs need list items.
-    items, inside, under, level, start = [], False, False, 0, 0  # level: the section's `#` count, 0 outside one
+    deeper `#` headings and the bold or `label:` lines in it; a part that says acceptance, out of scope, not required,
+    notes or the like is skipped. An unindented line right under an item is part of it, as in Markdown."""
+    # ponytail: lists only, REQ IDs need list items: a table or prose is not read. Nor is a second bold group in a section
+    # that itself starts with a bold or `label:` line: nothing shows where that section ends.
+    items, inside, under, start = [], False, False, 0
+    level = skip = 0  # the `#` count of the section, and of the part of it that is skipped; 0: none
     lines = issue_body(issue_md)
     for line, unfenced in zip(lines, indent_fences("\n".join(lines)).split("\n")):
+        if unfenced != line:  # in a code fence
+            under = False
+            continue
         bare = line.strip()
         # After an item, an indented `Acceptance:` or the like is the item's own words, not a heading.
         head = line.rstrip() if items else bare
-        taken = bool(ISSUE_HEADING.fullmatch(head) or SCOPE_HEADING.fullmatch(head))  # another list starts here
-        other = taken or bool(NOT_REQ.search(head))
-        starts = REQ_HEADING.fullmatch(head) or (REQ_LIKE.fullmatch(head) and not other)
-        if hashes := re.match(r"#{1,6}(?=\s|requirements)", head, re.I):
-            if unfenced == line:  # not an example in a code fence
-                depth = len(hashes.group())
-                level = 0 if depth <= level else level
-                level = level or (depth if starts else 0)
-                inside, under, start = bool(level) and not other, False, len(items)
+        title = norm(head.strip("# "))
+        other = bool(NOT_REQ.fullmatch(title))
+        if hashes := re.match(r"#{1,6}(?=\s|requirements)|#{2,6}(?=[a-z].*\srequirements)", head, re.I):
+            depth = len(hashes.group())
+            level, skip = 0 if depth <= level else level, 0 if depth <= skip else skip
+            if not level and not other and (title == "requirements" or (depth > 1 and REQ_TITLE.fullmatch(title))):
+                level, skip = depth, 0
+            elif level and other:
+                skip = skip or depth
+            inside, under, start = bool(level) and not skip, False, len(items)
             continue
         # Right under an item, Markdown reads a bold or `label:` line as more of its words.
-        if starts and not under and unfenced == line:
+        if not under and not other and (REQ_HEADING.fullmatch(head) or REQ_LABEL.fullmatch(head)):
             inside, level, start = True, level or 7, len(items)
             continue
         if not inside:
             continue
         begun = len(items) > start  # before a section's first item, a bold or `label:` line only leads in to the list
-        if taken or (not under and (OTHER_HEADING.match(head) or LABEL.fullmatch(line)) and (begun or other)):
+        if ISSUE_HEADING.fullmatch(head) or SCOPE_HEADING.fullmatch(head):  # another list, also right under an item
             inside = False
             continue
-        item = ITEM.fullmatch(line)
+        if not under and (OTHER_HEADING.match(head) or LABEL.fullmatch(line)):
+            inside = not other and (level < 7 or not begun)
+            start = len(items)
+            continue
+        item = ITEM.fullmatch(line if begun else re.sub(r"^ {1,3}", "", line))
         if item:
             items.append(item.group(1))
         elif bare and begun and (line[0].isspace() or (under and not ends_item(line))):  # it goes on over more lines
@@ -240,7 +252,7 @@ def problems(issue_md, spec_md, rescoped=False):
 
 def indent_fences(text):
     """`text` with the lines in each code fence indented, so that no heading in one counts. From an indented fence or
-    an HTML line on, nothing changes: which later lines open or close a fence is no longer sure."""
+    an HTML line (not a whole comment) on, nothing changes: which later lines open or close a fence is no longer sure."""
     fence, lines, unsure = "", [], False
     for line in text.split("\n"):
         m = re.match(r"(`{3,})[^`]*$|(~{3,})", line)
@@ -248,7 +260,7 @@ def indent_fences(text):
             fence = ""
         elif fence:
             line = "    " + line
-        elif re.match(r"\s+(?:`{3}|~{3})|\s*<", line):
+        elif re.match(r"\s+(?:`{3}|~{3})|\s*<(?!!-- [^<>]*-->\s*$)", line):
             unsure = True
         elif m and not unsure:
             fence = m.group(1) or m.group(2)
