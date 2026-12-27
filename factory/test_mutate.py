@@ -132,7 +132,7 @@ def test_strings_are_mutated_only_docstrings_are_comments():
     call = 'run(\n    """select a and b"""\n)\n'
     assert swaps("a.py", call) == [(2, "bool-op", 0, '"""select a or b"""')], "an argument, not a docstring"
     assert after('q = {"k": """a and b"""}', "a.py") == ['q = {"k": """a or b"""}'], "a : before it is not enough"
-    assert len(swaps("a.py", 'x = 1\nq = {"k": """a and b"""}\n')) == 1, "nor a line before it"
+    assert len(swaps("a.py", 'x = 1\nq = lambda: """a and b"""\n')) == 1, "nor a line before it"
 
 
 def test_an_unclosed_comment_hides_nothing_after_it():
