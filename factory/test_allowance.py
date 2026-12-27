@@ -10,6 +10,7 @@ Needs no git, Docker, network or model.
 import ast
 import copy
 import json
+import random
 import re
 import sys
 import time
@@ -214,6 +215,12 @@ def test_a_raise_older_than_the_drop_does_not_restart_it():
     assert log.run(6) == [] and log.level() == "L2", "the operator's last raise came before the escape"
     log.revisions += [revision(7, "L4", "L0"), revision(8, "L0", "L3")]
     assert [r["kind"] for r in log.run(9)] == ["start"]
+    log = Log()
+    log.merge(1, 3)
+    log.run(4, [merged_pr(9, "Revert #1", 4)])
+    log.ack(1, 5)
+    log.revisions.append(revision(4, "L0", "L3"))
+    assert log.run(6) == [], "nothing says a raise in the drop's own second came after it"
 
 
 def test_the_grant_cannot_restart_an_allowance_that_stands():
@@ -308,6 +315,7 @@ def test_only_the_factorys_own_unattended_merges_count():
     old = Log(start=False)
     old.merge(1, 0, grade="reverted", authority=None)  # from before there was an allowance at all
     assert [r["kind"] for r in old.run(1)] == ["start"]
+    assert old.run(2) == [] and old.fold()["merges"] == [], "nor does the start make it the allowance's own"
 
 
 def test_a_merge_with_no_pr_or_time_is_a_problem():
@@ -397,6 +405,136 @@ def test_a_rise_never_shares_a_second_with_the_newest_row():
     log.ack(1, 6)
     assert log.run(6) == [], "in the same second the start would sort before the ack, and the log would not add up"
     assert [r["kind"] for r in log.run(6, hour=1)] == ["start"] and log.level() == "L3-probation"
+
+
+def test_a_run_whose_clock_was_set_back_adds_rows_the_log_accepts():
+    second = 1 / 3600
+    for newest in (0, 0.5 * second):  # a person may write a time with a fraction of a second
+        log = Log()  # started at day 1
+        log.merge(1, 1, hour=5 * second)
+        if newest:
+            log.operator.append({"at": moment(1, newest).isoformat(), "kind": "ack", "pr": 7, "root_cause": "x"})
+        rows = log.run(1, [merged_pr(9, "Revert #1", 1, hour=6 * second)], hour=-10 * second)
+        assert [(r["kind"], r["at"]) for r in rows] == [("drop", at(1, second))], (newest, rows)
+        assert log.level() == "L2" and log.fold()["unacked"] == [1], "it follows the newest row, so the escape is on record"
+        assert log.run(2) == []
+        log.ack(1, 3)
+        log.revisions += [revision(4, "L3", "L0"), revision(5, "L0", "L3")]
+        assert [r["kind"] for r in log.run(6)] == ["start"] and log.level() == "L3-probation"
+    log = Log()
+    log.merge(1, 1, hour=5 * second)
+    hold = log.run(1, None, hour=-10 * second)
+    log.release(hold[0], 1, hour=second)  # the release shares the hold's second, and the clock is still behind
+    assert log.fold()["holds"] == []
+    again = log.run(1, None, hour=-9 * second)
+    assert [r["kind"] for r in again] == ["hold"] and log.fold()["holds"] == again, "a second hold, not the released one"
+    log.release(again[0], 2)
+    assert log.fold()["holds"] == [], "each hold has a second of its own, so its release can name it"
+    log = Log(start=False)
+    log.engine = [{"at": at(1), "kind": "hold", "because": {"source": "watch"}}]
+    log.release(log.engine[0], 1, hour=second)
+    assert log.run(1) == [], "a rise waits until the clock has passed the newest row"
+    assert [r["kind"] for r in log.run(2)] == ["start"]
+
+
+def test_a_recorded_start_needs_a_raise_of_the_grant_on_record():
+    for revisions in ([], [revision(0, None, "L3")], [revision(0, "L0", "L2")], [revision(0, "L4", "L3")],
+                      [revision(2, "L0", "L3")],  # made the day after the start
+                      [{**revision(0, "L0", "L3"), "time": None}]):
+        log = Log()
+        log.revisions = revisions
+        state = log.fold()
+        assert (state["level"], state["recorded"]) == ("L0", "L0") and "start" in state["problems"][0], (revisions, state)
+        assert log.due(3) == [], revisions
+    log = Log()
+    log.merge(1, 2)
+    log.run(3, [merged_pr(9, "Revert #1", 3)])
+    log.ack(1, 4)
+    log.engine.append({**log.engine[0], "at": at(5), "from": "L2"})  # a second start on the first raise
+    assert log.fold()["level"] == "L0" and log.fold()["problems"]
+    log.revisions += [revision(4, "L3", "L0"), revision(4, "L0", "L3", hour=1)]
+    assert log.level() == "L3-probation"
+
+
+def test_a_recorded_promote_needs_the_clean_merges_it_names():
+    def promoted(change, count=20, grade="clean"):
+        log = Log()
+        log.streak(20)
+        log.engine.append({"at": at(17), "kind": "promote", "from": "L3-probation", "to": "L3",
+                           "because": {"source": "streak", "count": count}})
+        change(log)
+        state = log.fold()
+        assert (state["level"] == "L3") == (state["problems"] == []), state
+        return state["level"]
+
+    assert promoted(lambda log: None) == "L3"
+    assert promoted(lambda log: log.merge(50, 16)) == "L3", "a merge that came after the twenty"
+    assert promoted(lambda log: log.grades.append({"at": at(40), "pr": 3, "grade": "reverted"})) == "L3", "it was clean then"
+    assert promoted(lambda log: None, count=5) == "L3", "the project may have asked for fewer that day"
+    for change in (lambda log: log.events.clear(), lambda log: log.grades.clear(), lambda log: log.events.pop(),
+                   lambda log: log.grades[7].update(grade="hot-fixed"), lambda log: log.grades[7].update(at=at(18)),
+                   lambda log: log.grades[7].pop("at"), lambda log: log.events[7].update(authority=None),
+                   lambda log: log.engine[1].update(at=at(3)), lambda log: log.engine[1].update(because={"source": "streak"})):
+        assert promoted(change) == "L0", log_line(change)
+    for count in (21, 4, 0, -1, None, "20", True, 20.0):  # more than there are, or fewer than any project may ask for
+        assert promoted(lambda log: None, count=count) == "L0", count
+
+
+def log_line(change):
+    return change.__code__.co_firstlineno, change.__code__.co_names
+
+
+def test_a_grade_or_a_raise_from_a_fast_clock_backs_the_row_that_rested_on_it():
+    log = Log()
+    log.streak(20)
+    ahead = autonomy.SKEW.total_seconds() / 3600  # the reader takes a row up to that far ahead
+    log.grades[-1]["at"] = at(20, ahead)
+    assert [r["kind"] for r in log.run(20)] == ["promote"] and log.level() == "L3"
+    log = Log(start=False)
+    log.revisions = [revision(1, "L0", "L3", hour=ahead)]
+    assert log.run(1) == [], "a start dated before its raise would leave the raise newer than a drop"
+    assert [r["kind"] for r in log.run(1, hour=ahead)] == ["start"]
+    h = home(log)
+    h.revisions[-1]["time"] = log.revisions[0]["time"]
+    rep = allowance.report(h.write().path, "demo", [], moment(1))  # and then the clock is set back
+    assert (rep["recorded"], rep["due"]) == ("L3-probation", []) and not [p for p in rep["problems"] if "start" in p], rep
+
+
+def test_whatever_the_clock_does_the_log_accepts_every_row_that_is_due():
+    second, kinds = 1 / 3600, set()
+    for seed in range(300):
+        rng, log, now, grant, pr, reverted = random.Random(seed), Log(start=False), 24.0, "L0", 0, []
+        log.promote_after, log.revisions, merged = 5, [], []
+
+        def clock():  # up to half of autonomy.SKEW off, either way
+            return now + rng.choice((0, 0, -25, -3, 3, 25)) * second
+
+        for _ in range(60):  # every other history within minutes, where a step of the clock changes the order of the rows
+            now += rng.choice((0, 0, second, 20 * second, *((1, 24, 120) if seed % 2 else ())))
+            what = rng.choice(("merge", "merge", "grade", "grade", "revert", "ack", "release", "grant", "run", "run", "run"))
+            if what == "merge":
+                pr += 1
+                log.merge(pr, 0, hour=clock())
+                merged.append((pr, now))
+            elif what == "grade":
+                log.grades += [{"at": at(0, clock()), "pr": n, "grade": "reverted" if n in reverted else "clean"}
+                               for n, then in merged if now - then >= 14 * 24 and n not in {g["pr"] for g in log.grades}]
+            elif what == "revert" and pr and rng.random() < 0.3:
+                reverted.append(pr)
+            elif what == "ack":
+                for n in log.fold()["unacked"]:
+                    log.ack(n, 0, hour=clock())
+            elif what == "release":
+                for hold in log.fold()["holds"]:
+                    log.release(hold, 0, hour=clock())
+            elif what == "grant":
+                log.revisions += [revision(0, grant, "L0", hour=clock()), revision(0, "L0", "L3", hour=clock())]
+                grant = "L3"
+            elif what == "run":
+                found = None if rng.random() < 0.1 else tuple(merged_pr(9000 + n, f"Revert #{n}", 0, hour=now) for n in reverted)
+                kinds |= {r["kind"] for r in log.run(0, found, hour=clock())}
+                assert log.fold()["problems"] == [], (seed, log.fold()["problems"])
+    assert kinds == {"start", "drop", "promote", "hold"}, kinds
 
 
 def test_a_log_that_does_not_add_up_is_l0():
@@ -514,6 +652,60 @@ def test_the_report_puts_the_pieces_together():
     del h.central["merge"]
     h.write()
     assert allowance.report(h.path, "demo", [], ta.NOW)["allowance"] == "L0", "no central max_level"
+
+
+def test_the_report_shows_each_ack_and_release_it_counts_and_who_wrote_it():
+    log = started()
+    log.merge(900, 40)
+    log.run(41, [merged_pr(901, "Revert #900", 41)])
+    log.engine.append({"at": at(42), "kind": "hold", "from": "L2", "to": "L2", "because": {"source": "watch", "pr": 900}})
+    assert allowance.report(home(log).path, "demo", [], ta.NOW)["operator"] == []
+    ack = {"at": at(43), "kind": "ack", "pr": 900, "root_cause": "no test", "who": "someone@host"}
+    release = {"at": at(44), "kind": "release", "hold_at": at(42), "pr": 900, "who": "op@host"}
+    log.operator = [ack, {**release, "nonce": "n"}, {**ack, "at": at(45), "who": "late@host"}]
+    rep = allowance.report(home(log).path, "demo", [], ta.NOW)
+    assert (rep["unacked"], rep["holds"], rep["problems"], rep["allowance"]) == ([], [], [], "L2"), rep
+    assert rep["operator"] == [{**ack, "via": "hand edit"}, {**release, "via": "factory record"}], rep["operator"]
+    assert len(rep["notes"]) == 1 and at(45) in rep["notes"][0], "one that lifts nothing is not counted"
+    del log.operator[0]["who"]
+    assert allowance.report(home(log).path, "demo", [], ta.NOW)["operator"][0]["who"] is None, "it says nobody signed it"
+
+
+def test_the_report_rests_on_one_state_of_the_home():
+    h, read, configs, real = home(Log(start=False)), [], [], (autonomy.read, autonomy.read_config, autonomy.report)
+    ungranted = {k: v for k, v in h.config.items() if k != "merge"}
+
+    def note(seen, fn):
+        return lambda path, *a, **k: (seen.append(path), fn(path, *a, **k))[1]
+
+    def racing(*a, **k):
+        got = real[2](*a, **k)
+        (h.path / "projects/demo/config.json").write_text(json.dumps(granted), encoding="utf-8")  # the operator saves L3
+        return got
+
+    granted, h.config = h.config, ungranted
+    h.write()
+    before = autonomy.report(h.path, "demo", ta.NOW)["policy_id"]
+    autonomy.read, autonomy.read_config, autonomy.report = note(read, real[0]), note(configs, real[1]), racing
+    try:
+        rep = allowance.report(h.path, "demo", [], ta.NOW)
+    finally:
+        autonomy.read, autonomy.read_config, autonomy.report = real
+    assert (rep["policy_id"], rep["ceiling"], rep["due"]) == (before, "L0", []), "a start under a policy with no grant"
+    assert len(read) == len(set(read)) == 7 and len(configs) == len(set(configs)) == 2, (read, configs)
+    rep = allowance.report(h.path, "demo", [], ta.NOW)
+    assert rep["policy_id"] != before and [r["policy_id"] for r in rep["due"]] == [rep["policy_id"]], rep
+    assert set(rep["inputs"]) == {Path(p).name for p in ta.FILES.values()} | {"allowance.jsonl"}, rep["inputs"]
+
+
+def test_nothing_is_due_while_there_is_a_problem():
+    log = started()
+    log.merge(900, 40)
+    h, revert = home(log), [merged_pr(901, "Revert #900", 41)]
+    assert [r["kind"] for r in allowance.report(h.path, "demo", revert, ta.NOW)["due"]] == ["drop"]
+    h.central["merge"]["max_level"] = "all"
+    rep = allowance.report(h.write().path, "demo", revert, ta.NOW)
+    assert rep["problems"] and (rep["allowance"], rep["due"]) == ("L0", []), "a person repairs what is wrong first"
 
 
 def test_a_due_drop_or_hold_counts_at_once_and_a_due_rise_only_when_recorded():
