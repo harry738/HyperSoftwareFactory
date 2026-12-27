@@ -799,6 +799,98 @@ def test_only_a_nodes_job_can_report():
         bad("no job", command, "nobody")
 
 
+# ---- Slice 10: finish and status --------------------------------------------
+
+
+def all_merged(but=()):
+    for node in record()["nodes"]:
+        if node not in but:
+            node_job(node, "merged")
+
+
+def closing_comments():
+    return [c for c in issues()[41]["comments"] if "All 4 issues" in c or "All 3 issues" in c]
+
+
+def test_the_last_merge_finishes_the_dag():
+    approved()
+    all_merged(but=["wire"])
+    ok("release")
+    assert record()["state"] == "running" and issues()[41]["state"] == "open"
+    node_job("wire", "merged")
+    ok("on-merged", JOB_OF["wire"])
+    parent = issues()[41]
+    assert record()["state"] == "done" and (parent["state"], parent["reason"]) == ("closed", "completed")
+    [text] = closing_comments()
+    assert "| csv | #43 | #143 |" in text and all(i["state"] == "closed" for i in issues().values())
+    before = len(writes())
+    ok("on-merged", JOB_OF["csv"])
+    ok("release")
+    assert len(writes()) == before and len(events("dag-done")) == 1
+
+
+def test_a_finish_that_died_half_way_is_completed_once():
+    for match, after in (("issue comment 41", False), ("issue comment 41", True), ("issue close 41", False),
+                         ("issue close 41", True), ("issue close 45", False)):
+        approved()
+        all_merged()
+        failing(match, after=after)
+        assert "stand-in failure" in cli("release")[1]
+        assert record()["state"] == "done"  # written before anything is said
+        ok("release")
+        assert len(closing_comments()) == 1 and all(i["state"] == "closed" for i in issues().values()), (match, after)
+        assert len(events("dag-done")) == 1
+
+
+def test_two_processes_that_merge_the_last_two_nodes_finish_it_once():
+    plan = sample()
+    plan["nodes"].pop()
+    plan["nodes"][-1]["acceptance"] = ["AC-4", "AC-5"]
+    for _ in range(3):
+        approved(plan)
+        all_merged()
+        both = [subprocess.Popen([sys.executable, "-X", "utf8", str(BIN / "dag"), "on-merged", JOB_OF[n]],
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT) for n in ("csv", "pdf")]
+        said = [p.communicate(timeout=100)[0].decode() for p in both]
+        assert [p.returncode for p in both] == [0, 0], said
+        assert record()["state"] == "done" and len(closing_comments()) == 1 and issues()[41]["state"] == "closed", said
+        assert len(events("dag-done")) == 1
+        assert sum(c[:3] == ["issue", "close", "41"] for c in HUB.read()["calls"]) == 1
+
+
+def test_status_shows_where_each_node_is_and_writes_nothing():
+    approved()
+    node_job("contract", "merged")
+    ok("release")
+    node_job("csv", "review", cost_usd=2.25)
+    d = record()
+    d["nodes"]["wire"]["unmirrored"] = ["pdf"]
+    dag.save(d)
+    path = DAGS / PARENT / "dag.json"
+    before = path.read_bytes(), path.stat().st_mtime_ns, len(HUB.read()["calls"]), len(events())
+    with (DAGS / PARENT / "dag.lock").open("w") as f:  # and it waits for nobody
+        proc.lock(f)
+        out = ok("status", PARENT)
+        assert ok("status") == out
+    assert before == (path.read_bytes(), path.stat().st_mtime_ns, len(HUB.read()["calls"]), len(events()))
+    lines = {line.split()[0]: line for line in out.splitlines()}
+    assert "running" in out and "#41" in out and "split" in out and "$3.75 of $45" in out, out
+    assert "#42" in lines["contract"] and "merged" in lines["contract"] and "PR #142" in lines["contract"]
+    assert "review" in lines["csv"] and "queued" in lines["pdf"]
+    assert "waiting for csv, pdf" in lines["wire"] and "no blocked_by link to pdf" in lines["wire"], out
+
+
+def test_status_says_what_it_cannot_read():
+    setup()
+    assert "no DAGs" in ok("status")
+    approved()
+    (DAGS / "001-broken").mkdir()
+    (DAGS / "001-broken" / "dag.json").write_text("{", encoding="utf-8")
+    out = bad("001-broken: dag.json cannot be read", "status")
+    assert f"{PARENT}: running" in out
+    bad("no DAG", "status", "nobody")
+
+
 if __name__ == "__main__":
     try:
         for name, fn in list(globals().items()):

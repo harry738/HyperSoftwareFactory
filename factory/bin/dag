@@ -10,9 +10,10 @@ Usage:
   dag release [<dag-id>]         bring a DAG, or every one, to where its nodes' jobs are. Safe to run at any time: it
                                  finishes whatever an earlier command left half done, closes the issue of a node that
                                  merged, and releases each node (its issue gets the queue labels) once every node it
-                                 comes after has merged
+                                 comes after has merged. When the last one has, it closes the parent issue
   dag on-merged <job>            the same, for the DAG of a node's job: `job` calls these two when a node ends
   dag on-rejected <job>
+  dag status [<dag-id>]          where each node is, what it waits for, and the spend. Changes nothing
 
 The DAG's id is its parent job's id. This script is the only writer of <work>/<project>/dags/<id>/dag.json, which it
 changes only while it holds dag.lock beside it. An approval is the hash of all that was shown, so it approves nothing
@@ -482,6 +483,16 @@ def close_merged(d, merged):
             save(d)
 
 
+def report_done(d, mine):
+    """Say on the parent issue what was merged, and close it."""
+    rows = "\n".join(f"| {i} | #{n['issue']} | #{mine[i]['pr']} |" for i, n in d["nodes"].items())
+    comment(d["parent"]["issue"], f"### Factory: done\n\nAll {len(d['nodes'])} issues of this DAG have merged.\n\n"
+                                  f"| Node | Issue | PR |\n|---|---|---|\n{rows}")
+    gh("issue", "close", str(d["parent"]["issue"]), "--reason", "completed")
+    d["reported"] = all(n["closed"] for n in d["nodes"].values())  # else the next call tries those again
+    save(d)
+
+
 def settle(d, from_job=False):
     """Bring a DAG to where its nodes' jobs are, under dag.lock. It reads what is so and does what is missing, so any
     call finishes what a crash left, and a second call changes nothing. from_job: `job` is waiting for this and may
@@ -496,10 +507,16 @@ def settle(d, from_job=False):
             stop(d, why)
     if d["state"] == "stopped" and not d["reported"]:
         report_stop(d, jobs)
-    if d["state"] != "running":
+    if d["state"] not in ("running", "done") or d["reported"]:
         return
     merged = [i for i in d["nodes"] if i in mine and mine[i]["stage"] == "merged"]
     close_merged(d, merged)
+    if len(merged) == len(d["nodes"]):
+        if d["state"] == "running":  # before the comment and the close, so that whoever comes next only repeats those
+            d["state"] = "done"
+            save(d)
+            log("dag-done", d)
+        return report_done(d, mine)
     after = {i: n["after"] for i, n in d["nodes"].items()}
     ready = [i for i, n in d["nodes"].items() if not n["released"] and set(dagplan.upstream(after, i)) <= set(merged)]
     if not ready:
@@ -521,6 +538,37 @@ def settle(d, from_job=False):
         save(d)
         log("dag-released", d, node=i, issue=d["nodes"][i]["issue"])
         print(f"{i}: #{d['nodes'][i]['issue']} released")
+
+
+def show_status(dag_id):
+    d = find(dag_id)
+    mine, after = node_jobs(d, all_jobs()), {i: n["after"] for i, n in d["nodes"].items()}
+    spent = sum(j.get("cost_usd") or 0 for j in mine.values())
+    print(f"{dag_id}: {d['state']}" + (f" ({d['stopped']})" if d["state"] == "stopped" else "")
+          + f", issue #{d['parent']['issue']}, parent job in {read_job(dag_id)['stage']}, "
+          f"${spent:.2f} of ${d['budget_usd']:g} spent")
+    for i, n in d["nodes"].items():
+        left = [u for u in sorted(dagplan.upstream(after, i)) if u not in mine or mine[u]["stage"] != "merged"]
+        said = [f"#{n['issue']}" if n["issue"] else "no issue yet"]
+        said.append(mine[i]["stage"] if i in mine else "queued" if n["released"] else
+                    f"waiting for {', '.join(left)}" if left else "not released")
+        said += [f"PR #{mine[i]['pr']}"] if i in mine and mine[i]["pr"] else []
+        said += [f"no blocked_by link to {', '.join(n['unmirrored'])} on GitHub"] if n["unmirrored"] else []
+        print(f"  {i:<12} {'  '.join(said)}")
+
+
+def cmd_status(dag_id=None):
+    ids = [dag_id] if dag_id is not None else sorted(p.parent.name for p in DAGS.glob("*/dag.json"))
+    if not ids:
+        print("no DAGs")
+    failed = 0
+    for i in ids:
+        try:
+            show_status(i)
+        except (Refused, OSError) as e:
+            print(f"dag: {e}", file=sys.stderr)
+            failed = 1
+    return failed
 
 
 def cmd_ended(job_id):
@@ -583,6 +631,8 @@ def main(argv):
             return cmd_release(*args)
         elif cmd in {"on-merged", "on-rejected"} and len(args) == 1:
             cmd_ended(args[0])
+        elif cmd == "status" and len(args) < 2:
+            return cmd_status(*args)
         else:
             raise Refused(f"bad arguments: {' '.join(argv)}\n\n{__doc__.strip()}")
     except (Refused, OSError) as e:
