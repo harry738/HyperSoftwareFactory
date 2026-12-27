@@ -53,7 +53,8 @@ SETTINGS = {"TELEGRAM_BOT_TOKEN": r"[0-9]+:[A-Za-z0-9_-]+", "HERMES_USER_ID": r"
 POLL = 50  # seconds that Telegram holds a getUpdates while it has nothing to tell
 REPLY_POLL, REPLY_WAIT = 2, 90  # the same for so long after a command: its reply would wait behind a long poll
 MARGIN = 10  # seconds on top of that until a call is given up, however much of its answer has come in
-BATCH = 20  # updates an answer; one after a failure, as strangers can make a batch that is too much for that time
+BATCH = 20  # updates an answer; fewer after a failure, as strangers can make a batch that is too much for that time
+SMALLER = 600  # seconds until a size that failed is tried again: each such try can cost a minute without commands
 ANSWER_MAX = 16 << 20  # bytes; far above BATCH of the largest messages, or a stranger could stop the polls with them
 HOLD_MAX, RETRY_AFTER_MAX = 60, 3600  # seconds: after failures in a row, and when Telegram itself asks for a time
 REFUSED = (400, 403, 413)  # HTTP statuses that say no to this text or this chat, not to every call
@@ -458,6 +459,8 @@ class Telegram:
         # The methods that do not work now: failures in a row, and when to try again. getUpdates has yet to answer.
         self.failed = {"getUpdates": (0, -math.inf)}
         self.confirm, self.more, self.reply_until = {}, True, -math.inf
+        # What the next getUpdates asks for, the most that it may, and until when that most holds.
+        self.limit, self.most, self.most_until = BATCH, BATCH, -math.inf
 
     def held(self, method):
         """Seconds until the method may be called again."""
@@ -499,11 +502,21 @@ class Telegram:
         # without updates the next one has a random update_id, and an old offset above it would confirm it unread.
         # A call that failed uses it up too. Then the batch comes in again, and receive() knows it for a repeat.
         confirm, self.confirm = self.confirm, {}
-        got = self.call(
-            "getUpdates",
-            {"timeout": wait, "limit": 1 if self.failed.get("getUpdates", (0,))[0] else BATCH,
-             "allowed_updates": ["message", "edited_message"], **confirm}, wait,
-            lambda got: type(got) is list and all(type(u) is dict and whole(u.get("update_id")) for u in got))
+        limit = self.limit
+        try:
+            got = self.call(
+                "getUpdates",
+                {"timeout": wait, "limit": limit, "allowed_updates": ["message", "edited_message"], **confirm}, wait,
+                lambda got: type(got) is list and all(type(u) is dict and whole(u.get("update_id")) for u in got))
+        except TelegramError:
+            # Perhaps for the size of the batch. So on from one update, twice as many after each answer, but not as many
+            # as failed. When it was one already, its size is not why.
+            self.limit = 1
+            self.most, self.most_until = limit // 2 or BATCH, self.clock() + SMALLER
+            raise
+        if self.clock() >= self.most_until:
+            self.most = BATCH
+        self.limit = min(2 * limit, self.most)
         if got:
             self.confirm = {"offset": max(u["update_id"] for u in got) + 1}
         return got

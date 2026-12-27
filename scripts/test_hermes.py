@@ -5,6 +5,7 @@ Run from anywhere: python scripts/test_hermes.py
 """
 
 import contextlib
+import http.client
 import io
 import json
 import os
@@ -59,6 +60,9 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.server.slow == "body":
             slowly(self)
+        until = time.monotonic() + 5
+        while self.server.slow == "endless" and time.monotonic() < until:
+            self.wfile.write(answer * 10_000)
         self.wfile.write(answer)
 
     def do_GET(self):  # a redirect that was followed
@@ -283,21 +287,83 @@ def test_a_batch_whose_confirmation_failed_is_confirmed_later_and_comes_in_once(
     assert case.state()["dropped"] == 1
 
 
-def test_a_batch_that_fails_for_its_size_comes_in_one_by_one():
-    # Strangers can fill a batch with messages that are too much for the time a call has, and stop the commands.
-    case = Chat()
+def slow_link(case, fits):
+    """From here on an answer with more than `fits` updates does not arrive in the time that its call has."""
     answer = case.api.answer
 
     def cut_short(method, params):
         status, got, *headers = answer(method, params)
-        return (status, b'{"ok": true, "result": [') if method == "getUpdates" and len(got["result"]) > 1 else (
-            status, got, *headers)
+        if method != "getUpdates" or len(got["result"]) <= fits:
+            return status, got, *headers
+        case.now += params["timeout"] + hermes.MARGIN
+        return status, b'{"ok": true, "result": ['
 
     case.api.answer = cut_short
+
+
+def stranger(n):
+    return update(n, **{"from": {"id": USER + 1}})
+
+
+def test_a_batch_that_fails_for_its_size_comes_in_one_by_one():
+    # Strangers can fill a batch with messages that are too much for the time a call has, and stop the commands.
+    case = Chat()
+    slow_link(case, 1)
     case.arrives(*(update(n) for n in range(1, 6)))
     case.rounds(20)
     assert [json.loads(p.read_bytes())["update_id"] for p in sorted((case.remote_in / "in").iterdir())] == [
         1, 2, 3, 4, 5]
+
+
+def test_strangers_on_a_slow_link_cost_two_failed_polls_and_not_one_for_each_message():
+    # Each failed poll takes a minute, and control refuses a command that is older than confirm_minutes, 5 by default.
+    for fits in (1, 3, 7, 19):
+        case = Chat()
+        case.rounds(2)  # idle, so the polls are long
+        slow_link(case, fits)
+        case.arrives(*(stranger(n) for n in range(1, 61)), update(61, "/pause all"))
+        began = case.now
+        while case.inbox() == [] and case.now < began + 600:
+            case.rounds()
+        assert case.inbox() and case.now - began <= 2 * (hermes.POLL + hermes.MARGIN + 2), (fits, case.now - began)
+
+
+def test_a_stranger_who_goes_on_writing_does_not_keep_the_commands_out():
+    case = Chat()
+    case.rounds(2)
+    slow_link(case, 1)
+    began, sent = case.now, 0
+    while case.now < began + 4500:
+        while (date := began + 30 * sent) <= case.now:  # a message every 30 seconds, each 17th one the operator's
+            sent += 1
+            case.arrives(update(sent, "/pause all", date=date) if sent % 17 == 0 else stranger(sent))
+        case.rounds()
+        assert len(case.api.updates) <= 10, "what waits at Telegram does not grow"
+        for name in case.inbox():
+            late = case.now - hermes.when(case.envelope(int(name[:-5]))["at"])
+            assert late <= 240, late
+            (case.remote_in / "in" / name).unlink()  # as after control has read it
+    assert case.h.inbox_next >= 9, "eight commands"
+
+
+def test_a_failure_that_was_not_for_the_size_makes_the_batches_smaller_for_a_while_only():
+    # Or strangers who write fast would keep the commands out after it, on any link.
+    case = Chat()
+    case.arrives(*(stranger(n) for n in range(1, 401)))  # so many that they do not run out here
+
+    def limits(failures, rounds):
+        case.api.script["getUpdates"] = [(502, b"")] * failures
+        while case.api.script["getUpdates"]:
+            case.rounds()
+        case.api.calls.clear()
+        while len(case.api.polls()) < rounds:
+            case.rounds()
+        return [p["limit"] for p in case.api.polls()]
+
+    assert limits(5, 7) == [1, 2, 4, 8, 16, 20, 20], "an outage: one update failed too"
+    assert limits(1, 7) == [1, 2, 4, 8, 10, 10, 10], "a size that failed is not tried again soon"
+    case.now += 600
+    assert limits(0, 3) == [10, 20, 20]
 
 
 def test_a_backlog_comes_in_batches_and_nothing_is_lost():
@@ -472,6 +538,29 @@ def test_a_getupdates_that_is_held_for_long_does_not_hold_the_alerts():
     assert case.bot.held("getUpdates") > 1700
 
 
+def test_a_getupdates_that_is_held_does_not_slow_down_what_goes_out():
+    # A reply that is expected, a backlog and a send to try again are as quick as while the polls work.
+    case = Chat()
+    case.arrives(update(1))
+    case.rounds()
+    case.api.script["getUpdates"] = [(429, failed(429, retry_after=1800))]
+    case.rounds()
+    case.rounds(2)
+    assert case.slept == [hermes.REPLY_POLL] * 2, "a reply is expected"
+    case.now += hermes.REPLY_WAIT
+    for n in range(1, 2 * hermes.SEND_MAX + 2):
+        case.outbox(n, f"m{n}")
+    case.slept.clear()
+    case.rounds(3)
+    assert case.slept == [50, 0, 0] and len(case.sent) == 2 * hermes.SEND_MAX + 1, "a backlog"
+    case.api.script["sendMessage"] = [(429, failed(429, retry_after=7))]
+    case.outbox(99, "again")
+    case.slept.clear()
+    case.rounds(2)
+    assert case.slept == [50, 7] and case.sent[-1] == "again", "a send to try again"
+    assert case.bot.held("getUpdates") > 1500
+
+
 def test_a_log_that_cannot_be_written_stops_nothing():
     # A full disk, or a reader of the log that is gone. The operator's /pause matters more than the line about it.
     case = Chat()
@@ -537,9 +626,18 @@ def test_a_poll_that_telegram_holds_to_the_end_is_no_failure():
     assert real[1] >= 5
 
 
-def given_up(case):
-    """One round of a call whose answer would take half a minute. It must end in a timeout, long before that."""
-    margin, hermes.MARGIN = hermes.MARGIN, 0.3
+def test_an_answer_that_is_too_large_is_a_failure():
+    # The rest of it is not read. It would be taken otherwise, so nothing else here refuses it.
+    case = Chat()
+    case.api.script["getUpdates"] = [
+        (200, b'{"ok": true, "result": [], "x": "' + b"x" * hermes.ANSWER_MAX + b'"}')]
+    case.rounds()
+    assert "getUpdates: JSONDecodeError" in case.log.getvalue() and case.bot.held("getUpdates") == 2
+
+
+def given_up(case, limit=0.3):
+    """One round of a call whose answer would take longer than `limit`. It must end in a timeout, and not much later."""
+    margin, hermes.MARGIN = hermes.MARGIN, limit
     try:
         began = time.monotonic()
         case.rounds()
@@ -578,6 +676,29 @@ def test_an_answer_that_trickles_in_is_given_up():
     assert seen
 
 
+def test_an_answer_that_comes_in_fast_and_never_ends_is_given_up():
+    # No read ever waits for it, so no timeout of the socket ends it. The stand-in stops after 5 seconds.
+    case = Chat()
+    case.api.slow = "endless"
+    case.api.script["getUpdates"] = [(200, b"1\r\n \r\n", ("Transfer-Encoding", "chunked"))]
+    given_up(case)
+
+
+def test_the_proxys_answer_and_telegrams_have_one_time_limit_together():
+    answers = b"HTTP/1.1 200 OK\r\n\r\n", b'HTTP/1.1 200\r\n\r\n{"ok":true,"result":[]}'
+    secure = http.client.HTTPSConnection.connect
+    http.client.HTTPSConnection.connect = http.client.HTTPConnection.connect  # no TLS inside the tunnel: no certificate
+    try:
+        case = Chat()
+        with proxied(case, *answers) as seen:
+            case.rounds()
+        assert case.bot.failed == {} and any(line.startswith(b"POST /bot") for line in seen), case.log.getvalue()
+        with proxied(case, *answers, slow=True):
+            given_up(case, 2.5)  # the first takes 1 second and the second 2
+    finally:
+        http.client.HTTPSConnection.connect = secure
+
+
 # --- the token ---
 
 def test_the_token_goes_to_telegram_only():
@@ -595,17 +716,23 @@ def test_the_token_goes_to_telegram_only():
 
 
 @contextlib.contextmanager
-def proxy(answer, slow=False):
-    """A proxy that gives `answer` to every CONNECT: its address, and the lines it has seen."""
+def proxy(*answers, slow=False):
+    """A proxy that gives these answers to the requests of a connection, the first one to the CONNECT: its address, and
+    the lines it has seen."""
     seen = []
 
     class Proxy(socketserver.StreamRequestHandler):
         def handle(self):
-            while (line := self.rfile.readline()) not in (b"\r\n", b""):
-                seen.append(line)
             if slow:
                 slowly(self)
-            self.wfile.write(answer)
+            for answer in answers:
+                body = 0
+                while (line := self.rfile.readline()) not in (b"\r\n", b""):
+                    seen.append(line)
+                    if line.lower().startswith(b"content-length:"):
+                        body = int(line.split(b":")[1])
+                self.rfile.read(body)
+                self.wfile.write(answer)
 
     with Server(("127.0.0.1", 0), Proxy) as server:
         threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
@@ -616,9 +743,9 @@ def proxy(answer, slow=False):
 
 
 @contextlib.contextmanager
-def proxied(case, answer, slow=False):
+def proxied(case, *answers, slow=False):
     """The case's Hermes behind such a proxy: what the proxy has seen."""
-    with proxy(answer, slow) as (url, seen):
+    with proxy(*answers, slow=slow) as (url, seen):
         os.environ["HTTPS_PROXY"] = url
         try:
             hermes.API = "https://telegram.invalid"  # no such host: a call that misses the proxy reaches no one
