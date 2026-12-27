@@ -7,6 +7,7 @@ Run from anywhere: python factory/test_kill_tree_lint.py
 """
 
 import ast
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -35,8 +36,8 @@ def calls(nodes, attrs):
                for body in nodes for n in ast.walk(body))
 
 
-def bare_kills(path):
-    rel = path.relative_to(ROOT).as_posix()
+def bare_kills(path, root=ROOT):
+    rel = path.relative_to(root).as_posix()
     tree = ast.parse(path.read_text(encoding="utf-8"), rel)
     owner = {}  # each try's innermost function: inner functions are walked after the ones holding them
     for fn in [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]:
@@ -63,13 +64,12 @@ def test_no_bare_kill_after_a_timeout():
 
 
 def test_the_lint_sees_a_bare_kill():
-    sample = ROOT / "factory" / "bin" / "_lint_sample.py"
-    sample.write_text("import subprocess\ndef f(p):\n    try:\n        p.communicate(timeout=1)\n"
-                      "    except subprocess.TimeoutExpired:\n        p.kill()\n")
-    try:
-        assert bare_kills(sample) == ["factory/bin/_lint_sample.py:5 in f"], bare_kills(sample)
-    finally:
-        sample.unlink()
+    with tempfile.TemporaryDirectory() as tmp:  # never in factory/bin: other tests read that folder at the same time
+        sample = Path(tmp) / "sample.py"
+        sample.write_text("import subprocess\ndef f(p):\n    try:\n        p.communicate(timeout=1)\n"
+                          "    except subprocess.TimeoutExpired:\n        p.kill()\n")
+        found = bare_kills(sample, Path(tmp))
+        assert found == ["sample.py:5 in f"], found
 
 
 if __name__ == "__main__":
