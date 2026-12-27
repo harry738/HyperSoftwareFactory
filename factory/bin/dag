@@ -23,7 +23,9 @@ Usage:
 The DAG's id is its parent job's id. This script is the only writer of <work>/<project>/dags/<id>/dag.json, which it
 changes only while it holds dag.lock beside it. An approval is the hash of all that was shown, so it approves nothing
 else. A node has merged when its job.json says so; what GitHub shows of its issue decides nothing.
-Nothing can be approved until the central config.json sets dag_enabled to true.
+Nothing can be approved until the central config.json sets dag_enabled to true. Keep it off for now: `run`, `job`, `gate`
+and `frontier` do not know a DAG yet, so nothing checks that a node changes only the files it owns, or holds a DAG to
+its budget.
 
 The plan's rules are in factory/bin/dagplan.py; reference/design/rm092-dag.md has the design.
 """
@@ -358,18 +360,25 @@ def begin(job_id, given):
         return d, found
 
 
+@functools.lru_cache(None)
+def operator():
+    login = gh("api", "user", "--jq", ".login").strip()
+    require(login, "gh does not say whose account it uses")
+    return login
+
+
 def marked_issues(d):
     """{node: the open issues marked as its}. Only what the operator's own account wrote counts, by the marker in the
     body: anyone can write one. Listed, not searched: search does not show a new issue at once."""
-    operator = gh("api", "user", "--jq", ".login").strip()
-    require(operator, "gh does not say whose account it uses")
     found = {}
     for line in gh("api", "--paginate",
-                   f"repos/{{owner}}/{{repo}}/issues?state=open&creator={quote(operator)}&per_page=100", "--jq",
-                   '.[] | {number, title, body, user: .user.login, pull: has("pull_request")} | tojson').splitlines():
+                   f"repos/{{owner}}/{{repo}}/issues?state=open&creator={quote(operator())}&per_page=100", "--jq",
+                   '.[] | {number, title, body, user: .user.login, pull: has("pull_request")} | tojson').split("\n"):
+        if not line:  # not splitlines(): a body may hold a U+2028, which jq does not escape
+            continue
         r = json.loads(line)
         dag_id, node = dagplan.marked(r["body"]) or (None, None)
-        if r["user"] == operator and not r["pull"] and dag_id == d["dag"]:
+        if r["user"] == operator() and not r["pull"] and dag_id == d["dag"]:
             found.setdefault(node, []).append(r)
     return found
 
@@ -555,12 +564,12 @@ def settle(d, from_job=False):
             stop(d, why)
     if d["state"] == "stopped" and not d["reported"]:
         report_stop(d, jobs)
-    if d["state"] == "abandoned" and not d["reported"]:
-        report_abandoned(d, mine)
-    if d["state"] not in ("running", "done") or d["reported"]:
+    if d["state"] not in ("running", "done", "abandoned") or d["reported"]:
         return
     merged = [i for i in d["nodes"] if i in mine and mine[i]["stage"] == "merged"]
     close_merged(d, merged)
+    if d["state"] == "abandoned":
+        return report_abandoned(d, mine)
     if len(merged) == len(d["nodes"]):
         if d["state"] == "running":  # before the comment and the close, so that whoever comes next only repeats those
             d["state"] = "done"
@@ -615,7 +624,7 @@ def cmd_status(dag_id=None):
     for i in ids:
         try:
             show_status(i)
-        except (Refused, OSError) as e:
+        except (Refused, OSError, ValueError) as e:
             print(f"dag: {e}", file=sys.stderr)
             failed = 1
     return failed
@@ -687,7 +696,7 @@ def cmd_release(dag_id=None):
     for i in [dag_id] if dag_id is not None else sorted(p.parent.name for p in DAGS.glob("*/dag.json")):
         try:
             bring(i)
-        except (Refused, OSError) as e:  # one DAG that cannot be read must not hold up the others
+        except (Refused, OSError, ValueError) as e:  # one DAG that cannot be read must not hold up the others
             print(f"dag: {e}", file=sys.stderr)
             failed = 1
     return failed
@@ -741,7 +750,7 @@ def main(argv):
             cmd_abandon(*args)
         else:
             raise Refused(f"bad arguments: {' '.join(argv)}\n\n{__doc__.strip()}")
-    except (Refused, OSError) as e:
+    except (Refused, OSError, ValueError) as e:  # ValueError: an answer from gh that is not the JSON it should be
         print(f"dag: {e}", file=sys.stderr)
         return 1
     return 0

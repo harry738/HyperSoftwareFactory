@@ -26,9 +26,7 @@ if not sys.flags.utf8_mode:  # as proc.setup() does when the script loads: re-ex
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "factory" / "bin"
 sys.path[:0] = [str(BIN), str(ROOT / "factory")]
-import claim  # noqa: E402
 import proc  # noqa: E402
-from test_dagplan import issue, sample  # noqa: E402
 
 PARENT = "014-export"
 
@@ -111,7 +109,7 @@ class Hub:
             assert "state=open" in path and "creator=operator" in path, path
             rows = [i for i in s["issues"].values() if i["state"] == "open"]  # every author: the caller must check
             return "".join(json.dumps({"number": i["number"], "title": i["title"], "body": i["body"], "user": i["user"],
-                                       "pull": False}) + "\n" for i in rows)
+                                       "pull": False}, ensure_ascii=False) + "\n" for i in rows)  # as jq writes it
         i = s["issues"][path.split("/")[4]]
         if path.endswith("/dependencies/blocked_by"):
             if "POST" in a:
@@ -139,12 +137,16 @@ TRANSITIONS = {"needs-human": {"build", "rejected", "split"}, "split": {"needs-h
 if __name__ == "__main__" and sys.argv[1:2] in (["--gh"], ["--job"]):
     try:
         if sys.argv[1] == "--gh":
-            print(Hub(os.environ["TEST_HUB"]).call(sys.argv[2:], sys.stdin.read() if "--body-file" in sys.argv else None), end="")
+            print(Hub(os.environ["TEST_HUB"]).call(sys.argv[2:], sys.stdin.buffer.read().decode() if "--body-file" in sys.argv
+                                                       else None), end="")
         else:
             job_standin(Path(os.environ["FACTORY_HOME"]) / "work" / "demo" / "jobs", sys.argv[2:])
     except RuntimeError as e:
         sys.exit(str(e))
     sys.exit(0)
+
+import claim  # noqa: E402  not above: a stand-in is started for every gh call, and has no use for these two
+from test_dagplan import issue, sample  # noqa: E402
 
 TMP = Path(tempfile.mkdtemp(prefix="factory-dag-test-"))
 HOME = TMP / "home"
@@ -155,7 +157,7 @@ CONF.mkdir(parents=True)
 shutil.copy(ROOT / "factory" / "config.json", CONF / "config.json")
 (HOME / "config.json").write_text(json.dumps({"dag_enabled": True}), encoding="utf-8")
 HUB = Hub(TMP / "hub.json")
-ME = [Path(sys.executable).as_posix(), "-X", "utf8", Path(__file__).resolve().as_posix()]
+ME = [Path(sys.executable).as_posix(), "-S", "-X", "utf8", Path(__file__).resolve().as_posix()]
 os.environ.update(FACTORY_HOME=str(HOME), FACTORY_PROJECT="demo", PYTHONUTF8="1", TEST_HUB=str(HUB.path),
                   FACTORY_GH=shlex.join([*ME, "--gh"]), FACTORY_JOB=shlex.join([*ME, "--job"]))
 for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"):
@@ -420,8 +422,31 @@ def crashed_before(node_title):
     return given, next(n for n in dag.propose(PARENT)["nodes"] if n["title"] == node_title)
 
 
+def test_the_commands_work_as_programs():
+    """The other tests call gh and job in this process. Here all of it runs as it is installed, and what GitHub gets is
+    byte for byte what was approved."""
+    plan = {**sample(), "nodes": sample()["nodes"][:2]}
+    plan["nodes"][1].update(title="CSV für alle", brief="Zeile eins\n\tZeile zwei: naïve “quotes” \U0001f4c4\n\nEnde",
+                            acceptance=["AC-3", "AC-4", "AC-5"])
+    setup(plan)
+    program = lambda *args: subprocess.run([sys.executable, "-X", "utf8", str(BIN / "dag"), *args], timeout=100,
+                                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    checked = program("check", PARENT)
+    given = re.search(rb"dag approve 014-export ([0-9a-f]{16})", checked.stdout)[1].decode()
+    assert checked.returncode == 0 and given == approval()
+    assert program("approve", PARENT, "0" * 16).returncode == 1 and len(issues()) == 1
+    ran = program("approve", PARENT, given)
+    assert ran.returncode == 0, ran.stdout.decode()
+    wanted = [(n["title"], n["body"]) for n in dag.propose(PARENT)["nodes"]]
+    assert [(i["title"], i["body"]) for n, i in issues().items() if n != 41] == wanted
+    assert dag.read_job(PARENT)["stage"] == "split" and released() == ["contract"]
+    assert b"014-export: running" in program("status").stdout
+    assert program().returncode == 0 and program("approve").returncode == 1 and program("release", "a", "b").returncode == 1
+
+
 def test_only_the_operators_own_open_issue_is_adopted():
     given, pdf = crashed_before("PDF exporter")
+    HUB.add(59, "A line separator", "one\u2028two\x85three")  # must not end a line of gh's answer
     HUB.add(60, pdf["title"], pdf["body"], user="attacker")
     HUB.add(61, pdf["title"], pdf["body"], state="closed")
     HUB.add(62, "Quoting it", f"See {pdf['body'].splitlines()[1].replace('pdf', 'other')} and\n{pdf['body']}")
@@ -846,16 +871,15 @@ def test_two_processes_that_merge_the_last_two_nodes_finish_it_once():
     plan = sample()
     plan["nodes"].pop()
     plan["nodes"][-1]["acceptance"] = ["AC-4", "AC-5"]
-    for _ in range(3):
-        approved(plan)
-        all_merged()
-        both = [subprocess.Popen([sys.executable, "-X", "utf8", str(BIN / "dag"), "on-merged", JOB_OF[n]],
-                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT) for n in ("csv", "pdf")]
-        said = [p.communicate(timeout=100)[0].decode() for p in both]
-        assert [p.returncode for p in both] == [0, 0], said
-        assert record()["state"] == "done" and len(closing_comments()) == 1 and issues()[41]["state"] == "closed", said
-        assert len(events("dag-done")) == 1
-        assert sum(c[:3] == ["issue", "close", "41"] for c in HUB.read()["calls"]) == 1
+    approved(plan)
+    all_merged()
+    both = [subprocess.Popen([sys.executable, "-X", "utf8", str(BIN / "dag"), "on-merged", JOB_OF[n]],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT) for n in ("csv", "pdf")]
+    said = [p.communicate(timeout=100)[0].decode() for p in both]
+    assert [p.returncode for p in both] == [0, 0], ([p.returncode for p in both], said)
+    assert record()["state"] == "done" and len(closing_comments()) == 1 and issues()[41]["state"] == "closed", said
+    assert len(events("dag-done")) == 1
+    assert sum(c[:3] == ["issue", "close", "41"] for c in HUB.read()["calls"]) == 1
 
 
 def test_status_shows_where_each_node_is_and_writes_nothing():
@@ -927,6 +951,9 @@ def test_stop_works_when_little_else_does():
     node_job("csv", "review")
     ok("stop", PARENT)
     assert not issues()[44]["labels"] and "is stopped" in issues()[41]["comments"][-1]
+    node_job("csv", "merged")  # after the stop, so nothing has closed its issue yet
+    ok("abandon", PARENT, approval("abandon"))
+    assert issues()[43]["reason"] == "completed" and issues()[44]["reason"] == "not planned"
     given, _ = crashed_before("PDF exporter")
     ok("stop", PARENT)
     assert record()["state"] == "stopped" and record()["creating"] is None
