@@ -417,6 +417,19 @@ def _moves(w):
         raise Refused("scan", f"events.jsonl has {bad}")
 
 
+def _about(stage, job):
+    """A job in a few words, from its job.json or a row of events.jsonl."""
+    said = [clean(stage, 40)]
+    if job.get("stopped_in"):
+        said.append(f"stopped in {clean(job['stopped_in'], 40)}")
+    said.append(f"round {clean(job.get('round'), 10)}")
+    if job.get("pr"):
+        said.append(f"PR #{clean(job['pr'], 20)}")
+    if _number(job.get("cost_usd")):
+        said.append(f"${job['cost_usd']:.2f}")
+    return ", ".join(said)
+
+
 def _move(w, row):
     old, new, job = str(row.get("from")), str(row.get("to")), _part(row["job"], JOB_LIMIT)
     if old in MOVES and old != new:  # it left: the next time it comes back is news again, even in the same round
@@ -425,17 +438,9 @@ def _move(w, row):
     if new not in MOVES:
         return
     part, severity, by_round = MOVES[new]
-    said = [new]
-    if row.get("stopped_in"):
-        said.append(f"stopped in {clean(row['stopped_in'], 40)}")
-    said.append(f"round {clean(row.get('round'), 10)}")
-    if row.get("pr"):
-        said.append(f"PR #{clean(row['pr'], 20)}")
-    if _number(row.get("cost_usd")):
-        said.append(f"${row['cost_usd']:.2f}")
     why = clean(row.get("why") or "")
     yield _alert(severity, f"{part}:{w.project}:{job}" + (f":{_part(row.get('round'), 10)}" if by_round else ""),
-                 f"{w.project} {job}: {', '.join(said)}" + (f". {why}" if why else ""))
+                 f"{w.project} {job}: {_about(new, row)}" + (f". {why}" if why else ""))
 
 
 def _line(w):
@@ -490,14 +495,10 @@ def _quota(w):
     w.entry["quota_alerted"] = sorted(due)
 
 
-def _budget(w):
-    """usage.jsonl of every job: today's spend (UTC) against the project's daily_budget_usd, as run counts it."""
-    budget, today, spent = _project_config(w).get("daily_budget_usd"), w.at[:10], 0.0
-    if budget is None:
-        return
-    if not _number(budget):
-        raise Refused("scan", "config.json: daily_budget_usd is not a number")
-    for path in w.jobs.glob("*/usage.jsonl"):  # ponytail: every job's rows on each scan, as the dashboard reads them
+def _spent(jobs, today):
+    """What a project's jobs cost on the day `today` (UTC), in dollars, as run counts it: usage.jsonl of every job."""
+    spent = 0.0
+    for path in jobs.glob("*/usage.jsonl"):  # ponytail: every job's rows on each scan, as the dashboard reads them
         try:
             lines = path.read_bytes().split(b"\n")
         except FileNotFoundError:  # archived since the glob
@@ -509,7 +510,18 @@ def _budget(w):
                 continue  # a row half-written by a running stage
             if isinstance(row, dict) and row.get("day") == today and _number(row.get("cost_usd")):
                 spent += row["cost_usd"]
-    if round(spent, 2) >= budget and w.entry["budget_alerted_day"] != today:
+    return round(spent, 2)
+
+
+def _budget(w):
+    """Today's spend against the project's daily_budget_usd."""
+    budget, today = _project_config(w).get("daily_budget_usd"), w.at[:10]
+    if budget is None:
+        return
+    if not _number(budget):
+        raise Refused("scan", "config.json: daily_budget_usd is not a number")
+    spent = _spent(w.jobs, today)
+    if spent >= budget and w.entry["budget_alerted_day"] != today:
         yield _alert("warning", f"budget:{w.project}:{today}", f"{w.project}: daily budget reached, ${spent:.2f} spent today (UTC)")
         w.entry["budget_alerted_day"] = today
 
@@ -893,6 +905,7 @@ def _delete(path):
 STATE = {"v": int, "inbox_through": int, "outbox_next": int, "outbox_dropped": int, "totp_last_step": int,
          "totp_failures": list, "locked": bool, "flooded": bool, "audit_head": (dict, type(None)),
          "hermes_seen": (dict, type(None)), "pending": dict, "watch": dict, "alerted": dict, "refusals": (dict, type(None))}
+PENDING = {"command", "project", "job", "shown", "class", "expires", "inbox_seq"}  # a request that waits for its /ok
 
 
 def fresh_state(inbox_through=0, outbox_next=1):
@@ -914,6 +927,10 @@ def load_state(folder):
         value = state.get(key, ...)
         if not isinstance(value, kind) or kind is int and (type(value) is bool or value < 0):
             raise Refused("bad state", f"remote/state.json: {key} is missing or not as it was written")
+    for entry in state["pending"].values():
+        if not (isinstance(entry, dict) and set(entry) == PENDING and isinstance(entry["expires"], str)
+                and _is_time(entry["expires"])):
+            raise Refused("bad state", "remote/state.json: a request in pending is not as it was written")
     if state["v"] != 1 or set(state) != set(STATE):
         raise Refused("bad state", "remote/state.json is not of version 1, or has a field this engine does not know")
     return state
@@ -1157,6 +1174,111 @@ def main(argv, home, remote_in=REMOTE_IN, remote_out=REMOTE_OUT, clock=_utc, act
         return 1
 
 
+# ---- Read commands ---------------------------------------------------------
+
+ENDED = ("merged", "rejected")
+MOVES_SHOWN = 3  # of a job's stage changes, the last ones, in /job
+
+
+def _why(e):
+    """What went wrong, without a path or a line of a file."""
+    return e.detail if isinstance(e, Refused) else type(e).__name__
+
+
+def _jobs(jobs):
+    """{a job's id: its job.json, or None when that cannot be read}, in order, from a project's jobs folder."""
+    found = {}
+    for path in sorted(jobs.glob("*/job.json")):
+        try:
+            job = _read(path, dict)[0]
+        except (OSError, Refused):
+            found[path.parent.name] = None
+            continue
+        if job is not None:  # archived since the glob
+            found[path.parent.name] = job
+    return found
+
+
+def find_job(jobs, given):
+    """(the id, job.json) of the job that `given` names: an id, or an issue's number when only one job is of it."""
+    if not given.isdigit():
+        job = _read(jobs / given / "job.json", dict)[0]
+        if job is None:
+            raise Refused("no such job", "this project has no job with that id")
+        return given, job
+    found = [(name, job) for name, job in _jobs(jobs).items() if job and job.get("issue") == int(given)]
+    if not found:
+        raise Refused("no such job", "this project has no job of that issue")
+    if len(found) > 1:  # `job` itself takes the first one
+        raise Refused("which job", "there are several jobs of that issue, so give the id: "
+                      + ", ".join(clean(name, 40) for name, _ in found))
+    return found[0]
+
+
+def _reading(work, at):
+    """The last quota reading of a project, in words, at the time `at`."""
+    try:
+        status = _read(work / "quota-status.json", dict)[0]
+    except (OSError, Refused) as e:
+        return _why(e)
+    said = ["the quota gate is blind"] if status and status.get("blind") else []
+    for window in ("5h", "7d"):
+        reading = (status or {}).get(window)
+        if isinstance(reading, dict) and _number(reading.get("utilization")):
+            reset = clean(reading.get("reset_at"), 40)
+            said.append(f"{window} {reading['utilization']:.0%} used, {'resets' if reset > at else 'was reset'} at {reset}")
+    return "; ".join(said) or "no reading"
+
+
+def status_text(home, project, now):
+    """/status of one project: whether it is paused, its jobs by stage, today's spend and the quota reading."""
+    work, at, stages = home / "work" / project, now.strftime(TIME), {}
+    jobs = _jobs(work / "jobs")
+    for job in jobs.values():
+        stage = clean(job.get("stage"), 40) if job else ""
+        stages[stage] = stages.get(stage, 0) + 1
+    unread = stages.pop("", 0)
+    said = [f"{stage} {n}" for stage, n in sorted(stages.items())] + ([f"{unread} that cannot be read"] if unread else [])
+    budget = (_read(home / "projects" / project / "config.json", dict)[0] or {}).get("daily_budget_usd")
+    return "\n".join((f"{project}: {'paused' if (work / 'stop').exists() else 'not paused'}",
+                      f"jobs: {', '.join(said) or 'no jobs'}",
+                      f"spent today (UTC): ${_spent(work / 'jobs', at[:10]):.2f}"
+                      + (f" of ${budget:.2f}" if _number(budget) else ""),
+                      f"quota: {_reading(work, at)}"))
+
+
+def jobs_text(home, project):
+    """/jobs: the jobs that have not ended, one a line."""
+    jobs = _jobs(home / "work" / project / "jobs")
+    lines = [f"{clean(name, JOB_LIMIT)}: {_about(job.get('stage'), job) if job else 'job.json cannot be read'}"
+             for name, job in jobs.items() if not job or job.get("stage") not in ENDED]
+    ended = f"{len(jobs) - len(lines)} ended"
+    shown = lines[:]
+    while sum(len(line) + 1 for line in shown) > OUT_TEXT - 200:  # room for the first line and the last
+        shown.pop()
+    more = [f"and {len(lines) - len(shown)} more"] if len(shown) < len(lines) else []
+    return "\n".join([f"{project}: {len(lines) or 'no'} open jobs, {ended}", *shown, *more])
+
+
+def job_text(home, project, name, job):
+    """/job: the job, and its last stage changes from events.jsonl."""
+    jobs, moves = home / "work" / project / "jobs", []
+    try:
+        # ponytail: the whole file for each /job. Read it from the end if it grows past some megabytes.
+        lines = (jobs / "events.jsonl").read_bytes().split(b"\n")
+    except FileNotFoundError:
+        lines = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(row, dict) and "type" not in row and row.get("job") == name:
+            moves.append(f"{clean(row.get('at'), 40)} {clean(row.get('from'), 40)} to {clean(row.get('to'), 40)}")
+    return "\n".join([f"{project} {clean(name, JOB_LIMIT)}: {_about(job.get('stage'), job)}",
+                      f"issue #{clean(job.get('issue'), 20)}", *moves[-MOVES_SHOWN:]])
+
+
 # ---- The service -----------------------------------------------------------
 
 TICK, SCAN_EVERY = 2, 30  # seconds
@@ -1164,6 +1286,11 @@ AHEAD = timedelta(minutes=1)  # how far ahead of this clock Hermes's may be
 INBOX_PER_TICK, INBOX_FULL = 20, 500  # envelopes a tick, and files in the inbox that are too many
 GAP_WAIT = 60  # seconds a missing envelope is waited for
 SILENT = ("malformed", "identity")  # refusals without a reply, so whoever tries learns nothing
+
+
+def _asked(entry):
+    """A pending request as the operator typed it."""
+    return " ".join(filter(None, (f"/{entry['command']}", entry["project"], entry["job"])))
 
 
 class Actions(NamedTuple):
@@ -1216,6 +1343,7 @@ class Service:
         mode = self.configure()
         self.tidy()
         if mode == "ok":
+            self.expire()
             if not self.state["flooded"]:
                 self.inbox()
             self.watch()
@@ -1251,7 +1379,7 @@ class Service:
                     self.opted.add(project)
             except (OSError, Refused) as e:  # it may have opted out, so it takes no command
                 self.opted.add(project)
-                self.tell(f"{project} takes no commands: {e.detail if isinstance(e, Refused) else type(e).__name__}")
+                self.tell(f"{project} takes no commands: {_why(e)}")
         return "ok"
 
     def tell(self, problem):
@@ -1360,8 +1488,46 @@ class Service:
             self.save()
 
     def run(self, command, row):
-        """Do what a command says: (the fields its audit row gets beside `row`, the reply)."""
+        """Do what a command says: (the fields its audit row gets beside `row`, the reply). What it puts in `row` is
+        there in a refusal's row too."""
+        if command.cls == "read":
+            row["step"] = "read"
+            return {"decision": "ran"}, self.read(command, row)
+        if command.name == "cancel":
+            row["step"] = "cancel"
+            entry = self.waiting_for(command.approval, row)
+            del self.state["pending"][command.approval]
+            return {"decision": "ran"}, f"cancelled: {_asked(entry)}"
         raise Refused("not built", f"/{command.name} does nothing yet")
+
+    def read(self, command, row):
+        if command.name == "jobs":
+            return jobs_text(self.home, command.project)
+        if command.name == "job":
+            row["job"], job = find_job(self.jobs(command.project), command.job)
+            return job_text(self.home, command.project, row["job"], job)
+        return "\n\n".join(f"{project}: takes no commands, by its own config.json" if project in self.opted
+                           else status_text(self.home, project, self.clock())
+                           for project in ([command.project] if command.project else self.config["projects"]))
+
+    def jobs(self, project):
+        return self.home / "work" / project / "jobs"
+
+    def expire(self):
+        """Drop the requests that were not confirmed in time, so that an old one does not hold a place. One whose end is
+        further away than confirm_minutes is from before the clock was set back, or that setting lowered: it ends too."""
+        most, now = timedelta(minutes=self.config["confirm_minutes"]), self.clock().replace(tzinfo=None)
+        self.state["pending"] = {
+            approval: entry for approval, entry in self.state["pending"].items()
+            if timedelta(0) <= datetime.strptime(entry["expires"], TIME) - now <= most}
+
+    def waiting_for(self, approval, row):
+        """The request that `approval` is of, which `row` then names."""
+        entry = self.state["pending"].get(approval)
+        if entry is None:
+            raise Refused("expired", "nothing waits for this approval. If it is an old one, send the command again")
+        row.update(project=entry["project"], job=entry["job"])
+        return entry
 
     def cap(self):
         for seq in outbox_seqs(self.outbox)[:-OUTBOX_KEEP]:

@@ -206,7 +206,7 @@ def test_reset_state_starts_at_the_present_and_keeps_the_second_factor():
     d.ok("init")
     failures = [{"at": d.at()}]
     d.change(inbox_through=3, flooded=True, locked=True, totp_last_step=77, totp_failures=failures,
-             pending={"0" * 16: {"command": "retry"}}, watch={"alpha": {"events_offset": 1}})
+             pending={"0" * 16: dict.fromkeys(remote.PENDING, d.at())}, watch={"alpha": {"events_offset": 1}})
     d.event()
     for seq in (4, 5, 60):
         d.envelope(seq)

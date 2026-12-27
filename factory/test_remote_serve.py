@@ -98,6 +98,7 @@ def test_it_does_not_start_on_what_it_cannot_trust():
                         (lambda d: (d.remote / state).write_text("{"), state),
                         (lambda d: (d.remote / state).write_text(json.dumps({**d.state, "locked": None})), "locked"),
                         (lambda d: (d.remote / state).write_text(json.dumps({**d.state, "audit_head": None})), "audit_head"),
+                        (lambda d: (d.remote / state).write_text(json.dumps({**d.state, "pending": {"a" * 16: {}}})), "pending"),
                         (lambda d: (d.remote / key).unlink(), key),
                         (lambda d: (d.remote / key).write_bytes(b"short"), key),
                         (lambda d: (d.remote / log).unlink(), log),
