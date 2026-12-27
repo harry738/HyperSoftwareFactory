@@ -14,9 +14,11 @@ mutate only those lines. The rest is for the engine's own mutation step (mutatio
 An operator is a swap of text, not of syntax. Comments and Python docstrings are blanked out first; other strings are
 mutated like code, since a query or a command in one is behaviour too.
 # ponytail: a swap can hit text that is not an operator (`a > b` in a message, a multi-line generic). It gives a
-# mutant that survives or does not build; the project's `exclude` and `min_score` are the way out, not a parser.
+# mutant that survives or does not build; the project's `exclude` and `min_score` are the way out, not a parser. What
+# looks like a comment, a tag or a type is told from code by the marks around it, and the doubt goes to code.
 """
 
+import functools
 import hashlib
 import re
 from collections import namedtuple
@@ -71,7 +73,8 @@ def _excluded(parts, pattern):
     """`vendor/` or `src/gen/` matches those whole folders at any depth; `*_pb2.py` or `api/gen.py` the end of the
     path. fnmatch in each segment, so nothing matches part of a name by accident."""
     want = pattern.removesuffix("/").split("/")
-    if {"", ".", ".."} & set(want):  # "/" would match every file, and switch the check off
+    # "/" or "*" would match every file, and switch the check off
+    if {"", ".", ".."} & set(want) or not pattern.strip("*?/"):
         raise ValueError(f"exclude: {pattern!r} is not a folder/ or a file name")
     same = lambda have: len(have) == len(want) and all(map(fnmatchcase, have, want))
     if pattern.endswith("/"):
@@ -86,30 +89,63 @@ def eligible(path, extensions, exclude=(), default_excludes=True):
     return path.lower().endswith(tuple(e.lower() for e in extensions)) and not any(hits)
 
 
-HASH = {".py", ".pyi", ".sh", ".bash", ".rb", ".pl", ".r", ".jl", ".ex", ".exs", ".ps1", ".yml", ".yaml", ".toml", ".tf"}
-PYTHON = {".py", ".pyi"}
+PYTHON = {".py", ".pyi", ".pyw", ".pyx", ".bzl", ".bazel", ".star"}
+SHELL = {".sh", ".bash", ".zsh", ".ksh", ".fish", ".ps1", ".psm1"}
 QUOTED = r"\\.|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'"  # an escape on its own keeps the scan linear
-# an unclosed block runs to the end of the text, so it is read once and not again from each opener
-HASH_TOKENS = re.compile(r"(?P<doc>(?<!\w)[rRuUbBfF]{0,2}(?:\"\"\"(?:\\.|[^\\])*?(?:\"\"\"|\Z)|'''(?:\\.|[^\\])*?(?:'''|\Z)))"
-                         rf"|{QUOTED}|(?<![\w${{])#[^\n]*", re.S)
-SLASH_TOKENS = re.compile(rf"{QUOTED}|`(?:\\.|[^`\\])*(?:`|\Z)|//[^\n]*|/\*.*?(?:\*/|\Z)", re.S)
+# here and below, what is not closed runs to the end of the text or line, so it is read once and not from each opener
+TRIPLE = (r"(?P<doc>(?<!\w)[rRuUbBfF]{0,2}(?:\"\"\"(?:\\.|[^\\])*?(?:\"\"\"|\Z)|'''(?:\\.|[^\\])*?(?:'''|\Z)))")
+TICKS = r"`(?:\\.|[^`\\])*(?:`|\Z)"
+# A `/` where a value must start opens a regular expression, and a `//`, `/*` or ` #` in one is not a comment.
+REGEX = (r"(?:=>?|[(,:\[!&|?{;]|(?<![\w$.])(?:return|typeof|case|yield|await|else|do|in|void)\b)\s*/(?![*/])"
+         r"(?:\\(?:.|\Z)|\[(?:\\(?:.|\Z)|[^\]\\\n])*(?:\]|(?=\n)|\Z)|[^/\\\[\n])*(?:/|(?=\n)|\Z)")
+PERL_REGEX = (r"(?<![\w$@%&.])(?:s|tr|y)/(?:\\.|[^/\\\n])*/(?:\\.|[^/\\\n])*/|(?:[~(,=!&|?{;]|(?<![\w$@%&.])"
+              r"(?:if|unless|and|or|not|split|grep|when|return)\b)\s*(?:m|qr)?/(?:\\.|[^/\\\n])*/")
+BLOCKS = {"/*": "*/", "<!--": "-->", "--[[": "]]", "{-": "-}", "<#": "#>"}
 
 
+def _scan(line, blocks=(), code=(), before=""):
+    """The pattern that splits a language's text: strings, and other `code` that may hold a comment mark, then its
+    block and line comments. `before` is a look-behind that a block comment needs."""
+    ends = [rf"{before}{re.escape(b)}.*?(?:{re.escape(BLOCKS[b])}|\Z)" for b in blocks] or ["(?!)"]
+    return re.compile("|".join([TRIPLE, QUOTED, *code, f"(?P<block>{'|'.join(ends)})", f"(?P<line>{line})"]), re.S)
+
+
+# A mark is a comment only where the language is sure to read it as one. When in doubt it is code: a comment that is
+# mutated lowers the score, and code taken for a comment is not checked at all.
+HASH = r"(?<![^\s;])#[^\n]*"  # not `^#`, `$#`, `${#a}` or `s/#//`
+SLASHES, WORD = r"(?<![:\[])//[^\n]*", r"(?<![^\s;,(){}])"  # not `http://`; in markup not `src=//host` either
+ANY = _scan(SLASHES, ["/*"], [TICKS, REGEX])  # C, Java, Go, Rust, JavaScript and every ending not listed here
+SCANS = {ending: scan for endings, scan in (
+    (PYTHON, _scan(r"#[^\n]*")),
+    (SHELL | {".yml", ".yaml", ".toml", ".r", ".jl", ".ex", ".exs", ".mk", ".cmake"}, _scan(HASH, ["<#"])),
+    ({".rb", ".pl", ".pm", ".cr", ".coffee"}, _scan(HASH, code=[PERL_REGEX])),
+    ({".tf", ".tfvars", ".hcl"}, _scan(f"{HASH}|{SLASHES}", ["/*"])),
+    ({".nix"}, _scan(HASH, ["/*"])),
+    ({".php"}, _scan(rf"(?<![^\s;])#(?!\[)[^\n]*|{WORD}//[^\n]*", ["/*", "<!--"], before=WORD)),
+    ({".sql"}, _scan(r"--[^\n]*", ["/*"])),
+    ({".lua"}, _scan(r"--[^\n]*", ["--[["])),
+    ({".hs", ".elm"}, _scan(r"--[^\n]*", ["{-"])),
+    ({".xml", ".svg", ".md"}, _scan("(?!)", ["<!--"])),
+    ({".html", ".htm", ".vue", ".svelte", ".astro"}, _scan(f"{WORD}//[^\\n]*", ["<!--", "/*"], [TICKS, REGEX], WORD)),
+) for ending in endings}
+
+
+@functools.lru_cache(16)  # asked for on every line
 def _suffix(path):
     return PurePosixPath(path).suffix.lower()
 
 
 def _code(path, text):
     """The text with comments and docstrings blanked out, every other character at its own place. A docstring is a
-    triple-quoted string that starts its line, at the start of the file or after a `:`. An unclosed `/*` is not a
-    comment, so it hides nothing."""
-    out, at, last = [], 0, ""  # last: the last character of code before the token
-    for m in (HASH_TOKENS if _suffix(path) in HASH else SLASH_TOKENS).finditer(text):
+    triple-quoted Python string that starts its line, at the start of the file or after a `:`. An unclosed `/*` is not
+    a comment, so it hides nothing."""
+    out, at, last, python = [], 0, "", _suffix(path) in PYTHON  # last: the last character of code before the token
+    for m in SCANS.get(_suffix(path), ANY).finditer(text):
         token, between = m[0], text[at:m.start()]
         last = between.strip()[-1:] or last
         first = not between.rpartition("\n")[2].strip() and (at == 0 or "\n" in between)  # on its line
-        note = (token[0] == "#" or token[:2] == "//" or (token[:2] == "/*" and token.endswith("*/"))
-                or (m.re is HASH_TOKENS and m["doc"] is not None and first and last in ("", ":")))
+        note = (m["line"] or m["block"] and any(token.startswith(b) and token.endswith(e) for b, e in BLOCKS.items())
+                or python and m["doc"] and first and last in ("", ":"))
         out += [between, re.sub(r"[^\n]", " ", token) if note else token]
         last, at = last if note else token[-1], m.end()
     return "".join([*out, text[at:]])
@@ -120,19 +156,53 @@ def _table(pattern, swap):
     return lambda path, line: [(m.start(), m.end(), swap[m[0]]) for m in find.finditer(line)]
 
 
-ORDER = re.compile(r"(?<![<>=!-])(?:<=|>=|<|>)(?![<>=])")  # not =>, ->, <<, >>, <=>
+ORDER = re.compile(r"(?<![<>=!?-])(?:<=|>=|<|>)(?![<>=])")  # not =>, ->, <<, >>, <=> or the (?<= of a pattern
+# what parts of a line a tag or a list of types cannot span: && || ; and or, and the ? of a ?: but not of `Int?`
+ANGLES = re.compile(r"[=-]>|[<>]=|<<|<\?(?:php|=)|(?P<cut>&&|\|\||;|(?<!\S)(?:and|or)(?!\S)|(?<=[\w)\]])\s?\?(?![>,.?)\]]))"
+                    r"|[<>()\[\]{}]")
+OPERAND, AFTER = re.compile(r"[\w)\]]\s*\Z"), re.compile(r"\s*(?:[\w(\[\"'`.$@*+~-]|&(?!&))")
+KEYWORD = re.compile(r"(?<![\w$.])(?:return|yield|default|case|else|await)\s+\Z")  # `return <div>` compares nothing
+
+
+def _brackets(path, line):
+    """Where a `<` and its `>` are the two ends of a tag or of a list of types: `<div>`, `Map<K, V>`. Python has no
+    such lists, so there the `<` must not follow a word; `(?P<name>` is the exception.
+    # ponytail: outside Python the tight `f(a<b, c>d)` is read as a list of types, as TypeScript itself may do, and the
+    # `>` of `<p v-if="a>b">` as the end of the tag. With spaces both are comparisons."""
+    ends, opened, python = set(), [], _suffix(path) in PYTHON
+    for m in ANGLES.finditer(line):
+        token, at = m[0], m.start()
+        spaced = not (line[at - 1:at] + line[at + 1:at + 2]).strip()
+        if token in "([{":
+            opened.append((token, at))
+        elif token in ")]}":  # a `<` still open inside these brackets was a comparison
+            while opened and opened.pop()[0] == "<":
+                pass
+        elif token == "<" and not spaced:
+            if not (python and re.match(r"[\w)\]]", line[at - 1:at]) and line[at - 2:at] != "?P"):
+                opened.append((token, at))
+        elif token == ">" and not spaced and opened and opened[-1][0] == "<":
+            ends |= {opened.pop()[1], at}
+        elif m["cut"]:
+            while opened and opened[-1][0] == "<":
+                opened.pop()
+    return ends
 
 
 def _order(path, line):
-    """A lone < or > counts with a space on both sides, or tight between two operands with no partner on the line:
-    `Map<K, V>`, `<div>` and `p->q` are not comparisons."""
-    out, last_close, first_open = [], line.rfind(">"), line.find("<")
+    """Every `<=` and `>=`, and each lone `<` or `>` with a space on both sides or between two operands, when it is not
+    a bracket. In a shell a tight one is a redirection unless words are on both sides."""
+    out, brackets, kind = [], _brackets(path, line) if "<" in line or ">" in line else (), _suffix(path)
     for m in ORDER.finditer(line):
-        a, b = line[m.start() - 1:m.start()] or " ", line[m.end():m.end() + 1] or " "
-        paired = m[0] == "<" and last_close > m.start() or m[0] == ">" and -1 < first_open < m.start()
-        if (len(m[0]) == 2 or a.isspace() and b.isspace()
-                or not paired and re.match(r"[\w)\]]", a) and re.match(r"[\w(]", b)):
-            out.append((m.start(), m.end(), {"<": ">=", ">=": "<", ">": "<=", "<=": ">"}[m[0]]))
+        s, e = m.span()
+        left, right = line[max(0, s - 10):s], line[e:e + 10]
+        between = OPERAND.search(left) and AFTER.match(right) and not KEYWORD.search(left)
+        if kind in SHELL:
+            between = re.search(r"[\w)\]]\Z", left) and re.match(r"[\w(]", right)
+        elif m[0] == "<" and re.match(r"-\s", right) or right[:1] == "-" and kind in (".go", ".r"):
+            between = False  # `x <- y`
+        if len(m[0]) == 2 or not left[-1:].strip() and not right[:1].strip() or s not in brackets and between:
+            out.append((s, e, {"<": ">=", ">=": "<", ">": "<=", "<=": ">"}[m[0]]))
     return out
 
 
@@ -157,7 +227,7 @@ def _negate(path, line):
         found = [(start.end(), colon, " not ({})")] if colon else []
     else:
         found = [(m.end(), closed[m.end() - 1], "!({})") for m in IF_PAREN.finditer(line) if m.end() - 1 in closed]
-    return [(s, e, new) for s, e, new in found if line[s:e].strip() and e - s <= LONGEST]
+    return [(s, e, new) for s, e, new in found if e - s <= LONGEST and line[s:e].strip()]
 
 
 # name: (path, line of code) -> [(start, end, new)], left to right; `{}` in new is the text it replaces
@@ -187,7 +257,7 @@ def mutants(path, text, lines, commit, operators=OPERATORS):
     for line in sorted(set(lines)):
         if not 1 <= line <= len(rows):
             raise ValueError(f"line {line} is not in the file, which has {len(rows)}")
-        for operator in operators:
+        for operator in operators if code[line - 1].strip() else ():
             for n, (s, e, new) in enumerate(FINDERS[operator](path, code[line - 1])):
                 near = max(0, s - SHOWN)
                 before = rows[line - 1][near:e + SHOWN]

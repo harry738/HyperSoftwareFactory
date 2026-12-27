@@ -43,7 +43,8 @@ def _holdouts(results, commit):
     """[(id, the AC IDs it proves, passed)]. ValueError unless it is a round-N.json for this commit."""
     if results is None:
         return []
-    if not isinstance(results, dict) or results.get("version") != 1 or not isinstance(results.get("checks"), list):
+    if not (isinstance(results, dict) and type(results.get("version")) is int and results["version"] == 1
+            and isinstance(results.get("checks"), list)):
         raise ValueError("the holdout results are not a version 1 record")
     if results.get("commit") != commit:
         raise ValueError(f"the holdout results are for commit {results.get('commit')!r}, not {commit}")
@@ -62,6 +63,8 @@ def _preview(raw):
     """(its checks, ""), or ([], why) when any part of the file is not as the design has it."""
     if raw is None:
         return [], ""
+    if not isinstance(raw, (str, bytes)):  # the caller's mistake, so not one to blame on the branch and go on
+        raise ValueError(f"the preview must be the raw file, not {type(raw).__name__}")
     try:
         data = json.loads(raw)
     except (ValueError, RecursionError):  # ValueError: not JSON, or not text
@@ -97,6 +100,8 @@ def matrix(spec_md, holdout_results, preview_json, preview_exit, reviews, commit
         raise ValueError(f"not a full commit sha: {commit!r}")
     if not isinstance(spec_md, str):
         raise ValueError("the spec could not be read")
+    if not (isinstance(reviews, dict) and all(isinstance(reviewer, str) for reviewer in reviews)):
+        raise ValueError("the reviews must be {reviewer: text}")
     criteria, twice = acceptance.spec_entries(spec_md)
     if not criteria or twice:
         raise ValueError(f"the spec has {', '.join(twice)} twice" if twice else "the spec has no acceptance criteria")

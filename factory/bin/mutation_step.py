@@ -12,7 +12,8 @@ a stop file goes through: no record is written.
 
 First the suite runs on an unchanged copy of gate_dir/pristine, and must pass. Then, for each selected mutant, on a
 fresh copy with that one mutant in it. Exit 0 means the mutant survived, 124 or any other failure that it was killed,
-and 125 to 127 that Docker could not run it, which fails the step. The verdict is one of
+and 125 to 127, or a code that no container can end with, that Docker could not run it, which fails the step. The
+verdict is one of
 
   PASS            killed / all is at least min_score
   FAIL            it is below, or the step could not be done: REASON says why, and there is no SCORE
@@ -24,12 +25,17 @@ with a merge- prefix for `gate --merge`. Older ones are deleted first, so a step
 The diff and the files are read with git from the engine's clone `repo`, never from a tree a container wrote.
 """
 
+import contextlib
 import hashlib
 import json
 import math
+import os
 import re
 import shutil
+import stat
 import subprocess
+import tempfile
+import threading
 import time
 from collections import namedtuple
 from pathlib import Path
@@ -46,6 +52,7 @@ FEWEST = 5  # a budget that cuts the selection to fewer than this fails the step
 SHORTEST = 10  # seconds: 3 times a very fast baseline would call a slow container start a kill
 LARGEST = 1_000_000  # bytes of a file to mutate; a bigger one is generated, and the project excludes it
 LARGEST_IN_ALL = 20_000_000  # bytes of all the files to mutate, so a branch cannot fill the control container
+MOST = 20_000_000  # bytes read of what one git command prints: a push of a few kilobytes can unpack to gigabytes
 EXTENSION = re.compile(r"(?:\.[A-Za-z0-9_+-]+)+")
 SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 NOTE = ("The score is evidence against tests that check nothing. It is not proof against a builder that sets out to "
@@ -62,8 +69,8 @@ def settings(block, stage_minutes):
     def need(ok, why):
         if not ok:
             raise ValueError(f"mutation: {why}")
-    number = lambda v: type(v) in (int, float) and math.isfinite(v)
-    need(number(stage_minutes) and stage_minutes > 0, "stage_timeout_minutes must be a positive number")
+    number = lambda v: type(v) in (int, float) and abs(v) < 1e9  # false for nan, inf and what no float can hold
+    need(number(stage_minutes) and stage_minutes * 60 >= 1, "stage_timeout_minutes must be a number, a second or more")
     need(isinstance(block, dict), "give it as an object")
     need(not (unknown := set(block) - set(DEFAULTS)), f"unknown keys: {', '.join(sorted(map(str, unknown)))}")
     conf = {**DEFAULTS, **block}
@@ -75,10 +82,13 @@ def settings(block, stage_minutes):
     need(strings(conf["exclude"]), "exclude: give it as a list of patterns")
     need(type(conf["default_excludes"]) is bool, "default_excludes: true or false")
     need(conf["on_no_mutants"] in ("fail", "report"), 'on_no_mutants: "fail" or "report"')
-    try:
-        mutate.eligible("", conf["extensions"], conf["exclude"])
-    except ValueError as e:
-        raise ValueError(f"mutation: {e}") from None
+    for ext in conf["extensions"]:
+        try:  # two names with nothing in common: only patterns that match any name exclude both
+            left = [mutate.eligible(f"{name}/{name}{ext}", [ext], conf["exclude"], conf["default_excludes"])
+                    for name in ("zqxj", "07")]
+        except ValueError as e:
+            raise ValueError(f"mutation: {e}") from None
+        need(any(left), f"exclude: no {ext} file is left to mutate")
     limit = conf["timeout_seconds"]
     need(limit is None or type(limit) is int and limit > 0, "timeout_seconds: null or a positive whole number")
     need(limit is None or limit * (conf["max_mutants"] + 1) <= stage_minutes * 60,
@@ -86,35 +96,76 @@ def settings(block, stage_minutes):
     return conf
 
 
-def _git(repo, *args):
-    try:
-        res = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, timeout=300)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        raise Failed(f"could not read touched lines: git {type(e).__name__}") from None
-    if res.returncode:
-        raise Failed(f"could not read touched lines: git exited {res.returncode}")
-    return res.stdout
+def _git(repo, *args, send=b""):
+    """What git prints when given `send`. Failed when it fails, takes 5 minutes or prints more than MOST bytes."""
+    why = "could not read touched lines: git"
+    with tempfile.TemporaryFile() as given:  # a file and not a pipe, which could fill up while git waits on its output
+        given.write(send)
+        given.seek(0)
+        try:
+            p = subprocess.Popen(["git", "-C", str(repo), *args], stdin=given, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL)
+        except OSError as e:
+            raise Failed(f"{why} {type(e).__name__}") from None
+    with p:
+        late = threading.Timer(300, p.kill)
+        late.start()
+        try:
+            out = p.stdout.read(MOST + 1)
+            if len(out) <= MOST:
+                p.wait()
+        finally:
+            late.cancel()
+            p.kill()  # does nothing when it has ended
+    if len(out) > MOST:
+        raise Failed(f"{why} {args[0]} printed over {MOST} bytes")
+    if p.returncode:
+        raise Failed(f"{why} exited {p.returncode}")
+    return out
 
 
 def _touched(repo, base, commit, conf):
-    """({path: its touched lines} of the eligible files the branch touched, a deleted or moved one with none)."""
-    span, only = f"{base}...{commit}", [f":(icase)*{e}" for e in conf["extensions"]]
-    names = _git(repo, "diff", "-z", "--name-only", "--no-renames", span, "--", *only).decode("utf-8", "replace")
-    ok = [p for p in names.split("\0") if p and mutate.eligible(p, conf["extensions"], conf["exclude"],
-                                                                conf["default_excludes"])]
-    # as the gate reads them, and: --text, so no attribute hides a file; -M, so a moved file gives its changed lines only
-    diff = _git(repo, "-c", "core.quotePath=false", "diff", "--unified=0", "--inter-hunk-context=0", "--no-color",
-                "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--text", "-M", span, "--", *only)
-    lines = mutate.touched_lines(diff.decode("utf-8", "replace"))
-    return {p: lines.get(p, []) for p in ok}
+    """Whether the branch touched an eligible file, and [(path, its blob before, its blob now)] of those it left there
+    with another content. The blob before is all zeros for a new file; a moved file has the one it was moved from."""
+    ok = lambda p: mutate.eligible(p, conf["extensions"], conf["exclude"], conf["default_excludes"])
+    listed = _git(repo, "diff", "--raw", "-z", "--no-abbrev", "-M", f"{base}...{commit}", "--",
+                  *(f":(icase)*{e}" for e in conf["extensions"])).decode("utf-8", "replace")
+    found, files, fields = False, [], iter(listed.split("\0")[:-1])
+    for head in fields:
+        _, _, old, new, status = head.split(" ")
+        paths = [next(fields) for _ in range(2 if status[0] == "R" else 1)]
+        found = found or any(map(ok, paths))
+        if status != "D" and old != new and ok(paths[-1]):
+            files.append((paths[-1], old, new))
+    return found, files
 
 
-def _text(repo, commit, path):
-    """The file at the commit. Bytes that are not UTF-8 survive the round trip through _bytes."""
-    data = _git(repo, "cat-file", "blob", f"{commit}:{path}")
-    if len(data) > LARGEST:
-        raise Failed(f"{ascii(path)} is over {LARGEST} bytes, too large to mutate: exclude it if it is generated")
-    return data.decode("utf-8", "surrogateescape")
+def _check_sizes(repo, files):
+    """Before any file is read, so that no branch can fill the control container with one."""
+    sizes = _git(repo, "cat-file", "--batch-check=%(objecttype) %(objectsize)",
+                 send="".join(f"{new}\n" for _, _, new in files).encode()).decode().splitlines() if files else []
+    total = 0
+    for (path, _, _), row in zip(files, sizes, strict=True):
+        kind, _, size = row.partition(" ")
+        if kind != "blob":
+            raise Failed(f"could not read touched lines: {ascii(path)} is not a file")
+        if int(size) > LARGEST:
+            raise Failed(f"{ascii(path)} is over {LARGEST} bytes, too large to mutate: exclude it if it is generated")
+        total += int(size)
+    if total > LARGEST_IN_ALL:
+        raise Failed(f"the touched files are over {LARGEST_IN_ALL} bytes together: exclude the generated ones")
+
+
+def _read(repo, old, new):
+    """(the text of the blob `new`, its lines that are not in `old`). Bytes that are not UTF-8 survive the round trip
+    through _bytes."""
+    text = _git(repo, "cat-file", "blob", new).decode("utf-8", "surrogateescape")
+    if not old.strip("0"):
+        return text, range(1, text.count("\n") + (text[-1:] not in ("", "\n")) + 1)
+    # with the gate's options, and --text, so that no NUL byte or attribute hides the lines
+    diff = _git(repo, "diff", "--unified=0", "--inter-hunk-context=0", "--no-color", "--no-ext-diff", "--no-textconv",
+                "--src-prefix=a/", "--dst-prefix=b/", "--text", old, new)
+    return text, mutate.touched_lines(diff.decode("utf-8", "replace")).get(new, [])
 
 
 def _bytes(text):
@@ -122,15 +173,22 @@ def _bytes(text):
 
 
 def place(tree, path, data):
-    """Write data over the file `path` in the copy. Failed when it is not a regular file there: missing, a folder, a
-    link, or reached through a link or `..`. Nothing runs in the copy while this looks, so it cannot change under it."""
+    """Write data over the file `path` in the copy, and keep its mode. Failed when it is not a regular file there:
+    missing, a folder, a link, or reached through a link or `..`; or when it cannot be written. Nothing runs in the copy
+    while this looks, so it cannot change under it."""
     at, linked = Path(tree), False
-    for part in path.split("/"):
-        at = at / part
-        linked = linked or at.is_symlink()
-    if linked or not at.is_file() or not at.resolve().is_relative_to(Path(tree).resolve()):
-        raise Failed(f"refused to write a mutant: {ascii(path)} is not a regular file inside the copy")
-    at.write_bytes(data)
+    try:
+        for part in path.split("/"):
+            at = at / part
+            linked = linked or at.is_symlink()
+        if linked or not at.is_file() or not at.resolve().is_relative_to(Path(tree).resolve()):
+            raise Failed(f"refused to write a mutant: {ascii(path)} is not a regular file inside the copy")
+        mode = stat.S_IMODE(at.stat().st_mode)
+        at.chmod(mode | stat.S_IWUSR)  # setup.sh may leave it read-only
+        at.write_bytes(data)
+        at.chmod(mode)
+    except OSError as e:
+        raise Failed(f"refused to write a mutant: {ascii(path)}: {type(e).__name__}") from None
 
 
 def _attempt(run, tree, timeout, what):
@@ -143,35 +201,48 @@ def _attempt(run, tree, timeout, what):
         raise Failed(f"launcher refused a {what} run")
     if type(code) is not int:
         raise Failed(f"the {what} run gave no exit code")
-    if code in (125, 126, 127):
+    if code in (125, 126, 127) or not 0 <= code <= 255:  # no container ends with the others: docker itself was killed
         raise Failed(f"docker error: the {what} run exited {code}")
     return code
+
+
+def _remove(tree):
+    """Delete the copy, whatever a run left in it. Links are not followed. It never raises: _fresh looks if it is gone."""
+    if proc.WINDOWS:
+        return proc.remove_tree(tree)
+    # not remove_tree: a folder without write permission, as Go's module cache has, or a very deep one stops rmtree
+    for command in (["rm", "-rf"], ["chmod", "-R", "u+rwx"], ["rm", "-rf"]):
+        if os.path.lexists(tree):
+            with contextlib.suppress(OSError):
+                subprocess.run([*command, "--", str(tree)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def _fresh(gate_dir):
     """A new copy of the tree as setup.sh left it, before any check ran."""
     tree = gate_dir / "mutant"
-    proc.remove_tree(tree)
+    _remove(tree)
+    if os.path.lexists(tree):
+        raise Failed("could not delete the last copy of the tree")
     try:
         shutil.copytree(gate_dir / "pristine", tree, symlinks=True)
-    except OSError as e:  # shutil.Error too: a pipe or socket setup.sh left, a full disk, an old copy still there
+    # shutil.Error too: a pipe or socket setup.sh left, a full disk; RecursionError: folders nested too deep
+    except (OSError, RecursionError) as e:
         raise Failed(f"could not copy the tree: {type(e).__name__}") from None
     return tree
 
 
 def _judge(run, repo, base, commit, gate_dir, conf, budget, clock, note):
     """The verdict and the reason for it. What the records need goes in `note` as it is known."""
-    touched = _touched(repo, base, commit, conf)
+    deadline = clock() + budget
+    touched, files = _touched(repo, base, commit, conf)
     if not touched:
         return "NOT_APPLICABLE", "the diff touches no eligible file"
-    texts, chosen, size = {}, [], 0
-    for path, lines in touched.items():
-        if not lines:
-            continue
-        texts[path] = _text(repo, commit, path)
-        size += len(texts[path])
-        if size > LARGEST_IN_ALL:
-            raise Failed(f"the touched files are over {LARGEST_IN_ALL} bytes together: exclude the generated ones")
+    _check_sizes(repo, files)
+    texts, chosen = {}, []
+    for path, old, new in files:
+        if clock() > deadline:
+            raise Failed("the mutation step ran past its budget")
+        texts[path], lines = _read(repo, old, new)
         try:
             found = mutate.mutants(path, texts[path], lines, commit)
         except ValueError as e:
@@ -181,7 +252,6 @@ def _judge(run, repo, base, commit, gate_dir, conf, budget, clock, note):
     if not chosen:
         return "NO_MUTANTS", "the diff touches eligible files, and no operator matches a touched line"
 
-    deadline = clock() + budget
     start = clock()
     tree = _fresh(gate_dir)
     copied, start = clock() - start, clock()
@@ -192,7 +262,8 @@ def _judge(run, repo, base, commit, gate_dir, conf, budget, clock, note):
         raise Failed(f"mutation.sh fails on the unmutated tree (exit {code})")
 
     limit = conf["timeout_seconds"] or min(max(SHORTEST, math.ceil(3 * seconds)), math.floor(budget))
-    fits = max(0, int(budget // (limit + copied)) - 1)  # one less, for the baseline
+    # one less, for the baseline; and in the time that is left, with the time it takes to copy the tree
+    fits = max(0, min(int(budget // limit) - 1, int((deadline - clock()) // (limit + copied))))
     if fits < len(chosen):
         note["reduced_from"] = len(chosen)
         if fits < FEWEST:
@@ -238,7 +309,7 @@ def step(run, repo, base, commit, gate_dir, round_dir, block, stage_minutes, mer
     except Failed as e:
         verdict, reason = "FAIL", str(e)
     finally:
-        proc.remove_tree(gate_dir / "mutant")
+        _remove(gate_dir / "mutant")
     raw = json.dumps({"version": 1, "commit": commit, "base": base, "operators": list(mutate.OPERATORS),
                       "selected": [{**m._asdict(), "result": result} for m, result in note["selected"]],
                       "skipped": note["skipped"]}, indent=1).encode()

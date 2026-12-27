@@ -129,6 +129,11 @@ def test_the_engines_own_records_must_be_right():
     refused(lambda: matrix(spec=None), "spec")
     refused(lambda: matrix(spec=SPEC.replace("AC-2", "AC-1")), "AC-1")
     refused(lambda: matrix(reviews={"code": None}), "code")
+    refused(lambda: matrix({**good, "version": True}), "holdout")
+    for bad in (None, [], ["code"], "x", 5, {None: "x"}):
+        refused(lambda: trace.matrix(SPEC, None, None, None, bad, COMMIT), "reviews")
+    for bad in ({"version": 1, "checks": []}, [], 5, True):  # already parsed: the caller's mistake, not the branch's
+        refused(lambda: matrix(seen=bad, code=0), "preview")
     for commit in (None, "", "HEAD", "a" * 39, "a" * 40 + "\n"):
         refused(lambda: matrix(commit=commit), "commit")
 

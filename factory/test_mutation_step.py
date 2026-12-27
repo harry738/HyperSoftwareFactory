@@ -40,6 +40,10 @@ BRANCHES = {
     "table": {"app.py": "x = '`|' == a  # \u2028 ``\r\n"},
     "huge": {"app.py": "x = a == b\n" + "#" * 1_100_000 + "\n"},
     "latin": {"app.py": b"x = '\xe9' == a\n"},
+    "nul": {"app.py": b"x = '\0' == a\n" + BASE["app.py"].encode()},
+    "new": {"src/new.py": "a = b\nx = a == b\ny = a == b"},
+    "fixture": {"app.py": CODE, "tests/blob.py": "\n" * 3_000_000},
+    "mode": {"app.py": ("100755", BASE["app.py"])},
 }
 SHA = {}
 
@@ -76,6 +80,21 @@ def files_of(branch):
     """The branch's tree as setup.sh would leave it: {path: text}, without links."""
     all_files = {**BASE, **BRANCHES[branch]}
     return {p: t for p, t in all_files.items() if t is not None and not isinstance(t, tuple)}
+
+
+def git_reads(call):
+    """(what call() gives, the bytes each git command printed)."""
+    git, sizes = mutation_step._git, []
+
+    def counted(*a, **kw):
+        out = git(*a, **kw)
+        sizes.append(len(out))
+        return out
+    mutation_step._git = counted
+    try:
+        return call(), sizes
+    finally:
+        mutation_step._git = git
 
 
 class Result:
@@ -203,7 +222,7 @@ def test_the_baseline_must_pass():
 
 
 def test_what_each_exit_counts_as():
-    for code in (1, 2, 123, 128, 137, -9):
+    for code in (1, 2, 123, 128, 137, 255):
         r = go("code", baseline_then(code))
         assert r.outcome.passed and r.head["KILLED"] == "5" and r.head["TIMEOUTS"] == "0", (code, r.md)
     r = go("code", baseline_then(0, 0, 124, 1))
@@ -217,7 +236,8 @@ def test_what_each_exit_counts_as():
 def test_a_run_that_did_not_happen_is_never_a_kill():
     for code, words in (((False, 1), "launcher refused a mutant run"), ((None, 1), "launcher refused"),
                         ((1, 1), "launcher refused"), (125, "docker error"), (126, "docker error"), (127, "docker error"),
-                        ((True, None), "no exit code"), ((True, True), "no exit code"), (OSError("gone"), "could not start")):
+                        ((True, None), "no exit code"), ((True, True), "no exit code"), (OSError("gone"), "could not start"),
+                        (-9, "docker error"), (256, "docker error"), (2**31, "docker error")):  # no container ends so
         r = go("code", baseline_then(1, 1, code), min_score=0)
         assert r.outcome.verdict == "FAIL" and not r.outcome.passed, (code, r.outcome)
         assert words in r.head["REASON"] and "SCORE" not in r.head and "KILLED" not in r.head, (code, r.md)
@@ -233,6 +253,13 @@ def test_no_mutants_fails_unless_the_operator_said_report():
     assert r.outcome.verdict == "NO_MUTANTS" and r.outcome.passed and r.outcome.score is None, r.outcome
     for branch in ("deleted", "moved"):  # an eligible file was touched, and no line of it can be mutated
         assert go(branch, hollow).outcome[:2] == ("NO_MUTANTS", False), branch
+
+
+def test_report_lets_only_no_mutants_through():
+    for run, words in ((hollow, "below min_score"), (baseline_then(1, (False, 1)), "launcher refused"), (baseline_then(125), "docker"),
+                       (lambda tree, timeout: (True, 1), "unmutated tree")):
+        r = go("code", run, on_no_mutants="report")
+        assert r.outcome.verdict == "FAIL" and r.outcome.passed is False and words in r.head["REASON"], (words, r.outcome)
 
 
 def test_a_diff_with_no_eligible_file_is_not_applicable():
@@ -268,6 +295,31 @@ def test_the_budget_cuts_the_selection():
     assert r.head["REDUCED_FROM"] == "20"
     clock = Clock(250, 10)
     assert go("many", clock.run(baseline_then(1)), clock=clock, max_mutants=3).outcome.passed, "all three asked for fit"
+
+
+def test_five_that_fit_are_enough():
+    clock = Clock(200, 10)  # 600 s each: six fit in an hour, one of them the baseline
+    r = go("many", clock.run(baseline_then(1)), clock=clock)
+    assert r.outcome.passed and r.head["REDUCED_FROM"] == "20" and r.head["KILLED"] == "5", r.md
+    clock = Clock(240, 10)  # 720 s each: five
+    r = go("many", clock.run(baseline_then(1)), clock=clock)
+    assert r.outcome.verdict == "FAIL" and "too slow for the budget" in r.head["REASON"] and len(r.runs) == 1, r.md
+
+
+def test_a_time_limit_that_just_fits_the_budget_cuts_nothing():
+    fresh = mutation_step._fresh
+    for most, limit in ((5, 600), (4, 720), (1, 1800), (11, 300)):
+        clock = Clock(1)
+
+        def slow(gate_dir):
+            clock.now += 0.01
+            return fresh(gate_dir)
+        mutation_step._fresh = slow
+        try:
+            r = go("many", clock.run(baseline_then(1)), clock=clock, max_mutants=most, timeout_seconds=limit)
+        finally:
+            mutation_step._fresh = fresh
+        assert r.outcome.passed and r.head["KILLED"] == str(most) and "REDUCED_FROM" not in r.head, (most, limit, r.md)
 
 
 def test_the_time_to_copy_the_tree_counts():
@@ -344,6 +396,91 @@ def test_a_mutant_that_cannot_be_placed_fails_the_step():
     assert [m["result"] for m in r.json["selected"]] == ["refused", None, None, None, None], r.json
 
 
+def test_a_read_only_file_is_mutated_and_stays_read_only():
+    seen = []
+
+    def lock(gate_dir, rounds):
+        os.chmod(gate_dir / "pristine" / "app.py", 0o444)
+
+    def run(tree, timeout):
+        seen.append(os.stat(tree / "app.py").st_mode & 0o222)
+        return real(tree, timeout)
+    r = go("code", run, before=lock)
+    assert r.error is None and r.outcome == ("PASS", True, "", 1.0) and seen == [0] * 6, (r.error, r.md, seen)
+
+
+def test_a_mutant_that_cannot_be_written_fails_the_step():
+    write = Path.write_bytes
+
+    def full(self, data):
+        if self.name == "app.py" and self.parent.name == "mutant":
+            raise OSError(28, "No space left on device")
+        return write(self, data)
+    Path.write_bytes = full
+    try:
+        with tempfile.TemporaryDirectory(prefix="mutation-step-") as d:
+            (Path(d) / "gate" / "pristine").mkdir(parents=True)
+            (Path(d) / "gate" / "pristine" / "app.py").write_text(CODE)
+            out = mutation_step.step(hollow, repo(), SHA["base"], SHA["code"], Path(d) / "gate", d, {"extensions": [".py"]}, 60)
+            record = json.loads((Path(d) / "mutation.json").read_text())
+    finally:
+        Path.write_bytes = write
+    assert out.verdict == "FAIL" and "'app.py'" in out.reason and out.score is None, out
+    assert [m["result"] for m in record["selected"]] == ["refused", None, None, None, None], record
+
+
+def test_a_folder_without_write_permission_does_not_stop_the_next_copy():
+    """Go's module cache is one; setup.sh leaves it in the tree, or a run makes it."""
+    def lock(folder):
+        (folder / "cache" / "mod").mkdir(parents=True)
+        (folder / "cache" / "mod" / "x.go").write_text("x")
+        os.chmod(folder / "cache" / "mod" / "x.go", 0o444)
+        os.chmod(folder / "cache" / "mod", 0o555)
+        os.chmod(folder / "cache", 0o555)
+
+    def locks(tree, timeout):
+        lock(tree)
+        code = real(tree, timeout)
+        os.chmod(tree, 0o500)
+        return code
+    for r in (go("code", real, before=lambda gate_dir, rounds: lock(gate_dir / "pristine")), go("code", locks)):
+        assert r.error is None and r.outcome.passed and len(r.runs) == 6, (r.error, r.md)
+
+
+def deep(folder, levels=900):
+    """Folders nested deeper than Python's recursion limit lets copytree go."""
+    try:
+        for _ in range(levels):
+            folder = folder / "d"
+            folder.mkdir()
+    except OSError:  # Windows without long paths
+        print("    no such deep folders on this system")
+        return False
+    return True
+
+
+def test_folders_nested_very_deep():
+    made = []
+
+    def run(tree, timeout):
+        made or made.append(deep(tree))
+        return real(tree, timeout)
+    r = go("code", run)
+    assert r.error is None and r.outcome.passed and len(r.runs) == 6, (r.error, r.md)
+    if not made[0]:
+        return
+    with tempfile.TemporaryDirectory(prefix="mutation-step-") as d:
+        gate_dir = Path(d) / "gate"
+        (gate_dir / "pristine").mkdir(parents=True)
+        deep(gate_dir / "pristine")
+        try:
+            out = mutation_step.step(real, repo(), SHA["base"], SHA["code"], gate_dir, d, {"extensions": [".py"]}, 60)
+            assert out.verdict == "FAIL" and "could not copy the tree" in out.reason, out
+            assert not (gate_dir / "mutant").exists() and (Path(d) / "mutation.md").exists()
+        finally:
+            mutation_step._remove(gate_dir / "pristine")
+
+
 def test_place_writes_only_a_regular_file_inside_the_copy():
     with tempfile.TemporaryDirectory(prefix="mutation-step-") as d:
         tree, out = Path(d) / "mutant", Path(d) / "out.py"
@@ -392,7 +529,7 @@ def test_what_git_cannot_read_fails():
 def test_git_attributes_do_not_hide_a_file():
     attributes = repo() / "info" / "attributes"
     attributes.parent.mkdir(exist_ok=True)
-    attributes.write_text("*.py -diff\n")
+    attributes.write_text("* -diff\n")
     mutation_step._git.cache_clear()
     try:
         assert go("code", real).head.get("KILLED") == "5"
@@ -403,6 +540,51 @@ def test_git_attributes_do_not_hide_a_file():
 def test_a_file_too_large_to_mutate_fails():
     r = go("huge", hollow, min_score=0)
     assert r.outcome.verdict == "FAIL" and "'app.py'" in r.head["REASON"] and "exclude" in r.head["REASON"], r.md
+
+
+def test_a_file_that_is_not_mutated_is_never_read():
+    r, sizes = git_reads(lambda: go("fixture", real))
+    assert r.outcome.passed and r.head["KILLED"] == "5" and max(sizes) < 10_000, (r.md, sizes)
+    r, sizes = git_reads(lambda: go("huge", hollow))
+    assert r.outcome.verdict == "FAIL" and max(sizes) < 10_000, "its size is asked for first"
+
+
+def test_git_output_is_read_only_so_far():
+    whole = mutation_step.MOST
+    mutation_step.MOST = 1000
+    mutation_step._git.cache_clear()
+    try:
+        r = go("two", hollow)
+        assert r.outcome.score == 0.0 and len(r.runs) == 16, r.md
+        mutation_step.MOST = 100
+        mutation_step._git.cache_clear()
+        r = go("two", hollow)
+        assert "could not read touched lines" in r.head["REASON"] and "100 bytes" in r.head["REASON"] and r.runs == [], r.md
+    finally:
+        mutation_step.MOST = whole
+        mutation_step._git.cache_clear()
+
+
+def test_every_line_of_a_new_file_is_touched():
+    r = go("new", hollow, pristine={**files_of("new")})
+    assert sorted((m["line"], m["after"]) for m in r.json["selected"]) == [(2, "x = a != b"), (3, "y = a != b")], r.json
+    assert go("mode", hollow).outcome.verdict == "NO_MUTANTS", "a new mode changes no line"
+    r = go("nul", hollow)
+    assert [m["line"] for m in r.json["selected"]] == [1], "nor does a NUL byte hide the lines"
+
+
+def test_reading_the_diff_counts_against_the_budget():
+    clock, find = Clock(1), mutate.mutants
+
+    def slow(*a):
+        clock.now += 2000
+        return find(*a)
+    mutate.mutants = slow
+    try:
+        r = go("two", clock.run(baseline_then(1)), clock=clock)
+    finally:
+        mutate.mutants = find
+    assert r.outcome.verdict == "FAIL" and "budget" in r.head["REASON"] and "SCORE" not in r.head, r.md
 
 
 def test_too_much_to_mutate_in_all_fails():
@@ -443,7 +625,8 @@ def test_settings():
     assert mutation_step.settings(ok, 60) == {"min_score": 0.6, "max_mutants": 20, "extensions": [".py", ".ts"],
                                               "exclude": [], "default_excludes": True, "on_no_mutants": "fail",
                                               "timeout_seconds": None}
-    for good in ({"min_score": 0}, {"min_score": 1}, {"max_mutants": 100}, {"exclude": ["vendor/"]}, {"timeout_seconds": 171},
+    for good in ({"min_score": 0}, {"min_score": 1}, {"max_mutants": 100}, {"timeout_seconds": 171},
+                 {"exclude": ["vendor/"]}, {"exclude": ["*_pb2.py", "gen/*", "src/*/gen/", "????.py", "*.d.ts"]},
                  {"on_no_mutants": "report"}, {"default_excludes": False}):
         assert mutation_step.settings({**ok, **good}, 60) == {**mutation_step.settings(ok, 60), **good}
     for bad in (None, False, True, [], "on", {}, {"extensions": []}, {"extensions": ".py"}, {"extensions": ["py"]},
@@ -453,6 +636,9 @@ def test_settings():
                     {"min_score": float("nan")}, {"min_score": None}, {"max_mutants": 0}, {"max_mutants": 101},
                     {"max_mutants": 5.0}, {"max_mutants": True}, {"exclude": "vendor/"}, {"exclude": ["/"]},
                     {"exclude": [1]}, {"exclude": None}, {"default_excludes": None}, {"default_excludes": 0},
+                    {"min_score": 10**400}, {"max_mutants": 10**400}, {"timeout_seconds": 10**400}, {"min_score": -10**400},
+                    {"exclude": ["*"]}, {"exclude": ["**"]}, {"exclude": ["?*"]}, {"exclude": ["*/"]}, {"exclude": ["*.py"]},
+                    {"exclude": ["*.ts"]}, {"exclude": ["[a-z]*", "[!a-z]*"]}, {"extensions": [".py", ".test.ts"]},
                     {"on_no_mutants": "pass"}, {"on_no_mutants": None}, {"timeout_seconds": 0}, {"timeout_seconds": 1.5},
                     {"timeout_seconds": True}, {"timeout_seconds": 172}))):
         try:
@@ -461,7 +647,7 @@ def test_settings():
             assert str(e).startswith("mutation: "), e
         else:
             raise AssertionError(f"{bad} was taken")
-    for minutes in (0, -1, None, True, "60", float("nan"), float("inf")):
+    for minutes in (0, -1, None, True, "60", float("nan"), float("inf"), 0.001, 10**400):
         try:
             mutation_step.settings(ok, minutes)
         except ValueError as e:

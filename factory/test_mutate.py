@@ -55,7 +55,9 @@ def test_the_projects_excludes_add_to_the_defaults():
     assert not ok("src/gen/a.py", "src/gen/") and ok("src/a/gen/b.py", "src/gen/")
     assert not ok("api/a_pb2.py", "*_pb2.py") and ok("a_pb2/b.py", "*_pb2.py")
     assert not ok("x/api/gen.py", "api/gen.py") and ok("x/gen.py", "api/gen.py")
-    for bad in ("", "/", "//", "a//b", "/abs/", "../x", "./x"):  # "/" must not turn into "every file is excluded"
+    assert not ok("api/v2/gen.py", "api/*/gen.py") and not ok("x/gen/a.py", "gen/*"), "a segment may be a wildcard"
+    # "/" or "*" must not turn into "every file is excluded"
+    for bad in ("", "/", "//", "a//b", "/abs/", "../x", "./x", "*", "**", "?*", "*/", "*/*", "??/"):
         refused(lambda: ok("app.py", bad), "exclude")
 
 
@@ -102,6 +104,35 @@ def test_text_that_only_looks_like_an_operator_gives_none():
     assert after("if(a<b)", operator="cmp-ord") == ["if(a>=b)"] and after("i>0") == ["i<=0"], "tight comparisons count"
 
 
+def test_every_comparison_counts_with_or_without_spaces():
+    order = lambda line, path: after(line, path, "cmp-ord")
+    assert order("if a<b and c>d:", "a.py") == ["if a>=b and c>d:", "if a<b and c<=d:"]
+    assert order("if (a<b && c>d) {", "a.ts") == ["if (a>=b && c>d) {", "if (a<b && c<=d) {"]
+    for path, line in (("a.ts", "if (a<b||c>d) {"), ("a.py", "if lo<x and x>hi:"), ("a.py", "return f(a<b, c>d)"),
+                       ("a.js", "for(i=0;i<n;i++) if(a[i]>m) m=a[i];"), ("a.js", "for(i=0;i<n;i++){if(x>y){}}"),
+                       ("a.js", "x=(a<b)==(c>d)"), ("a.js", "(a,b)=>a<b?-1:a>b?1:0"), ("a.js", "f(i<=n, x>y)"),
+                       ("a.tsx", "<p a={x<y} b={x>y}>{x}</p>"), ("a.php", "<?php if ($a<$b || $a>3) echo 1 ?>")):
+        assert len(order(line, path)) == 2, (line, order(line, path))
+    for path, line, want in (
+            ("a.py", "if x>-1:", "if x<=-1:"), ("a.ts", "if (x>-1) {", "if (x<=-1) {"), ("a.py", 'if x<"b":', 'if x>="b":'),
+            ("a.js", "if (x<.5) {", "if (x>=.5) {"), ("a.py", "if x >0:", "if x <=0:"), ("a.py", "if x< 0:", "if x>= 0:"),
+            ("a.ts", "if (x <y) {", "if (x >=y) {"), ("a.js", "if (x<-1) {", "if (x>=-1) {"), ("a.php", "if ($a<$b) {", "if ($a>=$b) {"),
+            ("a.php", "<?= $a>3 ?>", "<?= $a<=3 ?>")):
+        assert order(line, path) == [want], (line, order(line, path))
+
+
+def test_the_ends_of_a_tag_or_a_type_list_are_not_comparisons():
+    for path, line in (
+            ("a.ts", "const m = new Map<string, List<number>>()"), ("a.ts", "let f: Foo<(a?: T) => void>;"),
+            ("a.ts", "let x: Foo<{a: T; b: U}>;"), ("a.java", "Map<String, ? extends Foo> m;"), ("a.kt", "val m: Map<Int?, A>? = b"),
+            ("a.tsx", "return <Foo"), ("a.tsx", "  return ok && <Foo"), ("a.tsx", "<Foo a={x && y} b={x ? y : z}>text</Foo>"),
+            ("a.tsx", "{items.map(x => <li key={x}>text</li>)}"), ("a.html", '<a href="/x?y=1">text</a>'),
+            ("a.py", 'p = r"(?P<name>a)(?P<n>[0-9])(?<!x)"'), ("a.py", 'print("usage: x <file> [n]")'),
+            ("a.py", 'f"{x:>10}{y:<5}"'), ("a.py", '"<b>" + x'), ("a.go", "ch<-v"), ("a.r", "x<-1"),
+            ("a.sh", 'cmd 2>"$log"'), ("a.sh", 'cat <"$in" >$out'), ("a.php", "?>text")):
+        assert after(line, path, "cmp-ord") == [], (line, after(line, path, "cmp-ord"))
+
+
 def test_neg_cond():
     neg = lambda line, path: after(line, path, "neg-cond")
     assert neg("if (x) {", "a.ts") == ["if (!(x)) {"]
@@ -125,6 +156,35 @@ def test_comments_give_no_mutants():
                                  (5, "arith", 0, 'let u = "http://x" - y;'),
                                  (6, "bool-op", 0, 'let g = "src/**/*.ts"; let t = a && b;')]
     assert after("x = a // b == c", "a.py") == ["x = a // b != c"], "// divides in Python"
+
+
+def test_comments_of_other_languages_give_no_mutants():
+    for path, comment in (
+            ("a.sql", "-- a == b and c"), ("a.sql", "/* a and\nb */"), ("a.lua", "-- a == b"), ("a.lua", "--[[ a and\n b ]]"),
+            ("a.hs", "-- a == b"), ("a.hs", "{- a\n== b -}"), ("a.html", "<!-- a and b\n a == b -->"), ("a.md", "<!-- a and b -->"),
+            ("a.vue", "// a == b"), ("a.vue", "/* a == b */"), ("a.php", "# a == b"), ("a.php", "// a == b"), ("a.php", "/* a && b */"),
+            ("a.zsh", "# a == b"), ("a.hcl", "# a == b"), ("a.tf", "// a == b"), ("a.tf", "/* a && b */"), ("a.nix", "# a == b"),
+            ("a.bzl", "# a == b"), ("a.ps1", "<# a and\n b #>"), ("a.rb", "# a == b"), ("a.yml", "# a == b"), ("a.go", "// a == b")):
+        text = f"{comment}\nx == y {comment}\nx == y\n"
+        found = {(m.line, m.operator) for m in mutate.mutants(path, text, range(1, text.count("\n") + 1), COMMIT)}
+        first = comment.count("\n") + 2
+        assert found == {(first, "cmp-eq"), (text.count("\n"), "cmp-eq")}, (path, comment, found)
+    assert after("x == 1# a == b", "a.py") == ["x != 1# a == b"], "tight in Python too"
+
+
+def test_a_comment_mark_in_code_hides_nothing():
+    js = ("const strip = s => s.replace(/[/*]+$/, '');\nexport function f(n, lo, hi) {\n  if (n >= lo && n <= hi) {\n    return true;\n"
+          "  }\n  return n === lo || false;\n}\n/** docs a == b */\nconst g = (a, b) => a === b;\n")
+    assert {line for line, *_ in swaps("a.js", js)} == {3, 4, 6, 9}
+    for path, line in (
+            ("a.ts", "let r = /[/*]/; let y = a && b; /* end */"), ("a.ts", "let r = /[//]/; let y = a && b;"),
+            ("a.ts", "return /[/*]/.test(x) && b; /* end */"), ("a.ts", "f(/\\/[^/*\\]]/) && b /* end */"),
+            ("a.tsx", "<p>http://x.test {a && b}</p>"), ("a.html", "<img src=//x.test> <input accept=image/*> a && b /* end */"),
+            ("a.pl", "$x =~ s/#// && $b;"), ("a.pl", "$x =~ s/ #// && $b;"), ("a.pl", "s/a/ #/ && $b;"), ("a.rb", "x =~ / #/ && b"),
+            ("a.sh", "grep -v ^# f && x"), ("a.sh", "[ $# -gt ${#a} ] && x"), ("a.nix", "a // b && c"), ("a.lua", "a // b && c"),
+            ("a.php", "#[A(1)] f() && b"), ("a.md", "a // b /* c && d"), ("a.css", "url(http://x.test) && b")):
+        assert len(after(line, path, "bool-op")) == 1, (path, line, after(line, path))
+    assert after("a = b / 2; // c && d / 2", "a.js") == [] and after("a = (b) / c / d; /* c && d */", "a.js") == [], "divisions"
 
 
 def test_strings_are_mutated_only_docstrings_are_comments():
@@ -163,8 +223,25 @@ def test_hostile_text_does_not_hang():
     for unit in ('\\"', "'", '"', "`", "/* ", '"""', "''' ", "a<", "a>", "if(", "(", "a==", "if (a) ", "\\", "# "):
         for path in ("a.py", "a.js"):
             mutate.mutants(path, unit * (60_000 // len(unit)), [1], COMMIT)
+    for unit in ("=/[", "=/", "=/a[b]", "s/", "=/\\", "<a", "a?", "<!-- ", "--[[", "{-", "= ", "\n"):
+        for path in ("a.js", "a.pl", "a.html", "a.lua", "a.hs"):
+            text = unit * (60_000 // len(unit)) + "\\"
+            mutate.mutants(path, text, [1, 2] if unit == "\n" else [1], COMMIT)
     took = time.process_time() - start
     assert took < 30, f"{took:.0f}s: a scan is no longer linear in the text"
+
+
+def test_nested_conditions_are_not_read_again_from_each_opener():
+    read = []
+
+    class Line(str):
+        def __getitem__(self, key):
+            part = str.__getitem__(self, key)
+            read.append(len(part))
+            return part
+    n = 5000
+    found = mutate._negate("a.js", Line("if(" * n + "x" + ")" * n))
+    assert found and sum(read) < 1_000_000, (len(found), sum(read))
 
 
 def test_bad_input_is_refused():
