@@ -322,7 +322,7 @@ def read(path):
     return data
 
 
-def whole(r):
+def well_formed(r):
     """Whether the parts of a release are what the engine writes there: load() has seen that each is of its type."""
     def when(x):  # a time that minutes can still be added to
         return moment(x) is not None and x < "9000"
@@ -344,7 +344,7 @@ def load(path):
     if not (r and all(type(r.get(k, ...)) in kinds for k, kinds in FIELDS.items()) and r["schema_version"] == 1
             and r["id"] == path.parent.name and r["state"] in {*TRANSITIONS, *TERMINAL}
             and SHA.fullmatch(r["merge_sha"]) and moment(r["opened"])
-            and all(type(r[k]) in kinds for k, kinds in EXTRA.items() if k in r) and whole(r)
+            and all(type(r[k]) in kinds for k, kinds in EXTRA.items() if k in r) and well_formed(r)
             and all(r[k] is None or r[k] > 0 for k in ("pr", "revert_pr"))):
         raise Refused(f"cannot read {path}: it is not a release this engine wrote")
     return r
