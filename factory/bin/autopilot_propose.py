@@ -10,6 +10,9 @@ autopilot.lock, and FACTORY_HOME and FACTORY_PROJECT name the project, as for ev
   review(settings, found, stage, export)
                                   a second model stage judges each entry left, and this script drops every one without
                                   one PASS that cites a signal or a file of `export`, the repo as the stage read it.
+  apply(settings, policy_id, factors)
+                                  writes the entries that passed to roadmap.json as one revision, with its row in
+                                  roadmap.revisions.jsonl. In dry-run it only says what it would write. No model.
 
 `settings` is the project's effective `autopilot` block. A step runs only when its `mode` is `dry-run` or `on`.
 Each step returns the fields of its runs.jsonl row. Refused means the step stopped with nothing changed; its text is
@@ -23,10 +26,12 @@ wrote none. It raises NotLaunched when it refused before the model started, and 
 import hashlib
 import importlib.machinery
 import importlib.util
+import itertools
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -47,6 +52,7 @@ SIGNAL_CHARS = 4000  # of one signal's text a model sees
 SIGNAL_ID = re.compile(r"S-\d{4}-\d\d-\d\d-\d{3,}", re.A)
 TOTAL_CHARS = 40000  # of every signal in one proposal
 MAX_CONFIDENCE = 0.7  # the most the autopilot may write
+MIN_CONFIDENCE = 0.05  # an entry that must go below this to stay under the operator's items is dropped
 # The fields of each kind of proposal entry: those it must have, and those it may have.
 FIELDS = {"add": ({"title", "value", "confidence", "effort", "depends_on", "signals", "why"}, {"stage"}),
           "rewrite": ({"id", "fields", "signals", "why"}, set()),
@@ -372,8 +378,8 @@ def revisions(where):
     if not all(type(r.get("rev")) is int and isinstance(r.get("time"), str) and isinstance(r.get("signals"), dict)
                and isinstance(r.get("before"), dict) and isinstance(r.get("after"), dict)
                and set(r["before"]) == set(r["after"]) and all(isinstance(s, list) for s in r["signals"].values())
-               for r in found):
-        raise Refused(f"{where.ledger.name} holds a row that is not a revision")
+               for r in found) or [r["rev"] for r in found] != list(range(1, len(found) + 1)):
+        raise Refused(f"{where.ledger.name} holds a row that is not a revision, or lacks one")
     return found
 
 
@@ -722,3 +728,129 @@ def review(settings, found, stage, export, now=None):
             e["dropped"] = bad and one_line(bad)
     write_json(path, book)
     return step_row("review", "failed" if why else "ok", why, 1, **({} if why else counted(settings, entries)))
+
+
+# ---- Apply -----------------------------------------------------------------
+
+
+def read_status(where):
+    """({item id: whether the last sync found it ready}, the ids a new item may not take: those the sync remembers from
+    before, and those an issue cites that no item has)."""
+    try:
+        doc = proc.json_object(where.status)
+        ready = {i["id"]: i["ready"] for i in doc["items"]}
+        cited = {script("roadmap").citation(str(u["title"])) for u in doc.get("unmapped", [])}
+        if not all(isinstance(r, bool) for r in ready.values()):
+            raise ValueError
+        return ready, cited.union(doc.get("missing", []))
+    except (OSError, ValueError, KeyError, TypeError):
+        raise Refused(f"{where.status.name} cannot be read") from None
+
+
+def free_ids(doc, ledger, taken):
+    """The ids new items get, in order. Every id in the file is one prefix and a number; these count on from the highest
+    the file or the ledger ever had."""
+    known = {i["id"] for i in doc["items"]}.union(added_by_autopilot(ledger))
+    parts = [re.fullmatch(r"(.*?)(\d+)", name, re.A) for name in known]
+    if not parts or not all(parts) or len({m[1] for m in parts}) > 1:
+        raise Refused("roadmap.json has no single id scheme, so the autopilot cannot number a new item")
+    width = min(len(m[2]) for m in parts)
+    for n in itertools.count(max(int(m[2]) for m in parts) + 1):
+        if (name := f"{parts[0][1]}{n:0{width}d}") not in taken:
+            yield name
+
+
+def rank_below_operators(new, doc, ready, added):
+    """Lower new's confidence until it scores under every ready, unpinned item of the operator's in its stage group.
+    Why, when that takes it too low. Under, not level: a tie goes to the lower effort."""
+    roadmap = script("roadmap")
+    group, score = (lambda i: roadmap.rank_key(i, doc)[2]), (lambda i: roadmap.score(i, doc["scoring"]))
+    theirs = [i for i in doc["items"] if i["id"] not in added and not i["pinned"] and i["closed"] is None
+              and not i["never_queue"] and ready.get(i["id"], True) and group(i) == group(new)]
+    lowest = min(theirs, key=score, default=None)  # an item no sync has seen yet counts as ready
+    while lowest and score(new) >= score(lowest):
+        new["confidence"] = round(new["confidence"] - 0.01, 2)
+        if new["confidence"] < MIN_CONFIDENCE:
+            return f"confidence: it would rank above the operator's {lowest['id']}"
+    return None
+
+
+def revised(doc, changes):
+    """doc with each entry of changes ({item id: entry}) in the place of the item it has, and new ones at the end."""
+    here = {i["id"] for i in doc["items"]}
+    new = {**doc, "items": [changes.get(i["id"], i) for i in doc["items"]]
+           + [i for name, i in changes.items() if name not in here]}
+    if problems := script("roadmap").check(new):
+        raise Refused(f"the result would not be valid: {one_line(problems[0])}")
+    return new
+
+
+def write_revision(where, sha, doc, changes, rev, now, policy_id, **about):
+    """Write roadmap.json with changes in it, and its row in the ledger first: a change with no row would pass for the
+    operator's. sha is that of the bytes doc was read from; anything saved since refuses."""
+    data = (json.dumps(revised(doc, changes), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    old = {i["id"]: i for i in doc["items"]}
+    row = {"rev": rev, "time": stamp(now), "before": {name: old.get(name) for name in changes}, "after": changes,
+           **about, "policy_id": policy_id, "hsf": proc.hsf(),
+           "sha256": {"before": sha, "after": hashlib.sha256(data).hexdigest()}}
+    tmp = where.roadmap.with_name(where.roadmap.name + ".tmp")
+    size = where.ledger.stat().st_size if where.ledger.exists() else 0
+    try:
+        tmp.write_bytes(data)
+        shutil.copymode(where.roadmap, tmp)
+        # ponytail: a save in the instant between this read and the rename is lost; no editor takes a lock of ours
+        if hashlib.sha256(where.roadmap.read_bytes()).hexdigest() != sha:
+            raise Refused("roadmap.json was changed during this step; the next run tries again")
+        append(where.ledger, [row])
+        os.replace(tmp, where.roadmap)
+    except OSError as e:
+        if where.ledger.exists():
+            os.truncate(where.ledger, size)  # the revision did not happen
+        raise Refused(f"roadmap.json could not be written ({type(e).__name__})") from None
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def apply(settings, policy_id, factors=None, now=None):
+    """The row of one apply step: the entries of the newest reviewed proposal, checked again against roadmap.json as it
+    is now, become one revision. factors maps an item source to its calibration, 0.5 for a source with no record."""
+    dry, where, now = mode(settings) == "dry-run", places(), now or datetime.now(timezone.utc)
+    factors = {**dict.fromkeys(KINDS.values(), 0.5), **(factors or {})}
+    if not all(type(f) in (int, float) and 0.5 <= f <= 1 for f in factors.values()):
+        raise Refused("calibration: a factor must be a number from 0.5 to 1")
+    if (where.jobs.parent / "stop").exists() or os.path.lexists(where.state / "stopped.json"):
+        raise Refused("a stop file is there")
+    _, book = latest(where, now, "reviewed")
+    ledger = revisions(where)
+    if not book or any(r.get("proposal") == book["date"] for r in ledger):
+        return step_row("apply", "skipped", "no new reviewed proposal")
+    sha, doc = read_roadmap(where)
+    ready, taken = read_status(where)
+    entries, added = standing(book["entries"]), added_by_autopilot(ledger)
+    judge(entries, doc, ledger, book["signals"], room_today(settings, ledger, now.strftime("%Y-%m-%d")))
+    rev, names, items = len(ledger) + 1, free_ids(doc, ledger, taken), {i["id"]: i for i in doc["items"]}
+    changes, signals, why = {}, {}, {}
+    for e in standing(entries):
+        op, entry = e["op"], e["entry"]
+        if op == "supersede":
+            new = {**items[entry["id"]], "closed": {"as": "superseded", "reason": one_line(entry["reason"])}}
+        else:
+            given = entry if op == "add" else entry["fields"]
+            notes = f"autopilot: rev {rev}, signals {', '.join(entry['signals'])}, proposal {book['date']}"
+            new = new_item(entry, "", e["source"], notes) if op == "add" else {**items[entry["id"]], **given}
+            if "confidence" in given:  # a factor only lowers, and so must the rounding
+                new["confidence"] = min(given["confidence"], round(given["confidence"] * factors[new["source"]], 4))
+            if bad := rank_below_operators(new, doc, ready, added):
+                e["dropped"] = bad
+                continue
+            new["id"] = new["id"] or next(names)
+        changes[new["id"]] = new
+        signals[e["n"]], why[e["n"]] = entry["signals"], entry["reason" if op == "supersede" else "why"]
+    dropped = {e["n"]: e["dropped"] for e in entries if e["dropped"]}
+    if not changes:
+        return step_row("apply", "skipped", "no entry left to apply", dropped=dropped)
+    if dry:
+        revised(doc, changes)
+        return step_row("apply", would=changes, dropped=dropped)
+    write_revision(where, sha, doc, changes, rev, now, policy_id, proposal=book["date"], signals=signals, why=why)
+    return step_row("apply", rev=rev, changed=list(changes), dropped=dropped)
