@@ -150,6 +150,15 @@ def test_every_outcome_of_the_table():
             "RM-001", "D-2026-01-02-010", 100, "reverted", [101], "c0.p0"), got
 
 
+def test_the_jobs_own_pr_is_the_one_graded():
+    with world() as w:
+        w.merged(1, days=20, verdict="reverted")  # PR 10, the job's
+        w.job(1, "merged", pr=10)
+        w.pr(5, closes=1, merged=ago(days=30))  # an earlier PR that names the issue too, and is fine
+        w.step()
+        assert w.graded() == {1: "failure: reverted"} and lines(w.conf / "autopilot" / "grades.jsonl")[0]["pr"] == 10
+
+
 def test_a_merge_is_pending_for_fourteen_days():
     for days, want in ((13.99, {}), (14.01, {1: "ok: clean"})):
         with world() as w:
