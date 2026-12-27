@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_hermes_files as files  # noqa: E402
 from test_hermes_files import ROOT, START, hermes, raises  # noqa: E402
 
+hermes.os.fsync = lambda fd: None  # most of the time here; test_hermes_files.py proves the flush
 TOKEN = "1234567:" + "stand-in_token_" * 2
 SECRET = TOKEN.split(":")[1]
 USER, CHAT = 123456789, 987654321
@@ -57,7 +58,7 @@ class Api(socketserver.ThreadingTCPServer):
     def __init__(self, case):
         super().__init__(("127.0.0.1", 0), Handler)
         self.case, self.updates, self.calls, self.strays = case, [], [], []
-        self.script, self.refuse = {"getUpdates": [], "sendMessage": []}, {}
+        self.script, self.refuse, self.hold = {"getUpdates": [], "sendMessage": []}, {}, 0
         self.url = f"http://127.0.0.1:{self.server_address[1]}"
         threading.Thread(target=self.serve_forever, args=(0.05,), daemon=True).start()
 
@@ -75,6 +76,7 @@ class Api(socketserver.ThreadingTCPServer):
         self.updates = [u for u in self.updates if u["update_id"] >= params.get("offset", 0)]
         if not self.updates:
             self.case.now += params["timeout"]  # nothing to tell: the call is held for that long
+            time.sleep(self.hold)
         return 200, {"ok": True, "result": self.updates[:params["limit"]]}
 
     def handle_error(self, request, client_address):
@@ -489,7 +491,7 @@ def environment(**over):
 def test_it_runs_and_the_token_is_in_no_file_and_no_log():
     case = Chat()
     case.stop()
-    case.now = time.time()  # that process has a real clock
+    case.now, case.api.hold = time.time(), 0.2  # that process has a real clock
     case.beat()
     case.api.refuse = {"poison": 400}
     case.api.script["getUpdates"] = [(401, failed(401)), (302, b"", ("Location", f"/bot{TOKEN}/x"))]
@@ -505,7 +507,7 @@ def test_it_runs_and_the_token_is_in_no_file_and_no_log():
                               str(case.remote_out)], stdout=log, stderr=log, env=environment())
         try:
             until = time.monotonic() + 60
-            while not (len(case.sent) == 2 and case.inbox() and case.api.polls()[-1].get("offset")):
+            while not (len(case.sent) == 2 and case.inbox() and any("offset" in p for p in case.api.polls())):
                 assert p.poll() is None and time.monotonic() < until, (p.returncode, case.sent, out.read_text())
                 time.sleep(0.05)
         finally:

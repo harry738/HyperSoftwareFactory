@@ -2,7 +2,7 @@
 
 Usage, as the only process of its container (slice 6b of the design; until that exists nothing starts it):
 
-  python hermes.py   relay between Telegram and the drop folders /run/remote-in and /run/remote-out, without end
+  python hermes.py   relay between Telegram and the drop folders /run/remote-in and /run/remote-out until it is killed
 
   TELEGRAM_BOT_TOKEN   the bot's token, the only secret here. It is in no file and no log line that Hermes writes
   HERMES_USER_ID       the operator's numeric Telegram id
@@ -49,7 +49,7 @@ SETTINGS = {"TELEGRAM_BOT_TOKEN": r"[0-9]+:[A-Za-z0-9_-]+", "HERMES_USER_ID": r"
             "HERMES_CHAT_ID": r"[1-9][0-9]{0,15}"}  # a group's id is negative
 POLL = 50  # seconds that Telegram holds a getUpdates while it has nothing to tell
 REPLY_POLL, REPLY_WAIT = 2, 90  # the same for so long after a command: its reply would wait behind a long poll
-MARGIN = 10  # seconds on top of that until a call is given up
+MARGIN = 10  # seconds of silence on top of that until a call is given up
 BATCH = 20  # updates an answer
 ANSWER_MAX = 16 << 20  # bytes; far above BATCH of the largest messages, or a stranger could stop the polls with them
 HOLD_MAX, RETRY_AFTER_MAX = 60, 3600  # seconds: after failures in a row, and when Telegram itself asks for a time
@@ -451,8 +451,8 @@ class Telegram:
             "getUpdates",
             {"timeout": wait, "limit": BATCH, "allowed_updates": ["message", "edited_message"], **self.confirm}, wait,
             lambda got: type(got) is list and all(type(u) is dict and whole(u.get("update_id")) for u in got))
-        # An offset confirms what is below it, and Telegram forgets that. So only right after a batch: a quiet week later
-        # Telegram numbers on from a random update_id, and an old offset above it would confirm a command unread.
+        # An offset confirms what is below it, and Telegram forgets that. So only right after a batch: after a week
+        # without updates the next one has a random update_id, and an old offset above it would confirm it unread.
         self.confirm = {"offset": max(u["update_id"] for u in got) + 1} if got else {}
         return got
 
