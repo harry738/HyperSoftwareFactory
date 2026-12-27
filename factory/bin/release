@@ -83,7 +83,7 @@ def project():
         raise Refused(f"cannot read FACTORY_GH: {e}") from None
     if not gh:
         raise Refused("FACTORY_GH is set and names no program")
-    folder = layout["jobs"].parent / "releases"
+    folder = (layout["jobs"].parent / "releases").absolute()  # git gets it while it runs in the clone
     return Project(folder, layout["repo"], layout["jobs"], config["base_branch"], config, gh)
 
 

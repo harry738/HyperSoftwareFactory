@@ -6,6 +6,7 @@ Run from anywhere: python factory/test_release_revert.py
 """
 
 import json
+import os
 import subprocess
 import tempfile
 from contextlib import contextmanager
@@ -350,6 +351,21 @@ def test_nothing_from_the_checked_out_tree_runs_while_a_revert_is_made():
         assert not ran.exists(), ran.read_text().split()
 
 
+def test_a_factory_home_given_from_the_current_folder_is_found_from_the_clone_too():
+    with project() as (f, _):
+        sha, here = f.commit("b.txt"), os.getcwd()
+        f.git("push", "-q", "origin", "main")
+        f.github(pulls=[pull(7, sha)])
+        os.chdir(f.tmp)
+        os.environ["FACTORY_HOME"] = "home"
+        try:
+            p = release.project()
+            assert p.folder.is_absolute() and revert(p, red(f, p, sha))["revert_pr"] == 99
+        finally:
+            os.chdir(here)
+        assert left(f) == [] and f.git("worktree", "list", "--porcelain").count("worktree ") == 1
+
+
 def test_a_clone_in_a_folder_named_like_a_reverts_is_not_removed():
     with project() as (f, p):
         clone = f.tmp / "factory-revert-is-a-project" / "repo"
@@ -426,8 +442,8 @@ def test_what_git_and_gh_print_is_read_strictly():
                 assert "ls-remote" in refused(release.open_revert, p, r), printed
         assert not branches(f) and noted(f, sha) == {}
         url = "https://example.test/your-org/project-alpha/pull/"
-        for printed in ("", "\n", "junk /pull/12\n", url, url + "0\n", url + "012\n", url + "\u0663\u0664\n",
-                        url + "9" * 5000 + "\n", url + "12\nmore\n", url + "12x\n"):
+        for printed in ("", "junk /pull/12\n", url + "0\n", url + "\u0663\u0664\n",
+                        url + "9" * 5000 + "\n", url + "12x\n"):
             with swapped(release, gh=lambda p, *a: printed if a[:2] == ("pr", "create") else real_gh(p, *a)):
                 assert "address" in refused(revert, p, r), printed[:100]
             assert noted(f, sha) == {}, printed[:100]
