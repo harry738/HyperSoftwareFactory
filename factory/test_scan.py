@@ -276,6 +276,8 @@ def test_a_finding_the_engine_cannot_read_fails():
         for name, report, code in [("secrets", leaks(("r", path, line)), 3), ("sast", semgrep(("r", path, line, "INFO")), 0)]:
             verdict, problems, _ = judged({**BLOCK_ALL, name: "report"}, files=files, **{name: (code, report)})
             assert verdict == "FAIL" and problems, (name, path, line)
+    got = judged(files={"a.py": b"one\ntwo"}, secrets=(3, leaks(("r", "a.py", 2))))
+    assert not got[1] and [f.line for f in got[2]["secrets"].new] == [2], "a last line may have no newline"
     # refused by its name: a reader that joins it to a folder would find a file
     for path in ("../a.py", "x/../a.py", "/etc/passwd", "./a.py", "x/./a.py", "x//a.py", "a.py/", "a.py/.", "..", ".", ""):
         for name, report, code in [("secrets", leaks(("r", path, 1)), 3), ("sast", semgrep(("r", path, 1, "INFO")), 0),
@@ -422,7 +424,7 @@ def test_the_one_line_of_a_new_file_is_added():
 
 
 def test_a_range_finding_that_adds_nothing_is_not_new():
-    for row in ("-token = one", " keep", "+++ b/a.py", "@@ -1,3 +1,2 @@", "commit " + "1" * 40):
+    for row in ("-token = one", " keep", "+++ b/a.py", "@@ -1,3 +1,2 @@", "commit " + "1" * 40, ""):  # "": after the last
         verdict, problems, diffs = ranged(("key", "range.patch", ROW[row]))
         assert verdict == "PASS" and not problems and diffs["secrets"].new == [], (row, problems, diffs)
 
@@ -460,7 +462,7 @@ def test_a_range_report_or_patch_that_does_not_fit_fails():
         verdict, problems, _ = ranged(found)
         assert verdict == "FAIL" and problems, found
     for patch in (HEAD + b"@@ -1 +1,3 @@\n x\n+y\n", HEAD + b"@@ -1 +1,3 @@\n x\n+y", HEAD + b"@@ -1,2 +1 @@\n+x\n+y\n-z\n",
-                  HEAD + b"@@ -1 +1 @@\nx\n",
+                  HEAD + b"@@ -1 +1 @@\nx\n", HEAD + b"@@ -1,2 +1 @@\n+x\n-y\n",
                   b"commit 3\n\ndiff --cc a\n--- a/a\n+++ b/a\n@@@ -1,1 -1,1 +1,2 @@@\n  x\n++y\n"):
         verdict, problems, _ = ranged(("key", "range.patch", 1), patch=patch)
         assert verdict == "FAIL" and "range.patch" in problems[0], (patch, problems)
@@ -521,7 +523,7 @@ def history(message, *commits):
             stream += b"D %s\n" % path.encode() if data is None else (
                 b"M %s inline %s\ndata %d\n%s\n" % (mode, path.encode(), len(data), data))
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, LC_ALL="C")  # its texts are translated
     with tempfile.TemporaryDirectory(prefix="scan-") as repo:
         def git(*args, **more):
             done = subprocess.run(["git", "-C", repo, *args], env=env, capture_output=True, timeout=120, **more)
@@ -638,12 +640,7 @@ def test_severity_against_the_policy_of_each_kind():
             (deps, critical, "8.9", "PASS"), (deps, critical, "9.0", "FAIL"),
             (deps, "block", "0.1", "FAIL"), (deps, "report", "10.0", "PASS"),
             # no usable score (a malicious-package advisory has none): it blocks, it is not low
-            *((deps, at, score, "FAIL") for at in (high, critical) for score in (
-                "", None, "0.0", "-1", "nan", "HIGH", 5.0,
-                # float() takes these, and none is a CVSS score: 0.0 to 10.0, in ASCII digits
-                "inf", "1e400", "1e0", " 5 ", "5\n", "+5.0", "0_5", "3_0", "5.", ".5", "\u0663", "\u0660.\u0665", "10.1", "11",
-                "05.0")),
-            (deps, critical, "10", "FAIL"), (deps, high, "5", "PASS"), (deps, high, "6.99", "PASS"),
+            *((deps, at, score, "FAIL") for at in (high, critical) for score in ("", None, "0.0", "-1", "nan", "HIGH", 5.0)),
             (sast, error, "INFO", "PASS"), (sast, error, "WARNING", "PASS"), (sast, error, "LOW", "PASS"),
             (sast, error, "MEDIUM", "PASS"), (sast, error, "ERROR", "FAIL"), (sast, error, "HIGH", "FAIL"),
             (sast, error, "CRITICAL", "FAIL"), (sast, error, "SOMETHING-NEW", "FAIL"),
@@ -652,8 +649,19 @@ def test_severity_against_the_policy_of_each_kind():
         assert got == verdict and not problems, (call.__name__, policy, severity, problems)
         (diff,) = [d for d in diffs.values() if d.new]
         assert len(diff.new) == 1 and len(diff.blocking) == (verdict == "FAIL"), diff
-        if policy == critical and severity not in ("8.9", "9.0", "10"):
-            assert diff.new[0].severity is None, diff
+
+
+def test_a_score_is_a_decimal_from_0_to_10():
+    """float() takes more texts than that. None of them is a score osv-scanner writes, so its severity is unknown."""
+    for scores, severity in [(("9.0", "9.8", "10", "10.0"), "critical"), (("7.0", "7", "8.9"), "high"),
+                             (("4.0", "5", "6.99"), "medium"), (("0.1", "3.9"), "low"),
+                             (("0", "0.0", "", None, 5, 5.0, True, "-1", "+5.0", "nan", "inf", "Infinity", "1e400", "1e0", " 5 ",
+                               "5\n", "0_5", "3_0", "5.", ".5", "05.0", "0x9", "10.1", "11", "99.9", "\u0663", "\u0660.\u0665",
+                               "\u0669.\u0668", "\uff15"), None)]:
+        for score in scores:
+            got = judged({**BLOCK_ALL, "deps": {"block_at": "critical"}}, deps=(1, osv(("l", "npm", "p", "1", "V", score))))
+            assert not got[1] and [f.severity for f in got[2]["deps"].new] == [severity], (score, got)
+            assert got[0] == ("FAIL" if severity in (None, "critical") else "PASS"), (score, got)
 
 
 def test_one_blocking_finding_among_others_fails():
