@@ -342,6 +342,14 @@ def test_a_run_that_is_never_listed_is_sent_once_more_and_then_failed():
         s.step(9)
         assert s.state == "rolling-back" and "no run" in s.last["reason"]
         assert [x[0] for x in s.platform.sent].count("deploy") == 2
+    with site("staging") as (f, s):
+        push(f, "b.txt")
+        s.platform.says["deploy"] = "pending"
+        s.step(0)
+        s.step(4.5)
+        assert len(s.platform.sent) == 2 and s.state == "deploying-staging"
+        s.platform.says["deploy"] = "success"  # both are there now: the first was only listed very late
+        assert "two runs" in refused(s.step, 5) and held(f)["why"] == "duplicate" and len(s.platform.sent) == 2
 
 
 def test_a_step_that_died_around_the_dispatch_asks_before_it_sends():

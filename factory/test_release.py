@@ -375,7 +375,8 @@ ALLOWED = {
     "rolling-back": {"rolled-back", "rollback-failed"},
     "ci-red": {"reverted", "abandoned"},
 }
-TERMINAL = {"watched", "superseded", "healthy", "rolled-back", "rollback-failed", "reverted", "abandoned"}
+TERMINAL = {"watched", "superseded", "healthy", "rolled-back", "rollback-failed", "reverted", "abandoned", "rehearsed",
+            "rehearsal-failed"}
 
 
 def test_only_the_moves_in_the_table_are_allowed():
