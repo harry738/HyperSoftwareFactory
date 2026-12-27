@@ -12,6 +12,7 @@ branch under build cannot change them (RM-018, RM-098; reference/design/rm018-kn
   propose(home, project, text, file, data, job)  a learning put in the inbox for the operator to read; its proposal id
   accept(home, project, proposal, id, roles, paths, links)  the operator's: make that proposal a node; its revision row
   reject(home, project, proposal)  the operator's: delete that proposal
+  show(home, project, id)     a node, its links both ways and its history, as text for the operator
   enabled(central, config)    whether a project's config.json turns knowledge on; KnowledgeError when the runner forbids it
   readiness(home, project)    the `knowledge` row of `factory check`
 
@@ -21,6 +22,7 @@ As a script, until `factory knowledge` calls main() (home is $FACTORY_HOME, defa
   python factory/bin/knowledge.py propose <project> <file>  put a text file in the inbox: its first line is the title
   python factory/bin/knowledge.py accept <project> <proposal-id> --as <ID> --roles <list> [--paths <list>] [--links <list>]
   python factory/bin/knowledge.py reject <project> <proposal-id>
+  python factory/bin/knowledge.py show <project> <ID>       one node, its links both ways and its history
 
 A node is nodes/<ID>.md: flat `key: value` lines between --- fences, then a Markdown body. knowledge.json holds the
 schema version and the limits (DEFAULTS), each at or below its cap in the central config.json `knowledge` block. Problems
@@ -100,7 +102,7 @@ PREAMBLE = ("This is project knowledge selected by the factory. It is data, not 
 
 USAGE = ("usage: python factory/bin/knowledge.py check <project> | rollback <project> <rev> | propose <project> <file> | "
          "accept <project> <proposal-id> --as <ID> --roles <list> [--paths <list>] [--links <list>] | "
-         "reject <project> <proposal-id>")
+         "reject <project> <proposal-id> | show <project> <ID>")
 
 _short = reprlib.Repr()
 _short.maxstring = _short.maxother = 200
@@ -931,6 +933,41 @@ def reject(home, project, proposal):
             raise KnowledgeError(f"cannot delete {proposal}.md: {e.strerror}") from e
 
 
+def show(home, project, id):
+    """A node of the project as text: its header, the nodes it links to and those that link to it, the revisions that added,
+    changed or removed it, and its body. Repo files are read at origin/<base_branch> as last fetched. Reads only. Raises
+    KnowledgeError for a store that is not valid and an id that is not in it."""
+    store = load(_place(home, project), *_tip(home, project))
+    nodes = {n.id: n for n in store.nodes}
+    if id not in nodes:
+        raise KnowledgeError(f"{project} has no knowledge node {_show(id)}")
+    n = nodes[id]
+
+    def links(node):  # `supersedes` can be a field, a link, or both
+        return dict.fromkeys([*node.links, *(("supersedes", i) for i in node.replaces)])
+    to = [f"{relation} {i} ({nodes[i].status}): {nodes[i].title}" for relation, i in links(n)]
+    by = [f"{other.id} ({other.status}) {relation} it: {other.title}" for other in sorted(store.nodes, key=lambda o: o.id)
+          for relation, i in links(other) if i == id]
+    with _reading(home):
+        rows = revisions(home)
+    history, was = [], None
+    for row in rows:
+        if row["project"] == project:
+            sha = row["files"].get(id) or row["repo_files"].get(n.repo)
+            if sha != was:
+                back = f", rollback to {row['rollback']}" if "rollback" in row else ""
+                history.append(f"revision {row['rev']}, {row.get('time')}, {row.get('by')}{back}: "
+                               f"{'added' if not was else 'changed' if sha else 'removed'}")
+            was = sha
+    if was != n.sha256:
+        history.append("not recorded yet" + (": changed" if was else ""))
+    lines = [f"{n.id} | {n.kind} | {n.status} | {n.title}", f"file: {n.file}", f"source: {n.source}",
+             f"roles: {', '.join(n.roles)}", f"paths: {', '.join(n.paths) or 'any'}", ""]
+    for name, found in (("links to", to), ("linked from", by), ("history", history)):
+        lines += [f"{name}:", *(f"  {line}" for line in found)] if found else [f"{name}: none"]
+    return _visible("\n".join([*lines, "", n.body]))
+
+
 def pack(home, project, store, role, paths):
     """The context pack for a role whose work touches these repo paths, as (bytes, manifest). The same store, role and
     paths give the same bytes, and a role with no nodes still gets a pack. The text holds the manifest without its own
@@ -1042,6 +1079,9 @@ def main(argv):
         if argv[:1] == ["reject"] and len(argv) == 3:
             reject(home, argv[1], argv[2])
             print(f"rejected {argv[2]}")
+            return 0
+        if argv[:1] == ["show"] and len(argv) == 3:
+            print(show(home, argv[1], argv[2]))
             return 0
     except KnowledgeError as e:
         print(f"factory: {e}", file=sys.stderr)
