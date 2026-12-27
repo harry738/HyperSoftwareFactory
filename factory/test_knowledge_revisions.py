@@ -345,6 +345,19 @@ def test_a_writer_never_writes_through_what_is_there():
         edit(at, "INC-0009.md", node("INC-0009", "Later."))
         knowledge.rollback(at, ALPHA, 2)
         assert victim.read_bytes() == before and load(at)
+        real, raced = knowledge._delete, []
+
+        def race(path):
+            real(path)
+            if path.name == ".INC-0009.md.tmp" and not raced:  # put there again, between the delete and the write
+                raced.append(os.link(victim, path))
+        edit(at, "INC-0009.md", node("INC-0009", "Later still."))
+        knowledge._delete = race
+        try:
+            refused(lambda: knowledge.rollback(at, ALPHA, 2), "^the rollback stopped part way, so run it again: File exists$")
+        finally:
+            knowledge._delete = real
+        assert raced and victim.read_bytes() == before
 
 
 def test_load_waits_for_a_writer():
@@ -396,6 +409,34 @@ def test_history_is_enough_to_build_a_pack_again():
         with home({f"{i}.md": blobs(at)[h] for i, h in row["files"].items()}, conf=blobs(at)[row["knowledge_json"]]) as again:
             (again / "knowledge-revisions.jsonl").write_bytes(b"".join(lines[:manifest["revision"]]))
             assert knowledge.pack(again, ALPHA, load(again), manifest["role"], manifest["paths"]) == first
+
+
+def test_what_is_no_factory_home_is_refused():
+    with home(FILES) as at:
+        store = load(at)
+        for bad in (None, 5, b"x", "\0", "a\0b"):
+            for do in (lambda: knowledge.pack(bad, ALPHA, store, "builder", []), lambda: knowledge.record(bad, ALPHA, store),
+                       lambda: knowledge.rollback(bad, ALPHA, 1)):
+                refused(do, "^no project 'project-alpha' with a config.json; onboard it first$")
+            refused(lambda: knowledge.revisions(bad), "^cannot read knowledge-revisions.jsonl: the factory home is not a path$")
+        for bad in (None, {}, "x"):
+            refused(lambda: knowledge.problems(bad), "^the store is not one that load.. returned$")
+        assert rows(at) == []
+
+
+def test_a_broken_install_writes_no_row():
+    # hsf() raises for a VERSION that is no version, or is not there: its text names a local path.
+    with home(FILES) as at:
+        real = knowledge.proc.hsf
+        for error in (ValueError(f"{at}/VERSION is not a SemVer 2.0.0 version"), FileNotFoundError(2, "No such file", f"{at}/VERSION")):
+            def broken():
+                raise error
+            knowledge.proc.hsf = broken
+            try:
+                assert refused(lambda: record(at), "") == "factory/VERSION does not hold HSF's version, so no row can be written"
+            finally:
+                knowledge.proc.hsf = real
+        assert rows(at) == [] and record(at) == 1
 
 
 if __name__ == "__main__":

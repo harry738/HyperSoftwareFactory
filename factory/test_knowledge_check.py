@@ -98,6 +98,15 @@ def test_a_limit_above_the_central_cap_is_refused():
         == "knowledge.json: max_nodes: 500 is above the central limit of 1"
 
 
+def test_a_limit_that_is_no_whole_number_is_not_within_the_cap():
+    limits, cap = knowledge.knowledge_limits_problem, {"knowledge": {"max_nodes": 5}}
+    for bad in (float("nan"), float("inf"), float("-inf"), True, False, 1.0, "9", None, [], {}, 0, -1):
+        assert limits(cap, {"max_nodes": bad}) == "knowledge.json: max_nodes: give it as a positive whole number", bad
+    for bad in (None, 5, "x", [], [("max_nodes", 1)]):
+        for central in (cap, {}):
+            assert limits(central, bad) == "knowledge.json is not a JSON object", bad
+
+
 def test_a_capped_store_does_not_load():
     def tried(cap, conf=None):
         with home(NODES, conf={"version": 1, **(conf or {})}, central={"runner": "docker", "knowledge": cap}) as at:

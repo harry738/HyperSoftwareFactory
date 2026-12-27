@@ -5,7 +5,9 @@ import contextlib
 import json
 import os
 import subprocess
+import tempfile
 import time
+from pathlib import Path
 
 from test_knowledge import home, ids, knowledge, links_work, node
 from test_knowledge_check import main
@@ -296,6 +298,10 @@ def test_a_pack_is_built_again_after_the_base_moved():
         assert knowledge.replay(at, ALPHA, first[1], clone) == first and len(rows(at)) == 2
         refused(lambda: knowledge.replay(at, ALPHA, {**first[1], "base": moved}, clone), "is not the one that the manifest describes$")
         refused(lambda: knowledge.replay(at, ALPHA, first[1]), "there is no clone and base commit to read them from$")
+        # A manifest that names no nodes cannot lend revision 1's number to what another base has.
+        short = {k: first[1][k] for k in ("revision", "base", "role", "paths")}
+        assert knowledge.replay(at, ALPHA, short, clone) == first
+        refused(lambda: knowledge.replay(at, ALPHA, {**short, "base": moved}, clone), "is not the one that the manifest describes$")
 
 
 def test_an_enclosing_repository_is_not_the_clone():
@@ -318,15 +324,48 @@ def test_an_enclosing_repository_is_not_the_clone():
             print("skip: no symlinks here")
 
 
+def test_a_separator_in_the_path_does_not_lift_the_ceiling():
+    # git splits GIT_CEILING_DIRECTORIES there, and nothing quotes it: the ceiling would be two folders that are not above.
+    before = tempfile.gettempdir()
+    with tempfile.TemporaryDirectory(prefix="knowledge-test-") as top:
+        odd = Path(top) / f"a{os.pathsep}b"
+        odd.mkdir()
+        tempfile.tempdir = str(odd)
+        try:
+            with project({"docs/adr/x.md": node("ADR-0666")}) as (at, base):
+                (at / "work" / ALPHA / "repo" / ".git").rename(at / ".git")
+                assert git(at, "rev-parse", "origin/main") == base
+                refused(lambda: load(at, base), "^the pinned base commit .* cannot be read in the project's clone$")
+                assert "there is no clone and base commit" in main(at, "check", ALPHA)[1]
+        finally:
+            tempfile.tempdir = before
+
+
+def test_a_clone_that_is_no_path_is_refused():
+    with project({"docs/adr/2.md": node("ADR-0002")}) as (at, base):
+        for bad in (5, b"x", [], "\0", "a\0b"):
+            refused(lambda: knowledge.load(at / "projects" / ALPHA, bad, base), "^the pinned base commit .* cannot be read in the project's clone$")
+        for branch in ("a\0b", "\ud800", 5, ["main"], "--help", ""):  # from the project's config.json
+            (at / "projects" / ALPHA / "config.json").write_text(json.dumps({"knowledge": {"enabled": True}, "base_branch": branch}))
+            assert "there is no clone and base commit" in main(at, "check", ALPHA)[1], branch
+
+
 def test_the_clone_is_read_whatever_the_environment_says():
     with project({"docs/adr/2.md": node("ADR-0002")}) as (at, base):
         with project({"docs/adr/2.md": node("ADR-0666")}) as (other, there):
-            os.environ["GIT_DIR"] = str(other / "work" / ALPHA / "repo" / ".git")  # as in a git hook
-            try:
-                assert ids(load(at, base)) == ["ADR-0002"]
-                refused(lambda: load(at, there), "cannot be read in the project's clone$")
-            finally:
-                del os.environ["GIT_DIR"]
+            theirs = other / "work" / ALPHA / "repo" / ".git"
+            for name, value in (("GIT_DIR", theirs), ("GIT_COMMON_DIR", theirs), ("GIT_WORK_TREE", other), ("GIT_NAMESPACE", "x"),
+                                ("GIT_OBJECT_DIRECTORY", theirs / "objects"), ("GIT_ALTERNATE_OBJECT_DIRECTORIES", theirs / "objects")):
+                os.environ[name] = str(value)  # as in a git hook
+                passed, real = [], subprocess.run
+                subprocess.run = lambda *args, **more: passed.append(more["env"]) or real(*args, **more)
+                try:
+                    assert ids(load(at, base)) == ["ADR-0002"], name
+                    refused(lambda: load(at, there), "cannot be read in the project's clone$")
+                finally:
+                    subprocess.run = real
+                    del os.environ[name]
+                assert passed and not any(name in env for env in passed), name
 
 
 def test_the_base_is_what_origin_has():
@@ -360,6 +399,57 @@ def test_a_recorded_hand_edit_names_the_repo_files_it_read():
         assert main(at, "rollback", ALPHA, "2") == (0, "knowledge of project-alpha is revision 2 again, recorded as revision 4\n", "")
         (folder(at) / "knowledge.json").write_text("{")  # one that does not say what it reads: as the last row had it
         assert main(at, "rollback", ALPHA, "1")[0] == 0 and rows(at)[4]["knowledge_json"] == sha("{")
+
+
+def test_a_store_from_before_an_operators_command_is_no_change():
+    # A stage reads the store at the round's pinned base, the operator changes it, and the stage packs what it read. The pack
+    # needs a row of its own, and that row says nothing about the folder: nobody took the operator's change back.
+    def accept(at):
+        knowledge.accept(at, ALPHA, knowledge.propose(at, ALPHA, "A learning", "f.md", b"x"), "INC-0100", "all")
+
+    def rollback(at):
+        knowledge.rollback(at, ALPHA, 1)
+    for command, edited in ((accept, False), (rollback, False), (accept, True), (rollback, True)):
+        with project({"docs/adr/1.md": node("ADR-0001")}, {"INV-0007.md": node("INV-0007")}) as (at, pinned):
+            tip = commit(at, {"README.md": "main moved on"})
+            knowledge.record(at, ALPHA, load(at, tip))
+            edit(at, "INC-0004.md", node("INC-0004"))
+            if not edited:
+                knowledge.record(at, ALPHA, load(at, tip))
+            stage = load(at, pinned)
+            if edited:  # the stage alone read this edit: no row has it, and it is an edit by hand
+                edit(at, "INC-0004.md", node("INC-0004", "Edited again."))
+            command(at)
+            last, before = rows(at)[-1], len(rows(at))
+            data, manifest = knowledge.pack(at, ALPHA, stage, "builder", [])
+            own = rows(at)[-1]
+            assert (manifest["revision"], len(rows(at)), own["base"]) == (before + 1, before + 1, pinned)
+            assert (own["by"], own["older"]) == ("hand-edit" if edited else "pack", True)
+            assert own["files"]["INC-0004"] == sha(node("INC-0004")) and [own[k] for k in ("added", "changed", "removed")] == [[], [], []]
+            assert knowledge.pack(at, ALPHA, stage, "builder", []) == (data, manifest)
+            assert knowledge.replay(at, ALPHA, manifest, at / "work" / ALPHA / "repo") == (data, manifest)
+            assert knowledge.readiness(at, ALPHA)["what"].endswith(f", revision {last['rev']}")
+            assert knowledge.record(at, ALPHA, load(at, tip)) == last["rev"] and len(rows(at)) == before + 1
+            if command is accept:
+                history = knowledge.show(at, ALPHA, "INC-0100").split("history:\n")[1].split("\n\n")[0]
+                assert history == f"  revision {last['rev']}, {last['time']}, operator: added"
+            knowledge.rollback(at, ALPHA, last["rev"])
+            assert [r["by"] for r in rows(at)[before + 1:]] == ["operator"]  # no edit by hand before it
+
+
+def test_a_row_for_an_older_store_keeps_the_version_a_stage_read():
+    with project({"x": "1"}, {"INV-0007.md": node("INV-0007")}) as (at, base):
+        edit(at, "INV-0007.md", node("INV-0007", "Read by a stage."))
+        stage = load(at, base)
+        edit(at, "INV-0007.md", node("INV-0007", "And changed at once."))
+        knowledge.record(at, ALPHA, stage)
+        assert knowledge.readiness(at, ALPHA)["what"] == "project knowledge: 1 node, not recorded yet"  # the folder's is not
+        assert knowledge.show(at, ALPHA, "INV-0007").split("history:\n")[1].split("\n\n")[0] \
+            == f"  revision 1, {rows(at)[0]['time']}, hand-edit: a version that a stage had read before a change\n  not recorded yet"
+        knowledge.rollback(at, ALPHA, 1)
+        assert [(r["by"], r.get("older"), r["added"], r["changed"]) for r in rows(at)] == [
+            ("hand-edit", True, [], []), ("hand-edit", None, ["INV-0007"], []), ("operator", None, [], ["INV-0007"])]
+        assert load(at, base).nodes[0].body == "Read by a stage."
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 Run: python factory/test_knowledge_inbox.py. Uses git in one test; needs no Docker, network or model."""
 
 import contextlib
+import io
 import json
 import re
 import threading
@@ -209,6 +210,9 @@ def test_a_number_is_not_used_twice():
         knowledge.reject(at, ALPHA, "PROP-operator-001")
         assert inbox(at) == {} and propose(at, job="operator") == "PROP-operator-003"
         assert propose(at, job="operator-1") == "PROP-operator-1-001"  # another job's count
+        knowledge.reject(at, ALPHA, "PROP-operator-003")
+        (at / "work" / ALPHA / "jobs" / "events.jsonl").unlink()  # the revision that has the node names it too
+        assert propose(at, job="Operator") == "PROP-Operator-003"
 
 
 def test_the_operator_never_runs_out_of_numbers():
@@ -237,9 +241,26 @@ def test_an_open_proposal_is_never_written_over():
         Path.is_symlink = lambda self: self.name == path.name or real(self)
         try:
             refused(lambda: propose(at), "^cannot write PROP-012-fix-lock-001.md: File exists$")
+            assert [(e["result"], e["proposal"], e["why"]) for e in events(at)] \
+                == [("refused", None, "cannot write PROP-012-fix-lock-001.md: File exists")]
         finally:
             Path.is_symlink = real
         assert path.read_text() == "kept"
+
+
+def test_a_proposal_that_was_cut_short_is_taken_back():
+    class Full(io.FileIO):
+        def write(self, data):  # what is buffered fails when it is flushed, and again when the file is closed
+            raise OSError(28, "No space left on device")
+    with home() as at:
+        real = Path.open
+        Path.open = lambda self, *a, **k: io.BufferedWriter(Full(self, a[0])) if self.name.startswith("PROP-") else real(self, *a, **k)
+        try:
+            refused(lambda: propose(at), "^cannot write PROP-012-fix-lock-001.md: No space left on device$")
+        finally:
+            Path.open = real
+        assert inbox(at) == {} and [e["result"] for e in events(at)] == ["refused"]
+        assert propose(at) == "PROP-012-fix-lock-001"
 
 
 def test_what_is_no_text_is_refused():
@@ -411,12 +432,61 @@ def test_an_accept_that_was_killed_is_finished_and_not_done_twice():
                 unchanged(at, lambda: accept(at, proposal, "INC-0010"), "was stopped half way")
             else:
                 assert record(at) == 2
-                unchanged(at, lambda: accept(at, proposal, "INC-0010"), f"^{proposal} is INC-0009 already: accept it in the same words, or reject it$")
+                unchanged(at, lambda: accept(at, proposal, "INC-0010"), f"^{proposal} is INC-0009 already: accept it in the same words$")
+                unchanged(at, lambda: knowledge.reject(at, ALPHA, proposal), f"^{proposal} is accepted already, as revision 2: run that accept again")
             if function != "_write":
                 unchanged(at, lambda: accept(at, proposal, roles="all"), f"^{proposal} is INC-0009 already")
             assert accept(at, proposal)["rev"] == 2 and inbox(at) == {}
             assert [(r["by"], r["added"]) for r in rows(at)[1:]] == [("operator", ["INC-0009"])] and record(at) == 2
             assert [e["result"] for e in events(at)] == ["proposed", "accepted"]
+
+
+def test_an_accepted_proposal_is_not_rejected():
+    # Its node names it: rejected, it would leave a log that says no such proposal was accepted, and its number for another.
+    def edited(at):
+        edit(at, "INC-0009.md", node("INC-0009", "The operator's own words."))
+        assert record(at) == 3
+
+    def rolled_back(at):
+        knowledge.rollback(at, ALPHA, 1)
+
+    def retaken(at):
+        rolled_back(at)
+        edit(at, "INC-0009.md", node("INC-0009", "Another node of that id."))
+    for since in (lambda at: None, edited, rolled_back, retaken):
+        with home(FILES) as at:
+            record(at)
+            proposal = propose(at)
+            with killed("_event", "accepted"):
+                accept(at, proposal)
+            since(at)
+            unchanged(at, lambda: knowledge.reject(at, ALPHA, proposal), f"^{proposal} is accepted already, as revision 2: run that accept again")
+            unchanged(at, lambda: accept(at, proposal, "INC-0010"), f"^{proposal} is (INC-0009|revision 2) already: accept it in the same words$")
+            unchanged(at, lambda: accept(at, proposal, roles="all"), f"^{proposal} is (INC-0009|revision 2) already: ")
+            nodes, count = files(at), len(rows(at))
+            assert accept(at, proposal)["rev"] == 2 and inbox(at) == {}
+            assert files(at) == nodes and len(rows(at)) == count  # the inbox was all that was left to do
+            assert [e["result"] for e in events(at)] == ["proposed", "accepted"] and propose(at) == "PROP-012-fix-lock-002"
+
+
+def test_an_accepted_proposal_that_cannot_be_deleted_is_not_rejected():
+    # Windows: another program that holds the file open is enough.
+    with home(FILES) as at:
+        record(at)
+        proposal, real = propose(at), knowledge._delete
+
+        def held(path):
+            if path.name == f"{proposal}.md":
+                raise PermissionError(13, "Permission denied", str(path))
+            real(path)
+        knowledge._delete = held
+        try:
+            why = refused(lambda: accept(at, proposal), "^.* is accepted as INC-0009, revision 2, but still open; run it again: Permission denied$")
+        finally:
+            knowledge._delete = real
+        assert str(at) not in why
+        unchanged(at, lambda: knowledge.reject(at, ALPHA, proposal), "is accepted already, as revision 2")
+        assert accept(at, proposal)["rev"] == 2 and inbox(at) == {} and "rejected" not in [e["result"] for e in events(at)]
 
 
 def test_an_accept_that_was_killed_can_be_rolled_back():
@@ -437,6 +507,45 @@ def test_a_proposal_that_cannot_be_logged_is_not_made():
         (at / "work" / ALPHA / "jobs" / "events.lock").mkdir()
         refused(lambda: propose(at), "^cannot open events.lock: ")
         assert inbox(at) == {}
+
+
+def test_jobs_that_differ_only_in_case_share_their_numbers():
+    # Windows: PROP-operator-001.md and PROP-OPERATOR-001.md are one file.
+    with home() as at:
+        names = [propose(at, job=job) for job in ("operator", "OPERATOR", "Operator")]
+        assert names == ["PROP-operator-001", "PROP-OPERATOR-002", "PROP-Operator-003"] and sorted(inbox(at)) == sorted(f"{n}.md" for n in names)
+        for name in names:
+            knowledge.reject(at, ALPHA, name)
+        assert propose(at, job="OPERATOR") == "PROP-OPERATOR-004"  # and in the log
+
+
+def test_a_proposal_with_no_row_is_taken_back():
+    def broken():
+        raise ValueError(f"{at}/VERSION is not a SemVer 2.0.0 version")
+
+    def stopped():
+        raise KeyboardInterrupt
+    with home(FILES) as at:
+        record(at)
+        source, real = at / "lesson.md", knowledge.proc.hsf
+        source.write_text(TEXT)
+        kept = propose(at)
+        try:
+            knowledge.proc.hsf = broken
+            why = "factory/VERSION does not hold HSF's version, so no row can be written"
+            assert main(at, "propose", ALPHA, str(source)) == (1, "", f"factory: {why}\n")
+            for do in (lambda: propose(at), lambda: accept(at, kept), lambda: knowledge.reject(at, ALPHA, kept)):
+                assert unchanged(at, do, "") == why
+            assert load(at) and list(inbox(at)) == [f"{kept}.md"]
+            knowledge.proc.hsf = stopped  # Ctrl-C
+            try:
+                propose(at)
+            except KeyboardInterrupt:
+                pass
+        finally:
+            knowledge.proc.hsf = real
+        assert list(inbox(at)) == [f"{kept}.md"] and len(events(at)) == 1
+        assert accept(at, kept)["rev"] == 2
 
 
 def test_reject_deletes_it_and_says_so():
