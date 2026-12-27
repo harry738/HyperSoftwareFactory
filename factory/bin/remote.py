@@ -30,6 +30,7 @@ import math
 import os
 import re
 import secrets
+import signal
 import struct
 import sys
 import time
@@ -37,7 +38,7 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import NamedTuple
+from typing import Callable, NamedTuple
 
 import evidence  # the canonical hash and HMAC of a chained entry, factory/bin/evidence.py
 import proc  # helpers shared by the factory scripts, factory/bin/proc.py
@@ -982,7 +983,7 @@ def _alone(folder):
 # ---- Host commands ---------------------------------------------------------
 
 REMOTE_IN, REMOTE_OUT = "/run/remote-in", "/run/remote-out"  # where control mounts the two drop folders
-USAGE = "usage: factory remote init | enroll | unlock | reset-state | audit verify"
+USAGE = "usage: factory remote init | enroll | unlock | reset-state | audit verify | serve [--once]"
 
 
 def _present(h, **kept):
@@ -1104,17 +1105,39 @@ def _verify(h):
 HOST = {"init": _init, "enroll": _enroll, "unlock": _unlock, "reset-state": _reset, "audit verify": _verify}
 
 
-def main(argv, home, remote_in=REMOTE_IN, remote_out=REMOTE_OUT, clock=_utc):
-    """`factory remote <command>`: its exit code. Each host command needs a person at a terminal and the docker runner,
-    and all but `audit verify` need `serve` to be stopped."""
-    command = " ".join(argv)
-    if command not in HOST:
+def _serve(h, actions, once, sleep):
+    """serve: a tick every TICK seconds until the runner is no longer docker, or a signal, which lets the tick end."""
+    service = Service(h.home, h.remote_in, h.remote_out, actions, h.clock)
+    try:
+        read_key(h.folder, "totp.key", TOTP_KEY)
+    except Refused as e:
+        print(f"factory remote serve: /resume and /retry are refused: {e.detail}. Stop this and run `factory remote "
+              "enroll`", file=sys.stderr, flush=True)
+    stop = []
+    before = {sig: signal.signal(sig, lambda *_: stop.append(1)) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        while not stop:
+            if not service.tick():
+                raise Refused("runner", 'config.json no longer says "runner": "docker"')
+            if once:
+                return
+            sleep(TICK)
+    finally:
+        for sig, handler in before.items():
+            signal.signal(sig, handler)
+
+
+def main(argv, home, remote_in=REMOTE_IN, remote_out=REMOTE_OUT, clock=_utc, actions=None, sleep=None):
+    """`factory remote <command>`: its exit code. All need the docker runner. Each host command needs a person at a
+    terminal, and all but `audit verify` need `serve` to be stopped. `serve` needs `actions`, its Actions."""
+    command, serve = " ".join(argv), argv in (["serve"], ["serve", "--once"])
+    if not serve and command not in HOST:
         print(USAGE, file=sys.stderr)
         return 2
     h = SimpleNamespace(home=Path(home), folder=Path(home) / "remote", remote_in=Path(remote_in),
-                        remote_out=Path(remote_out), now=clock())
+                        remote_out=Path(remote_out), clock=clock, now=clock())
     try:
-        if not (sys.stdin and sys.stdin.isatty()):
+        if not serve and not (sys.stdin and sys.stdin.isatty()):
             raise Refused("no terminal", "this command is for a person at a terminal: docker compose exec -it control ...")
         if not _docker(_central(h.home)):
             raise Refused("runner", 'it needs "runner": "docker" in config.json: under any other, a job could read the keys')
@@ -1124,7 +1147,10 @@ def main(argv, home, remote_in=REMOTE_IN, remote_out=REMOTE_OUT, clock=_utc):
         if command == "init":
             h.folder.mkdir(mode=0o700, exist_ok=True)
         with _alone(h.folder):
-            HOST[command](h)
+            if serve:
+                _serve(h, actions, "--once" in argv, sleep or time.sleep)
+            else:
+                HOST[command](h)
         return 0
     except (OSError, ValueError) as e:  # Refused is a ValueError
         print(f"factory remote {command}: {e}", file=sys.stderr)
@@ -1135,22 +1161,38 @@ def main(argv, home, remote_in=REMOTE_IN, remote_out=REMOTE_OUT, clock=_utc):
 
 TICK, SCAN_EVERY = 2, 30  # seconds
 AHEAD = timedelta(minutes=1)  # how far ahead of this clock Hermes's may be
+INBOX_PER_TICK, INBOX_FULL = 20, 500  # envelopes a tick, and files in the inbox that are too many
+GAP_WAIT = 60  # seconds a missing envelope is waited for
+SILENT = ("malformed", "identity")  # refusals without a reply, so whoever tries learns nothing
+
+
+class Actions(NamedTuple):
+    """What a command does to the engine, given by whoever starts the service. `job` and `stop` run a fixed argument list,
+    never a shell string, end it after 60 seconds, and return (its exit code, its output)."""
+    job: Callable  # job(project, "retry", job[, approval]): `factory job <project> retry <job> [<approval>]`
+    stop: Callable  # stop(project, job, why): `factory job <project> stop <job>` with `why` on stdin
+    approve: Callable  # approve(jobs, action, target, shown, approval): proc.approved()
 
 
 class Service:
     """`remote serve`: one tick() after another, over the state in <home>/remote and the two drop folders. Only one may
-    run at a time. `clock` gives the time in UTC."""
+    run at a time. `clock` gives the time in UTC. Raises Refused when the state, the key or the log is not in order."""
 
-    def __init__(self, home, remote_in, remote_out, clock=_utc):
+    def __init__(self, home, remote_in, remote_out, actions, clock=_utc):
         self.home, self.remote_in, self.remote_out, self.clock = Path(home), Path(remote_in), Path(remote_out), clock
-        self.folder, self.outbox = self.home / "remote", self.remote_out / "out"
+        self.folder, self.outbox, self.actions = self.home / "remote", self.remote_out / "out", actions
         self.log = self.folder / "audit.jsonl"
         self.key = read_audit_key(self.folder)
         self.state = load_state(self.folder)
+        problem = audit_verify(self.log, self.key, self.state["audit_head"], heartbeat_head(self.remote_out))
+        if problem:
+            raise Refused("audit", f"{problem}. See `factory remote audit verify`")
         self.saved = None  # state.json as last written
         self.config, self.scan = None, None  # this tick's remote_config(), and the heartbeat's scan field
+        self.opted = set()  # the listed projects that take no commands
         self.scanned, self.flags = None, None  # when the last scan was, and FLAGS as it saw them
-        self.told = set()  # the configuration problems that are in the audit log
+        self.missing = None  # (the number of an envelope that is missing, since when)
+        self.told, self.strays = set(), set()  # problems with the settings, and wrong names in the inbox, in the log
 
     def at(self):
         return self.clock().strftime(TIME)
@@ -1174,6 +1216,8 @@ class Service:
         mode = self.configure()
         self.tidy()
         if mode == "ok":
+            if not self.state["flooded"]:
+                self.inbox()
             self.watch()
             if self.state["flooded"]:
                 mode = "flooded"
@@ -1197,6 +1241,17 @@ class Service:
         if not self.config["enabled"]:
             self.tell("remote.enabled is false")
             return "disabled"
+        self.opted = set()
+        for project in self.config["projects"]:
+            try:
+                config, _ = _read(self.home / "projects" / project / "config.json", dict)
+                if config is None:
+                    raise Refused("config", "config.json is missing")
+                if opted_out(config):
+                    self.opted.add(project)
+            except (OSError, Refused) as e:  # it may have opted out, so it takes no command
+                self.opted.add(project)
+                self.tell(f"{project} takes no commands: {e.detail if isinstance(e, Refused) else type(e).__name__}")
         return "ok"
 
     def tell(self, problem):
@@ -1224,6 +1279,89 @@ class Service:
             state["outbox_dropped"] = 0
         ahead = hermes["at"] > (self.clock() + AHEAD).strftime(TIME)  # else a dead Hermes could look alive for ever
         state["hermes_seen"] = {"at": seen["at"] if ahead else hermes["at"], "sent_through": hermes["sent_through"]}
+
+    def refuse(self, refusal, row):
+        audit_refused(self.log, self.key, self.state, refusal, row, self.clock())
+        self.save()
+
+    def waiting(self):
+        """The numbers of the envelopes that are not handled yet, in order. Too many files at once is a flood: then
+        nothing is read until the host resets the state."""
+        folder, names, entries = self.remote_in / "in", [], 0
+        try:
+            if folder.is_symlink():
+                raise NotADirectoryError
+            with os.scandir(folder) as found:
+                for entry in found:
+                    entries += 1
+                    if inbox_seq(entry.name) is not None:
+                        names.append(entry.name)
+                    if len(names) > INBOX_FULL or entries > 10 * INBOX_FULL:
+                        break
+        except FileNotFoundError:  # Hermes has not made it yet
+            return []
+        except OSError as e:  # Hermes owns the folder, and must not be able to end the watchdog with it
+            self.tell(f"the inbox cannot be read ({type(e).__name__})")
+            return []
+        if len(names) > INBOX_FULL or entries > 10 * INBOX_FULL:
+            self.state["flooded"] = True
+            self.audit(decision="flooded", reason=f"more than {INBOX_FULL} files in the inbox")
+            return []
+        for name in names:
+            if not INBOX_NAME.fullmatch(name) and name not in self.strays:  # 007.json has no place in the order
+                self.strays.add(name)
+                self.refuse(Refused("malformed", f"inbox file {name[:40]!r}: not an inbox file name"), {})
+        seqs = [int(name[:-5]) for name in names if INBOX_NAME.fullmatch(name)]
+        return sorted(seq for seq in seqs if seq > self.state["inbox_through"])
+
+    def inbox(self):
+        """Handle the envelopes that wait, in order. One that is missing is waited for and then skipped: a command that
+        never came is a command not run."""
+        for seq in self.waiting()[:INBOX_PER_TICK]:
+            due, now = self.state["inbox_through"] + 1, self.clock()
+            if seq != due:
+                if self.missing is None or self.missing[0] != due:
+                    self.missing = due, now
+                if 0 <= (now - self.missing[1]).total_seconds() < GAP_WAIT:  # below 0 the clock was set back
+                    return
+                self.state["inbox_through"] = seq - 1
+                self.audit(decision="gap", reason=f"inbox files {due} to {seq - 1} never came")
+            self.handle(seq)
+            self.beat("ok")  # an engine command may take a minute
+
+    def handle(self, seq):
+        """One envelope, from its file to the reply. Whatever it holds, the service goes on with the next one: only a log
+        or a state that cannot be written stops it."""
+        row, refusal = {"inbox_seq": seq}, None
+        through, self.state["inbox_through"] = self.state["inbox_through"], seq
+        try:
+            envelope = read_envelope(self.remote_in / "in", f"{seq}.json", through)
+            row.update({"from": envelope["from"], "chat": envelope["chat"],
+                        "text_sha256": hashlib.sha256(envelope["text"].encode("utf-8")).hexdigest()})
+            check_sender(envelope, self.config)
+            sent = datetime.strptime(envelope["at"], TIME).replace(tzinfo=timezone.utc)
+            if abs(self.clock() - sent) > timedelta(minutes=self.config["confirm_minutes"]):
+                raise Refused("expired", f"it is from {envelope['at']}; send it again")
+            command = parse(envelope["text"], self.config, self.opted)
+            row.update({"command": command.name, "class": command.cls, "project": command.project, "job": command.job,
+                        "approval": command.approval})
+            done, reply = self.run(command, row)
+        except Refused as e:
+            refusal = e
+        except Exception as e:  # its text could quote the message, and a message can hold a code
+            refusal = Refused("failed", type(e).__name__)
+        if refusal:
+            self.refuse(refusal, row)
+            reply = None if refusal.reason in SILENT else f"refused: {refusal}"
+        else:
+            self.audit(**row, **done)
+        if reply:
+            self.post({"kind": "reply", "severity": None, "key": None, "text": reply}, seq)
+            self.save()
+
+    def run(self, command, row):
+        """Do what a command says: (the fields its audit row gets beside `row`, the reply)."""
+        raise Refused("not built", f"/{command.name} does nothing yet")
 
     def cap(self):
         for seq in outbox_seqs(self.outbox)[:-OUTBOX_KEEP]:

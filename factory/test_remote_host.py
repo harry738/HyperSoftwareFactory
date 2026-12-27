@@ -6,7 +6,6 @@ Run from anywhere: python factory/test_remote_host.py
 
 import base64
 import io
-import json
 import os
 import re
 import sys
@@ -17,7 +16,7 @@ BIN = Path(__file__).resolve().parent / "bin"
 sys.path.insert(0, str(BIN))
 import proc  # noqa: E402
 import remote  # noqa: E402
-from test_remote_tick import NOW, Desk, OPERATOR  # noqa: E402
+from test_remote_tick import NOW, Desk  # noqa: E402
 
 CHANGES = (["init"], ["enroll"], ["unlock"], ["reset-state"])
 EVERY = (*CHANGES, ["audit", "verify"])
@@ -61,16 +60,8 @@ class Host(Desk):
         return {p.relative_to(self.top).as_posix(): p.read_bytes() for p in self.top.rglob("*")
                 if p.is_file() and p.name != "serve.lock"}
 
-    def rows(self):
-        return [json.loads(line) for line in (self.remote / "audit.jsonl").read_bytes().splitlines()]
-
     def change(self, **fields):
         remote.write_json(self.remote / "state.json", {**self.state, **fields})
-
-    def envelope(self, seq, text="/status"):
-        (self.into / "in" / f"{seq}.json").write_text(json.dumps(
-            {"v": 1, "seq": seq, "at": self.at(), "source": "telegram", "update_id": seq, "from": OPERATOR,
-             "chat": OPERATOR, "chat_type": "private", "message_id": seq, "text": text}), encoding="utf-8")
 
 
 def test_nothing_runs_without_a_terminal():

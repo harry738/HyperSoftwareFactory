@@ -27,7 +27,8 @@ class Desk:
     def __init__(self, projects=("alpha", "beta"), **block):
         self.top = Path(tempfile.mkdtemp(prefix="factory-remote-desk-"))
         self.home, self.into, self.out = self.top / "home", self.top / "remote-in", self.top / "remote-out"
-        self.now, self.service = NOW, None
+        self.now, self.service, self.said = NOW, None, 0
+        self.actions = remote.Actions(self.no_action, self.no_action, self.no_action)
         self.central = {"runner": "docker", "remote": {
             "enabled": True, "telegram": {"user_id": OPERATOR, "chat_id": OPERATOR}, "projects": list(projects),
             "commands": COMMANDS, **block}}
@@ -39,6 +40,10 @@ class Desk:
         self.out.mkdir()
         self.config()
         self.begin()
+
+    @staticmethod
+    def no_action(*args):
+        raise AssertionError(f"an engine action ran: {args}")
 
     def begin(self):
         """What `init` leaves: an audit key, a log with its first row and a state that watches both projects."""
@@ -70,9 +75,29 @@ class Desk:
                  "dropped": 0, **more}
         (self.into / "hermes.json").write_text(json.dumps(value), encoding="utf-8")
 
+    def envelope(self, seq, text="/nope", **more):
+        """Write one inbox file, as Hermes does."""
+        value = {"v": 1, "seq": seq, "at": self.at(), "source": "telegram", "update_id": seq, "from": OPERATOR,
+                 "chat": OPERATOR, "chat_type": "private", "message_id": seq, "text": text, **more}
+        (self.into / "in" / f"{seq}.json").write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+
+    def say(self, text, **more):
+        """Send one message and tick: the text of the reply to it, or None."""
+        self.said += 1
+        self.envelope(self.said, text, **more)
+        replies = [m for m in self.tick() if m["kind"] == "reply"]
+        assert len(replies) <= 1 and all(m["reply_to"] == self.said for m in replies), replies
+        return replies[0]["text"] if replies else None
+
+    def rows(self, after=0):
+        """The audit log's rows from number `after` on, checked against its key and anchors first."""
+        assert remote.audit_verify(self.remote / "audit.jsonl", (self.remote / "audit.key").read_bytes(),
+                                   self.state["audit_head"], remote.heartbeat_head(self.out)) is None
+        return [json.loads(line) for line in (self.remote / "audit.jsonl").read_bytes().splitlines()][after:]
+
     def serve(self):
         """A service as a new process would have it."""
-        self.service = remote.Service(self.home, self.into, self.out, clock=lambda: self.now)
+        self.service = remote.Service(self.home, self.into, self.out, self.actions, clock=lambda: self.now)
         return self.service
 
     def tick(self, seconds=2):
@@ -273,7 +298,7 @@ def test_off_or_misconfigured_it_only_beats_and_says_why_once():
     (d.home / "config.json").write_text("{", encoding="utf-8")
     d.tick()
     assert d.beat["state"] == "config-invalid"
-    rows = [json.loads(line) for line in (d.remote / "audit.jsonl").read_bytes().splitlines()][1:]
+    rows = d.rows(1)
     assert [r["decision"] for r in rows] == ["refused"] * 3 and all(r["step"] == "config" for r in rows), rows
     for row, said in zip(rows, ("remote.enabled is false", "remote.enabled: use true or false", "config.json")):
         assert said in row["reason"], row
