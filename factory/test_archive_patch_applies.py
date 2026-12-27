@@ -62,11 +62,11 @@ def run(d, repo, wt, docker=False):
     return archive.archive_unmerged(d, repo, wt, "factory/001-job", base="main", docker=docker)
 
 
-def refused(d, repo, wt, *words, docker=False):
+def refused(d, repo, wt, *words, docker=False, never="\0"):
     try:
         run(d, repo, wt, docker)
     except RuntimeError as e:
-        assert all(w in str(e) for w in words), e
+        assert all(w in str(e) for w in words) and never not in str(e), e
         assert not (d / "archive").exists() and wt.is_dir()
         return
     raise AssertionError(f"not refused: {(d / 'archive' / 'manifest.json').read_text()}")
@@ -93,7 +93,7 @@ def test_git_settings_do_not_change_the_patch():
     failed = []
     for key, value in (("diff.external", "true"), ("diff.conv.textconv", "wc -c"), ("color.ui", "always"),
                        ("diff.noprefix", "true"), ("diff.mnemonicPrefix", "true"), ("diff.context", "0"),
-                       ("diff.submodule", "log")):
+                       ("diff.submodule", "log"), ("diff.ignoreSubmodules", "all")):
         d = d.parents[1] / key / "001-job"
         git(repo, "config", key, value)
         try:
@@ -126,9 +126,33 @@ def test_a_tracked_change_with_an_empty_patch_is_refused_until_it_is_undone():
         d, repo, wt = make(**config)
         change(wt)
         assert "a.txt" in git(wt, "status", "--porcelain"), change.__name__
-        refused(d, repo, wt, "line endings", "staged and then undone", "git restore --staged --worktree .")
+        refused(d, repo, wt, "line endings", "staged and then undone", "git diff --no-ext-diff --no-textconv HEAD",
+                "Only when neither diff shows anything worth keeping, run git restore --staged --worktree .")
         git(wt, "restore", "--staged", "--worktree", ".")  # what the message says to do
         assert run(d, repo, wt) is None, change.__name__
+
+
+def test_work_inside_a_submodule_is_refused_until_it_is_moved_out():
+    for config, also in (({}, None), ({}, "a.txt"), ({"diff_ignoreSubmodules": "all"}, None)):
+        d, repo, wt = make(**config)
+        run_git(["git", "init", "-q", wt / "sub"])
+        git(wt / "sub", "commit", "-q", "--allow-empty", "-m", "sub")
+        git(wt, "add", "sub")
+        git(wt, "commit", "-q", "-m", "move sub")
+        (wt / "sub" / "new.txt").write_bytes(b"work\n")
+        if also:  # the patch is not empty, but it still cannot hold the submodule's own file
+            (wt / also).write_bytes(EDIT[also])
+        refused(d, repo, wt, "submodule sub ", "push", "move")
+        (wt / "sub" / "new.txt").rename(d.parents[1] / "new.txt")  # what the message says to do
+        assert run(d, repo, wt), (config, also)
+
+
+def test_an_unstaged_submodule_move_is_seen_when_git_is_set_to_ignore_it():
+    d, repo, wt = make(diff_ignoreSubmodules="all")
+    run_git(["git", "init", "-q", wt / "sub"])
+    git(wt / "sub", "commit", "-q", "--allow-empty", "-m", "sub")
+    out = run(d, repo, wt)
+    assert out and git(wt / "sub", "rev-parse", "HEAD").strip() in (out / "changes.patch").read_text()
 
 
 def test_untracked_files_alone_still_archive():
@@ -165,7 +189,12 @@ def test_docker_mode_refuses_an_empty_or_broken_patch_and_keeps_a_good_one():
     proc.run_command = lambda *a, **k: types.SimpleNamespace(returncode=0)
     proc.wait_tail = lambda p, timeout=None: b""
     try:
-        refused(*docker(b" M a.txt\n", b""), "line endings", docker=True)
+        # The clone's git config is agent-written, so no message may send a person to run git in it on the host.
+        unsafe = "do not run git in the copy on this machine", "inside a job container"
+        refused(*docker(b" M a.txt\n", b""), "line endings", "diff setting", *unsafe, docker=True, never="git restore")
+        dirty = f"--- a/sub\n+++ b/sub\n@@ -1 +1 @@\n-Subproject commit {'1' * 40}\n+Subproject commit {'1' * 40}-dirty\n"
+        refused(*docker(b" M sub\n", f"diff --git a/sub b/sub\n{dirty}".encode()), "submodule sub ", *unsafe,
+                docker=True)
         refused(*docker(b" M a.txt\n", b"\x1b[1mdiff --git a/a.txt b/a.txt\x1b[m\n"), "does not apply", docker=True)
         d, repo, wt = docker(b" M a.txt\n")
         index = (repo / ".git" / "index").read_bytes()
