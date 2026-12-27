@@ -16,6 +16,18 @@ Usage:
       learnings are off, or when a record is a link or cannot be read whole, so a half-read week never looks like a
       quiet one.
 
+  learnings show
+      the draft that waits for the operator, as a diff against the project's learnings.md, and its sha256
+  learnings accept <sha256>
+      make that draft projects/<project>/learnings.md in the factory home, as a new row of policy-revisions.jsonl.
+      Refused when the draft, its sources or learnings.md is not what it was when the draft was made
+  learnings reject <sha256>
+      take that draft away, with your reason (stdin); both stay in work/<project>/learnings/rejected/
+  learnings restore <rev>
+      give learnings.md back the bytes it had before revision <rev> (`factory config history` lists them), or remove
+      it when there was none. This too is a new revision, and it works with learnings off. To drop one lesson, edit
+      learnings.md by hand: the next accept or restore puts that on record first
+
 Needs `"learnings": {"enabled": true}` in the project's config.json, and FACTORY_HOME and FACTORY_PROJECT.
 
 draft(layout, week, model) has the learner (.claude/agents/learner.md) write one draft in work/<project>/learner/<week>/
@@ -48,6 +60,7 @@ of the current file that the draft drops is listed under `## Removed`, always th
 except what the current file already lists there.
 """
 
+import difflib
 import hashlib
 import html
 import json
@@ -56,6 +69,7 @@ import re
 import sys
 import time
 import unicodedata
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 
 import acceptance  # factory/bin/acceptance.py: the per-AC and per-OOS verdicts
@@ -501,6 +515,14 @@ def now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+@contextmanager
+def revising(home):
+    """While it holds, no other process changes learnings.md, a proposal or the policy log: proc's writers take it too."""
+    with (home / "policy-revisions.lock").open("w") as held:
+        proc.lock(held)
+        yield
+
+
 def draft_problem(folder, sources, current, store):
     """(what the learner left in folder/out, why it is refused or ""). It is judged by the sources and the learnings.md
     that were read before the learner ran."""
@@ -556,8 +578,7 @@ def draft(layout, week, model):
                 f.write(json.dumps({"at": now(), "type": "learnings", "week": week, "refused": why, "hsf": proc.hsf()}) + "\n")
         return why
     sha = digest(data)
-    with (home / "policy-revisions.lock").open("w") as held:  # accept and reject take it too
-        proc.lock(held)
+    with revising(home):
         write(store / "drafts" / f"{sha}.md", data.decode("utf-8"))  # by hash, so a draft that this one replaces stays
         write(store / "proposed.json", json.dumps(
             {"week": week, "sha256": sha, "sources_sha256": digest(sources), "draft_path": f"drafts/{sha}.md",
@@ -566,26 +587,158 @@ def draft(layout, week, model):
     return ""
 
 
+# ---- The operator's decision -------------------------------------------------------------------------------------
+
+
+def pending(layout, given=None):
+    """(the proposal that waits, its draft's bytes). ValueError when none waits, when given is not its sha256, or when
+    the draft on disk is not the one it names."""
+    store = layout["jobs"].parent / "learnings"
+    data = whole(store, "proposed.json")
+    if data is None:
+        raise ValueError("no draft is waiting")
+    try:
+        row = json.loads(data)
+    except (ValueError, RecursionError):
+        row = None
+    sha = row.get("sha256") if isinstance(row, dict) else None
+    if not (isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha)):
+        raise ValueError("proposed.json names no draft; have a new one made")
+    if given is not None and given != sha:
+        raise ValueError(f"the draft that waits is {sha}, not {given}; look at it with `learnings show`")
+    if (data := whole(store, f"drafts/{sha}.md")) is None or digest(data) != sha:
+        raise ValueError(f"drafts/{sha}.md is not the draft that was put up; have a new one made")
+    return row, data
+
+
+def acceptable(layout, row, data):
+    """The bytes of the learnings.md that the draft would replace, None for no file. ValueError when that file is not
+    the one the draft was made from, or the draft breaks a rule: a local-mode stage could have written the proposal,
+    and what a diff does not show must not reach the operator."""
+    current = whole(layout["config"].parent, "learnings.md")
+    was, is_now = row.get("current_sha256", 0), None if current is None else digest(current)
+    if was != is_now:
+        raise ValueError(f"learnings.md changed after the draft was made: from {ascii(was) if was else 'no file'} "
+                         f"to {is_now or 'no file'}; have a new draft made")
+    seen = whole(layout["jobs"].parent, f"learner/{row.get('week')}/inputs/sources.md")
+    if seen is None or digest(seen) != row.get("sources_sha256"):
+        raise ValueError("the sources the draft was made from are gone or changed; have a new draft made")
+    if why := validate_learnings(utf8(data, "the draft"), utf8(seen, "the sources"), utf8(current, "learnings.md")):
+        raise ValueError(f"the draft is refused: {why}")
+    return current
+
+
+def show(layout):
+    """The draft that waits, as a diff against learnings.md, with the sha256 to accept it by."""
+    row, data = pending(layout)
+    old, new = utf8(acceptable(layout, row, data), "learnings.md"), utf8(data, "the draft")
+    diff = difflib.unified_diff(old.split("\n") if old else [], new.split("\n"), "learnings.md", "the draft", lineterm="")
+    lines = [f"Draft for {row['week']}, made {row.get('made_at')}", f"sha256 {row['sha256']}", "", *diff, "",
+             f"learnings accept {row['sha256']}", f"learnings reject {row['sha256']}   (the reason on stdin)"]
+    # The draft holds nothing else, but a learnings.md changed by hand may, and so may a proposal a stage wrote.
+    return "\n".join(line if line.isprintable() else ascii(line) for line in lines)
+
+
+def record(layout, data, **extra):
+    """Append learnings.md's new bytes (None: no file) to the policy log, unless its last row has them, and return the
+    log's last revision number. The caller holds the lock."""
+    conf = layout["config"].parent
+    home, file = conf.parents[1], f"projects/{conf.name}/learnings.md"
+    if data is not None or extra or any(r["file"] == file for r in proc.policy_revisions(home)):
+        after = {} if data is None else {"sha256": digest(data), "text": utf8(data, "learnings.md")}
+        proc._append_revision(home, file, after, **extra)
+    return max((r["rev"] for r in proc.policy_revisions(home)), default=0)
+
+
+def settle(layout, sha, folder):
+    """The draft no longer waits: it moves to learnings/<folder>/, so the record stays."""
+    store = layout["jobs"].parent / "learnings"
+    (store / "proposed.json").unlink()
+    (store / folder).mkdir(exist_ok=True)
+    os.replace(store / "drafts" / f"{sha}.md", store / folder / f"{sha}.md")
+
+
+def accept(layout, given):
+    """Make the draft with the sha256 given the project's learnings.md. Returns its revision number."""
+    conf = layout["config"].parent
+    with revising(conf.parents[1]):
+        row, data = pending(layout, given)
+        record(layout, acceptable(layout, row, data))  # a change made by hand first, as proc.rollback_policy does
+        write(conf / "learnings.md", data.decode("utf-8"))
+        rev = record(layout, data)
+        settle(layout, given, "accepted")
+    return rev
+
+
+def reject(layout, given, reason):
+    """Take the draft with the sha256 given away, for this reason. It may be one that could not be accepted."""
+    if not reason.strip():
+        raise ValueError("no reason on stdin")
+    with revising(layout["config"].parents[2]):
+        row, _ = pending(layout, given)
+        write(layout["jobs"].parent / "learnings" / "rejected" / f"{given}.json", json.dumps(
+            {"week": row.get("week"), "sha256": given, "reason": reason.strip(), "at": now()}, indent=1) + "\n")
+        settle(layout, given, "rejected")
+
+
+def restore(layout, rev):
+    """Give learnings.md back the bytes it had before revision rev, as a new revision; no file when it had none.
+    Returns whether there is a file now."""
+    conf = layout["config"].parent
+    file = f"projects/{conf.name}/learnings.md"
+    with revising(conf.parents[1]):
+        row = next((r for r in proc.policy_revisions(conf.parents[1]) if r["rev"] == rev), {})
+        if row.get("file") != file:
+            raise ValueError(f"{rev} is not a revision of {file}; `factory config history` lists them")
+        before, data = row.get("before", 0), None
+        if before not in (None, {}):  # as those two are when there was no file
+            text = before.get("text") if isinstance(before, dict) else None
+            if not isinstance(text, str) or digest(data := text.encode("utf-8")) != before.get("sha256"):
+                raise ValueError(f"the text in revision {rev} does not have the sha256 it is recorded with")
+        record(layout, whole(conf, "learnings.md"))
+        if data is None:
+            (conf / "learnings.md").unlink(missing_ok=True)
+        else:
+            write(conf / "learnings.md", text)
+        record(layout, data, rollback=rev)
+    return data is not None
+
+
+def extract(layout, week):
+    found = sources(layout["jobs"], *week_range(week))
+    path = layout["jobs"].parent / "learnings" / f"sources-{week}.md"
+    if not found:
+        old = path.exists()  # from a run that did find some; the draft step goes by the file being there
+        path.unlink(missing_ok=True)
+        return f"no sources in {week}; " + (f"removed {path}" if old else "nothing written")
+    text = render(week, found)
+    write(path, text)
+    kept = text.count("\nsource: ")  # every line of a record starts with `> `
+    return f"wrote {path}, {kept} sources" + (f", {len(found) - kept} more left out" if kept < len(found) else "")
+
+
 def main(argv):
     proc.setup()
-    if argv[:1] != ["extract"] or not (len(argv) == 1 or len(argv) == 3 and argv[1] == "--week"):
+    command, args = argv[0] if argv else "", argv[1:]
+    if not {"extract": not args or len(args) == 2 and args[0] == "--week", "show": not args, "accept": len(args) == 1,
+            "reject": len(args) == 1, "restore": len(args) == 1 and re.fullmatch(r"[0-9]{1,9}", args[0])}.get(command):
         sys.exit(__doc__.strip())
     layout = proc.layout()
     try:
-        settings(layout)
-        week = argv[2] if len(argv) == 3 else last_week(datetime.now(timezone.utc))
-        found = sources(layout["jobs"], *week_range(week))
-        path = layout["jobs"].parent / "learnings" / f"sources-{week}.md"
-        if not found:
-            old = path.exists()  # from a run that did find some; the draft step goes by the file being there
-            path.unlink(missing_ok=True)
-            print(f"learnings: no sources in {week}; " + (f"removed {path}" if old else "nothing written"))
-            return
-        text = render(week, found)
-        write(path, text)
-        kept = text.count("\nsource: ")  # every line of a record starts with `> `
-        print(f"learnings: wrote {path}, {kept} sources"
-              + (f", {len(found) - kept} more left out" if kept < len(found) else ""))
+        if command != "restore":  # taking a lesson back works with learnings off too
+            settings(layout)
+        if command == "extract":
+            print(f"learnings: {extract(layout, args[1] if args else last_week(datetime.now(timezone.utc)))}")
+        elif command == "show":
+            print(show(layout))
+        elif command == "accept":
+            print(f"learnings: accepted {args[0]}; `learnings restore {accept(layout, args[0])}` takes it back")
+        elif command == "reject":
+            reject(layout, args[0], sys.stdin.read())
+            print(f"learnings: rejected {args[0]}")
+        else:
+            print("learnings: learnings.md is " + (f"as it was before revision {args[0]}" if restore(layout, int(args[0]))
+                                                   else f"removed: there was none before revision {args[0]}"))
     except (OSError, ValueError, OverflowError, RecursionError) as e:  # a week past the last date; JSON nested too deep
         sys.exit(f"learnings: {e}")
 
