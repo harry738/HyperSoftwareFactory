@@ -8,6 +8,8 @@ over text and dicts, with no file, network or model call; factory/bin/dag does t
   upstream(after, node)        every node that must merge before `node`, however far up
   path_rules(nodes, protected, sensitive)      why a node may not own a path, and each node's marks for the operator
   coverage_problems(plan, issue_md, rescoped)  why the nodes do not cover the parent issue's acceptance criteria
+  propose(...), text(p)        all that the operator approves (issue bodies and spend included), and how it is shown
+  marker(dag_id, node), marked(body)           the line that says which node an issue is for, and reading it
   enabled(central)             whether DAGs are on, which only the central config.json can say
   dag_limits(central, project), dag_limits_problem(central, project)  the effective limits, and why they are refused
 
@@ -15,12 +17,14 @@ plan.json is untrusted model output. Each rule is one of reference/design/rm092-
 """
 
 import fnmatch
+import hashlib
 import json
 import posixpath
 import re
 import unicodedata
 
 import acceptance
+import disjoint
 import proc
 
 # Flat keys of the central config.json, and what each means when it is not there. A project may only lower one.
@@ -33,6 +37,10 @@ NODE_ID = re.compile(r"[a-z][a-z0-9-]{0,31}")
 AC_ID = re.compile(r"AC-[1-9][0-9]{0,3}")
 TITLE_LIMIT, BRIEF_LIMIT = 120, 4000
 OWNS_LIMIT = 100  # entries per node: every pair is compared, so a list without end would hold up the run
+BODY_LIMIT = 60_000  # characters; GitHub refuses an issue body over 65536
+MARKER = re.compile(r"<!-- factory-dag: ([A-Za-z0-9._-]+)/([a-z][a-z0-9-]*) -->")
+# What a contract node's issue asks when the plan gives it none of the parent's criteria.
+CONTRACT_CRITERION = "The interface, its stubs and tests of its shape alone exist, and the project's checks pass"
 
 
 def parse(data):
@@ -62,8 +70,9 @@ def path_problem(entry):
     if any(c in path for c in "*?["):
         return f"{entry}: the only pattern allowed is a folder ending in /**"
     parts = path.split("/")
-    # the tree may be checked out on Windows: there `\` and `:` separate, and a trailing dot or space is dropped
-    if {"", ".", ".."} & set(parts) or "\\" in path or ":" in path or any(p != p.strip() or p[-1] == "." for p in parts):
+    # The tree may be checked out on Windows: there `\` and `:` separate, and a trailing dot or space is dropped.
+    # A backtick would end the code span the path is shown in.
+    if {"", ".", ".."} & set(parts) or set("\\:`") & set(path) or any(p != p.strip() or p[-1] == "." for p in parts):
         return f"{entry} is not a plain path inside the repo"
     return None
 
@@ -235,6 +244,121 @@ def coverage_problems(plan, issue_md, rescoped):
     why += [f"plan: out_of_scope: {ascii(i)[1:-1]} is not one of the issue's {count} criteria" for i in out if i not in known]
     why += [f"plan: out_of_scope: {i} is in out_of_scope and in {held[i]}" for i in out if i in held]
     return why + [f"plan: acceptance: {i} is in no node" for i in known if i not in held and i not in out]
+
+
+def marker(dag_id, node):
+    return f"<!-- factory-dag: {dag_id}/{node} -->"
+
+
+def marked(body):
+    """The (dag id, node id) an issue body is for: its first marker, which the engine writes above any other text."""
+    m = MARKER.search(body or "")
+    return m.groups() if m else None
+
+
+def _quiet(text):
+    """The issue's own words, fit to post from the operator's account: nothing invisible, no HTML comment, and an
+    @name in a code span, so nobody is notified. The words themselves stay (acceptance.norm ignores backticks)."""
+    text = "".join(c for c in text if not unprintable(c)).replace("<!--", "<! --")
+    if re.search(r"@\w", text):
+        text = re.sub(r"@[\w/-]+", r"`\g<0>`", text.replace("`", ""))
+    return text
+
+
+def _words(issue_md, heading):
+    """acceptance.issue_criteria's items as the issue wrote them; it returns them in lower case without marks."""
+    items = []
+    for line in acceptance.issue_body(issue_md):
+        if item := acceptance.ITEM.fullmatch(line):
+            items.append(item.group(1))
+        elif items and line.strip() and line[0].isspace():
+            items[-1] += " " + line.strip()
+    written = {acceptance.norm(i): i for i in items}
+    return [_quiet(written.get(c, c)) for c in acceptance.issue_criteria(issue_md, heading)]
+
+
+def _fenced(text):  # as factory/bin/job's fenced(): a code block the text cannot break out of
+    fence = "~" * max([4, *(len(run) + 1 for run in re.findall(r"~{4,}", text))])
+    return f"{fence}\n{text}\n{fence}"
+
+
+def _bullets(owns):
+    """Owned paths as disjoint.declared reads them under `## Paths`: a folder ends in / there, not in /**."""
+    return [f"- `{p.removesuffix('**')}`" for p in owns]
+
+
+def _render(n, plan, dag_id, issue, criteria, scope):
+    """(the issue body of node n, why it cannot be used or None). Built so the engine's readers find the node's own
+    criteria and paths in it, whatever the brief says, and then read back with those readers to prove it."""
+    own = [f"{criteria[int(i[3:]) - 1]} [parent {i} of #{issue}]" for i in n["acceptance"]] or [CONTRACT_CRITERION]
+    lines = [f"Node `{n['id']}` ({n['kind']}) of the DAG `{dag_id}`, split from #{issue}.", marker(dag_id, n["id"]), "",
+             "## Acceptance", "", *(f"{k}. {text}" for k, text in enumerate(own, 1))]
+    if scope:
+        lines += ["", "## Out of scope", "", *(f"- {text}" for text in scope)]
+    lines += ["", "## Paths", "", *_bullets(n["owns"]), "",
+              "This node may change these paths and no others. A path ending in / is a folder with everything in it."]
+    if n["kind"] != "contract":
+        [contract] = [c for c in plan["nodes"] if c["kind"] == "contract"]
+        lines += ["", "## Contract", "", "It has merged before this node starts. Build against these files; read them, do "
+                  "not change them.", "", *_bullets(contract["owns"])]
+    body = "\n".join([*lines, "", "## Brief", "", _fenced(n["brief"])])
+    if len(body) > BODY_LIMIT:
+        return body, f"node {n['id']}: its issue would be over GitHub's limit ({len(body)} of {BODY_LIMIT} characters)"
+    read = "\n## Body\n\n" + "\n".join("> " + line for line in body.splitlines()) + "\n"  # as job's write_issue_md
+    norm = lambda texts: [acceptance.norm(t) for t in texts]
+    if (acceptance.issue_criteria(read) != norm(own) or marked(body) != (dag_id, n["id"])
+            or acceptance.issue_criteria(read, acceptance.SCOPE_HEADING)[:len(scope)] != norm(scope)
+            or disjoint.declared(read) != {p.removesuffix("/**").lower() for p in n["owns"]}):
+        return body, f"node {n['id']}: its issue does not read back as its criteria and paths"
+    return body, None
+
+
+def propose(data, issue_md, intake_md, dag_id, issue, limits, protected, sensitive):
+    """All that the operator approves, from the plan's bytes read once: (proposal, []), or (None, why). `limits` is
+    dag_limits' answer plus job_budget_usd. The approval is a hash of the whole proposal, so changing the plan, an issue body,
+    a mark or a budget after it was shown is refused."""
+    try:
+        plan = parse(data)
+    except ValueError as e:
+        return None, [str(e)]
+    if why := problems(plan, limits["dag_max_nodes"]):
+        return None, why
+    header = intake_md.split("\n\n", 1)[0]  # the KEY: value lines at the top, as job's header() reads them
+    why, marks = path_rules(plan["nodes"], protected, sensitive)
+    why += coverage_problems(plan, issue_md, bool(re.search(r"^RESCOPED:\s*yes\s*$", header, re.M)))
+    if why:
+        return None, why
+    criteria, scope = _words(issue_md, acceptance.ISSUE_HEADING), _words(issue_md, acceptance.SCOPE_HEADING)
+    by_id, nodes = {n["id"]: n for n in plan["nodes"]}, []
+    for i in order(edges(plan["nodes"])):
+        n = by_id[i]
+        body, wrong = _render(n, plan, dag_id, issue, criteria, scope)
+        why += [wrong] if wrong else []
+        nodes.append({"id": i, "kind": n["kind"], "title": n["title"], "after": n.get("after", []), "owns": n["owns"],
+                      "acceptance": n["acceptance"], "marks": marks[i], "body": body})
+    if why:
+        return None, why
+    budget, factor = limits["job_budget_usd"], limits["dag_budget_factor"]
+    return {"dag": dag_id, "issue": issue, "plan_sha256": hashlib.sha256(data).hexdigest(), "nodes": nodes,
+            "out_of_scope": plan.get("out_of_scope", []), "job_budget_usd": budget, "dag_budget_factor": factor,
+            "max_spend_usd": round(len(nodes) * budget, 2), "budget_usd": round(budget * factor, 2)}, []
+
+
+def text(p):
+    """A proposal as the operator reads it: the nodes, then each issue in full, then what it may cost."""
+    usd = lambda x: "$" + f"{x:.2f}".rstrip("0").rstrip(".")
+    lines = [f"DAG {p['dag']}, from issue #{p['issue']}: {len(p['nodes'])} nodes, built in this order", ""]
+    for n in p["nodes"]:
+        lines += [f"{n['id']} ({n['kind']}): {n['title']}", f"  after: {', '.join(n['after']) or '-'}",
+                  f"  criteria: {', '.join(n['acceptance']) or '-'}", f"  may change: {', '.join(n['owns'])}"]
+        lines += [f"  marks: {', '.join(n['marks'])}"] if n["marks"] else []
+    if p["out_of_scope"]:
+        lines += ["", f"left out of scope: {', '.join(p['out_of_scope'])}"]
+    for n in p["nodes"]:
+        lines += ["", f"Issue for {n['id']}: {n['title']}", *("  | " + line for line in n["body"].splitlines())]
+    return "\n".join([*lines, "", "max spend if every node used its job budget: "
+                      f"{len(p['nodes'])} x {usd(p['job_budget_usd'])} = {usd(p['max_spend_usd'])}",
+                      f"DAG budget cap: {usd(p['job_budget_usd'])} x {p['dag_budget_factor']} = {usd(p['budget_usd'])}"])
 
 
 def enabled(central):

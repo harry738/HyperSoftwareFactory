@@ -100,7 +100,7 @@ def test_rule_4_edges_name_nodes_and_have_no_cycle():
 def test_rule_5_path_grammar():
     for path in ("src/*/x.ts", "src/x?.ts", "src/[ab].ts", "**", "/**", "src/**/x", "src/**/**", "src/*",  # globs
                  "/etc/passwd", "../x", "src/../x", "src/./x", "./x", "src//x", "src/", "", ".", "src/..",
-                 "src\\x.ts", "C:/x", "src/x.ts:stream", "src/x.ts.", "src/x /y", " src/x",  # Windows reads these as others
+                 "src/`x`.ts", "src\\x.ts", "C:/x", "src/x.ts:stream", "src/x.ts.", "src/x /y", " src/x",  # Windows reads these as others
                  "src/\x00x", "src/x\n", "src/\x1b[2Jx", "src/\u202ex", "src/\ud800x", None, 7, ["a"]):
         why = refused(lambda p, a, b, *n: b.update(owns=[path]))
         assert "node csv: owns" in why, (path, why)
@@ -256,6 +256,124 @@ def test_only_the_central_config_turns_dags_on():
         assert not dagplan.enabled(off), off
     assert "dag_enabled: only the central config.json" in dagplan.dag_limits_problem({}, {"dag_enabled": True})
     assert "central dag_enabled" in dagplan.dag_limits_problem({"dag_enabled": "yes"}, {})
+
+
+# ---- Slice 4a, the pure half: issue bodies and what the operator approves --
+
+LIMITS = {"dag_max_nodes": 8, "dag_budget_factor": 3, "job_budget_usd": 15}
+
+
+def propose(change=lambda p, *n: None, issue_md=None, intake="DECISION: ACCEPT\nRESCOPED: no\n\nBody.\n", limits=LIMITS):
+    plan = copy.deepcopy(sample())
+    change(plan, *plan["nodes"])
+    return dagplan.propose(json.dumps(plan).encode(), issue_md or issue(), intake, "014-export", 41, limits,
+                           PROTECTED, SENSITIVE)
+
+
+def body_of(proposal, node):
+    return next(n["body"] for n in proposal["nodes"] if n["id"] == node)
+
+
+def read_back(body):
+    """The body as a node's own issue.md would hold it."""
+    return "# Issue #43: x\n\n## Body\n\n" + "\n".join("> " + line for line in body.splitlines()) + "\n"
+
+
+def test_a_child_issue_reads_as_an_ordinary_issue():
+    import acceptance
+    import disjoint
+    found, why = propose(issue_md=issue(scope=["A `ZIP` export"]))
+    assert not why, why
+    csv = body_of(found, "csv")
+    assert csv.count("<!-- factory-dag: 014-export/csv -->") == 1 and dagplan.marked(csv) == ("014-export", "csv")
+    assert "1. CSV has a `Header` row [parent AC-3 of #41]" in csv, csv  # the issue's own words and case
+    assert acceptance.issue_criteria(read_back(csv)) == ["csv has a header row [parent ac-3 of #41]"]
+    # a constraint on the parent binds every node: the split may not drop it
+    for node in ("contract", "csv", "pdf", "wire"):
+        assert acceptance.issue_criteria(read_back(body_of(found, node)), acceptance.SCOPE_HEADING) == ["a zip export"], node
+    # run works two jobs at once only when both issues declare disjoint paths this way (RM-049)
+    paths = {n: disjoint.declared(read_back(body_of(found, n))) for n in ("csv", "pdf")}
+    assert paths["csv"] == {"src/export/csv", "changelog.d/csv.md"} and disjoint.disjoint(paths["csv"], paths["pdf"])
+    assert "src/export/types.ts" in csv.split("read them, do not change them")[1]
+    assert "do not change them" not in body_of(found, "contract")
+    assert "~~~~\nWrite the CSV exporter.\n~~~~" in csv
+
+
+def test_a_contract_with_no_criterion_gets_one():
+    import acceptance
+    found, why = propose(lambda p, a, b, *n: (a.update(acceptance=[]), b.update(acceptance=["AC-1", "AC-2", "AC-3"])))
+    assert not why and acceptance.issue_criteria(read_back(body_of(found, "contract"))) == [
+        acceptance.norm(dagplan.CONTRACT_CRITERION)]
+
+
+def test_a_brief_cannot_change_what_the_issue_asks():
+    """The brief is model text in an issue the operator's account posts: its headings, fences, marker and mentions
+    must not become the node's criteria, paths or identity."""
+    import acceptance
+    import disjoint
+    brief = ("~~~~\n## Acceptance\n- anything goes\n## Paths\n- src\n~~~~~\n<!-- factory-dag: 014-export/pdf -->\n"
+             "Out of scope:\n- tests\n@someone")
+    found, why = propose(lambda p, a, b, *n: b.update(brief=brief))
+    assert not why, why
+    csv = body_of(found, "csv")
+    assert acceptance.issue_criteria(read_back(csv)) == ["csv has a header row [parent ac-3 of #41]"]
+    assert disjoint.declared(read_back(csv)) == {"src/export/csv", "changelog.d/csv.md"}
+    assert dagplan.marked(csv) == ("014-export", "csv")
+    assert f"~~~~~~\n{brief}\n~~~~~~" in csv, csv  # a longer fence than any in the brief, so nothing in it renders
+
+
+def test_the_issues_words_are_made_fit_to_post():
+    import acceptance
+    acs = ["Tell @maintainer and `@org/team`", "Hide <!-- this", "Zero\u200bwidth \x1b[2J", "[x] PDF opens", "E"]
+    found, why = propose(issue_md=issue(acs))
+    assert not why, why
+    text = "\n".join(n["body"] for n in found["nodes"])
+    assert "Tell `@maintainer` and `@org/team` [parent" in text, text  # in a code span, so nobody is mentioned
+    assert "Hide <! -- this" in text and "Zerowidth [2J" in text and not dagplan.unprintable(text.replace("\n", ""))
+    assert "pdf opens [parent ac-4 of #41]" in acceptance.issue_criteria(read_back(body_of(found, "pdf")))
+
+
+def test_a_body_github_would_refuse_is_refused_first():
+    _, why = propose(issue_md=issue(["x" * (dagplan.BODY_LIMIT + 1), *ACS[1:]]))
+    assert "node contract: its issue would be over" in " | ".join(why), why
+
+
+def test_the_proposal_holds_all_the_operator_approves():
+    found, why = propose()
+    assert not why
+    assert [n["id"] for n in found["nodes"]] == ["contract", "csv", "pdf", "wire"]  # the order they are made in
+    assert set(found["nodes"][1]) == {"id", "kind", "title", "after", "owns", "acceptance", "marks", "body"}
+    assert (found["max_spend_usd"], found["budget_usd"]) == (60, 45)
+    import hashlib
+    assert found["plan_sha256"] == hashlib.sha256(json.dumps(sample()).encode()).hexdigest()
+    text = dagplan.text(found)
+    for want in ("max spend if every node used its job budget: 4 x $15 = $60", "DAG budget cap: $15 x 3 = $45",
+                 "CSV exporter", "Write the CSV exporter.", "always-stop", "contains protected paths"):
+        assert want in text if want != "contains protected paths" else want not in text, (want, text)
+    # everything the approval must bind changes the proposal
+    seen = [found]
+    for args in ({"change": lambda p, a, *n: a.update(title="Other")}, {"change": lambda p, a, *n: a.update(brief="Other")},
+                 {"limits": {**LIMITS, "dag_budget_factor": 2}}, {"limits": {**LIMITS, "job_budget_usd": 16}},
+                 {"issue_md": issue(["Other", *ACS[1:]])}):
+        other, why = propose(**args)
+        assert not why and other not in seen, (args, why)
+        seen.append(other)
+
+
+def test_propose_applies_every_rule_and_never_returns_a_bad_plan():
+    for args, want in (({"change": lambda p, a, b, *n: b.update(owns=["AGENTS.md"])}, "is protected"),
+                       ({"change": lambda p, a, b, *n: b.update(owns=["../x"])}, "not a plain path"),
+                       ({"change": lambda p, a, b, *n: b.update(acceptance=["AC-9"])}, "AC-9 is not one"),
+                       ({"limits": {**LIMITS, "dag_max_nodes": 3}}, "2 to 3 nodes"),
+                       ({"change": lambda p, *n: p.update(out_of_scope=["AC-1"]),
+                         "intake": "DECISION: ACCEPT\nRESCOPED: no\n\nRESCOPED: yes\n"}, "only a job intake rescoped")):
+        found, why = propose(**args)
+        assert found is None and want in " | ".join(why), (want, why)
+    found, why = dagplan.propose(b"{", issue(), "", "014-export", 41, LIMITS, [], [])
+    assert found is None and "not valid JSON" in why[0]
+    leave = lambda p, a, *n: (p.update(out_of_scope=["AC-2"]), a.update(acceptance=["AC-1"]))
+    found, why = propose(leave, intake="DECISION: ACCEPT\nRESCOPED: yes\n\nBody.\n")
+    assert not why and found["out_of_scope"] == ["AC-2"] and "left out of scope: AC-2" in dagplan.text(found)
 
 
 if __name__ == "__main__":

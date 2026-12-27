@@ -1,0 +1,541 @@
+"""RM-092: factory/bin/dag, the only writer of dag.json: approve a plan and make its issues, release a node when all it
+comes after has merged, stop, resume, abandon and finish.
+
+Run from anywhere: python factory/test_dag_script.py. Needs no network: gh and `job advance` are stand-ins (Hub and
+job_standin below). Most tests call the script in this process; run as `test_dag_script.py --gh ...` or
+`--job ...` this file is the stand-in a child process calls.
+"""
+
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+if not sys.flags.utf8_mode:  # as proc.setup() does when the script loads: re-exec once, before any files are made
+    sys.exit(subprocess.call([sys.executable, "-X", "utf8", *sys.argv]))
+ROOT = Path(__file__).resolve().parents[1]
+BIN = ROOT / "factory" / "bin"
+sys.path[:0] = [str(BIN), str(ROOT / "factory")]
+import claim  # noqa: E402
+import proc  # noqa: E402
+from test_dagplan import issue, sample  # noqa: E402
+
+PARENT = "014-export"
+
+
+class Hub:
+    """GitHub as gh shows it, for the calls dag makes. Its state is one file, so every process sees the same one. An
+    entry of `fail`, {"match", "skip", "after"}, fails one call that holds `match` once, after `skip` that worked;
+    with `after`, once GitHub has already done it."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+
+    def read(self):
+        return json.loads(self.path.read_text(encoding="utf-8"))
+
+    def write(self, state):
+        self.path.write_text(json.dumps(state), encoding="utf-8")
+
+    def reset(self):
+        self.write({"calls": [], "fail": [], "issues": {}, "next": 42})
+        self.add(41, "Export", "We need exports.", labels=["factory", "factory:needs-human"])
+
+    def add(self, number, title, body, user="operator", labels=(), state="open"):
+        s = self.read()
+        s["issues"][str(number)] = {"number": number, "id": 9000 + number, "title": title, "body": body, "user": user,
+                                    "labels": list(labels), "state": state, "reason": None, "comments": [], "blocked_by": []}
+        s["next"] = max(s["next"], number + 1)
+        self.write(s)
+
+    def call(self, args, data=None):
+        with open(self.path.with_suffix(".lock"), "w") as held:
+            proc.lock(held)
+            s = self.read()
+            line, rule = " ".join(args), None
+            for f in s["fail"]:
+                if f["match"] in line:
+                    f["skip"] -= 1
+                    rule = f if f["skip"] < 0 else None
+                    break
+            if rule:
+                s["fail"].remove(rule)
+            if rule and not rule.get("after"):
+                self.write(s)
+                raise RuntimeError("gh: stand-in failure")
+            s["calls"].append(list(args))
+            out = self.answer(s, list(args), data)
+            self.write(s)
+            if rule:
+                raise RuntimeError("gh: stand-in failure after the call")
+            return out
+
+    def answer(self, s, a, data):
+        flag = lambda name: a[a.index(name) + 1]
+        if a[:2] == ["api", "user"]:
+            return "operator\n"
+        if a[:2] == ["issue", "create"]:
+            assert flag("--body-file") == "-", a
+            n, s["next"] = s["next"], s["next"] + 1
+            s["issues"][str(n)] = {"number": n, "id": 9000 + n, "title": flag("--title"), "body": data, "user": "operator",
+                                   "labels": [], "state": "open", "reason": None, "comments": [], "blocked_by": []}
+            return f"https://github.com/your-org/project-alpha/issues/{n}\n"
+        if a[0] == "issue":
+            i = s["issues"][a[2]]
+            if a[1] == "edit" and "--add-label" in a:
+                i["labels"] += [x for x in flag("--add-label").split(",") if x not in i["labels"]]
+            elif a[1] == "edit":
+                i["labels"] = [x for x in i["labels"] if x not in flag("--remove-label").split(",")]
+            elif a[1] == "comment":
+                i["comments"].append(flag("--body"))
+            elif a[1] == "close":
+                i.update(state="closed", reason=flag("--reason"))
+            elif a[1] == "view":
+                have = {"comments": [{"body": c} for c in i["comments"]], "labels": [{"name": x} for x in i["labels"]]}
+                return json.dumps({flag("--json"): have[flag("--json")]})
+            else:
+                raise AssertionError(a)
+            return ""
+        [path] = [x for x in a if x.startswith("repos/{owner}/{repo}/issues")]
+        if "?" in path:
+            assert "state=open" in path and "creator=operator" in path, path
+            rows = [i for i in s["issues"].values() if i["state"] == "open"]  # every author: the caller must check
+            return "".join(json.dumps({"number": i["number"], "title": i["title"], "body": i["body"], "user": i["user"],
+                                       "pull": False}) + "\n" for i in rows)
+        i = s["issues"][path.split("/")[4]]
+        if path.endswith("/dependencies/blocked_by"):
+            if "POST" in a:
+                i["blocked_by"].append(int(flag("-F").removeprefix("issue_id=")) - 9000)
+                return ""
+            return "".join(f"{n}\n" for n in i["blocked_by"])
+        assert flag("--jq") == ".id", a
+        return f"{i['id']}\n"
+
+
+def job_standin(jobs, args):
+    """`job advance <parent> split|needs-human`, with the checks the design asks of it (4.5 steps 2.6 and 7)."""
+    # The moves factory/bin/job will have once slice 4b is wired; dag reads this table before it makes an issue.
+    [_, job_id, stage] = args
+    path = Path(jobs) / job_id / "job.json"
+    job = json.loads(path.read_text(encoding="utf-8"))
+    state = json.loads((Path(jobs).parent / "dags" / job_id / "dag.json").read_text(encoding="utf-8"))["state"]
+    if (job["stage"], stage, state) not in (("needs-human", "split", "running"), ("split", "needs-human", "abandoned")):
+        raise RuntimeError(f"job: {job['stage']} to {stage} with a {state} DAG is not a legal transition")
+    path.write_text(json.dumps({**job, "stage": stage}), encoding="utf-8")
+
+
+TRANSITIONS = {"needs-human": {"build", "rejected", "split"}, "split": {"needs-human"}}
+
+if __name__ == "__main__" and sys.argv[1:2] in (["--gh"], ["--job"]):
+    try:
+        if sys.argv[1] == "--gh":
+            print(Hub(os.environ["TEST_HUB"]).call(sys.argv[2:], sys.stdin.read() if "--body-file" in sys.argv else None), end="")
+        else:
+            job_standin(Path(os.environ["FACTORY_HOME"]) / "work" / "demo" / "jobs", sys.argv[2:])
+    except RuntimeError as e:
+        sys.exit(str(e))
+    sys.exit(0)
+
+TMP = Path(tempfile.mkdtemp(prefix="factory-dag-test-"))
+HOME = TMP / "home"
+WORK, CONF = HOME / "work" / "demo", HOME / "projects" / "demo"
+JOBS, DAGS = WORK / "jobs", WORK / "dags"
+CONF.mkdir(parents=True)
+(WORK / "repo").mkdir(parents=True)  # gh runs from the clone
+shutil.copy(ROOT / "factory" / "config.json", CONF / "config.json")
+(HOME / "config.json").write_text(json.dumps({"dag_enabled": True}), encoding="utf-8")
+HUB = Hub(TMP / "hub.json")
+ME = [Path(sys.executable).as_posix(), "-X", "utf8", Path(__file__).resolve().as_posix()]
+os.environ.update(FACTORY_HOME=str(HOME), FACTORY_PROJECT="demo", PYTHONUTF8="1", TEST_HUB=str(HUB.path),
+                  FACTORY_GH=shlex.join([*ME, "--gh"]), FACTORY_JOB=shlex.join([*ME, "--job"]))
+for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"):
+    os.environ.pop(name, None)
+spec = importlib.util.spec_from_loader("dag_script", importlib.machinery.SourceFileLoader("dag_script", str(BIN / "dag")))
+dag = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(dag)
+CONFIG, KILL = dict(dag.CONFIG), []
+
+
+def in_process(cmd, data=None):
+    """dag.call without a child process: the same stand-ins, called here. KILL names a gh call that never returns,
+    as when the machine dies once GitHub has done it."""
+    try:
+        if cmd[:len(dag.GH)] == dag.GH:
+            args = cmd[len(dag.GH):]
+            out = HUB.call(args, data)
+            if KILL and KILL[0] in " ".join(args):
+                KILL.pop()
+                raise KeyboardInterrupt
+            return out
+        job_standin(JOBS, cmd[len(dag.JOB):])
+        return ""
+    except RuntimeError as e:
+        raise dag.Refused(str(e)) from None
+
+
+def setup(plan=None, **job):
+    """A parent job a `STATUS: DAG` spec stopped, its plan, and a GitHub with only its issue."""
+    for folder in (JOBS, DAGS):
+        shutil.rmtree(folder, ignore_errors=True)
+    KILL.clear()
+    HUB.reset()
+    dag.call = in_process
+    dag.CENTRAL.clear()
+    dag.CENTRAL.update(dag_enabled=True)
+    dag.CONFIG.clear()
+    dag.CONFIG.update(CONFIG)
+    folder = JOBS / PARENT
+    folder.mkdir(parents=True)
+    write_job(PARENT, 41, "needs-human", stopped_in="spec", **job)
+    (folder / "spec.md").write_text("STATUS: DAG\n\n## Why\n\nToo big for one PR.\n", encoding="utf-8")
+    (folder / "intake.md").write_text("DECISION: ACCEPT\nRESCOPED: no\n\nBody.\n", encoding="utf-8")
+    (folder / "issue.md").write_text(issue(), encoding="utf-8")
+    write_plan(plan or sample())
+
+
+def write_plan(plan):
+    (JOBS / PARENT / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+
+
+def write_job(job_id, number, stage, **more):
+    (JOBS / job_id).mkdir(exist_ok=True)
+    (JOBS / job_id / "job.json").write_text(json.dumps(
+        {"id": job_id, "issue": number, "title": "x", "stage": stage, "round": 1, "pr": None, "cost_usd": 1.5, **more}),
+        encoding="utf-8")
+
+
+def cli(*args):
+    """`dag <args>` in this process: (exit code, what it printed)."""
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        try:
+            code = dag.main(list(args)) or 0
+        except SystemExit as e:
+            code = e.code if isinstance(e.code, int) else 1
+            print(e.code if not isinstance(e.code, int) and e.code is not None else "")
+    return code, out.getvalue()
+
+
+def ok(*args):
+    code, out = cli(*args)
+    assert code == 0, (args, out)
+    return out
+
+
+def bad(want, *args):
+    code, out = cli(*args)
+    assert code == 1 and want in out, (args, code, out)
+    return out
+
+
+def approval(command="approve", target=PARENT):
+    """The approval the operator is shown, read from what the command prints."""
+    out = ok(command, target)
+    return re.search(rf"dag {command} {target} ([0-9a-f]{{16}})\b", out)[1]
+
+
+def record():
+    return json.loads((DAGS / PARENT / "dag.json").read_text(encoding="utf-8"))
+
+
+def events(kind=None):
+    path = JOBS / "events.jsonl"
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+    return [r for r in rows if kind in (None, r.get("type"))]
+
+
+def issues():
+    return {int(n): i for n, i in HUB.read()["issues"].items()}
+
+
+def writes():
+    """The gh calls that changed something."""
+    return [c for c in HUB.read()["calls"] if c[:2] in (["issue", v] for v in ("create", "edit", "comment", "close"))
+            or "POST" in c]
+
+
+def numbers():
+    return {k: n["issue"] for k, n in record()["nodes"].items()}
+
+
+# ---- Slice 4a: check, approve, and the issues ------------------------------
+
+
+def test_check_shows_everything_and_changes_nothing():
+    setup()
+    before = sorted(p.name for p in JOBS.rglob("*"))
+    out = ok("check", PARENT)
+    for want in ("CSV exporter", "Write the CSV exporter.", "<!-- factory-dag: 014-export/csv -->", "4 x $15 = $60",
+                 "$15 x 3 = $45", f"dag approve {PARENT} "):
+        assert want in out, (want, out)
+    assert ok("approve", PARENT).count(approval()) == 1  # the same text and the same approval
+    assert not HUB.read()["calls"] and not DAGS.exists() and sorted(p.name for p in JOBS.rglob("*")) == before
+    dag.CENTRAL["dag_enabled"] = False
+    assert "dag_enabled" in ok("check", PARENT)  # a plan is still checked, and it says why nothing can be made
+
+
+def test_check_gives_the_reasons_and_fails():
+    setup({**sample(), "version": 2})
+    assert "dag approve" not in bad("plan: version", "check", PARENT)
+    (JOBS / PARENT / "plan.json").unlink()
+    bad("plan.json is missing", "check", PARENT)
+    setup()
+    (JOBS / PARENT / "spec.md").write_text("# A normal spec\n", encoding="utf-8")
+    bad("STATUS: DAG", "check", PARENT)  # a plan.json beside a normal spec is not a proposal
+    for job_id in ("nobody", "../014-export", "", "claims"):
+        bad("no job", "check", job_id)
+
+
+def test_approve_is_refused_before_anything_is_written():
+    setup()
+    given = approval()
+
+    def refuses(want, **job):
+        write_job(PARENT, 41, **{"stage": "needs-human", **job})
+        bad(want, "approve", PARENT, given)
+        bad(want, "approve", PARENT)
+        assert not writes() and not (DAGS / PARENT / "dag.json").exists(), want
+    refuses("not needs-human", stage="spec")
+    refuses("PR #7", pr=7)
+    refuses("itself a node", dag={"id": "001-x", "node": "a"})
+    refuses("already filed", children={"a": {"issue": 50}})
+    write_job(PARENT, 41, "needs-human")
+    for value in (False, "true", 1, None):
+        dag.CENTRAL["dag_enabled"] = value
+        bad("dag_enabled", "approve", PARENT, given)
+    del dag.CENTRAL["dag_enabled"]
+    bad("dag_enabled is not true in the central config.json", "approve", PARENT, given)
+    dag.CENTRAL["dag_enabled"] = True
+    assert claim.claim(JOBS, PARENT, "run-elsewhere", 60)[0]
+    bad("run-elsewhere", "approve", PARENT, given)
+    claim.release(JOBS, PARENT, "run-elsewhere")
+    assert not writes() and not (DAGS / PARENT / "dag.json").exists()
+    ok("approve", PARENT, given)  # and nothing of that stands in its way
+
+
+def test_an_approval_binds_the_plan_the_bodies_and_the_spend():
+    edits = [lambda: write_plan({**sample(), "nodes": sample()["nodes"][::-1]}),  # the same nodes, other bytes
+             lambda: write_plan(json.loads(json.dumps(sample()).replace("Write the CSV exporter.", "Write anything."))),
+             lambda: dag.CONFIG.update(dag_budget_factor=2), lambda: dag.CONFIG.update(job_budget_usd=14),
+             lambda: (JOBS / PARENT / "issue.md").write_text(issue(["Other", "b", "c", "d", "e"]), encoding="utf-8")]
+    for edit in edits:
+        setup()
+        given = approval()
+        edit()
+        bad("is not what approval", "approve", PARENT, given)
+        assert not writes() and not (DAGS / PARENT / "dag.json").exists()
+        assert [r["ok"] for r in events() if r.get("approval") == "dag-approve"] == [False]
+    setup()
+    bad("is not what approval", "approve", PARENT, "0" * 16)
+
+
+def test_issues_are_made_in_order_as_approved_and_recorded():
+    setup()
+    shown, given = ok("check", PARENT), approval()
+    ok("approve", PARENT, given)
+    made = [i for n, i in issues().items() if n != 41]
+    assert [i["title"] for i in made] == [n["title"] for n in sample()["nodes"]]
+    for i in made:  # what was posted is what was shown, to the character
+        assert "\n".join("  | " + line for line in i["body"].splitlines()) in shown, i["body"]
+    d = record()
+    assert numbers() == {"contract": 42, "csv": 43, "pdf": 44, "wire": 45}
+    assert d["issues"] == {"42": "contract", "43": "csv", "44": "pdf", "45": "wire"} and d["creating"] is None
+    assert d["parent"]["job"] == PARENT and d["parent"]["issue"] == 41 and d["budget_usd"] == 45
+    assert d["approved"]["hash"] == given and re.fullmatch(r"[0-9a-f]{64}", d["plan_sha256"])
+    assert d["nodes"]["csv"]["owns"] == ["src/export/csv/**", "changelog.d/csv.md"]  # ownership and the criteria are
+    assert d["nodes"]["wire"]["after"] == ["csv", "pdf"] and d["nodes"]["wire"]["acceptance"] == ["AC-5"]  # read here later
+    assert [r["node"] for r in events("dag-issue-created")] == ["contract", "csv", "pdf", "wire"]
+    [row] = events("dag-approved")
+    assert row["job"] == PARENT and row["policy_id"] and row["hsf"]
+    assert not (JOBS / "claims" / f"{PARENT}.json").exists()  # the claim is let go
+
+
+def test_a_run_that_died_making_issues_resumes_without_duplicates():
+    for how in ("killed", "failed after", "failed before"):
+        setup()
+        given = approval()
+        if how == "killed":  # GitHub made pdf's issue; the number was never written down
+            KILL.append("PDF exporter")
+            try:
+                cli("approve", PARENT, given)
+                assert False, "it should have been killed"
+            except KeyboardInterrupt:
+                pass
+        else:
+            s = HUB.read()
+            s["fail"] = [{"match": "PDF exporter", "skip": 0, "after": how == "failed after"}]
+            HUB.write(s)
+            bad("stand-in failure", "approve", PARENT, given)
+        d = record()
+        assert d["state"] == "creating" and d["creating"] == "pdf" and numbers()["csv"] == 43 and numbers()["pdf"] is None
+        assert not any(i["labels"] for n, i in issues().items() if n != 41)  # nothing can start meanwhile
+        ok("approve", PARENT, given)  # the same approval
+        titles = [i["title"] for n, i in issues().items() if n != 41]
+        assert sorted(titles) == sorted(n["title"] for n in sample()["nodes"]), (how, titles)
+        assert numbers() == {"contract": 42, "csv": 43, "pdf": 44, "wire": 45}, how
+        assert [r["node"] for r in events("dag-issue-adopted")] == ([] if how == "failed before" else ["pdf"]), how
+
+
+def test_a_half_made_dag_resumes_only_as_it_was_approved():
+    setup()
+    given = approval()
+    s = HUB.read()
+    s["fail"] = [{"match": "PDF exporter", "skip": 0}]
+    HUB.write(s)
+    bad("stand-in failure", "approve", PARENT, given)
+    write_plan(json.loads(json.dumps(sample()).replace("Write the PDF exporter.", "Write anything.")))
+    bad("is not what approval", "approve", PARENT, given)
+    out = bad("dag stop", "approve", PARENT)  # and there is no fresh approval for half of one plan and half of another
+    assert "dag approve" not in out.replace("dag approve <job>", "")
+    write_plan(sample())
+    dag.CONFIG["dag_budget_factor"] = 2
+    bad("is not what approval", "approve", PARENT, given)
+    assert len(issues()) == 3
+
+
+def crashed_before(node_title):
+    """A DAG whose creation failed just before the issue titled node_title, and its approval."""
+    setup()
+    given = approval()
+    s = HUB.read()
+    s["fail"] = [{"match": node_title, "skip": 0}]
+    HUB.write(s)
+    bad("stand-in failure", "approve", PARENT, given)
+    return given, next(n for n in dag.propose(PARENT)["nodes"] if n["title"] == node_title)
+
+
+def test_only_the_operators_own_open_issue_is_adopted():
+    given, pdf = crashed_before("PDF exporter")
+    HUB.add(60, pdf["title"], pdf["body"], user="attacker")
+    HUB.add(61, pdf["title"], pdf["body"], state="closed")
+    HUB.add(62, "Quoting it", f"See {pdf['body'].splitlines()[1].replace('pdf', 'other')} and\n{pdf['body']}")
+    ok("approve", PARENT, given)
+    assert numbers()["pdf"] == 63 and not events("dag-issue-adopted"), numbers()
+
+
+def test_two_matching_issues_or_an_edited_one_stop_the_dag():
+    for extra, want in (([(60, None), (61, None)], "#60, #61"), ([(60, "Now it says something else.")], "#60")):
+        given, pdf = crashed_before("PDF exporter")
+        for number, more in extra:
+            HUB.add(number, pdf["title"], pdf["body"] + ("\n" + more if more else ""))
+        out = bad(want, "approve", PARENT, given)
+        d = record()
+        assert d["state"] == "stopped" and want in d["stopped"] and d["nodes"]["pdf"]["issue"] is None, (out, d)
+        assert len(events("dag-stopped")) == 1 and not events("dag-issue-adopted")
+        assert not any(i["labels"] for n, i in issues().items() if n != 41)
+        bad("is not what approval", "approve", PARENT, given)  # a stopped DAG needs a fresh approval
+
+
+def test_text_with_a_token_or_a_local_path_is_never_posted():
+    os.environ["ANTHROPIC_API_KEY"] = "opaque-value-1234"
+    try:
+        for leak in ("ghp_" + "a1b2c3d4e5f6g7h8", "opaque-value-1234", str(HOME), HOME.as_posix().upper(),
+                     str(JOBS / PARENT / "spec.md")):
+            setup(json.loads(json.dumps(sample()).replace("Write the CSV exporter.", json.dumps(f"See {leak} now")[1:-1])))
+            out = bad("node csv", "check", PARENT)
+            assert leak not in out and "dag approve" not in out, out
+        setup(json.loads(json.dumps(sample()).replace("Write the CSV exporter.", "See /srv/factory-home2 and src/home.")))
+        ok("check", PARENT)
+    finally:
+        del os.environ["ANTHROPIC_API_KEY"]
+
+
+def test_a_term_on_the_denylist_is_refused_before_the_first_issue():
+    setup()
+    given = approval()
+    (HOME / "denylist.txt").write_text("CSV exporter\n", encoding="utf-8")
+    try:
+        bad("publish refused", "approve", PARENT, given)
+        assert not writes() and not (DAGS / PARENT / "dag.json").exists()
+    finally:
+        (HOME / "denylist.txt").unlink()
+
+
+def test_no_issue_is_made_by_an_engine_whose_job_cannot_split():
+    """factory/bin/job has no needs-human to split move yet. Until it has, even dag_enabled opens nothing."""
+    setup()
+    given, standin = approval(), dag.JOB
+    script = TMP / "job"
+    try:
+        for text, can in (('TRANSITIONS = {"needs-human": {"build"}}', False), ("X = 1", False),
+                          ('TRANSITIONS = {"needs-human": {"build", "split"}}', True)):
+            script.write_text(text, encoding="utf-8")
+            dag.JOB = [str(script)]
+            assert dag.job_can_split() is can, text
+            if not can:
+                bad("no needs-human to split move", "approve", PARENT, given)
+        dag.JOB = [sys.executable, str(BIN / "job")]
+        assert isinstance(dag.job_can_split(), bool)  # the real table is one it can read
+    finally:
+        dag.JOB = standin
+    assert not writes() and not (DAGS / PARENT / "dag.json").exists()
+
+
+def test_a_lost_claim_stops_before_the_next_issue():
+    setup()
+    given, real = approval(), dag.claim.heartbeat
+
+    @contextlib.contextmanager
+    def lost_after_two(*args):
+        with real(*args) as lost:
+            before = dag.call
+
+            def watch(cmd, data=None):
+                out = before(cmd, data)
+                if "CSV exporter" in cmd:
+                    lost.set()
+                return out
+            dag.call = watch
+            yield lost
+    dag.claim.heartbeat = lost_after_two
+    try:
+        bad("claim", "approve", PARENT, given)
+    finally:
+        dag.claim.heartbeat = real
+    assert len(issues()) == 3 and record()["state"] == "creating"
+    dag.call = in_process
+    ok("approve", PARENT, given)
+    assert len(issues()) == 5
+
+
+def test_an_unreadable_dag_json_is_never_written_over():
+    setup()
+    given = approval()
+    (DAGS / PARENT).mkdir(parents=True)
+    path = DAGS / PARENT / "dag.json"
+    node = {"issue": None, "after": [], "owns": ["a"], "kind": "contract", "acceptance": [], "title": "x", "released": False}
+    b = {**node, "after": ["a"], "owns": ["b"], "kind": "child"}
+    whole = {"version": 1, "dag": PARENT, "parent": {"job": PARENT, "issue": 41}, "plan_sha256": "x", "budget_usd": 45,
+             "approved": {"hash": given, "at": "x", "over": None}, "creating": None, "issues": {}, "state": "creating",
+             "nodes": {"a": node, "b": b}}
+    path.write_text(json.dumps(whole), encoding="utf-8")
+    assert dag.load(PARENT) == whole  # so each of these is refused for its own fault
+    for broken in ("", "{", "null", "[]", "{}", {"state": "other"}, {"dag": "x"}, {"issues": {"42": "a"}}, {"nodes": {}},
+                   {"state": "running"}, {"version": 2}, {"budget_usd": 0}, {"creating": "c"}, {"approved": None},
+                   {"nodes": {"a": node, "b": {**b, "after": ["c"]}}}, {"nodes": {"a": {**node, "after": ["b"]}, "b": b}},
+                   {"nodes": {"a": {**node, "issue": 42}, "b": {**b, "issue": 42}}, "issues": {"42": "b"}}):
+        text = broken if isinstance(broken, str) else json.dumps({**whole, **broken})
+        path.write_text(text, encoding="utf-8")
+        for args in (("approve", PARENT, given), ("approve", PARENT), ("check", PARENT)):
+            bad("dag.json cannot be read", *args)
+        assert path.read_text(encoding="utf-8") == text and not writes()
+
+
+if __name__ == "__main__":
+    try:
+        for name, fn in list(globals().items()):
+            if name.startswith("test_") and callable(fn):
+                fn()
+                print("ok", name, flush=True)
+    finally:
+        shutil.rmtree(TMP, ignore_errors=True)
