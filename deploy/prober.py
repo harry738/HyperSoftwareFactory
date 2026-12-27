@@ -34,6 +34,7 @@ A connection that ends without a reply is the prober's failure too.
 """
 
 import concurrent.futures
+import encodings.idna  # noqa: F401  what a name lookup needs; loaded here, or every probe's process would load it again
 import errno
 import http.client
 import ipaddress

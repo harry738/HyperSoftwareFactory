@@ -713,6 +713,31 @@ def test_the_service_answers_on_its_unix_socket():
         p.wait()
 
 
+def test_a_probe_loads_no_code_on_the_targets_time():
+    """The service starts a process for each probe, so what a probe loads it loads every time, and `ms` would count it."""
+    line = json.dumps({"project": "project-alpha", "url": f"https://{HOST}/ok", "status": 200, "contains": None,
+                       "max_ms": 30000}).encode() + b"\n"
+    code = f"""
+import sys
+sys.path.insert(0, {str(ROOT / "deploy")!r})
+import socket, prober
+real_fetch, real_lookup = prober.fetch, socket.getaddrinfo
+def lookup(host, *args, **kwargs):
+    host.encode("idna")  # as the real one does
+    return real_lookup("127.0.0.1", *args, **kwargs)
+def fetch(*args):
+    before = set(sys.modules)
+    result = real_fetch(*args)
+    print("loaded:", sorted(set(sys.modules) - before))
+    return result
+socket.getaddrinfo, prober.fetch, prober.PORT, prober.public = lookup, fetch, {SERVER_PORT}, lambda address: True
+print(prober.answer({line!r})["ok"])
+"""
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60,
+                       env={**os.environ, "ALLOW_DIR": str(prober.ALLOW), "SSL_CERT_FILE": str(TLS / "ca.pem")})
+    assert "loaded: []\n" in r.stdout and r.stdout.endswith("True\n"), r
+
+
 def start(path):
     """The service's end, when it does not start: (exit code, what it said)."""
     r = subprocess.run([sys.executable, str(ROOT / "deploy" / "prober.py"), str(path)], capture_output=True, text=True,
