@@ -24,7 +24,8 @@ SECRET_BYTES = re.compile(SECRET.pattern.encode())
 CHUNK = 1 << 20
 # Every setting that changes a patch's form is fixed here, so git config or attributes cannot empty or break it.
 DIFF = ("diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/",
-        "--unified=3", "--submodule=short")
+        "--unified=3", "--submodule=short", "--ignore-submodules=none")
+DIRTY_SUBMODULE = re.compile(rb"\+Subproject commit [0-9a-f]+-dirty\s*")  # git's mark for files a patch cannot hold
 
 
 def _stamp():
@@ -40,16 +41,34 @@ def _git(cwd, *args):
     return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True)
 
 
-def _check_patch(repo, head_sha, status, patch):
+def _check_patch(repo, head_sha, status, patch, docker=False):
     """Raise unless `patch` (a path; missing or empty: no changes) can stand in for the copy's uncommitted changes: not
-    empty while `status` lists a tracked change, and it applies to head_sha. Checked in a temporary index in `repo`."""
+    empty while `status` lists a tracked change, no uncommitted files inside a submodule, and it applies to head_sha.
+    Checked in a temporary index in `repo`. With `docker` the message never sends a person to run git in the clone."""
+    unsafe = ("The copy's git config is written by the job's agent and can run its code, so do not run git in the copy on "
+              "this machine. Read the files without git and copy out what you need. Undo the change only after that, "
+              "with git inside a job container, then retry")
     if not (patch.is_file() and patch.stat().st_size):
         if all(line.startswith("?? ") for line in status):
             return
+        why = ("git status lists changed tracked files but their patch is empty. The change is only in line endings, or was "
+               "staged and then undone")
+        if docker:
+            raise RuntimeError(f"{why}, or is inside a submodule, or a git diff setting in the copy hides it. {unsafe}")
         raise RuntimeError(
-            "git status lists changed tracked files but their patch is empty. The change is only in line endings, or was "
-            "staged and then undone, or a git diff setting in the copy hides it. Look with git status and git diff "
-            "--cached in the copy, commit what you need, then run git restore --staged --worktree . there and retry")
+            f"{why}. In the copy, run git diff --no-ext-diff --no-textconv HEAD, then the same with --cached (what is "
+            "staged), and commit what you need. Only when neither diff shows anything worth keeping, run git restore "
+            "--staged --worktree . there and retry")
+    name = b""
+    with patch.open("rb") as f:
+        for line in f:
+            if line.startswith(b"+++ "):
+                name = line[4:].strip()
+            elif DIRTY_SUBMODULE.fullmatch(line):
+                raise RuntimeError(
+                    f"submodule {name.decode('utf-8', 'replace').removeprefix('b/')} has uncommitted or untracked files, "
+                    "which a patch cannot hold. " + (unsafe if docker else "In the submodule, commit and push them, or move "
+                                                     "them out of the copy, then retry"))
     with tempfile.TemporaryDirectory(prefix="factory-index-") as d:
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(d) / "index")}
         for args in (["read-tree", head_sha],
@@ -154,7 +173,7 @@ def _archive(job_dir, repo, worktree, branch, base, docker):
 
     status_out, untracked = "", []
     if wt_git:
-        st_res = _git(wt, "status", "--porcelain")
+        st_res = _git(wt, "status", "--porcelain", "--ignore-submodules=none")
         if st_res.returncode != 0:
             raise RuntimeError(f"git status failed: {st_res.stderr.decode('utf-8', errors='replace').strip()}")
         status_out = st_res.stdout.decode("utf-8", errors="replace").strip()
@@ -501,7 +520,7 @@ def _docker_archive(job_dir, archive_dir, repo, wt, branch, base):
                     (tmp_dir / "changes.patch").write_bytes(patch)
                 patch_name, patch = ("changes.patch" if patch else None), None
                 if lines:
-                    _check_patch(repo, head_sha, lines, tmp_dir / "changes.patch")
+                    _check_patch(repo, head_sha, lines, tmp_dir / "changes.patch", docker=True)
                 (tmp_dir / "untracked.tar").write_bytes(read("untracked.tar"))  # stored as read, never extracted here
                 manifest = {
                     "job": job, "issue": record.get("issue"), "pr": record.get("pr"), "stage": record.get("stage"),
