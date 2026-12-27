@@ -584,15 +584,15 @@ def drop_reverts(p):
 def why_stopped(p, tree, onto, args, commits):
     """After a `git revert` on top of `onto` that exited 1: NoRevert when it stopped at a conflict, or at a commit it
     has nothing to undo of. Returns when git shows neither, for a revert that something else ended."""
-    conflicts = git(p, "diff", "--name-only", "--diff-filter=U", cwd=tree).splitlines()
+    conflicts = git(p, "diff", "--no-renames", "--name-only", "--diff-filter=U", cwd=tree).splitlines()
     if conflicts:
         call(["git", "revert", "--abort"], tree)
         raise NoRevert("revert_conflict", f"git revert conflicts in {', '.join(conflicts)}")
     left = commits[int(git(p, "rev-list", "--count", f"{onto}..HEAD", cwd=tree)):]  # it commits them one by one
-    if not left or git(p, "diff", "--cached", "--name-only", cwd=tree):
+    if not left or git(p, "diff", "--cached", "--no-renames", "--name-only", cwd=tree):
         return
     output(call(["git", "revert", "--no-commit", *args[:-1], left[0]], tree))  # the one it stopped at, asked again
-    if not git(p, "diff", "--cached", "--name-only", cwd=tree):
+    if not git(p, "diff", "--cached", "--no-renames", "--name-only", cwd=tree):
         which = f"{left[0][:12]}, one of {len(commits)} commits" if len(commits) > 1 else left[0][:12]
         raise NoRevert("revert_manual", f"git revert finds nothing to change for {which}: that one is undone already")
 
