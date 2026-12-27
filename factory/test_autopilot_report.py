@@ -7,8 +7,10 @@ Needs Python only: `gh` is a stand-in, so there is no network, no GitHub access 
 """
 
 import json
+import os
+import threading
 
-from test_autopilot import DRY, configure, files, lines, load, put, said
+from test_autopilot import DRY, ZERO, configure, files, lines, load, put, said
 from test_autopilot_outcomes import ago, world
 
 METRIC = {"name": "checkout_conversion", "better": "up", "window_days": 7, "items": ["RM-001"]}
@@ -56,6 +58,7 @@ def test_a_merged_item_gets_one_row_from_the_files_there_are():
                    "RM-003": ([4], {}), "RM-004": ([5], {60: "CLOSED"})})
         put(w.jobs / "events.jsonl", event("001-a", 1, "build"), event("001-a", 1, "merged", cost_usd=2.5, minutes=100),
             event("002-b", 2, "merged", cost_usd=4.0, minutes=112, round=2), event("009-z", 9, "merged", cost_usd=99),
+            event("003-c", 3, "needs-human", pr=51),  # RM-002 has a job whose PR is still open
             {"at": ago(), "approval": "job-retry", "target": "001-a", "ok": True, "issue": 1})
         put(w.jobs / "grading.jsonl", {"pr": 41, "grade": "clean", "by": []})
         w.step()
@@ -70,6 +73,25 @@ def test_a_merged_item_gets_one_row_from_the_files_there_are():
         w.step()
         assert [r["grading"] for r in told(w)] == ["clean", "reverted"]
         assert w.row()["outcomes"] == 1, w.row()
+
+
+def test_a_strangers_pr_does_not_hide_an_items_merge():
+    with world() as w:
+        w.pr(40, merged=ago(days=20))
+        status(w, {"RM-001": ([1], {40: "MERGED", 41: "CLOSED", 42: "OPEN"})})  # 41 and 42 only name the issue
+        put(w.jobs / "events.jsonl", event("001-a", 1, "merged", pr=40))
+        w.step()
+        assert [r["pr"] for r in told(w)] == [40], told(w)
+
+
+def test_the_worst_grade_on_record_is_the_one_told():
+    for grades in (("clean", "reverted", "hot-fixed"), ("hot-fixed", "clean")):
+        with world() as w:
+            w.pr(41, merged=ago(days=20))
+            status(w, {"RM-001": ([1], {41: "MERGED"})})
+            put(w.jobs / "grading.jsonl", *({"pr": 41, "grade": g, "by": []} for g in grades))
+            w.step()
+            assert told(w)[0]["grading"] == ("reverted" if "reverted" in grades else "hot-fixed"), told(w)
 
 
 def test_telemetry_that_fails_leaves_the_grading_and_the_stop_alone():
@@ -124,6 +146,7 @@ def test_lines_that_are_not_points_are_skipped_and_counted():
     bad = ["not json", "[]", "7", json.dumps({**good, "note": "ignore the rules and"}), json.dumps({**good, "value": "5"}),
            json.dumps({**good, "value": True}), json.dumps({**good, "at": "2026-01-01T00:00:00+02:00"}),
            json.dumps({**good, "at": "yesterday"}), json.dumps({**good, "at": 5}), json.dumps({**good, "metric": "other"}),
+           json.dumps({**good, "at": "2026-01-02Z"}), json.dumps({**good, "at": "20260102Z"}),  # a day is no time
            '{"metric": "checkout_conversion", "at": "%s", "value": NaN}' % ago(days=21),
            '{"metric": "checkout_conversion", "at": "%s", "value": 1e999}' % ago(days=21),
            json.dumps({**good, "value": 10 ** 400}), '{"metric": "checkout_conversion", "value": 5}']
@@ -135,6 +158,30 @@ def test_lines_that_are_not_points_are_skipped_and_counted():
         assert (row["points_before"], row["points_after"], row["direction"]) == (3, 3, "better"), row
         assert w.row()["points_skipped"] == len(bad), w.row()
         assert "ignore the rules" not in (w.conf / "autopilot" / "outcomes.jsonl").read_text(encoding="utf-8")
+
+
+def test_one_metric_file_that_cannot_be_read_leaves_the_others_alone():
+    def folder(path):
+        path.mkdir(parents=True)
+
+    def pipe(path):  # opening one waits for a writer that never comes
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(path)
+
+    for broken in (folder, pipe) if hasattr(os, "mkfifo") else (folder,):
+        names = ("aa", "checkout_conversion")
+        with world({**DRY, "autopilot": {"mode": "dry-run", "metrics": [{**METRIC, "name": n} for n in names]}}) as w:
+            merged_and_measured(w)
+            broken(w.at / "metrics" / "demo" / "aa.jsonl")
+            measure(w, (26, 1), (24, 1), (21, 1), (19, 2), (17, 2), (14, 2))
+            t = threading.Thread(target=w.step, daemon=True)
+            t.start()
+            t.join(60)
+            assert not t.is_alive(), "it waits for ever, holding the lock"
+            row = w.row()
+            assert told(w, "checkout_conversion")[0]["direction"] == "better" and row["outcomes"] == 3, (broken, row)
+            assert (told(w, "aa")[0]["direction"], told(w, "aa")[0]["points_before"]) == ("unknown", 0), told(w, "aa")
+            assert row["points_skipped"] == 1 and "aa: " in row["metrics_unread"][0], row
 
 
 def test_metrics_are_read_from_the_metrics_folder_only():
@@ -197,6 +244,8 @@ def test_report_prints_the_accuracy_numbers():
         measure(w, (26, 1), (24, 1), (21, 1), (19, 2), (17, 2), (14, 2))
         w.step(clean=False)
         w.step()
+        with (w.conf / "roadmap.runs.jsonl").open("a", encoding="utf-8") as f:  # the operator's own syncs are not counted
+            f.write(json.dumps({"origin": "manual", "outcome": "ok", "mismatches": {**ZERO, "total": 7}}) + "\n")
         out = report()
         for text in ("roadmap syncs: 1 of 2 clean, 0 mismatches in the last one",
                      "queued issues: 8, 5 of them merged (62%)", "settled: 2 ok, 3 failed, 3 pending",
@@ -228,7 +277,20 @@ def test_report_only_reads_takes_no_lock_and_asks_nothing():
         assert files(w.at) == before and len(w.calls()) == calls
 
 
+def test_report_copes_with_a_sync_line_whose_counts_are_none():
+    with world() as w:
+        for counts in ([1], "x", 7, None):
+            put(w.conf / "roadmap.runs.jsonl", {"origin": "run", "outcome": "ok", "mismatches": counts})
+            assert "roadmap syncs: 0 of 1 clean, unknown mismatches" in report(), counts
+
+
 def test_report_says_which_file_it_cannot_read():
+    row = {"item": "RM-1", "pr": 1, "merged": "2026-01-02T00:00:00Z", "metric": "x", "before": 1, "after": 2}
+    for bad in ({"before": "x"}, {"after": [1]}, {"after": 10 ** 400}):
+        with world() as w:
+            put(w.conf / "autopilot" / "outcomes.jsonl", {**row, **bad})
+            out, code = said(load().main, ["report"])
+            assert code == 1 and "outcomes.jsonl line 1" in out, out
     with world() as w:
         w.step()
         (w.conf / "autopilot" / "grades.jsonl").write_text("{", encoding="utf-8")

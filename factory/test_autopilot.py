@@ -41,7 +41,8 @@ def factory_home(project=DRY, central=CENTRAL):
         (Path(root) / "home" / "work" / "demo" / "repo").mkdir()
         configure(conf, project, central)
         os.environ.update(FACTORY_HOME=str(Path(root) / "home"), FACTORY_PROJECT="demo", FACTORY_POLICY="c0.p0",
-                          QUOTA_FILE=str(Path(root) / "quota.json"), HSF_REVISION="abc1234")
+                          QUOTA_FILE=str(Path(root) / "quota.json"), HSF_REVISION="abc1234",
+                          FACTORY_GH="no-gh-in-this-test")  # an alert must never reach the real one
         try:
             yield conf
         finally:
@@ -181,6 +182,17 @@ def test_a_metrics_folder_inside_the_factory_home_or_around_it_is_refused():
             got = ap.autopilot_problem(DRY, central(metrics_dir=str(bad)), home)
             assert got and got.startswith("central autopilot.metrics_dir:") and "factory home" in got, (bad, got)
         assert ap.autopilot_problem(DRY, central(metrics_dir=str(home.parent / "metrics")), home) is None
+        assert "absolute" in ap.autopilot_problem(DRY, central(metrics_dir=str(home.parent / "a\0b")), home)
+
+
+def test_a_home_named_metrics_is_refused_only_once_something_would_read_the_default_folder():
+    with factory_home() as conf:
+        ap, home = load(), conf.parents[2] / "metrics"  # the default, <home>/../metrics, is the home itself
+        for project, centre in (({}, {}), ({"autopilot": {}}, {}), ({"autopilot": {"mode": "off"}}, CENTRAL)):
+            assert ap.autopilot_problem(project, centre, home) is None, (project, centre)
+        assert ap.autopilot_problem(DRY, CENTRAL, home).startswith("central autopilot.metrics_dir:")
+        assert ap.autopilot_problem({}, central(metrics_dir=str(home)), home).startswith("central autopilot.metrics_dir:")
+        assert ap.autopilot_problem(DRY, central(metrics_dir=str(home.parent / "points")), home) is None
 
 
 def test_defaults_never_pass_a_ceiling():
@@ -201,12 +213,26 @@ def test_defaults_never_pass_a_ceiling():
 
 def test_check_prints_the_problem_or_the_settings_and_writes_nothing():
     for project, centre, code, words in (({}, {}, 0, "autopilot: off"), (DRY, CENTRAL, 0, "autopilot: dry-run"),
-                                         (ON, {}, 1, "autopilot.mode:")):
+                                         (ON, {}, 1, "autopilot.mode:"),
+                                         # a project budget that is none is not the autopilot's to refuse while it is off
+                                         ({"daily_budget_usd": None}, {}, 0, "autopilot: off"),
+                                         ({"daily_budget_usd": "50"}, {}, 0, "autopilot: off"),
+                                         ({"daily_budget_usd": float("nan")}, {}, 0, "autopilot: off"),
+                                         ({**DRY, "daily_budget_usd": None}, CENTRAL, 1, "autopilot.mode:")):
         with factory_home(project, centre) as conf:
             ap, before = load(), files(conf.parents[2])
             out, got = said(ap.main, ["check"])
             assert got == code and words in out, (got, out)
             assert files(conf.parents[2]) == before, "check only reads"
+
+
+def test_a_config_file_nobody_can_parse_is_one_line_and_not_a_traceback():
+    for text in ("{", "[]", '{"a": ' + "[" * 200_000 + "]" * 200_000 + "}"):
+        for path in ("config.json", "../../config.json"):
+            with factory_home() as conf:
+                (conf / path).write_text(text, encoding="utf-8")
+                out, code = said(load)
+                assert code == 1 and out.startswith("autopilot: ") and "config.json" in out, (path, text[:9], out[:300])
 
 
 # ---- slice 3: the switch-on bar --------------------------------------------
@@ -272,7 +298,13 @@ def test_the_sync_count_needs_twenty_clean_dry_runs_right_before_the_switch():
     dry, on = ["dry-run"], ["on"]
     unclean = ("dry-run", {"mismatches": {**ZERO, "4": 1, "total": 1}})
     manual = (None, {"origin": "manual", "outcome": "halted"})
+    drifted = {"mismatches": {**ZERO, "4": 1, "total": 1}}
     for runs, switched, want in (
+            # after the switch only what ran in mode `on` is left out, clean or not: that is for the gate to stop
+            (dry * 20 + [("on", drifted)] + on, 20, 20),
+            (dry * 20 + [None] + on, 20, 20),  # clean, and its run ended before the autopilot: it says nothing
+            (dry * 20 + [unclean], 20, 0), (dry * 20 + [unclean] + on * 3, 20, 0),  # a dry run the switch overtook
+            (dry * 21 + on, 20, 0), (dry * 20 + [(None, drifted)] + on, 20, 0),
             (dry * 20, 20, 20), (dry * 19, 19, 19), (dry * 25, 25, 25),
             (dry * 20 + on * 5, 20, 20),  # `on` runs come after the switch and add nothing
             (dry * 19 + on * 5, 19, 19),
@@ -288,6 +320,15 @@ def test_the_sync_count_needs_twenty_clean_dry_runs_right_before_the_switch():
             got = load().bar()
             assert got["syncs"] == want, (len(runs), switched, want, got)
             assert any("dry-run syncs" in w for w in got["why"]) is (want < 20), got
+
+
+def test_a_sync_line_from_a_clock_that_ran_ahead_is_looked_at_too():
+    for switch in (False, True):
+        with factory_home() as conf:
+            history(conf, *["dry-run"] * 20, ("dry-run", {"time": "2099-01-01T00:00:00Z", "mismatches": {**ZERO, "total": 1}}))
+            if switch:
+                revisions(conf, (at(0), DRY, CENTRAL), (at(20), ON, CENTRAL))
+            assert load().bar()["syncs"] == 0, switch
 
 
 def test_a_flip_off_and_on_again_counts_only_the_new_evidence():
@@ -429,6 +470,44 @@ def test_judge_takes_only_what_the_script_picked_and_only_with_the_right_approva
         assert [e["ok"] for e in events] == [False, False, False, True], events
 
 
+def test_judge_before_anything_was_drawn_or_drafted_refuses_and_writes_nothing():
+    with factory_home() as conf:
+        ap, before = load(), files(conf.parents[2])
+        for args in (("RM-001", "accurate"), ("RM-001", "accurate", "0" * 16), ("D-2026-01-02-001", "acceptable", "0" * 16)):
+            out, code = said(ap.main, ["judge", *args])
+            assert code == 1 and "not one of" in out and files(conf.parents[2]) == before, (args, out)
+
+
+def test_the_operators_commands_name_a_policy_history_they_cannot_read():
+    with factory_home() as conf:
+        del os.environ["FACTORY_POLICY"]
+        status_file(conf)
+        ap = load()
+        assert said(ap.main, ["spot-check"])[1] == 0
+        target = drawn(conf)[0]
+        given = said(ap.main, ["judge", target, "accurate"])[0].split()[-1]
+        (conf.parents[1] / "policy-revisions.jsonl").write_text("{", encoding="utf-8")
+        for args in (["spot-check"], ["judge", target, "accurate", given]):
+            out, code = said(load().main, args)
+            assert code == 1 and "policy-revisions.jsonl" in out, (args, out)
+        assert drawn(conf)[0] == target and not (conf / "autopilot" / "judgements.jsonl").exists()
+
+
+def test_spot_check_waits_for_a_running_step():
+    with factory_home() as conf:
+        ap = load()
+        status_file(conf)
+        (conf / "autopilot").mkdir()
+        with open(conf / "autopilot" / "autopilot.lock", "w") as held:
+            assert ap.proc.try_lock(held)
+            t = threading.Thread(target=said, args=(ap.cmd_spot_check,))
+            t.start()
+            t.join(0.6)
+            assert t.is_alive() and not (conf / "autopilot" / "spot-check.json").exists()
+        t.join(30)
+        assert len(drawn(conf)) == 20
+
+
 def test_judge_waits_for_a_running_step():
     with factory_home() as conf:
         ap = load()
@@ -475,7 +554,13 @@ def test_bar_only_reads_and_the_gate_opens_once_it_is_met():
         put(conf / "roadmap.runs.jsonl", *lines(conf / "roadmap.runs.jsonl"), mine)
         said(ap.step, 0, "f" * 16, 0)
         assert lines(conf / "autopilot" / "runs.jsonl")[-1]["outcome"] == "ok"
-        put(conf / "roadmap.runs.jsonl", *lines(conf / "roadmap.runs.jsonl")[1:])
+        drifted = {**mine, "time": at(22), "mismatches": {**ZERO, "total": 1}, "run": "e" * 16}
+        put(conf / "roadmap.runs.jsonl", *lines(conf / "roadmap.runs.jsonl"), drifted)
+        said(ap.step, 0, "e" * 16, 0)  # its own unclean sync is drift, which stops it, and not a bar that is not met
+        row = next(r for r in lines(conf / "autopilot" / "runs.jsonl") if r["run"] == "e" * 16)
+        assert row["check"] == "mismatch" and (conf / "autopilot" / "stopped.json").exists(), row
+        (conf / "autopilot" / "stopped.json").unlink()
+        put(conf / "roadmap.runs.jsonl", *lines(conf / "roadmap.runs.jsonl")[1:-1])
         said(ap.step, 0, "f" * 16, 0)
         row = lines(conf / "autopilot" / "runs.jsonl")[-1]
         assert (row["outcome"], row["check"]) == ("refused", "bar") and "19 of 20" in row["reason"], row

@@ -24,14 +24,21 @@ with (here / "gh.log").open("a", encoding="utf-8") as f:
     f.write(json.dumps(args) + "\\n")
 if any(word in " ".join(args) for word in world["fail"]):
     sys.exit("HTTP 502")
-if args[:2] == ["issue", "list"]:
+made = here / "made.json"  # the alerts filed so far
+alerts = json.loads(made.read_text(encoding="utf-8")) if made.exists() else []
+if args[:2] == ["issue", "list"] and "--author" in args:
+    assert args[args.index("--author") + 1] == "@me" and args[args.index("--state") + 1] == "open"
+    print(json.dumps(alerts if world["alert"] == "OPEN" else []))
+elif args[:2] == ["issue", "list"]:
     print(json.dumps(world["issues"]))
 elif args[:2] == ["pr", "list"]:
     print(json.dumps([p for p in world["prs"] if p["mergedAt"]] if "--search" in args else world["prs"]))
 elif args[:2] == ["issue", "view"]:
     print(json.dumps({"state": world["alert"]}))
 elif args[:2] == ["issue", "create"]:
-    print("https://example.invalid/issues/900")
+    alerts.append({"title": args[args.index("--title") + 1], "url": f"https://example.invalid/issues/{900 + len(alerts)}"})
+    made.write_text(json.dumps(alerts), encoding="utf-8")
+    print(alerts[-1]["url"])
 elif args[:2] != ["issue", "comment"]:
     sys.exit("unexpected gh call")
 '''
@@ -47,7 +54,7 @@ class World:
     def __init__(self, conf):
         self.conf, self.jobs = conf, conf.parents[1] / "work" / "demo" / "jobs"
         self.issues, self.prs, self.queued, self.runs, self.fail, self.alert = {}, {}, [], 0, [], "OPEN"
-        self.at, self.bar = conf.parents[2], False
+        self.at, self.bar, self.tweak = conf.parents[2], False, lambda ap: None
         (self.at / "gh.py").write_text(GH, encoding="utf-8")
         os.environ["FACTORY_GH"] = f'"{Path(sys.executable).as_posix()}" "{(self.at / "gh.py").as_posix()}"'
 
@@ -76,13 +83,13 @@ class World:
         if verdict == "reverted":
             self.pr(n * 10 + 1, merged=ago(days=days - 2), title='Revert "Add it"', body=f"Reverts #{n * 10}")
 
-    def step(self, clean=True):
-        """One `factory run` with a sync of its own. Returns what the step printed."""
+    def step(self, clean=True, **sync):
+        """One `factory run` with a sync of its own, its line changed by `sync`. Returns what the step printed."""
         self.runs += 1
         nonce = f"{self.runs:016x}"
         with (self.conf / "roadmap.runs.jsonl").open("a", encoding="utf-8") as f:
             f.write(json.dumps({"time": ago(), "origin": "run", "outcome": "ok", "run": nonce,
-                                "mismatches": ZERO if clean else {**ZERO, "4": 1, "total": 1}}) + "\n")
+                                "mismatches": ZERO if clean else {**ZERO, "4": 1, "total": 1}, **sync}) + "\n")
         put(self.conf / "autopilot" / "queued.jsonl", *self.queued)
         (self.at / "gh.json").write_text(json.dumps({
             "issues": list(self.issues.values()), "prs": list(self.prs.values()), "fail": self.fail,
@@ -90,6 +97,7 @@ class World:
         ap = load()
         if self.bar:  # test_autopilot.py proves the bar itself
             ap.bar = lambda: {"why": []}
+        self.tweak(ap)
         out, code = said(ap.step, 0, nonce, 0)
         assert code == 0, out
         return out
@@ -124,8 +132,10 @@ def test_every_outcome_of_the_table():
             {"at": ago(), "approval": "job-retry", "target": "003-part", "ok": True})
         w.queue(4, "CLOSED")
         w.queue(5)
+        w.job(5, "needs-human", pr=50)
         w.pr(50, closes=5, state="CLOSED")
         w.queue(6)
+        w.job(6, "ci", pr=61)
         w.pr(60, closes=6, state="CLOSED")
         w.pr(61, closes=6)
         w.merged(7, days=3)
@@ -138,13 +148,18 @@ def test_every_outcome_of_the_table():
         w.job(12, "needs-human", pr=120)
         w.queue(13)
         w.job(13, "build")
+        w.queue(14)  # either sign of a rejection is one
+        w.job(14, "needs-info", decision="REJECT")
+        w.queue(15)
+        w.job(15, "rejected")
         w.step()
         assert w.graded() == {
             2: "failure: intake-rejected", 3: "failure: intake-rejected", 4: "failure: closed-unmerged",
             5: "failure: closed-unmerged", 8: "ok: clean", 9: "ok: hot-fixed", 10: "failure: reverted",
-            11: "failure: closed-unmerged", 12: "ok: clean"}, w.graded()
+            11: "failure: closed-unmerged", 12: "ok: clean", 14: "failure: intake-rejected",
+            15: "failure: intake-rejected"}, w.graded()
         row = w.row()
-        assert (row["outcome"], row["pending"], row["ok"], row["failures"]) == ("ok", 4, 3, 6), row
+        assert (row["outcome"], row["pending"], row["ok"], row["failures"]) == ("ok", 4, 3, 8), row
         got = next(r for r in lines(w.conf / "autopilot" / "grades.jsonl") if r["issue"] == 10)
         assert (got["item"], got["draft"], got["pr"], got["grade"], got["by"], got["policy_id"]) == (
             "RM-001", "D-2026-01-02-010", 100, "reverted", [101], "c0.p0"), got
@@ -157,6 +172,40 @@ def test_the_jobs_own_pr_is_the_one_graded():
         w.pr(5, closes=1, merged=ago(days=30))  # an earlier PR that names the issue too, and is fine
         w.step()
         assert w.graded() == {1: "failure: reverted"} and lines(w.conf / "autopilot" / "grades.jsonl")[0]["pr"] == 10
+
+
+def test_a_strangers_pr_neither_makes_nor_hides_a_failure():
+    with world() as w:  # anyone can open and close a PR whose text says it closes an issue
+        for n in (1, 2, 3):
+            w.queue(n)
+            w.job(n, "build")
+            w.pr(n * 10, closes=n, state="CLOSED", title="spam")
+        w.queue(4)  # no job yet
+        w.pr(40, closes=4, state="CLOSED")
+        w.step()
+        assert w.graded() == {} and w.row()["pending"] == 4 and not stopped(w), w.graded()
+        for n in (1, 2, 3):  # now the jobs' own PRs are closed, and a stranger opens one that names the issue
+            w.job(n, "needs-human", pr=n * 10 + 1)
+            w.pr(n * 10 + 1, closes=n, state="CLOSED")
+            w.pr(n * 10 + 2, closes=n)
+        w.step()
+        assert w.graded() == dict.fromkeys((1, 2, 3), "failure: closed-unmerged") and stopped(w), w.graded()
+
+
+def test_a_job_whose_folder_is_gone_keeps_the_pr_its_events_name():
+    with world() as w:
+        for n, state in ((1, None), (2, "CLOSED")):
+            w.queue(n, "OPEN" if state else "CLOSED")
+            w.pr(n * 10, merged=None if state else ago(days=15), state=state)  # it does not name the issue
+        put(w.jobs / "events.jsonl", *({"job": f"{n:03}-part", "issue": n, "from": "x", "to": to, "pr": pr}
+                                       for n in (1, 2) for to, pr in (("build", None), ("needs-human", n * 10))))
+        w.step()
+        assert w.graded() == {1: "ok: clean", 2: "failure: closed-unmerged"}, w.graded()
+        w.queue(2)
+        w.job(2, "build")  # a new job of the same issue, with no PR of its own yet
+        w.queued.pop()
+        w.step()
+        assert w.graded()[2] == "pending", w.graded()
 
 
 def test_a_merge_is_pending_for_fourteen_days():
@@ -200,6 +249,16 @@ def test_no_verdict_three_runs_in_a_row_is_a_failure():
         assert w.graded() == {1: "ok: clean"} and w.row()["ungraded"] == [20], w.row()
 
 
+def test_only_misses_in_a_row_count():
+    with world():
+        ap = load()
+        miss, hit = ({"step": "grade", "outcome": "ok", "ungraded": u} for u in ([10], [20]))
+        failed, gate = {"step": "grade", "outcome": "failed"}, {"step": "gate", "outcome": "ok"}
+        for runs, want in (([miss, miss, hit, miss], 1), ([miss, miss, hit], 0), ([hit, miss, gate, failed, miss, gate], 2),
+                           ([miss] * 3, 3), ([], 0)):
+            assert ap.missed(runs, 10) == want, runs
+
+
 def test_a_failed_read_is_a_failed_grade_row_and_nothing_is_graded():
     for word in ("issue list", "--json number,state"):
         with world() as w:
@@ -216,11 +275,15 @@ def test_a_failed_read_is_a_failed_grade_row_and_nothing_is_graded():
 
 
 def test_a_job_ledger_that_cannot_be_read_refuses_at_the_gate():
-    for name in ("events.jsonl", "grading.jsonl"):
+    for name, bad in (("grading.jsonl", ('{"pr": 1', '{"pr": [1]}', '{"pr": 1, "by": 2}')), ("events.jsonl", (
+            '{"pr": 1', '{"pr": [1]}', '{"issue": [1], "to": "x"}', '{"to": ["x"]}', '{"job": {}, "to": "x"}'))):
         with world() as w:
             w.merged(1)
-            (w.jobs / name).write_text('{"pr": 1', encoding="utf-8")
-            assert "refused: state" in w.step() and w.graded() == {}, name
+            for text in bad:
+                (w.jobs / name).write_text(text, encoding="utf-8")
+                assert "refused: state" in w.step() and w.graded() == {}, (name, text)
+                out, code = said(load().main, ["report"])
+                assert name == "grading.jsonl" or code == 1 and "events.jsonl line 1" in out, (text, out)
 
 
 def test_the_worse_verdict_wins_and_changes_the_row_in_place():
@@ -238,18 +301,52 @@ def test_the_worse_verdict_wins_and_changes_the_row_in_place():
         assert w.graded()[2] == "failure: reverted", "a revert once seen stays"
 
 
-def test_a_late_revert_is_found_by_one_new_look_a_day():
+def test_a_late_revert_is_found_on_the_next_run_with_no_new_search():
     with world() as w:
         w.merged(1)
         w.step()
         searches = len(w.calls("pr", "list", "--state", "merged"))
+        w.pr(97, title='Revert "Add it"', body="Reverts #10")  # not merged
+        w.pr(98, merged=ago(hours=1), title='Revert "Other"', body="Reverts #100 and other/repo#10")
+        w.step()
+        assert w.graded() == {1: "ok: clean"}, w.graded()
         w.pr(99, merged=ago(hours=1), title='Revert "Add it"', body="Reverts #10")
         w.step()
-        assert w.graded() == {1: "ok: clean"} and len(w.calls("pr", "list", "--state", "merged")) == searches == 1
-        ledger = w.conf / "autopilot" / "runs.jsonl"
-        put(ledger, *({**r, "time": ago(days=1)} for r in lines(ledger)))
-        w.step()
         assert w.graded() == {1: "failure: reverted"}, w.row()
+        assert lines(w.conf / "autopilot" / "grades.jsonl")[-1]["by"] == [99]
+        assert len(w.calls("pr", "list", "--state", "merged")) == searches == 1
+        w.prs.pop(99)
+        w.step()
+        assert w.graded() == {1: "failure: reverted"}, "a revert once seen stays"
+
+
+def test_a_late_revert_is_found_however_old_the_merge_is():
+    with world() as w:
+        for n in range(1, 13):
+            w.merged(n)
+        w.step()
+        assert w.row()["window"] == list(range(3, 13)), w.row()
+        w.pr(199, merged=ago(hours=1), title='Revert "Add it"', body="Reverts #10")
+        w.step()
+        assert w.graded()[1] == "failure: reverted" and w.row()["failures"] == 1, w.row()
+        assert "14-day revert rate: 1 of 12" in said(load().main, ["report"])[0]
+
+
+def test_a_late_revert_of_an_issue_that_settled_after_the_resume_trips_the_stop():
+    with world() as w:
+        w.merged(1, days=13)  # pending when it stops
+        fails(w, 2, 3, 4)
+        for n in range(5, 12):
+            w.merged(n)
+        w.step()
+        assert stopped(w) and approve(w)[1] == 0
+        w.pr(10, closes=1, merged=ago(days=15))
+        w.step()
+        assert w.graded()[1] == "ok: clean" and w.row()["window"] == [1], w.row()
+        w.pr(199, merged=ago(hours=1), title='Revert "Add it"', body="Reverts #10")
+        fails(w, 12, 13)
+        w.step()
+        assert [r["issue"] for r in stopped(w)["rows"]] == [1, 12, 13], w.row()
 
 
 def test_nothing_queued_asks_github_nothing():
@@ -292,6 +389,24 @@ def test_three_failures_stop_it_and_two_do_not():
         assert "refused: stopped" in w.step() and w.row("gate")["check"] == "stopped"
 
 
+def test_nothing_that_is_only_reported_stands_before_the_stop():
+    with world() as w:
+        fails(w, 1, 2, 3)
+        (w.conf / "autopilot" / "calibration.json").mkdir(parents=True)  # it cannot be replaced
+        w.step()
+        assert stopped(w) and w.row()["outcome"] == "ok" and w.row()["calibration"], w.row()
+    for name in ("telemetry", "calibrate"):
+        with world() as w:  # killed there
+            fails(w, 1, 2, 3)
+
+            def killed(*a):
+                raise KeyboardInterrupt
+            w.tweak = lambda ap: setattr(ap, name, killed)
+            with contextlib.suppress(KeyboardInterrupt):
+                w.step()
+            assert stopped(w), name
+
+
 def test_the_window_is_the_last_ten_settled_in_queue_order():
     for between, stops in ((7, True), (8, False)):
         with world() as w:
@@ -324,6 +439,60 @@ def test_a_stop_files_one_issue_that_nothing_picks_up():
         fails(w, 7, 8, 9)
         w.step()
         assert len(w.calls("issue", "create")) == 2, "the operator closed the first one, so a new stop gets a new issue"
+
+
+def test_an_alert_issue_that_is_gone_is_replaced_by_a_new_one():
+    with world() as w:
+        fails(w, 1, 2, 3)
+        path = w.conf / "autopilot" / "stopped-issue"
+        path.parent.mkdir()
+        path.write_text("https://example.invalid/issues/5\n", encoding="utf-8")  # deleted or moved: gh cannot show it
+        w.fail = ["issue view"]
+        w.step()
+        assert w.row("alert")["outcome"] == "ok" and len(w.calls("issue", "create")) == 1, w.row("alert")
+        assert path.read_text(encoding="utf-8").strip() == "https://example.invalid/issues/900"
+
+
+def dies(ap, owner, name, when):
+    """The process dies when owner.name is called with arguments that `when` picks."""
+    real = getattr(owner, name)
+
+    def call(*args, **kwargs):
+        if when(*args):
+            raise KeyboardInterrupt
+        return real(*args, **kwargs)
+    setattr(owner, name, call)
+
+
+def test_a_step_that_dies_while_it_stops_still_alerts_once():
+    for owner, name, when in ((lambda ap: ap, "log", lambda step, *a: step == "stop"),
+                              (lambda ap: ap.roadmap, "write", lambda path, *a: path.name == "stopped-issue"),
+                              (lambda ap: ap, "log", lambda step, *a: step == "alert")):
+        with world() as w:
+            fails(w, 1, 2, 3)
+            w.tweak = lambda ap: dies(ap, owner(ap), name, when)
+            with contextlib.suppress(KeyboardInterrupt):
+                w.step()
+            w.tweak = lambda ap: None
+            assert stopped(w)
+            for _ in range(3):
+                assert "refused: stopped" in w.step()
+            assert len(w.calls("issue", "create")) == 1 and w.row("alert")["outcome"] == "ok", (name, w.calls("issue"))
+            assert (w.conf / "autopilot" / "stopped-issue").read_text().strip() == "https://example.invalid/issues/900"
+            (w.conf / "autopilot" / "stopped.json").unlink()
+            w.step()
+            assert not stopped(w) and "by hand" in w.row("resume")["reason"], "the operator has seen these three"
+
+
+def test_a_stop_file_the_operator_wrote_stops_it_without_an_alert():
+    for text in ("", "{}", '{"reason": "I am looking at it"}', '{"reason": "x", "rows": [{}], "time": 1}'):
+        with world() as w:
+            w.step()
+            (w.conf / "autopilot" / "stopped.json").write_text(text, encoding="utf-8")
+            assert "refused: stopped" in w.step() and not w.calls("issue", "create"), text
+            (w.conf / "autopilot" / "stopped.json").unlink()
+            w.step()
+            assert w.row("gate")["outcome"] == "ok"
 
 
 def test_it_stops_even_when_the_alert_fails_and_the_next_run_tries_again():
@@ -365,6 +534,27 @@ def test_resume_needs_the_approval_of_what_it_shows():
         path.write_text(text, encoding="utf-8")
         assert said(load().main, ["resume", given])[1] == 0 and not stopped(w)
         assert w.row("resume")["position"] == 3, w.row("resume")
+
+
+def test_resume_before_the_autopilot_ever_ran_says_so():
+    with world() as w:
+        before = files(w.at)
+        for given in ([], ["0" * 16]):
+            out, code = said(load().main, ["resume", *given])
+            assert code == 1 and "not stopped" in out and files(w.at) == before, (given, out)
+
+
+def test_a_resume_that_dies_half_way_leaves_it_stopped():
+    with world() as w:
+        fails(w, 1, 2, 3)
+        w.step()
+        ap = load()
+        given = said(ap.main, ["resume"])[0].split()[-1]
+        dies(ap, ap, "log", lambda step, *a: step == "resume")
+        with contextlib.suppress(KeyboardInterrupt):
+            said(ap.main, ["resume", given])
+        assert stopped(w), "the file goes last, so what the operator saw is on record first"
+        assert approve(w)[1] == 0 and not stopped(w)
 
 
 def test_resume_waits_for_a_running_step():
@@ -444,6 +634,11 @@ def test_an_unclean_sync_after_the_bar_stops_it():
             assert bool(stopped(w)) is stops, (project, met, w.row("gate"))
             if stops:
                 assert "sync" in stopped(w)["reason"] and len(w.calls("issue", "create")) == 1
+    for sync in ({"outcome": "halted", "mismatches": None}, {"outcome": "invalid", "mismatches": None}, {"mismatches": None}):
+        with world(ON) as w:  # a sync that did not finish is as unclean as one that found something
+            w.bar = True
+            w.step(**sync)
+            assert stopped(w), (sync, w.row("gate"))
     with world(ON) as w:  # no line of this run's own: refused, and nothing is known to have drifted
         w.bar = True
         w.step()

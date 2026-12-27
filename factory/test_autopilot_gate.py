@@ -160,8 +160,11 @@ def test_a_missing_or_malformed_nonce_never_matches():
 
 
 def test_an_unreadable_ledger_refuses_until_it_is_fixed():
-    for name in ("runs.jsonl", "queued.jsonl", "grades.jsonl", "judgements.jsonl"):
-        for text in ("{\"step\": \"ga", "[1]\n", "{\"a\": 1, \"a\": 2}\n", "{\"a\": NaN}\n"):
+    told = {"item": "RM-1", "pr": 1, "merged": "2026-01-02T00:00:00Z", "metric": "x", "before": 1, "after": None}
+    wrong = {"outcomes.jsonl": [json.dumps({**told, **bad}) + "\n" for bad in ({"before": "x"}, {"after": [1]}, {"before": True},
+                                                                              {"after": 10 ** 400}, {"pr": "1"})]}
+    for name in ("runs.jsonl", "queued.jsonl", "grades.jsonl", "judgements.jsonl", "outcomes.jsonl"):
+        for text in ("{\"step\": \"ga", "[1]\n", "{\"a\": 1, \"a\": 2}\n", "{\"a\": NaN}\n", *wrong.get(name, [])):
             with factory_home() as conf:
                 clean_sync(conf)
                 path = conf / "autopilot" / name
@@ -172,6 +175,49 @@ def test_an_unreadable_ledger_refuses_until_it_is_fixed():
                 path.unlink()
                 step(load())
                 assert gate_row(conf)["outcome"] == "ok", name
+
+
+def test_the_refusal_after_a_torn_line_is_a_line_of_its_own():
+    for torn in ('{"step": "ga', '{"run": null, "step": "gate", "outcome": "ok"}'):  # cut short, or whole and unended
+        with factory_home() as conf:
+            clean_sync(conf)
+            path = conf / "autopilot" / "runs.jsonl"
+            path.parent.mkdir()
+            path.write_text(torn, encoding="utf-8")
+            step(load())
+            first, *rest = path.read_text(encoding="utf-8").splitlines()
+            row = json.loads(rest[0])
+            assert first == torn and row["step"] == "gate" and (row.get("check") == "state") is torn.endswith("ga"), rest
+            path.write_text("".join(x + "\n" for x in rest), encoding="utf-8")  # as the message says: remove that line
+            step(load())
+            assert gate_row(conf)["outcome"] == "ok" and lines(path)[0] == row, "the first refusal is still on record"
+
+
+def test_a_policy_history_nobody_can_read_is_a_refused_row():
+    for text in ("{", "[]\n", '{"rev": 1}\n'):
+        with factory_home() as conf:
+            clean_sync(conf)
+            del os.environ["FACTORY_POLICY"]  # factory/bin/run sets it; another caller may not
+            path = conf.parents[1] / "policy-revisions.jsonl"
+            path.write_text(text, encoding="utf-8")
+            assert "refused: state" in step(load()), text
+            assert gate_row(conf)["policy_id"] is None and "policy-revisions.jsonl" in gate_row(conf)["reason"], gate_row(conf)
+            path.unlink()
+            step(load())
+            assert gate_row(conf)["outcome"] == "ok" and gate_row(conf)["policy_id"], gate_row(conf)
+
+
+def test_a_state_folder_that_cannot_be_used_never_ends_the_run():
+    for name, folder, logged in (("autopilot", False, False), ("autopilot/autopilot.lock", True, True),
+                                 ("autopilot/append.lock", True, False)):
+        with factory_home() as conf:
+            clean_sync(conf)
+            path = conf / name
+            path.parent.mkdir(exist_ok=True)
+            path.mkdir() if folder else path.write_text("", encoding="utf-8")
+            out = step(load())
+            assert "autopilot: step: failed" in out, (name, out)
+            assert not logged or lines(conf / "autopilot" / "runs.jsonl")[-1]["outcome"] == "failed", name
 
 
 def test_on_is_refused_without_the_bar():
@@ -274,9 +320,10 @@ def test_the_command_line():
         assert res.returncode == 0 and gate_row(conf)["outcome"] == "ok", res
         logged = files(conf)
         for args in ((), ("step",), ("step", "--nonce", NONCE), ("step", "--nonce", NONCE, "--sync-exit", "x",
-                                                                 "--policy-exit", "0")):
+                                                                 "--policy-exit", "0"),
+                     ("step", "--nonce", NONCE, "--sync-exit", "9" * 5000, "--policy-exit", "0")):
             res = run(*args)
-            assert res.returncode != 0 and files(conf) == logged, (args, res)
+            assert res.returncode != 0 and files(conf) == logged and "Traceback" not in res.stderr, (args, res)
 
 
 if __name__ == "__main__":

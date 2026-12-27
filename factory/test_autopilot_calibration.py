@@ -66,6 +66,28 @@ def test_the_step_counts_the_items_it_added_by_source():
         assert calibration(w)["review-followup"] == {"ok": 1, "failures": 0, "factor": 2 / 3}, calibration(w)
 
 
+def test_an_add_that_was_undone_is_no_longer_the_autopilots():
+    with world() as w:
+        old, own = roadmap_doc(item("RM-001")), roadmap_doc(item("RM-001"), item("RM-005", value=1, confidence=0.1))
+        new = roadmap_doc(*old["items"], item("RM-005", "ci"), item("RM-006", "ci"), item("RM-007", "ci"))
+        undone = roadmap_doc(*old["items"], item("RM-007", "ci"))
+        edited = roadmap_doc(*own["items"], item("RM-007", "ci"))  # the operator put an item of their own in its place
+        put(w.conf / "roadmap.revisions.jsonl", revision(1, old, new),
+            revision(2, edited, roadmap_doc(*edited["items"], item("RM-008", "ci"))))
+        assert set(load().added()) == {"RM-007", "RM-008"}
+        put(w.conf / "roadmap.revisions.jsonl", revision(1, old, new), revision(2, new, undone, proposal=None))
+        ap = load()
+        assert set(ap.added()) == {"RM-007"}
+        doc = roadmap_doc(*own["items"], item("RM-009", "ci", confidence=0.7))  # the operator reuses the id
+        got, refused = ap.below_operator(doc, {"RM-005", "RM-009"}, {*ap.added(), "RM-009"}, {"RM-009"})
+        assert refused == ["RM-009"] or got["items"][-1]["confidence"] < 0.1, (got, refused)
+        w.merged(1, item="RM-005")  # what the operator's item of that id did is no credit to the source
+        w.merged(2, item="RM-006", verdict="reverted")  # but undoing an add does not make its failure go away
+        w.merged(3, item="RM-007")
+        w.step()
+        assert calibration(w)["ci"] == {"ok": 1, "failures": 1, "factor": 0.5}, calibration(w)
+
+
 def test_revisions_that_cannot_be_read_refuse_at_the_gate():
     for text in ("{", json.dumps({"rev": 1, "proposal": "x"}), json.dumps(revision(1, {"items": []}, {"items": [1]})),
                  json.dumps(revision(1, {"items": []}, {"items": [{"id": "RM-1", "source": "unheard of"}]}))):
@@ -90,6 +112,23 @@ def test_every_written_confidence_is_scaled_capped_and_never_raised():
                 got = ap.written_confidence(source, proposed, factors, kept)
                 top = min(0.7, proposed * factors.get(source, {"factor": 0.5})["factor"], *([kept] if kept else []))
                 assert top - 0.0002 < got <= top + 1e-9, (source, proposed, kept, got)
+
+
+def test_a_confidence_that_is_none_is_refused_and_never_made_one():
+    with factory_home():
+        ap = load()
+        nan, inf = float("nan"), float("inf")
+        for proposed, current in ((nan, None), (inf, None), (-0.3, None), (0, None), (1.01, None), (True, None), ("0.5", None),
+                                  (None, None), (0.5, nan), (0.5, -1), (0.5, True)):
+            try:
+                got = ap.written_confidence("ci", proposed, {}, current)
+            except ValueError:
+                continue
+            raise AssertionError((proposed, current, got))
+        for bad in (nan, inf, -0.3, True, None, "0.5"):  # with no operator item in its group too
+            for ready in ({"RM-001"}, set()):
+                doc = roadmap_doc(item("RM-001"), item("RM-010", "ci", confidence=bad))
+                assert ap.below_operator(doc, ready, {"RM-010"}, {"RM-010"})[1] == ["RM-010"], (bad, ready)
 
 
 def test_an_added_item_is_lowered_below_the_operators_lowest_ready_one():
@@ -123,6 +162,15 @@ def test_only_its_own_stage_group_counts():
         now = {i["id"]: i["confidence"] for i in got["items"]}
         # the current stage and earlier ones are one group, so RM-010 is measured against RM-002 only
         assert now["RM-010"] == 0.6 and now["RM-011"] < 0.06 and now["RM-012"] == 0.6 and refused == [], (now, refused)
+
+
+def test_a_confidence_is_lowered_to_a_twentieth_and_no_further():
+    with factory_home():
+        ap = load()
+        for operators, kept in ((0.2503, 0.05), (0.25, None)):  # five times 0.05 is 0.25, which is level with it and not below
+            doc = roadmap_doc(item("RM-001", value=1, confidence=operators, effort=1), item("RM-010", "ci", value=5, effort=1))
+            got, refused = ap.below_operator(doc, {"RM-001"}, {"RM-010"}, {"RM-010"})
+            assert refused == ([] if kept else ["RM-010"]) and (not kept or got["items"][1]["confidence"] == kept), (got, refused)
 
 
 def test_an_entry_that_cannot_stay_below_is_refused():
