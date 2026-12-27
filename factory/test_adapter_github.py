@@ -224,7 +224,9 @@ def test_a_rollback_is_not_mistaken_for_the_deploy_before_it():
 
 def test_one_environment_is_not_mistaken_for_another():
     canary = run(databaseId=458, displayTitle=TAG.replace("staging", "canary"))
-    for listed, state in (([run()], NONE_YET), ([canary, run()], {**NONE_YET, "state": "running", "run_id": 458})):
+    earlier = {**canary, "displayTitle": canary["displayTitle"].replace("T0216", "T0215")}
+    for listed, state in (([run()], NONE_YET), ([run(), earlier], NONE_YET),
+                          ([canary, run()], {**NONE_YET, "state": "running", "run_id": 458})):
         got = read([reply(listed)], lambda a: a.status("canary", RID, AT))
         assert got == state, got
 
