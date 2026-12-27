@@ -24,8 +24,13 @@ The reply is one JSON line with exactly these fields, and nothing else of what t
   matched    whether the body holds `contains`; null with an error or when it was not asked for
   error      null, or one of
                not-allowed      the request was refused: its line, a field, the URL, or a host that is not listed
-               dns, refused-address, tls, connect, timeout      the target failed; connect is also a broken HTTP answer
-               internal         the prober itself failed, which says nothing about the target
+               dns, refused-address, tls, connect, timeout      the target failed; dns is a name that does not exist or
+                                has no address, and connect is also a broken HTTP answer
+               internal         the prober itself failed, which says nothing about the target; also when the name server
+                                gives no answer, or when no address can be reached from this network
+
+Each connection has a process of its own: a target that keeps its probe busy takes no time from another target's probe.
+A connection that ends without a reply is the prober's failure too.
 """
 
 import concurrent.futures
@@ -35,6 +40,7 @@ import ipaddress
 import json
 import os
 import re
+import signal
 import socket
 import ssl
 import sys
@@ -52,8 +58,9 @@ CALLER_SECONDS = 10  # how long a caller may take to send its line or read its r
 FIELDS = {"project", "url", "status", "contains", "max_ms"}
 PROJECT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 URL = re.compile(r"https://((?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+)(?::([0-9]+))?(/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*)?")
-OWN_FAILURES = {errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.ENOBUFS, socket.EAI_MEMORY}  # not the target's
-THREADS = 256  # no more lookups are started above this many threads
+OWN_FAILURES = {errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.ENOBUFS, socket.EAI_MEMORY,  # not the target's
+                socket.EAI_AGAIN, socket.EAI_FAIL}  # the name server gave no answer, or refused to give one
+NO_ROUTE = {errno.ENETUNREACH, errno.ENETDOWN, errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT}  # nothing left this machine
 
 
 class RefusedAddress(Exception):
@@ -63,10 +70,13 @@ class RefusedAddress(Exception):
 class TimedSocket(ssl.SSLSocket):
     """Gives each read only the time left, so a server that drips bytes cannot outlast max_ms."""
     deadline = 0.0
+    ended = False  # whether the target has hung up
 
     def recv_into(self, *args):
         self.settimeout(left(self.deadline))
-        return super().recv_into(*args)
+        size = super().recv_into(*args)
+        self.ended = not size
+        return size
 
 
 class FinalResponse(http.client.HTTPResponse):
@@ -131,7 +141,8 @@ def check(line):
 
 
 def public(address):
-    return ipaddress.ip_address(address).is_global
+    ip = ipaddress.ip_address(address)
+    return ip.is_global and not ip.is_multicast
 
 
 def trust():
@@ -142,24 +153,24 @@ def trust():
     if not bundle and paths.capath:  # Debian's bundle; OpenSSL would open the folder's files during the handshake
         bundle = os.path.join(paths.capath, "ca-certificates.crt")
     context = ssl.create_default_context(cafile=bundle)  # no bundle: Windows, whose certificates are not in files
-    if not context.cert_store_stats()["x509_ca"]:
-        raise FileNotFoundError("no CA certificates")
+    if not context.cert_store_stats()["x509"]:  # not x509_ca: a target's own self-signed certificate can be trusted too
+        raise FileNotFoundError("no trusted certificates")
     context.sslsocket_class = TimedSocket
     return context
 
 
 def lookup(host, deadline):
-    """What getaddrinfo says. It has no time limit, so it gets a thread, which can outlive the probe. Lookups never wait
-    for each other: one host's dead name server must not use up the time of another host's probe."""
-    if threading.active_count() >= THREADS:
-        raise RuntimeError("too many threads")
+    """What getaddrinfo says. It has no time limit, so it gets a thread, which can outlive the probe; in the service it
+    ends with the probe's process."""
     found = concurrent.futures.Future()
 
     def run():
         try:
             found.set_result(socket.getaddrinfo(host, PORT, type=socket.SOCK_STREAM))
-        except Exception as e:
+        except (socket.gaierror, UnicodeError) as e:
             found.set_exception(e)
+        except Exception:  # EAI_SYSTEM comes as a plain OSError, which fetch() must not take for the target's
+            found.set_exception(RuntimeError("the lookup failed"))
     threading.Thread(target=run, daemon=True).start()
     return found.result(left(deadline))
 
@@ -174,7 +185,8 @@ def fetch(host, path, context, deadline):
         except OSError as e:
             if e.errno in OWN_FAILURES:
                 raise
-            failed = e
+            if e.errno not in NO_ROUTE or isinstance(failed, RefusedAddress):  # without IPv6 here, IPv4's error counts
+                failed = e
             continue
         with raw:
             raw.settimeout(left(deadline))  # the whole handshake's limit
@@ -187,6 +199,8 @@ def fetch(host, path, context, deadline):
             conn.request("GET", path, headers={"User-Agent": "hsf-health", "Connection": "close"})
             try:
                 with conn.getresponse() as resp:
+                    if tls.ended:  # http.client takes that for the end of the headers
+                        raise ConnectionError("the headers ended early")
                     body = bytearray(BODY_CAP)  # not read(BODY_CAP): a chunk size of -1 makes that read to the end
                     size = resp.readinto(body)
                     if resp.length and size < BODY_CAP:
@@ -212,7 +226,7 @@ def probe(host, path, want, marker, max_ms):
     except ssl.SSLError:
         error = "tls"
     except (OSError, http.client.HTTPException, UnicodeError) as e:
-        if getattr(e, "errno", None) in OWN_FAILURES:
+        if getattr(e, "errno", None) in OWN_FAILURES | NO_ROUTE:
             raise
         error = "connect"
         if isinstance(e, (socket.gaierror, UnicodeError)):  # UnicodeError: a label too long to look up
@@ -259,24 +273,51 @@ def handle(conn):
             pass  # the caller hung up or took too long
 
 
+def handle_apart(conn, listener):
+    """handle() in a process of its own. Threads would share Python's lock, and an endless answer keeps that busy."""
+    try:
+        if os.fork():
+            return
+    except OSError as e:  # no process left; the caller gets no reply
+        print(f"FAIL {type(e).__name__}", flush=True)
+        return
+    try:
+        listener.close()  # else this process would keep the socket alive after the service has ended
+        handle(conn)
+    finally:
+        os._exit(0)
+
+
+def listen(listener, path):
+    """Binds the socket. Only a socket that nobody listens on, left by a prober that was killed, is replaced."""
+    if Path(path).is_socket():
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(CALLER_SECONDS)
+            code = s.connect_ex(path) or errno.EADDRINUSE
+            if code != errno.ECONNREFUSED:
+                raise OSError(code, os.strerror(code))
+        Path(path).unlink()
+    listener.bind(path)  # refuses a path that holds any other file
+    os.chmod(path, 0o600)  # control runs as the same user; nobody else may connect
+    listener.listen()
+
+
 def serve(path):
     if not ALLOW.is_dir():  # the mount is missing: with no socket, control sees a prober that is down, not a refusal
         sys.exit(f"prober: no allow list folder at {ALLOW}")
     if not hasattr(socket, "AF_UNIX"):
         sys.exit("prober: this system's Python has no Unix sockets")
-    if Path(path).is_socket():  # left by a prober that was killed; any other file stays, and bind() refuses the path
-        Path(path).unlink()
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)  # the kernel then clears ended processes away
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         try:
-            s.bind(path)
+            listen(s, path)
         except OSError as e:
             sys.exit(f"prober: cannot listen on {path}: {e}")
-        os.chmod(path, 0o600)  # control runs as the same user; nobody else may connect
-        s.listen()
         print(f"prober: listening on {path}, allow lists in {ALLOW}", flush=True)
         while True:
             conn, _ = s.accept()
-            threading.Thread(target=handle, args=(conn,), daemon=True).start()
+            with conn:
+                handle_apart(conn, s)
 
 
 if __name__ == "__main__":

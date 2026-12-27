@@ -2,7 +2,7 @@
 
 Run from anywhere: python factory/test_prober.py
 Uses a local TLS server on 127.0.0.1 with the certificates in factory/fixtures/tls, and a stand-in name lookup, so it
-needs no network, git, Docker, model or openssl. The Unix socket test is skipped where Python has no AF_UNIX (Windows).
+needs no network, git, Docker, model or openssl. The Unix socket tests are skipped where Python has no AF_UNIX (Windows).
 `--leaf-key` prints the server certificate's key, for the commands in factory/fixtures/tls/README.md.
 """
 
@@ -14,6 +14,8 @@ import io
 import ipaddress
 import json
 import os
+import select
+import signal
 import socket
 import ssl
 import subprocess
@@ -67,6 +69,12 @@ MALFORMED = {  # path: an answer that is not HTTP, though http.client takes some
     "/many-headers": b"HTTP/1.1 200 OK\r\n" + b"X-Note: x\r\n" * 1000 + b"\r\nready",
     "/nothing": b"",
     "/only-interim": b"HTTP/1.1 103 Early Hints\r\n\r\n",
+    "/cut-in-status-line": b"HTTP/1.1 200 OK",
+    "/cut-after-status-line": b"HTTP/1.1 200 OK\r\n",
+    "/cut-in-header": b"HTTP/1.1 200 OK\r\nContent-Type: text/ht",
+    "/cut-after-header": b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n",
+    "/cut-after-interim": b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n",
+    "/cut-after-switch": b"HTTP/1.1 101 Switching Protocols\r\n",
 }
 
 
@@ -133,11 +141,11 @@ class Server(http.server.ThreadingHTTPServer):
         pass  # the prober hung up, or refused the certificate
 
 
-def start_server():
+def start_server(cert="leaf.pem"):
     key = TMP / "leaf.key"
     key.write_text(leaf_key_pem(), encoding="ascii")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(TLS / "leaf.pem", key)
+    context.load_cert_chain(TLS / cert, key)
     server = Server(("127.0.0.1", 0), Handler)
     # the handshake runs in the request's own thread, so one stalled client cannot hold up the next test
     server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
@@ -314,7 +322,8 @@ def test_port_443_only():
 def test_the_host_must_be_on_the_projects_own_list():
     assert not refused() and not refused(url="https://a.canary.example/"), "listed names are looked up"
     for url in ["https://staging.project-beta.example/", "https://evil.example/", f"https://{HOST}.evil.example/",
-                f"https://x.{HOST}/", "https://canary.example/", "https://xcanary.example/", "https://10.0.0.1/"]:
+                f"https://x.{HOST}/", "https://canary.example/", "https://xcanary.example/", "https://10.0.0.1/",
+                "https://a.canary.example.evil.example/", "https://a.canary.examples/"]:
         assert refused(url=url), url
     assert refused(project="project-beta") and refused(project="project-gamma"), "no other project's list is used"
     (prober.ALLOW / "project-utf16.txt").write_text(HOST, encoding="utf-16")  # what PowerShell's `>` writes
@@ -339,6 +348,9 @@ def test_private_addresses_are_refused_and_never_dialled():
             assert not ipaddress.ip_address(address).is_global, address
             NAMES[HOST] = [address]
             assert ask()[0]["error"] == "refused-address", address
+        for address in ["224.0.0.1", "239.255.255.250", "ff02::1", "ff0e::1"]:  # some of them count as global
+            NAMES[HOST] = [address]
+            assert ask()[0]["error"] == "refused-address", f"a multicast address is no host: {address}"
         assert dialled == [], dialled
         NAMES[HOST] = ["10.0.0.5", "8.8.8.8", "::1"]
         assert ask()[0]["error"] == "connect"
@@ -396,9 +408,10 @@ def test_the_cap_holds_for_a_chunk_size_the_target_made_up():
 def test_a_malformed_answer_is_the_targets_failure():
     with local():
         for path in MALFORMED:
-            reply, log = ask(path, contains="ready")
-            taken = path == "/huge-length" and reply["status"] == 200  # some versions of http.client ignore such a length
-            assert (reply["error"] == "connect" or taken) and "FAIL" not in log, (path, reply, log)
+            for marker in ("ready", None):
+                reply, log = ask(path, contains=marker)
+                taken = path == "/huge-length" and reply["status"] == 200  # some versions of http.client ignore such a length
+                assert (reply["error"] == "connect" or taken) and "FAIL" not in log, (path, marker, reply, log)
 
 
 def test_an_interim_answer_is_not_the_answer():
@@ -465,7 +478,10 @@ def test_hung_lookups_of_one_project_do_not_fail_another():
         try:
             assert [beta() for _ in range(20)] == ["timeout"] * 20
             assert ask(contains="ready", max_ms=5000)[0]["ok"], "a healthy host fails for another host's name server"
-            with patched(prober, THREADS=1):
+
+            def none_left(thread):
+                raise RuntimeError("can't start new thread")
+            with patched(threading.Thread, start=none_left):
                 reply, log = ask(max_ms=5000)
                 assert reply["error"] == "internal" and "FAIL" in log, f"no thread left is the prober's failure: {reply}"
                 assert reply["ms"] < 1000, "and is said at once"
@@ -508,6 +524,44 @@ def test_its_own_failures_are_internal():
         assert reply["error"] == "internal" and "FAIL" in log, f"the lists are gone, not the host's line: {reply}"
 
 
+def test_its_own_network_outage_is_not_the_targets_failure():
+    def resolver_says(error):
+        def fails(host, *args, **kwargs):
+            raise error
+        return patched(socket, getaddrinfo=fails)
+    for error in (socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution"),  # no name server answers
+                  socket.gaierror(socket.EAI_FAIL, "Non-recoverable failure"),  # the name server refuses to answer
+                  OSError(errno.EIO, "EAI_SYSTEM"), ConnectionRefusedError(errno.ECONNREFUSED, "EAI_SYSTEM")):
+        with resolver_says(error):
+            reply, log = ask()
+        assert reply["error"] == "internal" and "FAIL" in log, (error, reply)
+    for code in (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", socket.EAI_NONAME)):
+        with resolver_says(socket.gaierror(code, "no such name, or no address for it")):
+            assert ask()[0]["error"] == "dns", code
+
+    dial, refusal = socket.create_connection, ConnectionRefusedError(errno.ECONNREFUSED, "refused")
+
+    def dial_with(failures):
+        def fails(address, *args):
+            if address[0] in failures:
+                raise failures[address[0]]
+            return dial(address, *args)
+        return patched(socket, create_connection=fails)
+    for code in (errno.ENETUNREACH, errno.ENETDOWN, errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
+        no_route = OSError(code, "no way out of here")
+        with local():
+            NAMES[HOST] = ["192.0.2.1", "2001:db8::1"]
+            with dial_with({"192.0.2.1": no_route, "2001:db8::1": no_route}):
+                reply, log = ask()
+                assert reply["error"] == "internal" and "FAIL" in log, (code, reply)
+            for v4, v6 in ((refusal, no_route), (no_route, refusal)):  # a host without IPv6 is no outage
+                with dial_with({"192.0.2.1": v4, "2001:db8::1": v6}):
+                    assert ask()[0]["error"] == "connect", (code, v4, v6)
+            NAMES[HOST] = ["2001:db8::1", "127.0.0.1"]
+            with dial_with({"2001:db8::1": no_route}):
+                assert ask(contains="ready")[0]["ok"], code
+
+
 def test_no_ca_certificates_is_internal_and_not_the_targets_tls():
     empty = TMP / "empty.pem"
     empty.write_text("", encoding="ascii")
@@ -517,6 +571,14 @@ def test_no_ca_certificates_is_internal_and_not_the_targets_tls():
             assert ask()[0]["error"] == "internal", bundle
         os.environ["SSL_CERT_FILE"] = str(TLS / "ca.pem")
         assert ask()[0]["ok"]
+
+
+def test_a_trusted_certificate_need_not_be_a_ca():
+    """A target's own self-signed certificate, trusted by naming it in SSL_CERT_FILE."""
+    with local(), patched(prober, PORT=start_server("self-signed.pem")):
+        assert ask()[0]["error"] == "tls", "not trusted yet"
+        os.environ["SSL_CERT_FILE"] = str(TLS / "self-signed.pem")
+        assert ask(contains="ready")[0]["ok"]
 
 
 def test_the_ca_bundle_of_a_system_that_names_only_a_folder():
@@ -649,6 +711,129 @@ def test_the_service_answers_on_its_unix_socket():
     finally:
         p.kill()
         p.wait()
+
+
+def start(path):
+    """The service's end, when it does not start: (exit code, what it said)."""
+    r = subprocess.run([sys.executable, str(ROOT / "deploy" / "prober.py"), str(path)], capture_output=True, text=True,
+                       timeout=60, env={**os.environ, "ALLOW_DIR": str(prober.ALLOW)})
+    return r.returncode, r.stderr
+
+
+@contextlib.contextmanager
+def service(path, first=""):
+    """The service on this socket, after these lines; ended with every process it started."""
+    code = f"import sys; sys.path.insert(0, {str(ROOT / 'deploy')!r}); import prober\n{first}\nprober.serve({str(path)!r})"
+    p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True, start_new_session=True,
+                         env={**os.environ, "ALLOW_DIR": str(prober.ALLOW), "SSL_CERT_FILE": str(TLS / "ca.pem")})
+    try:
+        assert "listening on" in p.stdout.readline()
+        yield p
+    finally:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
+        p.stdout.close()
+
+
+@contextlib.contextmanager
+def called(path, url_path="/ok"):
+    """A connection that has sent a request to the service on this socket."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(15)
+        s.connect(str(path))
+        s.sendall(json.dumps({"project": "project-alpha", "url": f"https://{HOST}{url_path}", "status": 200,
+                              "contains": None, "max_ms": 30000}).encode() + b"\n")
+        yield s
+
+
+FAKE_FETCH = """
+import ctypes
+def fetch(host, path, *rest):
+    if path == "/busy":
+        print("busy", flush=True)
+        ctypes.PyDLL(None).sleep(40)  # PyDLL keeps Python's lock: no other thread of this process runs
+    return 200, b""
+prober.fetch = fetch
+"""
+
+
+def test_a_probe_that_keeps_python_busy_does_not_hold_up_another():
+    """An endless stream of interim answers, chunks or trailers does so for the whole of max_ms."""
+    if not hasattr(socket, "AF_UNIX"):
+        return "skip (no AF_UNIX)"
+    path = TMP / "busy.sock"
+    with service(path, FAKE_FETCH) as p, called(path, "/busy") as busy:
+        assert p.stdout.readline() == "busy\n"
+        with called(path) as s:
+            assert json.loads(s.recv(1000))["ok"]  # or no reply within its 15 s
+        p.kill()  # only the service: the busy probe goes on
+        p.wait()
+        with service(path, FAKE_FETCH), called(path) as s:
+            assert json.loads(s.recv(1000))["ok"], "a probe left behind keeps the socket from the next service"
+        assert not select.select([busy], [], [], 0)[0], "the busy probe ended too soon, so this shows nothing"
+
+
+def zombies(parent):
+    """The ended processes that this one started and has not cleared away; none where there is no /proc."""
+    found = []
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        with contextlib.suppress(OSError):  # gone since
+            state, ppid = stat.read_text(errors="replace").rpartition(")")[2].split()[:2]
+            if state == "Z" and ppid == str(parent):
+                found.append(stat)
+    return found
+
+
+def test_the_service_outlives_having_no_process_left():
+    if not hasattr(socket, "AF_UNIX"):
+        return "skip (no AF_UNIX)"
+    path = TMP / "fork.sock"
+    no_process = """
+import errno, os
+fork = os.fork
+def fails_once():
+    os.fork = fork
+    raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+os.fork = fails_once
+"""
+    with service(path, FAKE_FETCH + no_process) as p:
+        with called(path) as s, contextlib.suppress(ConnectionResetError):
+            assert s.recv(1000) == b"", "no reply, which control counts as the prober's failure"
+        assert p.stdout.readline().startswith("FAIL ")
+        for _ in range(3):
+            with called(path) as s:
+                assert json.loads(s.recv(1000))["ok"]
+        assert not zombies(p.pid), "ended probes would use up the container's processes"
+
+
+def test_a_second_service_does_not_take_the_socket():
+    if not hasattr(socket, "AF_UNIX"):
+        return "skip (no AF_UNIX)"
+    path = TMP / "two.sock"
+    with service(path, FAKE_FETCH):
+        code, said = start(path)
+        assert code == 1 and said.startswith("prober: cannot listen on ") and said.count("\n") == 1, (code, said)
+        with called(path) as s:
+            assert json.loads(s.recv(1000))["ok"], "the first one is still reached"
+
+
+def test_a_socket_path_it_cannot_use_ends_in_one_line():
+    if not hasattr(socket, "AF_UNIX"):
+        return "skip (no AF_UNIX)"
+    folder = TMP / "locked"
+    folder.mkdir()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stale:
+        stale.bind(str(folder / "p.sock"))
+    cases = [("", 0o755), (TMP / "none" / "p.sock", 0o755), (TMP / ("x" * 150), 0o755)]
+    if os.geteuid():  # root may do anything in any folder
+        cases += [(folder / "p.sock", 0o555), (folder / "p.sock", 0)]
+    try:
+        for path, mode in cases:
+            folder.chmod(mode)
+            code, said = start(path)
+            assert code == 1 and said.startswith("prober: cannot listen on ") and said.count("\n") == 1, (path, mode, said)
+    finally:
+        folder.chmod(0o755)
 
 
 if __name__ == "__main__":
