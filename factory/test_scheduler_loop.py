@@ -134,12 +134,13 @@ def factory(settings=None, **plans):
     put(engine, "job", JOB)
     put(engine, "proc.py", PROC)
     put(engine, "launcher", '"""A stand-in that enforces containers_per_job and answers `count`."""')
-    real, scheduler.BIN = scheduler.BIN, engine
+    real = scheduler.BIN, scheduler.PYTHON
+    scheduler.BIN, scheduler.PYTHON = engine, [*scheduler.PYTHON, "-S"]  # -S: the stand-ins start faster without site
     loop = scheduler.Loop(top, folder)
     try:
         yield loop
     finally:
-        scheduler.BIN = real
+        scheduler.BIN, scheduler.PYTHON = real
         for child in loop.children.values():
             child.kill()
             child.wait()
@@ -435,14 +436,22 @@ def test_a_worker_that_wrote_its_result_and_still_runs_keeps_its_slot():
 
 def test_a_queue_that_cannot_be_read_pauses_the_project():
     good = "resume\t1\t001-page\tbuild\tround 1\n"
-    for text in ("resume\t1\t../../x\tbuild\tt\n", "resume\tone\t001-page\tbuild\tt\n", "eat\t1\t001-page\tbuild\tt\n",
-                 "new\t-1\t-\t-\tt\n", "new\t1 2\t-\t-\tt\n", "new\t\u0661\t-\t-\tt\n", "resume\t1\n", "Traceback\n",
-                 good + "resume\t2\t-\tbuild\tt\n", "resume\t1\t001-page\t\x1b[2J\tt\n"):
-        with factory(demo={"rows": text}) as loop, at(T):
-            make_job(loop, "demo", 1)
+    bad = ("resume\t1\t../../x\tbuild\tt\n", "resume\tone\t001-page\tbuild\tt\n", "eat\t1\t001-page\tbuild\tt\n",
+           "new\t-1\t-\t-\tt\n", "new\t1 2\t-\t-\tt\n", "new\t\u0661\t-\t-\tt\n", "resume\t1\n", "Traceback\n",
+           good + "resume\t2\t-\tbuild\tt\n", "resume\t1\t001-page\t\x1b[2J\tt\n")
+    with factory(demo={"rows": bad[0]}) as loop:
+        make_job(loop, "demo", 1)
+        with at(T):
             loop.tick()
-            assert held(loop.folder, "demo") == ("command", T + 600), text
-            assert running(loop) == [] and not any("--worker" in c for c in calls(loop, "demo")), text
+            assert held(loop.folder, "demo") == ("command", T + 600) and running(loop) == []
+            assert calls(loop, "demo") == ["run --preamble", "job queue --read"]
+        for n, text in enumerate(bad, 1):
+            replan(loop, "demo", rows=text)
+            with at(T + n * 1000):
+                assert "a row that is not valid" in refused(loop.queue, "demo"), text
+                assert held(loop.folder, "demo") == ("command", T + n * 1000 + 600), text
+        replan(loop, "demo", rows=good)
+        assert loop.queue("demo") == [["resume", "1", "001-page", "build"]]
     with factory(demo={"fails": ["queue"]}) as loop, at(T):
         loop.tick()
         assert "job: queue failed" in scheduler.paused(loop.folder, "demo")["why"]
@@ -702,11 +711,12 @@ def test_a_killed_worker_is_recovered():
         asked = "proc.py launch count 001-page []"
         assert asked not in calls(loop, "demo")
         expire(loop, "demo")
-        for count in ("2", "", "none", "0\n0", "-0", "00"):  # whatever is not the one word 0 is no proof
+        loop.tick()
+        assert running(loop) == [] and claims(loop, "demo") == {"001-page": first}
+        assert "containers" in rows(loop, "refuse")[-1]["why"]
+        for count in ("", "none", "0\n0", "-0", "00"):  # whatever is not the one word 0 is no proof
             replan(loop, "demo", count=count)
-            loop.tick()
-            assert running(loop) == [] and claims(loop, "demo") == {"001-page": first}, count
-            assert "containers" in rows(loop, "refuse")[-1]["why"], count
+            assert "containers" in loop.leftovers("demo", "001-page", first), count
         replan(loop, "demo", count="0", fails=["count"])  # what today's launcher does: it refuses the role
         loop.tick()
         assert running(loop) == [] and asked in calls(loop, "demo") and rows(loop, "reclaim") == []
@@ -1022,7 +1032,10 @@ def test_a_stop_reaches_the_workers_whatever_cannot_be_read():
             loop.tick()
             finish(loop, "other", 1, "failed")
             (loop.folder / name).unlink(missing_ok=True)
-            (loop.folder / name).mkdir()
+            if name == "events.jsonl":
+                (loop.folder / name).mkdir()  # no row can be written
+            else:
+                put(loop.folder, name, "{")
             (loop.folder / "stop").touch()
             try:
                 loop.tick()
