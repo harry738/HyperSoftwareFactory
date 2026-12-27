@@ -912,17 +912,21 @@ def test_a_record_that_is_being_read_is_replaced():
         assert p.step() == "PASS", p.record()
 
 
+def takes_no_deletes(file, missing_ok):
+    """Path.unlink, where nothing can be deleted."""
+    if file.exists():
+        raise OSError(errno.EROFS, "Read-only file system")
+
+
 def test_an_earlier_verdict_does_not_outlive_a_step():
     """Not in a file or a folder that is closed to writing, and not on a disk that takes no deletes."""
     def stop(report):
         raise Stopped("the stop file appeared")
 
-    def busy(*args, **more):
-        raise OSError(errno.EROFS, "Read-only file system")
     with project(*two({"a.py": b"x\n"}, {"b.py": KEY})) as p:
         file = p.round / "scans.md"
         for modes, unlink in (((0o444, 0o755), Path.unlink), ((0o444, 0o555), Path.unlink), ((0o644, 0o555), Path.unlink),
-                              ((0o644, 0o755), busy)):
+                              ((0o644, 0o755), takes_no_deletes)):
             for run in (None, stop):
                 assert p.step(commit="base") == "PASS" and "SCANS: PASS" in p.record(), p.record()
                 p.scanners.instead = {"candidate-sast": run} if run else {}
@@ -948,10 +952,8 @@ def test_a_record_that_is_cut_short_does_not_say_pass():
             file.write_bytes(text[:len(text) // 2].encode())
             raise OSError(errno.ENOSPC, "No space left on device")
 
-        def busy(*args, **more):
-            raise PermissionError(errno.EACCES, "Permission denied")
         assert p.step() == "PASS"
-        with patched(Path, "write_text", full), patched(Path, "unlink", busy):
+        with patched(Path, "write_text", full), patched(Path, "unlink", takes_no_deletes):
             assert p.step() == "FAIL"
         for file in (p.round / "scans.md", p.raw / "scans" / "scans.json"):
             assert file.read_bytes() == b"", file

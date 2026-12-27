@@ -454,10 +454,12 @@ def step(run, *, repo, work, job, number, base, commit, policies, image, db, rul
     db = db if "deps" in kinds and plain(db) and os.path.isdir(work / OSV / db) else None
     ours = work / TREES.format(job), work / RUN.format(job)
     try:
-        discard(record)  # first: a step that does not get to its end leaves no verdict, and not an earlier one
-        for old in (raw, *ours):
-            clear(old)
-        raw.mkdir(parents=True)
+        try:
+            discard(record)  # first: a step that does not get to its end leaves no verdict, and not an earlier one
+        finally:  # the engine's record has a place, to say so when that failed
+            for old in (raw, *ours):
+                clear(old)
+            raw.mkdir(parents=True)
         verdict, problems, diffs, left_out = scanned(run, repo, work, job, base, commit, policies, kinds, image, db,
                                                      rules, raw)
     # ValueError: a ScanError, or a name the system refuses. RecursionError: a policy that is nested too deep to name
