@@ -9,6 +9,7 @@ import copy
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -163,10 +164,10 @@ def test_no_verifier_may_share_the_builders_family():
         return items(green(bundle=b, **change))
 
     assert said("openai") == [] and said(["openai", "google"], "holdout") == []
-    for family in ("anthropic", "unverified", None, "", 0, ["openai"]):
+    for family in ("anthropic", "unverified", None, "", 0, ["openai"], "Anthropic", "anthropic ", "anthropic\n", "anthropic\u200b"):
         assert said(family) == said([family], "holdout") == said(["openai", family], "holdout") == ["E12"], family
     assert said([], "holdout") == said(None, "holdout") == ["E12"]
-    for builder in (None, "unverified", "", 0):
+    for builder in (None, "unverified", "", 0, "OpenAI"):
         assert said("openai", builder=builder) == ["E12"], builder
     assert said("openai", reviewers=["code", "redteam", "ux"], reviews={r: ["PASS", HEAD] for r in ("code", "redteam", "ux")}
                 ) == ["E12"], "a reviewer the bundle has no run of"
@@ -188,8 +189,8 @@ def test_no_verifier_may_run_on_the_builders_lab():
     assert said() == said(builder="opus") == said(builder=None) == [], "a bare name, or none, is the claude lab's"
     assert said(labs=("hub", "gemini")) == said(labs=("codex", "hub")) == said(holdout="hub:gpt") == ["E12"]
     assert said(builder="opus", holdout=None) == said(builder=None, labs=("claude", "gemini")) == ["E12"]
-    for odd in (None, "", 0, ["codex"]):
-        assert said(labs=(odd, "gemini")) == ["E12"], odd
+    for odd in (None, "", 0, ["codex"], "HUB", "Hub", "hub ", " hub", "hub\n", "hub\u200b", "hub:opus"):
+        assert said(labs=(odd, "gemini")) == said(labs=("codex", odd)) == ["E12"], odd
     for odd in ("", ":", "hub:", 3, ["hub:opus"]):
         assert said(builder=odd) == said(holdout=odd) == ["E12"], odd
 
@@ -544,24 +545,115 @@ def test_a_public_key_or_a_key_nobody_trusts_is_not_the_signing_key():
     refused(h, "E5: evidence-signing-key")
 
 
+def test_every_private_key_in_a_file_is_looked_at():
+    """Another key, a broken one or a line that only names the marker may stand before the signing key."""
+    key, h = (SIGNER / evidence.SIGNING_KEY).read_bytes(), ready()
+    other = evidence.signing_key(Path(tempfile.mkdtemp(prefix="factory-merge-authority-test-"))).read_bytes()
+    begin, end = b"-----BEGIN OPENSSH PRIVATE KEY-----", b"-----END OPENSSH PRIVATE KEY-----\n"
+    broken, named = begin + b"\nA\n" + end, b"keys start with " + begin + b" and this is ours:\n"
+    in_json, in_utf16 = json.dumps({"key": key.decode()}).encode(), key.decode().encode("utf-16")
+    for n, data in enumerate((other + key, key + other, broken + key, named + key, other + broken + named + key, in_json,
+                              in_utf16, key.replace(b"\n", b"\n  "), key.split(b"-----END")[0])):
+        (h.path / "notes.txt").write_bytes(data)
+        may, reasons, _ = ask(h)
+        assert may is False and len(reasons) == 1 and reasons[0].startswith("E5: "), (n, reasons)
+        assert reasons[0].endswith(": notes.txt"), (n, reasons)
+    for n, data in enumerate((other + broken + named, named, begin)):
+        (h.path / "notes.txt").write_bytes(data)
+        assert ask(h)[0] is True, n
+
+
+def link(path, target):
+    if os.name == "nt":  # Windows: a junction needs no right that a symlink does
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(path), str(target)], check=True, capture_output=True)
+    else:
+        path.symlink_to(target, target_is_directory=True)
+
+
+def test_a_link_to_a_folder_outside_the_home_says_no():
+    """What it leads to can be read through the home, and a branch can bring one that leads anywhere."""
+    key, h, away = (SIGNER / evidence.SIGNING_KEY).read_bytes(), ready(), Path(tempfile.mkdtemp(prefix="factory-merge-authority-test-"))
+    (away / "keys").mkdir()
+    for path in (h.path / "keys", h.folder / "042-x" / "a"):
+        path.parent.mkdir(exist_ok=True)
+        link(path, away / "keys")
+        for data in (None, key):
+            if data:
+                (away / "keys" / evidence.SIGNING_KEY).write_bytes(data)
+            may, reasons, _ = ask(h)
+            assert may is False and len(reasons) == 1 and reasons[0].startswith("E5: "), (path, reasons)
+            assert f"{path.relative_to(h.path).as_posix()} is a link" in reasons[0] and str(away) not in reasons[0], reasons
+            (away / "keys" / evidence.SIGNING_KEY).unlink(missing_ok=True)
+        path.unlink()
+    assert ask(h)[0] is True
+    shutil.move(str(h.path / "work"), str(away / "work"))
+    link(h.path / "work", away / "work")  # a disk of its own, as an operator may give it: mounted there it is searched
+    refused(h, "E5: evidence-signing-key is, or may be, in the factory home, where the launcher can read it: work is a link")
+
+
+def test_a_link_that_stays_in_the_home_or_leads_nowhere_hides_nothing():
+    key, h, away = (SIGNER / evidence.SIGNING_KEY).read_bytes(), ready(), Path(tempfile.mkdtemp(prefix="factory-merge-authority-test-"))
+    (h.path / "secrets").mkdir()
+    link(h.path / "alias", h.path / "secrets")
+    link(h.folder / "home", h.path)  # round and round, if it were followed
+    link(h.path / "nowhere", away)
+    away.rmdir()
+    assert ask(h)[0] is True
+    (h.path / "secrets" / "x").write_bytes(key)
+    refused(h, ": secrets/x")
+    if os.name == "posix":  # a link to a file: what it leads to is read as the file would be
+        (h.path / "secrets" / "x").unlink()
+        for path in (h.path / "x", h.folder / "x"):
+            path.symlink_to(SIGNER / evidence.SIGNING_KEY)
+            refused(h, f": {path.relative_to(h.path).as_posix()}")
+            path.unlink()
+            path.symlink_to(SIGNER / "nowhere")
+            assert ask(h)[0] is True, path
+            path.unlink()
+
+
+def test_a_name_or_path_that_windows_cannot_open_as_it_is_is_looked_at():
+    r"""Without \\?\ Windows finds no path of 260 characters or more, and takes "x." and "x " for "x"."""
+    key, h = (SIGNER / evidence.SIGNING_KEY).read_bytes(), ready()
+    root = Path("\\\\?\\" + str(h.path.resolve())) if os.name == "nt" else h.path
+    deep = root.joinpath("archive", *["d" * 50] * 6)
+    deep.mkdir(parents=True)
+    (root / "x").write_bytes(b"x")
+    for path in (deep / evidence.SIGNING_KEY, deep / "old.txt", root / "old.", root / "old ", root / "x.", root / "x "):
+        path.write_bytes(key)
+        may, reasons, _ = ask(h)
+        assert may is False and len(reasons) == 1 and reasons[0].endswith(path.relative_to(root).as_posix()), (path, reasons)
+        path.unlink()
+    assert ask(h)[0] is True
+    shutil.rmtree(root)
+
+
 def test_a_home_that_cannot_be_searched_for_the_key_may_hold_it():
     h = ready()
-    (h.folder / "notes.txt").write_text("x", encoding="utf-8")
-    for name in ("lstat", "scandir"):  # one file of a folder, and a folder
-        real, at_fault = getattr(os, name), {"lstat": h.folder / "notes.txt", "scandir": h.folder}[name]
-        for error, words in ((PermissionError("no"), "PermissionError"), (OSError("bad disk"), "bad disk"),
-                             (FileNotFoundError("gone"), None)):  # another job's file may go while it looks
-            def fails(path, *a, **kw):
-                if str(path) == str(at_fault):
-                    raise error  # noqa: B023 - called within this turn of the loop
-                return real(path, *a, **kw)  # noqa: B023
+    folder = h.folder / "odd"
+    for name, at_fault in (("lstat", folder / "odd.txt"), ("listdir", folder)):  # one file of a folder, and a folder
+        real = getattr(os, name)
+        for error, goes, words in ((PermissionError("no"), None, "PermissionError"), (OSError("bad disk"), None, "bad disk"),
+                                   (PermissionError("no"), at_fault, "PermissionError"),
+                                   (FileNotFoundError("no"), None, "FileNotFoundError"),  # its folder still lists it
+                                   (FileNotFoundError("no"), at_fault, None), (FileNotFoundError("no"), folder, None)):
+            folder.mkdir(exist_ok=True)
+            (folder / "odd.txt").write_text("x", encoding="utf-8")
+
+            def fails(path=".", *a, **kw):
+                if Path(path).name != at_fault.name:  # noqa: B023 - called within this turn of the loop
+                    return real(path, *a, **kw)  # noqa: B023
+                setattr(os, name, real)  # noqa: B023
+                if goes:  # noqa: B023 - another job's file, or the folder with it, may go while it looks
+                    shutil.rmtree(goes) if goes.is_dir() else goes.unlink()  # noqa: B023
+                raise error  # noqa: B023
 
             setattr(os, name, fails)
             try:
                 got = ma._from_home(h.path, "demo", {}, {}, {})["key_in_home"]
             finally:
                 setattr(os, name, real)
-            assert got is False if words is None else words in got, (name, error, got)
+            assert got is False if words is None else words in got, (name, error, goes, got)
 
 
 def test_one_thing_that_cannot_be_judged_hides_nothing_else():
@@ -757,7 +849,7 @@ def test_no_home_given_is_not_the_folder_it_runs_in():
     h, here = ready(), Path.cwd()
     os.chdir(h.path)
     try:
-        for home in ("", None, 0):
+        for home in ("", None, 0, Path(""), ".", Path("..", h.path.name)):
             assert ma.merge_authority(home, "demo", facts_of(h), tla.ta.NOW, [])[0] is False, home
     finally:
         os.chdir(here)

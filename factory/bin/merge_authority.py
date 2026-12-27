@@ -2,7 +2,8 @@
 nothing else: it writes no file and asks GitHub nothing, and no merge path asks it yet. Anything missing, unreadable or
 odd is a no.
 
-  merge_authority(home, project, facts, now=None, found=None, early=False)   section 5.4, the one answer. Returns
+  merge_authority(home, project, facts, now=None, found=None, early=False)   section 5.4, the one answer. home is an
+                                            absolute path. Returns
                                             (True, [], record) only when every input allows this merge now, else
                                             (False, reasons, record). It reads both configs and every log from disk at
                                             each call, and never raises. record is what the caller saves as
@@ -39,7 +40,8 @@ facts is a dict the caller fills. What each key holds, and what gives it in fact
   required_checks  the project's merge.required_checks; [] when it has no such key
   holdouts         proc.holdouts_on()
   bundle_problem   evidence.verify()'s answer
-  key_in_home      False, or where in the factory home, which the launcher reads, the key that signs bundles is
+  key_in_home      False, or where in the factory home, which the launcher reads, the key that signs bundles is or
+                   may be
   policy_id        what proc.record_policy() gave before the other facts were gathered under that policy
 merge_authority reads the five from runner to key_in_home (FROM_HOME) itself, whatever the caller gives for them. It
 records no policy, so a config.json whose content is not the newest row about it in policy-revisions.jsonl is a no.
@@ -56,7 +58,6 @@ too, and must until the build plan's question on unattended runs under a subscri
 """
 
 import base64
-import binascii
 import os
 import re
 import stat
@@ -74,7 +75,7 @@ LATE = ("merge_commit", "merge_gate", "checks")  # known only once the merge gat
 CHECKS_PAGE = 100  # what job's commit_checks reads: a list this long may leave a failure out
 MODES = ("supervised", "unattended", "full_auto")
 CEILING = "low"  # the highest risk that merges without a person; merge.ceiling above LOW counts as LOW (the design's Q3)
-PRIVATE_KEY = re.compile(rb"-----BEGIN OPENSSH PRIVATE KEY-----(.+?)-----END", re.S)  # its public half is in it, plain
+PRIVATE_KEY = b"-----BEGIN OPENSSH PRIVATE KEY-----"
 KEY_SIZE = 65536  # a key file is under 1 KB, and an RSA one under 16
 
 
@@ -179,8 +180,13 @@ def _lab(ref):
     return "claude" if ref is None else proc.parse_model(ref)[0]  # as proc.ref_family: run runs no ref on claude
 
 
+def _known(name):
+    return isinstance(name, str) and proc.LAB_NAME.fullmatch(name) is not None
+
+
 def _separation(f):
-    """RM-089 separates by the family of the model; the design's E12 by the lab that serves it. Both must differ."""
+    """RM-089 separates by the family of the model; the design's E12 by the lab that serves it. Both must differ, and
+    "Claude" is no other lab than "claude": a lab or a family that is not spelled as proc spells a lab is unknown."""
     entries = f["bundle"]["entries"]
     records, reviews = ([e for e in entries if e["kind"] == kind] for kind in ("separation", "review"))
     if len(records) != 1:
@@ -195,7 +201,7 @@ def _separation(f):
     ran += [(r, None, None) for r in f["reviewers"] if r not in [e["reviewer"] for e in reviews]]
     ran += [("holdout author", _lab(holdout["ref"]), family) for family in holdout["families"] or [None]]
     known = [("builder", lab, builder if builder != "unverified" else None), *ran]
-    if unknown := [who for who, its_lab, family in known if not (_name(its_lab) and _name(family))]:
+    if unknown := [who for who, its_lab, family in known if not (_known(its_lab) and _known(family))]:
         return f"no known lab or model family for: {', '.join(map(str, unknown))}"
     if same := [who for who, its_lab, _ in ran if its_lab == lab]:
         return f"the verifiers are not separate from the builder: {', '.join(same)} ran on its lab {lab}"
@@ -297,33 +303,64 @@ def _switch_problem(config, central, mode):
 # ---- The one answer ----------------------------------------------------------
 
 
+def _holds_key(data, signers):
+    """Whether a private key in data is a signer's: the public half stands in it plain, near the start, so what follows
+    the key does no harm."""
+    for block in data.replace(b"\0", b"").split(PRIVATE_KEY)[1:]:  # without the zeros of UTF-16
+        text = re.sub(rb"\\[nr]|[^A-Za-z0-9+/]", b"", block)  # \n as JSON writes a line's end
+        key = base64.b64decode(text[:len(text) // 4 * 4])
+        if any(signer in key for signer in signers):
+            return True
+    return False
+
+
 def _key_in_home(home):
-    """Where in the home the private key of a signer it trusts lies, by its name or by what the file holds, or False.
-    Raises OSError for what cannot be read: that may be the key. The clones in work/ hold too many files to read while
-    the merge lock is held, so there only a file that is its owner's alone is, as ssh-keygen makes a key and mv and cp
-    leave it.
-    ponytail: a key in an archive, in another format than signing_key() makes, or in work/ and open to others (on
-    Windows, where no mode says so, any there) is seen by its name only."""
+    """Where in the home the private key of a signer it trusts lies, by its name or by what the file holds; or what in
+    it cannot be looked at, which may be the key; or False. A link to a folder outside the home is not followed, for a
+    branch can bring one to anywhere, and so is a no. The clones in work/ hold too many files to read while the merge
+    lock is held, so there only a file that is its owner's alone is, as ssh-keygen makes a key and mv and cp leave it.
+    ponytail: a key in an archive, in another format than signing_key() makes, in a file above KEY_SIZE, or in work/ and
+    open to others (on Windows, where no mode says so, any there) is seen by its name only."""
     signers = [base64.b64decode(key) for key in re.findall(rb"AAAA[\w+/]+=*", (home / evidence.ALLOWED).read_bytes())]
+    root = os.path.realpath(home, strict=True)
+    if os.name == "nt" and not root.startswith("\\\\?\\"):
+        # Windows: without this a long path is not found, and a name that ends in a dot or a space is another file's
+        root = "\\\\?\\" + (f"UNC{root[1:]}" if root.startswith("\\\\") else root)
+    root = Path(root)
 
-    def unreadable(error):
-        if not isinstance(error, FileNotFoundError):  # a job's file may go while this looks
-            raise error
+    def gone(path):
+        """A job's file may go while this looks. One that its folder still lists is there, and out of reach."""
+        try:
+            return path.name not in os.listdir(path.parent)
+        except FileNotFoundError:
+            return True
 
-    for folder, folders, files in os.walk(home, onerror=unreadable):
-        others = 0o077 if Path(folder).relative_to(home).parts[:1] == ("work",) else 0
-        for name in (*folders, *files):
-            path = Path(folder, name)
-            if evidence.SIGNING_KEY in name.lower() and not name.lower().endswith(".pub"):
-                return path.relative_to(home).as_posix()
-            try:
-                info = os.lstat(path)
-                read = stat.S_ISREG(info.st_mode) and 0 < info.st_size <= KEY_SIZE and not info.st_mode & others
-                key = PRIVATE_KEY.search(path.read_bytes()) if read else None
-                if key and any(signer in base64.b64decode(key[1]) for signer in signers):
-                    return path.relative_to(home).as_posix()
-            except (FileNotFoundError, binascii.Error):  # gone, or no key that ssh-keygen could read
-                pass
+    todo = [root / name for name in os.listdir(root)]
+    while todo:
+        path = todo.pop()
+        where = path.relative_to(root).as_posix()
+        if evidence.SIGNING_KEY in path.name.lower() and not path.name.lower().endswith(".pub"):
+            return where
+        try:
+            info = os.lstat(path)
+            junction = getattr(info, "st_reparse_tag", 0) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)  # Windows
+            if stat.S_ISLNK(info.st_mode) or junction:
+                try:
+                    info = os.stat(path)
+                except FileNotFoundError:  # it leads nowhere
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    if Path(os.path.realpath(path, strict=True)).is_relative_to(root):
+                        continue  # looked at where it is
+                    return f"{where} is a link to a folder outside the home"
+            if stat.S_ISDIR(info.st_mode):
+                todo += [path / name for name in os.listdir(path)]
+            elif stat.S_ISREG(info.st_mode) and 0 < info.st_size <= KEY_SIZE and not (
+                    where.startswith("work/") and info.st_mode & 0o077) and _holds_key(path.read_bytes(), signers):
+                return where
+        except OSError as e:
+            if not (isinstance(e, FileNotFoundError) and gone(path)):
+                return f"{where} cannot be read ({type(e).__name__}: {e.strerror or e})"
     return False
 
 
@@ -411,8 +448,8 @@ def merge_authority(home, project, facts, now=None, found=None, early=False):
     facts = {k: v for k, v in facts.items() if k not in FROM_HOME} if isinstance(facts, dict) else {}
     early = early is not False  # an odd one must not read as "after CI", the only question that can be answered yes
     try:
-        if not home:
-            raise ValueError("no factory home is given")  # Path("") is the folder this runs in
+        if not Path(home).is_absolute():  # Path("") is the folder this runs in, and Path("x") one in it
+            raise ValueError("no factory home is given as an absolute path")
         _ask(Path(home), project, facts, now, found, reasons, record)
     except Exception as e:  # noqa: BLE001 - fail closed: what cannot be judged does not merge
         reasons.append(f"cannot be judged ({type(e).__name__}: {e})")
