@@ -89,7 +89,7 @@ def eligible(path, extensions, exclude=(), default_excludes=True):
     return path.lower().endswith(tuple(e.lower() for e in extensions)) and not any(hits)
 
 
-PYTHON = {".py", ".pyi", ".pyw", ".pyx", ".bzl", ".bazel", ".star"}
+PYTHON = {".py", ".pyi", ".pyw", ".pyx", ".pxd", ".pxi", ".bzl", ".bazel", ".star"}
 SHELL = {".sh", ".bash", ".zsh", ".ksh", ".fish", ".ps1", ".psm1"}
 QUOTED = r"\\.|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'"  # an escape on its own keeps the scan linear
 # here and below, what is not closed runs to the end of the text or line, so it is read once and not from each opener
@@ -100,6 +100,7 @@ REGEX = (r"(?:=>?|[(,:\[!&|?{;]|(?<![\w$.])(?:return|typeof|case|yield|await|els
          r"(?:\\(?:.|\Z)|\[(?:\\(?:.|\Z)|[^\]\\\n])*(?:\]|(?=\n)|\Z)|[^/\\\[\n])*(?:/|(?=\n)|\Z)")
 PERL_REGEX = (r"(?<![\w$@%&.])(?:s|tr|y)/(?:\\.|[^/\\\n])*/(?:\\.|[^/\\\n])*/|(?:[~(,=!&|?{;]|(?<![\w$@%&.])"
               r"(?:if|unless|and|or|not|split|grep|when|return)\b)\s*(?:m|qr)?/(?:\\.|[^/\\\n])*/")
+HERE = r"@(?P<at>[\"'])[^\S\n]*\n.*?(?:\n(?P=at)@|\Z)"  # PowerShell's string over more lines
 BLOCKS = {"/*": "*/", "<!--": "-->", "--[[": "]]", "{-": "-}", "<#": "#>"}
 
 
@@ -114,20 +115,28 @@ def _scan(line, blocks=(), code=(), before=""):
 # mutated lowers the score, and code taken for a comment is not checked at all.
 HASH = r"(?<![^\s;])#[^\n]*"  # not `^#`, `$#`, `${#a}` or `s/#//`
 SLASHES, WORD = r"(?<![:\[])//[^\n]*", r"(?<![^\s;,(){}])"  # not `http://`; in markup not `src=//host` either
-ANY = _scan(SLASHES, ["/*"], [TICKS, REGEX])  # C, Java, Go, Rust, JavaScript and every ending not listed here
+SYMBOL = r"[!#$%&*+./<=>?@\\^|~:-]"  # Haskell reads `-->` and `|--` as operators
+# C, Java, Go, Rust, JavaScript and every ending not listed here; `src/*` and `/[/*]/` open no comment
+ANY = _scan(SLASHES, ["/*"], [TICKS, REGEX], r"(?<![\w\[])")
 SCANS = {ending: scan for endings, scan in (
     (PYTHON, _scan(r"#[^\n]*")),
-    (SHELL | {".yml", ".yaml", ".toml", ".r", ".jl", ".ex", ".exs", ".mk", ".cmake"}, _scan(HASH, ["<#"])),
+    (SHELL | {".yml", ".yaml", ".toml", ".r", ".jl", ".ex", ".exs", ".mk", ".cmake", ".jq"}, _scan(HASH)),
+    ({".ps1", ".psm1"}, _scan(HASH, ["<#"], [HERE])),
     ({".rb", ".pl", ".pm", ".cr", ".coffee"}, _scan(HASH, code=[PERL_REGEX])),
-    ({".tf", ".tfvars", ".hcl"}, _scan(f"{HASH}|{SLASHES}", ["/*"])),
-    ({".nix"}, _scan(HASH, ["/*"])),
-    ({".php"}, _scan(rf"(?<![^\s;])#(?!\[)[^\n]*|{WORD}//[^\n]*", ["/*", "<!--"], before=WORD)),
-    ({".sql"}, _scan(r"--[^\n]*", ["/*"])),
+    ({".tf", ".tfvars", ".hcl"}, _scan(f"{HASH}|{SLASHES}", ["/*"], before=WORD)),
+    ({".nix"}, _scan(HASH, ["/*"], before=WORD)),  # `cp src/* $out` in a string over more lines
+    ({".php"}, _scan(rf"(?:(?<![^\s;])#(?!\[)|{WORD}//)(?:(?!\?>)[^\n])*", ["/*", "<!--"], before=WORD)),
+    ({".sql"}, _scan(r"(?:(?<![\w)])--|--(?!\S))[^\n]*", ["/*"])),  # `a--1` is a sum in MySQL
     ({".lua"}, _scan(r"--[^\n]*", ["--[["])),
-    ({".hs", ".elm"}, _scan(r"--[^\n]*", ["{-"])),
+    ({".hs", ".elm"}, _scan(rf"(?<!{SYMBOL})--+(?!{SYMBOL})[^\n]*", ["{-"])),
+    ({".f", ".for", ".f77", ".f90", ".f95", ".f03", ".f08"}, _scan(r"![^\n]*")),  # `//` joins strings
     ({".xml", ".svg", ".md"}, _scan("(?!)", ["<!--"])),
     ({".html", ".htm", ".vue", ".svelte", ".astro"}, _scan(f"{WORD}//[^\\n]*", ["<!--", "/*"], [TICKS, REGEX], WORD)),
 ) for ending in endings}
+# A template runs what is in the comments of its text: PHP, Jinja, dbt ... And MySQL runs a `/*! ... */`.
+TEMPLATES, LIVE = {".php", ".html", ".htm", ".md", ".xml", ".sql"}, re.compile(r"<\?|<%|\{[{%]|\A/\*!")
+DOCSTRING, ALONE = re.compile(r"[rRuU]?(\"\"\"|''').*\1", re.S), re.compile(r"[^\S\n]*(?:[#;\n]|\Z)")
+VALUE = re.compile(r"[$#]\{|\{\$|(?<!\w)(?:[fF][rR]?|[rR][fF]|\$@?|@\$)[\"']")  # `${a}`, `#{a}`, `{$a}`, f"{a}", $"{a}"
 
 
 @functools.lru_cache(16)  # asked for on every line
@@ -135,17 +144,35 @@ def _suffix(path):
     return PurePosixPath(path).suffix.lower()
 
 
+def _cut(text, m):
+    """Whether the string `m` ends inside a value put in it, so that the quote which ended it opens another string:
+    `f"{d["k"]}"`, `"$(grep "x" f)"`. Its brackets do not pair up then."""
+    odd = lambda a, b: m[0].count(a) != m[0].count(b) or m[0].rfind(a) > m[0].rfind(b)
+    return ("$(" in m[0] and odd("(", ")")
+            or odd("{", "}") and (VALUE.search(m[0]) or VALUE.search(text, max(0, m.start() - 3), m.start() + 3)))
+
+
 def _code(path, text):
     """The text with comments and docstrings blanked out, every other character at its own place. A docstring is a
-    triple-quoted Python string that starts its line, at the start of the file or after a `:`. An unclosed `/*` is not
-    a comment, so it hides nothing."""
-    out, at, last, python = [], 0, "", _suffix(path) in PYTHON  # last: the last character of code before the token
-    for m in SCANS.get(_suffix(path), ANY).finditer(text):
+    triple-quoted Python string alone on its lines, at the start of the file or after the `:` that ends a statement's
+    head: not after one inside brackets, and not an f-string, which runs what is in it. An unclosed `/*` is not a
+    comment, so it hides nothing. Nor is what looks like one on a line after a string that _cut() doubts.
+    # ponytail: strings inside the values of strings are not read, so a real comment after one is code too."""
+    out, at, last, kind = [], 0, "", _suffix(path)  # last: the last character of code before the token
+    depth, doubt = 0, False  # brackets open before the token
+    for m in SCANS.get(kind, ANY).finditer(text):
         token, between = m[0], text[at:m.start()]
         last = between.strip()[-1:] or last
-        first = not between.rpartition("\n")[2].strip() and (at == 0 or "\n" in between)  # on its line
-        note = (m["line"] or m["block"] and any(token.startswith(b) and token.endswith(e) for b, e in BLOCKS.items())
-                or python and m["doc"] and first and last in ("", ":"))
+        depth += sum(map(between.count, "([{")) - sum(map(between.count, ")]}"))
+        doubt = doubt and "\n" not in between
+        if m["line"] or m["block"]:
+            closed = m["line"] or any(token.startswith(b) and token.endswith(e) for b, e in BLOCKS.items())
+            note = closed and not doubt and not (kind in TEMPLATES and LIVE.search(token))
+        else:
+            first = not between.rpartition("\n")[2].strip() and (at == 0 or "\n" in between)  # on its line
+            note = (kind in PYTHON and m["doc"] and first and last in ("", ":") and not depth
+                    and DOCSTRING.fullmatch(token) and ALONE.match(text, m.end()))
+            doubt = doubt and "\n" not in token or _cut(text, m)
         out += [between, re.sub(r"[^\n]", " ", token) if note else token]
         last, at = last if note else token[-1], m.end()
     return "".join([*out, text[at:]])
@@ -161,12 +188,21 @@ ORDER = re.compile(r"(?<![<>=!?-])(?:<=|>=|<|>)(?![<>=])")  # not =>, ->, <<, >>
 ANGLES = re.compile(r"[=-]>|[<>]=|<<|<\?(?:php|=)|(?P<cut>&&|\|\||;|(?<!\S)(?:and|or)(?!\S)|(?<=[\w)\]])\s?\?(?![>,.?)\]]))"
                     r"|[<>()\[\]{}]")
 OPERAND, AFTER = re.compile(r"[\w)\]]\s*\Z"), re.compile(r"\s*(?:[\w(\[\"'`.$@*+~-]|&(?!&))")
+SET_END = re.compile(r"[\w)\]}]\s*\Z")
+TAG = re.compile(r"</?[A-Za-z][\w-]*(?:\s+[\w:@-]+=[^<>]*|\s*/?)>")
 KEYWORD = re.compile(r"(?<![\w$.])(?:return|yield|default|case|else|await)\s+\Z")  # `return <div>` compares nothing
 
 
-def _brackets(path, line):
-    """Where a `<` and its `>` are the two ends of a tag or of a list of types: `<div>`, `Map<K, V>`. Python has no
-    such lists, so there the `<` must not follow a word; `(?P<name>` is the exception.
+def _compares(line, bare, at):
+    """Whether the `<` at `at` in a line of Python compares two values and opens no tag: Python has no lists of types,
+    so it does after a word, but for `(?P<name>`; and, outside a string, after a string or a set."""
+    if re.match(r"[\w)\]]", line[at - 1:at]):
+        return line[at - 2:at] != "?P"
+    return bare[at] == "<" and re.match(r"[\w}]", bare[at - 1:at]) and not TAG.match(line, at)
+
+
+def _brackets(path, line, bare):
+    """Where a `<` and its `>` are the two ends of a tag or of a list of types: `<div>`, `Map<K, V>`.
     # ponytail: outside Python the tight `f(a<b, c>d)` is read as a list of types, as TypeScript itself may do, and the
     # `>` of `<p v-if="a>b">` as the end of the tag. With spaces both are comparisons."""
     ends, opened, python = set(), [], _suffix(path) in PYTHON
@@ -179,7 +215,7 @@ def _brackets(path, line):
             while opened and opened.pop()[0] == "<":
                 pass
         elif token == "<" and not spaced:
-            if not (python and re.match(r"[\w)\]]", line[at - 1:at]) and line[at - 2:at] != "?P"):
+            if not (python and _compares(line, bare, at)):
                 opened.append((token, at))
         elif token == ">" and not spaced and opened and opened[-1][0] == "<":
             ends |= {opened.pop()[1], at}
@@ -192,11 +228,20 @@ def _brackets(path, line):
 def _order(path, line):
     """Every `<=` and `>=`, and each lone `<` or `>` with a space on both sides or between two operands, when it is not
     a bracket. In a shell a tight one is a redirection unless words are on both sides."""
-    out, brackets, kind = [], _brackets(path, line) if "<" in line or ">" in line else (), _suffix(path)
+    if "<" not in line and ">" not in line:
+        return []
+    out, kind = [], _suffix(path)
+    python = kind in PYTHON
+    bare = re.sub(QUOTED, lambda m: "_" * len(m[0]), line)  # each string as one word, so it is an operand like a word
+    brackets = _brackets(path, line, bare)
     for m in ORDER.finditer(line):
         s, e = m.span()
         left, right = line[max(0, s - 10):s], line[e:e + 10]
-        between = OPERAND.search(left) and AFTER.match(right) and not KEYWORD.search(left)
+        # outside a string; after one a `>` can also end a tag that began on another line, though in Python it is code
+        own = bare[s] == m[0][0] and (python or m[0] == "<")
+        before = OPERAND.search(left) or own and (SET_END if python else OPERAND).search(bare[max(0, s - 10):s])
+        after = AFTER.match(right) or own and python and right.lstrip()[:1] == "{"
+        between = before and after and not KEYWORD.search(left)
         if kind in SHELL:
             between = re.search(r"[\w)\]]\Z", left) and re.match(r"[\w(]", right)
         elif m[0] == "<" and re.match(r"-\s", right) or right[:1] == "-" and kind in (".go", ".r"):

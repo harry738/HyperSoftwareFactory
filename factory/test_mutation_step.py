@@ -45,8 +45,13 @@ BRANCHES = {
     "fixture": {"app.py": CODE, "tests/blob.py": "\n" * 3_000_000},
     "mode": {"app.py": ("100755", BASE["app.py"])},
     "hidden": {"old.py": None, "tests/old.py": BASE["old.py"]},
+    "names": {b"caf\xe8.py": "a = 1\nb = 2\nx = a == b\n", b"caf\xe9.py": "y = 2\n"},  # neither is UTF-8
 }
 SHA = {}
+
+
+def raw(text):
+    return text if isinstance(text, bytes) else text.encode()
 
 
 def repo():
@@ -55,7 +60,6 @@ def repo():
         d = Path(tempfile.mkdtemp(prefix="mutation-step-"))
         atexit.register(shutil.rmtree, d, ignore_errors=True)
         assert subprocess.run(["git", "init", "-q", "--bare", str(d)]).returncode == 0
-        raw = lambda text: text if isinstance(text, bytes) else text.encode()
         out = []
 
         def commit(mark, ref, files, parent=b""):
@@ -63,8 +67,8 @@ def repo():
                        % (ref.encode(), mark, parent))
             for path, text in files.items():
                 mode, text = text if isinstance(text, tuple) else ("100644", text)
-                out.append(b"D %s\n" % path.encode() if text is None else b"M %s inline %s\ndata %d\n%s\n"
-                           % (mode.encode(), path.encode(), len(raw(text)), raw(text)))
+                out.append(b"D %s\n" % raw(path) if text is None else b"M %s inline %s\ndata %d\n%s\n"
+                           % (mode.encode(), raw(path), len(raw(text)), raw(text)))
 
         commit(1, "base", BASE)
         for i, (name, files) in enumerate(BRANCHES.items(), 2):
@@ -102,6 +106,19 @@ class Result:
     pass
 
 
+def with_env(call, **env):
+    """What call() gives with `env` in the environment of this process, and no git read kept from before."""
+    old = dict(os.environ)
+    os.environ.update(env)
+    mutation_step._git.cache_clear()
+    try:
+        return call()
+    finally:
+        os.environ.clear()
+        os.environ.update(old)
+        mutation_step._git.cache_clear()
+
+
 def go(branch, run, pristine=None, minutes=60, merge=False, clock=None, commit=None, before=None, **block):
     """Run the step on `branch` with `run(tree, timeout)`. The result has the outcome, both records and what is left."""
     with tempfile.TemporaryDirectory(prefix="mutation-step-") as d:
@@ -110,7 +127,7 @@ def go(branch, run, pristine=None, minutes=60, merge=False, clock=None, commit=N
         for path, text in (files_of(branch) if pristine is None else pristine).items():
             at = gate_dir / "pristine" / path
             at.parent.mkdir(parents=True, exist_ok=True)
-            at.write_bytes(text if isinstance(text, bytes) else text.encode())
+            at.write_bytes(raw(text))
         if before:
             before(gate_dir, rounds)
         r, name = Result(), "merge-mutation" if merge else "mutation"
@@ -311,33 +328,34 @@ def test_five_that_fit_are_enough():
 
 
 def test_a_time_limit_that_just_fits_the_budget_cuts_nothing():
-    fresh = mutation_step._fresh
     for most, limit in ((5, 600), (4, 720), (1, 1800), (11, 300)):
-        clock = Clock(1)
+        for copying in (0.01, 40):
+            r = slow_copies(copying, Clock(limit - 10, 5), max_mutants=most, timeout_seconds=limit)
+            assert r.outcome.passed and r.head["KILLED"] == str(most) and "REDUCED_FROM" not in r.head, (most, limit, r.md)
 
-        def slow(gate_dir):
-            clock.now += 0.01
-            return fresh(gate_dir)
-        mutation_step._fresh = slow
-        try:
-            r = go("many", clock.run(baseline_then(1)), clock=clock, max_mutants=most, timeout_seconds=limit)
-        finally:
-            mutation_step._fresh = fresh
-        assert r.outcome.passed and r.head["KILLED"] == str(most) and "REDUCED_FROM" not in r.head, (most, limit, r.md)
+
+def slow_copies(seconds, clock, codes=(1,), **block):
+    fresh = mutation_step._fresh
+
+    def slow(gate_dir):
+        clock.now += seconds
+        return fresh(gate_dir)
+    mutation_step._fresh = slow
+    try:
+        return go("many", clock.run(baseline_then(*codes)), clock=clock, **block)
+    finally:
+        mutation_step._fresh = fresh
 
 
 def test_the_time_to_copy_the_tree_counts():
-    clock, fresh = Clock(100, 10), mutation_step._fresh
-
-    def slow(gate_dir):
-        clock.now += 60
-        return fresh(gate_dir)
-    mutation_step._fresh = slow
-    try:  # 300 s and a 60 s copy each: ten fit in an hour, one of them the baseline
-        r = go("many", clock.run(baseline_then(1)), clock=clock)
-    finally:
-        mutation_step._fresh = fresh
+    r = slow_copies(60, Clock(100, 10))  # 300 s and a 60 s copy each: ten fit in an hour, one of them the baseline
     assert r.outcome.passed and r.head["KILLED"] == "9" and r.head["BASELINE_SECONDS"] == "100", r.md
+    r = slow_copies(70, Clock(200, 10))  # 600 s each: five fit after the baseline, and with the copies four and a half
+    assert r.outcome.passed and r.head["KILLED"] == "5", "a slow copy never cuts it below the fewest"
+    for code in (124, 137, 0):  # the last one gets what is left, and running into that is no kill
+        r = slow_copies(70, Clock(200, 600), codes=[code])
+        assert r.runs[-2:] == [600, 580] and r.outcome.verdict == "FAIL" and "SCORE" not in r.head, (code, r.runs, r.md)
+        assert "past its budget" in r.head["REASON"], (code, r.md)
 
 
 def test_a_step_past_its_budget_fails():
@@ -398,6 +416,55 @@ def test_a_mutant_that_cannot_be_placed_fails_the_step():
     r = go("code", hollow, pristine={"README.md": "x"}, min_score=0)
     assert r.outcome.verdict == "FAIL" and "'app.py'" in r.head["REASON"] and len(r.runs) == 1, r.md
     assert [m["result"] for m in r.json["selected"]] == ["refused", None, None, None, None], r.json
+
+
+def test_a_swap_that_is_not_in_the_text_fails_the_step():
+    swap = mutate.apply
+
+    def lost(text, mutant):
+        raise ValueError("no cmp-eq 0 on line 2")
+    mutate.apply = lost
+    try:
+        r = go("code", hollow, min_score=0)
+    finally:
+        mutate.apply = swap
+    assert r.error is None and r.outcome[:2] == ("FAIL", False) and "no cmp-eq 0" in r.head["REASON"], (r.error, r.md)
+    assert [m["result"] for m in r.json["selected"]] == ["refused", None, None, None, None], r.json
+
+
+def test_names_that_are_not_utf8_are_not_mixed_up():
+    """b"caf\\xe8.py" and b"caf\\xe9.py" are two files: read as text, both were `caf\ufffd.py`."""
+    held = []
+
+    def add(gate_dir, rounds):
+        for name, text in BRANCHES["names"].items():
+            with open(os.path.join(os.fsencode(gate_dir), b"pristine", name), "wb") as f:
+                f.write(raw(text))
+        held.append(True)
+
+    def run(tree, timeout):
+        held.append((Path(tree) / os.fsdecode(b"caf\xe8.py")).read_text())
+        return True, 0
+    if os.name == "nt":  # Windows: it has no such names, so the mutant is refused, and that is a verdict too
+        r = go("names", hollow, pristine=BASE)
+        assert r.error is None and r.outcome[:2] == ("FAIL", False) and "xe8" in r.head["REASON"], (r.error, r.md)
+        return
+    r = go("names", run, pristine=BASE, before=add)
+    assert r.error is None and r.outcome[:2] == ("FAIL", False) and r.head["SURVIVED"] == "1", (r.error, r.md)
+    assert held == [True, "a = 1\nb = 2\nx = a == b\n", "a = 1\nb = 2\nx = a != b\n"], held
+    assert r.json["selected"][0]["path"] == os.fsdecode(b"caf\xe8.py") and "caf\\udce8.py" in r.md, r.md
+    assert "SCORE: 0.0" in r.md
+
+
+def test_a_name_this_system_cannot_have_is_refused():
+    with tempfile.TemporaryDirectory(prefix="mutation-step-") as d:
+        for path in ("a\0b.py", "caf\ud800.py"):
+            try:
+                mutation_step.place(d, path, b"x")
+            except mutation_step.Failed as e:
+                assert ascii(path) in str(e), e
+            else:
+                raise AssertionError(f"{ascii(path)} was written")
 
 
 def test_a_read_only_file_is_mutated_and_stays_read_only():
@@ -548,6 +615,18 @@ def test_git_attributes_do_not_hide_a_file():
         assert go("code", real).head.get("KILLED") == "5"
     finally:
         attributes.unlink()
+
+
+def test_gits_own_environment_switches_change_nothing():
+    want = go("two", hollow).json
+    assert len(want["selected"]) == 15 and {m["path"] for m in want["selected"]} == {"app.py", "src/b.py"}
+    for env in ({"GIT_LITERAL_PATHSPECS": "1"}, {"GIT_NOGLOB_PATHSPECS": "1"}, {"GIT_GLOB_PATHSPECS": "1"},
+                {"GIT_ICASE_PATHSPECS": "1"}, {"GIT_DIFF_OPTS": "--unified=9"}, {"GIT_DIR": "none"}):
+        r = with_env(lambda: go("two", hollow), **env)
+        assert r.outcome.verdict == "FAIL" and r.json == want, (env, r.md)
+    git = with_env(lambda: mutation_step._git(repo(), "config", "x.y"), GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="x.y",
+                   GIT_CONFIG_VALUE_0="z")
+    assert git == b"z\n", "but safe.directory may come from there"
 
 
 def test_a_file_too_large_to_mutate_fails():

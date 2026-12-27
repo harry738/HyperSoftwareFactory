@@ -122,6 +122,22 @@ def test_every_comparison_counts_with_or_without_spaces():
         assert order(line, path) == [want], (line, order(line, path))
 
 
+def test_a_comparison_after_a_string_or_a_set_counts():
+    order = lambda line, path="a.py": after(line, path, "cmp-ord")
+    assert order('ok = ("a"<s, t>u)') == ['ok = ("a">=s, t>u)', 'ok = ("a"<s, t<=u)']
+    assert order('if "a"<x<"z":') == ['if "a">=x<"z":', 'if "a"<x>="z":']
+    assert len(order("if lo<x and {1}<s and y>hi:")) == 3 and len(order("ok = ({1}<s, t>{2})")) == 2
+    for line in ("ok = 'a'<s", "ok = {1}<s", "ok = s<{1}", "ok = s>{1, 2}", 'ok = "b">s', "ok = d['k']<s"):
+        assert len(order(line)) == 1, (line, order(line))
+    assert order("if ('0'<c) {", "a.c") == ["if ('0'>=c) {"]
+    for line in ('if c == "<":', 'x = "<b" + y', "x = '>' + y", 'f"<p>{x}</p>"', 'f"{a}<br>{b}"', '    {name}<br/>', "    {name}</p>",
+                 '    {name}<a href="{url}">text</a>', '"quoted"<b>text</b>', 'x = f"{a:>{w}}"'):
+        assert order(line) == [], (line, order(line))
+    for path, line in (("a.tsx", '<p title="x">text</p>'), ("a.tsx", '  title="x">text</p>'), ("a.html", 'a "word"<br>text'),
+                       ("a.ts", 'let r: Record<"a", string>;'), ("a.ts", "x = c === '<'")):
+        assert order(line, path) == [], (line, order(line, path))
+
+
 def test_the_ends_of_a_tag_or_a_type_list_are_not_comparisons():
     for path, line in (
             ("a.ts", "const m = new Map<string, List<number>>()"), ("a.ts", "let f: Foo<(a?: T) => void>;"),
@@ -189,6 +205,51 @@ def test_a_comment_mark_in_code_hides_nothing():
     assert after("a = b / 2; // c && d / 2", "a.js") == [] and after("a = (b) / c / d; /* c && d */", "a.js") == [], "divisions"
 
 
+def test_a_mark_the_language_may_read_as_code_hides_nothing():
+    for path, text in (
+            ("a.sh", 'cat <<EOF\n<#\nEOF\n[ "$a" ] && x\n: #>'), ("a.yml", "a: <#\nb: x && y\nc: #>"),
+            ("a.r", "f <- function(a) {\n  x <#\n  a && b\n  y #>\n}"), ("a.ps1", "$a = @'\n<#\n'@\n$b && $c\n'#>'"),
+            ("a.php", "<!-- <?php if ($a && $b) { boom(); } ?> -->"), ("a.php", "<script>// <?php if ($a && $b) { ?>"),
+            ("a.php", "<style>/* <?= $a && $b ?> */"), ("a.php", "<?php // why ?><?= $a && $b ?>"), ("a.php", "<?php # why ?><?= $a && $b ?>"),
+            ("a.html", "<!-- {% if a && b %} -->"), ("a.md", "<!-- {{ a && b }} -->"), ("a.sql", "-- {% if a && b %}"),
+            ("a.sql", "/*!40101 a && b */"), ("a.sql", "select x--1 && b"), ("a.hs", "f = a --> b && c"), ("a.hs", "f = a |-- b && c"),
+            ("a.elm", "f = a --> b && c"), ("a.nix", "''\n  cp src/* $out\n  a && b\n  ls */x\n''"), ("a.tf", "ls src/* && b */"),
+            ("a.awk", "ls src/* && b */"), ("a.js", "if (x) /[/*]/.test(y) && b; /* end */"), ("a.f90", "s = a // b && c"),
+            ("a.jq", ".a // .b && .c"), ("a.pxd", "a // b && c")):
+        found = [m for m in swaps(path, text) if m[1] == "bool-op"]
+        assert len(found) == 1, (path, text, found)
+    for path, comment in (("a.ps1", "<# a && b #>"), ("a.php", "<!-- a && b -->"), ("a.html", "<!-- a && b -->"), ("a.hs", "--- a && b"),
+                          ("a.hs", "-- | a && b"), ("a.sql", "--a && b"), ("a.nix", "/* a && b */"), ("a.f90", "! a && b"),
+                          ("a.jq", "# a && b"), ("a.vue", "<!-- {{ a && b }} -->"), ("a.js", "/*! a && b */")):
+        assert after(f"x {comment}", path) == [], (path, comment)
+
+
+def test_a_comment_mark_in_a_string_in_a_string_hides_nothing():
+    for path, line in (
+            ("a.py", 'y = f"{d["k#"]}" if a && b else c'), ("a.py", "y = rf'{d['k#']}' && c"), ("a.py", 'y = f"{f"{d["#"]}"}" && c'),
+            ("a.js", "y = `${a ? `${b} // x` : c}` && z"), ("a.js", "y = `${a ? `/*` : c}` && z /* end */"),
+            ("a.kt", 'y = "${d["k//"]}" && z'), ("a.cs", 'y = $"{d["k//"]}" && z'), ("a.sh", 'y="$(grep "x #y" f)" && z'),
+            ("a.rb", 'y = "#{h["a #"]}" && z')):
+        assert len(after(line, path, "bool-op")) == 1, (path, line, after(line, path))
+    for path, line in (("a.py", 'y = f"({x}, {y:>{w}}"  # a && b'), ("a.py", 'y = "{"  # a && b'), ("a.js", "y = `a ${b}` // a && b"),
+                       ("a.go", "y = `{` // a && b"), ("a.sh", 'y="$(f x)" # a && b'), ("a.js", "y = '(' + x // a && b"),
+                       ("a.py", 'y = f"{d["k"]}"\nz = 1  # a && b')):
+        assert after(line, path, "bool-op") == [], (path, line, after(line, path))
+
+
+def test_only_a_string_alone_as_a_statement_is_a_docstring():
+    live = lambda text: [line for line, op, *_ in swaps("a.py", text) if op == "bool-op"]
+    for text, line in (
+            ('Q = {\n    "k":\n        """a and b""",\n}', 3), ('def f():\n    f"""{a and b}"""\n    return 1', 2),
+            ('def f():\n    x = d[1:\n    """a and b""" ]', 3), ('def f():\n    """a and b""" in c', 2), ('f"""{a and b}"""\n', 1),
+            ('def f():\n    b"""a and b"""\n', 2), ('"""a and b""".run()\n', 1), ('def f(x={\n    1:\n    """a and b"""}): pass', 3),
+            ('def f():\n    """a and b\n', 2)):
+        assert live(text) == [line], (text, live(text))
+    for text in ('def f(\n    a: int,\n    b=(1, "x:"),\n) -> d[1:2]:\n    """a and b"""\n', 'class A:  # why\n\n    # so\n    r\'\'\'a and b\'\'\'  # why\n',
+                 '#!/bin/x\n# why\n"""a\nand b"""\r\nx = 1\n', 'cpdef int f(int a):\n    u"""a and b"""', 'def f():\n    """a and b"""; return 1\n'):
+        assert live(text) == [], (text, live(text))
+
+
 def test_strings_are_mutated_only_docstrings_are_comments():
     assert after('q = "a = 1 and b = 2"', "a.py") == ['q = "a = 1 or b = 2"']
     call = 'run(\n    """select a and b"""\n)\n'
@@ -230,6 +291,10 @@ def test_hostile_text_does_not_hang():
         for path in ("a.js", "a.pl", "a.html", "a.lua", "a.hs"):
             text = unit * (60_000 // len(unit)) + "\\"
             mutate.mutants(path, text, [1, 2] if unit == "\n" else [1], COMMIT)
+    for unit in ('f"{', '"$(', '"${', '"a"<', "}<a b=", "}<a ", "--", "--> ", '@"\n', "<!-- <?", "/* {{ */", "-", "/*!", '"""a"""\n', ":\n"):
+        for path in ("a.py", "a.js", "a.ps1", "a.php", "a.sql", "a.hs", "a.sh"):
+            text = unit * (60_000 // len(unit))
+            mutate.mutants(path, text, [1, 2] if "\n" in unit else [1], COMMIT)
     took = time.process_time() - start
     assert took < 30, f"{took:.0f}s: a scan is no longer linear in the text"
 

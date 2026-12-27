@@ -99,12 +99,14 @@ def settings(block, stage_minutes):
 def _git(repo, *args, send=b""):
     """What git prints when given `send`. Failed when it fails, takes 5 minutes or prints more than MOST bytes."""
     why = "could not read touched lines: git"
+    # GIT_LITERAL_PATHSPECS, GIT_DIFF_OPTS or GIT_DIR of the engine's own environment would change what is listed
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k.startswith(("GIT_CONFIG", "GIT_EXEC"))}
     with tempfile.TemporaryFile() as given:  # a file and not a pipe, which could fill up while git waits on its output
         given.write(send)
         given.seek(0)
         try:
             p = subprocess.Popen(["git", "-C", str(repo), *args], stdin=given, stdout=subprocess.PIPE,
-                                 stderr=subprocess.DEVNULL)
+                                 stderr=subprocess.DEVNULL, env=env)
         except OSError as e:
             raise Failed(f"{why} {type(e).__name__}") from None
     with p:
@@ -126,10 +128,11 @@ def _git(repo, *args, send=b""):
 
 def _touched(repo, base, commit, conf):
     """Whether the branch touched an eligible file, and [(path, its blob before, its blob now)] of those it left there
-    with another content. The blob before is all zeros for a new file; a moved file has the one it was moved from."""
+    with another content. The blob before is all zeros for a new file; a moved file has the one it was moved from. A
+    name that is not UTF-8 keeps its bytes, as os.fsdecode has them, so it is found in the copy and is no other's."""
     ok = lambda p: mutate.eligible(p, conf["extensions"], conf["exclude"], conf["default_excludes"])
     listed = _git(repo, "diff", "--raw", "-z", "--no-abbrev", "-M", f"{base}...{commit}", "--",
-                  *(f":(icase)*{e}" for e in conf["extensions"])).decode("utf-8", "replace")
+                  *(f":(icase)*{e}" for e in conf["extensions"])).decode("utf-8", "surrogateescape")
     found, files, fields = False, [], iter(listed.split("\0")[:-1])
     for head in fields:
         _, _, old, new, status = head.split(" ")
@@ -187,7 +190,7 @@ def place(tree, path, data):
         at.chmod(mode | stat.S_IWUSR)  # setup.sh may leave it read-only
         at.write_bytes(data)
         at.chmod(mode)
-    except OSError as e:
+    except (OSError, ValueError) as e:  # ValueError: a name this system cannot have
         raise Failed(f"refused to write a mutant: {ascii(path)}: {type(e).__name__}") from None
 
 
@@ -262,8 +265,9 @@ def _judge(run, repo, base, commit, gate_dir, conf, budget, clock, note):
         raise Failed(f"mutation.sh fails on the unmutated tree (exit {code})")
 
     limit = conf["timeout_seconds"] or min(max(SHORTEST, math.ceil(3 * seconds)), math.floor(budget))
-    # one less, for the baseline; and in the time that is left, with the time it takes to copy the tree
-    fits = max(0, min(int(budget // limit) - 1, int((deadline - clock()) // (limit + copied))))
+    fits = max(0, int(budget // limit) - 1)  # one less, for the baseline
+    if not conf["timeout_seconds"]:  # one that settings() took as fitting cuts nothing; else a slow copy counts too
+        fits = min(fits, max(FEWEST, int((deadline - clock()) // (limit + copied))))
     if fits < len(chosen):
         note["reduced_from"] = len(chosen)
         if fits < FEWEST:
@@ -277,12 +281,13 @@ def _judge(run, repo, base, commit, gate_dir, conf, budget, clock, note):
         tree = _fresh(gate_dir)
         try:
             place(tree, mutant.path, _bytes(mutate.apply(texts[mutant.path], mutant)))
-        except Failed:
+        except (Failed, ValueError) as e:  # ValueError: the swap is not in the text
             entry[1] = "refused"
-            raise
-        if deadline - clock() < limit:  # a run cut short by the budget would look like a kill
+            raise Failed(str(e)) from None
+        left = min(limit, math.floor(deadline - clock()))
+        code = _attempt(run, tree, left, "mutant") if left > 0 else 124
+        if left < limit and (code == 124 or deadline - clock() < 1):  # stopped by the budget and not by its own limit
             raise Failed("the mutation step ran past its budget")
-        code = _attempt(run, tree, limit, "mutant")
         entry[1] = "killed" if code else "survived"
         note["timeouts"] += code == 124
     note["score"] = mutate.score(result for _, result in note["selected"])
