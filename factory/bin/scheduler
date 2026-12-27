@@ -2,8 +2,9 @@
 """The durable scheduler (RM-014): which jobs run, across every project of one factory home.
 The design is reference/design/rm014-scheduler.md.
 
-Usage: scheduler                      start it, once the operator has set "enabled" in the central scheduler block; the
-                                      dispatch loop is slice 5b, so today it only checks that it could
+Usage: scheduler                      start it. It refuses until the operator has set `"scheduler": {"enabled": true}`
+                                      in $FACTORY_HOME/config.json, and for as long as the engine's other scripts lack
+                                      what it calls: `run --worker`, `run --preamble`, `run --room`, `job queue --read`
        scheduler status               print its workers, pauses, backoff and last events; writes nothing
        scheduler resume [<project>]   lift the pause on one project, or the one on every project; says what still holds
 
@@ -15,22 +16,38 @@ Its state is in $FACTORY_HOME/work/.scheduler/, a name no project can have:
                   what is paused for a second reason too has that one under <name>/<kind>
   backoff.json    project/job -> stage, failures, next_at
   events.jsonl    one row per event, appended under events.lock
+  status.json     what runs, what waits and why, rewritten at every tick for the dashboard
+  results/        <owner>.json: how a worker ended, {"owner", "job", "code", "kind", "until", "why", "at"}, which it
+                  writes just before it exits
+  logs/           <owner>.log: what a worker printed
   stop            made and deleted by the operator only: no scheduler starts while it is there
 
 Times in the first three are epoch seconds. They change only under workers.lock, which comes just before events.lock in
 the lock order, each written in one replace. One that cannot be read, or holds anything but valid entries, each once,
 is never guessed at: the scheduler does not start, and every command says which file and key.
+
+Every 15 seconds it reaps the workers that ended and, project by project in turn, runs `run --preamble` (at most every
+five minutes), reads `job queue --read` and starts at most one worker, `run --worker <job>`, for the first job that is
+let through: not in backoff, within max_jobs and the declared host, with budget and quota room, and claimed for the
+worker's owner name. The worker gets that name as FACTORY_WORKER_OWNER and the lease as FACTORY_LEASE_SECONDS. The
+scheduler holds work/<project>/run.lock for as long as a worker runs, so `factory run` is refused beside it. It never
+runs a stage, never writes job.json and never imports run.
 """
 
+import bisect
 import collections
 import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import time
-from contextlib import contextmanager
+import uuid
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
+import claim
 import proc
 
 ALL = "all"  # the pauses.json key that holds every project
@@ -75,7 +92,8 @@ def _footprint(v):  # below 1e9, so that a few of them always add up
 
 OWNER, JOB = r"[A-Za-z0-9-]+", r"[0-9]+-[a-z0-9-]+"  # both are used as file names
 STATE = {  # state file -> (what its keys look like, each field of an entry and its check)
-    "workers.json": (_match(OWNER), {"project": _match(proc.PROJECT_NAME), "job": _match(JOB), "pid": _whole(1),
+    "workers.json": (_match(OWNER), {"project": _match(proc.PROJECT_NAME), "job": _match(JOB),
+                                     "pid": lambda v: v is None or _whole(1)(v),  # None: it is being started
                                      "started": _epoch, "footprint": _footprint}),
     "pauses.json": (_match(f"(?:{proc.PROJECT_NAME})(?:/[a-z-]+)?"), {"why": _text, "kind": _text,
                                                                       "until": lambda v: v is None or _epoch(v)}),
@@ -167,15 +185,20 @@ def _locked(folder, name):
         yield
 
 
-def _write(folder, name, data):
-    """Replace a state file whole. workers.lock is held. An error means that nothing changed."""
-    _check(folder / name, data)
-    part = (folder / name).with_suffix(".part")
+def _replace(path, data):
+    """Write a file whole or not at all: an error means that nothing changed."""
+    part = path.with_suffix(".part")
     try:
         part.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
-        _patiently(lambda: os.replace(part, folder / name))
+        _patiently(lambda: os.replace(part, path))
     finally:
         part.unlink(missing_ok=True)
+
+
+def _write(folder, name, data):
+    """Replace a state file. workers.lock is held."""
+    _check(folder / name, data)
+    _replace(folder / name, data)
 
 
 @contextmanager
@@ -242,7 +265,7 @@ def _between(low, high):
 
 
 HOST = "a positive number", lambda v: proc._limit(v, "cpus") and v < 1e9
-SETTINGS = {  # what the scheduler block of $FACTORY_HOME/config.json may set -> (its default, what it must be, the check)
+SETTINGS = {  # what the central scheduler block may set -> (its default, what it must be, the check)
     "enabled": (False, "true or false", lambda v: type(v) is bool),  # only the operator turns dispatch on
     "max_jobs": (1, *_between(1, 10)),
     "max_jobs_per_project": (1, "1, until disjoint file ownership (RM-092) lands", _between(1, 1)[1]),
@@ -324,9 +347,10 @@ def fits(running, candidate, settings):
 
 # A worker's exit code -> (the pause it means, whether every project waits). The other codes pause nothing.
 EXIT_PAUSES = {3: ("daily", False), 4: ("quota", True), 8: ("ci", False), 9: ("daily-held", False),
-               11: ("isolation", True)}
+               11: ("isolation", True),
+               "command": ("command", False)}  # not an exit: a command the project needs failed, or did not end
 QUOTA_BLIND = 1800  # seconds: a quota pause when no reset time is known
-CI_DOWN = 600
+CI_DOWN = COMMAND_DOWN = 600
 
 
 def in_force(pause):
@@ -368,6 +392,7 @@ def pause_for_exit(folder, project, code, why, until=None):
     t = now()
     midnight = (t // 86400 + 1) * 86400  # the next 00:00 UTC
     until = {"daily": midnight, "daily-held": midnight, "ci": t + CI_DOWN, "isolation": None,
+             "command": t + COMMAND_DOWN,
              "quota": until if _epoch(until) and until > t else t + QUOTA_BLIND}[kind]
     pause = {"why": why if _text(why) else f"a worker exited with {code}", "until": until, "kind": kind}
     scope = ALL if everyone else project
@@ -455,6 +480,405 @@ def in_window(windows, now_utc):
     return False
 
 
+# ---- The dispatch and reap loop (slice 5b) -----------------------------------
+# Every script below is started from BIN, and only through Loop.call and Loop.spawn. `run --worker`, `run --preamble`,
+# `run --room`, `job queue --read` and the fencing of job's writes do not exist yet (slices 2b, 3 and 3c): until they
+# do, serve() refuses to start.
+
+BIN = Path(__file__).resolve().parent  # tests point it at stand-ins
+PYTHON = [sys.executable, "-X", "utf8"]  # Windows: with it, proc.setup() needs no second process
+TICK, PREAMBLE_EVERY, HOLD = 15, 300, 600  # seconds
+TIMEOUTS = {"run --preamble": 300, "run --room": 30, "job queue": 30, "job create": 600, "job advance": 60,
+            "job stop": 30, "pr.max_open": 60}
+KINDS = {0: "done", 1: "failed", 3: "daily", 4: "quota", 5: "lost", 6: "drained", 7: "crash", 8: "ci",
+         9: "daily-held", 10: "wait", 11: "isolation"}  # a worker's exit codes
+CRASH, KEEPS_CLAIM = 7, (5, 7)  # lost: the claim is another's; crash: it holds the job until it expires
+ACTIONS = ("new", "resume", "hold", "wait", "skip")  # the first column of `job queue`
+NEEDS = {"run": ("--worker", "--preamble", "--room"), "job": ("queue --read", "FACTORY_WORKER_OWNER"),
+         "launcher": ("containers_per_job",)}
+TROUBLE = (Refused, OSError, ValueError, RecursionError)  # what one project's files or commands can raise
+MAX_OPEN = """
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import capacity
+config = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+sys.exit(1 if capacity.held(config, Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5]) else 0)
+"""
+
+
+def missing(central):
+    """What the loop needs of the engine's other scripts and their usage does not name, so it is not built yet."""
+    names = [n for n in NEEDS if n != "launcher" or central.get("runner") == "docker"]
+    usage = {n: (BIN / n).read_text(encoding="utf-8").partition('"""')[2].partition('"""')[0] for n in names}
+    return [f"{n}: {word}" for n in names for word in NEEDS[n] if word not in usage[n]]
+
+
+def _last_line(*texts):
+    """The last line that says something, of the first text that has one."""
+    return next((t.strip().splitlines()[-1][:300] for t in texts if t.strip()), "it said nothing")
+
+
+class Loop:
+    """The loop of one factory home. All that must outlive this process is in the state files; what is here is its
+    child processes, their projects' run locks, and when it last did or said something."""
+
+    def __init__(self, home, folder):
+        self.home, self.folder = home, folder
+        self.central, self.settings = {}, scheduler_settings({})
+        self.children, self.locks = {}, {}  # owner -> its Popen; project -> its open run.lock
+        self.prepared, self.held = {}, {}  # project -> its last preamble; (project, issue) -> not before this time
+        self.refused, self.said = {}, {}  # (project, job) -> why it did not start, at this tick and at the last one
+        self.off, self.last, self.count = None, "", 0  # why nothing may start; the last project served; workers so far
+        for name in ("results", "logs"):
+            (folder / name).mkdir(exist_ok=True)
+
+    def tick(self):
+        """One round: reap what has ended, then start what may start. Raises when a state file cannot be read or
+        written, and then starts nothing more."""
+        self.reap()
+        drop_expired(self.folder)
+        self.said, self.refused = self.refused, {}
+        try:
+            self.central = proc.central_config(self.home)
+            self.settings = scheduler_settings(self.central)
+            off = None if self.settings["enabled"] else "central scheduler.enabled: it is not true"
+        except TROUBLE as e:
+            off = str(e)
+        if off != self.off:
+            log(self.folder, "pause" if off else "resume", kind="settings", why=off or self.off)
+            self.off = off
+        if not off:
+            names = sorted(p.parent.name for p in (self.home / "projects").glob("*/config.json")
+                           if re.fullmatch(proc.PROJECT_NAME, p.parent.name))
+            k = bisect.bisect(names, self.last)  # round-robin: from the one after the last that got a worker
+            for project in names[k:] + names[:k]:
+                try:
+                    self.visit(project)
+                except TROUBLE as e:
+                    self.refuse(project, None, str(e))
+                finally:
+                    self.unlock()
+        self.write_status()
+
+    def workers(self):
+        return read(self.folder, "workers.json")
+
+    def jobs(self, project):
+        return self.home / "work" / project / "jobs"
+
+    def refuse(self, project, job, why):
+        """Say why a job, or a whole project, does not start: one row for as long as the reason stays the same. A
+        pause has said so itself."""
+        if not paused(self.folder, project):
+            if self.said.get((project, job)) != why:
+                log(self.folder, "refuse", project=project, job=job, why=why)
+            self.refused[project, job] = why
+
+    def unlock(self):
+        """Let go of the run lock of every project without a worker."""
+        busy = {w["project"] for w in self.workers().values()}
+        for project in [p for p in self.locks if p not in busy]:
+            self.locks.pop(project).close()
+
+    # ---- Commands ----
+
+    def env(self, project, owner=None):
+        env = {**os.environ, "FACTORY_HOME": str(self.home), "FACTORY_PROJECT": project}
+        if owner:
+            env |= {"FACTORY_WORKER_OWNER": owner, "FACTORY_LEASE_SECONDS": str(self.settings["lease_seconds"])}
+        return env
+
+    def call(self, project, what, *args, argv=None, stdin="", owner=None):
+        """Run one command of the engine for a project: (exit code, stdout, stderr). One that does not end in time is
+        killed with all it started, and its project waits ten minutes: that raises Refused."""
+        script, command = what.split(" ") if argv is None else ("", "")
+        argv = argv or [*PYTHON, str(BIN / script), command, *args]
+        # Files, not pipes: a process it leaves behind cannot keep this one waiting for the end of its output.
+        with tempfile.TemporaryFile() as given, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            given.write(stdin.encode())
+            given.seek(0)
+            p = subprocess.Popen(argv, env=self.env(project, owner), stdin=given, stdout=out, stderr=err,
+                                 start_new_session=not proc.WINDOWS)
+            try:
+                code = p.wait(TIMEOUTS[what])
+            except BaseException as e:
+                proc.kill_tree(p.pid)
+                p.wait()
+                if not isinstance(e, subprocess.TimeoutExpired):
+                    raise
+                why = f"{what} did not end within {TIMEOUTS[what]} seconds"
+                pause_for_exit(self.folder, project, "command", why)
+                log(self.folder, "timeout", project=project, why=why)
+                raise Refused(why) from None
+            texts = []
+            for f in (out, err):
+                f.seek(0)
+                texts.append(f.read(1_000_000).decode("utf-8", "replace"))
+        return code, *texts
+
+    def failed(self, project, what, *texts, code="command"):
+        """A command that every job of the project needs has failed: the project waits ten minutes, or as long as a
+        worker's exit with that code would have it wait."""
+        why = f"{what}: {_last_line(*texts)}"
+        pause_for_exit(self.folder, project, code, why)
+        raise Refused(why)
+
+    def preamble(self, project):
+        if abs(now() - self.prepared.get(project, 0)) >= PREAMBLE_EVERY:  # abs: the clock may be set back
+            code, out, err = self.call(project, "run --preamble")
+            if code:
+                why = {20: "the checkout failed: ", 21: "the policy step failed: "}.get(code, f"exit {code}: ")
+                self.failed(project, "run --preamble", why + _last_line(err, out),
+                            code=code if code in (4, 11) else "command")
+            self.prepared[project] = now()
+
+    def queue(self, project):
+        """The rows of `job queue --read`, each (action, issue, job, stage). The title after them is anyone's text:
+        it is not read, and only a newline ends a row."""
+        code, out, err = self.call(project, "job queue", "--read")
+        if code:
+            self.failed(project, "job queue", err, out)
+        rows = [line.split("\t")[:4] for line in out.split("\n") if line.strip()]
+        for r in rows:
+            if not (len(r) == 4 and r[0] in ACTIONS and re.fullmatch("[0-9]+", r[1]) and re.fullmatch("[a-z-]+", r[3])
+                    and re.fullmatch(JOB if r[0] == "resume" else f"-|{JOB}", r[2])):
+                self.failed(project, "job queue", f"a row that is not valid: {ascii(r)}")
+        return rows
+
+    def room(self, project, *job):
+        code, out, _ = self.call(project, "run --room", *job)
+        try:
+            return None if code else json.loads(out)
+        except ValueError:
+            return None
+
+    def create(self, project, config, issue):
+        """(a new job's id, None), or (None, why there is none)."""
+        if (config.get("pr") or {}).get("max_open") is not None:  # RM-015: `factory run` asks this before each create
+            code, out, err = self.call(project, "pr.max_open", argv=[
+                *PYTHON, "-c", MAX_OPEN, str(Path(proc.__file__).parent),
+                str(self.home / "projects" / project / "config.json"), str(self.home / "work" / project / "repo"),
+                str(self.jobs(project)), issue])
+            if code:
+                return None, _last_line(out, err)
+        code, out, err = self.call(project, "job create", issue)
+        job = _last_line(out)
+        if code or not re.fullmatch(JOB, job):
+            return None, f"job create: {_last_line(err, out)}"
+        return job, None
+
+    # ---- Dispatch ----
+
+    def visit(self, project):
+        """Start at most one job of a project."""
+        config = project_config(self.home, project)
+        if sum(w["project"] == project for w in self.workers().values()) >= self.settings["max_jobs_per_project"]:
+            return
+        pause = paused(self.folder, project)
+        if pause and (pause["kind"] != "daily-held" or admission(self.folder, project, self.room(project), False)):
+            return
+        folder = self.home / "work" / project
+        folder.mkdir(parents=True, exist_ok=True)
+        # As `factory run` does, and kept for as long as a worker runs: neither starts beside the other.
+        self.locks[project] = (folder / "run.lock").open("w")
+        if not proc.try_lock(self.locks[project]):
+            return self.refuse(project, None, "its run.lock is held: a `factory run`, or a worker that is ending")
+        self.preamble(project)
+        rows = self.queue(project)
+        with changed(self.folder, "backoff.json") as backoff:
+            for _, _, job, stage in rows:  # another stage, or a person has it: its count starts again
+                if backoff.get(f"{project}/{job}", {}).get("stage", stage) != stage:
+                    del backoff[f"{project}/{job}"]
+        for action, issue, job, stage in rows:
+            if action in ("new", "resume") and (
+                    self.dispatch(project, config, issue, None if action == "new" else job, stage)
+                    or paused(self.folder, project)):
+                return
+
+    def dispatch(self, project, config, issue, job, stage):
+        """Start the worker of one queue row, whose job is None when it is new. Returns whether it runs."""
+        name = job or f"#{issue}"
+        if self.held.get((project, issue), 0) > now():
+            return False
+        entry = read(self.folder, "backoff.json").get(f"{project}/{job}")
+        if entry and entry["failures"] >= self.settings["max_failed_dispatches"]:
+            return self.hand_over(project, job, "fail-limit",
+                                  f"the job failed {entry['failures']} dispatches in {stage}")
+        if entry and entry["next_at"] > now():
+            return False
+        size, workers = footprint(self.central, config, self.settings), self.workers().values()
+        why = fits([w["footprint"] for w in workers], size, self.settings)[1]
+        if len(workers) >= self.settings["max_jobs"]:
+            why = f"max_jobs {self.settings['max_jobs']} reached"
+        why = why or admission(self.folder, project, self.room(project, *filter(None, [job])), job is not None)
+        if not why and not job:
+            job, why = self.create(project, config, issue)
+            if why:
+                self.held[project, issue] = now() + HOLD
+        owner = None if why else self.take(project, job, config, name)
+        if why:
+            self.refuse(project, name, why)
+        if not owner:
+            return False
+        try:
+            if stage == "needs-info":  # its author replied. As run's take() does, once the job is claimed
+                code, out, err = self.call(project, "job advance", job, "intake", owner=owner)
+                if code:
+                    self.held[project, issue] = now() + HOLD
+                    raise Refused(f"job advance {job} intake: {_last_line(err, out)}")
+            with changed(self.folder, "workers.json") as entries:  # before it runs, so that none runs unseen
+                entries[owner] = {"project": project, "job": job, "pid": None, "started": now(), "footprint": size}
+            child = self.spawn(project, job, owner)
+        except BaseException:
+            claim.release(self.jobs(project), job, owner)
+            with changed(self.folder, "workers.json") as entries:
+                entries.pop(owner, None)
+            raise
+        self.children[owner], self.last = child, project
+        with changed(self.folder, "workers.json") as entries:
+            entries[owner]["pid"] = child.pid
+        log(self.folder, "dispatch", project=project, job=job, owner=owner, stage=stage, pid=child.pid,
+            policy=os.environ["FACTORY_POLICY"])
+        return True
+
+    def take(self, project, job, config, name):
+        """Claim a job for a new owner, which it returns, or refuse() and return None."""
+        self.count += 1
+        owner = f"sched-{os.getpid()}-{uuid.uuid4().hex[:8]}-{self.count}"
+        # For the rows of claim.py, and it records a config.json that changed, as every run does.
+        os.environ["FACTORY_POLICY"] = proc.record_policy(self.home, project, self.central, config)
+        with claim._locked(self.jobs(project), job) as (_, row):
+            pass
+        took = False
+        if not row:
+            took, row = claim.claim(self.jobs(project), job, owner, self.settings["lease_seconds"])
+        if not took:
+            return self.refuse(project, name, f"held by {row['owner']}")
+        return owner
+
+    def spawn(self, project, job, owner):
+        """Start a worker. Off Windows it holds the project's run lock too, so the lock outlives this process with
+        it, and it runs in a session of its own. Windows: it is killed with this process."""
+        with (self.folder / "logs" / f"{owner}.log").open("ab") as out:
+            return subprocess.Popen([*PYTHON, str(BIN / "run"), "--worker", job], env=self.env(project, owner),
+                                    stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                    start_new_session=not proc.WINDOWS,
+                                    pass_fds=() if proc.WINDOWS else (self.locks[project].fileno(),))
+
+    def hand_over(self, project, job, kind, why):
+        """A job past a limit goes to the operator. Until `job stop` has done that it is not started. Returns False."""
+        config = project_config(self.home, project)
+        if owner := self.take(project, job, config, job):
+            try:
+                code, out, err = self.call(project, "job stop", job, stdin=why, owner=owner)
+            finally:
+                claim.release(self.jobs(project), job, owner)
+            if code:
+                self.failed(project, f"job stop {job}", err, out)
+            log(self.folder, kind, project=project, job=job, owner=owner, why=why)
+            with changed(self.folder, "backoff.json") as backoff:
+                backoff.pop(f"{project}/{job}", None)
+        return False
+
+    # ---- Reaping ----
+
+    def reap(self):
+        """Do what each worker that ended says. One that cannot be reaped keeps its entry for the next tick, and its
+        error is raised once the others are done."""
+        trouble = None
+        for owner, w in self.workers().items():
+            try:
+                if not self.alive(owner):
+                    self.settle(owner, w, *self.result(owner, w))
+            except TROUBLE as e:
+                trouble = e
+        if trouble:
+            raise trouble
+
+    def alive(self, owner):
+        child = self.children.get(owner)
+        return child is None or child.poll() is None
+
+    def result(self, owner, w):
+        """(code, until, why) from the result file of a worker that ended. One that is missing, is not valid or is
+        another's is a crash."""
+        try:
+            r = json.loads(_patiently(lambda: (self.folder / "results" / f"{owner}.json").read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            return CRASH, None, "it ended without a result"
+        except (ValueError, RecursionError):
+            r = None
+        if not (isinstance(r, dict) and (r.get("owner"), r.get("job")) == (owner, w["job"])):
+            return CRASH, None, "its result is not valid, or not its own"
+        code, until = r.get("code"), r.get("until")
+        if type(code) is not int or r.get("kind") != KINDS.get(code, ...) or not (until is None or _epoch(until)):
+            return CRASH, None, "its result is not valid"
+        return code, until, r["why"] if _text(r.get("why")) else None
+
+    def settle(self, owner, w, code, until, why):
+        """Apply a worker's exit, then drop its entry. Stopped halfway, it is done again: a failure may then count
+        twice, never not at all."""
+        project, job = w["project"], w["job"]
+        try:  # job writes it whole, and the next stage's count is another one
+            stage = json.loads(_patiently(lambda: (self.jobs(project) / job / "job.json").read_text()))["stage"]
+        except (OSError, ValueError, LookupError, TypeError):
+            stage = None
+        stage = stage if _text(stage) else "unknown"
+        pause_for_exit(self.folder, project, code, why, until)
+        with changed(self.folder, "backoff.json") as backoff:
+            key, fresh = f"{project}/{job}", {"stage": stage, "failures": 0, "next_at": now()}
+            entry = backoff.get(key, fresh)
+            if entry["stage"] != stage:
+                entry = fresh
+            if code == 0:
+                backoff.pop(key, None)
+            elif code == 1:
+                n = entry["failures"] + 1
+                backoff[key] = {**entry, "failures": n, "next_at": now() + min(300 * 2 ** (n - 1), 3600)}
+            elif code == 10:
+                backoff[key] = {**entry, "next_at": now() + HOLD}
+        log(self.folder, "exit", project=project, job=job, owner=owner, code=code, kind=KINDS[code], stage=stage,
+            why=why, until=until)
+        if code not in KEEPS_CLAIM:
+            with suppress(OSError):  # then the claim expires: no reason to hold up every other project
+                claim.release(self.jobs(project), job, owner)
+        with changed(self.folder, "workers.json") as entries:
+            del entries[owner]
+        (self.folder / "results" / f"{owner}.json").unlink(missing_ok=True)
+        self.children.pop(owner, None)
+
+    def write_status(self):
+        """status.json, for the dashboard: what runs, what waits and why, and how much of the host is taken."""
+        workers, pauses, backoff = (read(self.folder, name) for name in STATE)
+        used = {k: round(sum(w["footprint"][k] for w in workers.values()), 6) for k in ("cpus", "memory_mb")}
+        _replace(self.folder / "status.json", {
+            "at": utc(now()), "max_jobs": self.settings["max_jobs"], "off": self.off,
+            "running": [{"owner": owner, **w} for owner, w in workers.items()],
+            "paused": {k: p for k, p in pauses.items() if in_force(p)}, "backoff": backoff,
+            "waiting": {f"{project}/{job}" if job else project: why for (project, job), why in self.refused.items()},
+            "capacity": {"cpus_used": used["cpus"], "cpus": self.settings["host_cpus"],
+                         "memory_mb_used": used["memory_mb"], "memory_mb": self.settings["host_memory_mb"]}})
+
+
+def serve(home):
+    """Run the loop. It starts only when the operator has turned it on and the engine has what it calls."""
+    with started(home) as folder:
+        central = proc.central_config(home)
+        if not scheduler_settings(central)["enabled"]:
+            raise Refused(f"scheduler.enabled is not true in {home / 'config.json'}, so nothing was started")
+        if gone := missing(central):
+            raise Refused(f"this engine cannot run it yet (RM-014): no {', no '.join(gone)}")
+        loop = Loop(home, folder)
+        print(f"scheduler: started for {home}", flush=True)
+        while True:
+            try:
+                loop.tick()
+            except TROUBLE as e:
+                print(f"scheduler: {utc(now())}: {e}; nothing more was started", flush=True)
+            time.sleep(TICK)
+
+
 # ---- The operator's commands -------------------------------------------------
 
 
@@ -512,10 +936,7 @@ def main(argv):
         elif argv:
             print(resume(folder, project or ALL))
         else:
-            with started(home):
-                if not scheduler_settings(proc.central_config(home))["enabled"]:
-                    raise Refused(f"scheduler.enabled is not true in {home / 'config.json'}, so nothing was started")
-                raise Refused("there is no dispatch loop yet (RM-014, slice 5b), so nothing was started")
+            serve(home)
     except (Refused, OSError, ValueError) as e:  # ValueError: a central config.json that is not a JSON object
         sys.exit(f"scheduler: {e}")
 
