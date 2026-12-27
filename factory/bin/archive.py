@@ -107,11 +107,9 @@ def _check_submodule_folders(wt):
         if entry.startswith(b"160000 "):
             name = os.fsdecode(entry.split(b"\t", 1)[1])
             sub = wt / name
-            if sub.is_dir() and any(sub.iterdir()):
-                top = _git(sub, "rev-parse", "--show-cdup")  # empty only at the top of a checkout
-                if top.returncode != 0 or top.stdout.strip():
-                    raise RuntimeError(f"submodule {name} is not checked out but its folder holds files, which git does not "
-                                       "see. Move them out of the copy, then retry")
+            if sub.is_dir() and any(sub.iterdir()) and not (sub / ".git").exists():  # git status fails on a broken .git
+                raise RuntimeError(f"submodule {name} is not checked out but its folder holds files, which git does not "
+                                   "see. Move them out of the copy, then retry")
 
 
 def _resolve_base(cwd, base):

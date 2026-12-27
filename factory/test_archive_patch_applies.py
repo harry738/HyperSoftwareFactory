@@ -151,14 +151,14 @@ def test_work_inside_a_submodule_is_refused_until_it_is_moved_out():
 
 
 def test_files_in_a_submodule_folder_that_is_not_a_checkout_are_refused():
-    for gitfile in (None, b"gitdir: gone\n"):  # never initialised, or its repository is gone: git status shows neither
-        d, repo, wt = make()
-        assert run(d, repo, wt) is None  # an empty folder holds nothing to lose
-        (wt / "sub" / "new.txt").write_bytes(b"work\n")
-        if gitfile:
-            (wt / "sub" / ".git").write_bytes(gitfile)
-        assert not git(wt, "status", "--porcelain")
-        refused(d, repo, wt, "submodule sub ", "Move")
+    d, repo, wt = make()
+    assert run(d, repo, wt) is None  # an empty folder holds nothing to lose
+    (wt / "sub" / "new.txt").write_bytes(b"work\n")
+    assert not git(wt, "status", "--porcelain"), "git shows the file now, so the check may not be needed"
+    refused(d, repo, wt, "submodule sub ", "Move")
+    for broken in (lambda p: p.write_bytes(b"gitdir: gone\n"), lambda p: (p.unlink(), p.mkdir())):
+        broken(wt / "sub" / ".git")  # its repository is gone: git status itself fails
+        refused(d, repo, wt, "git status failed")
 
 
 def test_an_unstaged_submodule_move_is_seen_when_git_is_set_to_ignore_it():
@@ -217,7 +217,7 @@ def test_docker_mode_refuses_an_empty_or_broken_patch_and_keeps_a_good_one():
         index = (repo / ".git" / "index").read_bytes()
         restores(d, run(d, repo, wt, docker=True))
         assert (repo / ".git" / "index").read_bytes() == index, "the check used the engine's own index"
-        assert git(repo, "cat-file", "--batch-all-objects", "--batch-check") == objects, "the check left objects in the engine's repo"
+        assert git(repo, "cat-file", "--batch-all-objects", "--batch-check") == objects, "the check left objects behind"
         d, repo, wt = docker(b"?? notes.txt\n", b"")
         assert json.loads((run(d, repo, wt, docker=True) / "manifest.json").read_text())["patch"] is None
     finally:
