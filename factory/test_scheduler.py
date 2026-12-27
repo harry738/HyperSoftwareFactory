@@ -129,18 +129,23 @@ def test_a_link_to_nothing_still_counts_as_there():
 
 
 def test_a_state_folder_that_cannot_be_opened_is_not_an_empty_one():
-    for make in (dangling, Path.touch):
-        for up in (0, 1):  # work/.scheduler, or work
-            top, folder = home()
-            folder.rmdir()
-            gone = (folder, *folder.parents)[up]
-            if up:
-                gone.rmdir()
-            make(gone)
-            assert gone.name in refused(scheduler.paused, folder, "demo"), (make, gone)
-            res = cli(top, "status")
-            assert res.returncode == 1 and "none" not in res.stdout and str(gone) in res.stderr, res.stdout + res.stderr
-            assert "Traceback" not in res.stderr, res.stderr
+    real, scheduler._patiently = scheduler._patiently, lambda use_file: use_file()  # nothing here gets better
+    try:
+        for make in (dangling, Path.touch):
+            for up in (0, 1):  # work/.scheduler, or work
+                top, folder = home()
+                folder.rmdir()
+                gone = (folder, folder.parent)[up]
+                if up:
+                    gone.rmdir()
+                make(gone)
+                for call in ((scheduler.status, folder), (scheduler.paused, folder, "demo")):
+                    assert str(gone) in refused(*call), (make, gone)
+    finally:
+        scheduler._patiently = real
+    res = cli(top, "status")
+    assert res.returncode == 1 and res.stdout == "" and str(gone) in res.stderr, res.stdout + res.stderr
+    assert "Traceback" not in res.stderr, res.stderr
 
 
 def test_status_says_when_the_events_cannot_be_opened():
@@ -315,12 +320,13 @@ def test_changes_from_two_processes_are_not_lost_and_a_reader_sees_each_whole():
 
 def test_status_prints_and_writes_nothing():
     top, folder = home()
-    folder.rmdir()
-    before = tree(top)
-    res = cli(top, "status")
-    assert res.returncode == 0 and "workers: none" in res.stdout, res.stdout + res.stderr
-    assert tree(top) == before, "status wrote to an empty home"
-    folder.mkdir()
+    for gone in (folder, folder.parent):  # a new home has no work folder either
+        gone.rmdir()
+        before = tree(top)
+        res = cli(top, "status")
+        assert res.returncode == 0 and "workers: none" in res.stdout, res.stdout + res.stderr
+        assert tree(top) == before, "status wrote to an empty home"
+    folder.mkdir(parents=True)
     put(folder, "workers.json", {OWNER: WORKER})
     put(folder, "pauses.json", {"all": {"why": "isolation\x1b[2J failed", "until": None, "kind": "isolation"},
                                 "demo": {**PAUSE, "until": 31_000_000_000}, "other": PAUSE})  # other's is over
