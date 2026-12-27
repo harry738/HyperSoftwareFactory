@@ -230,6 +230,9 @@ def test_the_time_runs_from_the_open_whatever_was_written_since():
         release.step(p, WATCH, Checks(None))  # writes the release again, with the pull request it had not found
         r, = release.releases(p)
         assert (r["pr"], r["state"]) == (7, "watching-ci") and r["updated"] > r["opened"], r
+        release.write(record(f, f.first), {**r, "opened": "9999-12-31T23:59:59Z"})  # a clock that was wrong, no crash
+        release.step(p, WATCH, Checks(PENDING))
+        release.write(record(f, f.first), r)
         release.step(p, WATCH, Checks(PENDING))
         assert states(p) == {f.first: "ci-red"}
 

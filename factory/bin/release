@@ -55,7 +55,7 @@ SHA = re.compile(r"[0-9a-f]{40}")
 ID = re.compile(r"[0-9]{14}-[0-9a-f]{12}")
 TIMEOUT = 60  # seconds for one git or gh call; no answer by then is a failed call, never a result
 MAX_COMMITS = 50  # a pull request with more is reverted by hand
-UNREAD = ("(checks not read)", "pending", "pending")  # what commit_checks adds for pages of checks it could not read
+UNREAD = ("(checks not read)", "pending", "pending")  # commit_checks adds it for pages of checks it could not read
 MARKER = "<!-- factory -->"  # on everything the factory posts, as in factory/bin/job
 TEMP = "factory-revert-"  # starts the name of the temporary folder a revert is made in
 
@@ -175,8 +175,8 @@ def pull_from(p, branch):
     """The number of the pull request from a branch of the project's own repository, or None. A fork's can come from a
     branch of the same name."""
     found = gh_json(p, "pr", "list", "--head", branch, "--state", "all", "--json", "number,isCrossRepository")
-    ours = [x["number"] for x in listed(found, branch, number=int, isCrossRepository=bool) if not x["isCrossRepository"]]
-    return ours[0] if ours else None
+    found = listed(found, branch, number=int, isCrossRepository=bool)
+    return next((x["number"] for x in found if not x["isCrossRepository"]), None)
 
 
 def pull_of(p, sha):
@@ -275,7 +275,7 @@ def new_id(p, sha):
             last = datetime.strptime(newest[:14], "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
             at = max(at, last + timedelta(seconds=1))
         except (ValueError, OverflowError):
-            raise Refused(f"{p.folder / newest} is not a release's folder: its name starts with no usable time") from None
+            raise Refused(f"{p.folder / newest} is not a release's: nothing can follow the time in its name") from None
     return f"{at:%Y%m%d%H%M%S}-{sha[:12]}"
 
 
@@ -305,9 +305,10 @@ def put(p, r, was, policy):
     The release goes first, as job.json does, so a process killed between the two loses the row."""
     path = p.folder / r["id"] / "release.json"
     r = save(p, r)
+    row = {k: r[k] for k in ("kind", "job", "pr", "env", "merge_sha", "artifact", "reason")}
     try:
-        log(p, {**{k: r[k] for k in ("kind", "job", "pr", "env", "merge_sha", "artifact", "reason")}, "release": r["id"],
-                "at": r["updated"], "from": was and was["state"], "to": r["state"], "policy_id": policy})
+        log(p, {**row, "at": r["updated"], "release": r["id"], "from": was and was["state"], "to": r["state"],
+                "policy_id": policy})
     except BaseException:
         write(path, was) if was else path.unlink()
         raise
@@ -447,7 +448,7 @@ def watch_ci(p, r, required, minutes, commit_checks, at):
         advance(p, r, "watched")
     elif verdict == "red":
         advance(p, r, "ci-red", reason=f"ci: {which}")
-    elif at >= moment(r["opened"]) + timedelta(minutes=minutes):
+    elif at - moment(r["opened"]) >= timedelta(minutes=minutes):
         advance(p, r, "ci-red", reason=f"ci-timeout: {which}")
 
 
@@ -488,7 +489,7 @@ class NoRevert(Refused):
 def revert_args(p, r, line):
     """(what `git revert` needs to undo a release's commit, how many commits that leaves, the pull request behind it or
     None), by the shape its merge left. `line` is the base's own line of commits that ends at it, newest first, each a
-    list of its sha and its parents'. Refused when the shape is not certain: half a revert would look like a whole one."""
+    list of its sha and its parents'. Refused when the shape isn't certain: half a revert would look like a whole one."""
     sha, parents = r["merge_sha"], line[0][1:]
     try:
         pull = pull_of(p, sha)
@@ -525,9 +526,9 @@ def revert_args(p, r, line):
 def drop_reverts(p):
     """Remove each temporary worktree of a revert that the clone lists, with its folder: this call's, or one left by a
     call that was killed. The caller holds release.lock, so nobody is using one."""
-    trees = [x.removeprefix("worktree ") for x in call(["git", "worktree", "list", "--porcelain"], p.repo).stdout.splitlines()
-             if x.startswith("worktree ")]
-    for tree in map(Path, trees[1:]):  # the first is the clone itself
+    found = call(["git", "worktree", "list", "--porcelain"], p.repo).stdout.splitlines()
+    trees = [Path(x.removeprefix("worktree ")) for x in found if x.startswith("worktree ")]
+    for tree in trees[1:]:  # the first is the clone itself
         if tree.name == "repo" and tree.parent.name.startswith(TEMP):
             # git locks a worktree until it is whole, and `worktree remove` takes neither a locked nor a half-made one
             call(["git", "worktree", "unlock", str(tree)], p.repo)
@@ -545,7 +546,6 @@ def push_revert(p, branch, args, count, pushed):
         onto = git(p, "rev-list", "--first-parent", "-n", str(count + 1), pushed).split()[-1]
         if not on_base(p, onto):
             raise foreign
-    drop_reverts(p)
     folder = tempfile.mkdtemp(prefix=TEMP)
     tree = os.path.join(folder, "repo")
     try:

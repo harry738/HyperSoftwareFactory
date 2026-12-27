@@ -463,6 +463,7 @@ def test_status_shows_the_open_releases_and_an_unreadable_record_is_an_error():
                     json.dumps({**good, "schema_version": True}), json.dumps({**good, "schema_version": 1.0}),
                     json.dumps({**good, "job": 7}), json.dumps({**good, "pr": "7"}), json.dumps({**good, "pr": True}),
                     json.dumps({**good, "opened": "yesterday"}), json.dumps({**good, "opened": "2026-12-06T02:00:00"}),
+                    json.dumps({**good, "opened": "2026-13-06T02:00:00Z"}),
                     *(json.dumps({k: v for k, v in good.items() if k != gone}) for gone in good), "[" * 200_000):
             path.write_text(bad)
             res = cli("status")
