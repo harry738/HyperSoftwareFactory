@@ -290,7 +290,6 @@ def test_a_commit_that_goes_green_during_a_rehearsal_waits_for_it():
                 if rehearsals(f):
                     break
                 assert states(s.p)[sha] == "watching-ci"
-            s.step(minute + 1)
             assert states(s.p)[sha] == ("deploying-staging" if enabled else "watched") and rehearsals(f)[-1]["ok"] is True
 
 
@@ -445,6 +444,20 @@ def test_a_person_can_take_another_environment_back_during_a_rehearsal():
         row, = rehearsals(f)
         assert (row["env"], row["ok"], row["from_sha"]) == ("staging", False, f.first) and "a person" in row["reason"], row
         assert [x[1] for x in s.platform.sent] == ["staging", "canary", "staging"], s.platform.sent
+    with stage("staging", "canary") as (f, s):
+        release.rehearse(s.p, "staging", s.tools, s.at(0))
+        for minute in range(1, 9):
+            s.step(minute)
+            if s.state == "rolling-back":
+                break
+        good = json.loads((f.folder / "known-good.json").read_text())
+        good["canary"].update(sha="c" * 40, digest=D2)
+        (f.folder / "known-good.json").write_text(json.dumps(good))
+        release.roll_back(s.p, "canary", s.tools, s.at(minute))
+        run(s, minute + 1)
+        row, = rehearsals(f)
+        assert s.platform.live == {"staging": (f.first, D1), "canary": ("c" * 40, D2)}, s.platform.live
+        assert (row["env"], row["ok"], row["rolled_back_to"]) == ("staging", False, f.first), row
 
 
 def test_a_rehearsal_nobody_can_follow_or_that_a_person_ends_is_taken_back():

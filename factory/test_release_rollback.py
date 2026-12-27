@@ -280,7 +280,9 @@ def test_a_person_takes_an_environment_back_at_any_time():
         s.platform.says["rollback"] = "failure"
         release.roll_back(s.p, "staging", s.tools, s.at(10))
         assert "failed" in refused(s.step, 11) and held(f)["operator_only"] is True
-        assert cli("clear-hold", stdin="done by hand").returncode == 0 and held(f) is None
+        assert cli("clear-hold", stdin="done by hand").returncode == 0
+        assert (held(f)["why"], held(f)["reason"]) == ("operator", "staging looks wrong"), "that is still so"
+        assert cli("clear-hold", stdin="it is right again").returncode == 0 and held(f) is None
         release.halt(s.p, "infra", "a test")
         f.github(down=["user"])
         s.platform.says["rollback"] = "success"

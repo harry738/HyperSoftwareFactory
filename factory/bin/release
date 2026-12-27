@@ -25,7 +25,8 @@ Files in releases/ (each JSON file is replaced whole, so a crash leaves the last
   releases.jsonl       one row per state change, and one for each start, hold, clear-hold and baseline; never rewritten
   cursor.json          the newest commit on the base that has a release
   hold.json            while it is there the factory merges nothing. One that names a release goes when its revert is
-                       merged; with operator_only, step() refuses until a person clears it
+                       merged; with operator_only, step() refuses until a person clears it; with freeze, a person asked
+                       for a hold too, and that one stays when the other goes
   known-good.json      per environment, the commit that was last found healthy there: what a rollback goes back to
   rehearsals.jsonl     one row per rehearsed rollback. Without a fresh one that passed with the config of now, nothing
                        is deployed
@@ -334,7 +335,7 @@ def whole(r):
     return (all(r[k] is None or when(r[k]) for k in ("dispatched_at", "deadline", "infra_since"))
             and all(map(when, r.get("dispatches", []))) and all(map(check, r["health"].values()))
             and all(type(x) in (TEXT, NULL) for x in r["previous"].values())
-            and all(isinstance(x, str) for x in r.get("undo", []))
+            and all(isinstance(x, str) for x in r.get("undo", [])) and SHA.fullmatch(r.get("undone_by", "0" * 40))
             and (art is None or good_entry({**art, "release": None}) and type(art.get("run_id")) is int))
 
 
@@ -720,8 +721,12 @@ def move(p, watch, commit_checks, at, tools):
             found[n] = fly(p, r, block, at, tools)
         elif r["state"] == "watching-ci" and required:
             found[n], passed = watch_ci(p, r, required, minutes, commit_checks, at)
-            if passed:
+            # A rehearsal may be what makes the project ready, so then a commit waits for its end
+            if passed and (block and block.get("enabled") or any(
+                    x["kind"] == "rehearsal" and x["state"] in FLIGHT for x in found)):
                 green.append(n)
+            elif passed:
+                found[n] = advance(p, found[n], "watched")
         elif r["state"] == "watching-ci":
             print(f"{r['id']}: watching-ci, and the project has no watch block to judge it by")
     rehold(p, found)  # before GitHub is asked for anything: the merges are held whatever it answers
@@ -736,8 +741,10 @@ def move(p, watch, commit_checks, at, tools):
 def central():
     try:
         return proc.central_config()
-    except (ValueError, RecursionError) as e:  # RecursionError: nested too deep to read
-        raise Refused(f"cannot read the central config.json: {e}") from None
+    except ValueError as e:
+        raise Refused(str(e)) from None
+    except RecursionError:
+        raise Refused("cannot read the central config.json: it is nested too deep") from None
 
 
 def deploy_rule(p):
@@ -861,6 +868,7 @@ def unready(p, block, sha, at, tools):
 
 def line(p):
     """The place of each commit on the base's own line, by its sha: the later one landed later."""
+    # ponytail: the whole line at each step; start it at the oldest open release if a base ever has too many commits
     return {sha: n for n, sha in enumerate(git(p, "rev-list", "--first-parent", "--reverse", tip(p)).split())}
 
 
@@ -880,35 +888,34 @@ def still_in(found, place, sha):
 def deploy_newest(p, found, green, place, block, at, tools):
     """Deploy the newest of the green commits, whose places in `found` are `green`, when nothing else is on its way and
     nothing is held; until then it waits in watching-ci. The commits before it are in it, so they end superseded, and so
-    does one that still has in it what was reverted after it. When the project may not deploy they are all just watched,
-    though not during a rehearsal: that may be what makes the project ready. Changes `found`."""
-    enabled = bool(block and block.get("enabled"))
-    if flying := next((r["id"] for r in found if r["state"] in FLIGHT and (enabled or r["kind"] == "rehearsal")), None):
+    does one that still has in it what was reverted after it. When the project may not deploy they are all just watched.
+    Changes `found`."""
+    if flying := next((r["id"] for r in found if r["state"] in FLIGHT), None):
         print(f"{found[green[-1]]['id']}: green, and waits for {flying}")
         return
-    if enabled:
-        for n in list(green):
-            if bad := still_in(found, place, found[n]["merge_sha"]):
-                found[n] = advance(p, found[n], "superseded", reason=f"{bad} failed and is in it, and its revert is newer")
-                green.remove(n)
-        if not green:
-            return
+    for n in list(green):
+        if bad := still_in(found, place, found[n]["merge_sha"]):
+            found[n] = advance(p, found[n], "superseded", reason=f"{bad} failed and is in it, and its revert is newer")
+            green.remove(n)
+    if not green:
+        return
     newest = found[green[-1]]
-    if not enabled or (why := unready(p, block, newest["merge_sha"], at, tools)):
-        if enabled:
-            print(f"deploy: {why}")
+    if why := unready(p, block, newest["merge_sha"], at, tools):
+        print(f"deploy: {why}")
         for n in green:
             found[n] = advance(p, found[n], "watched")
         return
     after = next((r["id"] for r in found[green[-1] + 1:] if r["kind"] == "release" and (
-        r["dispatched_at"] or r["state"] in ("watched", "superseded"))), None)
+        r["dispatched_at"] or r["state"] in ("watched", "superseded"))), None) or next((
+            f"what is known-good on {name}" for name, x in known_good(p).items()
+            if place.get(x["sha"], -1) > place.get(newest["merge_sha"], -1)), None)
     busy = next((r["id"] for r in found if r["state"] not in {"watching-ci", *TERMINAL}), None)
     if not after and (busy or (p.folder / "hold.json").exists()):
         print(f"{newest['id']}: green, and is deployed once {busy or 'the hold'} is out of the way")
         return
     for n in range(green[-1] + bool(after)):
         if found[n]["state"] == "watching-ci":
-            found[n] = advance(p, found[n], "superseded", reason=f"{after or newest['id']} went green first")
+            found[n] = advance(p, found[n], "superseded", reason=f"{after or newest['id']} is newer")
     if not after:
         good = known_good(p)
         before = {e["name"]: good[e["name"]]["release"] for e in block["environments"]}
@@ -1197,7 +1204,7 @@ def rolling_back(p, r, env, block, at, tools):
     if r.get("lost"):
         return ended(p, r)
     if r["kind"] == "rehearsal":
-        return conclude(p, r, r["reason"] or changed(p, r, block, tools), good["sha"])
+        return conclude(p, r, r["reason"] or changed(p, r, block, tools), back=True)
     return advance(p, r, "rolled-back")
 
 
@@ -1302,6 +1309,7 @@ def rehearse(p, name, tools, at=None):
             raise Refused("the central runner is not docker, so an agent could write what a rehearsal finds")
         if (hold := standing(p)) is not None:
             raise Refused(f"held {says(hold)}")
+        relog(p)
         found = releases(p)
         if busy := next((r for r in found if r["state"] not in TERMINAL), None):
             raise Refused(f"{busy['id']} is {busy['state']}: a rehearsal has to be alone")
@@ -1328,15 +1336,15 @@ def changed(p, r, block, tools):
     return None if same else "the config was changed while it was rehearsed"
 
 
-def conclude(p, r, why, back=None):
-    """End a rehearsal, with its row: `why` it failed or None, and the commit it was taken back to. The row that says it
+def conclude(p, r, why, back=False):
+    """End a rehearsal, with its row: `why` it failed or None, and whether it was taken back. The row that says it
     failed is there before anything else can go wrong, the one that says it passed only when nothing can. It is about
     the environment that was rehearsed, also when a person had another one taken back after it."""
     name = next(iter(r["previous"]))
     to, (good, _) = "rehearsal-failed" if why else "rehearsed", target(p, name)
     steps = {x["to"]: x["at"] for x in rows_in(p.folder / "releases.jsonl") if x and x.get("release") == r["id"]}
     row = {"at": now(), "env": name, "ok": not why, "config_digest": r["config_digest"], "release": r["id"],
-           "from_sha": good and good["sha"], "to_sha": r["merge_sha"], "rolled_back_to": back,
+           "from_sha": good and good["sha"], "to_sha": r["merge_sha"], "rolled_back_to": good["sha"] if back and good else None,
            "checks": r["health"] if r["env"] == name else {}, "steps": {**steps, to: now()}, "reason": why,
            "hsf": proc.hsf()}
     path = p.folder / "rehearsals.jsonl"

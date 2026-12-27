@@ -502,6 +502,14 @@ def test_the_newest_commit_is_the_last_one_on_the_base_not_the_last_one_opened()
         for minute in range(5, 9):
             s.step(minute)
         assert states(s.p) == {f.first: "superseded", sha: "healthy"} and s.platform.sent == [("deploy", "staging", sha)]
+    with site("staging") as (f, s):  # nor over a baseline, which no release says is newer
+        sha, = push(f, "b.txt")
+        s.platform.live["staging"] = (sha, D2)
+        release.baseline(s.p, "staging", s.tools)
+        (f.folder / "cursor.json").write_text(json.dumps({"sha": sha, "at": release.now()}))
+        assert cli("open", f.first).returncode == 0
+        s.step(0)
+        assert states(s.p) == {f.first: "superseded"} and not s.platform.sent, s.platform.sent
 
 
 def test_a_release_whose_parts_have_another_shape_is_refused_not_a_crash():
