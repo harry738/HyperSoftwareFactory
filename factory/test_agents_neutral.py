@@ -1,7 +1,7 @@
 """Tests that the stage agents stay project-neutral (RM-081). Run: python factory/test_agents_neutral.py
 
-A database product or row-level-security term in .claude/agents/ belongs in the project's own AGENTS.md,
-from reference/sql-rls-checklist.md. The generic word SQL stays allowed."""
+A database product or row-level-security term in .claude/agents/, or in the drafts of factory/drafts/agents/, belongs in
+the project's own AGENTS.md, from reference/sql-rls-checklist.md. The generic word SQL stays allowed."""
 
 import re
 import tempfile
@@ -9,6 +9,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 AGENTS = REPO / ".claude" / "agents"
+DRAFTS = REPO / "factory" / "drafts" / "agents"
 FORBIDDEN = re.compile(
     r"supabase|postgres|mysql|sqlite|mongodb|firestore|firebase|service[_ ]role|create\s+policy"
     r"|row[- ]level security|\bRLS\b|auth\.uid", re.IGNORECASE)
@@ -26,6 +27,8 @@ def project_terms(folder):
 def test_agents_name_no_database_product_or_rls_term():
     assert list(AGENTS.glob("*.md")), AGENTS
     assert project_terms(AGENTS) == [], project_terms(AGENTS)
+    assert list(DRAFTS.glob("*.md")), DRAFTS
+    assert project_terms(DRAFTS) == [], project_terms(DRAFTS)
 
 
 def test_scan_catches_a_planted_term_and_allows_sql():

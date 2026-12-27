@@ -28,9 +28,10 @@ Where the design leaves room, this module takes the stricter side:
   - Only what an entry writes is held below the operator's items; items of earlier revisions are not touched.
   - While the clock is behind the autopilot's own records, nothing is proposed or applied.
 
-`stage(agent, inputs, output)` runs one model stage and is the caller's: `inputs` maps the files of the stage's
-read-only input folder to their text, and it returns the text of the one file named `output`, or None when the stage
-wrote none. It raises NotLaunched when it refused before the model started, and anything else when the stage failed.
+`stage(agent, inputs, output)` runs one model stage and is the caller's: `agent` names a definition in DRAFTS, `inputs`
+maps the files of the stage's read-only input folder to their text, and it returns the text of the one file named
+`output`, or None when the stage wrote none. It raises NotLaunched when it refused before the model started, and
+anything else when the stage failed.
 """
 
 import contextlib
@@ -54,6 +55,9 @@ import acceptance  # norm, for titles that say the same, factory/bin/acceptance.
 import proc  # helpers shared by the factory scripts, factory/bin/proc.py
 
 BIN = Path(__file__).resolve().parent
+# roadmap-intake.md and roadmap-reviewer.md. Not in .claude/agents/ while nothing runs them: a file there is a role that
+# the launcher, a lab's `roles` and an MCP server's `stages` accept.
+DRAFTS = BIN.parent / "drafts" / "agents"
 LIMIT = 1000  # ponytail: one list call, so a project with this many open issues cannot be collected
 # Every signal kind, first match first: a ref that fits two kinds is one signal of the earlier one. The value is the
 # roadmap item `source` it maps to; the script picks it, never the model.
@@ -741,6 +745,7 @@ def propose(settings, found, stage, now=None):
             "signals": {s["id"]: s["kind"] for s in given}, "entries": []}
     write_json(where.proposal(day), book)  # before the launch: a run killed in the stage has used the day too
     try:
+        # its definition: DRAFTS
         entries, why = launch(stage, "roadmap-intake", inputs, "proposal.json", parse_proposal)
     except Refused:
         with contextlib.suppress(OSError):  # one that stays uses the day
@@ -878,6 +883,7 @@ def review(settings, found, stage, export, now=None):
               "entries.json": json.dumps([{k: e[k] for k in ("n", "op", "entry")} for e in entries], indent=2) + "\n"}
     write_json(path, {**book, "reviews": book["reviews"] + 1})  # before the launch: a run killed in the stage counts
     try:
+        # its definition: DRAFTS
         lines, why = launch(stage, "roadmap-reviewer", inputs, "review.md", lambda text: verdicts(text, "E"))
     except Refused:
         with contextlib.suppress(Refused):  # else this counts as one of its reviews

@@ -615,11 +615,23 @@ def test_reviewing_changes_no_roadmap():
     assert {p.name: p.read_bytes() for p in CONF.glob("roadmap*")} == before
 
 
-# The agent definitions, as factory/bin/run reads them.
+# The agent definitions, drafts in the form factory/bin/run reads.
+
+def test_the_drafts_are_no_roles_of_the_engine():
+    """A file in .claude/agents/ widens an allow-list: the launcher, a lab and an MCP server's stages accept its name."""
+    assert ap.DRAFTS == ROOT / "factory" / "drafts" / "agents"
+    for name in ("roadmap-intake", "roadmap-reviewer"):
+        assert (ap.DRAFTS / f"{name}.md").is_file(), name
+        assert not (ROOT / ".claude" / "agents" / f"{name}.md").exists(), name
+        assert name not in ap.script("launcher").ROLES
+        assert "unknown agent" in (ap.proc._roles_problem("labs.x", [name], False) or ""), name
+        entry = {"why": "Docs.", "stages": [name], "server": {}}
+        assert "unknown stage" in (ap.proc.mcp_problem("docs", entry) or ""), name
+
 
 def test_the_agents_can_only_read_and_write_one_file():
     for name, output in (("roadmap-intake", "proposal.json"), ("roadmap-reviewer", "review.md")):
-        text = (ROOT / ".claude" / "agents" / f"{name}.md").read_text(encoding="utf-8")
+        text = (ap.DRAFTS / f"{name}.md").read_text(encoding="utf-8")
         _, front, body = text.split("---\n", 2)
         meta = dict(re.findall(r"^(name|tools|model): *(.+)$", front, re.M))
         assert meta["name"] == name and meta["tools"] == "Read, Grep, Glob, Write" and meta["model"], meta
