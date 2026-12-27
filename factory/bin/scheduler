@@ -20,7 +20,9 @@ Its state is in $FACTORY_HOME/work/.scheduler/, a name no project can have:
   results/        <owner>.json: how a worker ended, {"owner", "job", "code", "kind", "until", "why", "at"}, which it
                   writes just before it exits
   logs/           <owner>.log: what a worker printed
-  stop            made and deleted by the operator only: no scheduler starts while it is there
+  drain/          <owner>, empty: that worker is to stop at its next step (exit 6), which leaves its job where it is
+  stop            made and deleted by the operator only: no scheduler starts while it is there, and one that runs drains
+                  every worker and ends. work/<project>/stop does that to one project, whose jobs wait for its removal
 
 Times in the first three are epoch seconds. They change only under workers.lock, which comes just before events.lock in
 the lock order, each written in one replace. One that cannot be read, or holds anything but valid entries, each once,
@@ -38,6 +40,8 @@ stage it was in, only once nothing that worker started is left: the launcher cou
 docker, no process carries the worker's owner name. No answer is not a yes. A job that fails or crashes too often goes
 to the operator (`job stop`), and `job retry` brings it back.
 
+A project's schedule.windows are UTC here. Outside them it gets no new job and its worker is drained.
+
 On Linux workers outlive a scheduler that is killed, and the next one adopts them. A worker it cannot be sure of takes
 up its room until its claim expires. On Windows they die with it, and their jobs are recovered as crashed.
 """
@@ -53,6 +57,7 @@ import tempfile
 import time
 import uuid
 from contextlib import contextmanager, suppress
+from datetime import datetime, timezone
 from pathlib import Path
 
 import claim
@@ -504,6 +509,7 @@ TIMEOUTS = {"run --preamble": 300, "run --room": 30, "job queue": 30, "job creat
             "job stop": 30, "pr.max_open": 60, "launch count": 30}
 KINDS = {0: "done", 1: "failed", 3: "daily", 4: "quota", 5: "lost", 6: "drained", 7: "crash", 8: "ci",
          9: "daily-held", 10: "wait", 11: "isolation"}  # a worker's exit codes
+STOP = "stop"  # the operator's file, in work/.scheduler for everything and in work/<project> for one project
 CRASH, KEEPS_CLAIM = 7, (5, 7)  # lost: the claim is another's; crash: it holds the job until it expires
 ACTIONS = ("new", "resume", "hold", "wait", "skip")  # the first column of `job queue`
 NEEDS = {"run": ("--worker", "--preamble", "--room"), "job": ("queue --read", "FACTORY_WORKER_OWNER"),
@@ -573,9 +579,12 @@ class Loop:
                 log(self.folder, "adopt", project=w["project"], job=w["job"], owner=owner, pid=w["pid"])
 
     def tick(self):
-        """One round: reap what has ended, then start what may start. Raises when a state file cannot be read or
-        written, and then starts nothing more."""
+        """One round: reap what has ended, tell what must stop, then start what may start. Raises when a state file
+        cannot be read or written, and then starts nothing more."""
         self.reap()
+        for owner, w in self.workers().items():
+            if why := self.shut(w["project"]):
+                self.drain(owner, w, why)
         drop_expired(self.folder)
         self.said, self.refused = self.refused, {}
         try:
@@ -605,6 +614,27 @@ class Loop:
 
     def jobs(self, project):
         return self.home / "work" / project / "jobs"
+
+    def shut(self, project):
+        """Why a project may not work now, so that it takes no job and its worker stops at its next step, or None."""
+        for stop in (f"work/.scheduler/{STOP}", f"work/{project}/{STOP}"):
+            if os.path.lexists(self.home / stop):  # a link to nothing is there too
+                return f"{stop} exists"
+        try:
+            config = project_config(self.home, project)
+        except TROUBLE as e:  # then whether a window is open cannot be told
+            return str(e)
+        if "schedule" in config and not in_window(config["schedule"].get("windows"),
+                                                  datetime.fromtimestamp(now(), timezone.utc)):
+            return "it is outside its schedule.windows (UTC)"
+        return None
+
+    def drain(self, owner, w, why):
+        """Tell a worker to stop at its next step. A stage that runs is not cut short."""
+        path = self.folder / "drain" / owner
+        if not path.exists():
+            log(self.folder, "drain", project=w["project"], job=w["job"], owner=owner, why=why)
+            path.touch()
 
     def refuse(self, project, job, why):
         """Say why a job, or a whole project, does not start: one row for as long as the reason stays the same. A
@@ -711,6 +741,8 @@ class Loop:
 
     def visit(self, project):
         """Start at most one job of a project."""
+        if why := self.shut(project):
+            return self.refuse(project, None, why)
         config = project_config(self.home, project)
         if sum(w["project"] == project for w in self.workers().values()) >= self.settings["max_jobs_per_project"]:
             return
@@ -757,6 +789,7 @@ class Loop:
             job, why = self.create(project, config, issue)
             if why:
                 self.held[project, issue] = now() + HOLD
+        why = why or self.shut(project)  # what ran since the last look may have taken minutes
         owner = None if why else self.take(project, job, config, name)
         if why:
             self.refuse(project, name, why)
@@ -965,6 +998,8 @@ def serve(home):
         while True:
             try:
                 loop.tick()
+                if os.path.lexists(folder / STOP) and not loop.workers():
+                    return print(f"scheduler: work/.scheduler/{STOP} exists and no worker is left; it ends", flush=True)
             except TROUBLE as e:
                 print(f"scheduler: {utc(now())}: {e}; nothing more was started", flush=True)
             time.sleep(TICK)

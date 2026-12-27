@@ -10,6 +10,7 @@ import os
 import shlex
 import subprocess
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -83,6 +84,8 @@ if command == "queue":
 name = f"{int(args[0]):03d}-page" if command == "create" else args[0]
 path = jobs / name / "job.json"
 if command == "create":
+    if "creating" in plan:
+        (home / plan["creating"]).touch()
     path.parent.mkdir(parents=True)
     job = {"id": name, "issue": int(args[0]), "stage": "build"}
 else:
@@ -906,6 +909,109 @@ def test_a_start_removes_what_no_worker_needs():
                 for p in (loop.folder / d).iterdir()}
         assert left == {f"results/{owner}.json", f"drain/{owner}", f"logs/{owner}.log",
                         "logs/sched-1-bbbbbbbb-1.log"}, left
+
+
+# ---- Slice 8b: windows and stops ----
+
+
+def drained(loop):
+    """The owners with a drain file."""
+    return sorted(p.name for p in (loop.folder / "drain").iterdir())
+
+
+# T is a Tuesday, 22:13:20 UTC.
+UNTIL_23 = {"schedule": {"windows": [{"start_day": "tue", "start": "22:00", "end_day": "tue", "end": "23:00"}]}}
+
+
+def test_a_worker_drains_when_its_window_ends():
+    end = T + 2800  # 23:00:00
+    with factory(demo={"issues": [1], "config": UNTIL_23}, other={"issues": [2]}) as loop:
+        with at(end):
+            loop.tick()
+            assert running(loop) == [("other", "002-page")] and calls(loop, "demo") == []
+            assert "schedule.windows" in rows(loop, "refuse")[0]["why"]
+        with at(end - 1):
+            loop.tick()
+            assert running(loop) == [("demo", "001-page"), ("other", "002-page")] and drained(loop) == []
+        owner, = [o for o, w in loop.workers().items() if w["project"] == "demo"]
+        with at(end):
+            loop.tick()
+            assert drained(loop) == [owner], "the other project has no window"
+            loop.children[owner].wait(90)
+            loop.tick()
+            loop.tick()
+        assert running(loop) == [("other", "002-page")] and drained(loop) == [] and claims(loop, "demo") == {}
+        row, = rows(loop, "drain")
+        assert (row["project"], row["job"], row["owner"]) == ("demo", "001-page", owner), row
+        done, = rows(loop, "exit")
+        assert (done["code"], done["kind"], done["stage"]) == (6, "drained", "build"), done
+        assert job_json(loop, "demo")["stage"] == "build" and scheduler.read(loop.folder, "backoff.json") == {}
+        with at(end + 7 * 86400 - 1):  # the next window
+            loop.tick()
+            assert ("demo", "001-page") in running(loop)
+
+
+def test_a_project_stop_file_drains_its_worker_alone():
+    with factory(demo={"issues": [1]}, other={"issues": [2]}) as loop:
+        loop.tick()
+        stop = loop.home / "work" / "demo" / "stop"
+        stop.touch()
+        for _ in range(2):
+            loop.tick()
+        assert [(r["project"], r["why"]) for r in rows(loop, "drain")] == [("demo", "work/demo/stop exists")]
+        workers = [loop.children[o] for o, w in loop.workers().items() if w["project"] == "demo"]
+        for child in workers:
+            child.wait(90)
+        loop.tick()
+        loop.tick()
+        assert running(loop) == [("other", "002-page")] and stop.exists()
+        stop.unlink()
+        loop.tick()
+        assert ("demo", "001-page") in running(loop)
+
+
+def test_a_project_config_that_cannot_be_read_drains_its_worker():
+    with factory(demo={"issues": [1]}, other={"issues": [2]}) as loop:
+        loop.tick()
+        for text in ("{", {"schedule": {"windows": [{}]}}, {"scheduler": {"max_jobs": 9}}):
+            put(loop.home / "projects" / "demo", "config.json", text)
+            loop.tick()
+        assert [r["project"] for r in rows(loop, "drain")] == ["demo"], "whether it may run now cannot be told"
+
+
+def test_nothing_starts_once_a_stop_is_asked_for():
+    for stop in ("work/.scheduler/stop", "work/demo/stop"):
+        with factory(demo={"issues": [1], "creating": stop}) as loop:  # it comes while `job create` runs
+            loop.tick()
+            assert "job create 1" in calls(loop, "demo") and running(loop) == [] and claims(loop, "demo") == {}, stop
+            assert rows(loop, "refuse")[-1]["why"] == f"{stop} exists"
+    with factory(demo={"issues": [1]}, other={"issues": [2]}) as loop:
+        (loop.folder / "stop").touch()
+        loop.tick()
+        assert running(loop) == [] and calls(loop, "demo") == calls(loop, "other") == []
+
+
+def test_the_stop_file_drains_every_worker_and_the_scheduler_ends():
+    real = scheduler.TICK, dict(scheduler.NEEDS)
+    with factory(demo={"issues": [1]}, other={"issues": [2]}) as loop:
+        def stop():
+            wait_for(lambda: len(loop.workers()) == 2 and all(w["pid"] for w in loop.workers().values()))
+            put(loop.home, "config.json", "{")  # not even bad settings are in its way
+            (loop.folder / "stop").touch()
+        scheduler.TICK, scheduler.NEEDS["launcher"] = 0.2, ()
+        put(scheduler.BIN, "launcher", '""""""')
+        asked = threading.Thread(target=stop)
+        asked.start()
+        try:
+            scheduler.serve(loop.home)
+        finally:
+            asked.join()
+            scheduler.TICK = real[0]
+            scheduler.NEEDS.update(real[1])
+        assert running(loop) == [] and drained(loop) == [] and (loop.folder / "stop").exists()
+        assert sorted((r["project"], r["code"]) for r in rows(loop, "exit")) == [("demo", 6), ("other", 6)]
+        assert {r["why"] for r in rows(loop, "drain")} == {"work/.scheduler/stop exists"}
+        assert "stop exists" in refused(scheduler.serve, loop.home)
 
 
 if __name__ == "__main__":
