@@ -7,6 +7,9 @@ autopilot.lock, and FACTORY_HOME and FACTORY_PROJECT name the project, as for ev
   collect(settings)               reads the trusted signals: GitHub issues, job records, CI records, grades. No model.
   propose(settings, found, stage) at most once a UTC day, one model stage turns the signals into proposals/<date>.json,
                                   and this script drops every entry that breaks a rule.
+  review(settings, found, stage, export)
+                                  a second model stage judges each entry left, and this script drops every one without
+                                  one PASS that cites a signal or a file of `export`, the repo as the stage read it.
 
 `settings` is the project's effective `autopilot` block. A step runs only when its `mode` is `dry-run` or `on`.
 Each step returns the fields of its runs.jsonl row. Refused means the step stopped with nothing changed; its text is
@@ -25,7 +28,7 @@ import os
 import re
 import shlex
 import subprocess
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -48,6 +51,8 @@ MAX_CONFIDENCE = 0.7  # the most the autopilot may write
 FIELDS = {"add": ({"title", "value", "confidence", "effort", "depends_on", "signals", "why"}, {"stage"}),
           "rewrite": ({"id", "fields", "signals", "why"}, set()),
           "supersede": ({"id", "reason", "signals"}, set())}
+REVIEWS = 3  # launches of the review stage one proposal gets
+VERDICT = re.compile(r"(E|AC)-([1-9]\d*) (PASS|FAIL):(?: (.*))?", re.A)  # a whole line of review.md
 REWRITES = ("title", "value", "confidence", "effort", "depends_on")  # never stage, a flag, closed or notes
 
 
@@ -366,7 +371,8 @@ def revisions(where):
     found = rows(where.ledger)
     if not all(type(r.get("rev")) is int and isinstance(r.get("time"), str) and isinstance(r.get("signals"), dict)
                and isinstance(r.get("before"), dict) and isinstance(r.get("after"), dict)
-               and set(r["before"]) == set(r["after"]) for r in found):
+               and set(r["before"]) == set(r["after"]) and all(isinstance(s, list) for s in r["signals"].values())
+               for r in found):
         raise Refused(f"{where.ledger.name} holds a row that is not a revision")
     return found
 
@@ -499,10 +505,6 @@ def judge(entries, doc, ledger, kinds, room):
 
 def parse_proposal(text):
     """The entries of a proposal.json, numbered E-1, E-2, ... in file order. Raises ValueError for any other file."""
-    if not isinstance(text, str):
-        raise ValueError("the stage wrote none")
-    if len(text) > proc.OUTPUT_LIMIT:
-        raise ValueError("too long")
     doc = strict(text)
     if not isinstance(doc, dict) or set(doc) != {"version", *FIELDS}:
         raise ValueError(f"must hold exactly version, {', '.join(FIELDS)}")
@@ -537,6 +539,36 @@ def model_inputs(where, signals):
         raise Refused(f"the roadmap's files cannot be read ({type(e).__name__})") from None
 
 
+def launch(stage, agent, inputs, output, parse):
+    """(what parse makes of the stage's one output file, None), or (None, why) when the stage or the file is no good.
+    Refused when no model started."""
+    try:
+        text = stage(agent, inputs, output)
+    except NotLaunched as e:
+        raise Refused(one_line(str(e))) from None
+    except (Exception, SystemExit) as e:  # run's Halt too: a stage that hits a limit ends this step, not the run
+        return None, one_line(f"{type(e).__name__}: {e}")
+    if not isinstance(text, str):
+        return None, f"the stage wrote no {output}"
+    if len(text) > proc.OUTPUT_LIMIT:
+        return None, f"{output} is too long"
+    try:
+        return parse(text), None
+    except ValueError as e:
+        return None, one_line(f"{output}: {e}")
+
+
+def standing(entries):
+    return [e for e in entries if not e["dropped"]]
+
+
+def counted(settings, entries):
+    """What a row says of the entries: how many are still standing, and in dry-run which."""
+    left = standing(entries)
+    would = [f"{e['n']} {e['op']}: {e['entry'].get('id') or e['entry']['title']}" for e in left]
+    return {"entries": len(entries), "kept": len(left), **({"would": would} if mode(settings) == "dry-run" else {})}
+
+
 def proposed_today(where, day):
     """Whether a propose stage was launched this UTC day: runs.jsonl says so, or the file the launch itself left does.
     A row that does not say when, or how many stages it launched, counts."""
@@ -565,15 +597,128 @@ def propose(settings, found, stage, now=None):
             "signals": {s["id"]: s["kind"] for s in given}, "entries": []}
     write_json(where.proposal(day), book)  # before the launch: a run killed in the stage has used the day too
     try:
-        book["entries"] = parse_proposal(stage("roadmap-intake", inputs, "proposal.json"))
-    except NotLaunched as e:
+        entries, why = launch(stage, "roadmap-intake", inputs, "proposal.json", parse_proposal)
+    except Refused:
         where.proposal(day).unlink()
-        raise Refused(one_line(str(e))) from None
-    except Exception as e:  # a bad proposal.json, or the stage: run's Halt too, which ends this step and not the run
-        book["reason"] = one_line(f"{'proposal.json' if isinstance(e, ValueError) else type(e).__name__}: {e}")
+        raise
+    book.update(entries=entries or [], reason=why, state="failed" if why else "proposed")
     judge(book["entries"], doc, ledger, book["signals"], room)
-    book["state"] = "failed" if book["reason"] else "proposed"
     write_json(where.proposal(day), book)
-    return step_row("propose", "failed" if book["reason"] else "ok", book["reason"], 1, signals=len(given),
-                    left_out=len(fresh) - len(given), entries=len(book["entries"]),
-                    kept=sum(not e["dropped"] for e in book["entries"]))
+    return step_row("propose", "failed" if why else "ok", why, 1, signals=len(given), left_out=len(fresh) - len(given),
+                    **counted(settings, book["entries"]))
+
+
+# ---- Review ----------------------------------------------------------------
+
+
+def latest(where, now, state):
+    """(its path, the proposal) of the newest one in `state`, from this UTC day or the one before, so a run that goes
+    past midnight is finished. (None, None) when there is none."""
+    for back in (0, 1):
+        path = where.proposal((now - timedelta(days=back)).strftime("%Y-%m-%d"))
+        if not path.exists():
+            continue
+        try:
+            book = proc.json_object(path)
+            if not (type(book["reviews"]) is int and isinstance(book["signals"], dict) and isinstance(book["date"], str)
+                    and all(e["dropped"] or FIELDS[e["op"]][0] <= set(e["entry"]) for e in book["entries"])):
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            raise Refused(f"{path.name} is not a proposal") from None
+        if book.get("state") == state:
+            return path, book
+    return None, None
+
+
+def verdicts(text, prefix):
+    """{number: [(PASS or FAIL, the evidence), ...]} from the lines of a review.md that have exactly the form
+    `<prefix>-<n> PASS: <evidence>` or `<prefix>-<n> FAIL: <evidence>`. Only a line feed ends a line, so nothing the
+    reviewer quotes can start one."""
+    found = {}
+    for line in text.split("\n"):
+        if (m := VERDICT.fullmatch(line.removesuffix("\r"))) and m[1] == prefix:
+            found.setdefault(int(m[2]), []).append((m[3], m[4] or ""))
+    return found
+
+
+def cites(evidence, export, signals=()):
+    """Whether evidence names one of the signals, or a file of the repo export."""
+    evidence = evidence[:2000]
+    if set(re.findall(rf"(?<![\w-]){SIGNAL_ID.pattern}(?![\w-])", evidence, re.A)).intersection(signals):
+        return True
+    # Brackets are part of some file names and wrap others, so both readings are tried.
+    for word in re.findall(r"[^\s`'\"<>,;]+", evidence) + re.findall(r"[^\s`'\"<>,;()\[\]]+", evidence):
+        name = re.sub(r"(:\d+(-\d+)?|#L\d+(-L?\d+)?)$", "", word.rstrip(".:"))
+        if re.search(r"[\\:]", name) or {"", ".", ".."}.intersection(name.split("/")):  # only paths inside the export
+            continue
+        try:
+            if (export / name).is_file():
+                return True
+        except (OSError, ValueError):
+            pass
+    return False
+
+
+def verdict_problem(lines, export, signals=()):
+    """Why what verdicts() found for one entry or criterion is no pass, or None."""
+    if len(lines) != 1:
+        return f"review: {len(lines)} verdicts" if lines else "review: no verdict"
+    (verdict, evidence), = lines
+    if verdict == "FAIL":
+        return f"review: failed: {evidence}"
+    return None if cites(evidence, export, signals) else "review: a pass that cites nothing it was given"
+
+
+def draft_problem(text, count, export):
+    """Why review.md does not pass a draft issue with `count` acceptance criteria, or None: each needs its own cited
+    PASS, and only a file of the repo export is evidence. For the slice step of RM-024."""
+    if count < 1:
+        return "the draft has no criteria"
+    if not isinstance(text, str):
+        return "the stage wrote no review.md"
+    found = verdicts(text, "AC")
+    for n in range(1, count + 1):
+        if why := verdict_problem(found.get(n, []), Path(export)):
+            return f"AC-{n}: {one_line(why)}"
+    return None
+
+
+def review(settings, found, stage, export, now=None):
+    """The row of one review step: an independent stage judges the newest proposal's entries. collect's found gives the
+    signals' text again."""
+    mode(settings)
+    where, now, export = places(), now or datetime.now(timezone.utc), Path(export)
+    if not export.is_dir():
+        raise Refused("the repo export is not there")
+    path, book = latest(where, now, "proposed")
+    if not book:
+        return step_row("review", "skipped", "no new proposal")
+    if book["reviews"] >= REVIEWS:
+        return step_row("review", "skipped", f"{REVIEWS} reviews of this proposal have failed")
+    cited = {s for e in standing(book["entries"]) for s in e["entry"]["signals"]}
+    text, given = signals_md([s for s in found if s["id"] in cited])
+    given = {s["id"] for s in given}
+    for e in standing(book["entries"]):
+        if not given.issuperset(e["entry"]["signals"]):
+            e["dropped"] = "signals: one it cites is no longer there to review"
+    if not (entries := standing(book["entries"])):
+        write_json(path, {**book, "state": "reviewed"})
+        return step_row("review", "skipped", "no entry left to review")
+    inputs = {**model_inputs(where, text),
+              "entries.json": json.dumps([{k: e[k] for k in ("n", "op", "entry")} for e in entries], indent=2) + "\n"}
+    write_json(path, {**book, "reviews": book["reviews"] + 1})  # before the launch: a run killed in the stage counts
+    try:
+        lines, why = launch(stage, "roadmap-reviewer", inputs, "review.md", lambda text: verdicts(text, "E"))
+    except Refused:
+        write_json(path, book)
+        raise
+    book["reviews"] += 1
+    if why is None:
+        book["state"] = "reviewed"
+        for e in entries:
+            mine = lines.get(int(e["n"][2:]), [])
+            e["review"] = [one_line(f"{verdict}: {evidence}") for verdict, evidence in mine]
+            bad = verdict_problem(mine, export, given)
+            e["dropped"] = bad and one_line(bad)
+    write_json(path, book)
+    return step_row("review", "failed" if why else "ok", why, 1, **({} if why else counted(settings, entries)))

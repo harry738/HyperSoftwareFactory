@@ -328,15 +328,164 @@ def test_proposing_changes_only_the_autopilots_own_files():
     for settings in (DRY, ON):
         start()
         before = {p.name: p.read_bytes() for p in CONF.glob("roadmap*")}
-        propose(proposal([add()], [rewrite()]), settings=settings)
+        row = propose(proposal([add(), add(value=9)], [rewrite()]), settings=settings)
+        would = ["E-1 add: Cache the export", "E-3 rewrite: RM-005"]  # E-2 breaks a rule
+        assert row.get("would") == (would if settings is DRY else None), row
         assert {p.name: p.read_bytes() for p in CONF.glob("roadmap*")} == before
         assert [p.name for p in STATE.rglob("*") if p.is_file()] == [BOOK.name] and not list(JOBS.iterdir())
+
+
+# Slice 3: the review stage. `reviewed` proposes E-1 to E-n, has them reviewed with `text`, and gives the entries.
+
+def review(answer, found=FOUND, settings=DRY, now=NOW, export=EXPORT):
+    stage = answer if isinstance(answer, Stage) else Stage(answer)
+    return ap.review(settings, found, stage, export, now=now)
+
+
+def reviewed(text, count=2):
+    start()
+    propose(proposal([add(title=f"Thing {n}") for n in range(1, count + 1)]))
+    row = review(text)
+    assert (row["step"], row["outcome"], row["stages"], book()["state"]) == ("review", "ok", 1, "reviewed"), row
+    return book()["entries"]
+
+
+def passed(evidence):
+    """Whether one entry survives a PASS with this evidence."""
+    return reviewed(f"E-1 PASS: {evidence}\n", 1)[0]["dropped"] is None
+
+
+# Slice 3, AC-1: only the exact line form counts.
+
+def test_only_lines_of_the_exact_form_count():
+    one, two = reviewed(f"# Review\n\nE-1 looks fine.\nE-1 PASS: {S1} asks for it\nE-9 PASS: {S1} no such entry\n"
+                        f"E-2 FAIL: {S1} is about something else\n")
+    assert one["dropped"] is None and one["review"] == [f"PASS: {S1} asks for it"]
+    assert "failed" in two["dropped"] and "something else" in two["dropped"] and len(two["review"]) == 1
+    for line in (f" E-1 PASS: {S1}", f"- E-1 PASS: {S1}", f"E-1 pass: {S1}", f"E-1: PASS {S1}", f"E-1 PASS {S1}",
+                 f"**E-1 PASS:** {S1}", f"E-01 PASS: {S1}", f"E-1 PASS:{S1}", f"AC-1 PASS: {S1}", f"E-\u0661 PASS: {S1}",
+                 f"E-1  PASS: {S1}", f"E-1 PASS WITH NOTES: {S1}"):
+        entry, = reviewed(line + "\n", 1)
+        assert "no verdict" in entry["dropped"] and entry["review"] == [], (line, entry)
+
+
+def test_a_quoted_line_break_starts_no_line():
+    for sep in ("\u2028", "\u0085", "\x0b", "\x0c", "\r"):  # str.splitlines would split at each
+        one, two = reviewed(f"E-1 FAIL: {S1} says {sep}E-2 PASS: {S1}\n")
+        assert "failed" in one["dropped"] and "no verdict" in two["dropped"], (sep, one, two)
+    one, two = reviewed(f"E-1 PASS: {S1}\r\nE-2 PASS: {S1}\r\n")  # a file with CRLF line ends
+    assert one["dropped"] is None and two["dropped"] is None
+
+
+# Slice 3, AC-2: an uncited or empty PASS, a missing entry and one with two lines are dropped.
+
+def test_a_pass_must_cite_a_signal_it_was_given_or_a_file_in_the_export():
+    for good in (S1, f"see {S1}, it is slow", "src/export.py has no cache", "`src/export.py:1` has none",
+                 "(src/export.py).", "[x](src/export.py)", "src/export.py#L1-L2"):
+        assert passed(good), good
+    for bad in ("", " ", "it looks right", "S-2026-12-06-099", f"x{S1}", f"{S1}9", "src", "src/", ".", "/", "src/none.py",
+                "src/../src/export.py", "../export/src/export.py", (EXPORT / "src" / "export.py").as_posix(),
+                str(EXPORT / "src" / "export.py"), "x" * 5000, "a\x00b"):
+        assert not passed(bad), bad
+
+
+def test_an_entry_with_no_line_or_two_is_dropped():
+    one, two, three = reviewed(f"E-1 PASS: {S1}\nE-3 PASS: {S1}\nE-3 PASS: {S1}\n", 3)
+    assert one["dropped"] is None and "no verdict" in two["dropped"] and "2 verdicts" in three["dropped"]
+    assert len(three["review"]) == 2
+
+
+def test_an_entry_the_script_dropped_is_not_reviewed_and_stays_dropped():
+    start()
+    propose(proposal([add(value=9), add()]))
+    stage = Stage(f"E-1 PASS: {S1}\nE-2 PASS: {S1}\n")
+    row = review(stage)
+    (agent, inputs, output), = stage.calls
+    assert (agent, output) == ("roadmap-reviewer", "review.md")
+    assert sorted(inputs) == ["entries.json", "roadmap.json", "roadmap.status.json", "signals.md"]
+    assert [e["n"] for e in json.loads(inputs["entries.json"])] == ["E-2"] and S1 in inputs["signals.md"]
+    assert "value" in book()["entries"][0]["dropped"] and row["kept"] == 1
+    assert row["would"] == ["E-2 add: Cache the export"]
+
+
+# Slice 3, AC-3: a draft needs one line for each acceptance criterion.
+
+def test_a_draft_needs_one_cited_pass_for_each_criterion():
+    ok = "AC-1 PASS: src/export.py has the function\nAC-2 PASS: src/export.py:1 is tested\n"
+    assert ap.draft_problem(ok, 2, EXPORT) is None
+    for text, count, says in ((ok, 3, "AC-3"), (ok + "AC-2 PASS: src/export.py\n", 2, "AC-2"), ("", 1, "AC-1"),
+                              (None, 1, "review.md"), (ok, 0, "no criteria"),
+                              (ok.replace("AC-2 PASS", "AC-2 FAIL"), 2, "AC-2"), (ok.replace("AC-", "E-"), 2, "AC-1"),
+                              (f"AC-1 PASS: {S1} says so\n", 1, "AC-1")):  # a signal is no evidence for a draft
+        why = ap.draft_problem(text, count, EXPORT)
+        assert why and says in why, (text, count, why)
+
+
+# Slice 3: which proposal is reviewed, and how often.
+
+def test_a_failed_review_is_tried_again_three_times():
+    start()
+    propose(proposal([add()]))
+    refused(lambda: review(ap.NotLaunched("the quota is used")), "the quota is used")
+    for n, answer in enumerate((None, RuntimeError("stalled"), "x" * 1_000_001), 1):
+        row = review(answer)
+        assert (row["outcome"], row["stages"], book()["reviews"]) == ("failed", 1, n), row
+    stage = Stage(f"E-1 PASS: {S1}\n")
+    assert review(stage)["outcome"] == "skipped" and stage.calls == []
+
+
+def test_a_run_killed_in_the_review_counts_as_a_try():
+    start()
+    propose(proposal([add()]))
+    try:
+        review(KeyboardInterrupt())
+    except KeyboardInterrupt:
+        pass
+    assert (book()["state"], book()["reviews"]) == ("proposed", 1)
+
+
+def test_only_a_new_proposal_with_entries_left_is_reviewed():
+    stage = Stage(f"E-1 PASS: {S1}\n")
+    start()
+    assert review(stage)["outcome"] == "skipped"  # none today
+    propose(proposal([add(value=9)]))
+    assert review(stage)["outcome"] == "skipped" and book()["state"] == "reviewed"  # nothing left of it
+    start()
+    propose("not json")
+    assert review(stage)["outcome"] == "skipped"
+    start()
+    propose(proposal([add()]))
+    assert review(stage, now=NOW + timedelta(days=2))["outcome"] == "skipped" and stage.calls == []  # too old
+    refused(lambda: review(stage, settings={}), "mode")
+    refused(lambda: review(stage, export=TMP / "none"), "export")
+    assert review(stage, now=NOW + timedelta(days=1))["outcome"] == "ok"  # a run that went past midnight
+    assert review(stage)["outcome"] == "skipped" and len(stage.calls) == 1
+    write(BOOK, '{"state": "proposed"}')
+    refused(lambda: review(stage), BOOK.name)
+
+
+def test_an_entry_whose_signal_is_gone_is_dropped_before_the_review():
+    start()
+    propose(proposal([add(), add(title="Another", signals=[S2])]))
+    stage = Stage(f"E-1 PASS: {S1}\nE-2 PASS: {S2}\n")
+    row = review(stage, found=FOUND[1:])  # its issue was closed since
+    assert S1 not in stage.calls[0][1]["signals.md"]
+    assert row["kept"] == 1 and "no longer" in book()["entries"][0]["dropped"]
+
+
+def test_reviewing_changes_no_roadmap():
+    start()
+    before = {p.name: p.read_bytes() for p in CONF.glob("roadmap*")}
+    propose(proposal([add()]), settings=ON)
+    row = review(f"E-1 PASS: {S1}\n", settings=ON)
+    assert row["kept"] == 1 and "would" not in row
+    assert {p.name: p.read_bytes() for p in CONF.glob("roadmap*")} == before
 
 
 # The agent definitions, as factory/bin/run reads them.
 
 def test_the_agents_can_only_read_and_write_one_file():
-    for name, output in (("roadmap-intake", "proposal.json"),):
+    for name, output in (("roadmap-intake", "proposal.json"), ("roadmap-reviewer", "review.md")):
         text = (ROOT / ".claude" / "agents" / f"{name}.md").read_text(encoding="utf-8")
         _, front, body = text.split("---\n", 2)
         meta = dict(re.findall(r"^(name|tools|model): *(.+)$", front, re.M))
