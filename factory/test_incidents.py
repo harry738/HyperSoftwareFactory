@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -23,8 +24,9 @@ import incidents  # noqa: E402
 import proc  # noqa: E402
 from testgit import run_git  # noqa: E402
 
-TRACKED = ["src/app.py", "tests/test_old.py"]
-tracked_files, incidents.tracked_files = incidents.tracked_files, lambda p: TRACKED  # one test uses the real one
+TRACKED = ["src/app.py", "src/caf\u00e9.py", "tests/test_old.py"]
+tracked_stub = lambda p: TRACKED  # noqa: E731
+tracked_files, incidents.tracked_files = incidents.tracked_files, tracked_stub  # one test uses the real one
 TMP = Path(tempfile.mkdtemp(prefix="factory-incidents-test-"))
 NOW = datetime(2026, 12, 6, 2, 10, tzinfo=timezone.utc)
 SOURCES = {"staging-monitor": {"environment": "staging"}, "prod-monitor": {"environment": "production"}}
@@ -154,6 +156,44 @@ def link(path, target):
         return False
 
 
+def folder_link(path, target):
+    """A link at path to a folder: on Windows a junction, which every user may make."""
+    if proc.WINDOWS:
+        import _winapi
+        _winapi.CreateJunction(str(target), str(path))
+    else:
+        path.symlink_to(target, target_is_directory=True)
+
+
+def waits_for(path, act):
+    """Whether act() waits while another holder has the lock file at path, and ends when it is free."""
+    with path.open("a") as held:
+        assert proc.try_lock(held)
+        thread = threading.Thread(target=act, daemon=True)
+        thread.start()
+        thread.join(1)
+        waited = thread.is_alive()
+    thread.join(60)
+    return waited and not thread.is_alive()
+
+
+def statuses(home):
+    return [row["status"] for row in rows(home).values()]
+
+
+@contextmanager
+def patched(where, **values):
+    """Give the names in a module these values inside the block."""
+    before = {name: getattr(where, name) for name in values}
+    for name, value in values.items():
+        setattr(where, name, value)
+    try:
+        yield
+    finally:
+        for name, value in before.items():
+            setattr(where, name, value)
+
+
 # ---- Config ----------------------------------------------------------------
 
 
@@ -205,6 +245,25 @@ def test_a_project_cannot_relabel_a_source_the_centre_names():
     assert settings(central, {"sources": SOURCES})["sources"] == {**SOURCES, **central["sources"]}
     why = why_refused(settings, central, {"sources": {"mon": {"environment": "staging"}}})
     assert why and why.startswith("incidents.sources") and "'mon'" in why, why
+
+
+def test_two_sources_never_differ_only_in_case():
+    """Windows has one folder for both, so a production alert could be read as a staging one."""
+    one, two = {"mon": {"environment": "production"}}, {"MON": {"environment": "staging"}}
+    for central, project in (({"sources": {**one, **two}}, {}), ({}, {"sources": {**one, **two}}),
+                             ({"sources": one}, {"sources": two})):
+        why = why_refused(settings, central, project)
+        assert why and why.startswith("incidents.sources") and "case" in why, why
+
+
+def test_a_labels_block_that_names_no_label_is_refused():
+    for bad in ([], None, "factory", {"incident": 3}, {"incident": ""}, {"queue": None}, {"queue": ["factory"]}):
+        home = make_home()
+        drop(home, "KeyError: x")
+        path = home / "projects" / "alpha" / "config.json"
+        path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "labels": bad}), encoding="utf-8")
+        why = why_refused(ingest, home)
+        assert why and why.startswith("labels") and len(files(home, "inbox")) == 1, (bad, why)
 
 
 def test_rollback_cannot_be_switched_on_yet():
@@ -284,15 +343,79 @@ def test_drop_refuses_when_incidents_are_off_or_the_project_is_unknown():
 
 
 def test_a_full_inbox_takes_no_more():
-    home, limit = make_home(), incidents.INBOX_LIMIT
-    incidents.INBOX_LIMIT = 2
-    try:
+    home = make_home()
+    with patched(incidents, INBOX_LIMIT=2):
         drop(home, "one")
         drop(home, "two", source="prod-monitor")
         assert "full" in why_refused(drop, home, "three")
-    finally:
-        incidents.INBOX_LIMIT = limit
-    assert len(files(home)) == 2
+    assert len(files(home, "inbox")) == 2
+    kept, = files(home, "refused")
+    row, = events(home)
+    assert kept.read_bytes() == b"three" and (row["event"], row["file"]) == ("refused", kept.name) and "full" in row["why"]
+
+
+def test_refused_alerts_cannot_fill_the_disk():
+    home = make_home(central={"max_alert_bytes": 10})
+    with patched(incidents, INBOX_LIMIT=2):
+        whys = [why_refused(drop, home, b"x" * 20) for _ in range(4)]
+        assert len(files(home, "refused")) == 2 and all("10 bytes" in why for why in whys)
+        assert ["no copy" in why for why in whys] == [False, False, True, True]
+        assert [bool(e["file"]) for e in events(home)] == [True, True, False, False] and "no copy" in events(home)[3]["why"]
+        drop(home, "good")
+    assert len(files(home, "inbox")) == 1
+
+
+def test_a_source_has_one_name_whatever_its_case():
+    for first, then, want in (("Prod-Monitor", "prod-monitor", ("prod-monitor", "production", "critical")),
+                              ("prod-monitor", "PROD-MONITOR", ("prod-monitor", "production", "critical")),
+                              ("New-Source", "new-source", ("new-source", "other", "warning"))):
+        home = make_home(central={"max_open": 0})
+        (home / "incidents" / "alpha" / "inbox" / first).mkdir(parents=True)  # as an earlier drop could have left it
+        drop(home, "one failed", source=first)
+        drop(home, "two failed", source=then)
+        ingest(home, summarise=one_each)
+        assert [(r["source"], r["environment"], r["severity"]) for r in rows(home).values()] == [want] * 2, first
+
+
+def test_a_name_windows_keeps_for_a_device_is_no_source():
+    home = make_home()
+    for source in ("NUL", "nul", "con", "Aux", "PRN", "com1", "LPT9", "nul.txt"):
+        assert "source" in (why_refused(drop, home, "x", source=source) or ""), source
+        assert why_refused(settings, {"sources": {source: {"environment": "staging"}}}), source
+    assert not files(home)
+    drop(home, "x", source="null-monitor")
+
+
+def test_an_alert_is_never_written_through_a_link():
+    home = make_home()
+    outside, box = home / "outside", home / "incidents" / "alpha" / "inbox"
+    outside.mkdir()
+    box.mkdir(parents=True)
+    folder_link(box / "staging-monitor", outside)
+    assert "link" in why_refused(drop, home, "KeyError: x")
+    assert not list(outside.iterdir()) and events(home)[-1]["event"] == "refused"
+
+
+def test_a_write_cut_short_leaves_what_was_there():
+    """A file is written beside its place and renamed into it, so that no reader ever finds half of one."""
+    home = make_home()
+    drop(home, "KeyError: x")
+    ingest(home)
+    path = home / "work" / "alpha" / "incidents.json"
+    before = path.read_bytes()
+
+    def killed(*_):
+        raise KeyboardInterrupt
+    with patched(os, replace=killed):
+        for act in (lambda: edit(home, "inc-0001", occurrences=9), lambda: drop(home, "another")):
+            try:
+                act()
+            except KeyboardInterrupt:
+                continue
+            raise AssertionError("written in place")
+    assert path.read_bytes() == before
+    ingest(home)
+    assert list(rows(home)) == ["inc-0001"], "half an alert is no alert"
 
 
 # ---- Ingest ----------------------------------------------------------------
@@ -390,6 +513,20 @@ def test_ingest_refuses_a_bad_file_and_goes_on():
     assert secret.exists() and (home / "projects" / "alpha" / "config.json").exists(), "a link is moved, not followed"
 
 
+def test_a_linked_folder_is_refused_and_what_is_behind_it_stays():
+    home = make_home()
+    outside, box = home / "outside", home / "incidents" / "alpha" / "inbox"
+    outside.mkdir()
+    (outside / "notes.txt").write_text("a file outside the inbox")
+    (box / "staging-monitor").mkdir(parents=True)
+    folder_link(box / "as-a-source", outside)
+    folder_link(box / "staging-monitor" / "as-an-alert", outside)
+    ingest(home, summarise=one_each)
+    assert (outside / "notes.txt").exists() and not rows(home) and not files(home, "envelopes")
+    assert [e["event"] for e in events(home)] == ["refused"] * 2
+    assert len(list((home / "incidents" / "alpha" / "refused").iterdir())) == 2
+
+
 def test_a_source_folder_with_an_unusable_name_is_default():
     home = make_home()
     folder = home / "incidents" / "alpha" / "inbox" / "a b`c"
@@ -452,6 +589,105 @@ def test_a_corrupt_state_file_changes_nothing():
         why = why_refused(ingest, home)
         assert why and "incidents.json" in why, text
         assert path.read_text(encoding="utf-8") == text and len(files(home, "inbox")) == 1, text
+
+
+def test_a_state_value_of_the_wrong_kind_changes_nothing():
+    """Found when the file is read: half way through, the alerts taken so far would be counted twice or left unfiled."""
+    home, gh = make_home(central={"max_open": 1}), Gh()
+    for text in ("one failed", "ONE is down", "two failed"):  # filed, a duplicate of it, held
+        drop(home, text)
+    ingest(home, summarise=one_each, gh=gh)
+    assert statuses(home) == ["filed", "duplicate", "held"]
+    assert set(incidents.VALUES) == set(incidents.ROW), "every value has its check"
+    path = home / "work" / "alpha" / "incidents.json"
+    good = json.loads(path.read_text(encoding="utf-8"))
+    drop(home, "one failed")
+
+    def refused(state, case):
+        text = json.dumps(state) if isinstance(state, dict) else state
+        path.write_text(text, encoding="utf-8")
+        for look in (lambda: ingest(home, summarise=one_each, gh=gh), lambda: incidents.listing(home, "alpha", now=NOW),
+                     lambda: dismiss(home, gh)):
+            assert "incidents.json" in (why_refused(look) or ""), case
+        assert path.read_text(encoding="utf-8") == text and len(files(home, "inbox")) == 1, case
+    for today in ({"date": "2026-12-06", "count": -1000}, {"date": "2026-12-06", "count": True}, {"date": "soon", "count": 1},
+                  {"date": 5, "count": 1}):
+        refused({**good, "summaries_today": today}, today)
+    stamps = ("first_received", "last_received", "filed_at", "rollback_request", "closed")
+    for key, bad in (
+        ("status", [None, []]), ("occurrences", [None, "3", 0, 1.5, True]), ("summariser_runs", [None, -1, "0"]),
+        ("problems", [None, "x", [None], {}]), ("severity", ["high", 3]), ("issue", ["41", 0, True, None]),
+        ("source", [None, "", 7]), ("environment", [None, ""]), ("service", [3, ""]), ("job", [12]), ("outcome", [1]),
+        ("root_cause", [["x"]]), ("nonce", ["x", 5]), ("recurrence_of", ["../x", 3]), ("duplicate_of", ["inc-1", 3]),
+        *((k, [5, "", "x" * 64]) for k in ("fingerprint", "raw_sha256", "norm_sha256", "body_sha256")),
+        ("raw_sha256", [None]), ("norm_sha256", [None]), ("first_received", [None]), ("last_received", [None]),
+        *((k, [5, "", "2026-12-06", "2026-13-45T99:99:99Z", "2026-12-06T02:10:00+01:00"]) for k in stamps),
+    ):
+        for value in bad:
+            row = {**good["incidents"]["inc-0001"], key: value}
+            refused({**good, "incidents": {**good["incidents"], "inc-0001": row}}, (key, value))
+    for name, values in (("inc-0002", {"duplicate_of": "inc-0099"}), ("inc-0002", {"duplicate_of": None}),
+                         ("inc-0002", {"duplicate_of": "inc-0002"}),
+                         ("inc-0003", {"status": "closed", "outcome": "fixed"}),
+                         ("inc-0003", {"status": "closed", "closed": "2026-12-06T02:10:00Z"}),
+                         ("inc-0003", {"status": "closed", "closed": "2026-12-06T02:10:00Z", "outcome": "dismissed"}),
+                         ("inc-0003", {"status": "dismissed", "outcome": "dismissed"})):
+        row = {**good["incidents"][name], **values}
+        refused({**good, "incidents": {**good["incidents"], name: row}}, (name, values))
+    refused({**good, "incidents": {**good["incidents"], "inc-" + "9" * 5000: good["incidents"]["inc-0003"]}}, "a long id")
+    refused("[" * 200000, "deep")
+    path.write_text(json.dumps(good), encoding="utf-8")
+    ingest(home, summarise=one_each, gh=gh)
+    assert rows(home)["inc-0001"]["occurrences"] == 3, "the file as it was is still read"
+
+
+def test_the_state_file_is_read_and_written_under_its_lock():
+    home = make_home()
+    drop(home, "KeyError: x")
+    ingest(home)
+    lock = home / "work" / "alpha" / "incidents.lock"
+    assert waits_for(lock, lambda: edit(home, "inc-0001", occurrences=5)) and rows(home)["inc-0001"]["occurrences"] == 5
+    with incidents.state(incidents.Project(home, "alpha")), lock.open("a") as other:
+        assert not proc.try_lock(other), "held until the block ends"
+
+
+def test_an_event_row_is_written_under_the_lock_the_job_script_takes():
+    home = make_home()
+    jobs = home / "work" / "alpha" / "jobs"
+    jobs.mkdir(parents=True)
+    p = incidents.Project(home, "alpha")
+    assert waits_for(jobs / "events.lock", lambda: incidents._event(p, NOW, None, "stopped", why="a test"))
+    assert [e["why"] for e in events(home)] == ["a test"]
+
+
+def test_a_state_file_another_program_reads_is_still_saved():
+    """Windows: a file cannot be replaced while a program has it open."""
+    home = make_home()
+    drop(home, "KeyError: x")
+    ingest(home)
+    drop(home, "KeyError: x")
+    path = home / "work" / "alpha" / "incidents.json"
+    reader = path.open("rb")
+    threading.Timer(0.5, reader.close).start()
+    ingest(home)
+    assert rows(home)["inc-0001"]["occurrences"] == 2 and not files(home, "inbox")
+    drop(home, "KeyError: x")
+    with path.open("rb"), patched(incidents, REPLACE_WAIT=0.1):
+        why = why_refused(ingest, home)
+    if proc.WINDOWS:
+        assert "incidents.json" in why and "open" in why, why
+        assert rows(home)["inc-0001"]["occurrences"] == 2 and len(files(home, "inbox")) == 1
+    else:
+        assert why is None and rows(home)["inc-0001"]["occurrences"] == 3
+
+
+def test_an_odd_folder_among_the_envelopes_is_passed_over():
+    home = make_home()
+    for name in ("inc-\u00b2", "inc-x", "inc-"):
+        (home / "incidents" / "alpha" / "envelopes" / name).mkdir(parents=True)
+    drop(home, "KeyError: x")
+    ingest(home)
+    assert list(rows(home)) == ["inc-0001"]
 
 
 def test_an_error_inside_a_state_block_saves_nothing():
@@ -569,6 +805,7 @@ def test_the_dedup_table_row_by_row():
     first, same, new, again = "inc-0001", "count", "new", "recurrence"
     for status, outcome, days, want in (
         ("held", None, 400, same), ("filing", None, 400, same), ("filed", None, 400, same),
+        ("refused", None, 7, same), ("refused", None, 8, new),
         ("dismissed", "dismissed", 30, same), ("dismissed", "dismissed", 31, new),
         ("closed", "fixed", 7, again), ("closed", "fixed", 8, new),
         *(("closed", o, d, w) for o in ("rejected", "not-reproduced", "abandoned", "rolled-back")
@@ -579,7 +816,7 @@ def test_the_dedup_table_row_by_row():
         drop(home, "KeyError: x in checkout")
         ingest(home, summarise=lambda name, raw: summary(), gh=gh)
         edit(home, first, status=status, outcome=outcome, closed=incidents._stamp(NOW) if outcome else None, nonce="0" * 32,
-             body_sha256="0" * 64)
+             body_sha256="0" * 64, issue=41 if status == "filed" else None)
         gh.broken = ["issue"]  # so a filing row stays one
         drop(home, "Another wording of it")
         ingest(home, NOW + timedelta(days=days), lambda name, raw: summary(error_signature="keyerror: x"), gh=gh)
@@ -591,6 +828,8 @@ def test_the_dedup_table_row_by_row():
         else:
             assert one["occurrences"] == 1 and two["status"] == "held", case
             assert two["recurrence_of"] == (first if want == again else None), case
+        logged = [(e["incident"], e["duplicate"]) for e in events(home) if e["event"] == "repeated"]
+        assert logged == ([(first, "inc-0002")] if want == same else []), case
 
 
 def test_a_flood_costs_one_summary_whichever_incident_it_joined():
@@ -655,6 +894,60 @@ def test_no_more_than_max_new_per_day_are_filed():
     assert [r["status"] for r in rows(home).values()] == ["filed"] * 4 + ["held"]
 
 
+def central(home, **changes):
+    """Change the central incidents block, as the operator would between two ingests."""
+    path = home / "config.json"
+    config = json.loads(path.read_text(encoding="utf-8"))
+    config["incidents"].update(changes)
+    path.write_text(json.dumps(config), encoding="utf-8")
+
+
+def test_a_filing_left_from_an_earlier_day_counts_on_the_day_it_is_sent():
+    home, gh = make_home(central={"max_open": 100, "max_new_per_day": 2}), Gh()
+    gh.broken = ["issue", "create"]
+    for word in ("one", "two"):
+        drop(home, f"{word} failed")
+    ingest(home, summarise=one_each, gh=gh)
+    assert statuses(home) == ["filing"] * 2
+    gh.broken = None
+    for word in ("three", "four", "five"):
+        drop(home, f"{word} failed")
+    for days, want in ((2, 2), (2, 2), (3, 4), (4, 5)):
+        ingest(home, NOW + timedelta(days=days), one_each, gh=gh)
+        assert len(gh.issues) == want, days
+    assert [r["filed_at"][:10] for r in rows(home).values()] == ["2026-12-08"] * 2 + ["2026-12-09"] * 2 + ["2026-12-10"]
+
+
+def test_a_filing_waits_when_the_day_has_no_place_for_it():
+    home, gh = make_home(central={"max_open": 100, "max_new_per_day": 2}), Gh()
+    gh.broken = ["issue", "create"]
+    for word in ("one", "two"):
+        drop(home, f"{word} failed")
+    ingest(home, summarise=one_each, gh=gh)
+    gh.broken = None
+    central(home, max_new_per_day=1)
+    said = " ".join(ingest(home, NOW + timedelta(days=2), one_each, gh=gh))
+    assert statuses(home) == ["filed", "filing"] and "inc-0002: not filed yet" in said and "max_new_per_day" in said, said
+    gh.add(body_of(home, "inc-0002"))  # the first try did arrive after all: adopting it makes no issue
+    ingest(home, NOW + timedelta(days=2), one_each, gh=gh)
+    assert statuses(home) == ["filed"] * 2 and len(gh.did("issue", "create")) == 3
+
+
+def test_a_clock_that_goes_back_opens_no_new_day():
+    home, gh, ran = make_home(central={"max_summaries_per_day": 2, "max_open": 100, "max_new_per_day": 1}), Gh(), []
+
+    def summarise(name, raw):
+        ran.append(name)
+        return one_each(name, raw)
+    for word in ("one", "two", "three", "four", "five", "six", "seven"):
+        drop(home, f"{word} failed")
+    day = timedelta(days=1)
+    for now, runs, issues in ((NOW, 2, 1), (NOW - day, 2, 1), (NOW, 2, 1), (NOW - day, 2, 1), (NOW + day, 4, 2)):
+        said = " ".join(ingest(home, now, summarise, gh=gh))
+        assert (len(ran), len(gh.issues)) == (runs, issues), now
+    assert "2026-12-07" in said, "the day that is counted is named"
+
+
 def test_a_bad_summary_is_refused_once_and_nothing_filed():
     def offered(name, raw):
         raise ValueError("the summariser was offered tools: Bash")
@@ -688,6 +981,26 @@ def test_a_failed_summariser_is_tried_three_times():
         assert rows(home)["inc-0001"]["status"] == want
     assert ran == ["KeyError: x"] * 3 and rows(home)["inc-0001"]["summariser_runs"] == 3
     assert "no answer in time" in " ".join(rows(home)["inc-0001"]["problems"])
+    assert [e["event"] for e in events(home)] == ["received", "summary-failed", "summary-failed", "refused"]
+
+
+def test_a_summariser_that_takes_the_engine_down_with_it_is_tried_three_times():
+    home, gh, ran = make_home(central={"max_summaries_per_day": 4}), Gh(), []
+
+    def killed(name, raw):
+        ran.append(name)
+        raise KeyboardInterrupt
+    drop(home, "one failed")
+    for _ in range(3):
+        try:
+            ingest(home, summarise=killed, gh=gh)
+        except KeyboardInterrupt:
+            pass
+    assert statuses(home) == ["received"]
+    drop(home, "two failed")
+    ingest(home, summarise=lambda name, raw: ran.append(name) or one_each(name, raw), gh=gh)
+    assert ran == ["inc-0001"] * 3 + ["inc-0002"] and statuses(home) == ["refused", "filed"]
+    assert "3" in " ".join(rows(home)["inc-0001"]["problems"]) and rows(home)["inc-0001"]["summariser_runs"] == 3
 
 
 def test_a_day_has_only_so_many_summaries_refused_ones_too():
@@ -735,6 +1048,47 @@ def test_an_ingest_stops_when_no_summariser_may_start():
     assert len(rows(home)) == 2 and rows(home)["inc-0001"]["status"] == "filed"
 
 
+def test_an_ingest_that_stops_still_closes_and_files():
+    """Neither step needs a summariser, and an incident that ended must not keep its place while none may start."""
+    def no_budget(name, raw):
+        raise incidents.NotStarted("the daily budget is used")
+
+    def no_docker():
+        raise RuntimeError("docker does not answer")
+
+    def no_clone(p):
+        raise ValueError("cannot list the files at origin/main")
+    for why, listed, how in (("it reached the job network", tracked_stub, {"isolated": lambda: "it reached the job network"}),
+                             ("docker does not answer", tracked_stub, {"isolated": no_docker}),
+                             ("cannot list the files", no_clone, {"summarise": one_each}),
+                             ("the daily budget is used", tracked_stub, {"summarise": no_budget})):
+        home, gh = filed()
+        drop(home, "web failed")
+        ingest(home, summarise=one_each, gh=gh)
+        write_job(home, "merged")
+        drop(home, "db failed")
+        drop(home, "cart failed")
+        with patched(incidents, tracked_files=listed):
+            said = why_refused(ingest, home, gh=gh, **how)
+        assert said and said.startswith("the ingest stopped: ") and why in said.splitlines()[0], (why, said)
+        assert statuses(home) == ["closed", "filed", "received"] and len(files(home, "inbox")) == 1, why
+        for line in ("inc-0001: closed, fixed", "inc-0002: filed as #42", "inc-0003: a new alert"):
+            assert line in said, (line, said)
+        assert [e["event"] for e in events(home)].count("stopped") == 1
+
+
+def test_a_stop_after_a_first_summary_loses_nothing():
+    def one_only(name, raw):
+        if name != "inc-0001":
+            raise incidents.NotStarted("the daily budget is used")
+        return one_each(name, raw)
+    home, gh = make_home(central={"max_open": 5}), Gh()
+    for word in ("one", "two"):
+        drop(home, f"{word} failed")
+    said = why_refused(ingest, home, summarise=one_only, gh=gh)
+    assert statuses(home) == ["filed", "received"] and "inc-0001: warning, to be filed" in said, said
+
+
 def test_a_frame_is_checked_against_the_files_at_the_base():
     home = make_home()
     repo = home / "work" / "alpha" / "repo"
@@ -768,8 +1122,8 @@ def half_filed(**gh_state):
     return home, gh
 
 
-def body_of(home):
-    return (home / "incidents" / "alpha" / "envelopes" / "inc-0001" / "issue-body.md").read_bytes().decode()
+def body_of(home, name="inc-0001"):
+    return (home / "incidents" / "alpha" / "envelopes" / name / "issue-body.md").read_bytes().decode()
 
 
 def test_a_filing_cut_short_adopts_the_issue_it_made():
@@ -832,6 +1186,20 @@ def test_a_denylisted_term_is_never_sent():
     drop(home, "another fault")
     ingest(home, summarise=one_each, gh=gh)
     assert rows(home)["inc-0002"]["status"] == "filed", "a refused incident holds no place"
+
+
+def test_a_denylisted_term_is_found_however_json_writes_it():
+    """The body has the summary as JSON, where these are escapes: a reader still knows them."""
+    for term, changes in (("Caf\u00e9 Client", {"symptom": "caf\u00c9 client cannot pay"}),
+                          ('say "hi" ltd', {"symptom": 'Say "Hi" Ltd cannot pay'}),
+                          ("CORP\\svc", {"symptom": "login CORP\\svc failed"}),
+                          ("src/caf\u00e9", {"frames": [{"path": "src/caf\u00e9.py", "line": 2, "function": "pay"}]})):
+        home, gh = make_home(), Gh()
+        (home / "denylist.txt").write_text(f"{term}\n", encoding="utf-8")
+        drop(home, "KeyError: x")
+        ingest(home, summarise=lambda name, raw: summary(**changes), gh=gh)
+        row = rows(home)["inc-0001"]
+        assert row["status"] == "refused" and "denylist" in " ".join(row["problems"]) and not gh.calls, (term, row)
 
 
 def test_an_envelope_changed_since_is_not_filed():
@@ -911,6 +1279,44 @@ def test_a_closed_incident_frees_its_place_in_the_same_ingest():
     write_job(home, "needs-human", outcome="not-reproduced")
     ingest(home, summarise=one_each, gh=gh)
     assert [r["status"] for r in rows(home).values()] == ["closed", "filed"]
+
+
+def test_an_alert_after_the_fix_merged_is_a_recurrence_in_the_same_ingest():
+    for text, runs in (("KeyError: x", 1), ("The same in other words", 1)):
+        home, gh = filed()
+        write_job(home, "merged")
+        gh.issues[41]["state"] = "CLOSED"
+        drop(home, text)
+        ingest(home, NOW + timedelta(hours=1), lambda name, raw: summary(), gh=gh)
+        one, two = rows(home).values()
+        assert (one["status"], one["outcome"], one["occurrences"]) == ("closed", "fixed", 1), text
+        assert (two["status"], two["recurrence_of"], two["issue"]) == ("filed", "inc-0001", 42), text
+
+
+def test_an_issue_closed_while_the_summariser_ran_closes_in_the_same_ingest():
+    home, gh = filed()
+
+    def summarise(name, raw):
+        gh.issues[41]["state"] = "CLOSED"
+        return one_each(name, raw)
+    drop(home, "web failed")
+    ingest(home, summarise=summarise, gh=gh)
+    assert statuses(home) == ["closed", "filed"]
+
+
+def test_a_job_file_of_an_odd_shape_closes_nothing_and_stops_nothing():
+    for text in ('{"issue": [41], "stage": "build"}', '{"issue": {"n": 41}}', '{"issue": "41", "stage": "merged"}',
+                 '{"stage": "merged"}', "[" * 200000):
+        home, gh = make_home(central={"max_open": 2}), Gh()
+        drop(home, "KeyError: x")
+        ingest(home, summarise=lambda name, raw: summary(), gh=gh)
+        gh.issues[41]["state"] = "CLOSED"
+        write_job(home, "build")
+        (home / "work" / "alpha" / "jobs" / "012-incident-api" / "job.json").write_text(text)
+        drop(home, "web failed")
+        said = ingest(home, summarise=one_each, gh=gh)
+        assert len([line for line in said if "no incident closed" in line]) == 1, said
+        assert statuses(home) == ["filed", "filed"], text[:60]
 
 
 def test_what_cannot_be_read_closes_nothing():
@@ -1076,9 +1482,11 @@ def test_what_has_no_issue_is_dismissed_without_github():
         assert rows(home)["inc-0001"]["status"] == "dismissed" and not gh.calls, status
     for name in ("inc-0009", "../x", ""):
         assert "no incident" in why_refused(dismiss, home, gh, name=name)
-    for status in ("duplicate", "closed", "dismissed"):
-        edit(home, "inc-0001", status=status)
-        assert status in why_refused(dismiss, home, gh), status
+    drop(home, "web failed")
+    ingest(home, summarise=one_each, gh=gh)
+    for status, outcome in (("duplicate", None), ("closed", "fixed"), ("dismissed", "dismissed")):
+        edit(home, "inc-0001", status=status, outcome=outcome, duplicate_of="inc-0002", closed=incidents._stamp(NOW))
+        assert f"inc-0001 is {status}" in why_refused(dismiss, home, gh), status
 
 
 def test_a_half_filed_incident_is_dismissed_with_the_issue_it_may_have_made():
@@ -1146,12 +1554,37 @@ def test_the_listing_shows_what_needs_a_look():
                  "refused", "not a JSON object", "1 alert"):
         assert want in text, (want, text)
     assert all(line.isprintable() for line in lines), text
+    edit(home, "inc-0001", rollback_request=None)
     write_job(home, "merged")
     ingest(home, NOW + timedelta(days=8), gh=gh)
     text = "\n".join(incidents.listing(home, "alpha", now=NOW + timedelta(days=8)))
     assert "inc-0001" not in text and "inc-0003" not in text and "inc-0002" in text, text
     (home / "config.json").write_text('{"runner": "docker"}', encoding="utf-8")
     assert "off" in " ".join(incidents.listing(home, "alpha", now=NOW)), "the operator can still look"
+
+
+def test_a_rollback_request_is_listed_until_it_is_done_or_dismissed():
+    def listed(home):
+        return "rollback requested" in "\n".join(incidents.listing(home, "alpha", now=NOW + timedelta(days=60)))
+    for stage, fields in (("needs-human", {"outcome": "not-reproduced"}), ("merged", {}), ("rejected", {}), (None, {})):
+        home, gh = filed(source="prod-monitor")
+        if stage:
+            write_job(home, stage, **fields)
+        else:
+            gh.issues[41]["state"] = "CLOSED"
+        ingest(home, gh=gh)
+        assert rows(home)["inc-0001"]["status"] == "closed" and listed(home), stage
+        assert rows(home)["inc-0001"]["outcome"] in "\n".join(incidents.listing(home, "alpha", now=NOW))
+        edit(home, "inc-0001", outcome="rolled-back")
+        assert not listed(home)
+    home, gh = filed(source="prod-monitor")
+    edit(home, "inc-0001", status="refused")
+    assert listed(home), "a refused incident too, after its window"
+    edit(home, "inc-0001", status="filed")
+    lines = dismiss(home, gh)
+    assert any("rollback" in line and "2026-12-06T02:10:00Z" in line for line in lines), "what the approval drops is shown"
+    dismiss(home, gh, approval_in(lines))
+    assert not listed(home)
 
 
 if __name__ == "__main__":

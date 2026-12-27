@@ -8,13 +8,16 @@ names the reason, and what it was about is as it was.
   drop(home, project, source, stream) -> str   put one alert, read from a binary stream, in the inbox; its file name
   ingest(home, project, summarise, isolated, gh) -> list
       turn waiting alerts into incidents, close the ones that ended and file the new ones' issues, under the caller's
-      work/<project>/run.lock; what happened, a line each. The three functions are the caller's:
+      work/<project>/run.lock; what happened, a line each. When no summariser may start it closes and files all the
+      same, and then raises: the ValueError has "the ingest stopped: ..." and those lines. The three functions are the
+      caller's:
         summarise(name, raw) -> the summary object the summariser gave for the alert at the path raw. It raises
                                 NotStarted when no run may start (budget, quota), ValueError for output that cannot be
                                 trusted (not JSON, tools were offered), and anything else for a run that failed
         isolated() -> None when the summariser's container passed its isolation check, else why not
         gh(*args) -> what `gh <args>` printed, run in the project's repo; it raises when gh fails
-  listing(home, project) -> list               the incidents that are open, held or lately refused, a line each
+  listing(home, project) -> list               the incidents that are open, held or lately refused, and the rollback
+                                               requests nobody has answered, a line each
   dismiss(home, project, name, gh, given=None) -> list
       without an approval, what dismissing the incident would do and the approval it takes; with it, do it
 
@@ -40,11 +43,14 @@ import proc
 
 PER_INGEST = 10  # inbox files one ingest looks at
 SUMMARY_TRIES = 3  # summariser runs that may fail before an incident is refused
-INBOX_LIMIT = 1000  # waiting files in a project's inbox: past it `drop` refuses, so a flood cannot fill the disk
+INBOX_LIMIT = 1000  # files in inbox/, and in refused/: past it `drop` refuses, or keeps no copy, so no flood fills the disk
+REPLACE_WAIT = 5  # seconds. Windows: how long a file another program has open is waited for
 NAME = re.compile(r"[0-9]{20}-[0-9a-f]{8}\.txt")  # an alert's file name, made here: a name from outside is never kept
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")  # every control character but newline and tab
+STAMP = "%Y-%m-%dT%H:%M:%SZ"
 OPEN = ("received", "held", "filing", "filed")
 STATUSES = (*OPEN, "refused", "duplicate", "dismissed", "closed")
+OUTCOMES = ("fixed", "rejected", "not-reproduced", "abandoned", "rolled-back")  # of a closed incident
 # One incident's row. received: it has an envelope and no summary yet; duplicate: its summary matched duplicate_of.
 ROW = {"status": "received", "fingerprint": None, "raw_sha256": None, "norm_sha256": None, "source": None,
        "environment": None, "service": None, "severity": None, "first_received": None, "last_received": None,
@@ -100,7 +106,9 @@ def _runner(value):
 
 
 def _source_name(name):
-    return isinstance(name, str) and len(name) <= 100 and re.fullmatch(proc.PROJECT_NAME, name) is not None
+    # Windows: a file in a folder with a device's name cannot be written there. Refused on every system, as one rule
+    return (isinstance(name, str) and len(name) <= 100 and re.fullmatch(proc.PROJECT_NAME, name) is not None
+            and not re.fullmatch(r"(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?", name, re.I))
 
 
 def _sources(value):
@@ -170,7 +178,15 @@ def settings(central, project):
     for name, about in mine.get("sources", {}).items():
         if out["sources"][name] != about:
             raise ValueError(f"incidents.sources: {name!r} has another environment in the central config.json")
+    if len({name.lower() for name in out["sources"]}) < len(out["sources"]):  # _source could not tell them apart
+        raise ValueError("incidents.sources: two of the names differ only in case")
     return out
+
+
+def _source(p, name):
+    """The source a plain folder name stands for: the configured one with that name in any case, else the name in lower
+    case. Windows: one folder answers to every case of its name, so its own spelling may be another drop's mistake."""
+    return next((s for s in p.settings["sources"] if s.lower() == name.lower()), name.lower())
 
 
 class Project:
@@ -188,9 +204,32 @@ class Project:
         self.jobs = self.work / "jobs"
         self.central, self.config = proc.central_config(self.home), proc.json_object(conf)
         self.settings = settings(self.central, self.config)
+        labels = self.config.get("labels", {})
+        if not (isinstance(labels, dict)
+                and all(isinstance(v, str) and v for k, v in labels.items() if k in ("incident", "queue"))):
+            raise ValueError("labels: give them as an object, incident and queue each as a label's name")
 
 
 # ---- Files -----------------------------------------------------------------
+
+
+def _link(path):  # Windows: a junction is a link that is_symlink() does not see
+    return os.path.islink(path) or getattr(os.path, "isjunction", lambda _: False)(path)
+
+
+def _replace(path, to):
+    """os.replace. Windows: that fails while another program has one of the two open, so it waits for that to end, and
+    raises a ValueError when it does not."""
+    until = time.monotonic() + REPLACE_WAIT
+    while True:
+        try:
+            return os.replace(path, to)
+        except PermissionError as e:
+            if not proc.WINDOWS:
+                raise
+            if time.monotonic() > until:
+                raise ValueError(f"cannot replace {to}: another program may have it open ({e.strerror})") from None
+        time.sleep(0.02)
 
 
 def _write(path, data):
@@ -198,7 +237,15 @@ def _write(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     part = path.with_name(path.name + ".part")
     part.write_bytes(data)
-    os.replace(part, path)
+    _replace(part, path)
+
+
+def _read_json(path):
+    """The JSON value in the file at path; a ValueError when there is none, whatever the reason."""
+    try:
+        return json.loads(path.read_bytes())
+    except (OSError, ValueError, RecursionError) as e:  # RecursionError: a file of nothing but "["
+        raise ValueError(f"{path} cannot be read: {_plain(e)}") from None
 
 
 def _json(data):
@@ -206,19 +253,60 @@ def _json(data):
 
 
 def _stamp(now):
-    return now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return now.strftime(STAMP)
 
 
 def _new_name():
     return f"{time.time_ns():020d}-{secrets.token_hex(4)}.txt"  # in name order, the oldest first
 
 
+def _like(pattern):
+    return lambda v: isinstance(v, str) and re.fullmatch(pattern, v) is not None
+
+
+def _count(low):
+    return lambda v: _whole(low, 10**9)(v) is None
+
+
+def _is_stamp(value):
+    try:
+        return _stamp(datetime.strptime(value, STAMP)) == value
+    except (TypeError, ValueError):
+        return False
+
+
+INCIDENT = r"inc-[0-9]{4,9}"
+# What each value of a row is, or null unless it is in ALWAYS.
+VALUES = {
+    "status": lambda v: v in STATUSES, "severity": lambda v: v in incident.SEVERITIES,
+    "occurrences": _count(1), "summariser_runs": _count(0), "issue": _count(1), "nonce": _like(r"[0-9a-f]{32}"),
+    "problems": lambda v: isinstance(v, list) and all(isinstance(p, str) for p in v),
+    **dict.fromkeys(("fingerprint", "raw_sha256", "norm_sha256", "body_sha256"), _like(r"[0-9a-f]{64}")),
+    **dict.fromkeys(("first_received", "last_received", "filed_at", "rollback_request", "closed"), _is_stamp),
+    **dict.fromkeys(("source", "environment", "service", "job", "outcome", "root_cause"), _like(r"(?s:.+)")),
+    **dict.fromkeys(("recurrence_of", "duplicate_of"), _like(INCIDENT)),
+}
+ALWAYS = ("status", "raw_sha256", "norm_sha256", "source", "environment", "first_received", "last_received", "occurrences",
+          "summariser_runs", "problems")
+
+
+def _row_ok(row, rows):
+    if not (isinstance(row, dict) and set(ROW) <= set(row)
+            and all(row[k] is None and k not in ALWAYS or ok(row[k]) for k, ok in VALUES.items())):
+        return False
+    if row["status"] == "duplicate":
+        first = rows.get(row["duplicate_of"])
+        return isinstance(first, dict) and first.get("status") != "duplicate"
+    needs = {"filed": "issue", "closed": "closed", "dismissed": "closed"}.get(row["status"])
+    return (needs is None or row[needs] is not None) and (row["status"] != "closed" or row["outcome"] in OUTCOMES)
+
+
 def _state_ok(state):
     rows, today = (state.get("incidents"), state.get("summaries_today")) if isinstance(state, dict) else (None, None)
     return (isinstance(rows, dict) and state.get("version") == 1
-            and all(re.fullmatch(r"inc-[0-9]{4,}", i) and isinstance(row, dict) and set(ROW) <= set(row)
-                    and row["status"] in STATUSES for i, row in rows.items())
-            and isinstance(today, dict) and isinstance(today.get("date"), str) and type(today.get("count")) is int)
+            and all(re.fullmatch(INCIDENT, i) and _row_ok(row, rows) for i, row in rows.items())
+            and isinstance(today, dict) and _like(r"|[0-9]{4}-[0-9]{2}-[0-9]{2}")(today.get("date"))
+            and _count(0)(today.get("count")))
 
 
 @contextmanager
@@ -232,7 +320,7 @@ def state(p):
         found = {"version": 1, "incidents": {}, "summaries_today": {"date": "", "count": 0}}
         if path.exists():
             try:
-                found = json.loads(path.read_bytes())
+                found = _read_json(path)
             except ValueError:
                 found = None
             if not _state_ok(found):
@@ -276,16 +364,23 @@ def drop(home, project, source, stream, now=None):
     source = "default" if source is None else source
     if not _source_name(source):
         raise ValueError(f"source {source[:100]!r} is not a plain folder name of at most 100 characters")
-    inbox, name, limit = p.folder / "inbox", _new_name(), p.settings["max_alert_bytes"]
-    if sum(1 for _ in inbox.glob("*/*")) >= INBOX_LIMIT:
-        raise ValueError(f"the inbox is full: {INBOX_LIMIT} alerts are waiting")
-    data = stream.read(limit + 1)
+    source = _source(p, source)
+    inbox, refused, name, limit = p.folder / "inbox", p.folder / "refused", _new_name(), p.settings["max_alert_bytes"]
+    data = stream.read(limit + 1) or b""
     try:
+        if _link(inbox / source):
+            raise ValueError(f"inbox/{source} is a link")
+        if sum(1 for _ in inbox.glob("*/*")) >= INBOX_LIMIT:
+            raise ValueError(f"the inbox is full: {INBOX_LIMIT} alerts are waiting")
         _alert(data, limit)
     except ValueError as e:
-        _write(p.folder / "refused" / name, data)
-        _event(p, now, None, "refused", source=source, file=name, why=str(e))
-        raise ValueError(f"alert refused: {e}") from None
+        why, kept = str(e), sum(1 for _ in refused.glob("*")) < INBOX_LIMIT
+        if kept:
+            _write(refused / name, data)
+        else:
+            why += f"; no copy is kept: refused/ has {INBOX_LIMIT} files, look at them and empty it"
+        _event(p, now, None, "refused", source=source, file=name if kept else None, why=why)
+        raise ValueError(f"alert refused: {why}") from None
     _write(inbox / source / name, data)
     return name
 
@@ -297,7 +392,7 @@ def _waiting(p):
     """(source folder, path) of everything in the inbox, oldest first; None for what is not in a source's folder."""
     found = []
     for folder in (p.folder / "inbox").glob("*"):
-        if folder.is_symlink() or not folder.is_dir():
+        if _link(folder) or not folder.is_dir():
             found.append((None, folder))
         else:
             found += [(folder.name, f) for f in folder.iterdir() if f.suffix != ".part"]  # .part: a drop still writing
@@ -308,7 +403,7 @@ def _move(p, path, folder):
     """Move an inbox entry, itself and not what a link names, to processed/ or refused/; its name there."""
     name = path.name if NAME.fullmatch(path.name) else _new_name()
     (p.folder / folder).mkdir(parents=True, exist_ok=True)
-    os.replace(path, p.folder / folder / name)
+    _replace(path, p.folder / folder / name)
     return name
 
 
@@ -330,10 +425,16 @@ def _seen(p, rows, source, environment, norm, now):
     return None
 
 
-def _summaries_used(p, st, now):
-    """How many summaries today has had, or None when it may have no more."""
-    used = st["summaries_today"]["count"] if st["summaries_today"]["date"] == _stamp(now)[:10] else 0
-    return used if used < p.settings["max_summaries_per_day"] else None
+def _summaries(st, now):
+    """The day summaries count on and how many it has had. A clock that goes back opens no new day: the later one goes on."""
+    today, day = st["summaries_today"], _stamp(now)[:10]
+    return (today["date"], today["count"]) if today["date"] >= day else (day, 0)
+
+
+def _no_summary_left(p, st, what, now):
+    """The line that says why `what` waits, or None when there is a summary left for it."""
+    (day, used), most = _summaries(st, now), p.settings["max_summaries_per_day"]
+    return f"{what}: waits: the {most} summaries of {day} are used" if used >= most else None
 
 
 def _take(p, folder, path, now):
@@ -348,7 +449,7 @@ def _take(p, folder, path, now):
         name = _move(p, path, "refused")
         _event(p, now, None, "refused", source=folder, file=name, why=str(e))
         return None, f"{name}: refused: {e}"
-    source = folder if _source_name(folder) else "default"
+    source = _source(p, folder if _source_name(folder) else "default")
     environment = p.settings["sources"].get(source, {}).get("environment", "other")  # never what the alert says
     raw = text.encode()
     sha, norm = (hashlib.sha256(d).hexdigest() for d in (raw, incident.normalise(text).encode()))
@@ -359,11 +460,11 @@ def _take(p, folder, path, now):
             rows[name]["occurrences"] += 1
             rows[name]["last_received"] = _stamp(now)
             event, line = "repeated", f"{name}: seen again, {rows[name]['occurrences']} times now"
-        elif _summaries_used(p, st, now) is None:
-            return None, _no_summary_left(p, path.name)
+        elif waits := _no_summary_left(p, st, path.name, now):
+            return None, waits
         else:
             # the folders too: a restored older incidents.json must not give an id twice
-            taken = [int(i[4:]) for i in [*rows, *(f.name for f in envelopes.glob("inc-*"))] if i[4:].isdigit()]
+            taken = [int(i[4:]) for i in [*rows, *(f.name for f in envelopes.glob("inc-*"))] if re.fullmatch(INCIDENT, i)]
             name = f"inc-{max(taken, default=0) + 1:04d}"
             _write(envelopes / name / "raw.txt", raw)
             _write(envelopes / name / "meta.json", _json({
@@ -375,10 +476,6 @@ def _take(p, folder, path, now):
     # ponytail: a crash before this move counts the alert once more at the next ingest; nothing is lost or filed twice
     _event(p, now, name, event, source=source, file=_move(p, path, "processed"))
     return name if event == "received" else None, line
-
-
-def _no_summary_left(p, what):
-    return f"{what}: waits: today's {p.settings['max_summaries_per_day']} summaries are used"
 
 
 def _plain(e):
@@ -467,15 +564,20 @@ def _label(p, key, default):
     return p.config.get("labels", {}).get(key, default)
 
 
+def _day_is_full(p, rows, now):
+    """Why today may have no more issues than these rows' ones, or None. A later day's count too: the clock went back."""
+    day = _stamp(now)[:10]
+    made = sum((row["filed_at"] or "") >= day for row in rows)
+    most = p.settings["max_new_per_day"]
+    return f"{made} filed since {day} began and max_new_per_day is {most}" if made >= most else None
+
+
 def _no_room(p, rows, now):
     """Why no new issue may be filed now, or None."""
     is_open = sum(row["status"] in ("filing", "filed") for row in rows.values())
-    today = sum((row["filed_at"] or "").startswith(_stamp(now)[:10]) for row in rows.values())
     if is_open >= p.settings["max_open"]:
         return f"{is_open} open and max_open is {p.settings['max_open']}"
-    if today >= p.settings["max_new_per_day"]:
-        return f"{today} filed today and max_new_per_day is {p.settings['max_new_per_day']}"
-    return None
+    return _day_is_full(p, rows.values(), now)
 
 
 def _filed_already(p, row, gh):
@@ -489,6 +591,14 @@ def _filed_already(p, row, gh):
                 and hashlib.sha256(issue["body"].encode()).hexdigest() == row["body_sha256"]):
             return issue["number"]
     return None
+
+
+def _texts_in(value):
+    """Every text in a JSON value."""
+    if isinstance(value, str):
+        return [value]
+    inside = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
+    return [text for v in inside for text in _texts_in(v)]
 
 
 def file_issue(p, name, gh, now):
@@ -509,6 +619,12 @@ def file_issue(p, name, gh, now):
             elif row["status"] != "filing":
                 return f"{name}: {row['status']}, not filed"
         number = None if new else _filed_already(p, row, gh)
+        if number is None and not new:  # it is sent again, maybe days later: it counts on the day it is sent
+            with state(p) as st:
+                rows = st["incidents"]
+                if why := _day_is_full(p, [r for i, r in rows.items() if i != name], now):
+                    return f"{name}: not filed yet: {why}"
+                rows[name]["filed_at"] = _stamp(now)
         if number is None:
             body = (folder / "issue-body.md").read_bytes()
             if hashlib.sha256(body).hexdigest() != row["body_sha256"]:
@@ -516,7 +632,10 @@ def file_issue(p, name, gh, now):
             args = ["issue", "create", "--title", f"Incident {name}: {summary['service']} {summary['error_signature'][:80]}",
                     "--body", body.decode(), "--label", _label(p, "incident", "factory:incident"),
                     *(["--label", _label(p, "queue", "factory")] if p.settings["auto_queue"] else [])]
-            proc.guard_gh(args, home=p.home)  # RM-011, whatever the caller's gh does
+            # RM-011, whatever the caller's gh does. The summary's own words too: in the body they are JSON, where a
+            # quote, a backslash or an accented letter is an escape that the denylist does not match and a reader knows
+            proc.publish_guard("\n".join(_texts_in(summary)), p.home)
+            proc.guard_gh(args, home=p.home)
             url = re.search(r"/issues/([0-9]+)\s*$", gh(*args))
             if not url:
                 raise ValueError("gh gave no issue URL")
@@ -554,10 +673,10 @@ def _jobs_by_issue(p):
     """{issue number: (job folder name, job.json)}: an issue has one job at most (factory/bin/job cmd_create)."""
     found = {}
     for path in p.jobs.glob("*/job.json"):
-        job = json.loads(path.read_bytes())
-        if not isinstance(job, dict):
-            raise ValueError(f"{path} is not a job")
-        found[job.get("issue")] = path.parent.name, job
+        job = _read_json(path)
+        if not (isinstance(job, dict) and _count(1)(job.get("issue"))):
+            raise ValueError(f"{path} is not the job of an issue")
+        found[job["issue"]] = path.parent.name, job
     return found
 
 
@@ -625,9 +744,12 @@ def listing(home, project, now=None):
     lines.append(f"{len(_waiting(p))} alert(s) waiting in the inbox")
     for name, row in sorted(rows.items(), key=lambda e: int(e[0][4:])):
         status = row["status"]
-        if status not in OPEN and not (status == "refused" and incident.dedup_action(row, now, p.settings) == "count"):
+        # an ended incident's too: closed is not rolled back. Only RM-071 or the operator's dismissal answers one
+        asked = row["rollback_request"] and status != "dismissed" and row["outcome"] != "rolled-back"
+        lately = status == "refused" and incident.dedup_action(row, now, p.settings) == "count"
+        if not (status in OPEN or lately or asked):
             continue
-        about = [name, status, row["severity"], f"{row['source']} ({row['environment']})", row["service"],
+        about = [name, status, row["outcome"], row["severity"], f"{row['source']} ({row['environment']})", row["service"],
                  f"seen {row['occurrences']}x, last {row['last_received']}", row["issue"] and f"#{row['issue']}", row["job"],
                  row["rollback_request"] and f"rollback requested {row['rollback_request']}", "; ".join(row["problems"])]
         lines.append("  ".join(a for a in about if a))
@@ -641,7 +763,8 @@ def _dismissal(p, st, name):
         raise ValueError(f"no incident {name!r} in {p.name}")
     if row["status"] not in (*OPEN, "refused"):
         raise ValueError(f"{name} is {row['status']}: there is nothing to dismiss")
-    return {"incident": name, **{k: row[k] for k in ("status", "source", "environment", "service", "severity", "issue", "job")},
+    keys = ("status", "source", "environment", "service", "severity", "issue", "job", "rollback_request")
+    return {"incident": name, **{k: row[k] for k in keys},
             "label_removed_from_issue": _label(p, "queue", "factory"), "days_repeats_are_ignored": p.settings["dismiss_days"]}
 
 
@@ -715,27 +838,34 @@ def ingest(home, project, summarise, isolated, gh, now=None):
     _needs_run_lock(p)
     with state(p) as st:  # a file that cannot be read stops the ingest here, before an alert moves
         unsummarised = [i for i, row in st["incidents"].items() if row["status"] == "received"]
-    said, tracked = [], None
-
-    def stopped(why):
-        _event(p, now, None, "stopped", why=why)
-        return ValueError(f"the ingest stopped: {why}")
+    tracked = None
 
     def summed_up(name):
-        """Run the summariser on one incident's raw alert and settle it; what happened, as a line."""
+        """Run the summariser on one incident's raw alert and settle it; what happened, as a line. NotStarted when it,
+        or what it needs first, cannot be had now: then no other incident's can."""
         nonlocal tracked
         with state(p) as st:
-            if st["incidents"][name]["status"] != "received":
-                return f"{name}: {st['incidents'][name]['status']} meanwhile"
-            if _summaries_used(p, st, now) is None:
-                return _no_summary_left(p, name)
+            row, waits = dict(st["incidents"][name]), _no_summary_left(p, st, name, now)
+        if row["status"] != "received":
+            return f"{name}: {row['status']} meanwhile"
+        if (tries := row["summariser_runs"]) >= SUMMARY_TRIES:  # the engine died in the last: nothing refused it then
+            return _refuse(p, name, [f"the summariser ran {tries} times and gave no answer"], now)
+        if waits:
+            return waits
         if tracked is None:  # the first of this ingest
-            if (why := isolated()) is not None:
-                raise stopped(f"the summariser's isolation check did not pass: {why}")
-            tracked = tracked_files(p)
+            try:
+                why = isolated()
+            except Exception as e:  # whatever the caller's isolated raises: a check that broke did not pass
+                why = _plain(e)
+            if why is not None:
+                raise NotStarted(f"the summariser's isolation check did not pass: {why}")
+            try:
+                tracked = tracked_files(p)
+            except ValueError as e:
+                raise NotStarted(e) from None
         with state(p) as st:  # counted before it runs, so that a run that never ends is counted too
-            used, tries = _summaries_used(p, st, now), st["incidents"][name]["summariser_runs"]
-            st["summaries_today"] = {"date": _stamp(now)[:10], "count": used + 1}
+            day, used = _summaries(st, now)
+            st["summaries_today"] = {"date": day, "count": used + 1}
             st["incidents"][name]["summariser_runs"] = tries + 1
         try:
             summary = summarise(name, p.folder / "envelopes" / name / "raw.txt")
@@ -743,7 +873,7 @@ def ingest(home, project, summarise, isolated, gh, now=None):
             with state(p) as st:
                 st["summaries_today"]["count"] = used
                 st["incidents"][name]["summariser_runs"] = tries
-            raise stopped(f"no summariser may start: {e}") from None
+            raise NotStarted(f"no summariser may start: {e}") from None
         except ValueError as e:  # no second try: it would let an alert's text probe the checks
             return _refuse(p, name, [_plain(e)], now)
         except Exception as e:
@@ -753,9 +883,23 @@ def ingest(home, project, summarise, isolated, gh, now=None):
             return f"{name}: the summariser failed, to be tried again: {_plain(e)}"
         return _settle(p, name, summary, tracked, now)
 
-    said += [summed_up(name) for name in unsummarised]
-    for folder, path in _waiting(p)[:PER_INGEST]:
-        name, line = _take(p, folder, path, now)
-        said += [line, summed_up(name)] if name else [line]
-    said += close_pass(p, gh, now)  # before filing: a place that is free now is used now
-    return said + _file_all(p, gh, now)
+    # Before the inbox: an alert that comes after its fault's fix was merged is that fault back, not one more repeat.
+    # ponytail: one that was dropped before the merge and is read after it counts as back too
+    said, stopped = close_pass(p, gh, now), None
+    try:
+        for name in unsummarised:
+            said.append(summed_up(name))
+        for folder, path in _waiting(p)[:PER_INGEST]:
+            name, line = _take(p, folder, path, now)
+            said.append(line)
+            if name:
+                said.append(summed_up(name))
+    except NotStarted as e:
+        stopped = f"the ingest stopped: {e}"
+        _event(p, now, None, "stopped", why=str(e))
+    # Neither of these needs a summariser. Closing again, and before filing: a place that is free now is used now
+    said += [line for line in close_pass(p, gh, now) if line not in said]
+    said += _file_all(p, gh, now)
+    if stopped:
+        raise ValueError("\n".join([stopped, *said]))
+    return said
