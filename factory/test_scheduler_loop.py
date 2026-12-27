@@ -12,7 +12,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from test_scheduler import MIDNIGHT, ROOM, T, at, events, held, home, put, refused, scheduler
@@ -21,18 +21,23 @@ import claim
 import proc
 
 RUN = '''"""A stand-in for factory/bin/run: run --worker <job> | run --preamble | run --room [<job>]"""
-import json, os, sys, time
+import json, os, subprocess, sys, time
 from pathlib import Path
 home, project, mode = Path(os.environ["FACTORY_HOME"]), os.environ["FACTORY_PROJECT"], sys.argv[1]
 plan = json.loads((home / "plan.json").read_text())[project]
 with (home / f"calls-{project}").open("a") as f:
     f.write(" ".join(["run", *sys.argv[1:]]) + "\\n")
+if asked := plan.get("touch", {}).get(f"run {mode}"):  # the operator makes this file while the command runs
+    (home / asked).touch()
 with (home / f"policy-{project}").open("a") as f:
     print(os.environ.get("FACTORY_POLICY"), file=f)
 if mode == "--room":
     print(json.dumps(plan["room"]))
 elif mode == "--preamble":
-    (home / f"pid-{project}").write_text(str(os.getpid()))
+    pids = [os.getpid()]
+    if "hang" in plan:
+        pids.append(subprocess.Popen([sys.executable, "-S", "-c", "import time; time.sleep(100)"]).pid)
+    (home / f"pid-{project}").write_text(json.dumps(pids))
     time.sleep(plan.get("hang", 0))
     print("the preamble's last line")
     sys.exit(plan.get("preamble", 0))
@@ -63,7 +68,7 @@ else:
 
 JOB = '''"""A stand-in for factory/bin/job: job queue --read | create <issue> | stop <job> | advance <job> <stage>
 Its writes are fenced by FACTORY_WORKER_OWNER."""
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 home, project, (command, *args) = Path(os.environ["FACTORY_HOME"]), os.environ["FACTORY_PROJECT"], sys.argv[1:]
 plan, jobs = json.loads((home / "plan.json").read_text())[project], home / "work" / project / "jobs"
@@ -71,6 +76,10 @@ with (home / f"calls-{project}").open("a") as f:
     f.write(" ".join(["job", *sys.argv[1:]]) + "\\n")
 with (home / f"policy-{project}").open("a") as f:
     print(os.environ.get("FACTORY_POLICY"), file=f)
+if asked := plan.get("touch", {}).get(f"job {command}"):
+    (home / asked).touch()
+if command in plan.get("hangs", []):
+    time.sleep(100)
 if command in plan.get("fails", []):
     sys.exit(f"job: {command} failed")
 if command == "queue":
@@ -88,8 +97,6 @@ if command == "queue":
 name = f"{int(args[0]):03d}-page" if command == "create" else args[0]
 path = jobs / name / "job.json"
 if command == "create":
-    if "creating" in plan:
-        (home / plan["creating"]).touch()
     path.parent.mkdir(parents=True)
     job = {"id": name, "issue": int(args[0]), "stage": "build"}
 else:
@@ -185,6 +192,16 @@ def finish(loop, project, code, kind, until=None):
     (loop.home / f"finish-{project}").unlink()
 
 
+def gone(pid):
+    """Whether a process has ended. Linux: one that nobody has waited for yet has ended too."""
+    if proc.WINDOWS:
+        return claim._gone(f"run-{pid}-0")
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] == "Z"
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+
+
 def rows(loop, *types):
     return [r for r in events(loop.folder) if r["type"] in types]
 
@@ -208,6 +225,8 @@ def test_two_projects_two_workers_and_a_held_third():
         loop.tick()
         assert running(loop) == [("demo", "001-page"), ("other", "002-page")]
         assert all(child.poll() is None for child in loop.children.values()), "two at once"
+        if not proc.WINDOWS:  # so that what stops the scheduler, a Ctrl-C too, does not stop them
+            assert all(os.getsid(child.pid) == child.pid for child in loop.children.values())
         loop.tick()  # the same reason again is not a second row
         assert [(r["project"], r["job"], r["why"]) for r in rows(loop, "refuse")] == [
             ("third", "#3", "max_jobs 2 reached")]
@@ -262,6 +281,42 @@ def test_a_failing_job_backs_off_then_goes_to_a_person():
             ended(loop)
 
 
+def test_a_job_that_cannot_be_handed_over_does_not_hold_the_next_one():
+    limit = {"demo/001-page": {"stage": "build", "failures": 5, "next_at": T}}
+    with factory(demo={"issues": [1, 2], "fails": ["stop"]}) as loop:
+        make_job(loop, "demo", 1)
+        put(loop.folder, "backoff.json", limit)
+        for after, times in ((0, 1), (599, 1), (600, 1), (700, 2)):  # 600: the other worker runs
+            with at(T + after):
+                loop.tick()
+                if after == 600:
+                    finish(loop, "demo", 0, "done")
+                assert calls(loop, "demo").count("job stop 001-page") == times, after
+                assert held(loop.folder, "demo") is None
+        assert [r["job"] for r in rows(loop, "dispatch")] == ["002-page", "002-page"]
+        assert rows(loop, "refuse")[0]["why"] == "job stop 001-page: job: stop failed", rows(loop, "refuse")
+        assert claims(loop, "demo").keys() == {"002-page"} and scheduler.read(loop.folder, "backoff.json") == limit
+    real = dict(scheduler.TIMEOUTS)
+    with factory(demo={"issues": [1, 2], "hangs": ["stop"]}) as loop:  # that does hold the project, for ten minutes
+        make_job(loop, "demo", 1)
+        put(loop.folder, "backoff.json", limit)
+        scheduler.TIMEOUTS["job stop"] = 2
+        try:
+            with at(T):
+                loop.tick()
+                assert held(loop.folder, "demo") == ("command", T + 600) and claims(loop, "demo") == {}
+            with at(T + 600):
+                loop.tick()
+                assert running(loop) == [("demo", "002-page")], "the same job hung again before another had its turn"
+        finally:
+            scheduler.TIMEOUTS.update(real)
+
+
+def test_the_time_each_command_gets():
+    assert scheduler.TIMEOUTS.items() >= {"run --preamble": 300, "run --room": 30, "job queue": 30, "job create": 600,
+                                          "job stop": 30}.items()
+
+
 def test_a_new_stage_starts_a_new_count():
     with factory(demo={"issues": [1], "work": [1, "failed", None]}) as loop:
         for after, stage in ((0, "build"), (300, "build"), (301, "gate"), (601, "gate")):
@@ -292,8 +347,8 @@ def test_a_hung_preamble_pauses_only_its_project():
             scheduler.TIMEOUTS.update(real)
         hung, = rows(loop, "timeout")
         assert hung["project"] == "demo" and "run --preamble did not end within 5 seconds" in hung["why"], hung
-        pid = (loop.home / "pid-demo").read_text()
-        assert claim._gone(f"run-{pid}-0"), "the hung process still runs"
+        for pid in json.loads((loop.home / "pid-demo").read_text()):  # it, and a process it started
+            wait_for(lambda: gone(pid))
         assert calls(loop, "demo") == ["run --preamble"]
         with at(T + 599):
             loop.tick()
@@ -359,13 +414,13 @@ class Ended:
     kill = wait = lambda *_: None
 
 
-def after_result(loop, result, stage="build"):
-    """Reap a demo worker that left this result (None for none), as (its owner, its exit row)."""
+def after_result(loop, result, stage="build", job=None):
+    """Reap a demo worker that left this result (None for none), as (its owner, its exit row). job: its job.json."""
     owner = f"sched-1-aaaaaaaa-{len(rows(loop, 'exit')) + 1}"
     jobs = loop.home / "work" / "demo" / "jobs"
     if not (jobs / "001-page").exists():
         make_job(loop, "demo", 1)
-    put(jobs / "001-page", "job.json", {"id": "001-page", "issue": 1, "stage": stage})
+    put(jobs / "001-page", "job.json", {"id": "001-page", "issue": 1, "stage": stage} if job is None else job)
     (jobs / "claims" / "001-page.json").unlink(missing_ok=True)
     assert claim.claim(jobs, "001-page", owner, 300)[0]
     loop.children[owner] = Ended()
@@ -411,6 +466,60 @@ def test_a_job_that_got_on_loses_its_backoff():
         assert scheduler.read(loop.folder, "backoff.json") == {}
 
 
+def test_a_backoff_grows_to_an_hour_and_no_further():
+    with factory({"max_failed_dispatches": 20}, demo={}) as loop, at(T):
+        waits = []
+        for _ in range(7):
+            after_result(loop, {"code": 1, "kind": "failed"})
+            waits.append(scheduler.read(loop.folder, "backoff.json")["demo/001-page"]["next_at"] - T)
+        assert waits == [300, 600, 1200, 2400, 3600, 3600, 3600]
+
+
+def test_a_pause_runs_from_when_the_worker_ended():
+    late = MIDNIGHT + 8 * 3600  # when it is reaped: a tick can last long, and a scheduler can be down
+    for code, kind, ended_at, until, want in (
+            (3, "daily", MIDNIGHT - 10, None, None), (3, "daily", MIDNIGHT, None, ("daily", MIDNIGHT + 86400)),
+            (9, "daily-held", MIDNIGHT - 10, None, None), (11, "isolation", T, None, ("isolation", None)),
+            (8, "ci", late - 7200, None, None), (8, "ci", late - 500, None, ("ci", late + 100)),
+            (4, "quota", late - 7200, late - 1, None), (4, "quota", late - 7200, late + 50, ("quota", late + 50)),
+            (4, "quota", late - 1800, None, None), (4, "quota", late - 1700, None, ("quota", late + 100)),
+            (4, "quota", late - 1700, late - 1701, ("quota", late + 100))):  # a reset before its exit is no reading
+        for said in (ended_at, scheduler.utc(ended_at)):
+            with factory(demo={}) as loop, at(late):
+                after_result(loop, {"code": code, "kind": kind, "at": said, "until": until})
+                assert held(loop.folder, "demo") == want, (kind, said, until)
+    for unknown in (None, "now", True, [], "2023-11-14", float("nan"), T - 1, late + 1, 10 ** 400):
+        with factory(demo={}) as loop, at(late):  # then from now: never a shorter pause
+            after_result(loop, {"code": 3, "kind": "daily", "at": unknown})
+            assert held(loop.folder, "demo") == ("daily", MIDNIGHT + 86400), unknown
+
+
+def test_a_stage_that_cannot_be_read_is_not_another_stage():
+    entry = {"stage": "build", "failures": 4, "next_at": T}
+    for text in ("", "{", "[]", "{}", "null", '{"stage": 5}', "[" * 100_000):
+        with factory(demo={}) as loop, at(T):
+            put(loop.folder, "backoff.json", {"demo/001-page": entry})
+            after_result(loop, {"code": 1, "kind": "failed"}, job=text)
+            assert scheduler.read(loop.folder, "backoff.json") == {
+                "demo/001-page": {"stage": "build", "failures": 5, "next_at": T + 3600}}, text[:20]
+    with factory({"max_failed_dispatches": 3}, demo={"issues": [1], "work": [1, "failed", None],
+                                                     "rows": "resume\t1\t001-page\tbuild\tround 1\n"}) as loop:
+        make_job(loop, "demo", 1)
+        started = []
+        for after in (0, 15, 299, 300, 315, 899, 900, 2100):
+            with at(T + after):
+                loop.tick()
+                if loop.children:
+                    started.append(after)
+                    ended(loop)
+                    good = (loop.home / "work/demo/jobs/001-page/job.json").read_text()
+                    put(loop.home / "work/demo/jobs/001-page", "job.json", good[:-5])
+                    loop.reap()
+                    put(loop.home / "work/demo/jobs/001-page", "job.json", good)
+        assert started == [0, 300, 900] and [r["why"] for r in rows(loop, "fail-limit")] == [
+            "the job failed 3 dispatches in build"]
+
+
 def test_a_result_that_cannot_be_trusted_is_a_crash():
     good = {"code": 0, "kind": "done"}
     with factory(demo={}, other={}) as loop, at(T):
@@ -432,6 +541,31 @@ def test_a_worker_that_wrote_its_result_and_still_runs_keeps_its_slot():
                                                        "until": None, "why": "", "at": "now"})
         loop.tick()
         assert running(loop) == [("demo", "001-page")] and rows(loop, "exit") == []
+
+
+def linger(loop, owner, code, kind):
+    """A worker wrote this result a minute ago, and its process still runs."""
+    result = {"owner": owner, "job": "001-page", "code": code, "kind": kind, "until": None, "why": "", "at": "now"}
+    put(loop.folder / "results", f"{owner}.json", result)
+    os.utime(loop.folder / "results" / f"{owner}.json", (time.time() - scheduler.LINGER,) * 2)
+
+
+def test_a_worker_that_does_not_end_after_its_result_is_ended():
+    for adopted in (False,) if proc.WINDOWS else (False, True):  # Windows: there is none to adopt
+        with factory(demo={"issues": [1]}) as loop, at(T):
+            loop.tick()
+            (owner, child), = loop.children.items()
+            if adopted:
+                wait_for((loop.home / "env-demo").exists)
+                loop.children.clear()
+            linger(loop, owner, 3, "daily")
+            loop.tick()
+            child.wait(60)
+            assert [(r["project"], r["owner"]) for r in rows(loop, "timeout")] == [("demo", owner)]
+            loop.tick()
+            assert [(r["code"], r["owner"]) for r in rows(loop, "exit")] == [(3, owner)]
+            assert running(loop) == [] and claims(loop, "demo") == {}
+            assert held(loop.folder, "demo") == ("daily", MIDNIGHT)
 
 
 def test_a_queue_that_cannot_be_read_pauses_the_project():
@@ -460,6 +594,20 @@ def test_a_queue_that_cannot_be_read_pauses_the_project():
         with factory(demo={"rows": f"new\t1\t-\t-\t{title}\r\nwait\t2\t002-x\tneeds-human\tt\n"}) as loop:
             loop.tick()
             assert running(loop) == [("demo", "001-page")], ascii(title)
+
+
+def test_a_queue_that_is_too_long_is_not_used_in_part():
+    row, wait = "resume\t1\t001-page\tbuild", "wait\t2\t002-page\tneeds-human\t{}\n"
+    first = wait.format("x" * 70) * 9000
+    first += wait.format("x" * (1_000_000 - len(first + wait.format("") + row) + len("ild")))
+    assert (first + row)[:1_000_000].endswith("\tbu"), "cut inside a stage, which is a row that could be one"
+    entry = {"demo/001-page": {"stage": "build", "failures": 4, "next_at": T + 3000}}
+    with factory(demo={"rows": first + row + "\tround 1\n"}) as loop, at(T):
+        make_job(loop, "demo", 1)
+        put(loop.folder, "backoff.json", entry)
+        loop.tick()
+        assert running(loop) == [] and scheduler.read(loop.folder, "backoff.json") == entry
+        assert held(loop.folder, "demo") == ("command", T + 600)
 
 
 def test_a_job_that_cannot_be_created_waits_and_the_next_one_starts():
@@ -645,6 +793,57 @@ def test_state_that_turns_unreadable_stops_dispatch():
             assert running(loop) == [("other", "002-page")] and len(rows(loop, "exit")) == 1, name
 
 
+def test_workers_are_reaped_while_a_state_file_cannot_be_read():
+    for name in ("pauses.json", "backoff.json"):
+        with factory(demo={}) as loop, at(T):
+            put(loop.folder, name, "{")
+            for code, kind in ((0, "done"), (5, "lost"), (6, "drained")):  # nothing of these is kept in it
+                after_result(loop, {"code": code, "kind": kind})
+            assert name in refused(loop.tick), "and nothing is dispatched"
+
+
+def test_an_exit_that_cannot_be_recorded_yet_is_kept_and_counts_once():
+    for name in ("backoff.json", "events.jsonl", "workers.json"):
+        for code, kind, count in ((1, "failed", "failures"), (7, "crash", "crashes")):
+            with factory(demo={}) as loop, at(T):
+                owner = leave_worker(loop, None)
+                loop.begin()
+                put(loop.folder / "results", f"{owner}.json", {"owner": owner, "job": "001-page", "code": code,
+                                                               "kind": kind, "until": None, "why": "", "at": "now"})
+                path = loop.folder / name
+                good = path.read_text() if path.exists() else "{}"
+                path.unlink(missing_ok=True)
+                if name == "events.jsonl":
+                    path.mkdir()
+                else:
+                    put(loop.folder, name, "{")
+                for _ in range(3):
+                    try:
+                        loop.tick()
+                        raise AssertionError(f"{name} was not refused")
+                    except (scheduler.Refused, OSError):
+                        pass
+                if name == "events.jsonl":
+                    path.rmdir()
+                else:
+                    put(loop.folder, name, good)
+                assert running(loop) == [("demo", "001-page")], name
+                loop.tick()
+                assert scheduler.read(loop.folder, "backoff.json")["demo/001-page"][count] == 1, (name, kind)
+                assert [r["kind"] for r in rows(loop, "exit")] == [kind] and running(loop) == [], name
+
+
+def test_nothing_starts_while_no_row_can_be_written():
+    with factory(demo={"issues": [1]}) as loop:
+        (loop.folder / "events.jsonl").mkdir()
+        try:
+            loop.tick()
+            raise AssertionError("it was not refused")
+        except OSError as e:
+            assert "events.jsonl" in str(e)
+        assert calls(loop, "demo") == [] and running(loop) == []
+
+
 def test_each_project_has_its_own_policy_id():
     with factory(demo={"issues": [1]}, other={"issues": [2], "config": {"concurrency": 1}}) as loop:
         loop.tick()
@@ -661,6 +860,77 @@ def test_the_fault_of_one_project_is_its_own():
         assert running(loop) == [("other", "002-page")]
         why, = [r["why"] for r in rows(loop, "refuse")]
         assert why.startswith("AttributeError"), why  # one nobody foresaw: named, and nothing of its project starts
+
+
+def test_a_file_of_one_worker_that_cannot_be_read_stops_no_other_project():
+    def folder_for_result(loop, owner):
+        (loop.folder / "results" / f"{owner}.json").unlink()
+        (loop.folder / "results" / f"{owner}.json").mkdir()
+
+    def locked_result(loop, owner):
+        os.chmod(loop.folder / "results" / f"{owner}.json", 0)
+
+    def deep_job(loop, owner):
+        put(loop.home / "work/demo/jobs/001-page", "job.json", "[" * 100_000)
+
+    def deep_claim(loop, owner):
+        put(loop.home / "work/demo/jobs/claims", "001-page.json", "[" * 100_000)
+
+    def no_claims(loop, owner):
+        claims_ = loop.home / "work/demo/jobs/claims"
+        claims_.rename(claims_.with_name("claims-were-here"))
+        claims_.touch()
+    for spoil, kind in ((folder_for_result, "crash"), (locked_result, "crash"), (deep_job, "failed"),
+                        (deep_claim, "failed"), (no_claims, "failed")):
+        if spoil is locked_result and (proc.WINDOWS or os.geteuid() == 0):
+            continue  # Windows: chmod does not stop a read; nothing stops root's
+        with factory({"max_jobs": 3}, demo={"issues": [1], "work": [1, "failed", None]}, other={"issues": []}) as loop:
+            loop.tick()
+            ended(loop)
+            owner, = loop.children
+            spoil(loop, owner)
+            replan(loop, "demo", issues=[])
+            replan(loop, "other", issues=[2])
+            loop.tick()
+            assert running(loop) == [("other", "002-page")], spoil.__name__
+            assert [(r["owner"], r["kind"]) for r in rows(loop, "exit")] == [(owner, kind)], spoil.__name__
+            loop.begin()  # as a scheduler that starts again: what it cannot remove does not stop it
+
+
+def test_a_claim_that_cannot_be_read_leaves_a_worker_nobody_can_confirm_in_its_place():
+    with factory(demo={"issues": []}, other={"issues": [2]}) as loop:
+        leave_worker(loop, None)
+        put(loop.home / "work/demo/jobs/claims", "001-page.json", "[" * 100_000)
+        loop.tick()
+        assert running(loop) == [("demo", "001-page"), ("other", "002-page")]
+
+
+def test_an_edit_of_the_settings_is_recorded_while_every_project_is_busy():
+    def recorded(loop, file):
+        return [r["after"] for r in proc.policy_revisions(loop.home) if r["file"] == file]
+    with factory(demo={"issues": [1]}) as loop:
+        loop.tick()
+        for most in (3, 2):  # made, and undone
+            central(loop.home, max_jobs=most)
+            loop.tick()
+        assert [c["scheduler"]["max_jobs"] for c in recorded(loop, "config.json")] == [2, 3, 2]
+        for config in (UNTIL_23, {}):
+            put(loop.home / "projects/demo", "config.json", config)
+            with at(T):  # inside that window
+                loop.tick()
+        assert recorded(loop, "projects/demo/config.json") == [{}, UNTIL_23, {}]
+        for bad in ({"scheduler": {**ON, "max_jobs": 99}}, {}):  # refused, and still an edit
+            put(loop.home, "config.json", bad)
+            loop.tick()
+            assert recorded(loop, "config.json")[-1] == bad
+
+
+def test_a_project_named_all_is_never_dispatched():
+    with factory(**{"all": {"issues": [1]}, "demo": {"issues": [2]}}) as loop:
+        for _ in range(2):
+            loop.tick()
+        assert running(loop) == [("demo", "002-page")] and calls(loop, "all") == []
+        assert [(r["project"], r["why"]) for r in rows(loop, "refuse")] == [("all", scheduler.NOT_ALL)]
 
 
 def test_the_loop_needs_the_modes_it_calls():
@@ -737,6 +1007,28 @@ def test_a_crashed_job_needs_the_proof_though_its_claim_is_gone():
         (loop.home / "work/demo/jobs/claims/001-page.json").unlink()  # `factory run` drops expired claims at its start
         loop.tick()
         assert running(loop) == [] and "containers" in rows(loop, "refuse")[-1]["why"]
+
+
+def test_a_crashed_job_needs_the_proof_in_another_stage_too():
+    with factory(demo={"issues": [1], "work": "die", "count": "2"}) as loop:
+        loop.tick()
+        ended(loop)
+        loop.reap()
+        expire(loop, "demo")
+        jobs = loop.home / "work/demo/jobs"
+        assert claim.recover(jobs, "run-1-ab", lambda job: "gate"), "`factory run` drops expired claims at its start"
+        for stage in ("gate", "needs-human", "review"):
+            put(jobs / "001-page", "job.json", {"id": "001-page", "issue": 1, "stage": stage})
+            loop.tick()
+            assert running(loop) == [], stage
+        assert "containers" in rows(loop, "refuse")[-1]["why"]
+        replan(loop, "demo", count="0")
+        loop.tick()
+        assert running(loop) == [("demo", "001-page")]
+        ended(loop)
+        loop.reap()
+        entry = scheduler.read(loop.folder, "backoff.json")["demo/001-page"]
+        assert (entry["stage"], entry["crashes"]) == ("review", 1), "the count is of one stage"
 
 
 def test_without_containers_no_process_of_the_dead_worker_may_be_left():
@@ -870,6 +1162,9 @@ def test_a_restarted_scheduler_adopts_its_workers():
         loop.tick()
         assert scheduler.read(loop.folder, "workers.json") == before and len(before) == 2
         assert rows(loop, "exit") == [] and rows(loop, "refuse")[-1]["why"] == "max_jobs 2 reached"
+        central(loop.home, max_jobs=3, host_cpus=23)
+        loop.tick()
+        assert rows(loop, "refuse")[-1]["why"] == "it would use 24 of host_cpus 23", "their footprints count"
         with (loop.home / "work/demo/run.lock").open("w") as lock:
             assert not proc.try_lock(lock), "a `factory run` could start beside the adopted worker"
         put(loop.home, "finish-demo", [3, "daily", None])
@@ -899,7 +1194,9 @@ def test_a_worker_that_died_with_its_scheduler_crashed():
 def leave_worker(loop, pid):
     """A demo worker with this pid, as another scheduler left it. Its owner."""
     owner = "sched-1-aaaaaaaa-1"
-    jobs, job = make_job(loop, "demo", 1)
+    jobs, job = loop.home / "work/demo/jobs", "001-page"
+    if not (jobs / job).exists():
+        make_job(loop, "demo", 1)
     assert claim.claim(jobs, job, owner, 300)[0]
     put(loop.folder, "workers.json", {owner: {"project": "demo", "job": job, "pid": pid, "started": T,
                                               "footprint": {"cpus": 8, "memory_mb": 16384}}})
@@ -917,6 +1214,17 @@ def test_a_pid_that_is_not_the_worker_blocks_its_job_until_the_claim_expires():
             expire(loop, "demo")
             loop.tick()
             assert [(r["owner"], r["kind"]) for r in rows(loop, "exit")] == [(owner, "crash")], pid
+
+
+def test_a_worker_of_an_earlier_scheduler_takes_up_its_room():
+    with factory({"max_jobs": 3, "host_memory_mb": 32767}, demo={"issues": []}, other={"issues": [2]}) as loop:
+        leave_worker(loop, None)
+        loop.begin()
+        loop.tick()
+        assert rows(loop, "refuse")[-1]["why"] == "it would use 32768 of host_memory_mb 32767"
+        central(loop.home, max_jobs=3, host_memory_mb=32768)
+        loop.tick()
+        assert running(loop) == [("demo", "001-page"), ("other", "002-page")]
 
 
 def test_the_result_of_a_worker_that_cannot_be_confirmed_counts():
@@ -1015,22 +1323,51 @@ def test_a_project_config_that_cannot_be_read_drains_its_worker():
 
 
 def test_nothing_starts_once_a_stop_is_asked_for():
+    commands = ["run --preamble", "job queue --read", "run --room", "job create 1"]
     for stop in ("work/.scheduler/stop", "work/demo/stop"):
-        with factory(demo={"issues": [1], "creating": stop}) as loop:  # it comes while `job create` runs
-            loop.tick()
-            assert "job create 1" in calls(loop, "demo") and running(loop) == [] and claims(loop, "demo") == {}, stop
-            assert rows(loop, "refuse")[-1]["why"] == f"{stop} exists"
+        for n, command in enumerate(commands, 1):  # it comes while this one runs
+            with factory(demo={"issues": [1], "touch": {" ".join(command.split()[:2]): stop}}) as loop:
+                loop.tick()
+                assert calls(loop, "demo") == commands[:n], (stop, command)
+                assert running(loop) == [] and claims(loop, "demo") == {}, (stop, command)
+                assert rows(loop, "refuse")[-1]["why"] == f"{stop} exists"
+                assert held(loop.folder, "demo") is None, "a stop is not a failure"
     with factory(demo={"issues": [1]}, other={"issues": [2]}) as loop:
         (loop.folder / "stop").touch()
         loop.tick()
         assert running(loop) == [] and calls(loop, "demo") == calls(loop, "other") == []
 
 
+def test_a_stop_that_comes_while_a_job_is_claimed_starts_nothing():
+    with factory(demo={"issues": [1], "count": "0"}) as loop:
+        jobs, job = make_job(loop, "demo", 1)
+        claim.claim(jobs, job, "sched-1-aaaaaaaa-1", 300)
+        expire(loop, "demo")
+        loop.leftovers = lambda *_: (loop.home / "work/demo/stop").touch()  # it comes while the launcher counts
+        loop.tick()
+        assert running(loop) == [] and claims(loop, "demo") == {} and "--worker" not in str(calls(loop, "demo"))
+        assert rows(loop, "refuse")[-1]["why"] == "work/demo/stop exists"
+
+
+def test_a_stop_reaches_other_workers_before_the_next_command():
+    for stop, command, then in (("work/.scheduler/stop", "job queue", []),
+                                ("work/other/stop", "run --preamble", ["dispatch"])):
+        with factory(demo={"issues": []}, other={"issues": [2]}) as loop:
+            loop.tick()
+            owner, = loop.workers()
+            replan(loop, "demo", issues=[1], touch={command: stop})
+            loop.prepared.clear()
+            loop.tick()
+            assert drained(loop) == [owner], "it waited for the whole tick"
+            assert [r["type"] for r in rows(loop, "drain", "dispatch")] == ["dispatch", "drain", *then], stop
+
+
 def test_a_stop_reaches_the_workers_whatever_cannot_be_read():
-    for name in ("pauses.json", "backoff.json", "events.jsonl"):
+    for name in ("pauses.json", "backoff.json", "events.jsonl", "workers.json"):
         with factory(demo={"issues": [1]}, other={"issues": [2]}) as loop:
             loop.tick()
             finish(loop, "other", 1, "failed")
+            owner, = [o for o, w in loop.workers().items() if w["project"] == "demo"]
             (loop.folder / name).unlink(missing_ok=True)
             if name == "events.jsonl":
                 (loop.folder / name).mkdir()  # no row can be written
@@ -1042,8 +1379,45 @@ def test_a_stop_reaches_the_workers_whatever_cannot_be_read():
                 raise AssertionError(f"{name} was not refused")
             except (scheduler.Refused, OSError):
                 pass
-            owner, = [o for o, w in loop.workers().items() if w["project"] == "demo"]
             assert owner in drained(loop), name
+
+
+def test_the_stop_file_ends_the_scheduler_whatever_cannot_be_read():
+    real = scheduler.TICK
+    for name in ("backoff.json", "events.jsonl", "workers.json"):
+        with factory(demo={"issues": [1]}, other={"issues": [2]}) as loop:
+            scheduler.TICK = 0.2
+            serving = threading.Thread(target=scheduler.serve, args=[loop.home], daemon=True)
+            serving.start()
+            path = loop.folder / name
+            try:
+                wait_for(lambda: len(loop.workers()) == 2 and all(w["pid"] for w in loop.workers().values()))
+                before = loop.workers()
+                wait_for((loop.folder / "status.json").exists)  # written after the rows of a tick
+                good = path.read_text() if path.exists() else "{}"
+                while name == "events.jsonl" and not path.is_dir():  # the scheduler may be writing to it
+                    with suppress(OSError):
+                        path.unlink(missing_ok=True)
+                        path.mkdir()
+                if name != "events.jsonl":
+                    put(loop.folder, name, "{")
+                put(loop.home, "finish-other", [1, "failed", None])  # its count has to go to backoff.json
+                wait_for(lambda: gone(next(w["pid"] for w in before.values() if w["project"] == "other")))
+                (loop.folder / "stop").touch()
+                serving.join(60)
+                assert not serving.is_alive(), f"{name}: it did not end"
+                assert all(gone(w["pid"]) for w in before.values()), name
+            finally:
+                path.rmdir() if path.is_dir() else None
+                put(loop.folder, name, "" if name == "events.jsonl" else good)
+                (loop.folder / "stop").touch()
+                serving.join(60)
+                scheduler.TICK = real
+            assert ("other", "002-page") in running(loop), "what could not be recorded is not forgotten"
+            loop.begin()  # the next start
+            loop.tick()
+            assert running(loop) == [] and claims(loop, "demo") == claims(loop, "other") == {}, name
+            assert scheduler.read(loop.folder, "backoff.json")["other/002-page"]["failures"] == 1, name
 
 
 def test_the_stop_file_drains_every_worker_and_the_scheduler_ends():

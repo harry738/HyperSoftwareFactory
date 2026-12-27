@@ -554,9 +554,11 @@ def test_nothing_starts_until_the_operator_turns_it_on():
         assert res.returncode == 1 and "scheduler.enabled" in res.stderr, res.stdout + res.stderr
     put(top, "config.json", {"scheduler": {"enabled": True, "max_jobs": 11}})
     assert "scheduler.max_jobs" in cli(top).stderr
-    put(top, "config.json", "{")
-    res = cli(top)
-    assert res.returncode == 1 and "config.json" in res.stderr and "Traceback" not in res.stderr, res.stderr
+    for text in ("{", "[" * 100_000, '{"a":' * 100_000):
+        put(top, "config.json", text)
+        res = cli(top)
+        assert res.returncode == 1 and "config.json" in res.stderr and "Traceback" not in res.stderr, res.stderr[-300:]
+        assert res.stderr.startswith("scheduler: ") and len(res.stderr.splitlines()) == 1, res.stderr[-300:]
     assert sorted(p.name for p in folder.iterdir()) == ["scheduler.lock"], "a refused start left something behind"
 
 

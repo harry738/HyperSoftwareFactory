@@ -18,7 +18,7 @@ Its state is in $FACTORY_HOME/work/.scheduler/, a name no project can have:
   events.jsonl    one row per event, appended under events.lock
   status.json     what runs, what waits and why, rewritten at every tick for the dashboard
   results/        <owner>.json: how a worker ended, {"owner", "job", "code", "kind", "until", "why", "at"}, which it
-                  writes just before it exits
+                  writes just before it exits. "at", when that is, is in epoch seconds, or written as in events.jsonl
   logs/           <owner>.log: what a worker printed
   drain/          <owner>, empty: that worker is to stop at its next step (exit 6), which leaves its job where it is
   stop            made and deleted by the operator only: no scheduler starts while it is there, and one that runs drains
@@ -26,7 +26,9 @@ Its state is in $FACTORY_HOME/work/.scheduler/, a name no project can have:
 
 Times in the first three are epoch seconds. They change only under workers.lock, which comes just before events.lock in
 the lock order, each written in one replace. One that cannot be read, or holds anything but valid entries, each once,
-is never guessed at: the scheduler does not start, and every command says which file and key.
+is never guessed at: the scheduler does not start, and every command says which file and key. One that turns so while
+it runs stops all dispatch. A worker that ends is reaped all the same, unless that file must hold what its exit means
+(a pause, a count): it keeps its entry until it can, so nothing is forgotten.
 
 Every 15 seconds it reaps the workers that ended and, project by project in turn, runs `run --preamble` (at most every
 five minutes), reads `job queue --read` and starts at most one worker, `run --worker <job>`, for the first job that is
@@ -34,6 +36,9 @@ let through: not in backoff, within max_jobs and the declared host, with budget 
 worker's owner name. The worker gets that name as FACTORY_WORKER_OWNER and the lease as FACTORY_LEASE_SECONDS. The
 scheduler holds work/<project>/run.lock for as long as a worker runs, so `factory run` is refused beside it. It never
 runs a stage, never writes job.json and never imports run.
+
+A pause runs from when the worker ended, however late it is reaped. A worker that wrote its result and still runs a
+minute later is killed.
 
 A worker that ends without a valid result file crashed. Its claim is left to expire, and its job starts again, in the
 stage it was in, only once nothing that worker started is left: the launcher counts no container of the job or, without
@@ -64,6 +69,8 @@ import claim
 import proc
 
 ALL = "all"  # the pauses.json key that holds every project
+NOT_ALL = f"a project cannot be named {ALL!r} here: pauses.json uses that name for every project"
+UNKNOWN = "unknown"  # the stage of a job whose job.json could not be read
 
 
 class Refused(Exception):
@@ -174,6 +181,14 @@ def _load(path, looks=3):
         return _load(path, looks - 1) if looks > 1 else {}
 
 
+def _parsed(path):
+    """The JSON in a file that another process replaces whole. Raises OSError or ValueError."""
+    try:
+        return json.loads(_patiently(lambda: path.read_text(encoding="utf-8")))
+    except RecursionError:
+        raise ValueError(f"{path} is nested too deep") from None
+
+
 def read(folder, name):
     """A state file's entries, {} when there is no file. Raises Refused, naming the file and the key, for one it
     cannot read or that holds anything but valid entries."""
@@ -268,7 +283,7 @@ def started(home):
         if os.path.lexists(folder / "stop"):  # a link to nothing is there too
             raise Refused("work/.scheduler/stop exists; delete it to start the scheduler")
         if os.path.lexists(home / "projects" / ALL):
-            raise Refused(f"a project cannot be named {ALL!r} here: pauses.json uses that name for every project")
+            raise Refused(NOT_ALL)
         for name in STATE:
             read(folder, name)
         yield folder
@@ -292,6 +307,13 @@ SETTINGS = {  # what the central scheduler block may set -> (its default, what i
     "max_reclaims": (2, *_between(0, 5)),
     "max_failed_dispatches": (5, *_between(1, 20)),
 }
+
+
+def central_config(home):
+    try:
+        return proc.central_config(home)
+    except RecursionError:
+        raise Refused(f"{home / 'config.json'} is nested too deep; fix or remove it") from None
 
 
 def scheduler_settings(central):
@@ -397,21 +419,24 @@ def drop_expired(folder):
             del pauses[scope]
 
 
-def pause_for_exit(folder, project, code, why, until=None):
+def pause_for_exit(folder, project, code, why, until=None, ended=None):
     """Pause what a worker of `project` that exited with `code` says must wait. until is the epoch second it reported
-    (a quota reset) or None. The pause is kept in pauses.json, so it outlives the scheduler. It stands beside those of
+    (a quota reset) or None. The pause runs from `ended`, when the worker exited (None: now), and one that is over by
+    now is none. It is kept in pauses.json, so it outlives the scheduler. It stands beside those of
     another kind, so lifting one never lifts the other, and never replaces one of its own kind that lasts longer.
     Raises when it could not be written: then nothing is paused, and nothing may be dispatched. It comes before its
     row, unlike a lift, so it holds even when the row could not be written, which raises too."""
     if code not in EXIT_PAUSES:
         return
     kind, everyone = EXIT_PAUSES[code]
-    t = now()
+    t = now() if ended is None else ended
     midnight = (t // 86400 + 1) * 86400  # the next 00:00 UTC
     until = {"daily": midnight, "daily-held": midnight, "ci": t + CI_DOWN, "isolation": None,
              "command": t + COMMAND_DOWN,
              "quota": until if _epoch(until) and until > t else t + QUOTA_BLIND}[kind]
     pause = {"why": why if _text(why) else f"a worker exited with {code}", "until": until, "kind": kind}
+    if not in_force(pause):
+        return
     scope = ALL if everyone else project
     with _locked(folder, "workers.lock"):  # for the row too, so no lift's row comes between
         pauses = read(folder, "pauses.json")
@@ -504,13 +529,15 @@ def in_window(windows, now_utc):
 
 BIN = Path(__file__).resolve().parent  # tests point it at stand-ins
 PYTHON = [sys.executable, "-X", "utf8"]  # Windows: with it, proc.setup() needs no second process
-TICK, PREAMBLE_EVERY, HOLD, KEEP_LOGS = 15, 300, 600, 14 * 86400  # seconds
+TICK, PREAMBLE_EVERY, HOLD, LINGER, KEEP_LOGS = 15, 300, 600, 60, 14 * 86400  # seconds
+MOST = 1_000_000  # bytes a command may print
 TIMEOUTS = {"run --preamble": 300, "run --room": 30, "job queue": 30, "job create": 600, "job advance": 60,
             "job stop": 30, "pr.max_open": 60, "launch count": 30}
 KINDS = {0: "done", 1: "failed", 3: "daily", 4: "quota", 5: "lost", 6: "drained", 7: "crash", 8: "ci",
          9: "daily-held", 10: "wait", 11: "isolation"}  # a worker's exit codes
 STOP = "stop"  # the operator's file, in work/.scheduler for everything and in work/<project> for one project
 CRASH, KEEPS_CLAIM = 7, (5, 7)  # lost: the claim is another's; crash: it holds the job until it expires
+COUNTS = (1, 10, CRASH)  # what backoff.json must hold
 ACTIONS = ("new", "resume", "hold", "wait", "skip")  # the first column of `job queue`
 NEEDS = {"run": ("--worker", "--preamble", "--room"), "job": ("queue --read", "FACTORY_WORKER_OWNER"),
          "launcher": ("containers_per_job", "`count`")}
@@ -522,6 +549,10 @@ import capacity
 config = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
 sys.exit(1 if capacity.held(config, Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5]) else 0)
 """
+
+
+class Hung(Refused):
+    """A command did not end in time."""
 
 
 def _said(e):
@@ -545,6 +576,28 @@ def ready(central):
     if gone := missing(central):
         raise Refused(f"this engine cannot run it yet (RM-014): no {', no '.join(gone)}")
     return settings
+
+
+def _ended(at, started):
+    """When a worker wrote its result, from its `at`: epoch seconds, or the text utc() makes. None, which is now, for
+    one that cannot be so: no pause gets shorter for it."""
+    if isinstance(at, str):
+        try:
+            at = datetime.strptime(at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            return None
+    return at if _epoch(at) and int(started) <= at <= now() else None
+
+
+def _in_stage(entry, stage):
+    """A job's backoff entry now that the job is in `stage` (None: it cannot be told, which is no other stage), {} when
+    nothing is left of it. Its counts are of one stage. That a worker crashed is kept: the entry may be all that says
+    so, and what that worker started must be gone before the job starts again, whatever its stage."""
+    if stage in (None, entry["stage"]) or entry["stage"] == UNKNOWN:
+        return {**entry, "stage": stage or entry["stage"]}
+    if "crashed" in entry:
+        return {"stage": stage, "failures": 0, "next_at": now(), "crashed": entry["crashed"]}
+    return {}
 
 
 def _last_line(*texts):
@@ -575,7 +628,7 @@ class Loop:
 
     def __init__(self, home, folder):
         self.home, self.folder = home, folder
-        self.central, self.settings = {}, scheduler_settings({})
+        self.central, self.settings, self.seen = {}, scheduler_settings({}), {}  # seen: the last workers.json
         self.children, self.locks = {}, {}  # owner -> its Popen; project -> its open run.lock
         self.prepared, self.held = {}, {}  # project -> its last preamble; (project, issue) -> not before this time
         self.refused, self.said = {}, {}  # (project, job) -> why it did not start, at this tick and at the last one
@@ -589,8 +642,9 @@ class Loop:
         workers = self.workers()
         for name in ("results", "drain", "logs"):
             for path in (self.folder / name).iterdir():
-                if path.stem not in workers and (name != "logs" or path.stat().st_mtime < now() - KEEP_LOGS):
-                    path.unlink()
+                with suppress(OSError):  # one that cannot be removed is in nobody's way
+                    if path.stem not in workers and (name != "logs" or path.stat().st_mtime < now() - KEEP_LOGS):
+                        path.unlink()
         for owner, w in workers.items():
             if self.confirmed(owner, w):
                 log(self.folder, "adopt", project=w["project"], job=w["job"], owner=owner, pid=w["pid"])
@@ -601,11 +655,16 @@ class Loop:
         try:
             self.reap()
         finally:  # a stop reaches the workers whatever cannot be read
-            self.each_worker(self.drain)
+            self.each_worker(self.known(), self.drain)
         drop_expired(self.folder)
+        for name in STATE:
+            read(self.folder, name)
+        with (self.folder / "events.jsonl").open("ab"):  # nothing starts without its row
+            pass
         self.said, self.refused = self.refused, {}
         try:
-            self.central = proc.central_config(self.home)
+            self.central = central_config(self.home)
+            proc._revise(self.home, "config.json", self.central)  # an edit is on record, whatever may start
             self.settings, off = ready(self.central), None
         except Exception as e:
             off = _said(e)
@@ -626,13 +685,30 @@ class Loop:
         self.write_status()
 
     def workers(self):
-        return read(self.folder, "workers.json")
+        self.seen = read(self.folder, "workers.json")
+        return self.seen
 
-    def each_worker(self, act):
+    def known(self):
+        """The workers, as they were last seen when workers.json cannot be read now: only this process changes it."""
+        with suppress(Refused):
+            self.workers()
+        return self.seen
+
+    @contextmanager
+    def entries(self):
+        with changed(self.folder, "workers.json") as entries:
+            yield entries
+        self.seen = entries
+
+    def busy(self):
+        """Whether a worker may still run."""
+        return any(self.alive(owner, w) for owner, w in self.known().items())
+
+    def each_worker(self, workers, act):
         """act(owner, entry) for every worker. One that it fails for keeps no other from it: that error is raised once
         the others are done."""
         trouble = None
-        for owner, w in self.workers().items():
+        for owner, w in workers.items():
             try:
                 act(owner, w)
             except Exception as e:
@@ -645,6 +721,8 @@ class Loop:
 
     def shut(self, project):
         """Why a project may not work now, so that it takes no job and its worker stops at its next step, or None."""
+        if project == ALL:  # it came after the start, which refuses one
+            return NOT_ALL
         for stop in (f"work/.scheduler/{STOP}", f"work/{project}/{STOP}"):
             if os.path.lexists(self.home / stop):  # a link to nothing is there too
                 return f"{stop} exists"
@@ -689,7 +767,12 @@ class Loop:
 
     def call(self, project, what, *args, argv=None, stdin="", owner=None):
         """Run one command of the engine for a project: (exit code, stdout, stderr). One that does not end in time is
-        killed with all it started, and its project waits ten minutes: that raises Refused."""
+        killed with all it started, which raises Hung, and one that prints more than MOST bytes is not used in part:
+        its project waits ten minutes after either. A stop never waits for more than one command: before each, every
+        worker that must stop is told so, and none runs for a project that may not work now."""
+        self.each_worker(self.known(), self.drain)
+        if why := self.shut(project):
+            raise Refused(why)
         script, command = what.split(" ") if argv is None else ("", "")
         argv = argv or [*PYTHON, str(BIN / script), command, *args]
         # Files, not pipes: a process it leaves behind cannot keep this one waiting for the end of its output.
@@ -708,11 +791,13 @@ class Loop:
                 why = f"{what} did not end within {TIMEOUTS[what]} seconds"
                 pause_for_exit(self.folder, project, "command", why)
                 log(self.folder, "timeout", project=project, why=why)
-                raise Refused(why) from None
+                raise Hung(why) from None
             texts = []
             for f in (out, err):
                 f.seek(0)
-                texts.append(f.read(1_000_000).decode("utf-8", "replace"))
+                texts.append(f.read(MOST).decode("utf-8", "replace"))
+            if out.read(1):
+                self.failed(project, what, f"it printed more than {MOST} bytes")
         return code, *texts
 
     def failed(self, project, what, *texts, code="command"):
@@ -748,7 +833,7 @@ class Loop:
         code, out, _ = self.call(project, "run --room", *job)
         try:
             return None if code else json.loads(out)
-        except ValueError:
+        except (ValueError, RecursionError):
             return None
 
     def create(self, project, config, issue):
@@ -774,6 +859,8 @@ class Loop:
         if why := self.shut(project):
             return self.refuse(project, None, why)
         config = project_config(self.home, project)
+        # On the rows of claim.py and of all that runs for it. As every run does, it records a config that changed.
+        os.environ["FACTORY_POLICY"] = proc.record_policy(self.home, project, self.central, config)
         if sum(w["project"] == project for w in self.workers().values()) >= self.settings["max_jobs_per_project"]:
             return
         pause = paused(self.folder, project)
@@ -785,19 +872,24 @@ class Loop:
         self.locks[project] = (folder / "run.lock").open("w")
         if not proc.try_lock(self.locks[project]):
             return self.refuse(project, None, "its run.lock is held: a `factory run`, or a worker that is ending")
-        # On the rows of claim.py and of all that runs for it. As every run does, it records a config that changed.
-        os.environ["FACTORY_POLICY"] = proc.record_policy(self.home, project, self.central, config)
         self.preamble(project)
         rows = self.queue(project)
         with changed(self.folder, "backoff.json") as backoff:
             for _, _, job, stage in rows:  # another stage, or a person has it: its count starts again
-                if backoff.get(f"{project}/{job}", {}).get("stage", stage) != stage:
-                    del backoff[f"{project}/{job}"]
+                if entry := backoff.get(key := f"{project}/{job}"):
+                    backoff[key] = _in_stage(entry, stage)
+                    if not backoff[key]:
+                        del backoff[key]
         for action, issue, job, stage in rows:
-            if action in ("new", "resume") and (
-                    self.dispatch(project, config, issue, None if action == "new" else job, stage)
-                    or paused(self.folder, project)):
-                return
+            if action not in ("new", "resume"):
+                continue
+            try:
+                if self.dispatch(project, config, issue, None if action == "new" else job, stage) or paused(
+                        self.folder, project):
+                    return
+            except Hung:  # once the project's ten minutes are over, another job has its turn first
+                self.held[project, issue] = now() + 2 * HOLD
+                raise
 
     def dispatch(self, project, config, issue, job, stage):
         """Start the worker of one queue row, whose job is None when it is new. Returns whether it runs."""
@@ -807,9 +899,11 @@ class Loop:
         if entry := read(self.folder, "backoff.json").get(f"{project}/{job}"):
             failures, crashes = entry["failures"], entry.get("crashes", 0)
             if failures >= self.settings["max_failed_dispatches"]:
-                return self.hand_over(project, job, "fail-limit", f"the job failed {failures} dispatches in {stage}")
+                return self.hand_over(project, issue, job, "fail-limit",
+                                      f"the job failed {failures} dispatches in {stage}")
             if crashes > self.settings["max_reclaims"]:
-                return self.hand_over(project, job, "reclaim-limit", f"the worker crashed {crashes} times in {stage}")
+                return self.hand_over(project, issue, job, "reclaim-limit",
+                                      f"the worker crashed {crashes} times in {stage}")
             if entry["next_at"] > now():
                 return False
         size, workers = footprint(self.central, config, self.settings), self.workers().values()
@@ -833,16 +927,18 @@ class Loop:
                 if code:
                     self.held[project, issue] = now() + HOLD
                     raise Refused(f"job advance {job} intake: {_last_line(err, out)}")
-            with changed(self.folder, "workers.json") as entries:  # before it runs, so that none runs unseen
+            if why := self.shut(project):  # so may what take() did
+                raise Refused(why)
+            with self.entries() as entries:  # before it runs, so that none runs unseen
                 entries[owner] = {"project": project, "job": job, "pid": None, "started": now(), "footprint": size}
             child = self.spawn(project, job, owner)
         except BaseException:
             claim.release(self.jobs(project), job, owner)
-            with changed(self.folder, "workers.json") as entries:
+            with self.entries() as entries:
                 entries.pop(owner, None)
             raise
         self.children[owner], self.last = child, project
-        with changed(self.folder, "workers.json") as entries:
+        with self.entries() as entries:
             entries[owner]["pid"] = child.pid
         log(self.folder, "dispatch", project=project, job=job, owner=owner, stage=stage, pid=child.pid,
             policy=os.environ["FACTORY_POLICY"])
@@ -892,15 +988,18 @@ class Loop:
                                     start_new_session=not proc.WINDOWS,
                                     pass_fds=() if proc.WINDOWS else (self.locks[project].fileno(),))
 
-    def hand_over(self, project, job, kind, why):
-        """A job past a limit goes to the operator. Until `job stop` has done that it is not started. Returns False."""
+    def hand_over(self, project, issue, job, kind, why):
+        """A job past a limit goes to the operator. Until `job stop` has done that, which is asked for again every ten
+        minutes, it is not started, and it holds no other job of the project up. Returns False."""
         if owner := self.take(project, job, job):
             try:
                 code, out, err = self.call(project, "job stop", job, stdin=why, owner=owner)
             finally:
                 claim.release(self.jobs(project), job, owner)
             if code:
-                self.failed(project, f"job stop {job}", err, out)
+                self.held[project, issue] = now() + HOLD
+                self.refuse(project, job, f"job stop {job}: {_last_line(err, out)}")
+                return False
             log(self.folder, kind, project=project, job=job, owner=owner, why=why)
             with changed(self.folder, "backoff.json") as backoff:
                 backoff.pop(f"{project}/{job}", None)
@@ -910,7 +1009,12 @@ class Loop:
 
     def reap(self):
         """Do what each worker that ended says. One that cannot be reaped keeps its entry for the next tick."""
-        self.each_worker(lambda owner, w: self.alive(owner, w) or self.settle(owner, w, *self.result(owner, w)))
+        def one(owner, w):
+            if self.alive(owner, w):
+                self.end_idle(owner, w)
+            else:
+                self.settle(owner, w, *self.result(owner, w))
+        self.each_worker(self.workers(), one)
 
     def alive(self, owner, w):
         """Whether a worker may still run. When that cannot be told it does, until it leaves a result or its claim
@@ -920,8 +1024,11 @@ class Loop:
         known = self.confirmed(owner, w)
         if known is not None or (self.folder / "results" / f"{owner}.json").exists():
             return bool(known)
-        with claim._locked(self.jobs(w["project"]), w["job"]) as (_, row):
-            pass
+        try:
+            with claim._locked(self.jobs(w["project"]), w["job"]) as (_, row):
+                pass
+        except Exception:  # its project's fault, which is no other's
+            return True
         return row is claim.UNREADABLE or bool(row) and row["owner"] == owner and row["expires_at"] > time.time()
 
     def confirmed(self, owner, w):
@@ -939,38 +1046,56 @@ class Loop:
             return False
         return line[-3:] == [b"--worker", w["job"].encode(), b""] and _carries(w["pid"], owner) or None
 
-    def result(self, owner, w):
-        """(code, until, why) from the result file of a worker that ended. One that is missing, is not valid or is
-        another's is a crash."""
+    def end_idle(self, owner, w):
+        """Kill a worker that wrote its result a minute ago and still runs. It writes that just before it exits, so
+        nothing is left for it to do, and it holds what others wait for. Once it is gone it is settled."""
         try:
-            r = json.loads(_patiently(lambda: (self.folder / "results" / f"{owner}.json").read_text(encoding="utf-8")))
+            age = time.time() - (self.folder / "results" / f"{owner}.json").stat().st_mtime
+        except OSError:
+            return
+        if abs(age) >= LINGER and (owner in self.children or self.confirmed(owner, w)):  # abs: as for the preamble
+            proc.kill_tree(self.children[owner].pid if owner in self.children else w["pid"])
+            log(self.folder, "timeout", project=w["project"], job=w["job"], owner=owner,
+                why=f"it still ran {LINGER} seconds after its result, and was killed")
+
+    def result(self, owner, w):
+        """(code, until, why, when) from the result file of a worker that ended. One that is missing, cannot be read,
+        is not valid or is another's is a crash."""
+        try:
+            r = _parsed(self.folder / "results" / f"{owner}.json")
         except FileNotFoundError:
-            return CRASH, None, "it ended without a result"
-        except (ValueError, RecursionError):
-            r = None
+            return CRASH, None, "it ended without a result", None
+        except (OSError, ValueError):
+            return CRASH, None, "its result cannot be read", None
         if not (isinstance(r, dict) and (r.get("owner"), r.get("job")) == (owner, w["job"])):
-            return CRASH, None, "its result is not valid, or not its own"
+            return CRASH, None, "its result is not valid, or not its own", None
         code, until = r.get("code"), r.get("until")
         if type(code) is not int or r.get("kind") != KINDS.get(code, ...) or not (until is None or _epoch(until)):
-            return CRASH, None, "its result is not valid"
-        return code, until, r["why"] if _text(r.get("why")) else None
+            return CRASH, None, "its result is not valid", None
+        return code, until, r["why"] if _text(r.get("why")) else None, _ended(r.get("at"), w["started"])
 
-    def settle(self, owner, w, code, until, why):
-        """Apply a worker's exit, then drop its entry. Stopped halfway, it is done again: a failure may then count
-        twice, never not at all."""
+    def settle(self, owner, w, code, until, why, ended):
+        """Apply a worker's exit and drop its entry. While one of the files it goes to cannot be read or written
+        nothing is counted, and the entry stays for a later tick. Killed between the last two of them, it counts a
+        failure twice, never not at all."""
         project, job = w["project"], w["job"]
-        try:  # job writes it whole, and the next stage's count is another one
-            path = self.jobs(project) / job / "job.json"
-            stage = json.loads(_patiently(lambda: path.read_text(encoding="utf-8")))["stage"]
+        try:  # job writes it whole
+            stage = _parsed(self.jobs(project) / job / "job.json")["stage"]
         except (OSError, ValueError, LookupError, TypeError):
             stage = None
-        stage = stage if _text(stage) else "unknown"
-        pause_for_exit(self.folder, project, code, why, until)
-        with changed(self.folder, "backoff.json") as backoff:
-            key, fresh = f"{project}/{job}", {"stage": stage, "failures": 0, "next_at": now()}
-            entry = backoff.get(key, fresh)
-            if entry["stage"] != stage:
-                entry = fresh
+        stage = stage if _text(stage) else None
+        pause_for_exit(self.folder, project, code, why, until, ended)
+        with _locked(self.folder, "workers.lock"):
+            entries, key = dict(self.workers()), f"{project}/{job}"
+            try:
+                backoff = read(self.folder, "backoff.json")
+            except Refused:
+                if code in COUNTS:
+                    raise
+                backoff = {}  # this exit adds nothing to it, and what a done job left there goes with its next stage
+            before = json.dumps(backoff)
+            fresh = {"stage": stage or UNKNOWN, "failures": 0, "next_at": now()}
+            entry = _in_stage(backoff.get(key, fresh), stage) or fresh
             if code == 0:
                 backoff.pop(key, None)
             elif code == 1:
@@ -980,16 +1105,20 @@ class Loop:
                 backoff[key] = {**entry, "next_at": now() + HOLD}
             elif code == CRASH:
                 backoff[key] = {**entry, "crashes": entry.get("crashes", 0) + 1, "crashed": owner}
-        log(self.folder, "exit", project=project, job=job, owner=owner, code=code, kind=KINDS[code], stage=stage,
-            why=why, until=until)
-        if code not in KEEPS_CLAIM:
-            with suppress(OSError):  # then the claim expires: no reason to hold up every other project
-                claim.release(self.jobs(project), job, owner)
-        with changed(self.folder, "workers.json") as entries:
             del entries[owner]
-        for left in (f"results/{owner}.json", f"drain/{owner}"):
-            (self.folder / left).unlink(missing_ok=True)
+            with logged(self.folder, "exit", project=project, job=job, owner=owner, code=code, kind=KINDS[code],
+                        stage=stage or UNKNOWN, why=why, until=until):
+                if json.dumps(backoff) != before:
+                    _write(self.folder, "backoff.json", backoff)
+                _write(self.folder, "workers.json", entries)
+        self.seen = entries
         self.children.pop(owner, None)
+        if code not in KEEPS_CLAIM:
+            with suppress(Exception):  # then the claim expires: no reason to hold up every other project
+                claim.release(self.jobs(project), job, owner)
+        for left in (f"results/{owner}.json", f"drain/{owner}"):
+            with suppress(OSError):
+                (self.folder / left).unlink(missing_ok=True)
 
     def write_status(self):
         """status.json, for the dashboard: what runs, what waits and why, and how much of the host is taken."""
@@ -1007,18 +1136,19 @@ class Loop:
 def serve(home):
     """Run the loop. It starts only when the operator has turned it on and the engine has what it calls."""
     with started(home) as folder:
-        ready(proc.central_config(home))
+        ready(central_config(home))
         loop = Loop(home, folder)
         loop.begin()
         print(f"scheduler: started for {home}", flush=True)
         while True:
+            ends = os.path.lexists(folder / STOP) and not loop.busy()  # the next tick settles what it can of them all
             try:
                 loop.tick()
             except Exception as e:
                 print(f"scheduler: {utc(now())}: {_said(e)}; nothing more was started", flush=True)
-            with suppress(Refused):  # a workers.json that cannot be read may hold a worker
-                if os.path.lexists(folder / STOP) and not loop.workers():
-                    return print(f"scheduler: work/.scheduler/{STOP} exists and no worker is left; it ends", flush=True)
+            if ends and not loop.busy():  # asked again: a stop file that was deleted meanwhile let one start
+                left = f". The next start settles {', '.join(loop.seen)}" if loop.seen else ""
+                return print(f"scheduler: work/.scheduler/{STOP} exists and no worker runs; it ends{left}", flush=True)
             time.sleep(TICK)
 
 
