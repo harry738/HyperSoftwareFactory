@@ -121,9 +121,10 @@ def _once(pairs):
     return data
 
 
-def _load(path):
+def _load(path, looks=3):
     """What a state file holds, {} when there is none. Not proc.json_object, which asks exists() first: that is False
-    for a link to nothing and, on Windows, for a moment while the file is replaced, when only its .part has a name."""
+    for a link to nothing and, on Windows, for a moment while the file is replaced, when only its .part has a name.
+    There a listing can miss a file that is renamed meanwhile too, so one look is no proof that there is none."""
     try:
         return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_once)
     except FileNotFoundError:
@@ -134,7 +135,7 @@ def _load(path):
         for name in (gone.name, *([path.with_suffix(".part").name] if proc.WINDOWS and gone == path else [])):
             if name in listed:
                 raise PermissionError(f"{path} cannot be opened, but {gone.parent / name} is there") from None
-        return {}
+        return _load(path, looks - 1) if looks > 1 else {}
 
 
 def read(folder, name):

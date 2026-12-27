@@ -278,6 +278,23 @@ def test_a_state_file_being_replaced_is_not_an_empty_one():
         scheduler.proc.WINDOWS = real
 
 
+def test_a_state_file_one_listing_missed_is_not_an_empty_one():
+    _, folder = home()
+    put(folder, "pauses.part", {"demo": {**PAUSE, "until": None}})
+    real = os.listdir
+
+    def misses(path):  # as Windows does now and then for a file that is renamed while its folder is listed
+        if (folder / "pauses.part").exists():
+            os.replace(folder / "pauses.part", folder / "pauses.json")
+            return []
+        return real(path)
+    os.listdir = misses
+    try:
+        assert held(folder, "demo") == ("ci", None)
+    finally:
+        os.listdir = real
+
+
 def test_a_change_and_a_row_wait_for_their_lock():
     _, folder = home()
     put(folder, "backoff.json", {})
@@ -569,6 +586,16 @@ def test_ci_down_pauses_one_project_for_ten_minutes():
         assert held(folder, "demo") == ("ci", T + 600) and held(folder, "other") is None
     with at(T + 600):
         assert held(folder, "demo") is None
+
+
+def test_two_projects_wait_for_the_same_reason():
+    for code in (3, 8):
+        _, folder = after_exit(code)
+        with at(T + 1):
+            demo = held(folder, "demo")
+            scheduler.pause_for_exit(folder, "other", code, "other's own")
+            assert demo and held(folder, "demo") == demo and held(folder, "other"), code
+            assert [r["project"] for r in events(folder)] == ["demo", "other"]
 
 
 def test_a_failed_isolation_check_holds_every_project_until_resume():
