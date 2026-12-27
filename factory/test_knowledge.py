@@ -1,6 +1,7 @@
 """Tests for factory/bin/knowledge.py (RM-018, RM-098): reference/design/rm018-knowledge.md.
 Run: python factory/test_knowledge.py. Needs no git, Docker, network or model."""
 
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -21,19 +22,30 @@ def node(id, body="Body.", **fields):
     return "---\n" + "".join(f"{k}: {v}\n" for k, v in header.items() if v is not None) + f"---\n{body}\n"
 
 
-def load(files, change=None, conf=None, base=None):
-    """The store loaded from a project folder with these nodes/ files (name: text or bytes) and this knowledge.json
-    (an object or raw bytes); change(folder) edits the knowledge folder first."""
+@contextlib.contextmanager
+def home(files=(), conf=None, central=None, config=None):
+    """A factory home whose project-alpha has knowledge on: these nodes/ files (name: text or bytes), this knowledge.json
+    (an object or raw bytes), and this central and project config.json."""
     with tempfile.TemporaryDirectory(prefix="knowledge-test-") as tmp:
-        root = Path(tmp) / "knowledge"
+        root = Path(tmp) / "projects" / "project-alpha" / "knowledge"
         (root / "nodes").mkdir(parents=True)
         conf = {"version": 1} if conf is None else conf
         (root / "knowledge.json").write_bytes(conf if isinstance(conf, bytes) else json.dumps(conf).encode("utf-8"))
-        for name, text in files.items():
+        for path, data in ((Path(tmp) / "config.json", {"runner": "docker"} if central is None else central),
+                           (root.parent / "config.json", {"knowledge": {"enabled": True}} if config is None else config)):
+            path.write_text(json.dumps(data), encoding="utf-8")
+        for name, text in dict(files).items():
             (root / "nodes" / name).write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
+        yield Path(tmp)
+
+
+def load(files, change=None, conf=None, base=None):
+    """The store loaded from that home; change(folder) edits the knowledge folder first."""
+    with home(files, conf) as at:
+        project = at / "projects" / "project-alpha"
         if change:
-            change(root)
-        return knowledge.load(Path(tmp), base=base)
+            change(project / "knowledge")
+        return knowledge.load(project, base=base)
 
 
 def refused(files, *want, change=None, conf=None):
@@ -595,17 +607,16 @@ def test_base_is_none_or_a_full_commit_id():
             assert False, f"accepted {base!r}"
 
 
-def test_conf_names_a_folder():
-    # An empty one is the current folder, which can be the clone: its branch must not supply the knowledge.
+def test_conf_names_a_project_folder():
+    # An empty one is the current folder, which can be the clone: its branch must not supply the knowledge. Outside
+    # projects/ the central caps would be looked for in the wrong place and not found.
     here = os.getcwd()
-    with tempfile.TemporaryDirectory(prefix="knowledge-test-") as tmp:
-        nodes = Path(tmp) / "knowledge" / "nodes"
-        nodes.mkdir(parents=True)
-        (nodes.parent / "knowledge.json").write_text('{"version": 1}', encoding="utf-8")
-        (nodes / "INV-0001.md").write_text(node("INV-0001"), encoding="utf-8")
-        os.chdir(tmp)
+    with home({"INV-0001.md": node("INV-0001")}) as at:
+        project = at / "projects" / "project-alpha"
+        os.chdir(project)
         try:
-            for bad in ("", ".", "./", Path(), Path("."), None, 7, b"x", b"", [tmp], True):
+            for bad in ("", ".", "./", Path(), Path("."), None, 7, b"x", b"", [project], True, "project-alpha", at,
+                        at / "work" / "project-alpha"):
                 try:
                     knowledge.load(bad)
                 except knowledge.KnowledgeError as e:
@@ -614,9 +625,9 @@ def test_conf_names_a_folder():
                     assert False, f"accepted {bad!r}"
         finally:
             os.chdir(here)
-        assert ids(knowledge.load(tmp)) == ids(knowledge.load(Path(tmp))) == ["INV-0001"]
+        assert ids(knowledge.load(str(project))) == ids(knowledge.load(project)) == ["INV-0001"]
         try:
-            knowledge.load("a\0b")
+            knowledge.load("projects/a\0b")
             assert False, "accepted a NUL"
         except knowledge.KnowledgeError as e:
             assert e.args == ("knowledge is missing, a link or not a folder",), e.args
