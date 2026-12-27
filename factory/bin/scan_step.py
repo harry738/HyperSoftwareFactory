@@ -13,8 +13,9 @@ hashes, the policy of each kind (scan.judge), the scanner image by digest, the v
 the project's semgrep/ folder (`rules`). It writes the files of both commits and range.patch itself, so nothing a
 container wrote is scanned, and calls run(command, db) once per scan: that starts container() for the two, waits, and
 returns its exit code, 124 when it ran too long (db is None for a command that takes no database). An exception from it
-that is not an OSError, ValueError or SubprocessError, such as the gate's own for a stop file, goes through: there is
-then no record. Every other failure is a FAIL, one to write the record too, and an argument of the wrong type.
+that is not an OSError, ValueError, RecursionError or SubprocessError, such as the gate's own for a stop file, goes
+through: there is then no record. Every other failure is a FAIL, one to write the record too, and an argument of the
+wrong type.
 
   jobs/<job>/round-<n>/scans.md               the record (merge-scans.md with `merge`): counts, and the place of each new
                                               finding that blocks. Never what a scanner matched
@@ -38,8 +39,10 @@ import hashlib
 import json
 import os
 import re
+import reprlib
 import secrets
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -119,6 +122,7 @@ TREE_LIMIT = 2_000_000_000  # bytes of the files of a commit, each with a BLOCK:
 BLOCK = 4096  # what a file takes on the disk, however small
 LINK_LIMIT = 4096  # bytes of a link: Linux takes no longer one
 REPORT_LIMIT = 50_000_000  # bytes of one report. proc.OUTPUT_LIMIT is too low: osv-scanner writes each advisory whole
+VALUE_LIMIT = 500  # characters of the image and of the policies in scans.json: a longer value can be nested too deep to write
 ROWS = 50  # of a list in the record, which the builder and the reviewers are given; the engine's own record has them all
 SHA = re.compile(r"[0-9a-f]{40}")
 SEVERITIES = (None, "critical", "high", "medium", "low", "error", "warning", "info")
@@ -136,17 +140,24 @@ WINDOWS_NAME = re.compile(r'[\\:*?"<>|\x00-\x1f]|[. ]\Z|'
 def running(repo, *args, stdin=subprocess.DEVNULL):
     """git, to read what it writes as it comes, so that a limit stops it and nothing else has to hold it. ScanError when
     it fails or takes too long: what it wrote until then can read as a whole answer."""
-    with tempfile.TemporaryFile() as errors, subprocess.Popen(["git", "--no-replace-objects", *args], cwd=repo, stdin=stdin,
-                                                              stdout=subprocess.PIPE, stderr=errors) as run:
+    with tempfile.TemporaryFile() as errors, subprocess.Popen(
+            ["git", "--no-replace-objects", *args], cwd=repo, stdin=stdin, stdout=subprocess.PIPE, stderr=errors,
+            start_new_session=not proc.WINDOWS) as run:
+        def stop():
+            if run.poll() is None:  # its number may be another's once it has ended
+                # the git on PATH can be one that starts the real one and waits for it, as the one Git for Windows puts
+                # there does: the real one would go on, and what reads its pipe would never see the end
+                proc.kill_tree(run.pid)
+                run.kill()
         late = threading.Event()
-        timer = threading.Timer(GIT_SECONDS, lambda: (late.set(), run.kill()))
+        timer = threading.Timer(GIT_SECONDS, lambda: (late.set(), stop()))
         timer.start()
         try:
             yield run
             run.communicate()  # the end of what it reads, and of what it writes
         finally:
             timer.cancel()
-            run.kill()  # nothing when it has ended
+            stop()
         if run.returncode:
             word = next(arg for arg in args if arg[0] != "-" and "=" not in arg)  # scan.LOG has options before it
             errors.seek(max(0, errors.seek(0, os.SEEK_END) - 200))
@@ -263,8 +274,11 @@ def refusals(repo, base, commit, patch, left_out):
 
 def clear(folder):
     """Delete a folder. A container has the engine's user, and can leave a folder in it that is closed or nested too deep
-    for proc.remove_tree. No link in it is followed. Never raises: what is still there fails the mkdir that comes next."""
+    for proc.remove_tree. No link is followed, one in its place too. Never raises: what is still there fails the mkdir that
+    comes next."""
     if proc.WINDOWS:  # where no container wrote it
+        with contextlib.suppress(OSError):  # as for any folder that is not a link or a junction
+            os.unlink(folder)  # remove_tree leaves these two, and what is written there goes where they lead
         proc.remove_tree(folder)
         return
     for command in (["rm", "-rf"], ["chmod", "-R", "u+rwx"], ["rm", "-rf"]):
@@ -272,6 +286,19 @@ def clear(folder):
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 subprocess.run([*command, "--", folder], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, timeout=GIT_SECONDS)
+
+
+def discard(file):
+    """Delete an earlier record, or empty it where it cannot be deleted: Windows, while something reads it, or in a folder
+    that is closed to writing. OSError when what it says is still there."""
+    try:
+        file.unlink(missing_ok=True)
+    except OSError:
+        if file.is_symlink() or not file.is_file():
+            raise
+        with contextlib.suppress(OSError):  # it can be closed to writing too
+            file.chmod(file.stat().st_mode | stat.S_IWUSR)
+        file.write_bytes(b"")
 
 
 def digest(folder):
@@ -313,7 +340,7 @@ def scanned(run, repo, work, job, base, commit, policies, kinds, image, db, rule
         raise scan.ScanError("there is no clone to scan")
     if "sast" in kinds and not (isinstance(rules, (str, os.PathLike)) and Path(rules).is_dir()):
         raise scan.ScanError("sast is on and the project has no semgrep/ folder")
-    for path in (trees, folder / "in"):
+    for path in (trees, folder, folder / "in"):  # each fails when it is there already
         path.mkdir(parents=True)
     (trees / ".semgrepignore").touch()  # as in write_tree: semgrep may look for it in the folder it starts in
     shutil.copytree(ENGINE, folder / "in" / "engine")
@@ -402,12 +429,17 @@ def body(policies, problems, diffs, left_out):
 
 
 def as_json(value):
-    """A caller's value as the engine's record can hold it: itself when scan.strict_json reads it back, or its text."""
+    """A caller's value as the engine's record can hold it: itself when it is no longer than VALUE_LIMIT and
+    scan.strict_json reads it back, or the start of its text."""
+    with contextlib.suppress(TypeError, ValueError, RecursionError):
+        text = json.dumps(value)
+        scan.strict_json(text.encode())
+        if len(text) <= VALUE_LIMIT:
+            return value
     try:
-        scan.strict_json(json.dumps(value).encode())
-    except (TypeError, ValueError, RecursionError):
-        return repr(value)
-    return value
+        return reprlib.repr(value)  # not repr, which fails on one that is nested too deep
+    except ValueError:  # an int of too many digits
+        return f"a value of type {type(value).__name__}, which has no text"
 
 
 def step(run, *, repo, work, job, number, base, commit, policies, image, db, rules, merge=False):
@@ -422,16 +454,14 @@ def step(run, *, repo, work, job, number, base, commit, policies, image, db, rul
     db = db if "deps" in kinds and plain(db) and os.path.isdir(work / OSV / db) else None
     ours = work / TREES.format(job), work / RUN.format(job)
     try:
-        try:  # first: a step that does not get to its end leaves no verdict, and not an earlier one
-            record.unlink(missing_ok=True)
-        except PermissionError:  # Windows: something is reading it, and it can be emptied but not deleted
-            record.write_bytes(b"")
+        discard(record)  # first: a step that does not get to its end leaves no verdict, and not an earlier one
         for old in (raw, *ours):
             clear(old)
         raw.mkdir(parents=True)
         verdict, problems, diffs, left_out = scanned(run, repo, work, job, base, commit, policies, kinds, image, db,
                                                      rules, raw)
-    except (OSError, ValueError, subprocess.SubprocessError) as e:  # ValueError: a ScanError, or a name the system refuses
+    # ValueError: a ScanError, or a name the system refuses. RecursionError: a policy that is nested too deep to name
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as e:
         verdict, problems, diffs, left_out = "FAIL", [shown(f"the scans did not finish: {e}")], {}, None
     finally:
         for old in ours:
@@ -440,10 +470,11 @@ def step(run, *, repo, work, job, number, base, commit, policies, image, db, rul
     def write(file, text):
         nonlocal verdict, problems
         try:
+            discard(file)  # and a link that is there is not followed
             file.write_text(text(), encoding="utf-8", newline="\n")
-        except OSError as e:
+        except (OSError, ValueError, RecursionError) as e:
             with contextlib.suppress(OSError):
-                file.unlink(missing_ok=True)  # a part of it could say PASS
+                discard(file)  # a part of it could say PASS
             verdict, problems = "FAIL", [*problems, shown(f"{file.name} could not be written: {e}")]
             return False
         return True

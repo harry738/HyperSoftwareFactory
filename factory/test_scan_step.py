@@ -6,6 +6,7 @@ Run from anywhere: python factory/test_scan_step.py
 """
 
 import contextlib
+import errno
 import io
 import json
 import os
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import tomllib
 from pathlib import Path
@@ -660,15 +662,55 @@ def test_a_limit_stops_git_and_not_only_the_scan():
         assert max(sizes, default=0) <= 1_000_000, sizes
 
 
+@contextlib.contextmanager
+def a_git_that_starts_git():
+    """Put a git first on PATH that starts the real one and waits for it, as Git\\cmd\\git.exe does, the one that Git for
+    Windows puts there. Elsewhere it is a script."""
+    path = os.environ["PATH"]
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        if proc.WINDOWS:
+            at = subprocess.run(["git", "--exec-path"], capture_output=True, text=True, timeout=60).stdout.strip()
+            folder = Path(at).parents[2] / "cmd"  # <Git>/mingw64/libexec/git-core
+            assert (folder / "git.exe").is_file(), folder
+        else:
+            (folder / "git").write_text(f'#!/bin/sh\n"{shutil.which("git")}" "$@"\nexit $?\n', encoding="utf-8")
+            (folder / "git").chmod(0o755)
+        os.environ["PATH"] = f"{folder}{os.pathsep}{path}"
+        try:
+            yield
+        finally:
+            os.environ["PATH"] = path
+
+
+def in_time(call, seconds=60):
+    """What call() returns, or a failure when it does not end."""
+    done = []
+    thread = threading.Thread(target=lambda: done.append(call()), daemon=True)
+    thread.start()
+    thread.join(seconds)
+    assert done, f"it raised, or was still running after {seconds} seconds"
+    return done[0]
+
+
 def test_a_git_that_does_not_end_is_stopped():
-    with project(*two({"a.py": b"x\n"}, {})) as p, patched(scan_step, "GIT_SECONDS", 1):
+    def waits():
         try:
             with scan_step.running(p.repo, "cat-file", "--batch", stdin=subprocess.PIPE) as git:
-                assert git.stdout.read() == b"", "it waits for a name"
+                return f"it ended by itself: {git.stdout.read()}"  # it waits for a name
         except scan.ScanError as e:
-            assert "git cat-file failed, stopped after 1 seconds" in str(e), e
-        else:
-            raise AssertionError("it ended by itself")
+            return str(e)
+    for git in (contextlib.nullcontext, a_git_that_starts_git):
+        with project(*two({"a.py": b"x\n"}, {})) as p, git(), patched(scan_step, "GIT_SECONDS", 1):
+            assert in_time(waits) == "git cat-file failed, stopped after 1 seconds", git
+
+
+def test_a_scan_with_a_git_that_starts_git():
+    """What the scan reads is the same, and a limit still ends in a record."""
+    with project(*two({"a.py": b"x\n"}, {"b.py": KEY})) as p, a_git_that_starts_git():
+        assert p.step(commit="base") == "PASS" and p.step() == "FAIL" and "`b.py`" in p.record(), p.record()
+        with patched(scan_step, "SIZE_LIMIT", 1):
+            assert in_time(p.step) == "FAIL" and "too large" in p.record(), p.record()
 
 
 def test_a_tree_that_takes_too_long_is_stopped():
@@ -756,6 +798,46 @@ def test_what_a_killed_gate_left_is_not_scanned():
         assert p.step() == "PASS", p.record()
 
 
+def link_folder(link, to):
+    """Make a link to a folder: on Windows a junction, which takes no right to make and which Python calls no link."""
+    if proc.WINDOWS:
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(to)], check=True, capture_output=True, timeout=60)
+    else:
+        link.symlink_to(to, target_is_directory=True)
+
+
+def test_a_link_in_the_place_of_a_folder_of_the_step_is_not_followed():
+    with project(*two({"a.py": b"x\n"}, {"b.py": b"y\n"})) as p:
+        other = p.work.parent / "other"
+        (other / "sub").mkdir(parents=True)
+        (other / "keep").write_bytes(b"keep")
+        (other / "sub" / "keep").write_bytes(b"keep")
+        there = sorted(other.rglob("*"))
+        for place in (p.work / "runs" / JOB / "scan", p.work / "runs" / JOB / "gate" / "scan", p.raw / "scans"):
+            shutil.rmtree(place, ignore_errors=True)
+            place.parent.mkdir(parents=True, exist_ok=True)
+            link_folder(place, other)
+            assert p.step() == "PASS", (place, p.record())  # step() of Project says that the link is gone
+            assert sorted(other.rglob("*")) == there and (other / "keep").read_bytes() == b"keep", place
+        assert p.engine()["verdict"] == "PASS", "a folder again"
+
+
+def test_a_folder_of_the_step_that_cannot_be_deleted_fails():
+    """Whatever is still in it was not written for this scan."""
+    with project(*two({"a.py": b"x\n"}, {"b.py": b"y\n"})) as p:
+        for place in (p.work / "runs" / JOB / "scan", p.work / "runs" / JOB / "gate" / "scan"):
+            place.mkdir(parents=True)
+            clear = scan_step.clear
+            with patched(scan_step, "clear", lambda folder: None if folder == place and place.exists() else clear(folder)):
+                try:
+                    p.step()
+                except AssertionError:  # of Project: the folder is still there
+                    assert "SCANS: FAIL" in p.record() and p.ran == [], (place, p.record())
+                else:
+                    raise AssertionError("it was deleted")
+            place.rmdir()
+
+
 def test_what_a_container_closed_or_nested_does_not_outlive_the_run():
     """It has the engine's user, so it can leave a folder that a plain delete does not open or reach the end of."""
     def closed(report):
@@ -828,6 +910,67 @@ def test_a_record_that_is_being_read_is_replaced():
             assert verdict == ("FAIL" if proc.WINDOWS else "PASS"), p.record()  # what else is in the folder is not known
             assert round_record.read_gate(p.round / "scans.md")["SCANS"] == p.engine()["verdict"] == verdict, p.record()
         assert p.step() == "PASS", p.record()
+
+
+def test_an_earlier_verdict_does_not_outlive_a_step():
+    """Not in a file or a folder that is closed to writing, and not on a disk that takes no deletes."""
+    def stop(report):
+        raise Stopped("the stop file appeared")
+
+    def busy(*args, **more):
+        raise OSError(errno.EROFS, "Read-only file system")
+    with project(*two({"a.py": b"x\n"}, {"b.py": KEY})) as p:
+        file = p.round / "scans.md"
+        for modes, unlink in (((0o444, 0o755), Path.unlink), ((0o444, 0o555), Path.unlink), ((0o644, 0o555), Path.unlink),
+                              ((0o644, 0o755), busy)):
+            for run in (None, stop):
+                assert p.step(commit="base") == "PASS" and "SCANS: PASS" in p.record(), p.record()
+                p.scanners.instead = {"candidate-sast": run} if run else {}
+                file.chmod(modes[0])
+                p.round.chmod(modes[1])
+                try:
+                    with patched(Path, "unlink", unlink):
+                        verdict = p.step()
+                except Stopped:
+                    assert run and not (file.exists() and p.record()), (modes, p.record())
+                else:
+                    assert not run and verdict == "FAIL", (modes, verdict)
+                    assert round_record.read_gate(file)["SCANS"] == "FAIL" and p.sha("tip") in p.record(), p.record()
+                finally:
+                    p.round.chmod(0o755)
+                p.scanners.instead = {}
+
+
+def test_a_record_that_is_cut_short_does_not_say_pass():
+    """The disk is full, and the folder takes no delete."""
+    with project(*two({"a.py": b"x\n"}, {"b.py": b"y\n"})) as p:
+        def full(file, text, **more):
+            file.write_bytes(text[:len(text) // 2].encode())
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def busy(*args, **more):
+            raise PermissionError(errno.EACCES, "Permission denied")
+        assert p.step() == "PASS"
+        with patched(Path, "write_text", full), patched(Path, "unlink", busy):
+            assert p.step() == "FAIL"
+        for file in (p.round / "scans.md", p.raw / "scans" / "scans.json"):
+            assert file.read_bytes() == b"", file
+
+
+def test_a_record_that_is_a_link_is_not_followed():
+    """Where the link cannot be deleted, what it leads to is not the step's to empty."""
+    if proc.WINDOWS:
+        return  # a link to a file takes a right to make
+    with project(*two({"a.py": b"x\n"}, {"b.py": b"y\n"})) as p:
+        other = p.work.parent / "other"
+        other.write_bytes(b"keep")
+        (p.round / "scans.md").symlink_to(other)
+        p.round.chmod(0o555)
+        try:
+            assert p.step() == "FAIL" and p.engine()["verdict"] == "FAIL" and other.read_bytes() == b"keep"
+        finally:
+            p.round.chmod(0o755)
+        assert p.step() == "PASS" and other.read_bytes() == b"keep" and "SCANS: PASS" in p.record(), p.record()
 
 
 def test_the_merge_gate_has_a_record_of_its_own():
@@ -953,6 +1096,29 @@ def test_an_argument_of_a_wrong_type_fails_with_a_record():
             assert p.step(**wrong) == "FAIL", wrong
             assert round_record.read_gate(p.round / "scans.md")["SCANS"] == "FAIL", (wrong, p.record())
             assert p.engine()["verdict"] == "FAIL" and p.engine()["problems"], (wrong, p.engine())
+
+
+def test_an_argument_that_cannot_be_written_as_text_fails_with_a_record():
+    """Python writes no int of over 4300 digits, and nothing that is nested deeper than its own stack."""
+    def nested(depth, value="block"):
+        for _ in range(depth):
+            value = [value]
+        return value
+    with project(*two({"a.py": b"x\n"}, {"b.py": b"y\n"})) as p:
+        for name, wrong in {"an int": 10 ** 5000, "an int in a list": [10 ** 5000], "long": "x" * 100_000,
+                            **{f"{depth} deep": nested(depth) for depth in (300, 990, 3000, 100_000)}}.items():
+            for given in ({"policies": {**BLOCK_ALL, "deps": wrong}}, {"policies": wrong}, {"image": wrong}):
+                assert p.step(**given) == "FAIL", (name, *given)
+                assert round_record.read_gate(p.round / "scans.md")["SCANS"] == "FAIL", (name, *given)
+                assert p.engine()["verdict"] == "FAIL" and p.engine()["problems"], (name, *given)
+                assert (p.raw / "scans" / "scans.json").stat().st_size < 10_000, (name, *given)
+        # one that another thing than its own value keeps from being written, such as a caller that is itself nested
+        def deep(*args, **more):
+            raise RecursionError("maximum recursion depth exceeded")
+        assert p.step() == "PASS"
+        with patched(scan_step, "as_json", deep):
+            assert p.step() == "FAIL"
+        assert not (p.raw / "scans" / "scans.json").exists()
 
 
 def test_what_the_branch_named_cannot_write_the_record():
