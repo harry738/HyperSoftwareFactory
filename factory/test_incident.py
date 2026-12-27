@@ -342,6 +342,9 @@ def test_parse_junit_refuses_what_it_cannot_trust():
                  doctype.format("utf-8").encode(), doctype.format("utf-16").encode("utf-16"), b"<!DOCTYPE a><a/>",
                  b"<a><![CDATA[<!ENTITY]]></a>", report(case("a&#10;REPRO-CHECK: PASSED"))):
         assert refuses(incident.parse_junit, data), data and data[:60]
+    # what was checked is what is parsed: the encoding a report declares is not used
+    declared = '<?xml version="1.0" encoding="iso-8859-1"?><a><testcase classname="c" name="é"/></a>'.encode()
+    assert list(incident.parse_junit(declared)) == ["c::é"]
 
 
 def test_a_failure_from_the_reported_code_is_fail_as_expected():
@@ -440,9 +443,15 @@ def test_a_real_traceback_gives_its_innermost_frame():
     # a message or a note that quotes a file and a line is not a frame
     message = 'raise KeyError(\'bad\')'
     for code in (f"try:\n  {message}\nexcept KeyError as e:\n  e.add_note('File \"/etc/x\", line 1')\n  raise",
-                 "class KeyError(Exception): pass\nraise KeyError('bad config:\\n  File \"cfg.yaml\", line 3\\nfix it')"):
+                 "class KeyError(Exception): pass\nraise KeyError('bad config:\\n  File \"cfg.yaml\", line 3\\nfix it')",
+                 "\nraise KeyError('File \"cfg.yaml\", line 3')"):
         got = verdict(native("/work/src/app.py", code), summary=bare)
         assert (got["verdict"], got["frame"]) == ("FAIL-AS-EXPECTED", "src/app.py:2"), (code, got)
+    own = "try:\n  raise KeyError('File \"/work/src/app.py\", line 2')\nexcept KeyError as e:\n  e.add_note('KeyError')\n  raise"
+    assert verdict(native("/work/tests/test_pay.py", own), summary=bare)["verdict"] == "ERROR"
+    # "[Previous line repeated 47 more times]" is neither a frame nor the exception line
+    deep = "def f(n):\n  if n: f(n - 1)\n  return {}['x']\nf(50)"
+    assert verdict(native("/work/src/app.py", deep), summary=bare)["frame"] == "src/app.py:3"
     quoted = failed(IN_TEST, ("/work/src/app.py", 2, 'raise KeyError(\'File "cfg.yaml", line 3\')'))
     assert verdict(quoted, summary=bare)["frame"] == "src/app.py:2", "nor is a source line that quotes one"
 
@@ -575,7 +584,7 @@ def test_the_fix_counts_only_when_every_recorded_test_ran_and_passed():
 
     def fix(data=honest, exit_code=0, test_ids=ids, since_repro=("src/app.py",), since_base=("src/app.py", TEST)):
         return incident.fix_verdict(exit_code, data, test_ids, [TEST], since_repro, since_base, CONFIG)
-    assert fix() == []
+    assert fix() == [] and "there is no report" in fix(data=None)
     for why, kw in [
         ("the run failed", {"exit_code": 1}), ("no exit code", {"exit_code": None}), ("no report", {"data": None}),
         ("False is no exit code", {"exit_code": False}), ("nor is text", {"exit_code": "0"}), ("nor 0.0", {"exit_code": 0.0}),

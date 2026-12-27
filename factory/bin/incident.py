@@ -300,7 +300,7 @@ def _last_traceback(failure, frame_pattern):
     The exception line is the first unindented line under the frames, so an earlier traceback does not count. A frame
     starts its line, and under Python's own header anything after the exception line is the rest of its message."""
     headed, frame, raised = False, None, None
-    for line in re.split("\r?\n", failure):  # not splitlines: U+2028 and others may stand inside a source line
+    for line in failure.split("\n"):  # not splitlines: U+2028 and others may stand inside a source line
         if line.startswith("    "):
             continue  # source, whatever it reads like: a frame has two spaces before it, or none
         if line.endswith("Traceback (most recent call last):"):  # an exception group's has more in front
