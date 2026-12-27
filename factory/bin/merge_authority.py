@@ -12,6 +12,8 @@ odd is a no.
                                             each. An empty list is the only pass
   over_cap(config, central, level, today)   why one more merge today would be over the daily cap, or None. today is
                                             how many went without a person since 00:00 UTC, level the effective one
+  selected(config, central)                 section 5.7: (the mode in force, why merge.mode is refused or None). The
+                                            authored config alone selects FullAuto: no flag, label or model does
   merged_by_hand(saved) -> dict             the `authority` of a merged row when a person made the merge, whatever
                                             answer was saved on the job before it
 
@@ -48,7 +50,8 @@ from the question to the merge. A reason can quote a path, a file or a check, so
 publishable().
 
 proc.PROFILE does not know merge.level, promote_after and required_checks yet and refuses a config that has one, so
-the answer is no for every project until the slice that wires this in teaches it.
+the answer is no for every project until the slice that wires this in teaches it. It refuses "full_auto" as not built
+too, and must until the build plan's question on unattended runs under a subscription is closed (the design's Q9).
 """
 
 import os
@@ -63,6 +66,7 @@ import proc  # factory/bin/proc.py
 FROM_HOME = ("runner", "required_checks", "holdouts", "bundle_problem", "key_in_home")
 LATE = ("merge_commit", "merge_gate", "checks")  # known only once the merge gate and CI have run
 CHECKS_PAGE = 100  # what job's commit_checks reads: a list this long may leave a failure out
+MODES = ("supervised", "unattended", "full_auto")
 CEILING = "low"  # the highest risk that merges without a person; merge.ceiling above LOW counts as LOW (the design's Q3)
 
 
@@ -204,7 +208,7 @@ def unattended_evidence(facts, early=False):
 
 
 def _merge(config):
-    block = config.get("merge")
+    block = config.get("merge") if isinstance(config, dict) else None
     return block if isinstance(block, dict) else {}
 
 
@@ -230,6 +234,33 @@ def merged_by_hand(saved):
     return {**(saved if isinstance(saved, dict) else {}), "unattended": False, "reasons": ["merged by hand"]}
 
 
+# ---- The mode ----------------------------------------------------------------
+
+
+def selected(config, central):
+    mode = _merge(config).get("mode", "supervised")
+    if mode not in MODES:
+        return "supervised", f"merge.mode is not one of {', '.join(MODES)}"
+    if mode != "full_auto":
+        return mode, None
+    grant, why = allowance.ceiling(config, central, "L4")
+    if not why and autonomy.lowest(grant, "L3") != "L3":
+        why = f"merge.mode full_auto needs a merge.level of L3 or more, and it is {grant}"
+    if not why and config.get("council") != "judge":
+        why = 'merge.mode full_auto needs "council": "judge" in the project\'s config.json'
+    return ("supervised", why) if why else (mode, None)
+
+
+def _switch_problem(config, central, mode):
+    """proc's own switches. FullAuto changes who takes an ESCALATE and not what may merge, so proc.merge_problem, which
+    knows only "unattended", is asked about that."""
+    if why := proc.profile_problem(config):
+        return why
+    if mode == "full_auto":
+        config = {**config, "merge": {**config["merge"], "mode": "unattended"}}
+    return proc.merge_problem(config, central)
+
+
 # ---- The one answer ----------------------------------------------------------
 
 
@@ -249,10 +280,11 @@ def _ask(home, project, facts, now, found, early, reasons, record):
     policy = ".".join(proc.policy_hash(c)[:12] for c in (central, config))  # as proc.record_policy gives it
     if not policy == rep["policy_id"] == facts.get("policy_id"):
         reasons.append(f"a config.json changed: the facts are from policy {facts.get('policy_id')}, and it is now {policy}")
-    record.update(policy_id=policy, mode=_merge(config).get("mode", "supervised"))
-    if record["mode"] == "supervised":
-        reasons.append("merge.mode is supervised: a person merges")
-    if why := proc.profile_problem(config) or proc.merge_problem(config, central):
+    mode, why = selected(config, central)
+    record.update(policy_id=policy, mode=mode)
+    if mode == "supervised":
+        reasons.append(why or "merge.mode is supervised: a person merges")
+    if why := _switch_problem(config, central, mode):
         reasons.append(why)
     if unknown := set(_merge(central)) - {"max_level", "max_daily_cap"}:
         reasons.append(f"the central merge block has unknown settings: {', '.join(sorted(unknown))}")

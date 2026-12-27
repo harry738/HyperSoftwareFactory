@@ -553,6 +553,79 @@ def test_until_proc_knows_the_new_settings_the_answer_is_no():
         proc.PROFILE["merge"].update(held)
 
 
+# ---- Slice 9: who selects FullAuto -------------------------------------------
+
+
+def full_auto(level="L3", top="L3", council="judge"):
+    return {"merge": {"mode": "full_auto", "level": level}, "council": council}, {"merge": {"max_level": top}}
+
+
+def test_full_auto_needs_the_grant_and_the_judge():
+    assert ma.selected(*full_auto()) == ma.selected(*full_auto("L4", "L4")) == ("full_auto", None)
+    for case, words in ((full_auto("L2"), "L3 or more"), (full_auto("L0"), "L3 or more"), (full_auto("L3", "L2"), "above"),
+                        (full_auto("L3", None), "max_level"), (full_auto("l3"), "merge.level"),
+                        *((full_auto(council=c), "judge") for c in (None, True, "Judge", "shadow", {"mode": "judge"}, ["judge"]))):
+        mode, why = ma.selected(*case)
+        assert mode == "supervised" and words in why, (case, mode, why)
+    config, central = full_auto()
+    del config["council"]
+    assert ma.selected(config, central)[0] == "supervised"
+    for central in ({}, None, {"merge": "L3"}):
+        assert ma.selected(full_auto()[0], central)[0] == "supervised", central
+
+
+def test_the_other_modes_are_as_written_and_an_odd_one_is_supervised():
+    for mode in ("supervised", "unattended"):
+        assert ma.selected({"merge": {"mode": mode}}, {}) == (mode, None)
+    for config in ({}, {"merge": {}}, {"merge": None}, {"merge": "full_auto"}, {"mode": "full_auto"}, None, [], "full_auto"):
+        assert ma.selected(config, {}) == ("supervised", None), config
+    for odd in (*ODD, "FULL_AUTO", "full-auto", ["full_auto"]):
+        mode, why = ma.selected({**full_auto()[0], "merge": {"mode": odd, "level": "L3"}}, full_auto()[1])
+        assert mode == "supervised" and "merge.mode" in why, (odd, mode, why)
+
+
+def test_full_auto_merges_exactly_when_unattended_would():
+    held, proc.PROFILE["merge"]["mode"] = proc.PROFILE["merge"]["mode"], lambda value: None
+    try:
+        log = tla.started()
+        log.merge(900, 90)
+        today, clear = tla.moment(90, 2), tla.moment(91, 2)
+        h = ready(log)
+        h.config["council"] = "judge"  # in both, so that only the mode differs
+        for want, now, change in ((True, clear, {}), (False, today, {}), (False, clear, {"decision": "ESCALATE"}),
+                                  (False, clear, {"always_stop": ["the issue is labelled `human-merge`"]}),
+                                  (False, clear, {"risk_floor": "medium"}), (False, clear, {"checks": []})):
+            answers = []
+            for mode in ("unattended", "full_auto"):
+                h.config["merge"]["mode"] = mode
+                may, reasons, seen = ask(h, now=now, **change)
+                assert seen.pop("mode") == mode and seen.pop("policy_id") == policy_id(h), seen
+                answers.append((may, reasons, seen))
+            assert answers[0] == answers[1] and answers[0][0] is want, answers
+        h.config["council"] = "shadow"
+        assert refused(h, "judge", now=clear)["mode"] == "supervised"
+    finally:
+        proc.PROFILE["merge"]["mode"] = held
+
+
+def test_no_verdict_of_a_judge_or_council_stands_in_for_the_approver():
+    refused(ready(), "E1: ", decision="ESCALATE", judge="MERGE", council="MERGE", verdict="MERGE")
+
+
+def test_a_label_selects_nothing():
+    h = ready()
+    labels = {"labels": ["full-auto"], "mode": "full_auto", "full_auto": True}
+    assert ask(h, **labels)[2]["mode"] == "unattended"
+    h.config["merge"]["mode"] = "supervised"
+    assert refused(h, "supervised", **labels)["mode"] == "supervised"
+
+
+def test_until_proc_accepts_full_auto_it_is_refused():
+    h = ready()
+    h.config["merge"]["mode"], h.config["council"] = "full_auto", "judge"
+    assert refused(h, "full_auto is not built yet")["mode"] == "full_auto"
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):
