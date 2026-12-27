@@ -278,6 +278,25 @@ def test_a_state_file_being_replaced_is_not_an_empty_one():
         scheduler.proc.WINDOWS = real
 
 
+def test_a_part_that_a_killed_writer_left_is_not_a_state_file():
+    for name in scheduler.STATE:  # it was killed before the replace, the first time this file was written
+        top, folder = home()
+        part = (folder / name).with_suffix(".part")
+        part.write_text("{")
+        start(top)  # it holds the lock of every writer, so nothing is replaced now
+        assert not part.exists(), name
+        part.write_text("{")
+        assert refused(scheduler.resume, folder, "demo") == "demo is not paused" and not part.exists(), name
+        part.write_text("{")
+        os.utime(part, (time.time() - 60,) * 2)
+        real, scheduler.proc.WINDOWS = scheduler.proc.WINDOWS, True
+        try:
+            scheduler.status(folder)  # without the lock: no replace takes a minute
+        finally:
+            scheduler.proc.WINDOWS = real
+        assert part.exists(), "status writes nothing"
+
+
 def test_a_state_file_one_listing_missed_is_not_an_empty_one():
     _, folder = home()
     put(folder, "pauses.part", {"demo": {**PAUSE, "until": None}})
@@ -316,6 +335,41 @@ def test_a_change_and_a_row_wait_for_their_lock():
             assert (folder / file).read_bytes() == before, f"{file} was written without {name}"
         writer.join(60)
         assert (folder / file).read_bytes() != before, file
+
+
+def test_no_lock_is_waited_for_without_a_limit():
+    top, folder = home()
+    real, scheduler.LOCK_WAIT = scheduler.LOCK_WAIT, 0.5
+    try:
+        for name, wait in (("workers.lock", lambda: scheduler.drop_expired(folder)),
+                           ("events.lock", lambda: scheduler.log(folder, "exit")),
+                           ("policy-revisions.lock", lambda: scheduler.proc.record_policy(top, "demo", {}, {}))):
+            with ((folder if name != "policy-revisions.lock" else top) / name).open("w") as lock:
+                assert scheduler.proc.try_lock(lock)
+                said = []
+                waiter = threading.Thread(target=lambda: said.append(failed(wait)), daemon=True)
+                waiter.start()
+                waiter.join(30)
+                assert said and name in said[0] and "does not let go" in said[0], (name, said)
+            wait()
+    finally:
+        scheduler.LOCK_WAIT = real
+
+
+def test_a_row_is_whole_or_not_there():
+    if scheduler.proc.WINDOWS:
+        return print("skipped on Windows: it has no limit on a file's size, which stands for a full disk")
+    import resource
+    _, folder = home()
+    scheduler.log(folder, "exit")
+    before = (folder / "events.jsonl").read_bytes()
+    limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (len(before) + 20, limits[1]))
+    try:
+        failed(lambda: scheduler.log(folder, "exit"))
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+    assert (folder / "events.jsonl").read_bytes() == before, "the next row would follow half a one"
 
 
 def test_changes_from_two_processes_are_not_lost_and_a_reader_sees_each_whole():

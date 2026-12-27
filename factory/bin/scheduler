@@ -14,7 +14,8 @@ Its state is in $FACTORY_HOME/work/.scheduler/, a name no project can have:
   workers.json    owner -> project, job, pid, started, footprint: the workers it started
   pauses.json     a project's name, or "all" for every project -> why, kind, until (null: until the operator resumes);
                   what is paused for a second reason too has that one under <name>/<kind>
-  backoff.json    project/job -> stage, failures, next_at; and crashes, crashed (the last owner) once a worker crashed
+  backoff.json    project/job -> stage, failures, next_at, counted (the last owner whose exit is in it); and crashes,
+                  crashed (the last owner) once a worker crashed
   events.jsonl    one row per event, appended under events.lock
   status.json     what runs, what waits and why, rewritten at every tick for the dashboard
   results/        <owner>.json: how a worker ended, {"owner", "job", "code", "kind", "until", "why", "at"}, which it
@@ -28,7 +29,11 @@ Times in the first three are epoch seconds. They change only under workers.lock,
 the lock order, each written in one replace. One that cannot be read, or holds anything but valid entries, each once,
 is never guessed at: the scheduler does not start, and every command says which file and key. One that turns so while
 it runs stops all dispatch. A worker that ends is reaped all the same, unless that file must hold what its exit means
-(a pause, a count): it keeps its entry until it can, so nothing is forgotten.
+(a pause, a count): it keeps its entry until it can, so nothing is forgotten. Mend such a file: removing it drops the
+pauses or counts it held. A scheduler that runs puts the workers it knows back into workers.json, whoever took them out.
+
+No lock is waited for longer than 10 seconds: each is held for one short write, so whoever keeps it longer hangs. If it
+is a lock of one project, that project alone goes without a worker until it is free.
 
 Every 15 seconds it reaps the workers that ended and, project by project in turn, runs `run --preamble` (at most every
 five minutes), reads `job queue --read` and starts at most one worker, `run --worker <job>`, for the first job that is
@@ -86,6 +91,24 @@ def utc(t):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
 
 
+LOCK_WAIT = 10  # seconds
+
+
+def _lock(f, wait=True):
+    """proc.lock, but it raises TimeoutError once it has waited for LOCK_WAIT seconds."""
+    until = time.monotonic() + LOCK_WAIT
+    while not proc.try_lock(f):
+        if not wait:
+            return False
+        if time.monotonic() >= until:
+            raise TimeoutError(f"{f.name} is held by another process, which does not let go of it")
+        time.sleep(0.02)
+    return True
+
+
+proc.lock = _lock  # in this process only. claim.py and proc's policy record wait with it too: one place for all of them
+
+
 # ---- State files -------------------------------------------------------------
 
 
@@ -120,7 +143,7 @@ STATE = {  # state file -> (what its keys look like, each field of an entry and 
     "backoff.json": (_match(f"(?:{proc.PROJECT_NAME})/{JOB}"), {"stage": _text, "failures": _whole(0),
                                                                 "next_at": _epoch}),
 }
-CRASHES = {"crashes": _whole(1), "crashed": _match(OWNER)}  # of a backoff.json entry, once a worker of the job crashed
+MAY_HAVE = {"counted": _match(OWNER), "crashes": _whole(1), "crashed": _match(OWNER)}  # more of a backoff.json entry
 
 
 def _check(path, data):
@@ -133,8 +156,8 @@ def _check(path, data):
         for field, valid in fields.items():
             if field not in entry or not valid(entry[field]):
                 raise Refused(f"{path}: {k}: {field} is missing or not valid")
-        for field in CRASHES if path.name == "backoff.json" else ():
-            if field in entry and not CRASHES[field](entry[field]):
+        for field in MAY_HAVE if path.name == "backoff.json" else ():
+            if field in entry and not MAY_HAVE[field](entry[field]):
                 raise Refused(f"{path}: {k}: {field} is not valid")
         if path.name == "pauses.json":
             scope, _, kind = k.partition("/")
@@ -164,6 +187,13 @@ def _once(pairs):
     return data
 
 
+def _left_over(part):
+    """Whether a .part is a minute old: its writer was killed before the replace, which takes a moment."""
+    with suppress(OSError):
+        return time.time() - part.stat().st_mtime >= 60
+    return False
+
+
 def _load(path, looks=3):
     """What a state file holds, {} when there is none. Not proc.json_object, which asks exists() first: that is False
     for a link to nothing and, on Windows, for a moment while the file is replaced, when only its .part has a name.
@@ -174,8 +204,8 @@ def _load(path, looks=3):
         for gone in (path, *path.parents):  # the file, or the first folder on the way to it that is not one
             if gone.parent.is_dir():
                 break
-        listed = os.listdir(gone.parent)
-        for name in (gone.name, *([path.with_suffix(".part").name] if proc.WINDOWS and gone == path else [])):
+        listed, part = os.listdir(gone.parent), path.with_suffix(".part")
+        for name in (gone.name, *([part.name] if proc.WINDOWS and gone == path and not _left_over(part) else [])):
             if name in listed:
                 raise PermissionError(f"{path} cannot be opened, but {gone.parent / name} is there") from None
         return _load(path, looks - 1) if looks > 1 else {}
@@ -197,7 +227,7 @@ def read(folder, name):
     except OSError as e:
         raise Refused(str(e) if name in str(e) else f"{folder / name}: {e}") from None
     except (ValueError, RecursionError) as e:  # RecursionError: nested too deep
-        raise Refused(f"{folder / name} is not valid JSON ({e}); fix or remove it") from None
+        raise Refused(f"{folder / name} is not valid JSON ({e}); mend it: removing it drops what it held") from None
     if not isinstance(data, dict):
         raise Refused(f"{folder / name} must be a JSON object")
     if name == "pauses.json" and ALL in data:  # in the design's schema it is null for no pause, and has no kind
@@ -214,6 +244,17 @@ def _locked(folder, name):
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / name).open("w") as held:
         proc.lock(held)
+        yield
+
+
+@contextmanager
+def _writing(folder):
+    """Hold workers.lock, which every writer of a state file does. So a .part that is there now is what a killed one
+    left of a change that was never made."""
+    with _locked(folder, "workers.lock"):
+        for name in STATE:
+            with suppress(OSError):  # there is none, as a rule
+                (folder / name).with_suffix(".part").unlink()
         yield
 
 
@@ -237,7 +278,7 @@ def _write(folder, name, data):
 def changed(folder, name):
     """Hold workers.lock and yield a state file's entries to change. They are written back in one replace, unless the
     block raises, changes nothing, or leaves an entry read() would refuse."""
-    with _locked(folder, "workers.lock"):
+    with _writing(folder):
         data = read(folder, name)
         before = json.dumps(data)
         yield data
@@ -246,16 +287,24 @@ def changed(folder, name):
 
 
 @contextmanager
+def _rows(folder):
+    """events.jsonl, open for one more row. Without a buffer: what write() has written is in the file."""
+    with _locked(folder, "events.lock"), (folder / "events.jsonl").open("ab", buffering=0) as f:
+        yield f
+
+
+@contextmanager
 def logged(folder, kind_of_row, project=None, job=None, owner=None, **more):
     """Append one row to the scheduler's events.jsonl for what the block does. The row comes first, so nothing is done
     without one, and it is taken back when the block raises. project is None for what holds every project."""
     row = {"at": utc(now()), "type": kind_of_row, "project": project, "job": job, "owner": owner, **more,
            "hsf": proc.hsf()}
-    with _locked(folder, "events.lock"), (folder / "events.jsonl").open("ab") as f:
+    line = (json.dumps(row) + "\n").encode()
+    with _rows(folder) as f:
         end = f.tell()
-        f.write((json.dumps(row) + "\n").encode())
-        f.flush()
         try:
+            if f.write(line) != len(line):  # the disk is full
+                raise OSError(f"{f.name}: only a part of a row could be written")
             yield
         except BaseException:
             f.truncate(end)
@@ -284,6 +333,9 @@ def started(home):
             raise Refused("work/.scheduler/stop exists; delete it to start the scheduler")
         if os.path.lexists(home / "projects" / ALL):
             raise Refused(NOT_ALL)
+        if any((folder / name).with_suffix(".part").exists() for name in STATE):  # left by one that was killed
+            with _writing(folder):
+                pass
         for name in STATE:
             read(folder, name)
         yield folder
@@ -438,7 +490,7 @@ def pause_for_exit(folder, project, code, why, until=None, ended=None):
     if not in_force(pause):
         return
     scope = ALL if everyone else project
-    with _locked(folder, "workers.lock"):  # for the row too, so no lift's row comes between
+    with _writing(folder):  # for the row too, so no lift's row comes between
         pauses = read(folder, "pauses.json")
         same = [k for k, p in pauses.items() if k.partition("/")[0] == scope and p["kind"] == kind]
         if any(_end(pauses[k]) >= _end(pause) for k in same):
@@ -453,7 +505,7 @@ def pause_for_exit(folder, project, code, why, until=None, ended=None):
 def lift(folder, scope, kind=None, why=None):
     """Remove the first of a scope's pauses in force, or its one of a kind, and return it, or None when there is none.
     On an error the pause is still there, and no row says otherwise."""
-    with _locked(folder, "workers.lock"):
+    with _writing(folder):
         pauses = read(folder, "pauses.json")
         key = next((k for k in _keys(pauses, scope) if kind in (None, pauses[k]["kind"])), None)
         if key is None:
@@ -628,7 +680,7 @@ class Loop:
 
     def __init__(self, home, folder):
         self.home, self.folder = home, folder
-        self.central, self.settings, self.seen = {}, scheduler_settings({}), {}  # seen: the last workers.json
+        self.central, self.settings, self.seen = {}, scheduler_settings({}), {}  # seen: the workers it knows
         self.children, self.locks = {}, {}  # owner -> its Popen; project -> its open run.lock
         self.prepared, self.held = {}, {}  # project -> its last preamble; (project, issue) -> not before this time
         self.refused, self.said = {}, {}  # (project, job) -> why it did not start, at this tick and at the last one
@@ -659,7 +711,7 @@ class Loop:
         drop_expired(self.folder)
         for name in STATE:
             read(self.folder, name)
-        with (self.folder / "events.jsonl").open("ab"):  # nothing starts without its row
+        with _rows(self.folder):  # while no row can be written, nothing is even asked
             pass
         self.said, self.refused = self.refused, {}
         try:
@@ -685,18 +737,22 @@ class Loop:
         self.write_status()
 
     def workers(self):
-        self.seen = read(self.folder, "workers.json")
+        """The workers of workers.json, and those this process knows that it does not name. Only this process changes
+        that file, so somebody took them out: they may still run, and what their exits mean is still to come."""
+        self.seen = {**read(self.folder, "workers.json"), **self.seen}
         return self.seen
 
     def known(self):
-        """The workers, as they were last seen when workers.json cannot be read now: only this process changes it."""
+        """The workers, as they were last seen when workers.json cannot be read now."""
         with suppress(Refused):
             self.workers()
         return self.seen
 
     @contextmanager
     def entries(self):
+        """The workers, to change, which also puts back into workers.json what somebody took out."""
         with changed(self.folder, "workers.json") as entries:
+            entries.update(self.seen)
             yield entries
         self.seen = entries
 
@@ -756,6 +812,11 @@ class Loop:
         busy = {w["project"] for w in self.workers().values()}
         for project in [p for p in self.locks if p not in busy]:
             self.locks.pop(project).close()
+
+    def release(self, project, job, owner):
+        """Let go of a claim. One that cannot be let go of now expires: no reason to hold up anything else."""
+        with suppress(Exception):
+            claim.release(self.jobs(project), job, owner)
 
     # ---- Commands ----
 
@@ -931,17 +992,17 @@ class Loop:
                 raise Refused(why)
             with self.entries() as entries:  # before it runs, so that none runs unseen
                 entries[owner] = {"project": project, "job": job, "pid": None, "started": now(), "footprint": size}
-            child = self.spawn(project, job, owner)
+            with logged(self.folder, "dispatch", project=project, job=job, owner=owner, stage=stage,
+                        policy=os.environ["FACTORY_POLICY"]):  # it has no pid yet, which is on the row of its exit
+                self.children[owner] = self.spawn(project, job, owner)
         except BaseException:
-            claim.release(self.jobs(project), job, owner)
+            self.release(project, job, owner)
             with self.entries() as entries:
                 entries.pop(owner, None)
             raise
-        self.children[owner], self.last = child, project
+        self.last = project
         with self.entries() as entries:
-            entries[owner]["pid"] = child.pid
-        log(self.folder, "dispatch", project=project, job=job, owner=owner, stage=stage, pid=child.pid,
-            policy=os.environ["FACTORY_POLICY"])
+            entries[owner]["pid"] = self.children[owner].pid
         return True
 
     def take(self, project, job, name):
@@ -995,7 +1056,7 @@ class Loop:
             try:
                 code, out, err = self.call(project, "job stop", job, stdin=why, owner=owner)
             finally:
-                claim.release(self.jobs(project), job, owner)
+                self.release(project, job, owner)
             if code:
                 self.held[project, issue] = now() + HOLD
                 self.refuse(project, job, f"job stop {job}: {_last_line(err, out)}")
@@ -1009,6 +1070,9 @@ class Loop:
 
     def reap(self):
         """Do what each worker that ended says. One that cannot be reaped keeps its entry for the next tick."""
+        with self.entries():  # whoever was taken out of the file is back in it
+            pass
+
         def one(owner, w):
             if self.alive(owner, w):
                 self.end_idle(owner, w)
@@ -1076,8 +1140,8 @@ class Loop:
 
     def settle(self, owner, w, code, until, why, ended):
         """Apply a worker's exit and drop its entry. While one of the files it goes to cannot be read or written
-        nothing is counted, and the entry stays for a later tick. Killed between the last two of them, it counts a
-        failure twice, never not at all."""
+        the entry stays for a later tick. The count comes before the entry goes, and names the owner, so that a later
+        tick, or a later scheduler, does not count the same exit again. Killed in between, its row is there twice."""
         project, job = w["project"], w["job"]
         try:  # job writes it whole
             stage = _parsed(self.jobs(project) / job / "job.json")["stage"]
@@ -1085,7 +1149,7 @@ class Loop:
             stage = None
         stage = stage if _text(stage) else None
         pause_for_exit(self.folder, project, code, why, until, ended)
-        with _locked(self.folder, "workers.lock"):
+        with _writing(self.folder):
             entries, key = dict(self.workers()), f"{project}/{job}"
             try:
                 backoff = read(self.folder, "backoff.json")
@@ -1095,9 +1159,11 @@ class Loop:
                 backoff = {}  # this exit adds nothing to it, and what a done job left there goes with its next stage
             before = json.dumps(backoff)
             fresh = {"stage": stage or UNKNOWN, "failures": 0, "next_at": now()}
-            entry = _in_stage(backoff.get(key, fresh), stage) or fresh
+            entry = {**(_in_stage(backoff.get(key, fresh), stage) or fresh), "counted": owner}
             if code == 0:
                 backoff.pop(key, None)
+            elif backoff.get(key, {}).get("counted") == owner:  # by an earlier try, which could not end it
+                pass
             elif code == 1:
                 n = entry["failures"] + 1
                 backoff[key] = {**entry, "failures": n, "next_at": now() + min(300 * 2 ** (n - 1), 3600)}
@@ -1106,23 +1172,22 @@ class Loop:
             elif code == CRASH:
                 backoff[key] = {**entry, "crashes": entry.get("crashes", 0) + 1, "crashed": owner}
             del entries[owner]
-            with logged(self.folder, "exit", project=project, job=job, owner=owner, code=code, kind=KINDS[code],
-                        stage=stage or UNKNOWN, why=why, until=until):
+            with logged(self.folder, "exit", project=project, job=job, owner=owner, pid=w["pid"], code=code,
+                        kind=KINDS[code], stage=stage or UNKNOWN, why=why, until=until):
                 if json.dumps(backoff) != before:
                     _write(self.folder, "backoff.json", backoff)
                 _write(self.folder, "workers.json", entries)
-        self.seen = entries
+                self.seen = entries
         self.children.pop(owner, None)
         if code not in KEEPS_CLAIM:
-            with suppress(Exception):  # then the claim expires: no reason to hold up every other project
-                claim.release(self.jobs(project), job, owner)
+            self.release(project, job, owner)
         for left in (f"results/{owner}.json", f"drain/{owner}"):
             with suppress(OSError):
                 (self.folder / left).unlink(missing_ok=True)
 
     def write_status(self):
         """status.json, for the dashboard: what runs, what waits and why, and how much of the host is taken."""
-        workers, pauses, backoff = (read(self.folder, name) for name in STATE)
+        workers, pauses, backoff = self.workers(), read(self.folder, "pauses.json"), read(self.folder, "backoff.json")
         used = {k: round(sum(w["footprint"][k] for w in workers.values()), 6) for k in ("cpus", "memory_mb")}
         _replace(self.folder / "status.json", {
             "at": utc(now()), "max_jobs": self.settings["max_jobs"], "off": self.off,
