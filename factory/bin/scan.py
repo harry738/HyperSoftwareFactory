@@ -58,11 +58,12 @@ BELOW = {"deps": {"high": {"low", "medium"}, "critical": {"low", "medium", "high
 WORST = (None, *(name for _, name in CVSS))  # an unknown severity could be any
 
 # What the branch could keep out of the patch: --text shows a file its .gitattributes calls binary, --remerge-diff (git
-# 2.35) what a merge commit changed that is in neither parent; git log alone shows nothing of a merge. The other refs of
+# 2.36) what a merge commit changed that is in neither parent; git log alone shows nothing of a merge. The other refs of
 # the clone do not count: a replaced commit is read as it was, and the format leaves out notes. It leaves out the author
-# and the message too, so that the patch of a plain git log is seen to be one.
-LOG = ("--no-replace-objects", "log", "--format=commit %H", "-p", "--text", "--remerge-diff", "--no-ext-diff",
-       "--no-textconv")
+# and the message too, so that the patch of a plain git log is seen to be one. log.showRoot=false in the clone would hide
+# the lines of a first commit that the branch merged in.
+LOG = ("--no-replace-objects", "-c", "log.showRoot=true", "log", "--format=commit %H", "-p", "--text",
+       "--remerge-diff", "--no-ext-diff", "--no-textconv")
 # The rows LOG writes outside a hunk. Any other means that something is not in the patch, or not where it is looked for.
 HEADER = re.compile(rb"$|commit |diff --git |index |similarity index |remerge |(?:rename|copy) (?:from|to) |"
                     rb"(?:old|new|new file|deleted file) mode |\\ No newline")

@@ -553,6 +553,14 @@ def test_the_added_lines_of_a_real_git_log():
                        "déà.py": {1: b"++ x", 2: b"-- y", 3: b"@@ -1 +1 @@"}}, got
 
 
+def test_a_first_commit_merged_in_is_in_the_range_patch_whatever_the_clone_says():
+    with history(b"subject", (b"base", [], {"a": b"one\n"}), (b"root", [], {"k": b"token = root\n"}),
+                 (b"tip", [b"base", b"root"], {})) as (_, _, patch):
+        for shown in ("true", "false"):
+            added = scan.added_lines(patch("base..tip", "-c", f"log.showRoot={shown}")).values()
+            assert ("k", 1, b"token = root") in added, (shown, added)
+
+
 def test_a_branch_cannot_hide_an_added_line_from_the_range_patch():
     """What git log leaves out by itself, each added in one commit and gone in the next: a file .gitattributes calls
     binary, and what a merge commit changed that is in neither branch."""
