@@ -103,7 +103,8 @@ def go(branch, run, pristine=None, minutes=60, merge=False, clock=None, commit=N
         try:
             r.outcome = mutation_step.step(
                 counted, r.git, SHA["base"], commit or SHA[branch], gate_dir, rounds,
-                {"extensions": [".py"], **block}, minutes, merge=merge, **({"clock": clock} if clock else {}))
+                {"extensions": [".py"], **block}, minutes, **({"merge": True} if merge else {}),
+                **({"clock": clock} if clock else {}))
         except Exception as e:  # noqa: BLE001 - the test reads it
             r.error = e
         md, data = rounds / f"{name}.md", rounds / f"{name}.json"
@@ -261,6 +262,20 @@ def test_the_budget_cuts_the_selection():
     assert go("many", clock.run(baseline_then(1)), clock=clock, max_mutants=3).outcome.passed, "all three asked for fit"
 
 
+def test_the_time_to_copy_the_tree_counts():
+    clock, fresh = Clock(100, 10), mutation_step._fresh
+
+    def slow(gate_dir):
+        clock.now += 60
+        return fresh(gate_dir)
+    mutation_step._fresh = slow
+    try:  # 300 s and a 60 s copy each: ten fit in an hour, one of them the baseline
+        r = go("many", clock.run(baseline_then(1)), clock=clock)
+    finally:
+        mutation_step._fresh = fresh
+    assert r.outcome.passed and r.head["KILLED"] == "9" and r.head["BASELINE_SECONDS"] == "100", r.md
+
+
 def test_a_step_past_its_budget_fails():
     clock = Clock(100, 700)  # the runs take far longer than the 300 s they were given
     r = go("many", clock.run(baseline_then(1)), clock=clock)
@@ -283,6 +298,25 @@ def test_every_run_gets_a_fresh_copy_with_one_change_from_the_commit():
     assert seen[0] == "setup.sh rewrote this\n", "the baseline is the tree as setup.sh left it"
     want = {mutate.apply(CODE, m) for m in mutate.mutants("app.py", CODE, [2], SHA["code"])}
     assert set(seen[1:]) == want and len(want) == 5, "the mutated file is the commit's, with one swap"
+
+
+def test_a_link_in_the_tree_is_copied_as_a_link():
+    """setup.sh runs branch code, and may leave a link to a file on the host: its content must not reach a run."""
+    links = []
+
+    def add(gate_dir, rounds):
+        (rounds / "secret").write_text("host file")
+        try:
+            os.symlink(rounds / "secret", gate_dir / "pristine" / "leak")
+            links.append(True)
+        except OSError:  # Windows without the right to make links; Linux covers it
+            print("    no links on this system")
+
+    def run(tree, timeout):
+        assert not links or (tree / "leak").is_symlink(), "copied as a file"
+        return real(tree, timeout)
+    r = go("code", run, before=add)
+    assert r.outcome.passed, (r.error, r.md)
 
 
 def test_a_stop_leaves_no_verdict():
@@ -377,6 +411,7 @@ def test_a_survivor_cannot_break_the_table():
     assert row.replace("\\|", "").count("|") == 7, row
     assert "\u2028" not in r.md and "\r" not in r.md and "!=" in row, row
     assert r.head["MUTATION"] == "FAIL" and r.head["SURVIVED"] == "1"
+    assert mutation_step._cell("a `` b") == "``` a `` b ```" and mutation_step._cell("a") == "` a `"
 
 
 def test_the_merge_gate_has_its_own_records():

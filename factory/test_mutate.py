@@ -96,7 +96,7 @@ def test_each_operator_swaps_both_ways():
 
 def test_text_that_only_looks_like_an_operator_gives_none():
     for line in ("const f = (a) => a", "def f() -> int:", "x << 2", "x >> 2", "x >>= 1", "a <=> b", "ch <- v", "p->q",
-                 "const m: Map<string, number>", "List<String> x", "<div>", "</div>", "a+b", "-1", "x += 1", "i++",
+                 "const m: Map<string, number>", "List<String> x", "Vec<T>x", "<div>", "</div>", "a+b", "-1", "x += 1", "i++",
                  "is_true", "truely", "band", "order", "x = y", "elif_ (x)", "a =~ b"):
         assert after(line) == [], line
     assert after("if(a<b)", operator="cmp-ord") == ["if(a>=b)"] and after("i>0") == ["i<=0"], "tight comparisons count"
@@ -132,6 +132,7 @@ def test_strings_are_mutated_only_docstrings_are_comments():
     call = 'run(\n    """select a and b"""\n)\n'
     assert swaps("a.py", call) == [(2, "bool-op", 0, '"""select a or b"""')], "an argument, not a docstring"
     assert after('q = {"k": """a and b"""}', "a.py") == ['q = {"k": """a or b"""}'], "a : before it is not enough"
+    assert len(swaps("a.py", 'x = 1\nq = {"k": """a and b"""}\n')) == 1, "nor a line before it"
 
 
 def test_an_unclosed_comment_hides_nothing_after_it():
