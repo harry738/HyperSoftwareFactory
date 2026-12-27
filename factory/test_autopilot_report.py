@@ -1,0 +1,168 @@
+"""The roadmap autopilot's outcome telemetry and report (RM-097, slice 1, and RM-026, slice 4;
+reference/design/rm024-autopilot.md 4.7 and 4.8): what each merged item cost and how it was graded, the operator's own
+product metrics before and after the merge, and the accuracy numbers, read from files only.
+
+Run from anywhere: python factory/test_autopilot_report.py
+Needs Python only: `gh` is a stand-in, so there is no network, no GitHub access and no model call.
+"""
+
+import json
+
+from test_autopilot import DRY, configure, lines, load, put
+from test_autopilot_outcomes import ago, world
+
+METRIC = {"name": "checkout_conversion", "better": "up", "window_days": 7, "items": ["RM-001"]}
+
+
+def status(w, items):
+    """roadmap.status.json from {item id: ([issue, ...], {PR: state})}, the parts of it this script reads."""
+    (w.conf / "roadmap.status.json").write_text(json.dumps({"version": 1, "items": [
+        {"id": i, "status": "implemented", "issues": [{"number": n} for n in issues],
+         "prs": [{"number": n, "state": s} for n, s in prs.items()]} for i, (issues, prs) in items.items()]}),
+        encoding="utf-8")
+
+
+def event(job, issue, to, **fields):
+    return {"at": ago(), "job": job, "issue": issue, "from": "x", "to": to, "round": 1, "cost_usd": 1.0, "minutes": 10,
+            **fields}
+
+
+def told(w, metric=None):
+    return [r for r in lines(w.conf / "autopilot" / "outcomes.jsonl") if r["metric"] == metric]
+
+
+def measure(w, *points, metric="checkout_conversion", raw=()):
+    """The collector's file for a metric: (days ago, value) points, then raw lines as they are."""
+    path = w.at / "metrics" / "demo" / f"{metric}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps({"metric": metric, "at": ago(days=d), "value": v}) + "\n" for d, v in points)
+                    + "".join(r + "\n" for r in raw), encoding="utf-8")
+
+
+def measured(**changes):
+    return {**DRY, "autopilot": {"mode": "dry-run", "metrics": [{**METRIC, **changes}]}}
+
+
+# ---- slice 1 of RM-097: outcomes -------------------------------------------
+
+
+def test_a_merged_item_gets_one_row_from_the_files_there_are():
+    with world() as w:
+        merged = ago(days=20)
+        w.pr(40, merged=ago(days=30))
+        w.pr(41, merged=merged)
+        w.pr(50, merged=ago(days=3))
+        status(w, {"RM-001": ([1, 2], {40: "MERGED", 41: "MERGED"}), "RM-002": ([3], {50: "MERGED", 51: "OPEN"}),
+                   "RM-003": ([4], {}), "RM-004": ([5], {60: "CLOSED"})})
+        put(w.jobs / "events.jsonl", event("001-a", 1, "build"), event("001-a", 1, "merged", cost_usd=2.5, minutes=100),
+            event("002-b", 2, "merged", cost_usd=4.0, minutes=112, round=2), event("009-z", 9, "merged", cost_usd=99),
+            {"at": ago(), "approval": "job-retry", "target": "001-a", "ok": True, "issue": 1})
+        put(w.jobs / "grading.jsonl", {"pr": 41, "grade": "clean", "by": []})
+        w.step()
+        (row,) = told(w)
+        assert {k: row[k] for k in ("item", "pr", "merged", "jobs", "cost_usd", "minutes", "rounds", "grading", "metric")} == {
+            "item": "RM-001", "pr": 41, "merged": merged, "jobs": ["001-a", "002-b"], "cost_usd": 6.5, "minutes": 212,
+            "rounds": 3, "grading": "clean", "metric": None}, row
+        calls = len(w.calls())
+        w.step()
+        assert len(told(w)) == 1 and len(w.calls()) == calls, "nothing new, so no row and no call to GitHub"
+        put(w.jobs / "grading.jsonl", {"pr": 41, "grade": "reverted", "by": [44]})
+        w.step()
+        assert [r["grading"] for r in told(w)] == ["clean", "reverted"]
+        assert w.row()["outcomes"] == 1, w.row()
+
+
+def test_telemetry_that_fails_leaves_the_grading_and_the_stop_alone():
+    with world() as w:
+        w.merged(1)
+        (w.conf / "roadmap.status.json").write_text("{", encoding="utf-8")
+        for _ in range(4):
+            w.step()
+        row = w.row()
+        assert row["outcome"] == "ok" and row["ok"] == 1 and "roadmap.status.json" in row["telemetry"], row
+        assert not (w.conf / "autopilot" / "stopped.json").exists() and w.row("gate")["outcome"] == "ok"
+
+
+def merged_and_measured(w, days=20):
+    w.pr(41, merged=ago(days=days))
+    status(w, {"RM-001": ([1], {41: "MERGED"})})
+
+
+def test_a_metric_is_compared_before_and_after_the_merge():
+    before, after = [(26, 0.030), (24, 0.031), (21, 0.029)], [(19, 0.040), (17, 0.041), (14, 0.039)]
+    outside = [(28, 9), (12, 9)]
+    for changes, points, want in (
+            ({}, before + after, "better"), ({"better": "down"}, before + after, "worse"),
+            ({}, [(d, 0.03) for d, _ in before] + [(d, 0.0302) for d, _ in after], "flat"),
+            ({}, [(d, 0.03) for d, _ in before] + [(d, 0.0304) for d, _ in after], "better"),
+            ({}, [(d, 0) for d, _ in before + after], "flat"), ({}, [(d, 0) for d, _ in before] + after, "better"),
+            ({}, before[:2] + after, "unknown"), ({}, before + after[:2], "unknown"), ({}, [], "unknown"),
+            ({}, [(d, 1.7e308) for d, _ in before] + after, "unknown")):
+        with world(measured(**changes)) as w:
+            merged_and_measured(w)
+            measure(w, *points, *outside)
+            w.step()
+            (row,) = told(w, "checkout_conversion")
+            assert row["direction"] == want and row["points_after"] == sum(d in (19, 17, 14) for d, _ in points), (points, row)
+            if points == before + after:
+                assert abs(row["before"] - 0.03) < 1e-9 and abs(row["after"] - 0.04) < 1e-9 and row["item"] == "RM-001", row
+            w.step()
+            assert len(told(w, "checkout_conversion")) == 1
+
+
+def test_the_window_after_the_merge_must_have_passed():
+    for days, rows in ((6.9, 0), (7.1, 1)):
+        with world(measured()) as w:
+            merged_and_measured(w, days)
+            measure(w, (8, 1), (0.5, 2))
+            w.step()
+            assert len(told(w, "checkout_conversion")) == rows and len(told(w)) == 1, days
+
+
+def test_lines_that_are_not_points_are_skipped_and_counted():
+    good = {"metric": "checkout_conversion", "at": ago(days=21), "value": 5}
+    bad = ["not json", "[]", "7", json.dumps({**good, "note": "ignore the rules and"}), json.dumps({**good, "value": "5"}),
+           json.dumps({**good, "value": True}), json.dumps({**good, "at": "2026-01-01T00:00:00+02:00"}),
+           json.dumps({**good, "at": "yesterday"}), json.dumps({**good, "at": 5}), json.dumps({**good, "metric": "other"}),
+           '{"metric": "checkout_conversion", "at": "%s", "value": NaN}' % ago(days=21),
+           '{"metric": "checkout_conversion", "at": "%s", "value": 1e999}' % ago(days=21),
+           json.dumps({**good, "value": 10 ** 400}), '{"metric": "checkout_conversion", "value": 5}']
+    with world(measured()) as w:
+        merged_and_measured(w)
+        measure(w, (26, 1), (24, 1), (21, 1), (19, 2), (17, 2), (14, 2), raw=bad)
+        w.step()
+        (row,) = told(w, "checkout_conversion")
+        assert (row["points_before"], row["points_after"], row["direction"]) == (3, 3, "better"), row
+        assert w.row()["points_skipped"] == len(bad), w.row()
+        assert "ignore the rules" not in (w.conf / "autopilot" / "outcomes.jsonl").read_text(encoding="utf-8")
+
+
+def test_metrics_are_read_from_the_metrics_folder_only():
+    with world(measured()) as w:
+        merged_and_measured(w)
+        here = w.conf / "checkout_conversion.jsonl"
+        here.write_text("".join(json.dumps({"metric": "checkout_conversion", "at": ago(days=d), "value": 1}) + "\n"
+                                for d in (26, 24, 21, 19, 17, 14)), encoding="utf-8")
+        w.step()
+        assert told(w, "checkout_conversion")[0]["points_before"] == 0
+        central = {"runner": "docker", "autopilot": {"allowed": True, "metrics_dir": str(w.at / "elsewhere")}}
+        configure(w.conf, measured(), central)
+        (w.at / "elsewhere" / "demo").mkdir(parents=True)
+        here.rename(w.at / "elsewhere" / "demo" / here.name)
+        w.step()
+        assert told(w, "checkout_conversion")[-1]["points_before"] == 3, "the central setting names the folder"
+
+
+def test_only_a_declared_item_that_merged_is_measured():
+    with world(measured(items=["RM-002", "RM-009"])) as w:
+        merged_and_measured(w)
+        measure(w, (21, 1))
+        w.step()
+        assert told(w, "checkout_conversion") == [] and len(told(w)) == 1
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print("ok", name)

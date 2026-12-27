@@ -20,7 +20,9 @@ codes of that sync and of the policy check. With the mode off it does nothing at
 autopilot/autopilot.lock (held by another run: it logs `skipped` and ends) and runs the gate, which refuses by name
 unless every check holds. Then it grades: one outcome for each issue in autopilot/queued.jsonl, whoever merged its PR,
 appended to autopilot/grades.jsonl once it is known. Three failures among the last ten settled issues stop it: it
-writes autopilot/stopped.json, which refuses every later step, and files one GitHub issue to say so. A refusal or an error is a row in autopilot/runs.jsonl and exit 0,
+writes autopilot/stopped.json, which refuses every later step, and files one GitHub issue to say so. Last, for each
+roadmap item whose last PR merged, it appends to autopilot/outcomes.jsonl what the item cost and, for the product metrics
+the operator declared, the mean before and after the merge. A refusal or an error is a row in autopilot/runs.jsonl and exit 0,
 so the run goes on.
 
 bar prints the three counts `mode: on` needs and only reads. spot-check draws the 20 roadmap statuses to check against
@@ -44,6 +46,7 @@ import math
 import os
 import re
 import secrets
+import statistics
 import subprocess
 import sys
 import time
@@ -204,6 +207,8 @@ LEDGERS = {  # name -> whether a row of it has what this script reads from it
     "queued.jsonl": lambda r: roadmap.is_int(r.get("issue")) and all(isinstance(r.get(k), str) for k in ("item", "draft")),
     "grades.jsonl": lambda r: (roadmap.is_int(r.get("issue")) and isinstance(r.get("outcome"), str)
                                and r.get("grade") in (None, *GRADES)),
+    "outcomes.jsonl": lambda r: (isinstance(r.get("item"), str) and roadmap.is_int(r.get("pr")) and is_time(r.get("merged"))
+                                 and isinstance(r.get("metric", 0), (str, type(None)))),
     "judgements.jsonl": lambda r: (r.get("verdict") in list(VERDICTS) and r.get("kind") == VERDICTS[r["verdict"]]
                                    and isinstance(r.get("target"), str) and isinstance(r.get("shown"), str)),
 }
@@ -213,6 +218,10 @@ RUN = None  # the nonce of the run this step belongs to, on each row it logs
 
 def now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def is_time(v):
+    return isinstance(v, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", v) is not None
 
 
 def parse(text):
@@ -409,10 +418,6 @@ DRAFTS, ACCEPTABLE = 10, 8
 DRAFT_ID = re.compile(r"D-(\d{4}-\d{2}-\d{2})-(\d{3,6})")
 
 
-def is_time(v):
-    return isinstance(v, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", v) is not None
-
-
 def digest(shown):
     return hashlib.sha256(json.dumps(shown, sort_keys=True).encode()).hexdigest()
 
@@ -591,8 +596,12 @@ WINDOW = 10
 MISSES = 3
 
 
+PR_FIELDS = "number,state,mergedAt,closingIssuesReferences"
+
+
+@functools.cache
 def github(kind, fields):
-    """Every issue or PR of the project, as the roadmap sync reads them: all of them, or Failed."""
+    """Every issue or PR of the project, as the roadmap sync reads them: all of them, or Failed. Read once a step."""
     try:
         return roadmap.gh_list(kind, fields)
     except SystemExit:
@@ -617,6 +626,19 @@ def check_merge(pr, merged_at):
         return None
 
 
+def graded():
+    """{PR: every (grade, the PRs behind it) on record}, from factory/bin/grade's own runs and from this script's."""
+    out = {}
+    for r in (*ledger(JOBS / "grading.jsonl"), *rows("grades.jsonl")):
+        if r.get("grade") in GRADES:
+            out.setdefault(r.get("pr"), []).append((r["grade"], r.get("by") or []))
+    return out
+
+
+def worst(verdicts):
+    return max(verdicts, key=lambda v: GRADES.index(v[0]))
+
+
 def missed(runs, pr):
     """How many of the last grade steps in a row could not grade pr. One that failed as a whole says nothing of it."""
     n = 0
@@ -638,16 +660,13 @@ def outcomes():
         return [], {"checked": [], "ungraded": []}
     # The issues first: a PR that merges between the two reads then shows as open work, not as closed unmerged.
     issues = {i["number"]: i for i in github("issue", "number,title,state")}
-    prs = {p["number"]: p for p in github("pr", "number,state,mergedAt,closingIssuesReferences")}
+    prs = {p["number"]: p for p in github("pr", PR_FIELDS)}
     try:
         jobs = {j.get("issue"): j for j in roadmap.read_jobs()}  # by folder name, so the newest job of an issue
     except SystemExit:
         raise Failed("a job record cannot be read") from None
     ended = {r.get("issue"): r["to"] for r in ledger(JOBS / "events.jsonl") if r.get("to")}  # outlives the job folder
-    runs, verdicts = rows("runs.jsonl"), {}
-    for r in (*ledger(JOBS / "grading.jsonl"), *rows("grades.jsonl")):
-        if r.get("grade") in GRADES:
-            verdicts.setdefault(r.get("pr"), []).append((r["grade"], r.get("by") or []))
+    runs, verdicts = rows("runs.jsonl"), graded()
     seen = {pr for r in runs if r["step"] == "grade" and str(r.get("time"))[:10] == now()[:10] for pr in r.get("checked", [])}
     checked, ungraded = [], []
 
@@ -658,7 +677,7 @@ def outcomes():
         return got
 
     def grade(o):
-        o["grade"], o["by"] = max(verdicts[o["pr"]], key=lambda v: GRADES.index(v[0]))
+        o["grade"], o["by"] = worst(verdicts[o["pr"]])
         o["outcome"] = ("failure: " if o["grade"] == "reverted" else "ok: ") + o["grade"]
 
     out = []
@@ -705,14 +724,111 @@ def grade_step():
     for o in table:
         if o["outcome"] != "pending" and last.get(o["issue"]) != (o["outcome"], o["pr"]):
             append("grades.jsonl", {**stamp(), **o})
+    try:
+        told = telemetry()
+    except (Exception, SystemExit) as e:  # reported only: it neither stops the autopilot nor hides a failure from it
+        told = {"telemetry": str(e) if isinstance(e, Failed) else f"{type(e).__name__}: {e}"}
     counted = window(table, (last_row("resume") or {}).get("seen"))
     count = lambda kind: sum(o["outcome"].startswith(kind) for o in table)
     log("grade", "ok", pending=count("pending"), ok=count("ok"), failures=count("failure"),
-        window=[o["issue"] for o in counted], **asked)
+        window=[o["issue"] for o in counted], **asked, **told)
     roadmap.write(STATE / "calibration.json", json.dumps({**stamp(), "formula": FORMULA, "sources": sources}, indent=2) + "\n")
     failed = [o for o in counted if o["outcome"].startswith("failure")]
     if len(failed) >= FAILURES:
         stop(f"{len(failed)} of the last {len(counted)} settled issues failed", failed)
+
+
+# ---- Outcomes of the roadmap's items (4.8), reported only -------------------
+
+POINTS = 3  # on each side of the merge, for a direction
+
+
+def telemetry():
+    """Append to outcomes.jsonl what is new since the last step: a row per merged item, and one per declared metric once
+    its window after the merge has passed. Returns the two counts the grade row holds."""
+    try:
+        items = parse(roadmap.STATUS.read_text(encoding="utf-8"))["items"]
+    except FileNotFoundError:
+        items = []
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise Failed(f"roadmap.status.json cannot be read ({type(e).__name__})") from None
+    told = {(r["item"], r["pr"], r["metric"]): r for r in rows("outcomes.jsonl")}
+    ends = {r.get("job"): r for r in ledger(JOBS / "events.jsonl") if r.get("to")}  # each job's last stage change
+    verdicts, merged, new = graded(), {}, 0
+
+    def tell(row):
+        old = told.get((row["item"], row["pr"], row["metric"]), {})
+        if any(k not in old or old[k] != v for k, v in row.items()):
+            append("outcomes.jsonl", {**stamp(), **row})
+            return 1
+        return 0
+
+    for item in items:
+        last = max(item["prs"], key=lambda p: p["number"], default={})
+        if last.get("state") != "MERGED":
+            continue
+        i, pr, issues = item["id"], last["number"], {n["number"] for n in item["issues"]}
+        old = told.get((i, pr, None))  # GitHub is asked once for each merge
+        at = old["merged"] if old else {p["number"]: p for p in github("pr", PR_FIELDS)}.get(pr, {}).get("mergedAt")
+        if not at:
+            continue
+        merged[i] = pr, at
+        jobs = {j: r for j, r in sorted(ends.items(), key=str) if r.get("issue") in issues}
+        total = lambda key: round(sum(r.get(key) or 0 for r in jobs.values()), 2)
+        new += tell({"item": i, "pr": pr, "merged": at, "jobs": list(jobs), "cost_usd": total("cost_usd"),
+                     "minutes": total("minutes"), "rounds": total("round"),
+                     "grading": worst(verdicts[pr])[0] if pr in verdicts else None, "metric": None})
+    s, skipped = settings(CONFIG, CENTRAL, HOME), 0
+    for m in s["metrics"]:
+        span = timedelta(days=m["window_days"])
+        due = [i for i in m["items"] if i in merged and datetime.now(timezone.utc) - when(merged[i][1]) >= span]
+        if due:
+            points, bad = metric_points(s["metrics_dir"] / CONF.name / f"{m['name']}.jsonl", m["name"])
+            skipped += bad
+        for i in due:
+            pr, at = merged[i]
+            before = [v for t, v in points if when(at) - span <= t < when(at)]
+            after = [v for t, v in points if when(at) < t <= when(at) + span]
+            new += tell({"item": i, "pr": pr, "merged": at, "metric": m["name"], "before": mean(before),
+                         "after": mean(after), "points_before": len(before), "points_after": len(after),
+                         "direction": direction(before, after, m["better"])})
+    return {"outcomes": new, "points_skipped": skipped}
+
+
+def metric_points(path, name):
+    """([(time, value), ...], how many lines were no point) of a metric file. The operator's collector writes it, outside
+    the factory: only times and numbers are taken from it, and no text."""
+    points, bad = [], 0
+    try:
+        with path.open(encoding="utf-8", errors="replace") as f:
+            for line in filter(str.strip, f):  # ponytail: the whole file each step; keep it to the windows if it grows
+                try:
+                    p = parse(line)
+                    if set(p) != {"metric", "at", "value"} or p["metric"] != name or not p["at"].endswith("Z") \
+                            or not roadmap.is_number(p["value"]) or not math.isfinite(float(p["value"])):
+                        raise ValueError
+                    points.append((when(p["at"]), float(p["value"])))
+                except (ValueError, TypeError, AttributeError, OverflowError):
+                    bad += 1
+    except FileNotFoundError:
+        pass
+    return points, bad
+
+
+def mean(values):
+    try:
+        return statistics.fmean(values) if values else None
+    except OverflowError:
+        return None
+
+
+def direction(before, after, better):
+    b, a = mean(before), mean(after)
+    if b is None or a is None or min(len(before), len(after)) < POINTS:
+        return "unknown"
+    if abs(a - b) <= abs(b) / 100:
+        return "flat"
+    return "better" if (a > b) == (better == "up") else "worse"
 
 
 # ---- Calibration (4.7): what `apply` must hold every confidence it writes to ----
