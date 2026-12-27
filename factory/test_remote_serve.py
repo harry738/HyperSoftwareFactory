@@ -160,6 +160,41 @@ def test_a_missing_number_is_waited_for_and_then_skipped():
     assert [row[0] for row in inbox(d)][-2:] == [5, 6], "one that comes late is still in order"
 
 
+def test_one_that_comes_after_its_number_was_skipped_is_in_the_log():
+    d = Desk()
+    d.envelope(1)
+    d.envelope(5)
+    d.tick()
+    d.tick(61)
+    assert inbox(d)[1:] == [(None, "gap", "inbox files 2 to 4 never came"), (5, "refused", "unknown command")]
+    d.envelope(3, "/pause alpha")
+    assert d.tick() == [] and d.state["pending"] == {} and d.beat["acked_through"] == 5
+    d.tick()
+    assert inbox(d)[3:] == [(3, "malformed", "malformed")], "once, and 1 and 5 were handled: they only wait for Hermes"
+    d.service = None
+    d.envelope(2, "/pause alpha")
+    d.tick()
+    assert (2, "malformed", "malformed") in inbox(d)[4:], "over a restart too"
+    d.prune()
+    d.envelope(6)
+    d.tick()
+    assert inbox(d)[-1] == (6, "refused", "unknown command") and d.beat["acked_through"] == 6
+
+
+def test_only_the_newest_gaps_are_kept():
+    d, real = Desk(), remote.GAPS_KEPT
+    d.serve()
+    remote.GAPS_KEPT = 3
+    try:
+        for seq in range(2, 12, 2):
+            d.service.state["inbox_missing"] = {"seq": seq - 1, "since": d.at(-120)}  # as if two minutes went by
+            d.envelope(seq)
+            d.tick()
+    finally:
+        remote.GAPS_KEPT = real
+    assert d.state["inbox_gaps"] == [[5, 5], [7, 7], [9, 9]], "so state.json does not grow for ever"
+
+
 def test_a_clock_set_back_does_not_hold_the_inbox():
     d = Desk()
     d.envelope(2)

@@ -402,6 +402,55 @@ def test_init_beside_a_full_inbox_is_no_flood():
         assert replies(d.tick()) == [8] and d.beat["state"] == "ok"
 
 
+def test_init_refuses_when_serve_would_find_the_inbox_flooded():
+    # Hermes deletes only what a heartbeat acks, and init leaves none, so waiting would not help either.
+    with patched(remote, "INBOX_FULL", 5):
+        for names in ([f"{seq}.json" for seq in range(1, 52)], [f"00{n}.json" for n in range(6)]):
+            d = Host()
+            d.hermes(inbox_next=52)
+            for name in names:
+                (d.into / "in" / name).touch()
+            said = d.no("init")
+            assert "too many files" in said and "then run `factory remote init` again" in said, said
+            for name in names:
+                (d.into / "in" / name).unlink()
+            d.ok("init")
+            d.envelope(52, "/status alpha")
+            assert replies(d.tick()) == [52] and d.beat["state"] == "ok"
+
+
+def test_reset_state_says_when_hermes_was_not_told():
+    def held(src, dst):
+        if Path(dst).name == "heartbeat.json":
+            raise PermissionError(13, "a reader has it open")  # as Windows says
+        return real(src, dst)
+
+    with patched(remote, "INBOX_FULL", 5):
+        for files in (6, 51):
+            for why in ("open", "gone", "broken"):
+                d = Host()
+                d.ok("init")
+                for seq in range(1, files + 1):
+                    d.envelope(seq, "/status")
+                d.tick()
+                d.service, beat = None, d.out / "heartbeat.json"
+                if why == "gone":
+                    beat.unlink()
+                if why == "broken":
+                    beat.write_text("{", encoding="utf-8")
+                with patched(os, "replace", held if why == "open" else os.replace) as real:
+                    said = d.ok("reset-state")
+                assert "the state is new" in said and "heartbeat.json" in said, (why, said)
+                assert d.state["inbox_through"] == files and d.state["flooded"] is False
+                assert d.rows()[-1]["command"] == "reset-state"
+                if files == 51:
+                    assert "too many files" in said and "Delete them by hand" in said, (why, said)
+                    assert "Hermes now deletes" not in said, "it was told nothing, so nobody need wait for it"
+                    continue
+                d.envelope(7, "/status alpha")
+                assert replies(d.tick()) == [7] and d.beat["acked_through"] == 7, why
+
+
 def test_reset_state_keeps_what_it_knew_of_the_outbox_and_the_refusals():
     # hermes.json is away for a moment, and Hermes still holds its number: anything at or below that is never sent.
     d = Host()
@@ -433,8 +482,10 @@ def test_a_state_with_a_wrong_field_is_refused_by_name():
                        {"alpha": {"stopped": [[]]}}, {"alpha": {"events_offset": "1"}}, {"alpha": {"events_offset": -1}},
                        {"alpha": {"else": 1}})),
             ("totp_failures", ([5], [{}], [{"at": "x"}])),
-            ("pending", ({"a" * 16: {**dict.fromkeys(remote.PENDING, at), "project": 5}},)),
+            ("pending", [{"a" * 16: {**dict.fromkeys(remote.PENDING, at), **wrong}}
+                         for wrong in ({"project": 5}, *({"job": job} for job in ([], {}, 0.0, 0, False, 5)))]),
             ("inbox_missing", ({"seq": 1}, {"seq": "1", "since": at}, {"seq": 1, "since": "x"})),
+            ("inbox_gaps", (None, [5], [[1]], [[1, "2"]], [[-1, 2]], [{"1": 2}])),
             ("inbox_skipped", (None, -1, True))):
         for bad in bads:
             d = Host()

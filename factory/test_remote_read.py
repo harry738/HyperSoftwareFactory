@@ -106,6 +106,10 @@ def test_job_shows_the_job_and_its_last_moves():
     has(d.say("/job alpha 999"), "refused", "no such job")
     job(d, "044-again", issue=4)
     has(d.say("/job alpha 4"), "refused", "several jobs")
+    ids = [f"0{n}-internationalization-authentication-synchronization-documentation" for n in range(50, 54)]
+    for name in ids:
+        job(d, name, issue=4)
+    has(d.say("/job alpha 4"), "044-again", *ids)  # each whole: a part of an id is no id
     (d.jobs() / "004-dark-mode" / "job.json").write_text("{", encoding="utf-8")
     has(d.say("/job alpha 004-dark-mode"), "refused", "job.json is not valid JSON")
     (d.jobs() / "events.jsonl").unlink()

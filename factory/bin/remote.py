@@ -46,11 +46,17 @@ import proc  # helpers shared by the factory scripts, factory/bin/proc.py
 TIME = "%Y-%m-%dT%H:%M:%SZ"  # UTC, as every row the factory writes has it; as text, two of them sort by time
 
 
-class Refused(ValueError):
-    """Something this module will not act on: a fixed `reason`, and a `detail` for the operator and the audit log."""
+def _cut(text, limit):
+    """`text`, or its start and a mark that it goes on: at most `limit` characters."""
+    return text if len(text) <= limit else text[:limit - 4] + " ..."
 
-    def __init__(self, reason, detail):
-        self.reason, self.detail = reason, detail[:200]
+
+class Refused(ValueError):
+    """Something this module will not act on: a fixed `reason`, and a `detail` for the operator and the audit log, of
+    200 characters at most, or `limit` for one that lists names."""
+
+    def __init__(self, reason, detail, limit=200):
+        self.reason, self.detail = reason, _cut(detail, limit)
         super().__init__(f"{reason}: {self.detail}")
 
 
@@ -656,6 +662,7 @@ NO_AUDIT_KEY = f"remote/audit.key is not {AUDIT_KEY} bytes, so no row can be sig
 ROW = {"inbox_seq": None, "from": None, "chat": None, "command": None, "project": None, "job": None, "text_sha256": None,
        "class": None, "step": None, "approval": None, "totp": "n/a", "decision": None, "reason": None, "exit": None}
 LONG = {"job": JOB_LIMIT, "reason": 2000}  # characters of these; 200 of any other text. /pause all names every project
+LISTED = 1900  # characters of a Refused that lists names: with its reason before it, it fits a row's `reason`
 TOTP_SAID = ("ok", "bad", "replay", "n/a")
 DECISIONS = ("ran", "refused", "previewed", "confirmed", "expired", "malformed", "locked", "gap", "flooded", "host")
 SILENT = ("malformed", "identity")  # refusals of what the operator did not send: no reply, so whoever tries learns nothing
@@ -930,10 +937,10 @@ def _delete(path):
 
 # ---- The state -------------------------------------------------------------
 
-STATE = {"v": int, "inbox_through": int, "inbox_skipped": int, "inbox_missing": (dict, type(None)), "outbox_next": int,
-         "outbox_dropped": int, "totp_last_step": int, "totp_failures": list, "locked": bool, "flooded": bool,
-         "audit_head": (dict, type(None)), "hermes_seen": (dict, type(None)), "pending": dict, "watch": dict, "alerted": dict,
-         "refusals": (dict, type(None))}
+STATE = {"v": int, "inbox_through": int, "inbox_skipped": int, "inbox_missing": (dict, type(None)), "inbox_gaps": list,
+         "outbox_next": int, "outbox_dropped": int, "totp_last_step": int, "totp_failures": list, "locked": bool,
+         "flooded": bool, "audit_head": (dict, type(None)), "hermes_seen": (dict, type(None)), "pending": dict,
+         "watch": dict, "alerted": dict, "refusals": (dict, type(None))}
 PENDING = {"command", "project", "job", "shown", "class", "expires", "inbox_seq"}  # a request that waits for its /ok
 
 
@@ -962,10 +969,12 @@ WATCH = {"events_offset": _whole, "events_head": _text, "stopped": _texts, "red_
          "budget_alerted_day": _text, "quiet_alerted": _text, "last_event_at": _at}  # a watch entry; null is nothing yet
 INNER = {  # what must hold inside a field of STATE, None aside: `serve` uses these as they are
     "inbox_missing": lambda v: _has(v, seq=_whole, since=_at),
+    "inbox_gaps": lambda v: all(isinstance(gap, list) and len(gap) == 2 and all(map(_whole, gap)) for gap in v),
     "totp_failures": lambda v: all(_has(failure, at=_at) for failure in v),
     "hermes_seen": lambda v: _has(v, at=lambda at: at is None or _at(at), sent_through=_whole),
     "pending": lambda v: all(isinstance(entry, dict) and set(entry) == PENDING and _at(entry["expires"])
-                             and _texts([entry["command"], entry["project"], entry["class"], entry["job"] or ""])
+                             and _texts([entry["command"], entry["project"], entry["class"]])
+                             and (entry["job"] is None or _text(entry["job"]))
                              for entry in v.values()),
     "watch": lambda v: all(isinstance(entry, dict) and set(entry) <= set(WATCH)
                            and all(value is None or WATCH[key](value) for key, value in entry.items())
@@ -976,12 +985,13 @@ INNER = {  # what must hold inside a field of STATE, None aside: `serve` uses th
 
 
 def fresh_state(inbox_through=0, outbox_next=1):
-    """remote/state.json before anything happened. `inbox_skipped` is the last envelope passed over unread, and
-    `inbox_missing` the one that is waited for: its number and since when."""
+    """remote/state.json before anything happened. `inbox_skipped` is the last envelope passed over unread,
+    `inbox_missing` the one that is waited for: its number and since when, and `inbox_gaps` the numbers that never came:
+    the first and the last of each gap."""
     return {"v": 1, "inbox_through": inbox_through, "inbox_skipped": inbox_through, "inbox_missing": None,
-            "outbox_next": outbox_next, "outbox_dropped": 0, "totp_last_step": 0, "totp_failures": [], "locked": False,
-            "flooded": False, "audit_head": None, "hermes_seen": None, "pending": {}, "watch": {}, "alerted": {},
-            "refusals": None}
+            "inbox_gaps": [], "outbox_next": outbox_next, "outbox_dropped": 0, "totp_last_step": 0, "totp_failures": [],
+            "locked": False, "flooded": False, "audit_head": None, "hermes_seen": None, "pending": {}, "watch": {},
+            "alerted": {}, "refusals": None}
 
 
 def load_state(folder):
@@ -1116,6 +1126,9 @@ def _init(h):
                                      "audit.jsonl away by hand")
     enrolled = os.path.lexists(h.folder / "totp.key")  # its codes may be used, or locked, in the state that was put away
     state, messages = _present(h, **(_unsure(h) if enrolled else {}))
+    if _too_full(h, state):  # Hermes deletes what a heartbeat acks, and there is none now: waiting would not help
+        raise Refused("flooded", "there are too many files in the inbox, so `serve` would run no command. None of them "
+                                 "would ever be run: delete them by hand, then run `factory remote init` again")
     if not _delete(h.remote_out / "heartbeat.json"):  # it anchors the log that was put away: `serve` would refuse on that
         raise Refused("busy", "remote-out/heartbeat.json is open in another program and cannot be deleted. Try again")
     key = secrets.token_bytes(AUDIT_KEY)
@@ -1182,24 +1195,37 @@ def _reset(h):
     state, messages = _present(h, audit_head=_anchor(_last_row(log)), **kept)
     _finish(h, key, state, messages, "reset-state",
             f"inbox from {state['inbox_through'] + 1}, outbox from {state['outbox_next']}, after row {last}")
-    _ack(h, state)
+    acked = _ack(h, state)
     print("the state is new. " + ("resume and retry are locked: factory remote unlock" if state["locked"] else ""))
-    with contextlib.suppress(FileNotFoundError):  # Hermes has not made the folder yet
-        if inbox_names(h.remote_in / "in", state["inbox_skipped"])[1]:
-            print("There are still too many files in the inbox, so `serve` would find it flooded again. Hermes now deletes "
-                  "those it wrote: wait for that, and delete any others by hand, before you start `serve`")
+    if not acked:
+        print("remote-out/heartbeat.json is missing, broken or open in another program, so Hermes was not told which files "
+              "it may delete. `serve` writes a new one")
+    if _too_full(h, state):
+        print("There are still too many files in the inbox, so `serve` would find it flooded again. "
+              + ("Hermes now deletes those it wrote: wait for that, and delete any others by hand," if acked
+                 else "Delete them by hand") + " before you start `serve`")
+
+
+def _too_full(h, state):
+    """Whether `serve` would find the inbox flooded at its first tick, though `state` passes over what is there."""
+    try:
+        return inbox_names(h.remote_in / "in", state["inbox_skipped"])[1]
+    except FileNotFoundError:  # Hermes has not made the folder yet
+        return False
 
 
 def _ack(h, state):
     """Put a new state's inbox_through in the heartbeat: Hermes deletes only what is acked there, and `serve`, which does
-    not run now, may find too many files. The rest of it stays: its `at` is when `serve` last ticked."""
+    not run now, may find too many files. The rest of it stays: its `at` is when `serve` last ticked. Whether that
+    worked: by now the state is new, so no failure here may look like a reset that did not happen."""
     path = h.remote_out / "heartbeat.json"
     try:
         beat, _ = _read(path, dict)
-    except (OSError, Refused):  # `serve` writes a new one
-        return
-    if beat is not None:
-        write_json(path, {**beat, "acked_through": state["inbox_through"], "audit_head": state["audit_head"]})
+        if beat is not None:
+            write_json(path, {**beat, "acked_through": state["inbox_through"], "audit_head": state["audit_head"]})
+        return beat is not None
+    except (OSError, Refused):
+        return False
 
 
 def _verify(h):
@@ -1316,7 +1342,7 @@ def find_job(jobs, given):
         raise Refused("no such job", "this project has no job of that issue")
     if len(found) > 1:  # `job` itself takes the first one
         raise Refused("which job", "there are several jobs of that issue, so give the id: "
-                      + ", ".join(clean(name, 40) for name, _ in found))
+                      + ", ".join(clean(name, JOB_LIMIT) for name, _ in found), LISTED)
     return found[0]
 
 
@@ -1433,6 +1459,7 @@ TICK, SCAN_EVERY = 2, 30  # seconds
 AHEAD = timedelta(minutes=1)  # how far ahead of this clock Hermes's may be
 INBOX_PER_TICK, INBOX_FULL = 20, 500  # envelopes a tick, and files in the inbox that are too many
 GAP_WAIT = 60  # seconds a missing envelope is waited for
+GAPS_KEPT = 100  # ponytail: a file that comes later than this many gaps after its own is passed over without a row
 # Left out of the audit row's hash of a message: every digit but an approval's. With the rest of the text known, a million
 # tries would give a one-time code back, and one that was typed wrong (871 246) is still good.
 DIGITS = re.compile(r"(?<!\S)([0-9a-f]{16})(?!\S)|\d+")
@@ -1463,7 +1490,7 @@ class Service:
         self.config, self.scan = None, None  # this tick's remote_config(), and the heartbeat's scan field
         self.opted = set()  # the listed projects that take no commands
         self.scanned, self.flags = None, None  # when the last scan was, and FLAGS as it saw them
-        self.told, self.strays = set(), set()  # problems with the settings, and wrong names in the inbox, in the log
+        self.told, self.strays = set(), set()  # problems with the settings, and inbox files not in order, in the log
 
     def at(self):
         return self.clock().strftime(TIME)
@@ -1574,9 +1601,14 @@ class Service:
             return []
         self.strays.intersection_update(names)
         for name in names:
-            if not INBOX_NAME.fullmatch(name) and name not in self.strays:  # 007.json has no place in the order
+            seq, wrong = inbox_seq(name), None
+            if not INBOX_NAME.fullmatch(name):  # 007.json has no place in the order
+                seq, wrong = None, "not an inbox file name"
+            elif any(first <= seq <= last for first, last in self.state["inbox_gaps"]):
+                wrong = "it came after its number was skipped"
+            if wrong and name not in self.strays:
                 self.strays.add(name)
-                self.refuse(Refused("malformed", f"inbox file {name[:40]!r}: not an inbox file name"), {})
+                self.refuse(Refused("malformed", f"inbox file {name[:40]!r}: {wrong}"), {"inbox_seq": seq})
         seqs = [int(name[:-5]) for name in names if INBOX_NAME.fullmatch(name)]
         return sorted(seq for seq in seqs if seq > self.state["inbox_through"])
 
@@ -1597,6 +1629,7 @@ class Service:
                 if waited < GAP_WAIT:
                     return
                 self.state["inbox_through"] = seq - 1
+                self.state["inbox_gaps"] = [*self.state["inbox_gaps"], [due, seq - 1]][-GAPS_KEPT:]
                 self.audit(decision="gap", reason=f"inbox files {due} to {seq - 1} never came")
             self.handle(seq)
             self.beat("ok")  # an engine command may take a minute
@@ -1663,6 +1696,7 @@ class Service:
         else:
             what, will = self.look(command.name, project, job)
             shown, approval = what[2], proc.approval(*what)
+        will = _cut(will, OUT_TEXT - 800)  # the /ok line comes after it in the same message
         row["approval"] = approval
         entry = {"command": command.name, "project": project, "job": job, "shown": shown, "class": command.cls,
                  "expires": (self.clock() + timedelta(minutes=minutes)).strftime(TIME), "inbox_seq": row["inbox_seq"]}
@@ -1720,12 +1754,13 @@ class Service:
         already = "already paused", [p for p in paused if paused[p]]
         if all(paused.values()):  # so also when none takes commands: then it must not read as if all were paused
             raise Refused("no change", "nothing was paused. "
-                          + (_lists(self.untouched(), already) or "no project is listed in remote.projects"))
-        return ("pause-all", EVERY, paused), _lists(("will pause", [p for p in paused if not paused[p]]), already,
-                                                    self.untouched()) + f". {PAUSE_SAID}"
+                          + (_lists(self.untouched(), already) or "no project is listed in remote.projects"), LISTED)
+        return ("pause-all", EVERY, paused), _lists(
+            self.untouched(), ("will pause", [p for p in paused if not paused[p]]), already) + f". {PAUSE_SAID}"
 
     def untouched(self):
-        """The projects that `/pause all` leaves running, if they run, for _lists()."""
+        """The projects that `/pause all` leaves running, if they run, for _lists(). What may still run always comes
+        first: a list that is too long loses its end."""
         return "not touched, takes no commands", sorted(self.opted)
 
     def confirm(self, command, row):
@@ -1756,7 +1791,7 @@ class Service:
             output = self.engine(row, self.actions.job, project, "retry", job, approval)
         elif project == EVERY:
             said = self.pause_all(approval)
-            return {"decision": "ran", "reason": said}, said
+            return {"decision": "ran", "reason": _cut(said, LISTED)}, said
         else:
             switch(self.home, project, name, approval, self.actions.approve)
             return {"decision": "ran"}, f"{project}: " + ("paused" if name == "pause" else f"resumed. {RESUME_SAID}")
@@ -1786,11 +1821,10 @@ class Service:
                 done.append(project)
             except Exception as e:  # whatever is wrong with one project, the others are still paused
                 failed.append(f"{project} ({_why(e)})")
-        # What still runs comes before what was paused earlier: a refusal is cut at 200 characters.
-        said = _lists(("paused", done), ("failed", failed), self.untouched(),
+        said = _lists(("failed", failed), self.untouched(), ("paused", done),
                       ("skipped", [p for p, paused in what[2].items() if paused]))
         if not done:
-            raise Refused("failed", said)
+            raise Refused("failed", said, LISTED)
         return said
 
     def read(self, command, row):

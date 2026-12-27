@@ -334,6 +334,46 @@ def test_pause_all_names_what_it_cannot_touch():
     assert "no project is listed" in d.say("/status")
 
 
+def no_approval(*args):
+    raise PermissionError("/a/path")
+
+
+def test_pause_all_names_every_project_that_may_still_run():
+    names = [f"project-number-{n:02}-with-a-long-name" for n in range(12)]
+    d = Engine(names)
+    for name in names[:10]:
+        d.config({"remote": {"enabled": False}}, name)
+    for name in names[10:]:
+        (d.home / "work" / name / "stop").touch()
+    refused(d.say("/pause all"), "nothing was paused", *names)
+    assert all(name in d.rows()[-1]["reason"] for name in names)
+    d = Engine(names)
+    d.actions = d.actions._replace(approve=no_approval)
+    refused(d.say(f"/ok {d.preview('/pause all')}"), *(f"{name} (PermissionError)" for name in names))
+    assert all(name in d.rows()[-1]["reason"] for name in names)
+
+
+def test_a_list_too_long_for_a_message_says_that_it_goes_on():
+    names = [f"project-number-{n:03}-with-a-long-name" for n in range(100)]
+    d = Engine(names)
+    d.config({"remote": {"enabled": False}}, names[0])
+    (d.home / "work" / names[1] / "stop").touch()
+    real, d.actions = d.actions, d.actions._replace(approve=no_approval)
+    approval = d.preview("/pause all")  # it finds the /ok line, which comes after the list
+    reply = d.say(f"/ok {approval}")
+    refused(reply, names[2])
+    assert reply.endswith(" ...") and d.rows()[-1]["reason"].endswith(" ..."), reply[-80:]
+    d.service, d.actions = None, real._replace(
+        approve=lambda jobs, action, target, *rest: (no_approval if target == names[-1] else real.approve)(
+            jobs, action, target, *rest))
+    said = d.say("/pause all")
+    assert f"takes no commands: {names[0]}" in said and " ..." in said, said
+    reply = d.say(re.search(r"^/ok [0-9a-f]{16}", said, re.M)[0])
+    assert d.stopped(names[-2]) and not d.stopped(names[-1])
+    for text in (reply, d.rows()[-1]["reason"]):  # what may still run comes first
+        assert f"{names[-1]} (PermissionError)" in text and names[0] in text and text.endswith("..."), text
+
+
 def test_nothing_is_done_when_the_approval_check_says_no():
     d = Engine()
     d.job()
