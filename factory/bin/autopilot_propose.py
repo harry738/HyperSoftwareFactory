@@ -481,7 +481,8 @@ def item_problem(doc, item):
 
 
 def said(text):
-    """A model's reason as one printable line, which is how roadmap.json gets it; "" when it says nothing."""
+    """A model's reason as one printable line, cut as roadmap.json gets it (the ledger keeps all of it); "" when it says
+    nothing."""
     return one_line(" ".join(text.split()))
 
 
@@ -947,7 +948,7 @@ def apply(settings, policy_id, factors=None, now=None):
     sha, doc = read_roadmap(where)
     ready, taken = read_status(where)
     room, rev = room_today(settings, ledger, now.strftime("%Y-%m-%d")), len(ledger) + 1
-    for book in reversed(books) if dry else books:  # in mode on, yesterday's would not have been left by a dry run
+    for book in reversed(books) if dry else books:  # a dry run applies nothing, so yesterday's is always still there
         changes, cited, dropped = plan(book, doc, ledger, room, rev, ready, taken, factors)
         if changes:
             break
