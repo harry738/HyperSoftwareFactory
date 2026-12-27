@@ -478,11 +478,12 @@ def test_an_alert_that_cannot_be_put_in_the_inbox_is_refused_and_kept():
     drop(home, "Api down")
 
     def full(path, to):
-        raise OSError(28, "No space left on device", str(path)) if "inbox" in Path(path).parts else None
-    before = files(home, "inbox")
+        raise OSError(28, "No space left on device", str(path))
+    before = files(home, "inbox"), files(home, "refused")
     with patched(os, replace=full):
-        assert "No space left" in (why_refused(drop, home, "Api down") or "")
-    assert files(home, "inbox") == before, "no half alert stays to fill the inbox"
+        why = why_refused(drop, home, "Api down")
+    assert why and "No space left" in why and "no copy is kept" in why, why
+    assert (files(home, "inbox"), files(home, "refused")) == before, "no half alert stays to fill the inbox"
 
 
 def test_a_refused_alert_that_cannot_be_kept_says_so():
@@ -675,14 +676,14 @@ def test_files_that_cannot_leave_do_not_keep_the_others_waiting():
 def test_a_bad_file_that_cannot_be_moved_stops_nothing():
     home, gh = make_home(), Gh()
     box = home / "incidents" / "alpha" / "inbox"
-    name = drop(home, "one failed", source="prod-monitor")
+    drop(home, "one failed", source="web-monitor")
     (box / "staging-monitor").mkdir()
     (box / "staging-monitor" / "binary").write_bytes(b"\xff")
     with immovable(box / "staging-monitor"):
         for _ in range(2):
             said = "\n".join(ingest(home, summarise=one_each, gh=gh))
             assert "Permission denied" in said, said
-    assert statuses(home) == ["filed"] and [e["event"] for e in events(home)] == ["received", "held", "filed"], name
+    assert statuses(home) == ["filed"] and [e["event"] for e in events(home)] == ["received", "held", "filed"]
     ingest(home, gh=gh)
     assert events(home)[-1]["event"] == "refused" and not files(home, "inbox")
 
@@ -713,6 +714,36 @@ def test_what_cannot_be_read_now_waits_and_stops_nothing():
         assert statuses(home) == ["closed", "filed"] and len(files(home, "inbox")) == 1, said
     with patched(Path, iterdir=iterdir):
         assert "shut cannot be read" in "\n".join(incidents.listing(home, "alpha", now=NOW))
+
+
+def test_a_file_the_ingest_cannot_use_ends_the_taking_and_no_more():
+    """Closing and filing need neither the envelope that cannot be written nor the build.md that cannot be read."""
+    home, gh = make_home(central={"max_open": 2}), Gh()
+    for word in ("one", "two", "three"):
+        drop(home, f"{word} failed")
+    ingest(home, summarise=one_each, gh=gh)
+    assert statuses(home) == ["filed", "filed", "held"]
+    gh.issues[41]["state"] = "CLOSED"
+    write_job(home, "merged", issue=42, build="## Root cause\nA lost key.\n")
+    drop(home, "four failed")
+    real_read, real_write = proc.read_output, incidents._write
+
+    def read_output(output, name, *limit):
+        if name == "build.md":
+            raise denied(name)
+        return real_read(output, name, *limit)
+
+    def write(path, data):
+        if path.name == "raw.txt":
+            raise OSError(28, "No space left on device", str(path))
+        return real_write(path, data)
+    with patched(proc, read_output=read_output), patched(incidents, _write=write):
+        said = why_refused(ingest, home, summarise=one_each, gh=gh)
+    assert said and said.startswith("the ingest stopped: ") and "No space left" in said.splitlines()[0], said
+    assert statuses(home) == ["closed", "filed", "filed"] and "inc-0002: cannot tell" in said, said
+    assert events(home)[-1]["event"] == "filed" and len(files(home, "inbox")) == 1
+    ingest(home, summarise=one_each, gh=gh)
+    assert statuses(home) == ["closed", "closed", "filed", "filed"] and rows(home)["inc-0002"]["root_cause"] == "A lost key."
 
 
 def test_an_alert_counted_before_a_crash_is_not_counted_again():
@@ -874,7 +905,7 @@ def test_a_state_value_of_the_wrong_kind_changes_nothing():
     refused("[" * 200000, "deep")
     # A value nobody checks may be too deep to write back, and by how much differs from one Python to the next
     row = good["incidents"]["inc-0001"]
-    for one, n in (("[", 1), ("[", 700), ("{", 1000), ("[", 3000), ("{", 9000), ("{", 12000), ("[", 16000), ("[", 40000)):
+    for one, n in (("[", 2), ("[", 700), ("{", 1000), ("[", 3000), ("{", 9000), ("{", 12000), ("[", 16000), ("[", 40000)):
         for case, state in (("top", {**good, "x": "HERE"}), ("today", {**good, "summaries_today": {
                 **good["summaries_today"], "x": "HERE"}}), ("row", {**good, "incidents": {"inc-0001": {**row, "x": "HERE"}}}),
                             ("problems", {**good, "incidents": {"inc-0001": {**row, "problems": "HERE"}}})):

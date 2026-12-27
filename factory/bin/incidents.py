@@ -8,9 +8,9 @@ names the reason, and what it was about is as it was.
   drop(home, project, source, stream) -> str   put one alert, read from a binary stream, in the inbox; its file name
   ingest(home, project, summarise, isolated, gh) -> list
       turn waiting alerts into incidents, close the ones that ended and file the new ones' issues, under the caller's
-      work/<project>/run.lock; what happened, a line each. When no summariser may start it closes and files all the
-      same, and then raises: the ValueError has "the ingest stopped: ..." and those lines. The three functions are the
-      caller's:
+      work/<project>/run.lock; what happened, a line each. When no summariser may start, or the module cannot write a
+      file, it takes no more alerts, closes and files all the same, and then raises: the ValueError has "the ingest
+      stopped: ..." and those lines. The three functions are the caller's:
         summarise(name, raw) -> the summary object the summariser gave for the alert at the path raw. It raises
                                 NotStarted when no run may start (budget, quota), ValueError for output that cannot be
                                 trusted (not JSON, tools were offered), and anything else for a run that failed
@@ -35,6 +35,7 @@ import subprocess
 import time
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
+from functools import wraps
 from pathlib import Path
 
 import archive
@@ -174,19 +175,34 @@ def settings(central, project):
     if extra := [p for p in out["test_paths"] if p not in top["test_paths"]]:
         raise ValueError(f"incidents.test_paths: {extra[0]!r} is not one of the central patterns")
     out["error_markers"] = list(dict.fromkeys(top["error_markers"] + mine.get("error_markers", [])))
-    out["sources"] = {**mine.get("sources", {}), **top["sources"]}
+    sources = {**mine.get("sources", {}), **top["sources"]}
     for name, about in mine.get("sources", {}).items():
-        if out["sources"][name] != about:
+        if sources[name] != about:
             raise ValueError(f"incidents.sources: {name!r} has another environment in the central config.json")
-    if len({name.lower() for name in out["sources"]}) < len(out["sources"]):  # _source could not tell them apart
+    # Windows: one folder answers to every case of its name, so its own spelling may be another drop's mistake. A
+    # source is in lower case from here on: in this list, in the rules and in an incident's row
+    out["sources"] = {name.lower(): about for name, about in sources.items()}
+    if len(out["sources"]) < len(sources):
         raise ValueError("incidents.sources: two of the names differ only in case")
+    out["severity_rules"] = [{**rule, "if": _lower_source("severity_rules", rule["if"])} for rule in out["severity_rules"]]
+    out["rollback"]["when"] = [_lower_source("rollback.when", cond) for cond in out["rollback"]["when"]]
     return out
 
 
-def _source(p, name):
-    """The source a plain folder name stands for: the configured one with that name in any case, else the name in lower
-    case. Windows: one folder answers to every case of its name, so its own spelling may be another drop's mistake."""
-    return next((s for s in p.settings["sources"] if s.lower() == name.lower()), name.lower())
+def _lower_source(key, cond):
+    """A rule's condition as settings() gives it. ValueError for a source no alert can have: it would never match."""
+    if "source" not in cond:
+        return cond
+    if not _source_name(cond["source"]):
+        raise ValueError(f"central incidents.{key}: source: {cond['source'][:100]!r} is not a plain folder name")
+    return {**cond, "source": cond["source"].lower()}
+
+
+def _config(path):
+    try:
+        return proc.json_object(path)
+    except RecursionError:
+        raise ValueError(f"{path} cannot be read: it is nested too deep") from None
 
 
 class Project:
@@ -202,8 +218,11 @@ class Project:
         self.folder = self.home / "incidents" / name
         self.work = self.home / "work" / name
         self.jobs = self.work / "jobs"
-        self.central, self.config = proc.central_config(self.home), proc.json_object(conf)
+        self.central, self.config = _config(self.home / "config.json"), _config(conf)
         self.settings = settings(self.central, self.config)
+        self.base = self.config.get("base_branch", "main")
+        if not (isinstance(self.base, str) and self.base):
+            raise ValueError("base_branch: give it as a branch's name")
         labels = self.config.get("labels", {})
         if not (isinstance(labels, dict)
                 and all(isinstance(v, str) and v for k, v in labels.items() if k in ("incident", "queue"))):
@@ -211,6 +230,22 @@ class Project:
 
 
 # ---- Files -----------------------------------------------------------------
+
+
+def _why(e):
+    """What an OSError or a ValueError says, as the reason of a refusal."""
+    return f"{e.filename}: {e.strerror}" if isinstance(e, OSError) and e.filename else str(e)
+
+
+def _as_refusal(fn):
+    """Let an OSError leave fn as the refusal this module promises, whichever of its files it was."""
+    @wraps(fn)
+    def run(*args, **kw):
+        try:
+            return fn(*args, **kw)
+        except OSError as e:
+            raise ValueError(_why(e)) from e
+    return run
 
 
 def _link(path):  # Windows: a junction is a link that is_symlink() does not see
@@ -236,8 +271,12 @@ def _write(path, data):
     """Write data (bytes) at path whole or not at all."""
     path.parent.mkdir(parents=True, exist_ok=True)
     part = path.with_name(path.name + ".part")
-    part.write_bytes(data)
-    _replace(part, path)
+    try:
+        part.write_bytes(data)
+        _replace(part, path)
+    except (OSError, ValueError):  # a full disk must not fill the inbox with halves, which nothing takes out again
+        part.unlink(missing_ok=True)
+        raise
 
 
 def _read_json(path):
@@ -275,7 +314,7 @@ def _is_stamp(value):
         return False
 
 
-INCIDENT = r"inc-[0-9]{4,9}"
+INCIDENT, LAST_ID = r"inc-[0-9]{4,9}", 10**9 - 1
 # What each value of a row is, or null unless it is in ALWAYS.
 VALUES = {
     "status": lambda v: v in STATUSES, "severity": lambda v: v in incident.SEVERITIES,
@@ -290,8 +329,10 @@ ALWAYS = ("status", "raw_sha256", "norm_sha256", "source", "environment", "first
           "summariser_runs", "problems")
 
 
+# Exact keys, here and in _state_ok: a value nobody checks could be too deep to write back, or mean something to an engine
+# that knows it. A newer engine that adds one gives the file a new version.
 def _row_ok(row, rows):
-    if not (isinstance(row, dict) and set(ROW) <= set(row)
+    if not (isinstance(row, dict) and set(row) == set(ROW)
             and all(row[k] is None and k not in ALWAYS or ok(row[k]) for k, ok in VALUES.items())):
         return False
     if row["status"] == "duplicate":
@@ -302,17 +343,22 @@ def _row_ok(row, rows):
 
 
 def _state_ok(state):
-    rows, today = (state.get("incidents"), state.get("summaries_today")) if isinstance(state, dict) else (None, None)
-    return (isinstance(rows, dict) and state.get("version") == 1
+    if not (isinstance(state, dict) and set(state) | {"counted"} == {"version", "incidents", "summaries_today", "counted"}):
+        return False
+    rows, today, counted = state["incidents"], state["summaries_today"], state.get("counted", {})
+    return (state["version"] == 1 and isinstance(rows, dict)
             and all(re.fullmatch(INCIDENT, i) and _row_ok(row, rows) for i, row in rows.items())
-            and isinstance(today, dict) and _like(r"|[0-9]{4}-[0-9]{2}-[0-9]{2}")(today.get("date"))
-            and _count(0)(today.get("count")))
+            and isinstance(today, dict) and set(today) == {"date", "count"}
+            and _like(r"|[0-9]{4}-[0-9]{2}-[0-9]{2}")(today["date"]) and _count(0)(today["count"])
+            and isinstance(counted, dict) and all(map(_like(r"[0-9a-f]{64}"), counted.values())))
 
 
 @contextmanager
 def state(p):
     """The project's incidents.json, held under incidents.lock and saved when the block ends without an error. A file
-    this engine cannot read is a ValueError and stays as it is: the operator fixes or restores it."""
+    this engine cannot read is a ValueError and stays as it is: the operator fixes or restores it. So is a change that
+    would make it one. "counted" has the inbox files that are on an incident and may not be out of the inbox yet, with
+    the sha256 of what they said: none counts twice."""
     path = p.work / "incidents.json"
     p.work.mkdir(parents=True, exist_ok=True)
     with (p.work / "incidents.lock").open("w") as held:
@@ -325,9 +371,12 @@ def state(p):
                 found = None
             if not _state_ok(found):
                 raise ValueError(f"{path} is not an incidents.json this engine reads; fix or restore it")
+        found.setdefault("counted", {})
         before = _json(found)
         yield found
         if _json(found) != before:
+            if not _state_ok(found):
+                raise ValueError(f"{path} stays as it was: this engine could not read it again after the change")
             _write(path, _json(found))
 
 
@@ -357,6 +406,7 @@ def _alert(data, limit):
     return CONTROL.sub("\ufffd", text.replace("\r\n", "\n"))
 
 
+@_as_refusal
 def drop(home, project, source, stream, now=None):
     p, now = Project(home, project), now or datetime.now(timezone.utc)
     if not p.settings["enabled"]:
@@ -372,38 +422,53 @@ def drop(home, project, source, stream, now=None):
         if sum(1 for _ in inbox.glob("*/*")) >= INBOX_LIMIT:
             raise ValueError(f"the inbox is full: {INBOX_LIMIT} alerts are waiting")
         _alert(data, limit)
-    except ValueError as e:
-        why, kept = str(e), sum(1 for _ in refused.glob("*")) < INBOX_LIMIT
-        if kept:
-            _write(refused / name, data)
-        else:
-            why += f"; no copy is kept: refused/ has {INBOX_LIMIT} files, look at them and empty it"
-        _event(p, now, None, "refused", source=source, file=name if kept else None, why=why)
-        raise ValueError(f"alert refused: {why}") from None
-    _write(inbox / source / name, data)
-    return name
+        _write(inbox / source / name, data)
+        return name
+    except (OSError, ValueError) as e:
+        why, kept = _why(e), name
+    try:
+        if sum(1 for _ in refused.glob("*")) >= INBOX_LIMIT:
+            raise ValueError(f"refused/ has {INBOX_LIMIT} files, look at them and empty it")
+        _write(refused / name, data)
+    except (OSError, ValueError) as e:
+        why, kept = f"{why}; no copy is kept: {_why(e)}", None
+    _event(p, now, None, "refused", source=source, file=kept, why=why)
+    raise ValueError(f"alert refused: {why}")
 
 
 # ---- Ingest ----------------------------------------------------------------
 
 
+def _source(folder):
+    """The source an inbox folder's name stands for. The name is not trusted: it may not have come through `drop`."""
+    return folder.lower() if _source_name(folder) else "default"
+
+
 def _waiting(p):
-    """(source folder, path) of everything in the inbox, oldest first; None for what is not in a source's folder."""
-    found = []
+    """(source folder, path) of everything in the inbox, oldest first, with None for what is not in a source's folder;
+    and a line for each folder that cannot be read."""
+    found, unread = [], []
     for folder in (p.folder / "inbox").glob("*"):
-        if _link(folder) or not folder.is_dir():
-            found.append((None, folder))
-        else:
-            found += [(folder.name, f) for f in folder.iterdir() if f.suffix != ".part"]  # .part: a drop still writing
-    return sorted(found, key=lambda e: e[1].name)
+        try:
+            if _link(folder) or not folder.is_dir():
+                found.append((None, folder))
+            else:  # .part: a drop still writing
+                found += [(folder.name, f) for f in folder.iterdir() if f.suffix != ".part"]
+        except OSError as e:
+            unread.append(f"inbox/{_source(folder.name)} cannot be read: {e.strerror}")
+    return sorted(found, key=lambda e: e[1].name), unread
 
 
 def _move(p, path, folder):
-    """Move an inbox entry, itself and not what a link names, to processed/ or refused/; its name there."""
+    """Move an inbox entry, itself and not what a link names, to processed/ or refused/: (its name there, ""), or
+    (None, why it is still in the inbox)."""
     name = path.name if NAME.fullmatch(path.name) else _new_name()
-    (p.folder / folder).mkdir(parents=True, exist_ok=True)
-    _replace(path, p.folder / folder / name)
-    return name
+    try:
+        (p.folder / folder).mkdir(parents=True, exist_ok=True)
+        _replace(path, p.folder / folder / name)
+    except (OSError, ValueError) as e:  # an OSError's own text has the entry's name in it, which is not trusted
+        return None, e.strerror if isinstance(e, OSError) else str(e)
+    return name, ""
 
 
 def _latest(rows, **values):
@@ -437,34 +502,45 @@ def _no_summary_left(p, st, what, now):
 
 
 def _take(p, folder, path, now):
-    """Refuse one inbox entry, count it on the incident it repeats, or give it an envelope, unless today has no summary
-    left for it: then it stays where it is. (The new incident's id or None, what happened as a line)."""
-    entry = None if folder is None else f"{folder}/{path.name}"
+    """Refuse one inbox entry, count it on the incident it repeats, or give it an envelope, unless it cannot be read yet
+    or there is no summary or id left for it: then it stays where it is. (The new incident's id or None, what happened
+    as a line). A file that cannot leave the inbox counts all the same, once; each ingest tries to move it again."""
+    entry, source = (f"{folder}/{path.name}", _source(folder)) if folder else (None, None)
+    shown = path.name if NAME.fullmatch(path.name) else f"a file in inbox/{source or ''}"  # no name from outside is said
     try:
         # read_output: a link, a folder, a pipe or a file over the limit is None, and nothing is opened twice
         text = _alert(entry and proc.read_output(p.folder / "inbox", entry, p.settings["max_alert_bytes"]),
                       p.settings["max_alert_bytes"])
+    except OSError as e:  # Windows: a program can have the file to itself
+        return None, f"{shown}: waits: it cannot be read: {e.strerror}"
     except ValueError as e:
-        name = _move(p, path, "refused")
-        _event(p, now, None, "refused", source=folder, file=name, why=str(e))
+        name, stuck = _move(p, path, "refused")
+        if stuck:
+            return None, f"{shown}: to be refused: {e}; it cannot leave the inbox: {stuck}"
+        _event(p, now, None, "refused", source=source, file=name, why=str(e))
         return None, f"{name}: refused: {e}"
-    source = _source(p, folder if _source_name(folder) else "default")
     environment = p.settings["sources"].get(source, {}).get("environment", "other")  # never what the alert says
     raw = text.encode()
     sha, norm = (hashlib.sha256(d).hexdigest() for d in (raw, incident.normalise(text).encode()))
-    envelopes = p.folder / "envelopes"
+    inbox, envelopes = p.folder / "inbox", p.folder / "envelopes"
     with state(p) as st:
         rows = st["incidents"]
-        if name := _seen(p, rows, source, environment, norm, now):
+        st["counted"] = {e: said for e, said in st["counted"].items() if os.path.lexists(inbox / e)}
+        # the folders too: a restored older incidents.json must not give an id twice
+        last = max((int(i[4:]) for i in [*rows, *(f.name for f in envelopes.glob("inc-*"))] if re.fullmatch(INCIDENT, i)),
+                   default=0)
+        if st["counted"].get(entry) == sha:  # by an ingest that ended, or could not move it, after this block
+            name, event, line = None, None, f"{shown}: counted before"
+        elif name := _seen(p, rows, source, environment, norm, now):
             rows[name]["occurrences"] += 1
             rows[name]["last_received"] = _stamp(now)
             event, line = "repeated", f"{name}: seen again, {rows[name]['occurrences']} times now"
-        elif waits := _no_summary_left(p, st, path.name, now):
+        elif waits := _no_summary_left(p, st, shown, now):
             return None, waits
+        elif last >= LAST_ID:
+            return None, f"{shown}: waits: inc-{last} is the last id there is; take it out of envelopes/ if it is no incident"
         else:
-            # the folders too: a restored older incidents.json must not give an id twice
-            taken = [int(i[4:]) for i in [*rows, *(f.name for f in envelopes.glob("inc-*"))] if re.fullmatch(INCIDENT, i)]
-            name = f"inc-{max(taken, default=0) + 1:04d}"
+            name = f"inc-{last + 1:04d}"
             _write(envelopes / name / "raw.txt", raw)
             _write(envelopes / name / "meta.json", _json({
                 "version": 1, "id": name, "received_at": _stamp(now), "source": source, "environment": environment,
@@ -472,9 +548,14 @@ def _take(p, folder, path, now):
             rows[name] = {**ROW, "problems": [], "raw_sha256": sha, "norm_sha256": norm, "source": source,
                           "environment": environment, "first_received": _stamp(now), "last_received": _stamp(now)}
             event, line = "received", f"{name}: a new alert from {source}"
-    # ponytail: a crash before this move counts the alert once more at the next ingest; nothing is lost or filed twice
-    _event(p, now, name, event, source=source, file=_move(p, path, "processed"))
-    return name if event == "received" else None, line
+        st["counted"][entry] = sha
+    file, stuck = _move(p, path, "processed")
+    if not stuck:  # so that a later file of this name counts
+        with state(p) as st:
+            st["counted"].pop(entry, None)
+    if event:
+        _event(p, now, name, event, source=source, file=file)
+    return name if event == "received" else None, line + (f"; {shown} cannot leave the inbox: {stuck}" if stuck else "")
 
 
 def _plain(e):
@@ -494,7 +575,7 @@ def _refuse(p, name, problems, now):
 
 def tracked_files(p):
     """The files at the tip of the base branch in the engine's clone: all a summary's frames may name."""
-    ref = f"refs/remotes/origin/{p.config.get('base_branch', 'main')}"
+    ref = f"refs/remotes/origin/{p.base}"
     try:
         res = subprocess.run(["git", "ls-tree", "-r", "-z", "--name-only", ref], cwd=p.work / "repo", capture_output=True)
         why = res.stderr.decode(errors="replace").strip() if res.returncode else None
@@ -588,6 +669,8 @@ def _filed_already(p, row, gh):
                                "number,author,body,labels")):
         if (me and issue["author"]["login"] == me and label in [n["name"] for n in issue["labels"]]
                 and hashlib.sha256(issue["body"].encode()).hexdigest() == row["body_sha256"]):
+            if not _count(1)(issue["number"]):  # as None it would be made once more
+                raise ValueError("gh gave no number for the issue it has")
             return issue["number"]
     return None
 
@@ -635,7 +718,7 @@ def file_issue(p, name, gh, now):
             # quote, a backslash or an accented letter is an escape that the denylist does not match and a reader knows
             proc.publish_guard("\n".join(_texts_in(summary)), p.home)
             proc.guard_gh(args, home=p.home)
-            url = re.search(r"/issues/([0-9]+)\s*$", gh(*args))
+            url = re.search(r"/issues/([1-9][0-9]{0,8})\s*$", gh(*args))  # a number that a row may have
             if not url:
                 raise ValueError("gh gave no issue URL")
             number = int(url[1])
@@ -718,8 +801,9 @@ def close_pass(p, gh, now):
         job_name, job = jobs.get(row["issue"], (None, {}))
         try:
             outcome = _outcome(p, row, job, gh)
+            cause = _root_cause(p, job_name) if outcome else None
         except Exception as e:  # whatever the caller's gh raises, and a reply with a part missing: it stays open
-            said.append(f"{name}: cannot tell whether it is still open: {_plain(e)}")
+            said.append(f"{name}: cannot tell how it stands: {_plain(e)}")
             continue
         with state(p) as st:
             row = st["incidents"][name]
@@ -727,7 +811,7 @@ def close_pass(p, gh, now):
                 continue
             row["job"] = job_name
             if outcome:
-                row.update(status="closed", outcome=outcome, closed=_stamp(now), root_cause=_root_cause(p, job_name))
+                row.update(status="closed", outcome=outcome, closed=_stamp(now), root_cause=cause)
         if outcome:
             _event(p, now, name, "closed", outcome=outcome, fingerprint=row["fingerprint"], issue=row["issue"],
                    job=job_name, pr=job.get("pr"), root_cause=row["root_cause"])
@@ -735,12 +819,14 @@ def close_pass(p, gh, now):
     return said
 
 
+@_as_refusal
 def listing(home, project, now=None):
     p, now = Project(home, project), now or datetime.now(timezone.utc)
     with state(p) as st:
         rows = st["incidents"]
     lines = [] if p.settings["enabled"] else ["incidents are off: nothing new is ingested"]
-    lines.append(f"{len(_waiting(p))} alert(s) waiting in the inbox")
+    waiting, unread = _waiting(p)
+    lines += [f"{len(waiting)} alert(s) waiting in the inbox", *unread]
     for name, row in sorted(rows.items(), key=lambda e: int(e[0][4:])):
         status = row["status"]
         # an ended incident's too: closed is not rolled back. Only RM-071 or the operator's dismissal answers one
@@ -782,6 +868,7 @@ def _unqueue(p, number, gh):
         gh(*args)
 
 
+@_as_refusal
 def dismiss(home, project, name, gh, given=None, now=None):
     p, now, target = Project(home, project), now or datetime.now(timezone.utc), f"{project}/{name}"
     with state(p) as st:
@@ -825,6 +912,7 @@ def _needs_run_lock(p):
             raise ValueError(f"an ingest runs only while its caller holds {p.work / 'run.lock'}")
 
 
+@_as_refusal
 def ingest(home, project, summarise, isolated, gh, now=None):
     p, now = Project(home, project), now or datetime.now(timezone.utc)
     if not p.settings["enabled"]:
@@ -836,7 +924,7 @@ def ingest(home, project, summarise, isolated, gh, now=None):
         raise ValueError("incidents need the docker runner: a local summariser is not isolated from this machine")
     _needs_run_lock(p)
     with state(p) as st:  # a file that cannot be read stops the ingest here, before an alert moves
-        unsummarised = [i for i, row in st["incidents"].items() if row["status"] == "received"]
+        unsummarised, counted = [i for i, row in st["incidents"].items() if row["status"] == "received"], st["counted"]
     tracked = None
 
     def summed_up(name):
@@ -888,14 +976,17 @@ def ingest(home, project, summarise, isolated, gh, now=None):
     try:
         for name in unsummarised:
             said.append(summed_up(name))
-        for folder, path in _waiting(p)[:PER_INGEST]:
+        waiting, unread = _waiting(p)
+        said += unread
+        # those that were counted and could not leave come last, or ten of them would keep every other one waiting
+        for folder, path in sorted(waiting, key=lambda e: f"{e[0]}/{e[1].name}" in counted)[:PER_INGEST]:
             name, line = _take(p, folder, path, now)
             said.append(line)
             if name:
                 said.append(summed_up(name))
-    except NotStarted as e:
-        stopped = f"the ingest stopped: {e}"
-        _event(p, now, None, "stopped", why=str(e))
+    except (NotStarted, OSError, ValueError) as e:  # the last two: a file that could not be read or written
+        stopped = f"the ingest stopped: {_why(e)}"
+        _event(p, now, None, "stopped", why=_why(e))
     # Neither of these needs a summariser. Closing again, and before filing: a place that is free now is used now
     said += [line for line in close_pass(p, gh, now) if line not in said]
     said += _file_all(p, gh, now)
