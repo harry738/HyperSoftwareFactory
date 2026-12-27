@@ -296,6 +296,12 @@ def test_the_largest_acked_through_that_is_taken_leaves_room_for_more_seqs():
         assert message(case.hermes(), f"/job alpha {n}")
     assert case.inbox() == [f"{10 ** 14 + n}.json" for n in range(3)]
     assert [case.envelope(10 ** 14 + n)["text"] for n in range(3)] == [f"/job alpha {n}" for n in range(3)]
+    case.beat(acked=10 ** 14 + 2)  # control has taken all three: a true number, however high
+    case.hermes().tick()
+    assert case.inbox() == []
+    case.beat(acked=10 ** 14 + 3)  # nobody wrote that one
+    h = case.hermes()
+    assert h.inbox_next == 10 ** 14 + 3, h.inbox_next
 
 
 def test_a_second_hermes_on_the_same_folders_is_refused():
@@ -861,6 +867,7 @@ def test_what_was_told_is_kept_in_a_dot_file_and_a_damaged_one_counts_as_none():
     good = json.loads((case.remote_in / ".told.json").read_text(encoding="utf-8"))
     good["trouble"] = "silent"  # believed in part, a damaged copy would give a "factory back"
     for bad in ("", "{", "[]", {}, {**good, "bad": None}, {**good, "bad": [[]]}, {**good, "told_at": "now"},
+                {**good, "bad": [1, "a"]}, {**good, "bad": [None, "1.json"]}, {**good, "bad": ["\ud800"]},
                 {k: v for k, v in good.items() if k != "told_at"}, {**good, "beat_at": None},
                 {**good, "scan_at": "now"}, {**good, "scan_from": 5},
                 {**good, "trouble": "fine"}, {**good, "trouble": []}, {**good, "state": "fine"}, {**good, "state": []}):

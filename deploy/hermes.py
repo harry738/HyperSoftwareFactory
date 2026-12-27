@@ -171,7 +171,8 @@ class Hermes:
         try:
             told = read_json(self.told_file)
             times, bad = [told[key] for key in ("beat_at", "scan_at", "scan_from", "told_at")], set(told["bad"])
-            if all(when(at) is not None for at in times) and told["trouble"] in TROUBLES and told["state"] in STATES:
+            if all(type(name) is str and re.fullmatch(r"[0-9]+\.json", name) for name in bad) and all(
+                    when(at) is not None for at in times) and told["trouble"] in TROUBLES and told["state"] in STATES:
                 self.beat_at, self.scan_at, self.scan_from, self.told_at = times
                 self.told_trouble, self.told_state, self.told_bad = told["trouble"], told["state"], bad
         except (FileNotFoundError, *BAD):
@@ -245,7 +246,9 @@ class Hermes:
             beat = read_json(self.beat_file)
             at, state, acked, scan = beat["at"], beat["state"], beat["acked_through"], beat.get("scan")
             when(at)
-            if not whole(beat["v"]) or beat["v"] != 1 or state not in STATES or not whole(acked) or acked >= ACKED_MAX:
+            if not whole(beat["v"]) or beat["v"] != 1 or state not in STATES or not whole(acked):
+                return
+            if acked >= max(ACKED_MAX, self.inbox_next):  # what Hermes wrote itself may be acked, however high
                 return
         except (OSError, *BAD):
             return
