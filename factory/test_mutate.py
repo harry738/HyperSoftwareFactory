@@ -111,7 +111,8 @@ def test_every_comparison_counts_with_or_without_spaces():
     for path, line in (("a.ts", "if (a<b||c>d) {"), ("a.py", "if lo<x and x>hi:"), ("a.py", "return f(a<b, c>d)"),
                        ("a.js", "for(i=0;i<n;i++) if(a[i]>m) m=a[i];"), ("a.js", "for(i=0;i<n;i++){if(x>y){}}"),
                        ("a.js", "x=(a<b)==(c>d)"), ("a.js", "(a,b)=>a<b?-1:a>b?1:0"), ("a.js", "f(i<=n, x>y)"),
-                       ("a.tsx", "<p a={x<y} b={x>y}>{x}</p>"), ("a.php", "<?php if ($a<$b || $a>3) echo 1 ?>")):
+                       ("a.tsx", "<p a={x<y} b={x>y}>{x}</p>"), ("a.php", "<?php if ($a<$b || $a>3) echo 1 ?>"),
+                       ("a.php", "if ($a<$b and $c>$d) {"), ("a.js", "x=a<b;y=c>d")):
         assert len(order(line, path)) == 2, (line, order(line, path))
     for path, line, want in (
             ("a.py", "if x>-1:", "if x<=-1:"), ("a.ts", "if (x>-1) {", "if (x<=-1) {"), ("a.py", 'if x<"b":', 'if x>="b":'),
@@ -124,10 +125,11 @@ def test_every_comparison_counts_with_or_without_spaces():
 def test_the_ends_of_a_tag_or_a_type_list_are_not_comparisons():
     for path, line in (
             ("a.ts", "const m = new Map<string, List<number>>()"), ("a.ts", "let f: Foo<(a?: T) => void>;"),
+            ("a.ts", "new Foo<() => void>(x)"),
             ("a.ts", "let x: Foo<{a: T; b: U}>;"), ("a.java", "Map<String, ? extends Foo> m;"), ("a.kt", "val m: Map<Int?, A>? = b"),
             ("a.tsx", "return <Foo"), ("a.tsx", "  return ok && <Foo"), ("a.tsx", "<Foo a={x && y} b={x ? y : z}>text</Foo>"),
             ("a.tsx", "{items.map(x => <li key={x}>text</li>)}"), ("a.html", '<a href="/x?y=1">text</a>'),
-            ("a.py", 'p = r"(?P<name>a)(?P<n>[0-9])(?<!x)"'), ("a.py", 'print("usage: x <file> [n]")'),
+            ("a.py", 'p = r"(?P<name>a)(?P<n>[0-9])(?<!x)(?<=x)"'), ("a.py", 'print("usage: x <file> [n]")'),
             ("a.py", 'f"{x:>10}{y:<5}"'), ("a.py", '"<b>" + x'), ("a.go", "ch<-v"), ("a.r", "x<-1"),
             ("a.sh", 'cmd 2>"$log"'), ("a.sh", 'cat <"$in" >$out'), ("a.php", "?>text")):
         assert after(line, path, "cmp-ord") == [], (line, after(line, path, "cmp-ord"))
@@ -160,11 +162,11 @@ def test_comments_give_no_mutants():
 
 def test_comments_of_other_languages_give_no_mutants():
     for path, comment in (
-            ("a.sql", "-- a == b and c"), ("a.sql", "/* a and\nb */"), ("a.lua", "-- a == b"), ("a.lua", "--[[ a and\n b ]]"),
+            ("a.sql", "-- a == b and c"), ("a.sql", "/* a\n and b */"), ("a.lua", "-- a == b"), ("a.lua", "--[[ a\n and b ]]"),
             ("a.hs", "-- a == b"), ("a.hs", "{- a\n== b -}"), ("a.html", "<!-- a and b\n a == b -->"), ("a.md", "<!-- a and b -->"),
             ("a.vue", "// a == b"), ("a.vue", "/* a == b */"), ("a.php", "# a == b"), ("a.php", "// a == b"), ("a.php", "/* a && b */"),
             ("a.zsh", "# a == b"), ("a.hcl", "# a == b"), ("a.tf", "// a == b"), ("a.tf", "/* a && b */"), ("a.nix", "# a == b"),
-            ("a.bzl", "# a == b"), ("a.ps1", "<# a and\n b #>"), ("a.rb", "# a == b"), ("a.yml", "# a == b"), ("a.go", "// a == b")):
+            ("a.bzl", "# a == b"), ("a.ps1", "<# a\n and b #>"), ("a.rb", "# a == b"), ("a.yml", "# a == b"), ("a.go", "// a == b")):
         text = f"{comment}\nx == y {comment}\nx == y\n"
         found = {(m.line, m.operator) for m in mutate.mutants(path, text, range(1, text.count("\n") + 1), COMMIT)}
         first = comment.count("\n") + 2
@@ -193,6 +195,7 @@ def test_strings_are_mutated_only_docstrings_are_comments():
     assert swaps("a.py", call) == [(2, "bool-op", 0, '"""select a or b"""')], "an argument, not a docstring"
     assert after('q = {"k": """a and b"""}', "a.py") == ['q = {"k": """a or b"""}'], "a : before it is not enough"
     assert len(swaps("a.py", 'x = 1\nq = lambda: """a and b"""\n')) == 1, "nor a line before it"
+    assert len(swaps("a.toml", '"""a and b"""\n')) == 1, "only Python has them"
 
 
 def test_an_unclosed_comment_hides_nothing_after_it():

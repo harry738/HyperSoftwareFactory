@@ -161,7 +161,7 @@ def _read(repo, old, new):
     through _bytes."""
     text = _git(repo, "cat-file", "blob", new).decode("utf-8", "surrogateescape")
     if not old.strip("0"):
-        return text, range(1, text.count("\n") + (text[-1:] not in ("", "\n")) + 1)
+        return text, range(1, text.count("\n") + 2)  # what is after the last line end is a line too, or empty
     # with the gate's options, and --text, so that no NUL byte or attribute hides the lines
     diff = _git(repo, "diff", "--unified=0", "--inter-hunk-context=0", "--no-color", "--no-ext-diff", "--no-textconv",
                 "--src-prefix=a/", "--dst-prefix=b/", "--text", old, new)

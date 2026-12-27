@@ -40,10 +40,11 @@ BRANCHES = {
     "table": {"app.py": "x = '`|' == a  # \u2028 ``\r\n"},
     "huge": {"app.py": "x = a == b\n" + "#" * 1_100_000 + "\n"},
     "latin": {"app.py": b"x = '\xe9' == a\n"},
-    "nul": {"app.py": b"x = '\0' == a\n" + BASE["app.py"].encode()},
+    "zero": {"app.py": b"x = '\0' == a\n" + BASE["app.py"].encode()},
     "new": {"src/new.py": "a = b\nx = a == b\ny = a == b"},
     "fixture": {"app.py": CODE, "tests/blob.py": "\n" * 3_000_000},
     "mode": {"app.py": ("100755", BASE["app.py"])},
+    "hidden": {"old.py": None, "tests/old.py": BASE["old.py"]},
 }
 SHA = {}
 
@@ -251,7 +252,7 @@ def test_no_mutants_fails_unless_the_operator_said_report():
     assert r.runs == [] and "SCORE" not in r.head
     r = go("plain", hollow, on_no_mutants="report")
     assert r.outcome.verdict == "NO_MUTANTS" and r.outcome.passed and r.outcome.score is None, r.outcome
-    for branch in ("deleted", "moved"):  # an eligible file was touched, and no line of it can be mutated
+    for branch in ("deleted", "moved", "hidden"):  # an eligible file was touched, and no line of it can be mutated
         assert go(branch, hollow).outcome[:2] == ("NO_MUTANTS", False), branch
 
 
@@ -301,6 +302,9 @@ def test_five_that_fit_are_enough():
     clock = Clock(200, 10)  # 600 s each: six fit in an hour, one of them the baseline
     r = go("many", clock.run(baseline_then(1)), clock=clock)
     assert r.outcome.passed and r.head["REDUCED_FROM"] == "20" and r.head["KILLED"] == "5", r.md
+    clock = Clock(88, 10)  # 264 s each: thirteen and a half
+    r = go("many", clock.run(baseline_then(1)), clock=clock)
+    assert r.head["KILLED"] == "12", "a baseline that was quicker than its limit makes no room for one more"
     clock = Clock(240, 10)  # 720 s each: five
     r = go("many", clock.run(baseline_then(1)), clock=clock)
     assert r.outcome.verdict == "FAIL" and "too slow for the budget" in r.head["REASON"] and len(r.runs) == 1, r.md
@@ -526,6 +530,15 @@ def test_what_git_cannot_read_fails():
                     raise AssertionError(f"{shas} was taken")
 
 
+def test_a_blob_git_does_not_have_fails():
+    try:
+        mutation_step._check_sizes(repo(), [("sub.py", "0" * 40, "1" * 40)])  # as a submodule's commit is
+    except mutation_step.Failed as e:
+        assert "'sub.py'" in str(e), e
+    else:
+        raise AssertionError("taken as a file")
+
+
 def test_git_attributes_do_not_hide_a_file():
     attributes = repo() / "info" / "attributes"
     attributes.parent.mkdir(exist_ok=True)
@@ -568,23 +581,29 @@ def test_git_output_is_read_only_so_far():
 def test_every_line_of_a_new_file_is_touched():
     r = go("new", hollow, pristine={**files_of("new")})
     assert sorted((m["line"], m["after"]) for m in r.json["selected"]) == [(2, "x = a != b"), (3, "y = a != b")], r.json
-    assert go("mode", hollow).outcome.verdict == "NO_MUTANTS", "a new mode changes no line"
-    r = go("nul", hollow)
+    whole, mutation_step.LARGEST = mutation_step.LARGEST, 10
+    try:
+        assert go("mode", hollow).outcome.verdict == "NO_MUTANTS", "a new mode changes no line, so the file is not read"
+    finally:
+        mutation_step.LARGEST = whole
+    r = go("zero", hollow)
     assert [m["line"] for m in r.json["selected"]] == [1], "nor does a NUL byte hide the lines"
 
 
 def test_reading_the_diff_counts_against_the_budget():
-    clock, find = Clock(1), mutate.mutants
+    clock, find, calls = Clock(1), mutate.mutants, []
 
     def slow(*a):
-        clock.now += 2000
+        clock.now += 4000
+        calls.append(a[0])
         return find(*a)
     mutate.mutants = slow
     try:
         r = go("two", clock.run(baseline_then(1)), clock=clock)
     finally:
         mutate.mutants = find
-    assert r.outcome.verdict == "FAIL" and "budget" in r.head["REASON"] and "SCORE" not in r.head, r.md
+    assert r.outcome.verdict == "FAIL" and "past its budget" in r.head["REASON"] and "SCORE" not in r.head, r.md
+    assert calls == ["app.py"] and r.runs == [], "the second file is not read"
 
 
 def test_too_much_to_mutate_in_all_fails():
