@@ -128,6 +128,28 @@ def test_a_link_to_nothing_still_counts_as_there():
         assert name in refused(start, top)
 
 
+def test_a_state_folder_that_cannot_be_opened_is_not_an_empty_one():
+    for make in (dangling, Path.touch):
+        for up in (0, 1):  # work/.scheduler, or work
+            top, folder = home()
+            folder.rmdir()
+            gone = (folder, *folder.parents)[up]
+            if up:
+                gone.rmdir()
+            make(gone)
+            assert gone.name in refused(scheduler.paused, folder, "demo"), (make, gone)
+            res = cli(top, "status")
+            assert res.returncode == 1 and "none" not in res.stdout and str(gone) in res.stderr, res.stdout + res.stderr
+            assert "Traceback" not in res.stderr, res.stderr
+
+
+def test_status_says_when_the_events_cannot_be_opened():
+    top, folder = home()
+    dangling(folder / "events.jsonl")
+    res = cli(top, "status")
+    assert res.returncode == 1 and "events.jsonl" in res.stderr and "Traceback" not in res.stderr, res.stderr
+
+
 def test_an_unreadable_state_file_refuses_and_is_named():
     bad = {
         "workers.json": [("{", "not valid JSON"), ([], "must be a JSON object"), ({"../x": WORKER}, "../x"),
@@ -143,7 +165,13 @@ def test_an_unreadable_state_file_refuses_and_is_named():
                         ({"demo": {**PAUSE, "until": 10 ** 400}}, "until"), ({"a/b": PAUSE}, "a/b"),
                         ({"demo/daily": PAUSE}, "demo/daily"), ({"demo": {**PAUSE, "kind": "rest"}}, "kind"),
                         ({"demo": {**PAUSE, "kind": "isolation"}}, "kind"),  # it holds every project or none
-                        ({"all": {**PAUSE, "kind": "daily-held"}}, "kind")],
+                        ({"all": {**PAUSE, "kind": "daily-held"}}, "kind"),
+                        # One key twice: json keeps the last, and the first may be a pause that is in force.
+                        ('{"demo": {"why": "x", "until": null, "kind": "daily"}, "demo": ' + json.dumps(PAUSE) + "}",
+                         "'demo' is there twice"),
+                        ('{"all": {"why": "x", "until": null, "kind": "isolation"}, "all": null}',
+                         "'all' is there twice"),
+                        ('{"demo": {"why": "x", "until": null, "until": 5, "kind": "ci"}}', "'until' is there twice")],
         "backoff.json": [({"demo": BACKOFF}, "demo"), ({"demo/001-x": {**BACKOFF, "failures": -1}}, "failures"),
                          ({"demo/001-x": {**BACKOFF, "next_at": None}}, "next_at")]}
     for name, cases in bad.items():
@@ -296,7 +324,7 @@ def test_status_prints_and_writes_nothing():
     put(folder, "workers.json", {OWNER: WORKER})
     put(folder, "pauses.json", {"all": {"why": "isolation\x1b[2J failed", "until": None, "kind": "isolation"},
                                 "demo": {**PAUSE, "until": 31_000_000_000}, "other": PAUSE})  # other's is over
-    put(folder, "backoff.json", {"demo/001-add-a-page": BACKOFF})
+    put(folder, "backoff.json", {"demo/001-add-a-page": {**BACKOFF, "stage": "building\x1b[2J\x9b"}})
     scheduler.log(folder, "dispatch", project="demo", job="001-add-a-page", owner=OWNER)
     with (folder / "events.jsonl").open("ab") as f:  # a row something else wrote
         f.write(b'{"type": "x", "why": "\x1b[2J\x07\x08\x7f\xc2\x9b"}\n')
@@ -304,8 +332,8 @@ def test_status_prints_and_writes_nothing():
     res = cli(top, "status")
     assert res.returncode == 0, res.stderr
     for text in ("workers: 1", OWNER, "demo/001-add-a-page", "8 cpus", "16384 MB", "2023-11-14T22:13:20Z",
-                 "all: isolation, until the operator resumes", "demo: ci, until 2952-", "2 failures in building",
-                 '"type": "dispatch"'):
+                 "all: isolation, until the operator resumes", "demo: ci, until 2952-",
+                 "2 failures in building\\u001b[2J\\u009b,", '"type": "dispatch"'):
         assert text in res.stdout, (text, res.stdout)
     assert "other:" not in res.stdout, res.stdout
     assert '"why": "\\x1b[2J\\x07\\x08\\x7f\\xc2\\x9b"' in res.stdout, res.stdout
@@ -316,7 +344,7 @@ def test_status_prints_and_writes_nothing():
 def test_resume_lifts_one_pause():
     top, folder = home()
     everyone = {"why": "isolation failed", "until": None, "kind": "isolation"}
-    put(folder, "pauses.json", {"all": everyone, "demo": PAUSE})
+    put(folder, "pauses.json", {"all": everyone, "demo": {**PAUSE, "until": 31_000_000_000}})
     res = cli(top, "resume", "demo")
     assert res.returncode == 0, res.stderr
     assert res.stdout == "demo: the ci pause is lifted; still paused: isolation, until the operator resumes\n"
@@ -333,6 +361,23 @@ def test_resume_lifts_one_pause():
     put(folder, "pauses.json", {"all": everyone})
     assert cli(top, "resume", "all").returncode == 0  # as status names it: the same pause, the same row
     assert {**events(folder)[-1], "at": 0} == {**rows[-1], "at": 0}
+
+
+def test_a_pause_that_ended_is_not_lifted():
+    top, folder = home()
+    put(folder, "pauses.json", {"demo": PAUSE, "all": {**PAUSE, "kind": "quota"}})  # both ended in 2023
+    for args, who in ((["resume", "demo"], "demo"), (["resume"], "every project")):
+        res = cli(top, *args)
+        assert res.returncode == 1 and res.stderr == f"scheduler: {who} is not paused\n", res.stdout + res.stderr
+    assert events(folder) == [], "a resume row for a pause that ended by itself"
+    ends = {"why": "held", "until": 31_000_000_000, "kind": "daily-held"}  # it counts last of those in force
+    put(folder, "pauses.json", {"demo": PAUSE, "demo/daily-held": ends})
+    res = cli(top, "resume", "demo")
+    assert res.returncode == 0 and res.stdout == "demo: the daily-held pause is lifted\n", res.stdout + res.stderr
+    _, folder = after_exit(9)
+    with at(MIDNIGHT + 5):
+        assert scheduler.admission(folder, "demo", ROOM, False) is None
+    assert [r["type"] for r in events(folder)] == ["pause"], "nothing settled: the pause ran out"
 
 
 def test_a_lift_and_its_row_go_together():
@@ -352,12 +397,37 @@ def test_a_lift_and_its_row_go_together():
     finally:
         os.replace = real
     assert (folder / "pauses.json").read_bytes() == before and events(folder) == rows, "a row for what did not happen"
+    assert not list(folder.glob("*.part")), "Windows: a .part beside a missing file makes every read refuse"
     (folder / "events.jsonl").unlink()
     (folder / "events.jsonl").mkdir()
     for lift in lifts:
         with at(T + 1):
             assert "events.jsonl" in failed(lift)
     assert (folder / "pauses.json").read_bytes() == before, "a pause was lifted without a row"
+
+
+def test_a_pause_and_its_row_go_together():
+    _, folder = home()
+    with (folder / "events.lock").open("w") as lock:
+        scheduler.proc.lock(lock)
+        writer = threading.Thread(target=scheduler.pause_for_exit, args=(folder, "demo", 11, "isolation failed"))
+        writer.start()
+        deadline = time.monotonic() + 60
+        while not (folder / "pauses.json").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.5)
+        assert held(folder, "demo") == ("isolation", None) and events(folder) == []
+        with (folder / "workers.lock").open("w") as other:  # which a lift needs, so its row comes after the pause's
+            assert not scheduler.proc.try_lock(other), "a lift could come between a pause and its row"
+    writer.join(60)
+    assert [r["type"] for r in events(folder)] == ["pause"]
+
+
+def test_a_pause_stands_even_when_its_row_cannot_be_written():
+    _, folder = home()
+    (folder / "events.jsonl").mkdir()
+    assert "events.jsonl" in failed(lambda: scheduler.pause_for_exit(folder, "demo", 11, "isolation failed"))
+    assert held(folder, "other") == ("isolation", None)
 
 
 def test_usage_and_a_missing_home():
@@ -467,7 +537,8 @@ def test_room_held_by_running_stages_pauses_only_until_it_is_settled():
         assert held(folder, "demo") == ("daily-held", MIDNIGHT)
         assert scheduler.admission(folder, "demo", ROOM, False) is None  # settled
         assert held(folder, "demo") is None
-    assert [r["type"] for r in events(folder)] == ["pause", "resume"]
+    assert [(r["type"], r["kind"], r["why"]) for r in events(folder)] == [
+        ("pause", "daily-held", "exit 9"), ("resume", "daily-held", "the running stages have settled")]
     _, folder = after_exit(9)
     with at(MIDNIGHT):  # never later than the next day
         assert held(folder, "demo") is None
@@ -589,6 +660,11 @@ def test_a_pause_is_never_shortened():
         scheduler.pause_for_exit(folder, "other", 4, "a later reset", T + 9001)
         assert held(folder, "demo") == ("quota", T + 9001) and len(events(folder)) == 2
         assert len(scheduler.read(folder, "pauses.json")) == 1
+    for code in (11, 3):  # the same exit again ends no later: one pause, one row, the first reason
+        _, folder = after_exit(code)
+        with at(T + 1):
+            scheduler.pause_for_exit(folder, "demo", code, "again")
+            assert scheduler.paused(folder, "demo")["why"] == f"exit {code}" and len(events(folder)) == 1
 
 
 def test_expired_pauses_are_dropped():

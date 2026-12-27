@@ -17,8 +17,8 @@ Its state is in $FACTORY_HOME/work/.scheduler/, a name no project can have:
   stop            made and deleted by the operator only: no scheduler starts while it is there
 
 Times in the first three are epoch seconds. They change only under workers.lock, which comes just before events.lock in
-the lock order, each written in one replace. One that cannot be read, or holds anything but valid entries, is
-never guessed at: the scheduler does not start, and every command says which file and key.
+the lock order, each written in one replace. One that cannot be read, or holds anything but valid entries, each once,
+is never guessed at: the scheduler does not start, and every command says which file and key.
 """
 
 import collections
@@ -111,16 +111,29 @@ def _patiently(use_file):
             time.sleep(0.02)
 
 
+def _once(pairs):
+    """A JSON object's dict. json keeps the last of two equal keys, and the first may be a pause that is in force."""
+    data = {}
+    for k, v in pairs:
+        if k in data:
+            raise ValueError(f"{k!r} is there twice")
+        data[k] = v
+    return data
+
+
 def _load(path):
     """What a state file holds, {} when there is none. Not proc.json_object, which asks exists() first: that is False
     for a link to nothing and, on Windows, for a moment while the file is replaced, when only its .part has a name."""
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_once)
     except FileNotFoundError:
-        listed = os.listdir(path.parent) if path.parent.is_dir() else []
-        for name in (path.name, *([path.with_suffix(".part").name] if proc.WINDOWS else [])):
+        for gone in (path, *path.parents):  # the file, or the first folder on the way to it that is not one
+            if gone.parent.is_dir():
+                break
+        listed = os.listdir(gone.parent)
+        for name in (gone.name, *([path.with_suffix(".part").name] if proc.WINDOWS and gone == path else [])):
             if name in listed:
-                raise PermissionError(f"{path} cannot be opened, but {name} is there") from None
+                raise PermissionError(f"{path} cannot be opened, but {gone.parent / name} is there") from None
         return {}
 
 
@@ -265,16 +278,16 @@ def _end(pause):
 
 
 def _keys(pauses, scope):
-    """The pauses.json keys of a project's own pauses, or of every project's (ALL), the one that counts first: one in
-    force, then one of another kind than daily-held, which admission() lifts early, then the one that ends last."""
-    return sorted((k for k in pauses if k.partition("/")[0] == scope), reverse=True,
-                  key=lambda k: (in_force(pauses[k]), pauses[k]["kind"] != "daily-held", _end(pauses[k])))
+    """The pauses.json keys of a project's own pauses in force, or of every project's (ALL), the one that counts first:
+    one of another kind than daily-held, which admission() lifts early, then the one that ends last."""
+    return sorted((k for k, p in pauses.items() if k.partition("/")[0] == scope and in_force(p)), reverse=True,
+                  key=lambda k: (pauses[k]["kind"] != "daily-held", _end(pauses[k])))
 
 
 def paused(folder, project):
     """The pause that holds a project now, every project's before its own, or None."""
     pauses = read(folder, "pauses.json")
-    return next((pauses[k] for scope in (ALL, project) for k in _keys(pauses, scope) if in_force(pauses[k])), None)
+    return next((pauses[k] for scope in (ALL, project) for k in _keys(pauses, scope)), None)
 
 
 def drop_expired(folder):
@@ -287,7 +300,8 @@ def pause_for_exit(folder, project, code, why, until=None):
     """Pause what a worker of `project` that exited with `code` says must wait. until is the epoch second it reported
     (a quota reset) or None. The pause is kept in pauses.json, so it outlives the scheduler. It stands beside those of
     another kind, so lifting one never lifts the other, and never replaces one of its own kind that lasts longer.
-    Raises when it could not be written: then nothing is paused, and nothing may be dispatched."""
+    Raises when it could not be written: then nothing is paused, and nothing may be dispatched. It comes before its
+    row, unlike a lift, so it holds even when the row could not be written, which raises too."""
     if code not in EXIT_PAUSES:
         return
     kind, everyone = EXIT_PAUSES[code]
@@ -297,19 +311,21 @@ def pause_for_exit(folder, project, code, why, until=None):
              "quota": until if _epoch(until) and until > t else t + QUOTA_BLIND}[kind]
     pause = {"why": why if _text(why) else f"a worker exited with {code}", "until": until, "kind": kind}
     scope = ALL if everyone else project
-    with changed(folder, "pauses.json") as pauses:
-        same = [k for k in _keys(pauses, scope) if pauses[k]["kind"] == kind]
-        if any(in_force(pauses[k]) and _end(pauses[k]) >= _end(pause) for k in same):
+    with _locked(folder, "workers.lock"):  # for the row too, so no lift's row comes between
+        pauses = read(folder, "pauses.json")
+        same = [k for k, p in pauses.items() if k.partition("/")[0] == scope and p["kind"] == kind]
+        if any(_end(pauses[k]) >= _end(pause) for k in same):
             return
         for k in same:
             del pauses[k]
         pauses[f"{scope}/{kind}" if scope in pauses else scope] = pause
-    log(folder, "pause", project=None if everyone else project, **pause)
+        _write(folder, "pauses.json", pauses)
+        log(folder, "pause", project=None if everyone else project, **pause)
 
 
 def lift(folder, scope, kind=None, why=None):
-    """Remove the first of a scope's pauses, or its one of a kind, and return it, or None when there is none. On an
-    error the pause is still there, and no row says otherwise."""
+    """Remove the first of a scope's pauses in force, or its one of a kind, and return it, or None when there is none.
+    On an error the pause is still there, and no row says otherwise."""
     with _locked(folder, "workers.lock"):
         pauses = read(folder, "pauses.json")
         key = next((k for k in _keys(pauses, scope) if kind in (None, pauses[k]["kind"])), None)
@@ -404,7 +420,7 @@ def status(folder):
     for name, b in backoff.items():
         print(f"  {name}: {b['failures']} failures in {json.dumps(b['stage'])[1:-1]}, next at {utc(b['next_at'])}")
     path = folder / "events.jsonl"
-    if path.exists():
+    if os.path.lexists(path):  # a link to nothing is there too, and cannot be opened
         print("last events:")
         escaped = {c: f"\\x{c:02x}" for c in (*range(32), 127)}  # as errors= does for what is not ASCII
         with path.open(encoding="ascii", errors="backslashreplace") as f:
