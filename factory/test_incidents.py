@@ -645,9 +645,32 @@ def test_a_file_that_cannot_leave_the_inbox_counts_once_and_stops_nothing():
     ingest(home, summarise=one_each, gh=gh)
     assert rows(home)["inc-0003"]["occurrences"] == 2 and not files(home, "inbox") and len(files(home, "processed")) == 4
     assert [e["event"] for e in events(home) if e["incident"] == "inc-0003"] == ["received", "held", "repeated"]
+    assert all(e["event"] for e in events(home)), "a file that only moved is no event"
     drop(home, "three failed")
     ingest(home, summarise=one_each, gh=gh)
     assert rows(home)["inc-0003"]["occurrences"] == 3, "the next one counts"
+
+
+def test_only_a_file_still_in_the_inbox_is_kept_as_counted():
+    """Or a later file of the same name, put there by hand, would be taken for the one already counted."""
+    home = make_home(central={"max_open": 0})
+    path = home / "incidents" / "alpha" / "inbox" / "staging-monitor" / "alert.txt"
+    path.parent.mkdir(parents=True)
+
+    def counted():
+        return json.loads((home / "work" / "alpha" / "incidents.json").read_text(encoding="utf-8"))["counted"]
+    for want in (1, 2):
+        path.write_text("one failed")
+        ingest(home, summarise=one_each)
+        assert rows(home)["inc-0001"]["occurrences"] == want and counted() == {}
+    path.write_text("one failed")
+    with immovable(path.parent):
+        ingest(home, summarise=one_each)
+        assert list(counted()) == ["staging-monitor/alert.txt"]
+    path.unlink()  # by the operator
+    drop(home, "one failed")
+    ingest(home, summarise=one_each)
+    assert rows(home)["inc-0001"]["occurrences"] == 4 and counted() == {}
 
 
 def test_a_stuck_file_with_new_words_is_a_new_alert():
@@ -718,7 +741,7 @@ def test_what_cannot_be_read_now_waits_and_stops_nothing():
 
 def test_a_file_the_ingest_cannot_use_ends_the_taking_and_no_more():
     """Closing and filing need neither the envelope that cannot be written nor the build.md that cannot be read."""
-    home, gh = make_home(central={"max_open": 2}), Gh()
+    home, gh = make_home(central={"max_open": 2, "max_new_per_day": 9}), Gh()
     for word in ("one", "two", "three"):
         drop(home, f"{word} failed")
     ingest(home, summarise=one_each, gh=gh)

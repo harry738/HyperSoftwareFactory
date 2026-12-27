@@ -550,11 +550,11 @@ def _take(p, folder, path, now):
             event, line = "received", f"{name}: a new alert from {source}"
         st["counted"][entry] = sha
     file, stuck = _move(p, path, "processed")
+    if event:
+        _event(p, now, name, event, source=source, file=file)
     if not stuck:  # so that a later file of this name counts
         with state(p) as st:
             st["counted"].pop(entry, None)
-    if event:
-        _event(p, now, name, event, source=source, file=file)
     return name if event == "received" else None, line + (f"; {shown} cannot leave the inbox: {stuck}" if stuck else "")
 
 
