@@ -35,10 +35,10 @@ Usage:
 
 Needs `"learnings": {"enabled": true}` in the project's config.json, and FACTORY_HOME and FACTORY_PROJECT.
 
-draft(layout, week, model) has the learner (.claude/agents/learner.md) write one draft in work/<project>/learner/<week>/
-and, when validate_learnings takes it, puts it up in learnings/proposed.json. No command calls it: the engine cannot run
-a stage without a job yet, so the caller gives the model. A draft may spend `"learnings": {"budget_usd": 1}`, at most a
-job's budget.
+draft(layout, week, model) has the learner (factory/drafts/agents/learner.md) write one draft in
+work/<project>/learner/<week>/ and, when validate_learnings takes it, puts it up in learnings/proposed.json. No command
+calls it: the engine cannot run a stage without a job yet, so the caller gives the model. A draft may spend
+`"learnings": {"budget_usd": 1}`, at most a job's budget.
 
 validate_learnings(draft, sources, current) says why a drafted learnings file is refused, or "". The one format it
 takes, at most 20 entries and 12 KB, with no code fence, URL, HTML, other heading or character
@@ -502,7 +502,10 @@ def validate_learnings(draft, sources, current=""):
 # ---- The learner's draft -----------------------------------------------------------------------------------------
 
 BUDGET = 1  # dollars one draft may spend when the project's config.json does not say
-DRAFT = "learnings.proposed.md"  # the one file the learner writes (.claude/agents/learner.md)
+DRAFT = "learnings.proposed.md"  # the one file the learner writes
+# A draft too: it moves to .claude/agents/ in the slice that wires the learner, for a file there is a role that the
+# launcher starts and that `labs` and `mcp` in a config may name.
+LEARNER = proc.AGENTS.parents[1] / "factory" / "drafts" / "agents" / "learner.md"
 
 
 def budget(central, project):
@@ -625,8 +628,8 @@ def draft(layout, week, model):
     conf, work, jobs = layout["config"].parent, layout["jobs"].parent, layout["jobs"]
     home, config = conf.parents[1], settings(layout)
     usd = budget(proc.central_config(home), config)
-    # ponytail: any "learner" in it counts. proc.mcp_problem takes the name, for there is an agent file, and factory/bin/run
-    # would load the server
+    # ponytail: any "learner" in it counts. Once LEARNER is in .claude/agents/, proc.mcp_problem takes the name and
+    # factory/bin/run would load the server
     if '"learner"' in json.dumps(config.get("mcp")):
         raise ValueError("mcp in the project's config.json names the learner, which gets no MCP server")
     week_range(week)
@@ -646,9 +649,9 @@ def draft(layout, week, model):
             parse(utf8(current, "the file"))
         except ValueError as e:
             raise ValueError(f"the current learnings.md: {e}") from None
-    agent = proc.file_sha256(proc.AGENTS / "learner.md")
+    agent = proc.file_sha256(LEARNER)
     if agent is None:
-        raise ValueError(f"there is no learner in {proc.AGENTS}")
+        raise ValueError(f"there is no learner in {LEARNER.parent}")
     (work / "learner").mkdir(parents=True, exist_ok=True)
     with unlinked(work, "learner/lock").open("w") as held:  # a second draft would clear this one's folder
         if not proc.try_lock(held):

@@ -15,7 +15,7 @@ import sys
 import threading
 from datetime import datetime
 
-from test_learnings import CODE, HEAD, HOME, SOURCES, WEEK, WHY, entry, learnings, link, project, put
+from test_learnings import CODE, HEAD, HOME, SOURCES, WEEK, WHY, entry, learnings, link, load, project, put
 
 proc = learnings.proc
 
@@ -215,7 +215,7 @@ def test_a_valid_draft_is_put_up_for_the_operator_and_nothing_else_changes():
     sha = learnings.digest(draft.encode())
     assert row == {"week": WEEK, "sha256": sha, "sources_sha256": learnings.digest(SOURCES.encode()),
                    "draft_path": f"drafts/{sha}.md", "current_sha256": learnings.digest(current.encode()),
-                   "hsf": proc.hsf(), "agent_sha256": proc.file_sha256(proc.AGENTS / "learner.md")}, row
+                   "hsf": proc.hsf(), "agent_sha256": proc.file_sha256(learnings.LEARNER)}, row
     assert (store(at) / row["draft_path"]).read_bytes() == draft.encode()
     assert files(store(at) / "drafts") == {f"{sha}.md": draft.encode(), kept_sources(at).name: SOURCES.encode()}
     assert live(at).read_bytes() == current.encode() and events(at) == [], "only the operator changes learnings.md"
@@ -325,11 +325,11 @@ def test_nothing_is_spent_on_a_draft_that_could_not_be_accepted():
         assert not (at["jobs"].parent / "learner").exists() and events(at) == []
     (at := ready("spend-folder"), live(at).mkdir())
     assert "learnings.md" in refused(learnings.draft, at, WEEK, never)
-    agents, proc.AGENTS = proc.AGENTS, HOME / "no-agents"
+    learner, learnings.LEARNER = learnings.LEARNER, HOME / "no-agents" / "learner.md"
     try:
-        assert "learner" in refused(learnings.draft, ready("spend-agent"), WEEK, never)
+        assert "there is no learner in" in refused(learnings.draft, ready("spend-agent"), WEEK, never)
     finally:
-        proc.AGENTS = agents
+        learnings.LEARNER = learner
 
 
 def test_a_learnings_file_that_is_a_link_is_not_read():
@@ -445,7 +445,7 @@ def test_only_the_stages_that_get_learnings_may_be_named():
 
 
 def test_the_learners_own_file_gives_the_rules_the_script_checks():
-    text = (proc.AGENTS / "learner.md").read_text(encoding="utf-8")
+    text = learnings.LEARNER.read_text(encoding="utf-8")
     _, front, body = text.split("---\n", 2)
     meta = dict(re.findall(r"^(\w+): *(.+)$", front, re.M))
     assert meta["name"] == "learner" and meta["tools"] == "Read, Write" and "hooks" not in meta, meta
@@ -466,6 +466,15 @@ def test_the_learners_own_file_gives_the_rules_the_script_checks():
     gets = {p.stem for p in proc.AGENTS.glob("*.md")
             if not learnings.validate_learnings(HEAD + entry(1, to=p.stem), SOURCES)}
     assert set(offered) == gets, (offered, gets)
+
+
+def test_no_agent_is_called_learner_before_its_stage_is_wired():
+    """A file in .claude/agents/ is a role the launcher starts, and one that `labs` and `mcp` in a config may name."""
+    assert "learner" not in {p.stem.lower() for p in proc.AGENTS.iterdir()}, "nothing runs it yet: keep it in factory/drafts/"
+    assert "learner" not in load("launcher").ROLES
+    assert proc._roles_problem("labs.x", ["builder", "learner"], False) == "labs.x.roles: unknown agent learner"
+    server = {"server": {}, "why": "docs", "stages": ["builder", "learner"]}
+    assert proc.mcp_problem("docs", server) == "unknown stage learner"
 
 
 # ---- show, accept, reject and restore (slice 9) ----------------------------------------------------------------
@@ -1008,11 +1017,11 @@ def test_a_stage_gets_only_the_entries_that_name_it_word_for_word():
         code, said = run(at, "stage", stem)
         assert code == 0 and said == text, (stem, said)
     # nothing addressed to it, or a stage that gets no learnings whatever the file says
-    for stem in ("spec-writer", "reviewer-security", "approver", "holdout", "learner", "council-seat"):
+    for stem in ("spec-writer", "reviewer-security", "approver", "holdout", "council-seat"):
         assert handed(at, stem) is None, stem
         code, said = run(at, "stage", stem)
         assert code == 0 and said == f"learnings: {stem} gets none\n", said
-    for stem in ("reviewer-cod", "code", "Builder", "", "../builder", "builder\n"):
+    for stem in ("reviewer-cod", "code", "learner", "Builder", "", "../builder", "builder\n"):
         assert handed(at, stem) is None, stem
         code, said = run(at, "stage", stem)
         assert code == 1 and "no agent" in said, (stem, said)
