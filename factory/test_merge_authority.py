@@ -2,18 +2,24 @@
 beside a job that has everything. A fact that is left out or has an odd value must say no too, and nothing raises.
 
 Run from anywhere: python factory/test_merge_authority.py
-Needs no git, Docker, network or model.
+Needs ssh-keygen (OpenSSH 8.1 or later); no git, Docker, network or model.
 """
 
 import copy
+import json
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "bin"))
 import allowance  # noqa: E402
+import evidence  # noqa: E402
 import merge_authority as ma  # noqa: E402
+import proc  # noqa: E402
+import test_allowance as tla  # noqa: E402  its fixture home, which has earned L3, and its log of merges
 
 HEAD, TIP = "a" * 40, "b" * 40  # the reviewed head, and that head merged with the base: what GitHub merges
 ODD = (None, True, False, 0, 1, -1, float("nan"), "", "x", "PASS", [], ["x"], [None], [[]], {}, {"x": 1}, {"x": None}, (), b"x")
@@ -244,6 +250,307 @@ def test_a_merge_by_hand_neither_fills_the_cap_nor_feeds_the_allowance():
     assert len(allowance.factory_merges([{**row, "authority": saved}], [])) == 1
     for before in (saved, None, "x", {}):
         assert allowance.factory_merges([{**row, "authority": ma.merged_by_hand(before)}], []) == [], before
+
+
+# ---- Slice 6: the grant, and the one answer ----------------------------------
+
+# proc.PROFILE does not know the design's new merge settings yet, so today every project that has one is refused. These
+# tests let proc accept any value of them, so that what refuses an odd one here is this module.
+NEW = ("level", "promote_after", "required_checks")
+proc.PROFILE["merge"].update(dict.fromkeys(NEW, lambda value: None))
+SIGNER = Path(tempfile.mkdtemp(prefix="factory-merge-authority-test-"))  # signs, and keeps the key to itself
+evidence.write(SIGNER, SIGNER, [*bundle()["entries"], {"kind": "criteria", "map": {}}])
+SIGNED = json.loads((SIGNER / evidence.BUNDLE).read_text(encoding="utf-8"))
+verify, verified = evidence.verify, {}
+
+
+def verify_once(home, bundle, folder=None):
+    """The real answer for each bundle, once: ssh-keygen is slow to start on Windows, and these homes trust one signer."""
+    assert Path(folder) == Path(home) / "work" / "demo" / "jobs" / "042-x", folder
+    key = json.dumps(bundle, default=str)
+    if key not in verified:
+        verified[key] = verify(home, bundle, folder)
+    return verified[key]
+
+
+evidence.verify = verify_once
+
+
+def ready(log=None):
+    """A home whose project may merge job 042 without a person: earned L3, granted L3, on probation."""
+    h = tla.home(log or tla.started())
+    h.config.update({"unattended_merge": True, "evidence_gate": True, "holdouts": {"on": True}, "merge": {
+        "mode": "unattended", "level": "L3", "ceiling": "LOW", "daily_cap": 5, "required_checks": ["test (linux)"]}})
+    h.central.update({"runner": "docker", "merge": {"max_level": "L3", "max_daily_cap": 5}})
+    shutil.copy(SIGNER / evidence.ALLOWED, h.path / evidence.ALLOWED)
+    return h.write()
+
+
+def policy_id(h):
+    return ".".join(proc.policy_hash(c)[:12] for c in (h.central, h.config))
+
+
+def facts_of(h, **change):
+    """What the caller gathers: green() without the facts that merge_authority reads from the home itself."""
+    facts = {k: v for k, v in green().items() if k not in ma.FROM_HOME}
+    return {**facts, "bundle": copy.deepcopy(SIGNED), "policy_id": policy_id(h), **change}
+
+
+def ask(h, now=tla.ta.NOW, found=(), early=False, **change):
+    """The answer on what h holds now, after checking that the record says the same."""
+    h.write()
+    may, reasons, seen = ma.merge_authority(h.path, "demo", facts_of(h, **change), now, list(found), early)
+    assert (may is True) == seen["unattended"] and seen["reasons"] == reasons, (may, reasons, seen)
+    assert (may is False) == bool(reasons), (may, reasons)
+    json.dumps(seen, allow_nan=False)
+    return may, reasons, seen
+
+
+def refused(h, words, **kw):
+    may, reasons, seen = ask(h, **kw)
+    assert may is False and any(words in r for r in reasons), (words, reasons)
+    return seen
+
+
+def test_a_merge_with_every_input_goes_and_the_record_says_on_what():
+    h = ready()
+    assert ask(h) == (True, [], {"mode": "unattended", "grant": "L3", "earned": "L3", "allowance": "L3-probation",
+                                 "effective": "L3-probation", "policy_id": policy_id(h), "unattended": True, "reasons": []})
+
+
+def test_asking_writes_nothing():
+    h = ready()
+
+    def files():
+        return {p: p.read_bytes() for p in h.path.rglob("*") if p.is_file()}
+
+    before = files()
+    for facts, want in ((facts_of(h), True), (facts_of(h, policy_id="other"), False), (None, False)):
+        assert ma.merge_authority(h.path, "demo", facts, tla.ta.NOW, [])[0] is want and files() == before, facts
+
+
+def test_the_level_is_the_lowest_of_grant_central_earned_and_allowance():
+    h, levels = ready(), ("L0", "L1", "L2", "L3", "L4")
+    for grant in levels:
+        for top in levels:
+            h.config["merge"]["level"], h.central["merge"]["max_level"] = grant, top
+            may, reasons, seen = ask(h)
+            assert (may is True) == (grant in ("L3", "L4") and top >= grant), (grant, top, reasons)
+            if grant > top:
+                assert any("above the central" in r for r in reasons) and seen["effective"] == "L0", (grant, top, seen)
+            elif not may:
+                assert seen["effective"] == grant and any(f"level is {grant}" in r for r in reasons), (grant, top, seen)
+    h.config["merge"]["level"], h.central["merge"]["max_level"] = "L4", "L4"
+    h.rehearsals = []  # no rollback was rehearsed, so L3 is not earned
+    seen = refused(h, "level is L2")
+    assert (seen["grant"], seen["earned"], seen["allowance"], seen["effective"]) == ("L4", "L2", "L2", "L2"), seen
+
+
+def test_the_allowance_decides_too():
+    h = ready()
+    (h.folder / "allowance.jsonl").unlink()
+    assert refused(h, "level is L0")["allowance"] == "L0", "a grant and an earned level alone allow nothing"
+    log = tla.started()
+    log.merge(900, 40)
+    log.run(41, [tla.merged_pr(901, "Revert #900", 41)])
+    assert refused(ready(log), "level is L2")["allowance"] == "L2", "an escape took it away"
+    log = tla.started()
+    log.streak(20, day=40, first=900)
+    assert [r["kind"] for r in log.run(60)] == ["promote"]
+    assert ask(ready(log))[2]["effective"] == "L3"
+
+
+def test_an_escape_found_now_or_a_search_not_made_stops_it():
+    log = tla.started()
+    log.merge(900, 80)  # no grade yet
+    h = ready(log)
+    assert ask(h)[0] is True
+    assert refused(h, "level is L2", found=[tla.merged_pr(901, "Revert #900", 81)])["allowance"] == "L2"
+    may, reasons, _ = ma.merge_authority(h.path, "demo", facts_of(h), tla.ta.NOW)
+    assert may is False and any("hold" in r and "escape-scan-unreadable" in r for r in reasons), reasons
+
+
+def test_an_active_hold_stops_it_and_a_release_lets_it_go():
+    log = tla.started()
+    log.engine.append({"at": tla.at(42), "kind": "hold", "from": "L3-probation", "to": "L3-probation",
+                       "because": {"source": "watch", "pr": 900}, "who": "engine"})
+    assert refused(ready(log), "watch")["effective"] == "L3-probation"
+    log.release(log.engine[-1], 43)
+    assert ask(ready(log))[0] is True
+
+
+def test_the_second_merge_of_the_day_waits_for_tomorrow():
+    log = tla.started()
+    log.merge(900, 90)
+    h = ready(log)
+    assert refused(h, "the daily cap is 1", now=tla.moment(90, 2))
+    assert refused(h, "the daily cap is 1", now=tla.moment(90, 23))
+    assert ask(h, now=tla.moment(91))[0] is True, "a UTC day"
+    h.events[-1]["authority"] = ma.merged_by_hand(h.events[-1]["authority"])
+    assert ask(h, now=tla.moment(90, 2))[0] is True, "a person made that one"
+    h.config["merge"]["daily_cap"] = 0
+    refused(h, "the daily cap is 0")
+    del h.config["merge"]["daily_cap"]
+    refused(h, "the daily cap is 0")
+    h.config["merge"]["daily_cap"] = 6
+    refused(h, "above the central merge.max_daily_cap 5")
+
+
+def test_each_switch_alone_says_no():
+    h = ready()
+    config, central = h.config, h.central
+
+    def change(where, key, value):
+        h.config, h.central = copy.deepcopy(config), copy.deepcopy(central)
+        block = {"config": h.config, "central": h.central, "merge": h.config["merge"], "top": h.central["merge"]}[where]
+        if value is None:
+            del block[key]
+        else:
+            block[key] = value
+        return h
+
+    for where, key, value, words in (
+            ("config", "unattended_merge", False, "unattended merge is off"),
+            ("config", "unattended_merge", "true", "unattended merge is off"),
+            ("config", "evidence_gate", None, "evidence gate"), ("config", "holdouts", None, "E11: not available"),
+            ("config", "holdouts", False, "E11: not available"),
+            ("config", "merge", None, "supervised"), ("config", "merge", "unattended", "merge"),
+            ("config", "schedule", {"windows": 1}, "schedule.windows"),
+            ("merge", "mode", "supervised", "supervised"), ("merge", "mode", None, "supervised"),
+            ("merge", "level", None, "level is L0"), ("merge", "level", "l3", "merge.level is not one of"),
+            ("merge", "level", "L3-probation", "merge.level is not one of"),
+            ("merge", "ceiling", "TOP", "merge.ceiling"), ("merge", "promote_after", 1, "promote_after"),
+            ("merge", "required_checks", "test (linux)", "required_checks"), ("merge", "levle", "L3", "levle"),
+            ("central", "runner", None, "docker"), ("central", "runner", "local", "E6"),
+            ("central", "merge", None, "above the central"), ("central", "merge", ["L3"], "above the central"),
+            ("top", "max_level", None, "above the central"), ("top", "max_daily_cap", None, "above the central"),
+            ("top", "max_daily_cap", "5", "max_daily_cap"), ("top", "max_lvl", "L3", "max_lvl")):
+        refused(change(where, key, value), words)
+    for ceiling in ("MEDIUM", "HIGH"):
+        h = change("merge", "ceiling", ceiling)
+        assert ask(h)[0] is True, "a ceiling above LOW counts as LOW"
+        refused(h, "E7", risk_floor="medium")
+
+
+def test_each_item_of_evidence_alone_says_no():
+    h = ready()
+    for item, change in (("E1", {"decision": "ESCALATE"}), ("E2", {"reviews": {}}), ("E3", {"gate": {}}),
+                         ("E4", {"merge_gate": {"GATE": "FAIL", "COMMIT": TIP, "HOLDOUTS": "PASS"}}),
+                         ("E5", {"bundle": {**facts_of(h)["bundle"], "digest": "0" * 64}}), ("E5", {"bundle": None}),
+                         ("E7", {"risk_floor": "high"}), ("E8", {"always_stop": ["no"]}), ("E9", {"checks": []}),
+                         ("E10", {"held": True}), ("E12", {"reviewers": ["code", "redteam", "ux"]})):
+        refused(h, f"{item}: ", **change)
+    (h.path / evidence.SIGNING_KEY).write_text("x", encoding="utf-8")
+    refused(h, "E5: " + evidence.SIGNING_KEY)
+
+
+def test_what_the_home_says_is_read_there_and_not_taken_from_the_caller():
+    h = ready()
+    h.central["runner"] = "local"
+    h.config["holdouts"] = False
+    (h.path / evidence.SIGNING_KEY).write_text("x", encoding="utf-8")
+    _, reasons, _ = ask(h, **{k: green()[k] for k in ma.FROM_HOME})
+    assert [r[:3] for r in reasons if r[0] == "E"] == ["E5:", "E6:", "E11"], reasons
+
+
+def test_the_stop_file_stops_it():
+    h = ready()
+    (h.path / "work" / "demo" / "stop").write_text("", encoding="utf-8")
+    refused(h, "stop file")
+
+
+def test_a_log_or_config_that_cannot_be_read_says_no_and_is_named():
+    for name in ("events.jsonl", "grading.jsonl", "allowance.jsonl", "operator-record.jsonl", "policy-revisions.jsonl",
+                 "config.json", "central"):
+        h = ready()
+        path = {"operator-record.jsonl": h.path / "projects/demo/operator-record.jsonl", "central": h.path / "config.json",
+                "policy-revisions.jsonl": h.path / name, "config.json": h.path / "projects/demo/config.json"
+                }.get(name, h.folder / name)
+        with path.open("a", encoding="utf-8") as f:
+            f.write("{oops\n")
+        may, reasons, seen = ma.merge_authority(h.path, "demo", facts_of(h), tla.ta.NOW, [])
+        assert may is False and seen["effective"] == "L0", (name, seen)
+        assert any(path.name in r for r in reasons), (name, reasons)
+
+
+def test_a_grant_lowered_during_the_ci_wait_refuses_the_merge():
+    h = ready()
+    for r in h.revisions:  # as proc.record_policy writes them
+        r["hash"] = proc.policy_hash(r["after"])
+    h.write()
+    before = facts_of(h, policy_id=proc.record_policy(h.path, "demo"))
+    assert ma.merge_authority(h.path, "demo", before, tla.ta.NOW, [])[0] is True
+
+    def ci_wait():
+        h.config["merge"]["level"] = "L2"
+        (h.path / "projects/demo/config.json").write_text(json.dumps(h.config), encoding="utf-8")
+
+    ci_wait()
+    may, reasons, seen = ma.merge_authority(h.path, "demo", before, tla.ta.NOW, [])
+    now = proc.record_policy(h.path, "demo")
+    assert may is False and seen["policy_id"] == now != before["policy_id"], seen
+    assert seen["effective"] == "L2" and any("changed" in r for r in reasons), reasons
+    again = ma.merge_authority(h.path, "demo", {**before, "policy_id": now}, tla.ta.NOW, [])
+    assert again[0] is False and not any("changed" in r for r in again[1]) and "level is L2" in again[1][0], again
+
+
+def test_a_config_that_changes_while_it_is_read_says_no():
+    h, real = ready(), allowance.report
+
+    def report(*args):
+        got = real(*args)
+        h.config["sensitive_paths"] = ["src/*"]
+        (h.path / "projects/demo/config.json").write_text(json.dumps(h.config), encoding="utf-8")
+        return got
+
+    allowance.report = report
+    try:
+        for facts in (facts_of(h), facts_of(h, policy_id=policy_id(h))):
+            may, reasons, _ = ma.merge_authority(h.path, "demo", facts, tla.ta.NOW, [])
+            assert may is False and any("changed" in r for r in reasons), reasons
+            del h.config["sensitive_paths"]
+            h.write()
+    finally:
+        allowance.report = real
+
+
+def test_before_ci_the_answer_is_never_yes():
+    h = ready()
+    facts = {k: v for k, v in facts_of(h).items() if k not in ma.LATE}
+    for given in (facts, facts_of(h)):
+        may, reasons, seen = ma.merge_authority(h.path, "demo", given, tla.ta.NOW, [], early=True)
+        assert may is None and reasons == [] and seen["unattended"] is False, (may, reasons, seen)
+    assert ma.merge_authority(h.path, "demo", facts, tla.ta.NOW, [])[0] is False
+    h.config["merge"]["level"] = "L2"
+    assert ask(h, early=True)[0] is False
+
+
+def test_nothing_it_is_given_makes_it_raise():
+    h = ready()
+    facts = facts_of(h)
+    for project in ("other", "", "..", "../demo", "demo/", None, 3, ["demo"]):
+        assert ma.merge_authority(h.path, project, facts, tla.ta.NOW, [])[0] is False, project
+    for home in (h.path / "nowhere", None, 3, ""):
+        assert ma.merge_authority(home, "demo", facts, tla.ta.NOW, [])[0] is False, home
+    for given in (*ODD, {k: v for k, v in facts.items() if k != "policy_id"}):
+        may, reasons, seen = ma.merge_authority(h.path, "demo", given, tla.ta.NOW, [])
+        assert may is False and reasons and seen["unattended"] is False, given
+    for now in (tla.ta.NOW.replace(tzinfo=None), "today", 0.5, tla.moment(1)):
+        assert ma.merge_authority(h.path, "demo", facts, now, [])[0] is False, now
+    log = tla.started()
+    log.merge(900, 80)
+    h = ready(log)
+    for found in (o for o in ODD if o != []):
+        assert ma.merge_authority(h.path, "demo", facts_of(h), tla.ta.NOW, found)[0] is False, found
+
+
+def test_until_proc_knows_the_new_settings_the_answer_is_no():
+    h = ready()
+    held = {k: proc.PROFILE["merge"].pop(k) for k in NEW}
+    try:
+        refused(h, "merge.level: unknown setting")
+    finally:
+        proc.PROFILE["merge"].update(held)
 
 
 if __name__ == "__main__":

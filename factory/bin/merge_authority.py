@@ -2,6 +2,12 @@
 nothing else: it writes no file and asks GitHub nothing, and no merge path asks it yet. Anything missing, unreadable or
 odd is a no.
 
+  merge_authority(home, project, facts, now=None, found=None, early=False)   section 5.4, the one answer. Returns
+                                            (True, [], record) only when every input allows this merge now, else
+                                            (False, reasons, record). It reads both configs and every log from disk at
+                                            each call, and never raises. record is what the caller saves as
+                                            job["authority"]: mode, grant, earned, allowance, effective, policy_id,
+                                            unattended and reasons
   unattended_evidence(facts, early=False) -> list   section 5.3: what is missing of the evidence E1 to E12, one line
                                             each. An empty list is the only pass
   over_cap(config, central, level, today)   why one more merge today would be over the daily cap, or None. today is
@@ -32,16 +38,29 @@ facts is a dict the caller fills. What each key holds, and what gives it in fact
   holdouts         proc.holdouts_on()
   bundle_problem   evidence.verify()'s answer
   key_in_home      whether evidence.SIGNING_KEY is in the factory home, which the launcher reads
-early is for the question asked at approve, before the merge gate and CI have run: the facts they bring (LATE) may then
-be left out. A reason can quote a file or a check by name, so it goes to a PR through job's publishable().
+  policy_id        what proc.record_policy() gave before the other facts were gathered under that policy
+merge_authority reads the five from runner to key_in_home (FROM_HOME) itself, whatever the caller gives for them.
+
+found is what allowance.report takes: GitHub's answer to one search for escapes, None when nobody asked. early is for
+the question asked at approve, before the merge gate and CI have run: the facts they bring (LATE) may then be left out,
+and the answer is None, never True, when nothing speaks against the merge so far. The caller must hold jobs/merge.lock
+from the question to the merge. A reason can quote a path, a file or a check, so it goes to a PR through job's
+publishable().
+
+proc.PROFILE does not know merge.level, promote_after and required_checks yet and refuses a config that has one, so
+the answer is no for every project until the slice that wires this in teaches it.
 """
 
+import os
 import re
+from pathlib import Path
 
 import allowance  # factory/bin/allowance.py
+import autonomy  # factory/bin/autonomy.py
 import evidence  # factory/bin/evidence.py
 import proc  # factory/bin/proc.py
 
+FROM_HOME = ("runner", "required_checks", "holdouts", "bundle_problem", "key_in_home")
 LATE = ("merge_commit", "merge_gate", "checks")  # known only once the merge gate and CI have run
 CHECKS_PAGE = 100  # what job's commit_checks reads: a list this long may leave a failure out
 CEILING = "low"  # the highest risk that merges without a person; merge.ceiling above LOW counts as LOW (the design's Q3)
@@ -209,3 +228,55 @@ def over_cap(config, central, level, today):
 
 def merged_by_hand(saved):
     return {**(saved if isinstance(saved, dict) else {}), "unattended": False, "reasons": ["merged by hand"]}
+
+
+# ---- The one answer ----------------------------------------------------------
+
+
+def _read_from_home(home, project, facts, config, central):
+    folder = home / "work" / project / "jobs" / str(facts.get("job"))
+    return {"runner": central.get("runner", "local"), "required_checks": _merge(config).get("required_checks"),
+            "holdouts": proc.holdouts_on(config), "bundle_problem": evidence.verify(home, facts.get("bundle"), folder),
+            "key_in_home": os.path.lexists(home / evidence.SIGNING_KEY)}
+
+
+def _ask(home, project, facts, now, found, early, reasons, record):
+    """Adds every reason against the merge to reasons, and what it rests on to record."""
+    rep = allowance.report(home, project, found, now)
+    reasons += rep["problems"]
+    central, config = (autonomy.read_config(path, reasons) for path in (
+        home / "config.json", home / "projects" / project / "config.json"))
+    policy = ".".join(proc.policy_hash(c)[:12] for c in (central, config))  # as proc.record_policy gives it
+    if not policy == rep["policy_id"] == facts.get("policy_id"):
+        reasons.append(f"a config.json changed: the facts are from policy {facts.get('policy_id')}, and it is now {policy}")
+    record.update(policy_id=policy, mode=_merge(config).get("mode", "supervised"))
+    if record["mode"] == "supervised":
+        reasons.append("merge.mode is supervised: a person merges")
+    if why := proc.profile_problem(config) or proc.merge_problem(config, central):
+        reasons.append(why)
+    if unknown := set(_merge(central)) - {"max_level", "max_daily_cap"}:
+        reasons.append(f"the central merge block has unknown settings: {', '.join(sorted(unknown))}")
+
+    grant, _ = allowance.ceiling(config, central, "L4")  # its problem is among the report's
+    level = autonomy.lowest(grant, rep["earned"], rep["allowance"])
+    record.update(grant=grant, earned=rep["earned"], allowance=rep["allowance"], effective=level)
+    if autonomy.lowest(level, allowance.START) != allowance.START:
+        reasons.append(f"the effective level is {level}, below {allowance.START}: {grant} is granted, {rep['earned']} is "
+                       f"earned and the allowance is {rep['allowance']}")
+    reasons += [f"the hold of {h.get('at')} is active: {h.get('because')}" for h in rep["holds"]]
+    if why := over_cap(config, central, level, rep["merged_today"]):
+        reasons.append(why)
+    if (home / "work" / project / "stop").exists():
+        reasons.append("the project's stop file is there")
+    reasons += unattended_evidence({**facts, **_read_from_home(home, project, facts, config, central)}, early)
+
+
+def merge_authority(home, project, facts, now=None, found=None, early=False):
+    reasons, record = [], dict.fromkeys(("mode", "grant", "earned", "allowance", "effective", "policy_id"))
+    try:
+        _ask(Path(home), project, facts, now, found, early, reasons, record)
+    except Exception as e:  # noqa: BLE001 - fail closed: what cannot be judged does not merge
+        reasons.append(f"cannot be judged ({type(e).__name__}: {e})")
+    reasons = list(dict.fromkeys(reasons))
+    record.update(unattended=not reasons and not early, reasons=reasons)
+    return None if early and not reasons else not reasons, reasons, record
