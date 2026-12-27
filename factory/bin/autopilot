@@ -1,0 +1,159 @@
+#!/usr/bin/env python
+"""The roadmap autopilot's script steps (RM-024, RM-026, RM-097): reference/design/rm024-autopilot.md.
+
+Usage: autopilot check
+
+Off unless the operator turns it on in two files: `allowed: true` in the central config.json's `autopilot` block and a
+`mode` in the project's. Nothing in the engine calls this script yet, and it calls no model, writes no roadmap.json,
+creates no work and merges nothing.
+
+check prints `autopilot: <mode>` and the caps in force, or the setting that is wrong and exits 1. It only reads.
+
+Needs FACTORY_HOME and FACTORY_PROJECT, as factory/bin/run sets them.
+"""
+
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import proc  # noqa: E402
+
+proc.setup()
+
+LAYOUT = proc.layout()  # <home>/projects/<project>/ and <home>/work/<project>/
+HOME, CONF = Path(os.environ["FACTORY_HOME"]), LAYOUT["config"].parent
+try:
+    CENTRAL = proc.central_config()
+    CONFIG = proc.json_object(LAYOUT["config"])
+except ValueError as e:
+    sys.exit(f"autopilot: {e}")
+
+
+# ---- Configuration (4.2) ---------------------------------------------------
+# These rules are pure functions of the two config files; they move to proc.py, beside profile_problem, when
+# factory/bin/run starts to call the autopilot.
+
+MODES = ("off", "dry-run", "on")  # ranked: a project may not go above a central `mode`
+INTAKE = ("operator", "review-followup", "failed-job", "ci", "grading")
+COUNTS = {"max_queued": (10, 3), "max_new_items_per_day": (50, 10), "max_slices_per_run": (5, 2)}  # highest, default
+BUDGET = 10  # dollars a day, when the project's own daily budget and the centre allow that much
+METRIC = re.compile(r"[a-z][a-z0-9_]{0,62}")  # it names a file under metrics_dir, so nothing that could leave it
+
+
+def money(v):
+    return (None if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 < v < float("inf")
+            else "give it as a positive number of dollars")
+
+
+def intake_list(v):
+    if not isinstance(v, list) or len({json.dumps(s) for s in v}) != len(v) or not all(s in INTAKE for s in v):
+        return f"give it as a list of distinct sources from {', '.join(INTAKE)}"
+    return None
+
+
+def metric_list(v):
+    if not isinstance(v, list):
+        return "give it as a list of metrics"
+    names = []
+    for m in v:
+        if not (isinstance(m, dict) and set(m) == {"name", "better", "window_days", "items"}):
+            return "give each metric as an object with exactly name, better, window_days and items"
+        if not (isinstance(m["name"], str) and METRIC.fullmatch(m["name"])):
+            return "name: use lower-case letters, digits and _, starting with a letter"
+        if m["name"] in names:
+            return f"{m['name']} is declared twice"
+        names.append(m["name"])
+        for key, check in (("better", proc._one_of("up", "down")), ("window_days", proc._whole(1, 90))):
+            if why := check(m[key]):
+                return f"{m['name']}: {key}: {why}"
+        if not (isinstance(m["items"], list) and m["items"] and all(isinstance(i, str) and i for i in m["items"])):
+            return f"{m['name']}: items: give them as a non-empty list of roadmap item ids"
+    return None
+
+
+def folder(v):
+    return None if isinstance(v, str) and Path(v).is_absolute() else "give it as an absolute path"
+
+
+SHARED = {"mode": proc._one_of(*MODES), **{k: proc._whole(0, most) for k, (most, _) in COUNTS.items()},
+          "daily_budget_usd": money, "intake_sources": intake_list}
+PROJECT_KEYS = {**SHARED, "metrics": metric_list}
+CENTRAL_KEYS = {**SHARED, "allowed": proc._one_of(True, False), "metrics_dir": folder}
+
+
+def metrics_dir(central, home):
+    """Where the operator's collector writes product metrics: outside the factory home, so it needs no write access
+    beside config.json (4.8)."""
+    given = central.get("autopilot", {}).get("metrics_dir")
+    return (Path(given) if given else Path(home).resolve().parent / "metrics").resolve()
+
+
+def autopilot_problem(project, central, home):
+    """Why the `autopilot` block of the project's or the central config.json is invalid, looser than the centre, or
+    switched on without what `on` and `dry-run` need, naming the setting, or None. No block is valid, and off."""
+    for which, conf, keys in (("central ", central, CENTRAL_KEYS), ("", project, PROJECT_KEYS)):
+        block = conf.get("autopilot", {})
+        if not isinstance(block, dict):
+            return f"{which}autopilot: give it as an object"
+        if unknown := sorted(set(block) - set(keys)):
+            return f"{which}autopilot.{unknown[0]}: unknown setting; it may set {', '.join(keys)}"
+        for key, check in keys.items():
+            if key in block and (why := check(block[key])):
+                return f"{which}autopilot.{key}: {why}"
+    most, mine = central.get("autopilot", {}), project.get("autopilot", {})
+    where, inside = metrics_dir(central, home), Path(home).resolve()
+    if where.is_relative_to(inside) or inside.is_relative_to(where):
+        return "central autopilot.metrics_dir: it must be outside the factory home, and not a folder that holds it"
+    for key in (*COUNTS, "daily_budget_usd"):
+        if key in mine and key in most and mine[key] > most[key]:
+            return f"autopilot.{key}: {mine[key]} is above the central limit of {most[key]}"
+    if extra := [s for s in mine.get("intake_sources", []) if s not in most.get("intake_sources", INTAKE)]:
+        return f"autopilot.intake_sources: {extra[0]} is not in the central list"
+    mode = mine.get("mode", "off")
+    if MODES.index(mode) > MODES.index(most.get("mode", "on")):
+        return f"autopilot.mode: {mode} is above the central mode {most['mode']}"
+    if mode != "off":
+        if most.get("allowed") is not True:
+            return f"autopilot.mode: {mode} needs autopilot.allowed true in the central config.json"
+        if central.get("runner", "local") != "docker":  # local stages could write the state files this script trusts
+            return f"autopilot.mode: {mode} needs runner \"docker\" in the central config.json"
+        if money(project.get("daily_budget_usd")):
+            return f"autopilot.mode: {mode} needs the project's daily_budget_usd, a positive number"
+    if "daily_budget_usd" in mine and not money(cap := project.get("daily_budget_usd")) and mine["daily_budget_usd"] > cap:
+        return f"autopilot.daily_budget_usd: {mine['daily_budget_usd']} is above the project's daily_budget_usd of {cap}"
+    return None
+
+
+def settings(project, central, home):
+    """The block with every default filled in, none of them above a central ceiling, for configs autopilot_problem
+    passes."""
+    mine, most = project.get("autopilot", {}), central.get("autopilot", {})
+    allowed = most.get("intake_sources", INTAKE)
+    return {
+        "mode": mine.get("mode", "off"),
+        **{k: mine.get(k, min(default, most.get(k, default))) for k, (_, default) in COUNTS.items()},
+        "daily_budget_usd": mine.get("daily_budget_usd", min(BUDGET, project.get("daily_budget_usd", BUDGET),
+                                                             most.get("daily_budget_usd", BUDGET))),
+        "intake_sources": mine.get("intake_sources", [s for s in INTAKE if s in allowed]),
+        "metrics": mine.get("metrics", []), "metrics_dir": metrics_dir(central, home)}
+
+
+def cmd_check():
+    if why := autopilot_problem(CONFIG, CENTRAL, HOME):
+        sys.exit(f"autopilot: {why} ({LAYOUT['config']})")
+    s = settings(CONFIG, CENTRAL, HOME)
+    caps = ", ".join(f"{k} {s[k]}" for k in (*COUNTS, "daily_budget_usd"))
+    print(f"autopilot: {s['mode']}" + ("" if s["mode"] == "off" else f": {caps}"))
+
+
+def main(argv):
+    if argv == ["check"]:
+        return cmd_check()
+    sys.exit(__doc__.strip())
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
