@@ -6,14 +6,17 @@ osv-scanner ("deps") and semgrep ("sast") reported, and find what is new in the 
   judge(policies, base, runs, read, patch)  ("PASS" or "FAIL", problems, {kind: Diff(new, known, blocking)}). An
                                             unreadable scan, a missing one or an unknown policy is a problem, and any
                                             problem is a FAIL
-  changed_lines(patch)                      {b"+": added, b"-": removed}, each {row of the patch: (path, line in that
-                                            file, text)}. Raises ScanError
-  LOG                                       the arguments of git that write range.patch, before <base>..<commit>
+  added_lines(patch)                        {row of the patch: (path, line in that file, text)} of the lines it adds.
+                                            Raises ScanError
+  LOG                                       the arguments of git that write range.patch, before <base>..<commit>. The
+                                            caller checks git's exit code: a patch cut off between two files or
+                                            commits reads as a whole one
 
 A run is Run(exit code, the report's bytes or None). `runs` holds the candidate's, by report name: "secrets",
 "secrets-range" (gitleaks on range.patch), "deps" and "sast". `base` is {kind: base_counts()}. `policies` names every
 kind: "block", {"block_at": severity}, "report" or "off". `read(path)` gives the bytes of a file in that scan's own
-extracted tree, or None. `patch` is range.patch, as LOG writes it with git's default settings.
+extracted tree, or None. `patch` is range.patch, as LOG writes it with git's default settings: what a plain
+git log or git diff writes is refused.
 
 No scanner or git runs here. A report comes from a container that read branch code, so nothing in it is trusted: an
 exit code outside the table, JSON that is not strict, a missing field and a path outside the tree each make the scan
@@ -47,6 +50,7 @@ CODES = {"secrets": {0: False, 3: True},  # 3 is the --exit-code the engine pass
 NO_PACKAGES = 128  # osv-scanner found nothing to look up: an empty result, with no report
 
 CVSS = ((9, "critical"), (7, "high"), (4, "medium"), (0.1, "low"))  # the lowest base score of each severity
+SCORE = re.compile(r"10(?:\.0+)?|[0-9](?:\.[0-9]+)?")  # float() takes more: inf, 3_0, padding, the digits of any script
 # For each block_at a kind takes, the severities it lets through. One that is not listed blocks: a severity this file
 # does not know, or none at all (osv: an advisory with no score, such as a malicious package).
 BELOW = {"deps": {"high": {"low", "medium"}, "critical": {"low", "medium", "high"}},
@@ -54,11 +58,14 @@ BELOW = {"deps": {"high": {"low", "medium"}, "critical": {"low", "medium", "high
 WORST = (None, *(name for _, name in CVSS))  # an unknown severity could be any
 
 # What the branch could keep out of the patch: --text shows a file its .gitattributes calls binary, --remerge-diff (git
-# 2.35) what a merge commit changed that is in neither parent; git log alone shows nothing of a merge.
-LOG = ("log", "-p", "--text", "--remerge-diff", "--no-ext-diff", "--no-textconv")
+# 2.35) what a merge commit changed that is in neither parent; git log alone shows nothing of a merge. The other refs of
+# the clone do not count: a replaced commit is read as it was, and the format leaves out notes. It leaves out the author
+# and the message too, so that the patch of a plain git log is seen to be one.
+LOG = ("--no-replace-objects", "log", "--format=commit %H", "-p", "--text", "--remerge-diff", "--no-ext-diff",
+       "--no-textconv")
 # The rows LOG writes outside a hunk. Any other means that something is not in the patch, or not where it is looked for.
-HEADER = re.compile(rb"$|    |commit |Merge: |Author: |Date: |diff --git |index |(?:dis)?similarity index |remerge |"
-                    rb"(?:old|new|new file|deleted file) mode |(?:rename|copy) (?:from|to) |\\ No newline")
+HEADER = re.compile(rb"$|commit |diff --git |index |similarity index |remerge |(?:rename|copy) (?:from|to) |"
+                    rb"(?:old|new|new file|deleted file) mode |\\ No newline")
 HUNK = re.compile(rb"@@ -(\d{1,9})(?:,(\d{1,9}))? \+(\d{1,9})(?:,(\d{1,9}))? @@")
 # git quotes a path with a quote, a backslash or a control character in it, and adds a tab after one with a space
 PATH = re.compile(rb'(?:--- (?=/dev/null|"?a/)|\+\+\+ (?=/dev/null|"?b/))'
@@ -159,11 +166,9 @@ def deps(report, root, sha):
 
 def cvss(score):
     """The severity of a CVSS base score, which osv-scanner writes as text; None when it is not a score above 0."""
-    try:
-        score = float(score) if isinstance(score, str) else 0
-    except ValueError:
+    if not isinstance(score, str) or not SCORE.fullmatch(score):
         return None
-    return next((name for low, name in CVSS if score >= low), None)
+    return next((name for low, name in CVSS if float(score) >= low), None)
 
 
 def sast(report, root, sha):
@@ -215,11 +220,14 @@ def whole(base):
         severity is None or isinstance(severity, str) for severity in copies) for copies in base.values())
 
 
-def changed_lines(patch):
-    changed, path, line, left = {b"-": {}, b"+": {}}, {}, {}, {b"-": 0, b"+": 0}  # left: the rows left in this hunk
+def added_lines(patch):
+    added, path, line, left = {}, {}, 0, {b"-": 0, b"+": 0}  # line: of the new file; left: the rows left in this hunk
     *rows, rest = patch.split(b"\n")  # git's terminator only, which is what gitleaks counts
     if rest:
         raise ScanError("range.patch ends inside a row")
+    if rows and not rows[0].startswith(b"commit "):  # git diff leaves out what one commit adds and the next removes
+        raise ScanError("range.patch does not start with a commit")
+    hunks = True  # are there any since the last file's two names? git writes no names without one
     for n, row in enumerate(rows, 1):
         if left[b"-"] or left[b"+"]:
             mark = row[:1] or b" "  # diff.suppressBlankEmpty writes an empty context line with no space
@@ -227,61 +235,44 @@ def changed_lines(patch):
                 continue
             if mark not in b" -+":
                 raise ScanError(f"range.patch does not parse at row {n}")
+            if mark == b"+":
+                added[n] = (path[b"+"], line, row[1:])
+            line += mark != b"-"
             for side in (b"-", b"+") if mark == b" " else (mark,):
-                if mark == side:
-                    changed[side][n] = (path[side], line[side], row[1:])
-                line[side] += 1
                 left[side] -= 1  # one below 0 stays there: caught at the end
-        elif (m := HUNK.match(row)) and len(path) == 2:
-            line = {b"-": int(m[1]), b"+": int(m[3])}
-            left = {b"-": int(m[2] or 1), b"+": int(m[4] or 1)}
-        elif m := PATH.fullmatch(row):
-            path[row[:1]] = mutate.unquote(m[1].decode("utf-8", "replace"))[2:]  # no row is in /dev/null
-        elif not HEADER.match(row):
+        elif len(path) == 2 and (m := HUNK.match(row)):
+            hunks, line, left = True, int(m[3]), {b"-": int(m[2] or 1), b"+": int(m[4] or 1)}
+        elif (m := PATH.fullmatch(row)) and len(path) == b"-+".index(row[:1]):  # the old name, then the new one
+            hunks, path[row[:1]] = False, mutate.unquote(m[1].decode("utf-8", "replace"))[2:]  # no row is in /dev/null
+        elif not hunks or not HEADER.match(row):
             raise ScanError(f"range.patch does not parse at row {n}")
-        elif row.startswith(b"diff "):
-            path = {}
-    if left[b"-"] or left[b"+"]:
-        raise ScanError("range.patch ends inside a hunk")
-    return changed
+        else:
+            path = {}  # no more hunks of that file
+    if left[b"-"] or left[b"+"] or not hunks:
+        raise ScanError("range.patch ends inside a file's changes")
+    return added
 
 
-def parse_range(run, patch, base):
-    """The new findings of gitleaks on range.patch: those that touch a line it adds, placed where that commit put the
-    line. With a merge commit in the range, also those on a line it removes that it never added and the base does not
-    have: a patch not made by LOG leaves out what the merge added."""
+def parse_range(run, patch):
+    """The new findings of gitleaks on range.patch: those that touch a line it adds, placed where that commit put it."""
     if not isinstance(patch, bytes):
         raise ScanError("there is no range.patch")
-    changed, rows = changed_lines(patch), patch.split(b"\n")
-    merged = any(row.startswith(b"Merge: ") for row in rows)
-    came = {(path, text) for path, _, text in changed[b"+"].values()}
-    numbers = {mark: list(lines) for mark, lines in changed.items()}
+    added, last = added_lines(patch), patch.count(b"\n") + 1
+    rows = [*added, last + 1]  # and one past the end, for a finding below every added line
 
-    def first(mark, start, end):
-        at = bisect.bisect_left(numbers[mark], start)
-        return next((n for n in numbers[mark][at:at + 1] if n <= end), None)
-
-    @functools.cache
+    @functools.cache  # a report may name one long line many times
     def sha(n):
-        return normalised(rows[n - 1][1:])
-
-    def new(rule, start, end):
-        if n := first(b"+", start, end):
-            return on_line("secrets", rule, *changed[b"+"][n][:2], None, sha(n))
-        if merged and (n := first(b"-", start, end)):
-            path, line, text = changed[b"-"][n]
-            gone = on_line("secrets", rule, path, line, None, sha(start))  # by its first line, as the base has it
-            return None if gone.fingerprint in base or (path, text) in came else gone
-        return None
+        return normalised(added[n][2])
 
     def reader(report):
         if not isinstance(report, list):
             raise ScanError("the report is not a list")
         for f in report:
             rule, start, end = field(f, "RuleID", str), field(f, "StartLine", int), field(f, "EndLine", int)
-            if field(f, "File", str) != f"{WORK}/range.patch" or not 1 <= start <= end <= len(rows):
+            if field(f, "File", str) != f"{WORK}/range.patch" or not 1 <= start <= end <= last:
                 raise ScanError("the report names a place outside range.patch")
-            yield new(rule, start, end)
+            n = rows[bisect.bisect_left(rows, start)]
+            yield on_line("secrets", rule, *added[n][:2], None, sha(n)) if n <= end else None
     return [f for f in findings("secrets", run, reader) if f]
 
 
@@ -306,7 +297,7 @@ def compare(kind, policy, base, runs, read, patch):
         left[f.fingerprint] -= 1
     if kind == "secrets":  # a secret added and removed again is still in the history
         listed = {f.fingerprint for f in new}
-        new += [f for f in parse_range(runs.get(RANGE), patch, base) if f.fingerprint not in listed]
+        new += [f for f in parse_range(runs.get(RANGE), patch) if f.fingerprint not in listed]
     return Diff(new, known, [f for f in new if blocks(f.severity)])
 
 

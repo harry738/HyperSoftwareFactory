@@ -145,6 +145,8 @@ def test_a_field_missing_or_of_another_type_fails():
     files = {"a.py": b"one\n"}
     for kind, code, report, paths in [
             ("secrets", 3, leaks(("r", "a.py", 1)), [(0, "RuleID"), (0, "File"), (0, "StartLine")]),
+            ("secrets_range", 3, leaks(("r", "range.patch", 1), tree=None),
+             [(0, "RuleID"), (0, "File"), (0, "StartLine"), (0, "EndLine")]),
             ("deps", 1, osv(("a.lock", "npm", "p", "1", "V-1", "9.8")),
              [("results",), ("results", 0, "source"), ("results", 0, "source", "path"), ("results", 0, "packages"),
               ("results", 0, "packages", 0, "package"), ("results", 0, "packages", 0, "package", "name"),
@@ -189,12 +191,28 @@ def test_only_a_finding_new_against_the_base_blocks():
         assert verdict == "FAIL" and (new.rule, new.path, new.line) == other and diffs["secrets"].blocking == [new], other
 
 
+def test_whitespace_that_splits_a_word_makes_another_line():
+    """Its amount does not count; whether there is any does."""
+    base = {"secrets": (3, leaks(("key", "a.py", 1), tree="base"))}
+    for now, verdict in [(b"\tpass  word ", "PASS"), (b"password", "FAIL"), (b"pass wo rd", "FAIL")]:
+        got = judged(base_files={"a.py": b"pass word\n"}, files={"a.py": now + b"\n"}, base=base,
+                     secrets=(3, leaks(("key", "a.py", 1))))
+        assert got[0] == verdict and not got[1], (now, got)
+
+
 def test_a_duplicated_vulnerable_line_is_new():
     base_files, files = {"a.py": b"eval(x)\n"}, {"a.py": b"eval(x)\npass\neval(x)\n"}
     base = {"sast": (0, semgrep(("eval", "a.py", 1, "ERROR"), tree="base"))}
     verdict, _, diffs = judged(base_files=base_files, files=files, base=base,
                                sast=(0, semgrep(("eval", "a.py", 1, "ERROR"), ("eval", "a.py", 3, "ERROR"))))
     assert verdict == "FAIL" and [f.line for f in diffs["sast"].new] == [3] and len(diffs["sast"].known) == 1, diffs
+    # as many copies as the base has are all known, and one more is one new
+    two = [("eval", "a.py", line, "ERROR") for line in (1, 3)]
+    for now, new in [(files["a.py"], []), (files["a.py"] + b"eval(x)\n", [4])]:
+        got = judged(base_files=files, files={"a.py": now}, base={"sast": (0, semgrep(*two, tree="base"))},
+                     sast=(0, semgrep(*two, *(("eval", "a.py", line, "ERROR") for line in new))))
+        assert got[0] == ("FAIL" if new else "PASS") and [f.line for f in got[2]["sast"].new] == new, (now, got)
+        assert [f.line for f in got[2]["sast"].known] == [1, 3], (now, got)
     # and one copy fewer than the base is no finding at all
     verdict, _, diffs = judged(base_files=files, files=base_files, sast=(0, semgrep(("eval", "a.py", 1, "ERROR"))),
                                base={"sast": (0, semgrep(("eval", "a.py", 1, "ERROR"), ("eval", "a.py", 3, "ERROR"), tree="base"))})
@@ -254,11 +272,16 @@ def test_a_file_level_finding_is_the_whole_file():
 
 def test_a_finding_the_engine_cannot_read_fails():
     files = {"a.py": b"one\n"}
-    for path, line in [("gone.py", 1), ("a.py", 3), ("a.py", -1), ("../a.py", 1), ("x/../a.py", 1), ("/etc/passwd", 1),
-                       ("./a.py", 1), ("", 1)]:
+    for path, line in [("gone.py", 1), ("a.py", 3), ("a.py", -1)]:
         for name, report, code in [("secrets", leaks(("r", path, line)), 3), ("sast", semgrep(("r", path, line, "INFO")), 0)]:
             verdict, problems, _ = judged({**BLOCK_ALL, name: "report"}, files=files, **{name: (code, report)})
             assert verdict == "FAIL" and problems, (name, path, line)
+    # refused by its name: a reader that joins it to a folder would find a file
+    for path in ("../a.py", "x/../a.py", "/etc/passwd", "./a.py", "x/./a.py", "x//a.py", "a.py/", "a.py/.", "..", ".", ""):
+        for name, report, code in [("secrets", leaks(("r", path, 1)), 3), ("sast", semgrep(("r", path, 1, "INFO")), 0),
+                                   ("deps", osv((path, "npm", "p", "1", "V", "9.8")), 1)]:
+            verdict, problems, _ = judged({**BLOCK_ALL, name: "report"}, files={path: b"one\n"}, **{name: (code, report)})
+            assert verdict == "FAIL" and "outside" in problems[0], (name, path, problems)
     # a path in the other tree, or in none
     for tree in ("base", "candidate-2", "candidate/.."):
         assert judged(files=files, secrets=(3, leaks(("r", "a.py", 1), tree=tree)))[1], tree
@@ -305,9 +328,9 @@ def test_the_order_and_size_of_a_report_do_not_multiply_the_work():
     size, count = 100_000, 2000
     spent = time.process_time()  # not the clock on the wall: a busy machine is not a slow parser
     patch = HEAD + b"@@ -1,%d +1,%d @@\n" % (size, size) + b" x\n" * size
-    assert ranged(*[("key", "range.patch", 5, size)] * count, patch=patch)[0] == "PASS", "every row is context"
+    assert ranged(*[("key", "range.patch", 7, size)] * count, patch=patch)[0] == "PASS", "every row is context"
     line = b"+" + b"x y " * 50_000 + b"\n"
-    got = ranged(*[("key", "range.patch", 5)] * count, patch=HEAD + b"@@ -0,0 +1 @@\n" + line, files={"a": line[1:]},
+    got = ranged(*[("key", "range.patch", 7)] * count, patch=HEAD + b"@@ -0,0 +1 @@\n" + line, files={"a": line[1:]},
                  secrets=(3, leaks(*[("key", "a", 1)] * count)))
     assert got[0] == "FAIL" and not got[1], got[1]
     assert time.process_time() - spent < 10, "the work grew with findings times rows"
@@ -323,6 +346,9 @@ def test_a_path_the_system_refuses_fails_and_does_not_crash():
             runs["secrets"] = scan.Run(3, leaks(("r", path, 1)))
             verdict, problems, _ = scan.judge(BLOCK_ALL, {kind: {} for kind in scan.KINDS}, runs, read, NO_PATCH)
             assert verdict == "FAIL" and "cannot read the file" in problems[0], (path, problems)
+    for kind, report in [("secrets", (3, leaks(("r", "a.py", 1)))), ("sast", (0, semgrep(("r", "a.py", 1, "INFO"))))]:
+        _, problems, _ = judged(files={"a.py": "one\n"}, **{kind: report})
+        assert "cannot read the file" in problems[0], "a reader that gives text and not bytes"
 
 
 def test_a_missing_base_or_scan_fails():
@@ -339,6 +365,8 @@ def test_a_missing_base_or_scan_fails():
         verdict, problems, _ = scan.judge(BLOCK_ALL, left, runs, reader(files), NO_PATCH)
         assert verdict == "FAIL" and "base" in problems[0], (kind, problems)
     assert scan.judge(BLOCK_ALL, base, runs, reader(files), None)[0] == "FAIL", "no range.patch"
+    for run in (scan.Run(0, "[]"), scan.Run(0, [])):  # read as text, or parsed already
+        assert "no report" in scan.judge(BLOCK_ALL, base, {**runs, "secrets": run}, reader(files), NO_PATCH)[1][0], run
     for run in ((0, b"[]"), "clean", 0):
         assert "did not run" in scan.judge(BLOCK_ALL, base, {**runs, "secrets": run}, reader(files), NO_PATCH)[1][0], run
 
@@ -346,12 +374,6 @@ def test_a_missing_base_or_scan_fails():
 # the range patch
 
 PATCH = b"""commit 1111111111111111111111111111111111111111
-Author: A <a@example.test>
-Date:   Thu Jan 1 00:00:00 1970 +0000
-
-    remove it again
-    +++ b/fake.py
-    @@ -1 +1,9 @@
 
 diff --git a/a.py b/a.py
 index 1..2 100644
@@ -361,12 +383,7 @@ index 1..2 100644
  keep
 -token = one
  end
-
 commit 2222222222222222222222222222222222222222
-Author: A <a@example.test>
-Date:   Thu Jan 1 00:00:00 1970 +0000
-
-    add it
 
 diff --git a/a.py b/a.py
 index 2..3 100644
@@ -379,7 +396,7 @@ index 2..3 100644
  end
 """
 ROW = {text: n for n, text in enumerate(PATCH.decode().split("\n"), 1)}
-HEAD = b"diff --git a/a b/a\n--- a/a\n+++ b/a\n"  # a patch of the file "a", up to its first hunk
+HEAD = b"commit 3\n\ndiff --git a/a b/a\n--- a/a\n+++ b/a\n"  # a patch of the file "a", up to its first hunk
 
 
 def ranged(*found, patch=PATCH, **more):
@@ -398,37 +415,14 @@ def test_a_secret_added_and_removed_inside_the_range_is_new():
 
 def test_the_one_line_of_a_new_file_is_added():
     """git leaves a count of 1 out: "+1" is one row."""
-    patch = b"diff --git a/k b/k\nnew file mode 100644\nindex 0..1\n--- /dev/null\n+++ b/k\n@@ -0,0 +1 @@\n+token = one\n"
-    verdict, problems, diffs = ranged(("key", "range.patch", 7), patch=patch)
+    patch = (b"commit 3\n\ndiff --git a/k b/k\nnew file mode 100644\nindex 0..1\n--- /dev/null\n+++ b/k\n"
+             b"@@ -0,0 +1 @@\n+token = one\n")
+    verdict, problems, diffs = ranged(("key", "range.patch", 9), patch=patch)
     assert verdict == "FAIL" and not problems and [(f.path, f.line) for f in diffs["secrets"].new] == [("k", 1)], problems
 
 
-def test_a_secret_that_leaves_without_having_come_is_new():
-    """The range removes a line that it never adds and the base does not have. A plain git log shows no change of a merge
-    commit, so that one may have added it."""
-    merge, patch = b"commit 3\nMerge: 1 2\n\n", HEAD + b"@@ -4,2 +4 @@\n keep\n-token = one\n"
-    base = {"secrets": (3, leaks(("key", "a", 9), tree="base"))}
-    for before, text, verdict in [(merge, b"token = two", "FAIL"), (merge, b"  token = one", "PASS"),
-                                  (b"commit 3\n\n\n", b"token = two", "PASS")]:  # no merge: the base once had the line
-        got = ranged(("key", "range.patch", 9), patch=before + patch, base=base, base_files={"a": b"\n" * 8 + text})
-        assert got[0] == verdict and not got[1], (text, got)
-        assert [(f.path, f.line) for f in got[2]["secrets"].new] == [("a", 5)] * (verdict == "FAIL"), got
-    # with the row that added it, it is one finding and not two
-    both = [("key", "range.patch", ROW[f"{mark}token = one"] + 3) for mark in "-+"]
-    (found,) = ranged(*both, patch=merge + PATCH)[2]["secrets"].new
-    assert (found.path, found.line) == ("a.py", 11), found
-    # a base finding taken out in the ordinary way: with its file, or all but the first line of a key
-    for patch, rows, lines in [
-            (b"diff --git a/a b/a\ndeleted file mode 100644\nindex 1..0\n--- a/a\n+++ /dev/null\n@@ -1 +0,0 @@\n-token = one\n",
-             (10,), (1,)),
-            (HEAD + b"@@ -1,3 +1 @@\n token = one\n-body\n-end\n", (8, 10), (1, 3))]:
-        got = ranged(("key", "range.patch", *rows), patch=merge + patch, base_files={"a": b"token = one\nbody\nend\n"},
-                     base={"secrets": (3, leaks(("key", "a", *lines), tree="base"))})
-        assert got[0] == "PASS" and not got[1], (patch, got)
-
-
 def test_a_range_finding_that_adds_nothing_is_not_new():
-    for row in ("-token = one", " keep", "    +++ b/fake.py", "+++ b/a.py", "    add it", "commit " + "1" * 40):
+    for row in ("-token = one", " keep", "+++ b/a.py", "@@ -1,3 +1,2 @@", "commit " + "1" * 40):
         verdict, problems, diffs = ranged(("key", "range.patch", ROW[row]))
         assert verdict == "PASS" and not problems and diffs["secrets"].new == [], (row, problems, diffs)
 
@@ -465,10 +459,9 @@ def test_a_range_report_or_patch_that_does_not_fit_fails():
                   ("key", "range.patch", 5, total + 1), ("key", "candidate/a.py", 1)]:
         verdict, problems, _ = ranged(found)
         assert verdict == "FAIL" and problems, found
-    head = b"diff --git a/a b/a\n--- a/a\n+++ b/a\n"
-    for patch in (head + b"@@ -1 +1,3 @@\n x\n+y\n", head + b"@@ -1 +1,3 @@\n x\n+y", head + b"@@ -1,2 +1 @@\n+x\n+y\n-z\n",
-                  head + b"@@ -1 +1 @@\nx\n",
-                  b"diff --cc a\n--- a/a\n+++ b/a\n@@@ -1,1 -1,1 +1,2 @@@\n  x\n++y\n"):
+    for patch in (HEAD + b"@@ -1 +1,3 @@\n x\n+y\n", HEAD + b"@@ -1 +1,3 @@\n x\n+y", HEAD + b"@@ -1,2 +1 @@\n+x\n+y\n-z\n",
+                  HEAD + b"@@ -1 +1 @@\nx\n",
+                  b"commit 3\n\ndiff --cc a\n--- a/a\n+++ b/a\n@@@ -1,1 -1,1 +1,2 @@@\n  x\n++y\n"):
         verdict, problems, _ = ranged(("key", "range.patch", 1), patch=patch)
         assert verdict == "FAIL" and "range.patch" in problems[0], (patch, problems)
 
@@ -476,20 +469,33 @@ def test_a_range_report_or_patch_that_does_not_fit_fails():
 def test_a_patch_that_is_not_a_git_log_is_not_a_clean_one():
     """With nothing found in it, too: gitleaks and this file would both have read something else than the range."""
     sha, hunk = b"1" * 40, b"@@ -0,0 +1 @@\n+token = one\n"
+    top, diff, old, new = HEAD.split(b"\n", 2)[0] + b"\n\n", *(row + b"\n" for row in HEAD.split(b"\n")[2:5])
     for good in (b"", PATCH, HEAD + hunk, HEAD.replace(b"+++ b/a", b'+++ "b/\\303\\251 \\"\\t"') + hunk,
+                 HEAD.replace(b"+++ b/a", b"+++ b/\xff") + hunk,  # core.quotePath=false, a name that is not UTF-8
                  HEAD + hunk + b"\\ No newline at end of file\n"):
         assert judged(patch=good)[0] == "PASS", good
-    for patch in (b"not a patch\n+token = one\n", hunk, HEAD.split(b"\n", 2)[2] + hunk, HEAD + hunk + b"+token = two\n",
+    for patch in (b"not a patch\n+token = one\n", hunk, HEAD + hunk + b"+token = two\n",
+                  # a header with a row missing, twice or out of its place
+                  *(top + b"".join(rows) + hunk for rows in ([diff, new], [diff, old], [diff, new, old], [diff, old, old, new],
+                                                             [diff, old, new, new], [diff, old, new, b"index 1..2\n"])),
+                  HEAD + hunk + old + new + hunk,
+                  # git diff: what one commit adds and the next removes is not in it
+                  diff + old + new + hunk,
+                  # git log -p, as it writes a commit: nothing of a merge, and no sign that something is left out
+                  *(b"commit " + sha + b"\n" + rows + b"\n" + HEAD + hunk for rows in (
+                      b"Merge: 1 2\n", b"Author: A <a@example.test>\n", b"Date:   Thu Jan 1 00:00:00 1970 +0000\n",
+                      b"\n    subject\n", b"\nNotes:\n    a note\n")),
                   # other settings of git: colours, another format of the commit, no prefixes, a submodule in words
                   PATCH.replace(b"commit ", b"\x1b[33mcommit "), b"\x1b[1m" + HEAD + hunk, sha + b" subject\n" + HEAD + hunk,
-                  HEAD.replace(b"a/a b/a", b"a a").replace(b" a/a", b" a").replace(b" b/a", b" a") + hunk, b"Submodule s 1..2:\n",
+                  HEAD.replace(b"a/a b/a", b"a a").replace(b" a/a", b" a").replace(b" b/a", b" a") + hunk, top + b"Submodule s 1..2:\n",
                   # content that is not there: a file called binary, a merge of three branches
-                  b"diff --git a/a b/a\nindex 1..2 100644\nBinary files a/a and b/a differ\n",
-                  b"diff --git a/a b/a\nindex 1..2 100644\nGIT binary patch\n",
-                  b"commit " + sha + b"\nMerge: 1 2 3\n\ndiff: warning: Skipping remerge-diff for octopus merges.\n",
+                  top + diff + b"index 1..2 100644\nBinary files a/a and b/a differ\n",
+                  top + diff + b"index 1..2 100644\nGIT binary patch\n",
+                  top + b"diff: warning: Skipping remerge-diff for octopus merges.\n",
                   # cut short, inside a row and between two
                   HEAD + hunk[:-4], HEAD + hunk + b"diff --git a/b", HEAD + b"@@ -1,2 +1,2 @@\n keep\n",
-                  HEAD + hunk + b"diff --git a/b b/b\n" + hunk,
+                  HEAD, HEAD.removesuffix(new), HEAD + hunk + diff + old, HEAD + hunk + diff + old + new, HEAD + HEAD + hunk,
+                  *(HEAD + hunk + row + hunk for row in (b"diff --git a/b b/b\n", b"commit 4\n\n", b"\n")),
                   (HEAD + hunk).replace(b"\n", b"\r\n"),
                   # numbers and paths git does not write
                   HEAD + b"@@ -1 +1," + b"9" * 5000 + b" @@\n+x\n", HEAD + b"@@ -" + b"9" * 5000 + b" +1 @@\n+x\n",
@@ -502,17 +508,18 @@ def test_a_patch_that_is_not_a_git_log_is_not_a_clean_one():
 
 @contextlib.contextmanager
 def history(message, *commits):
-    """A repository with these commits, each (branch, the branches it comes from, {path: bytes, or None to delete it}) on
-    top of the first of those. Gives its folder and patch(commits, *options): the range.patch of a range, with more
-    options of git if given."""
+    """A repository with these commits, each (branch, the branches it comes from, {path: bytes, (mode, bytes), or None to
+    delete it}) on top of the first of those. Gives its folder, git(*args) and patch(commits, *options): the range.patch
+    of a range, with more options of git if given."""
     stream = b""
     for branch, parents, files in commits:
         stream += b"commit refs/heads/%s\ncommitter t <t@example.test> 0 +0000\ndata %d\n%s\n" % (branch, len(message), message)
         for word, parent in zip([b"from", *[b"merge"] * len(parents)], parents):
             stream += b"%s refs/heads/%s\n" % (word, parent)
         for path, data in files.items():
+            mode, data = data if isinstance(data, tuple) else (b"644", data)
             stream += b"D %s\n" % path.encode() if data is None else (
-                b"M 644 inline %s\ndata %d\n%s\n" % (path.encode(), len(data), data))
+                b"M %s inline %s\ndata %d\n%s\n" % (mode, path.encode(), len(data), data))
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
     with tempfile.TemporaryDirectory(prefix="scan-") as repo:
@@ -522,29 +529,26 @@ def history(message, *commits):
             return done.stdout
         git("init", "-q")
         git("fast-import", "--quiet", input=stream)
-        yield Path(repo), lambda commits, *options: git(*options, *scan.LOG, commits)
+        yield Path(repo), git, lambda commits, *options: git(*options, *scan.LOG, commits)
 
 
 def test_the_added_lines_of_a_real_git_log():
     first, second = {"a b.py": b"one\n\ntwo\nthree", "gone.py": b"x\n"}, {
         "a b.py": b"zero\none\n\ntwo\r\nthree\nfour\x0c\nlast", "déà.py": b"++ x\n-- y\n@@ -1 +1 @@\n", "gone.py": None}
     with history(b"subject\n\n+++ b/x\n@@ -1 +1,9 @@\n+body", (b"one", [], first), (b"two", [b"one"], second),
-                 (b"three", [b"two"], {"a b.py": None, "déà.py": None})) as (_, patch):
+                 (b"three", [b"two"], {"a b.py": None, "déà.py": None})) as (_, _, patch):
         # true: an empty context line has no leading space
         patches = [patch("one..three", "-c", f"diff.suppressBlankEmpty={value}") for value in ("false", "true")]
         coloured = patch("one..three", "-c", "color.ui=always")
-    assert "range.patch" in refused(scan.changed_lines, coloured)
+    assert "range.patch" in refused(scan.added_lines, coloured)
     assert patches[0] != patches[1]
     for patch in patches:
-        rows, added, got = patch.split(b"\n"), scan.changed_lines(patch)[b"+"], {}
+        rows, added, got = patch.split(b"\n"), scan.added_lines(patch), {}
         assert all(rows[n - 1] == b"+" + text for n, (_, _, text) in added.items()), added
         for path, line, text in added.values():
             got.setdefault(path, {})[line] = text
         assert got == {"a b.py": {1: b"zero", 4: b"two\r", 5: b"three", 6: b"four\x0c", 7: b"last"},
                        "déà.py": {1: b"++ x", 2: b"-- y", 3: b"@@ -1 +1 @@"}}, got
-        assert set(scan.changed_lines(patch)[b"-"].values()) == {
-            ("gone.py", 1, b"x"), ("a b.py", 3, b"two"), ("a b.py", 4, b"three"),  # by the second commit
-            ("a b.py", 2, b"one"), ("a b.py", 3, b""), *((p, line, text) for p in got for line, text in got[p].items())}
 
 
 def test_a_branch_cannot_hide_an_added_line_from_the_range_patch():
@@ -555,11 +559,69 @@ def test_a_branch_cannot_hide_an_added_line_from_the_range_patch():
                  (b"three", [b"work", b"side", b"base"], {"b": b"side\n", "c": b"token = in the base\n"}),
                  (b"merge", [b"work", b"side"], {"b": b"side\n", "a": b"one\ntoken = merge\n", "notes": None}),
                  (b"sync", [b"merge", b"base"], {"c": b"token = in the base\n"}),  # its lines are not the branch's
-                 (b"head", [b"sync"], {"a": b"one\n"})) as (repo, patch):
+                 (b"tip", [b"sync"], {"a": b"one\n"})) as (repo, git, patch):
         (repo / ".gitattributes").write_bytes(b"notes -diff\n")  # as the branch has it checked out
-        found = {(path, text) for path, _, text in scan.changed_lines(patch("base..head"))[b"+"].values()}
+        found = {(path, text) for path, _, text in scan.added_lines(patch("base..tip")).values()}
         assert found == {("b", b"side"), ("notes", b"token = notes"), ("a", b"token = merge")}, found
-        assert "range.patch" in refused(scan.changed_lines, patch("base..three")), "git does not compare such a merge"
+        assert "range.patch" in refused(scan.added_lines, patch("base..three")), "git does not compare such a merge"
+        # without LOG's options the secrets are not there, and the patch is refused and not read as clean
+        for args in (("log", "-p", "--no-ext-diff", "--no-textconv"), ("diff", "-p")):
+            plain = git(*args, "base..tip")
+            assert b"+token = merge" not in plain and "range.patch" in refused(scan.added_lines, plain), (args, plain)
+
+
+def test_a_conflict_a_rename_and_a_mode_are_read():
+    """Every row git log writes above a hunk, or with none: a file that moved, an empty one, a merge done by hand."""
+    body = b"".join(b"line %d\n" % n for n in range(9))
+    old = {"a": b"1\n2\n3\n", "bin": b"\0\n", "moved": body, "edited": b"x" + body, "src": b"y" + body, "run": b"run\n"}
+    left = {"a": b"1\nleft\n3\n", "bin": b"\0left\n", "empty": b"", "moved": None, "to": body}
+    right = {"a": b"1\nright\n3\n", "bin": b"\0right\n", "edited": None, "by": b"x" + body + b"token = by\n"}
+    merge = {**right, "a": b"1\ntoken = both\n3\n", "bin": b"\0token = bin\n"}
+    tip = {"empty": None, "copy": b"y" + body, "src": b"y" + body + b"more\n", "run": (b"755", b"run\n")}
+    with history(b"subject", (b"old", [], old), (b"left", [b"old"], left), (b"right", [b"old"], right),
+                 (b"merge", [b"left", b"right"], merge), (b"tip", [b"merge"], tip)) as (_, _, patch):
+        patch = patch("old..tip", "-c", "diff.renames=copies")
+    for row in (b"remerge CONFLICT (content): Merge conflict in a", b"remerge warning: Cannot merge binary files: bin",
+                b"similarity index 100%", b"rename from moved", b"rename to to", b"copy from src", b"copy to copy",
+                b"new file mode 100644", b"deleted file mode 100644", b"old mode 100644", b"new mode 100755"):
+        assert b"\n" + row in patch, (row, patch)
+    found = {(path, text) for path, _, text in scan.added_lines(patch).values()}
+    assert found == {("a", b"left"), ("a", b"right"), ("a", b"token = both"), ("bin", b"\0left"), ("bin", b"\0right"),
+                     ("bin", b"\0token = bin"), ("by", b"token = by"), ("src", b"more")}, found
+
+
+def test_a_secret_the_branch_only_takes_out_is_not_new():
+    """The base has renamed the file, or changed the line, and the branch then merged the base: only an added line
+    counts, whatever a removed one is."""
+    old, fixed = b"a\ntoken = old\nb\nc\nd\ne\nf\n", b"a\ntoken = env()\nb\nc\nd\ne\nf\n"
+    base = {"g.py": old, "h.py": b"h" + old.replace(b"old", b"new")}
+    tip = {"g.py": fixed, "h.py": b"h" + fixed}
+    with history(b"subject", (b"old", [], {"f.py": old, "h.py": b"h" + old}), (b"base", [b"old"], {"f.py": None, **base}),
+                 (b"work", [b"old"], {"f.py": fixed, "h.py": tip["h.py"]}),
+                 (b"sync", [b"work", b"base"], {"f.py": None, **tip})) as (_, _, patch):
+        patch = patch("base..sync")
+    rows = [n for n, row in enumerate(patch.split(b"\n"), 1) if row.startswith(b"-token = ")]
+    assert len(rows) > 2, patch
+    got = ranged(*(("key", "range.patch", n) for n in rows), patch=patch, base_files=base, files=tip,
+                 base={"secrets": (3, leaks(("key", "g.py", 2), ("key", "h.py", 2), tree="base"))})
+    assert got[0] == "PASS" and not got[1] and got[2]["secrets"].new == [], got
+
+
+def test_what_else_the_clone_holds_does_not_change_the_patch():
+    """A note on a commit, a ref that replaces one, and a driver that .gitattributes names for a file."""
+    with history(b"subject", (b"old", [], {"a": b"one\n", "b": b"one\n"}), (b"add", [b"old"], {"a": b"one\ntoken = a\n"}),
+                 (b"work", [b"add"], {"a": b"one\n", "b": b"one\ntoken = b\n"}),
+                 (b"tip", [b"work"], {"b": b"one\n"})) as (repo, git, patch):
+        before = patch("old..tip")
+        assert [found[:2] for found in scan.added_lines(before).values()] == [("b", 2), ("a", 2)], before
+        git("-c", "user.name=t", "-c", "user.email=t@example.test", "notes", "add", "-m", "a note\n+++ b/x", "tip")
+        git("replace", "add", "old")
+        (repo / ".gitattributes").write_bytes(b"b diff=hide\n")
+        hide = ("-c", "diff.hide.textconv=echo", "-c", "diff.hide.command=echo")
+        plain = git(*hide, "log", "-p", "old..tip")
+        assert b"a note" in plain and b"+token" not in plain, "each of the three shows in a plain git log"
+        assert patch("old..tip", *hide) == before
+    assert "--no-ext-diff" in scan.LOG, "git log runs no such command unless told to; the design says it all the same"
 
 
 # policy
@@ -576,7 +638,12 @@ def test_severity_against_the_policy_of_each_kind():
             (deps, critical, "8.9", "PASS"), (deps, critical, "9.0", "FAIL"),
             (deps, "block", "0.1", "FAIL"), (deps, "report", "10.0", "PASS"),
             # no usable score (a malicious-package advisory has none): it blocks, it is not low
-            *((deps, at, score, "FAIL") for at in (high, critical) for score in ("", None, "0.0", "-1", "nan", "HIGH", 5.0)),
+            *((deps, at, score, "FAIL") for at in (high, critical) for score in (
+                "", None, "0.0", "-1", "nan", "HIGH", 5.0,
+                # float() takes these, and none is a CVSS score: 0.0 to 10.0, in ASCII digits
+                "inf", "1e400", "1e0", " 5 ", "5\n", "+5.0", "0_5", "3_0", "5.", ".5", "\u0663", "\u0660.\u0665", "10.1", "11",
+                "05.0")),
+            (deps, critical, "10", "FAIL"), (deps, high, "5", "PASS"), (deps, high, "6.99", "PASS"),
             (sast, error, "INFO", "PASS"), (sast, error, "WARNING", "PASS"), (sast, error, "LOW", "PASS"),
             (sast, error, "MEDIUM", "PASS"), (sast, error, "ERROR", "FAIL"), (sast, error, "HIGH", "FAIL"),
             (sast, error, "CRITICAL", "FAIL"), (sast, error, "SOMETHING-NEW", "FAIL"),
@@ -585,6 +652,8 @@ def test_severity_against_the_policy_of_each_kind():
         assert got == verdict and not problems, (call.__name__, policy, severity, problems)
         (diff,) = [d for d in diffs.values() if d.new]
         assert len(diff.new) == 1 and len(diff.blocking) == (verdict == "FAIL"), diff
+        if policy == critical and severity not in ("8.9", "9.0", "10"):
+            assert diff.new[0].severity is None, diff
 
 
 def test_one_blocking_finding_among_others_fails():
@@ -634,6 +703,9 @@ def test_a_vulnerability_no_group_scores_blocks():
         package["groups"] = groups
         got = judged({**BLOCK_ALL, "deps": {"block_at": "critical"}}, deps=(1, json.dumps(report).encode()))
         assert got[0] == "FAIL" and not got[1] and got[2]["deps"].new[0].severity is None, (groups, got)
+    package["groups"] = [{"ids": [["V"], {"V": 1}, None, 1], "max_severity": "1.0"}]  # none of these is the id "V"
+    got = judged({**BLOCK_ALL, "deps": {"block_at": "critical"}}, deps=(1, json.dumps(report).encode()))
+    assert got[0] == "FAIL" and not got[1] and got[2]["deps"].new[0].severity is None, got
     del package["groups"], package["vulnerabilities"]  # osv-scanner leaves an empty list out
     assert judged(deps=(0, json.dumps(report).encode()))[0] == "PASS"
 
