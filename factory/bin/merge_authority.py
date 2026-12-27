@@ -36,38 +36,46 @@ facts is a dict the caller fills. What each key holds, and what gives it in fact
   red_base         the names base_red() gives
   stopped          stopped_checks()
   runner           the central config's
-  required_checks  the project's merge.required_checks; None or [] when it lists none
+  required_checks  the project's merge.required_checks; [] when it has no such key
   holdouts         proc.holdouts_on()
   bundle_problem   evidence.verify()'s answer
-  key_in_home      whether evidence.SIGNING_KEY is in the factory home, which the launcher reads
+  key_in_home      False, or where in the factory home, which the launcher reads, the key that signs bundles is
   policy_id        what proc.record_policy() gave before the other facts were gathered under that policy
-merge_authority reads the five from runner to key_in_home (FROM_HOME) itself, whatever the caller gives for them.
+merge_authority reads the five from runner to key_in_home (FROM_HOME) itself, whatever the caller gives for them. It
+records no policy, so a config.json whose content is not the newest row about it in policy-revisions.jsonl is a no.
 
-found is what allowance.report takes: GitHub's answer to one search for escapes, None when nobody asked. early is for
-the question asked at approve, before the merge gate and CI have run: the facts they bring (LATE) may then be left out,
-and the answer is None, never True, when nothing speaks against the merge so far. The caller must hold jobs/merge.lock
-from the question to the merge. A reason can quote a path, a file or a check, so it goes to a PR through job's
-publishable().
+now is None for the host's clock, or an aware datetime. found is what allowance.report takes: GitHub's answer to one
+search for escapes, None when nobody asked. early is for the question asked at approve, before the merge gate and CI
+have run: the facts they bring (LATE) may then be left out, and the answer is None, never True, when nothing speaks
+against the merge so far. The caller must hold jobs/merge.lock from the question to the merge. A reason can quote a
+path, a file or a check, so it goes to a PR through job's publishable().
 
 proc.PROFILE does not know merge.level, promote_after and required_checks yet and refuses a config that has one, so
 the answer is no for every project until the slice that wires this in teaches it. It refuses "full_auto" as not built
 too, and must until the build plan's question on unattended runs under a subscription is closed (the design's Q9).
 """
 
+import base64
+import binascii
 import os
 import re
+import stat
+from datetime import datetime, timezone
 from pathlib import Path
 
 import allowance  # factory/bin/allowance.py
 import autonomy  # factory/bin/autonomy.py
 import evidence  # factory/bin/evidence.py
 import proc  # factory/bin/proc.py
+from kaizen import when  # a row's `at` as an aware datetime, or None
 
 FROM_HOME = ("runner", "required_checks", "holdouts", "bundle_problem", "key_in_home")
 LATE = ("merge_commit", "merge_gate", "checks")  # known only once the merge gate and CI have run
 CHECKS_PAGE = 100  # what job's commit_checks reads: a list this long may leave a failure out
 MODES = ("supervised", "unattended", "full_auto")
 CEILING = "low"  # the highest risk that merges without a person; merge.ceiling above LOW counts as LOW (the design's Q3)
+PRIVATE_KEY = re.compile(rb"-----BEGIN OPENSSH PRIVATE KEY-----(.+?)-----END", re.S)  # its public half is in it, plain
+KEY_SIZE = 65536  # a key file is under 1 KB, and an RSA one under 16
 
 
 # ---- The evidence, item by item ----------------------------------------------
@@ -76,6 +84,14 @@ CEILING = "low"  # the highest risk that merges without a person; merge.ceiling 
 
 def _sha(commit):
     return isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit) is not None
+
+
+def _name(value):
+    return isinstance(value, str) and value != ""
+
+
+def _whole(value):
+    return type(value) is int and value > 0  # 2.0 == 2 and True == 1, and neither is a round or a version
 
 
 def _passed(gate, commit, what):
@@ -94,7 +110,10 @@ def _decision(f):
 
 def _reviews(f):
     head, names, reviews = f["reviewed_head"], f["reviewers"], f["reviews"]
-    bad = [f"{r} says {verdict} for commit {commit}" for r, (verdict, commit) in reviews.items()
+    if not (isinstance(names, list) and isinstance(reviews, dict) and all(_name(r) for r in (*names, *reviews))
+            and all(isinstance(r, (list, tuple)) and len(r) == 2 for r in reviews.values())):
+        return "the reviewers are not a list of names, or a review is not a verdict and the commit it is for"
+    bad =[f"{r} says {verdict} for commit {commit}" for r, (verdict, commit) in reviews.items()
            if (verdict, commit) != ("PASS", head)] + [f"{r} gave no review" for r in names if r not in reviews]
     if not _sha(head) or not names or bad:
         return f"not every reviewer passed the reviewed head {head}: {'; '.join(bad) or 'none on record'}"
@@ -105,11 +124,13 @@ def _bundle(f):
     if f["bundle_problem"] is not None:
         return f"the evidence bundle does not verify: {f['bundle_problem']}"
     if f["key_in_home"] is not False:
-        return f"{evidence.SIGNING_KEY} is in the factory home, where the launcher can read it"
-    want = (f["job"], f["round"], f["reviewed_head"])
+        return (f"{evidence.SIGNING_KEY} is, or may be, in the factory home, where the launcher can read it: "
+                f"{f['key_in_home']}")
+    want, version = (f["job"], f["round"], f["reviewed_head"]), f["bundle"]["version"]
     found = [(e["job"], e["round"], e["commit"]) for e in f["bundle"]["entries"] if e["kind"] == "commit"]
-    if f["bundle"]["version"] != evidence.VERSION or found != [want] or not _sha(want[2]):
-        return f"the evidence bundle is version {f['bundle']['version']} for {found}, not {evidence.VERSION} for {want}"
+    if version != evidence.VERSION or found != [want] or not (
+            _name(want[0]) and _sha(want[2]) and all(map(_whole, (version, want[1], found[0][1])))):
+        return f"the evidence bundle is version {version} for {found}, not {evidence.VERSION} for {want}"
     return True
 
 
@@ -124,11 +145,12 @@ def _always_stop(f):
 
 
 def _ci(f):
-    names = [] if f["required_checks"] is None else f["required_checks"]
+    names = f["required_checks"]
     if not isinstance(names, list):
         return "merge.required_checks is not a list"
     checks = f["checks"]
-    if not isinstance(checks, list) or len(checks) >= CHECKS_PAGE:
+    if not isinstance(checks, list) or len(checks) >= CHECKS_PAGE or not all(
+            isinstance(c, (list, tuple)) and len(c) == 3 and _name(c[0]) for c in checks):
         return "the checks on the merge commit cannot be read in full"
     ran = [(name, (status, outcome)) for name, status, outcome in checks]
     bad = [n for n, how in ran if how != ("completed", "success") and (not names or n in names)]
@@ -153,22 +175,33 @@ def _holdouts(f):
     return said == "PASS" or f"the merge gate's holdouts say {said}, not PASS"
 
 
+def _lab(ref):
+    return "claude" if ref is None else proc.parse_model(ref)[0]  # as proc.ref_family: run runs no ref on claude
+
+
 def _separation(f):
-    """RM-089 separates by the family of the model, not by the lab that serves it, and so does this."""
+    """RM-089 separates by the family of the model; the design's E12 by the lab that serves it. Both must differ."""
     entries = f["bundle"]["entries"]
-    records = [e for e in entries if e["kind"] == "separation"]
+    records, reviews = ([e for e in entries if e["kind"] == kind] for kind in ("separation", "review"))
     if len(records) != 1:
         return f"not available: the evidence bundle has {len(records)} separation records, not one (RM-089)"
-    builder, reviews = records[0]["builder"]["family"], [e for e in entries if e["kind"] == "review"]
-    ran = [("builder", builder if builder != "unverified" else None)] + [(e["reviewer"], e["family"]) for e in reviews]
-    ran += [(r, None) for r in f["reviewers"] if r not in [e["reviewer"] for e in reviews]]
-    ran += [("holdout author", family) for family in records[0]["holdout"]["families"] or [None]]
-    unknown = [who for who, family in ran if not (isinstance(family, str) and family)]
-    if unknown:
-        return f"no known model family for: {', '.join(map(str, unknown))}"
-    result, reason = proc.separation_result("required", builder, ran[1:])
-    if result != "pass" or records[0]["result"] != "pass":
-        return f"the verifiers are not separate from the builder: {reason}; on record: {records[0].get('reason')}"
+    [record] = records
+    if record["mode"] not in ("shadow", "required") or not _whole(record["round"]) or record["round"] != f["round"]:
+        return f"the separation record is for round {record['round']} under {record['mode']}, not for round {f['round']}"
+    lab, builder, holdout = _lab(record["builder"]["ref"]), record["builder"]["family"], record["holdout"]
+    if not isinstance(holdout["families"], list):
+        return "the holdout author's families are not a list"
+    ran = [(e["reviewer"], e["lab"], e["family"]) for e in reviews]
+    ran += [(r, None, None) for r in f["reviewers"] if r not in [e["reviewer"] for e in reviews]]
+    ran += [("holdout author", _lab(holdout["ref"]), family) for family in holdout["families"] or [None]]
+    known = [("builder", lab, builder if builder != "unverified" else None), *ran]
+    if unknown := [who for who, its_lab, family in known if not (_name(its_lab) and _name(family))]:
+        return f"no known lab or model family for: {', '.join(map(str, unknown))}"
+    if same := [who for who, its_lab, _ in ran if its_lab == lab]:
+        return f"the verifiers are not separate from the builder: {', '.join(same)} ran on its lab {lab}"
+    result, reason = proc.separation_result("required", builder, [(who, family) for who, _, family in ran])
+    if result != "pass" or record["result"] != "pass":
+        return f"the verifiers are not separate from the builder: {reason}; on record: {record.get('reason')}"
     return True
 
 
@@ -194,7 +227,7 @@ def unattended_evidence(facts, early=False):
         try:
             why = judge(facts)
         except KeyError as e:
-            if early and e.args[0] in LATE:
+            if early is True and e.args[0] in LATE:
                 continue
             why = f"not available: no {e.args[0]}"
         except Exception as e:  # noqa: BLE001 - fail closed: a fact of the wrong shape is evidence of nothing
@@ -264,22 +297,90 @@ def _switch_problem(config, central, mode):
 # ---- The one answer ----------------------------------------------------------
 
 
-def _read_from_home(home, project, facts, config, central):
+def _key_in_home(home):
+    """Where in the home the private key of a signer it trusts lies, by its name or by what the file holds, or False.
+    Raises OSError for what cannot be read: that may be the key.
+    ponytail: a key in an archive or in another format than signing_key() makes is not seen. It reads every small file,
+    work/ too: skip the clones' .git if that takes long."""
+    signers = [base64.b64decode(key) for key in re.findall(rb"AAAA[\w+/]+=*", (home / evidence.ALLOWED).read_bytes())]
+
+    def unreadable(error):
+        if not isinstance(error, FileNotFoundError):  # a job's file may go while this looks
+            raise error
+
+    for folder, folders, files in os.walk(home, onerror=unreadable):
+        for name in (*folders, *files):
+            path = Path(folder, name)
+            if evidence.SIGNING_KEY in name.lower() and not name.lower().endswith(".pub"):
+                return path.relative_to(home).as_posix()
+            try:
+                info = os.lstat(path)
+                small = stat.S_ISREG(info.st_mode) and 0 < info.st_size <= KEY_SIZE
+                key = PRIVATE_KEY.search(path.read_bytes()) if small else None
+                if key and any(signer in base64.b64decode(key[1]) for signer in signers):
+                    return path.relative_to(home).as_posix()
+            except (FileNotFoundError, binascii.Error):  # gone, or no key that ssh-keygen could read
+                pass
+    return False
+
+
+def _from_home(home, project, facts, config, central):
+    """The facts in FROM_HOME. One that cannot be read is why not, for its item to say, and stops no other."""
+    def ask(what, *args):
+        try:
+            return what(*args)
+        except Exception as e:  # noqa: BLE001 - fail closed: neither item takes a string for a yes
+            return f"it cannot be read ({type(e).__name__}: {e})"
+
     folder = home / "work" / project / "jobs" / str(facts.get("job"))
-    return {"runner": central.get("runner", "local"), "required_checks": _merge(config).get("required_checks"),
-            "holdouts": proc.holdouts_on(config), "bundle_problem": evidence.verify(home, facts.get("bundle"), folder),
-            "key_in_home": os.path.lexists(home / evidence.SIGNING_KEY)}
+    return {"runner": central.get("runner", "local"), "required_checks": _merge(config).get("required_checks", []),
+            "holdouts": proc.holdouts_on(config), "key_in_home": ask(_key_in_home, home),
+            "bundle_problem": ask(evidence.verify, home, facts.get("bundle"), folder)}
 
 
-def _ask(home, project, facts, now, found, early, reasons, record):
-    """Adds every reason against the merge to reasons, and what it rests on to record."""
+def _unrecorded(home, project, central, config):
+    """The design has each call record a changed policy. This writes nothing, so the caller must have done it."""
+    rows, _ = autonomy.read(home / proc.POLICY_REVISIONS, [])  # what is wrong in it is among the report's problems
+    for file, data in (("config.json", central), (f"projects/{project}/config.json", config)):
+        if next((r.get("hash") for r in reversed(rows) if r.get("file") == file), None) != proc.policy_hash(data):
+            yield f"{proc.POLICY_REVISIONS} has no row for {file} as it is now: proc.record_policy() has not run"
+
+
+def _ungraded(home, project, rep, now):
+    """Why no grade at all is not good news, or None. grade writes the first row once a merge is 14 days old, so until
+    then the log is not missing."""
+    folder = home / "work" / project / "jobs"
+    if rep["inputs"]["grading.jsonl"] and autonomy.read(folder / "grading.jsonl", [])[0]:
+        return None
+    for r in autonomy.read(folder / "events.jsonl", [])[0]:  # by grade's own rule: each merge the factory began
+        if (r.get("from"), r.get("to")) == ("merging", "merged") and r.get("pr") and (at := when(r)) and (
+                now - at >= allowance.WINDOW):
+            return (f"grading.jsonl has no grade, and the merge of #{r['pr']} was due for one: the log is missing, or "
+                    "`factory grade` has not run")
+    return None
+
+
+def _ask(home, project, facts, now, found, reasons, record):
+    """Adds to reasons all that speaks against the merge but the evidence, to record what it rests on, and to facts what
+    the home says."""
+    if now is not None and not (isinstance(now, datetime) and now.utcoffset() is not None):
+        reasons.append(f"now is {now!r}, not a time with its zone")
+        now = None
+    now = now or datetime.now(timezone.utc)
+    if found is not None and not allowance._readable(found):
+        reasons.append("GitHub's answer to the search for escapes cannot be read")
     rep = allowance.report(home, project, found, now)
     reasons += rep["problems"]
     central, config = (autonomy.read_config(path, reasons) for path in (
         home / "config.json", home / "projects" / project / "config.json"))
+    facts.update(_from_home(home, project, facts, config, central))
     policy = ".".join(proc.policy_hash(c)[:12] for c in (central, config))  # as proc.record_policy gives it
     if not policy == rep["policy_id"] == facts.get("policy_id"):
         reasons.append(f"a config.json changed: the facts are from policy {facts.get('policy_id')}, and it is now {policy}")
+    reasons += _unrecorded(home, project, central, config)
+    if why := _ungraded(home, project, rep, now):
+        reasons.append(why)
+        rep["allowance"] = "L0"  # an input that is missing counts as L0
     mode, why = selected(config, central)
     record.update(policy_id=policy, mode=mode)
     if mode == "supervised":
@@ -300,15 +401,18 @@ def _ask(home, project, facts, now, found, early, reasons, record):
         reasons.append(why)
     if os.path.lexists(home / "work" / project / "stop"):
         reasons.append("the project's stop file is there")
-    reasons += unattended_evidence({**facts, **_read_from_home(home, project, facts, config, central)}, early)
 
 
 def merge_authority(home, project, facts, now=None, found=None, early=False):
     reasons, record = [], dict.fromkeys(("mode", "grant", "earned", "allowance", "effective", "policy_id"))
+    facts = {k: v for k, v in facts.items() if k not in FROM_HOME} if isinstance(facts, dict) else {}
+    early = early is not False  # an odd one must not read as "after CI", the only question that can be answered yes
     try:
-        _ask(Path(home), project, facts, now, found, early, reasons, record)
+        if not home:
+            raise ValueError("no factory home is given")  # Path("") is the folder this runs in
+        _ask(Path(home), project, facts, now, found, reasons, record)
     except Exception as e:  # noqa: BLE001 - fail closed: what cannot be judged does not merge
         reasons.append(f"cannot be judged ({type(e).__name__}: {e})")
-    reasons = list(dict.fromkeys(reasons))
+    reasons = list(dict.fromkeys([*reasons, *unattended_evidence(facts, early)]))
     record.update(unattended=not reasons and not early, reasons=reasons)
     return None if early and not reasons else not reasons, reasons, record
