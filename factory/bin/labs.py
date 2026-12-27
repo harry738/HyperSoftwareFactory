@@ -262,3 +262,40 @@ def quota_status(claude, blind, central, project, project_name, home=None, quota
                     "max_stages_5h": entry.get("max_stages_5h"), "max_stages_7d": entry.get("max_stages_7d"),
                     "down": down(lab, home)}
     return json.dumps({**status, "labs": out} if out else status)
+
+
+def separation_problem(central, project, project_name):
+    """Why `separation` would stop jobs under this config, naming the missing piece, or None (RM-088, design 5.3).
+    proc.labs_problem() leaves this to route, which finds out one paid intake at a time; asked at the start of a run,
+    after labs_problem, it refuses first. `required` asks route's own proc.separate() for every tier, surface and
+    grade a job can have, so the rule has one copy."""
+    if why := proc.labs_problem(central, project, project_name):
+        return why
+    mode = proc.effective_separation(central, project)
+    if mode == "off":
+        return None
+    for name, lab in proc.effective_labs(central, project).items():
+        for family in (lab["family"], *lab["models"].values()):  # compared exactly: "Anthropic" would pass as another
+            if family != family.strip().lower():
+                return f"central labs.{name}: write the family {json.dumps(family)} in lowercase, with no spaces around it"
+    if mode == "shadow":
+        return None
+    if "labs" not in central:
+        return "separation: required needs the central labs block with a lab of another family"
+    if "grades" not in central:
+        return "separation: required needs the central grades block; without it every job runs on claude alone"
+    cases = {}  # (code reviewer, builder, holdout) -> the first settings that give a job those
+    # ponytail: every pair, so also a weak grade at a high tier, which route's bound() never assigns; that only refuses
+    for tier, kinds in project["routing"].items():
+        for surface, extra in [(None, {}), *project.get("surface_reviewers", {}).items()]:
+            for grade, g in project.get("grades", central["grades"]).items():
+                where = f"surface_reviewers.{surface}" if "code" in extra else f"routing.{tier}"
+                cases.setdefault((extra.get("code", kinds["code"]), g["builder"], g.get("holdout")),
+                                 (tier, f"{where} with grades.{grade}"))
+    for (code, builder, holdout), (tier, where) in cases.items():
+        agents = {"version": 2, "builder": builder, "holdout": holdout, "reviewers": {"code": code}}
+        try:
+            proc.separate(agents, tier, central, project, project_name, proc.holdouts_on(project))
+        except ValueError as e:
+            return f"{where}: {e}"
+    return None
