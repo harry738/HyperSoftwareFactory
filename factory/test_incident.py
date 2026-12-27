@@ -4,11 +4,14 @@ Run from anywhere: python factory/test_incident.py. No network, git, files or mo
 """
 
 import json
+import linecache
 import shlex
 import sys
 import traceback
+import warnings
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from xml.sax.saxutils import escape
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "bin"))
@@ -43,6 +46,17 @@ def test_a_valid_summary_has_no_problems():
     assert incident.validate_summary(nanoseconds, TRACKED) == []
     late = {**nanoseconds, "last_seen": "2026-12-06T02:00:00.1Z"}
     assert incident.validate_summary(late, TRACKED) == ["first_seen: after last_seen"]
+
+
+def test_first_and_last_seen_compare_to_the_nanosecond():
+    at = "2026-12-06T02:00:00{}Z".format
+    for first, last, in_order in [
+        (".123456900", ".123456100", False), (".123456100", ".123456900", True), (".1234569", ".1234568", False),
+        (".000000001", "", False), ("", ".000000001", True), (".1", ".100000000", True), (".100000000", ".1", True),
+        (".1234567", ".123456700", True), (".123456700", ".1234567", True), (".999999999", ".1", False),
+    ]:
+        problems = incident.validate_summary({**SUMMARY, "first_seen": at(first), "last_seen": at(last)}, TRACKED)
+        assert problems == ([] if in_order else ["first_seen: after last_seen"]), (first, last, problems)
 
 
 def test_a_summary_with_any_bad_field_is_refused_and_the_field_named():
@@ -98,6 +112,10 @@ def test_normalise_folds_ids_times_case_and_spacing():
 def test_normalise_folds_a_number_of_any_length_the_same_way():
     for number in ("7", "9999999", "10000000", "1" * 20, "１２", "١٢٣"):
         assert incident.normalise(f"order {number} failed") == "order N failed", number
+    # a run is one run when its digits are from more than one script, on either side of the hex rule's 8
+    for number in ("12345678\u0661", "1234567\u0661", "\uff1112345678", "\u0661" * 7 + "1", "1\u06612345678\uff11"):
+        assert incident.normalise(f"id {number}") == "id N", number
+    assert incident.normalise("beef\u0661\u0662\u0663\u0664") == incident.normalise("beef1234") == "H"
     stamps = {incident.normalise(f"2026-12-06T02:10:00.{part}Z x") for part in ("1", "123456", "1234567", "123456789")}
     assert stamps == {"N-N-NtN:N:N.Nz x"}, stamps
     assert incident.normalise("1234567a 12345678-1234-1234-1234-123456789012") == "H H"
@@ -130,9 +148,14 @@ def test_dedup_action_follows_the_table():
         table += [(row("closed", outcome, 90, 6), "count"), (row("closed", outcome, 1, 8), "new")]
     for match, action in table:
         assert incident.dedup_action(match, now, config) == action, (match, action)
+    # day N is still inside a window of N days, and a second later is not
+    for match, days in [(row("refused", received=7), 7), (row("closed", "rejected", 1, 7), 7), (row("dismissed", "dismissed", 90, 30), 30)]:
+        assert incident.dedup_action(match, now, config) == "count", (match, days)
+        assert incident.dedup_action(match, now + timedelta(seconds=1), config) == "new", (match, days)
     # a clock set back leaves `closed` in the future: still inside the window, so nothing is filed twice
     assert incident.dedup_action(row("closed", "rejected", 1, -1), now, config) == "count"
     for broken in (row("open"), row("closed", "won", 1, 1), row("closed", None, 1, 1), row("closed", "fixed"),
+                   row("closed", "dismissed", 1, 1),
                    row("dismissed", "dismissed"), row("open", "fixed", 1, 1), row(None, "rejected", 1, 1)):
         assert refuses(incident.dedup_action, broken, now, config), broken
 
@@ -146,9 +169,10 @@ def test_dedup_action_refuses_a_broken_row_or_setting():
     assert incident.dedup_action({"status": "filed"}, now, config) == "count", "an open incident needs no other field"
     for match in ({}, [], "filed", {"status": "closed"}, {"status": "refused"}, {"status": "closed", "outcome": "fixed"}):
         assert refuses(incident.dedup_action, match, now, config), match
-    for days in (True, 0, -1, 7.0, float("inf"), float("nan"), 10**12, "7", None):
+    for days in (True, 0, -1, 7.0, float("inf"), float("nan"), 10**4 + 1, 10**12, "7", None):
         for match, key in ((fixed, "dedup_days"), (refused, "dedup_days"), (dismissed, "dismiss_days")):
             assert refuses(incident.dedup_action, match, now, {**config, key: days}), (key, days)
+    assert incident.dedup_action(fixed, now, {"dedup_days": 10**4}) == "recurrence"
     assert refuses(incident.dedup_action, fixed, now, {}) and refuses(incident.dedup_action, fixed, now.replace(tzinfo=None), config)
 
 
@@ -202,7 +226,8 @@ def test_path_match_keeps_a_star_inside_its_segment():
         ("jest.config.*", "jest.config.js", True), ("jest.config.*", "jest.config.d/x.js", False),
         ("a?c", "abc", True), ("a?c", "a/c", False), ("a?c", "ac", False), ("*", "a/b", False),
         ("[ab].py", "a.py", False), ("[ab].py", "[ab].py", True), ("a**c/d", "abbc/d", True), ("a**c", "a/c", False),
-        ("a/**/b", "a/b", True), ("a/**/b", "a/x/y/b", True), ("a/**/b", "axb", False), ("a.py", "a.py\n", False),
+        ("a/**/b", "a/b", True), ("a/**/b", "a/x/y/b", True), ("a/**/b", "axb", False), ("a/**/a", "a", False),
+        ("a/**/a", "a/a", True), ("*/**/x.py", "x.py", False), ("*/**/x.py", "a/x.py", True), ("a.py", "a.py\n", False),
         ("A.py", "a.py", False),
     ]:
         assert incident.path_match(pattern, path) is want, (pattern, path)
@@ -234,7 +259,7 @@ def test_the_issue_body_quotes_the_summary_and_the_engine_writes_the_criteria():
 
 def test_the_issue_body_refuses_an_id_or_nonce_that_could_break_the_marker():
     record = {"id": "inc-0007", "source": "mon", "environment": "staging", "severity": "warning", "summary": SUMMARY}
-    for bad in ("", "7", "inc-0007 -->", "inc-0007\n", "../inc-0007"):
+    for bad in ("", "7", "inc-7", "inc-007", "inc-0007 -->", "inc-0007\n", "../inc-0007"):
         assert refuses(incident.issue_body, {**record, "id": bad}, NONCE), bad
     for bad in ("", NONCE[:-1], NONCE.upper(), NONCE + "\n"):
         assert refuses(incident.issue_body, record, bad), bad
@@ -255,7 +280,7 @@ def test_the_issue_body_refuses_a_value_that_could_replace_the_criteria():
 
 TEST = "tests/test_pay.py"
 CONFIG = {  # the parts of the design's `incidents` block (section 4.3) the verdicts read
-    "runner": "python -m pytest --tb=native -o junit_family=xunit1 --junitxml={report} -- {tests}",
+    "runner": "python -m pytest --tb=native --rootdir=. -o junit_family=xunit1 --junitxml={report} -- {tests}",
     "test_paths": ["tests/**", "**/test_*.py"], "test_config_paths": ["**/conftest.py", "pytest.ini", "**/fixtures/**"],
     "frame_pattern": 'File "([^"]+)", line (\\d+)', "error_markers": ["ERROR collecting"], "require_signature_match": True}
 AT_BASE = {"src/app.py", "src/lib/db.py", "src/conftest.py", "tests/helpers.py"}
@@ -289,7 +314,7 @@ def verdict(data, exit_code=1, output="1 failed", summary=SUMMARY, root="/work",
 def test_render_repro_quotes_paths_and_needs_both_placeholders():
     odd = ["tests/test_a b.py", "tests/$(id);'x'.py", "tests/{report}.py"]
     command = incident.render_repro(CONFIG["runner"], odd)
-    assert shlex.split(command) == ["python", "-m", "pytest", "--tb=native", "-o", "junit_family=xunit1",
+    assert shlex.split(command) == ["python", "-m", "pytest", "--tb=native", "--rootdir=.", "-o", "junit_family=xunit1",
                                     "--junitxml=/out/junit.xml", "--", *odd]
     for runner in ("pytest {tests}", "pytest {report}", "pytest {tests} {tests} {report}", "{tests} {report} {report}", ""):
         assert refuses(incident.render_repro, runner, [TEST]), runner
@@ -300,12 +325,12 @@ def test_render_repro_quotes_paths_and_needs_both_placeholders():
 def test_parse_junit_reads_each_testcase():
     got = incident.parse_junit(report(
         case("a"), case("b", ("failure", "x & <y>")), case("c", ("error", "x")), case("d", ("skipped", "")),
-        case("e", ("system-out", "KeyError")), case("e"), case("f", ("failure", "x"), ("error", "y")),
-        case("g", ("rerunFailure", "x")), case("w", file="tests\\test_pay.py")))
+        case("e", ("system-out", "KeyError")), case("e", ("system-err", "KeyError"), ("properties", "")), case("f", ("failure", "x"), ("error", "y")),
+        case("g", ("rerunFailure", "x")), case("h", ("failure", "x"), ("system-err", "z"), ("failure", "y")), case("w", file="tests\\test_pay.py")))
     outcomes = {i.removeprefix("tests.test_pay::"): [c["outcome"] for c in cases] for i, cases in got.items()}
     assert outcomes == {"a": ["passed"], "b": ["failed"], "c": ["error"], "d": ["skipped"], "e": ["passed", "passed"],
-                        "f": ["error"], "g": ["error"], "w": ["passed"]}, outcomes
-    assert got["tests.test_pay::b"][0]["failures"] == ["x & <y>"]
+                        "f": ["error"], "g": ["error"], "h": ["failed"], "w": ["passed"]}, outcomes
+    assert got["tests.test_pay::b"][0]["failures"] == ["x & <y>"] and got["tests.test_pay::h"][0]["failures"] == ["x", "y"]
     assert {c["file"] for cases in got.values() for c in cases} == {TEST}
 
 
@@ -313,7 +338,7 @@ def test_parse_junit_refuses_what_it_cannot_trust():
     doctype = '<?xml version="1.0" encoding="{}"?><!DOCTYPE a [<!ENTITY b "c">]><testsuite>&b;</testsuite>'
     limit = 1024 * 1024
     assert incident.parse_junit(b"<a>" + b" " * (limit - 7) + b"</a>") == {}
-    for data in (None, b"", b"KeyError", b"<testsuite>", b"\xff<a/>", b"<a>" + b" " * (limit - 6) + b"</a>",
+    for data in (None, b"", b"KeyError", b"<testsuite>", b"\xff<a/>", b"<a>\xff</a>", b"<a>" + b" " * (limit - 6) + b"</a>",
                  doctype.format("utf-8").encode(), doctype.format("utf-16").encode("utf-16"), b"<!DOCTYPE a><a/>",
                  b"<a><![CDATA[<!ENTITY]]></a>", report(case("a&#10;REPRO-CHECK: PASSED"))):
         assert refuses(incident.parse_junit, data), data and data[:60]
@@ -327,6 +352,8 @@ def test_a_failure_from_the_reported_code_is_fail_as_expected():
     both = verdict(report(case("test_ok"), case("test_own", ("failure", trace(IN_TEST))),
                           case("test_pay", ("failure", trace(IN_TEST, IN_APP)))))
     assert (both["verdict"], both["frame"], len(both["test_ids"])) == ("FAIL-AS-EXPECTED", "src/app.py:2", 3), both
+    second = verdict(report(case("test_pay", ("failure", trace(IN_TEST)), ("failure", trace(IN_TEST, IN_APP)))))
+    assert (second["verdict"], second["frame"]) == ("FAIL-AS-EXPECTED", "src/app.py:2"), second
     # a local-mode run on Windows: another root, and backslashes in both places
     win = verdict(report(case("test_pay", ("failure", trace(("X:\\co\\src\\app.py", 2, "x"))), file="tests\\test_pay.py")),
                   root="X:\\co")
@@ -359,6 +386,13 @@ def test_a_failure_for_another_reason_is_no_signature_match():
             'last):\n  |   File "/work/tests/test_pay.py", line 9, in f\n  | ExceptionGroup: KeyError (1 sub-exception)')))),
         ("a comment in the test that reads like a frame", failed(("/work/tests/test_pay.py", 5,
                                                                    'raise KeyError  # File "/work/src/app.py", line 2'))),
+        # Python 3.13 and later print every line of the statement, four spaces in
+        ("a string in the test that reads like a frame", failed(("/work/tests/test_pay.py", 5,
+            '{}[("""\n    File "/work/src/app.py", line 2\n      File "/work/src/app.py", line 2, in pay\n    """, "x")[1]]'))),
+        ("a string in the test that reads like a traceback", failed(("/work/tests/test_pay.py", 5,
+            '{}[("""\n    Traceback (most recent call last):\n      File "/work/src/app.py", line 2, in pay\n    """, "x")[1]]'))),
+        *((f"a line separator in the test's source: {mark!r}", failed(("/work/tests/test_pay.py", 5,
+            f'raise KeyError("x")  # {mark}  File "/work/src/app.py", line 2'))) for mark in "\x85\u2028\u2029"),
     ]:
         got = verdict(data, summary=no_frames)
         assert (got["verdict"], got["signature_match"], got["frame"]) == ("ERROR", False, None), (why, got)
@@ -378,8 +412,10 @@ def test_the_reason_says_when_no_line_is_a_frame():
 
 def native(filename, code):
     """A failure as pytest --tb=native writes it, from this Python: `code` runs as if it were the file `filename`."""
+    linecache.clearcache()  # else the traceback shows the source an earlier call gave the same file name
+    loader = SimpleNamespace(get_source=lambda name: code)
     try:
-        exec(compile(code, filename, "exec"), {})
+        exec(compile(code, filename, "exec"), {"__name__": "m", "__loader__": loader})
     except Exception as e:
         return report(case("test_pay", ("failure", "".join(traceback.format_exception(e)))))
 
@@ -393,6 +429,14 @@ def test_a_real_traceback_gives_its_innermost_frame():
     assert verdict(native("/work/src/app.py", "{}['x']"), summary=bare, root="/tmp/../work/.")["frame"] == "src/app.py:1"
     for name in ("/work/src/../tests/test_pay.py", "/work/../src/app.py", "/work/src/app.py/../../../src/app.py", "/opt/../src/app.py"):
         assert verdict(native(name, "{}['x']"), summary=bare)["verdict"] == "ERROR", name
+    # nor is any line of a statement in the test, however many of them this Python prints
+    for quoted in ('File "/work/src/app.py", line 2', '  File "/work/src/app.py", line 2, in pay',
+                   'Traceback (most recent call last):\n  File "/work/src/app.py", line 2, in pay'):
+        for code in (f'{{}}[("""\n{quoted}\n""", "x")[1]]', f'raise KeyError("x", """\n{quoted}\n"""[:0]) from None',
+                     f'if 1:\n    {{}}[("""\n    {quoted}\n""", "x")[1]]'):
+            got = verdict(native("/work/tests/test_pay.py", code), summary=bare)
+            assert (got["verdict"], got["frame"]) == ("ERROR", None), (code, got)
+            assert verdict(native("/work/src/app.py", code), summary=bare)["frame"].startswith("src/app.py:"), code
     # a message or a note that quotes a file and a line is not a frame
     message = 'raise KeyError(\'bad\')'
     for code in (f"try:\n  {message}\nexcept KeyError as e:\n  e.add_note('File \"/etc/x\", line 1')\n  raise",
@@ -412,6 +456,8 @@ def test_a_style_without_a_header_uses_its_last_frames():
     later = ["", "During handling of the above exception, another exception occurred:", "tests/test_pay.py:8: in test_pay",
              "    raise KeyError('x')", "E   KeyError: 'x'"]
     assert verdict(short(*app, *later), frame_pattern=pattern)["verdict"] == "ERROR"
+    own = ["tests/test_pay.py:5: in test_pay", "    src/app.py:2: in pay", "E   KeyError: 'x'"]
+    assert verdict(short(*own), frame_pattern=pattern)["verdict"] == "ERROR", "an indented line is source, not a frame"
 
 
 def test_the_frame_line_is_a_plain_line_number():
@@ -426,6 +472,15 @@ def test_frame_pattern_needs_a_path_group_and_a_line_group():
     for bad in ("(", 'File "([^"]+)"', "", None, 7, ["(a)(b)"], b"(a)(b)", "(a)(b){99999999999}"):
         assert "frame_pattern" in incident.frame_pattern_problem(bad), bad
         assert refuses(lambda: verdict(failed(IN_TEST, IN_APP), frame_pattern=bad)), bad
+
+
+def test_frame_pattern_problem_names_the_field_however_the_pattern_fails():
+    nested = "(" * 5000 + "a" + ")" * 5000  # the compiler's own RecursionError
+    assert "frame_pattern" in incident.frame_pattern_problem(nested)
+    assert refuses(lambda: verdict(failed(IN_TEST, IN_APP), frame_pattern=nested))
+    with warnings.catch_warnings():  # python -W error makes the compiler's FutureWarning an exception
+        warnings.simplefilter("error")
+        assert "frame_pattern" in incident.frame_pattern_problem("(a)(b)[[c]")
 
 
 def test_frame_pattern_may_be_anchored_or_carry_flags():
@@ -451,8 +506,10 @@ def test_a_signature_that_names_an_error_type_needs_that_type():
         ("OSError after TimeoutError", "TimeoutError: slow", True),  # two types: either, if the last word is there
         # no type to compare, so the last word decides, as the design has it
         ("connection lost", "ValueError: connection lost", True), ("Error: x", "ValueError: x", True),
-        # the design's last word again: another key is another failure
-        ("KeyError: x", "KeyError: 'y'", False),
+        # the design's last word again: another key is another failure, and so is a longer one
+        ("KeyError: x", "KeyError: 'y'", False), ("KeyError: x", "KeyError: 'xy'", False), ("KeyError: x", "KeyError: 'yx'", False),
+        # a dot in the word is a dot
+        ("no route to db.main", "ValueError: no route to db.main", True), ("no route to db.main", "ValueError: no route to dbXmain", False),
     ]:
         got = verdict(failed(IN_TEST, IN_APP, raised=raised), summary={**SUMMARY, "error_signature": signature})
         assert got["signature_match"] is match, (signature, raised, got)
@@ -494,9 +551,17 @@ def test_a_run_that_proves_nothing_is_an_error():
         # fix_verdict could never pass these two, so they stop here and not after three build rounds
         ("a skip beside the failure", report(case("test_pay", good), case("test_b", ("skipped", ""))), {}),
         ("one ID twice", report(case("test_pay", good), case("test_pay", good)), {}),
+        ("an ID that another file has too", report(case("test_pay", good), case("test_b"), case("test_b", file="tests/test_old.py")), {}),
     ]:
         got = verdict(data, **kw)
         assert got["verdict"] == "ERROR" and got["reason"], (why, got)
+
+
+def test_the_reason_says_what_to_do_when_the_report_names_files_from_another_folder():
+    """pytest names a test's file from its rootdir, which is below the checkout when a pytest.ini there is the nearest."""
+    data = failed(("/work/backend/tests/test_pay.py", 5, "pay({})"), ("/work/backend/src/app.py", 2, 'return d["x"]'))
+    got = incident.repro_verdict(1, "1 failed", data, ["backend/" + TEST], {"backend/src/app.py"}, {**SUMMARY, "frames": []}, CONFIG)
+    assert got["verdict"] == "ERROR" and got["test_ids"] == [] and "--rootdir=." in got["reason"], got
 
 
 def test_a_test_that_passes_on_the_base_is_passed():

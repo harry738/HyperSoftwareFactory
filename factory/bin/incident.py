@@ -33,6 +33,8 @@ gave that source, and the severity computed from those two.
 
 A failure is read as Python prints one: frames, innermost last, then the exception line. pytest does that only with
 --tb=native, so a pytest runner needs that option with the design's frame_pattern; without it every run is an ERROR.
+It also needs --rootdir=. (the checkout): pytest names a test's file from its rootdir, which is a subfolder when the
+nearest pytest.ini or pyproject.toml is in one, and then no name in the report is one of the added files.
 The exception line must have the last word of error_signature (section 4.7, check 4) and, tighter than the design, when
 error_signature names error types (words that end in Error or Exception), its own type must be one of them: with the
 last word alone, "ValueError: x" would count as the reported "KeyError: x".
@@ -63,6 +65,11 @@ def _utc(text):
     return datetime.fromisoformat(text)
 
 
+def _instant(text):
+    """What to compare two stamps by: a datetime drops the digits past the sixth, so they stand beside it."""
+    return _utc(text), (STAMP.fullmatch(text)[1] or "")[7:].ljust(3, "0")
+
+
 def _text(value, pattern):
     return isinstance(value, str) and re.fullmatch(pattern, value) is not None
 
@@ -88,7 +95,7 @@ def validate_summary(obj, tracked_files):
     tracked, symptom, frames, seen = set(tracked_files), obj["symptom"], obj["frames"], {}
     for key in ("first_seen", "last_seen"):
         try:
-            seen[key] = None if obj[key] is None else _utc(obj[key])
+            seen[key] = None if obj[key] is None else _instant(obj[key])
         except ValueError as e:
             problems.append(f"{key}: {e}")
     if seen.get("first_seen") and seen.get("last_seen") and seen["first_seen"] > seen["last_seen"]:
@@ -113,9 +120,11 @@ def validate_summary(obj, tracked_files):
 
 
 def normalise(raw):
-    # a run of digits alone is a number however long it is; \d, as an alert may use any script's digits
-    folded = UUID_OR_HEX.sub(lambda m: "N" if m[0].isdigit() else "H", " ".join(raw.lower().split()))
-    return re.sub(r"\d+", "N", folded)
+    # an alert may use any script's digits, and mix them: written as 0-9 first, one run stays one run
+    plain = re.sub(r"\d", lambda m: str(int(m[0])), " ".join(raw.lower().split()))
+    # a run of digits alone is a number however long it is
+    folded = UUID_OR_HEX.sub(lambda m: "N" if m[0].isdigit() else "H", plain)
+    return re.sub(r"[0-9]+", "N", folded)
 
 
 def fingerprint(summary, source, environment):
@@ -251,7 +260,7 @@ def frame_pattern_problem(pattern):
     try:
         if isinstance(pattern, str) and re.compile(pattern).groups >= 2:
             return None
-    except (re.error, OverflowError):
+    except Exception:  # not only re.error: OverflowError, RecursionError, and a FutureWarning under python -W error
         pass
     return "frame_pattern: give a regular expression with two groups, the path and the line number"
 
@@ -288,11 +297,12 @@ def parse_junit(data):
 
 def _last_traceback(failure, frame_pattern):
     """The innermost frame (a match) and the exception line of a failure's last traceback, None for one that is not there.
-    The exception line is the first unindented line under the frames, so a source line or an earlier traceback does not
-    count. A frame starts its line, so text quoted in a source line is not one, and under Python's own header anything
-    after the exception line is the rest of its message."""
+    The exception line is the first unindented line under the frames, so an earlier traceback does not count. A frame
+    starts its line, and under Python's own header anything after the exception line is the rest of its message."""
     headed, frame, raised = False, None, None
-    for line in failure.splitlines():
+    for line in re.split("\r?\n", failure):  # not splitlines: U+2028 and others may stand inside a source line
+        if line.startswith("    "):
+            continue  # source, whatever it reads like: a frame has two spaces before it, or none
         if line.endswith("Traceback (most recent call last):"):  # an exception group's has more in front
             headed, frame, raised = True, None, None
         elif (m := re.search(frame_pattern, line)) and not line[:m.start()].strip() and not (headed and raised):
@@ -340,7 +350,8 @@ def repro_verdict(exit_code, output, report, tests, tracked, summary, config, ro
     cases = [c for same_id in ours.values() for c in same_id]
     outcomes = {c["outcome"] for c in cases}
     if not ours:
-        return result("ERROR", "the report has no test from the added files")
+        return result("ERROR", "the report has no test from the added files (pytest needs --rootdir=. when its ini file "
+                      "is in a subfolder)")
     if any(marker in output for marker in config["error_markers"]):
         return result("ERROR", "the output has one of the error_markers", ours)
     if outcomes == {"passed"}:
@@ -355,7 +366,7 @@ def repro_verdict(exit_code, output, report, tests, tracked, summary, config, ro
                   and (f := _source_frame(at, tracked, summary, config, root))), None)
     if frame is None and config["require_signature_match"] is not False:
         return result("ERROR", "no failure raises the reported error from the code under test" if any(at for at, _ in last)
-                      else "no line of a failure matches frame_pattern (pytest needs --tb=native for File lines)", ours)
+                      else "no failure has a frame that matches frame_pattern (pytest needs --tb=native for File lines)", ours)
     return result("FAIL-AS-EXPECTED", "the added tests fail on the base", ours, frame)
 
 
