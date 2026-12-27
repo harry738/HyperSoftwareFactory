@@ -58,7 +58,10 @@ def bare_kills(path, root=ROOT):
 
 
 def test_no_bare_kill_after_a_timeout():
-    found = sorted({f for path in sources() for f in bare_kills(path)})
+    files = list(sources())
+    seen = {p.relative_to(ROOT).as_posix() for p in files}
+    assert {"factory/bin/job", "factory/bin/proc.py", "deploy/verify.py"} <= seen, "the lint reads too few files"
+    found = sorted({f for path in files for f in bare_kills(path)})
     assert not found, ("a timeout handler stops only the direct child; use proc.kill_tree or proc.communicate "
                        "(and start_new_session=not proc.WINDOWS):\n  " + "\n  ".join(found))
 
