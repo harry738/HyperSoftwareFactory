@@ -45,6 +45,7 @@ DEFAULTS = {"min_score": 0.6, "max_mutants": 20, "extensions": None, "exclude": 
 FEWEST = 5  # a budget that cuts the selection to fewer than this fails the step
 SHORTEST = 10  # seconds: 3 times a very fast baseline would call a slow container start a kill
 LARGEST = 1_000_000  # bytes of a file to mutate; a bigger one is generated, and the project excludes it
+LARGEST_IN_ALL = 20_000_000  # bytes of all the files to mutate, so a branch cannot fill the control container
 EXTENSION = re.compile(r"(?:\.[A-Za-z0-9_+-]+)+")
 SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 NOTE = ("The score is evidence against tests that check nothing. It is not proof against a builder that sets out to "
@@ -163,13 +164,21 @@ def _judge(run, repo, base, commit, gate_dir, conf, budget, clock, note):
     touched = _touched(repo, base, commit, conf)
     if not touched:
         return "NOT_APPLICABLE", "the diff touches no eligible file"
-    texts = {path: _text(repo, commit, path) for path, lines in touched.items() if lines}
-    try:
-        found = [m for path, text in texts.items() for m in mutate.mutants(path, text, touched[path], commit)]
-    except ValueError as e:
-        raise Failed(f"could not read touched lines: {e}") from None
-    note["skipped"] = len(found)
-    if not found:
+    texts, chosen, size = {}, [], 0
+    for path, lines in touched.items():
+        if not lines:
+            continue
+        texts[path] = _text(repo, commit, path)
+        size += len(texts[path])
+        if size > LARGEST_IN_ALL:
+            raise Failed(f"the touched files are over {LARGEST_IN_ALL} bytes together: exclude the generated ones")
+        try:
+            found = mutate.mutants(path, texts[path], lines, commit)
+        except ValueError as e:
+            raise Failed(f"could not read touched lines: {e}") from None
+        note["skipped"] += len(found)
+        chosen = mutate.select(chosen + found, conf["max_mutants"])  # only these are kept
+    if not chosen:
         return "NO_MUTANTS", "the diff touches eligible files, and no operator matches a touched line"
 
     deadline = clock() + budget
@@ -183,14 +192,14 @@ def _judge(run, repo, base, commit, gate_dir, conf, budget, clock, note):
         raise Failed(f"mutation.sh fails on the unmutated tree (exit {code})")
 
     limit = conf["timeout_seconds"] or min(max(SHORTEST, math.ceil(3 * seconds)), math.floor(budget))
-    chosen = mutate.select(found, conf["max_mutants"])
     fits = max(0, int(budget // (limit + copied)) - 1)  # one less, for the baseline
     if fits < len(chosen):
         note["reduced_from"] = len(chosen)
         if fits < FEWEST:
             raise Failed("mutation.sh too slow for the budget; add a faster mutation.sh or raise stage_timeout_minutes")
         chosen = chosen[:fits]
-    note["selected"], note["skipped"] = [[m, None] for m in chosen], len(found) - len(chosen)
+    note["selected"] = [[m, None] for m in chosen]
+    note["skipped"] -= len(chosen)
 
     for entry in note["selected"]:
         mutant = entry[0]

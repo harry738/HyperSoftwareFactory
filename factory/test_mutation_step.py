@@ -30,6 +30,7 @@ CODE = "def big(n):\n    return n > 10 and n < 20 or n == 50\n\n\ndef same(n):\n
 BRANCHES = {
     "code": {"app.py": CODE, "README.md": "a == b\n", "tests/test_app.py": "assert 1 == 1\n"},
     "many": {"app.py": BASE["app.py"] + "x = n == 1\n" * 30},
+    "two": {"app.py": CODE, "src/b.py": "z = a == b\n" * 10},
     "docs": {"README.md": "a == b\n", "tests/test_app.py": "assert 1 == 1\n"},
     "plain": {"app.py": "import os\n" + BASE["app.py"]},
     "deleted": {"old.py": None},
@@ -178,6 +179,13 @@ def test_the_json_record_has_every_mutant_and_its_result():
     r = go("code", real, max_mutants=2)
     assert [m["id"] for m in r.json["selected"]] == [m.id for m in want[:2]] and r.json["skipped"] == 3
     assert "REDUCED_FROM" not in r.head and len(r.runs) == 3, "max_mutants is a choice, not a cut by the budget"
+
+
+def test_the_selection_is_over_all_the_files():
+    r = go("two", baseline_then(1), max_mutants=11)
+    every = mutate.mutants("app.py", CODE, [2], SHA["two"]) + mutate.mutants("src/b.py", "z = a == b\n" * 10, range(1, 11), SHA["two"])
+    assert [m["id"] for m in r.json["selected"]] == [m.id for m in mutate.select(every, 11)] and r.json["skipped"] == 4
+    assert {m["path"] for m in r.json["selected"]} == {"app.py", "src/b.py"}
 
 
 def test_the_baseline_must_pass():
@@ -395,6 +403,17 @@ def test_git_attributes_do_not_hide_a_file():
 def test_a_file_too_large_to_mutate_fails():
     r = go("huge", hollow, min_score=0)
     assert r.outcome.verdict == "FAIL" and "'app.py'" in r.head["REASON"] and "exclude" in r.head["REASON"], r.md
+
+
+def test_too_much_to_mutate_in_all_fails():
+    whole = mutation_step.LARGEST_IN_ALL
+    mutation_step.LARGEST_IN_ALL = len(CODE) + 50  # app.py fits, and src/b.py does not fit with it
+    try:
+        assert go("code", real).outcome.passed
+        r = go("two", hollow, min_score=0)
+    finally:
+        mutation_step.LARGEST_IN_ALL = whole
+    assert r.outcome.verdict == "FAIL" and "together" in r.head["REASON"] and r.runs == [], r.md
 
 
 def test_bytes_that_are_not_utf8_come_back_as_they_were():
