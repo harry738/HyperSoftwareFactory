@@ -341,6 +341,27 @@ def test_a_draft_that_is_a_link_is_refused():
     assert ("left no" in why or "did not finish" in why) and proposed(at) is None, why
 
 
+def test_a_learner_that_puts_a_link_in_place_of_its_output_folder_is_refused():
+    outside = HOME / "outside-out"
+    put(outside / "learnings.proposed.md", GOOD)
+    put(outside / WEEK / "out" / "learnings.proposed.md", GOOD)
+    put(outside / WEEK / "inputs" / "sources.md", SOURCES)
+    for n, up in enumerate((0, 1)):  # its out/, or the whole folder of the week
+        at, before, made = ready(f"out-link-{n}"), files(outside), []
+
+        def model(folder, usd):
+            spot = (folder / "out", folder)[up]
+            spot.rename(spot.with_name("moved"))
+            made.append(link((outside, outside / WEEK)[up], spot, folder=True))
+            return True
+        why = learnings.draft(at, WEEK, model)
+        if not made[0]:
+            print("skip: this OS cannot make a link")
+            return
+        assert "left no learnings.proposed.md" in why and "link" in why and proposed(at) is None, why
+        assert events(at)[-1]["refused"] == why and files(outside) == before
+
+
 def test_a_learner_that_raises_leaves_no_proposal_and_lets_go_of_the_lock():
     at = ready("raises")
 

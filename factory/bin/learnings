@@ -573,13 +573,16 @@ def rejected(work, data):
     return unlinked(work, f"learnings/rejected/{digest(data)}.json").exists()
 
 
-def draft_problem(folder, sources, current, work):
-    """(what the learner left in folder/out, why it is refused or ""). It is judged by the sources and the learnings.md
-    that were read before the learner ran."""
-    data = proc.read_output(folder / "out", DRAFT)
+def draft_problem(work, week, sources, current):
+    """(what the learner left in the week's out/, why it is refused or ""). It is judged by the sources and the
+    learnings.md that were read before the learner ran."""
+    try:
+        data = whole(work, f"learner/{week}/out/{DRAFT}")
+    except ValueError as e:
+        return b"", f"it left no {DRAFT} to take: {e}"
     if data is None:
-        return b"", f"it left no {DRAFT}, or a link, or one over {proc.OUTPUT_LIMIT} bytes"
-    if proc.read_output(folder, "inputs/sources.md") != sources:
+        return b"", f"it left no {DRAFT}"
+    if proc.read_output(work, f"learner/{week}/inputs/sources.md") != sources:
         return data, "it changed its own inputs"
     if data == current:
         return data, "it changes nothing"
@@ -611,8 +614,8 @@ def draft(layout, week, model):
     if '"learner"' in json.dumps(config.get("mcp")):
         raise ValueError("mcp in the project's config.json names the learner, which gets no MCP server")
     week_range(week)
-    for root, rel in ((work, "learner/lock"), (work, "learnings/drafts"), (work, "learnings/rejected"),
-                      (work, "learnings/proposed.json"), (jobs, "events.lock"), (jobs, "events.jsonl")):
+    for root, rel in ((work, "learnings/drafts"), (work, "learnings/rejected"), (work, "learnings/proposed.json"),
+                      (jobs, "events.lock"), (jobs, "events.jsonl")):
         unlinked(root, rel)  # what comes after the model needs them all
     sources, current = whole(work, f"learnings/sources-{week}.md"), whole(conf, "learnings.md")
     if sources is None:
@@ -631,7 +634,7 @@ def draft(layout, week, model):
             raise ValueError("another draft of this project is being made")
         folder = learner_folder(work, week, {"sources.md": sources, "learnings.md": current})
         done = model(folder, usd)
-        data, why = draft_problem(folder, sources, current, work) if done is True else (b"", "the learner did not finish")
+        data, why = draft_problem(work, week, sources, current) if done is True else (b"", "the learner did not finish")
     if why:
         jobs.mkdir(parents=True, exist_ok=True)
         with unlinked(jobs, "events.lock").open("w") as held:  # the lock factory/bin/job takes for the same file
