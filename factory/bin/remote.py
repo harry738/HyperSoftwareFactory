@@ -1,5 +1,6 @@
-"""Remote operations, the parts that decide: reference/design/rm017-remote-ops.md (RM-096, RM-067). A library: nothing
-here listens, serves, starts a process or writes under work/.
+"""Remote operations, control's side: reference/design/rm017-remote-ops.md (RM-096, RM-067). It never talks to Telegram:
+Hermes does, in a container of its own, and only small JSON files cross, through two one-way drop folders. A library: it
+starts no process.
 
   inbox_seq(name)                     the number of an inbox file, or None for a name that is not one
   read_envelope(folder, name, through)  one inbox envelope, checked field by field, from a file that is not a link
@@ -13,6 +14,7 @@ here listens, serves, starts a process or writes under work/.
   audit_refused(path, key, state, refusal, row, now)  a refusal's row, or only a count past 30 an hour for its reason
   audit_hour(path, key, state, now)   the summary rows of an hour that went past that limit, once it is over
   audit_verify(path, key, state_head, heartbeat_head)  what is wrong with the log, or None
+  Service(home, remote_in, remote_out)  one tick() after another: alerts out, the heartbeat and status.json
 
 Everything in the inbox is untrusted: the process that writes it talks to Telegram. What is not exactly right raises
 Refused, whose `reason` is a fixed name. A detail never repeats an argument, which could be a one-time code.
@@ -657,19 +659,29 @@ def _is_anchor(head):
     return isinstance(head, dict) and type(head.get("count")) is int and isinstance(head.get("hash"), str)
 
 
-def _is_last(path, head):
-    """Whether `head` is an anchor and the log's last row the one it is of."""
-    if not _is_anchor(head):
-        return False
+def _last_row(path):
+    """The last row of the log at `path`, or None when it does not end in a whole row."""
     try:
         with path.open("rb") as f:
             # Longer than any row: audit_append takes only text, which it cuts, and numbers, 4300 digits at most in Python.
             f.seek(max(0, f.seek(0, 2) - 65536))
             tail = f.read()
         row = json.loads(tail[:-1].rsplit(b"\n", 1)[-1])
-        return (tail.endswith(b"\n") and isinstance(row, dict)
-                and (row.get("n"), evidence.entry_hash(row)) == (head["count"], head["hash"]))
+        return row if tail.endswith(b"\n") and isinstance(row, dict) else None
     except (OSError, ValueError, RecursionError):
+        return None
+
+
+def _anchor(row):
+    return {"count": row.get("n"), "hash": evidence.entry_hash(row)}
+
+
+def _is_last(path, head):
+    """Whether `head` is an anchor and the log's last row the one it is of."""
+    row = _last_row(path)
+    try:
+        return _is_anchor(head) and row is not None and _anchor(row) == head
+    except ValueError:  # half a surrogate pair in the row, which cannot be hashed
         return False
 
 
@@ -701,7 +713,7 @@ def audit_append(path, key, state, row, now=None):
             os.fsync(f.fileno())
     except FileExistsError:
         raise Refused("audit", "audit.jsonl is there, and state.json anchors no row of it") from None
-    state["audit_head"] = {"count": row["n"], "hash": evidence.entry_hash(row)}
+    state["audit_head"] = _anchor(row)
     return row
 
 
@@ -773,3 +785,246 @@ def audit_verify(path, key, state_head, heartbeat_head=None):
     if last > state_head["count"]:
         return f"the log goes on after row {state_head['count']}, the last one state.json anchors"
     return None
+
+
+# ---- The drop folders ------------------------------------------------------
+
+OUTBOX_KEEP = 1000  # messages kept for a Hermes that does not send
+OUT_TEXT = 3500  # characters of one message
+SEQ_LIMIT = 10 ** 14  # Hermes takes numbers of 15 digits at most, so one below this always leaves room to count on
+OUTBOX_NAME = re.compile(r"[1-9][0-9]{0,14}\.json")
+HERMES = {"v": int, "at": str, "inbox_next": int, "sent_through": int, "last_update_id": int, "dropped": int}
+
+
+def write_json(path, value, sync=True):
+    """Put `value` in the file at `path` by renaming it into place, so that no reader sees half of it. Without `sync` a
+    power cut may lose it: only for what the next tick writes again."""
+    tmp = path.with_name(f".{path.name}.tmp")
+    with tmp.open("wb") as f:
+        f.write(json.dumps(value).encode("ascii"))
+        f.flush()
+        if sync:
+            os.fsync(f.fileno())
+    for left in reversed(range(READS)):
+        try:
+            return os.replace(tmp, path)
+        except PermissionError:  # Windows: a reader has it open for a moment
+            if not left:
+                raise
+            time.sleep(READ_WAIT)
+
+
+def read_hermes(remote_in):
+    """What Hermes says of itself in remote-in/hermes.json, or None when there is no such file. Hermes is not trusted, so
+    a file that is not exactly right is refused."""
+    data = proc.read_output(remote_in, "hermes.json", INBOX_LIMIT)
+    if data is None and not os.path.lexists(Path(remote_in) / "hermes.json"):
+        return None
+    try:
+        value = json.loads(data, object_pairs_hook=_no_repeats)
+        if (set(value) == set(HERMES) and all(type(value[key]) is kind for key, kind in HERMES.items())
+                and value["v"] == 1 and _is_time(value["at"])
+                and all(0 <= value[key] < SEQ_LIMIT for key, kind in HERMES.items() if kind is int)):
+            return value
+    except (TypeError, ValueError, RecursionError):  # TypeError: a link, a pipe or too large, so None; or not an object
+        pass
+    raise Refused("hermes", "remote-in/hermes.json is not a regular file with Hermes's fields, each as it should be")
+
+
+def outbox_seqs(folder):
+    """The numbers of the messages in the outbox, in order."""
+    try:
+        return sorted(int(name[:-5]) for name in os.listdir(folder) if OUTBOX_NAME.fullmatch(name))
+    except FileNotFoundError:
+        return []
+
+
+def outbox_next(folder, hermes, known=1):
+    """The number of the next message: above every one that waits and above what Hermes has sent, since it takes any
+    other as sent already. `known` is what the state says."""
+    return max(known, hermes["sent_through"] + 1 if hermes else 1, *(seq + 1 for seq in outbox_seqs(folder)[-1:]), 1)
+
+
+def outbox_put(folder, state, message, at, reply_to=None):
+    """Write one message (what _alert or _notice makes, or a reply) and count on. Its text is made fit to send."""
+    text = "".join(c for c in BIDI.sub("", message["text"]) if c == "\n" or unicodedata.category(c) not in ("Cc", "Cs"))
+    if len(text) > OUT_TEXT:
+        text = text[:OUT_TEXT - 4] + "\n..."
+    folder.mkdir(exist_ok=True)
+    write_json(folder / f"{state['outbox_next']}.json", {
+        "v": 1, "seq": state["outbox_next"], "at": at, "reply_to": reply_to, **message, "text": text if text.strip() else "-"})
+    state["outbox_next"] += 1
+
+
+def _delete(path):
+    try:
+        path.unlink(missing_ok=True)
+    except PermissionError:  # Windows: a reader has it open. The next tick deletes it
+        pass
+
+
+# ---- The state -------------------------------------------------------------
+
+STATE = {"v": int, "inbox_through": int, "outbox_next": int, "outbox_dropped": int, "totp_last_step": int,
+         "totp_failures": list, "locked": bool, "flooded": bool, "audit_head": (dict, type(None)),
+         "hermes_seen": (dict, type(None)), "pending": dict, "watch": dict, "alerted": dict, "refusals": (dict, type(None))}
+
+
+def fresh_state(inbox_through=0, outbox_next=1):
+    """remote/state.json before anything happened."""
+    return {"v": 1, "inbox_through": inbox_through, "outbox_next": outbox_next, "outbox_dropped": 0, "totp_last_step": 0,
+            "totp_failures": [], "locked": False, "flooded": False, "audit_head": None, "hermes_seen": None, "pending": {},
+            "watch": {}, "alerted": {}, "refusals": None}
+
+
+def load_state(folder):
+    """remote/state.json, refused when it is missing or a field of it is: nothing here guesses what it said."""
+    try:
+        state, _ = _read(folder / "state.json", dict)
+    except (OSError, Refused) as e:
+        raise Refused("bad state", f"remote/state.json cannot be read ({type(e).__name__})") from None
+    if state is None:
+        raise Refused("bad state", "remote/state.json is missing")
+    for key, kind in STATE.items():
+        value = state.get(key, ...)
+        if not isinstance(value, kind) or kind is int and (type(value) is bool or value < 0):
+            raise Refused("bad state", f"remote/state.json: {key} is missing or not as it was written")
+    if state["v"] != 1 or set(state) != set(STATE):
+        raise Refused("bad state", "remote/state.json is not of version 1, or has a field this engine does not know")
+    return state
+
+
+# ---- The service -----------------------------------------------------------
+
+TICK, SCAN_EVERY = 2, 30  # seconds
+AHEAD = timedelta(minutes=1)  # how far ahead of this clock Hermes's may be
+
+
+def _utc():
+    return datetime.now(timezone.utc)
+
+
+class Service:
+    """`remote serve`: one tick() after another, over the state in <home>/remote and the two drop folders. Only one may
+    run at a time. `clock` gives the time in UTC."""
+
+    def __init__(self, home, remote_in, remote_out, clock=_utc):
+        self.home, self.remote_in, self.remote_out, self.clock = Path(home), Path(remote_in), Path(remote_out), clock
+        self.folder, self.outbox = self.home / "remote", self.remote_out / "out"
+        self.log = self.folder / "audit.jsonl"
+        self.key = (self.folder / "audit.key").read_bytes()
+        self.state = load_state(self.folder)
+        self.saved = None  # state.json as last written
+        self.config, self.scan = None, None  # this tick's remote_config(), and the heartbeat's scan field
+        self.scanned, self.flags = None, None  # when the last scan was, and FLAGS as it saw them
+        self.told = set()  # the configuration problems that are in the audit log
+
+    def at(self):
+        return self.clock().strftime(TIME)
+
+    def save(self):
+        now = json.dumps(self.state)
+        if now != self.saved:
+            write_json(self.folder / "state.json", self.state)
+            self.saved = now
+
+    def audit(self, **row):
+        audit_append(self.log, self.key, self.state, row, self.clock())
+        self.save()  # at once: a log that goes on after its anchor does not verify
+
+    def post(self, message, reply_to=None):
+        outbox_put(self.outbox, self.state, message, self.at(), reply_to)
+
+    def tick(self):
+        """Read the settings again, act on them, and say in the heartbeat how it stands. False when this must end: the
+        runner is not docker."""
+        mode = self.configure()
+        self.tidy()
+        if mode == "ok":
+            self.watch()
+            if self.state["flooded"]:
+                mode = "flooded"
+        audit_hour(self.log, self.key, self.state, self.clock())
+        self.cap()
+        self.save()
+        self.beat(mode)
+        return mode != "runner-local"
+
+    def configure(self):
+        """The heartbeat's `state` that the central config.json asks for. Anything but "ok" acts on nothing."""
+        self.config = None
+        try:
+            try:
+                central = proc.central_config(self.home)
+            except (OSError, ValueError, RecursionError) as e:
+                raise Refused("config", f"config.json cannot be read as a JSON object ({type(e).__name__})") from None
+            if central.get("runner", "local") != "docker":
+                return "runner-local"
+            self.config = remote_config(central)
+        except Refused as e:
+            self.tell(e.detail)
+            return "config-invalid"
+        if not self.config["enabled"]:
+            self.tell("remote.enabled is false")
+            return "disabled"
+        return "ok"
+
+    def tell(self, problem):
+        """A problem with the settings, once in the audit log."""
+        if problem not in self.told:
+            self.told.add(problem)
+            self.audit(step="config", decision="refused", reason=problem)
+
+    def tidy(self):
+        """Take what Hermes says of itself: delete the messages it has sent and number the next one above them. When it
+        sends again after messages were dropped, say how many, before any other message."""
+        state, seen = self.state, self.state["hermes_seen"] or {"at": None, "sent_through": 0}
+        try:
+            hermes = read_hermes(self.remote_in)
+        except (OSError, Refused):  # its age in status.json shows that it is not seen
+            hermes = None
+        state["outbox_next"] = outbox_next(self.outbox, hermes, state["outbox_next"])
+        if hermes is None:
+            return
+        for seq in outbox_seqs(self.outbox):
+            if seq <= hermes["sent_through"]:
+                _delete(self.outbox / f"{seq}.json")
+        if state["outbox_dropped"] and hermes["sent_through"] > seen["sent_through"]:
+            self.post(_notice(f"{state['outbox_dropped']} message(s) were dropped, as Hermes sent nothing for a long time"))
+            state["outbox_dropped"] = 0
+        ahead = hermes["at"] > (self.clock() + AHEAD).strftime(TIME)  # else a dead Hermes could look alive for ever
+        state["hermes_seen"] = {"at": seen["at"] if ahead else hermes["at"], "sent_through": hermes["sent_through"]}
+
+    def cap(self):
+        for seq in outbox_seqs(self.outbox)[:-OUTBOX_KEEP]:
+            _delete(self.outbox / f"{seq}.json")
+            self.state["outbox_dropped"] += 1
+
+    def watch(self):
+        """The watchdog's scan, every SCAN_EVERY seconds and at once when a flag of the state turned."""
+        now, flags = self.clock(), [self.state[flag] for flag in FLAGS]
+        if (self.scanned and flags == self.flags
+                and 0 <= (now - self.scanned).total_seconds() < SCAN_EVERY):  # not 0 <=: the clock was set back
+            return
+        try:
+            messages, state, result = scan(self.home, self.state, now)
+        except (OSError, ValueError):  # config.json changed since this tick read it: the next tick says what is wrong
+            return
+        # The messages first, the state after them: a stop in between sends them again, which beats losing one.
+        self.state, self.scan, self.scanned, self.flags = state, result, now, flags
+        for message in messages:
+            self.post(message)
+
+    def beat(self, mode):
+        """heartbeat.json for Hermes and status.json for the dashboard. After save(): Hermes deletes what is acked."""
+        state, now = self.state, self.clock()
+        locked, seen = state["locked"], state["hermes_seen"] or {"at": None}
+        write_json(self.remote_out / "heartbeat.json", {
+            "v": 1, "at": self.at(), "hsf": proc.hsf(), "state": mode, "acked_through": state["inbox_through"],
+            "locked": locked, "scan": self.scan, "audit_head": state["audit_head"]}, sync=False)
+        age = seen["at"] and max(0, int((now.replace(tzinfo=None) - datetime.strptime(seen["at"], TIME)).total_seconds()))
+        last = _last_row(self.log) or {}
+        write_json(self.folder / "status.json", {
+            "v": 1, "at": self.at(), "enabled": bool(self.config and self.config["enabled"]), "locked": locked,
+            "hermes_at": seen["at"], "hermes_age_s": age,
+            "last_audit": {key: last.get(key) for key in ("at", "command", "decision")}, "state": mode}, sync=False)

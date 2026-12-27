@@ -1,0 +1,3 @@
+### Added
+
+- `RM-067`: the outbox and heartbeat writer (remote operations design, slice 2b): `remote.Service` runs one `tick()` after another. It reads the central config.json again, runs the watchdog scan every 30 seconds, writes each message as a numbered file that is renamed into place, and writes `heartbeat.json` for Hermes and `status.json` for the dashboard. A message is numbered above every one that waits and above what Hermes says it has sent. Sent messages are deleted; with Hermes stuck the newest 1000 are kept, and a notice says how many were dropped when it sends again. Switched off or misconfigured it only writes the heartbeat, and under any runner but docker it ends. Nothing starts it yet.
