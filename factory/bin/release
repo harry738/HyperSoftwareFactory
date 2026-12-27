@@ -2,7 +2,8 @@
 """The only writer of <home>/work/<project>/releases/: one release per commit that lands on the base branch (RM-062).
 
 Usage:
-  release open <sha>   start watching a commit on origin/<base>; a commit that has a release keeps it
+  release open <sha>   start watching a commit on origin/<base>; a commit that has a release keeps it. A sha that is
+                       not on it is an open that failed: it holds everything for a person
   release status       the releases that are still open, any hold, and how far the watch has come
 
 <sha> is the full 40-character sha. Needs FACTORY_HOME and FACTORY_PROJECT, as `factory` sets them. The design is
@@ -17,13 +18,13 @@ Files in releases/ (each JSON file is replaced whole, so a crash leaves the last
   cursor.json          the newest commit on the base that has a release
   hold.json            why everything waits; with operator_only, step() refuses until a person clears it
   release.lock         held by each command, so one release moves at a time
+  factory-revert-*/    the temporary worktree of a revert; one that could not be deleted goes with the next revert
 """
 
 import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -53,11 +54,15 @@ FIELDS = {"schema_version": (NUMBER,), "id": (TEXT,), "kind": (TEXT,), "merge_sh
           "hsf": (TEXT,), "opened": (TEXT,), "updated": (TEXT,)}  # of a release.json, schema_version 1
 SHA = re.compile(r"[0-9a-f]{40}")
 ID = re.compile(r"[0-9]{14}-[0-9a-f]{12}")
+TIME = "%Y-%m-%dT%H:%M:%SZ"
 TIMEOUT = 60  # seconds for one git or gh call; no answer by then is a failed call, never a result
 MAX_COMMITS = 50  # a pull request with more is reverted by hand
 UNREAD = ("(checks not read)", "pending", "pending")  # commit_checks adds it for pages of checks it could not read
 MARKER = "<!-- factory -->"  # on everything the factory posts, as in factory/bin/job
-TEMP = "factory-revert-"  # starts the name of the temporary folder a revert is made in
+TEMP = "factory-revert-"  # starts the name of the temporary folder a revert is made in, inside releases/
+# Before every git command: a hook can be a file of the tree that git just checked out, which agents wrote
+# ponytail: a filter or merge driver of the clone's config still runs; git-lfs is one, so they can't all be turned off
+NO_HOOKS = ("-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=")
 
 Project = namedtuple("Project", "folder repo jobs base config gh")
 
@@ -72,20 +77,27 @@ def project():
     config = read(layout["config"])
     if not (config and isinstance(config.get("base_branch"), str) and config["base_branch"]):
         raise Refused(f"cannot read {layout['config']}: it names no base_branch")
-    return Project(layout["jobs"].parent / "releases", layout["repo"], layout["jobs"], config["base_branch"], config,
-                   shlex.split(os.environ.get("FACTORY_GH", "gh")))  # tests point this at a stand-in
+    try:
+        gh = shlex.split(os.environ.get("FACTORY_GH", "gh"))  # tests point this at a stand-in
+    except ValueError as e:
+        raise Refused(f"cannot read FACTORY_GH: {e}") from None
+    if not gh:
+        raise Refused("FACTORY_GH is set and names no program")
+    folder = layout["jobs"].parent / "releases"
+    return Project(folder, layout["repo"], layout["jobs"], config["base_branch"], config, gh)
 
 
 def now():
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(timezone.utc).strftime(TIME)
 
 
 def moment(text):
     """The time now() wrote, or None for any other text."""
     try:
-        return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        at = datetime.strptime(text, TIME)
     except ValueError:
         return None
+    return at.replace(tzinfo=timezone.utc) if at.strftime(TIME) == text else None  # strptime takes other digits too
 
 
 def parse(text):
@@ -107,9 +119,11 @@ def tip(p):
 
 def call(cmd, cwd):
     """Run a command with a time limit. One that does not answer in time is stopped, with its children, and exits 124;
-    one that can't be started exits 127."""
+    one that can't be started exits 127. Windows ends a process that someone stops with exit 1, so a 1 alone never says
+    what git found."""
+    run = ["git", *NO_HOOKS, *cmd[1:]] if cmd[0] == "git" else cmd
     try:
-        p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        p = subprocess.Popen(run, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              encoding="utf-8", errors="replace", start_new_session=not proc.WINDOWS)
     except (OSError, ValueError) as e:  # ValueError: an argument with a null byte
         return subprocess.CompletedProcess(cmd, 127, "", str(e))
@@ -134,8 +148,9 @@ def git(p, *args, cwd=None):
 
 def on_base(p, sha):
     """Whether a sha is that of a commit on the base's own line: what a merge, a squash or a push left there, not a
-    commit that came inside a merge, nor a tag."""
-    return sha in git(p, "rev-list", "--first-parent", tip(p), "--not", f"{sha}^@").split()
+    commit that came inside a merge, nor a tag or a sha git does not know."""
+    # ponytail: lists the whole line each time; `--not <sha>^@` ends it early but fails for a sha git does not know
+    return sha in git(p, "rev-list", "--first-parent", tip(p)).split()
 
 
 def gh(p, *args):
@@ -143,6 +158,8 @@ def gh(p, *args):
         proc.guard_gh(args, cwd=p.repo)  # RM-011: nothing the engine posts carries a denylist term
     except proc.PublishRefused as e:
         raise Refused(str(e)) from None
+    except ValueError as e:  # its own log is not text
+        raise Refused(f"publish refused: {e}") from None
     return output(call([*p.gh, *args], p.repo))
 
 
@@ -158,16 +175,18 @@ def api(p, path):
 
 
 def listed(found, what, **fields):
-    """An answer of GitHub's that has to be a list of pull requests, each with these fields of these types."""
+    """An answer of GitHub's that has to be a list of pull requests, each with a number and these fields of these
+    types."""
     if not (isinstance(found, list) and all(
-            isinstance(x, dict) and all(type(x.get(k)) is kind for k, kind in fields.items()) for x in found)):
+            isinstance(x, dict) and all(type(x.get(k)) is kind for k, kind in {"number": int, **fields}.items())
+            and x["number"] > 0 for x in found)):
         raise Refused(f"GitHub's answer for the pull requests of {what} is not a list of them")
     return found
 
 
 def pulls(p, sha):
     """The pull requests GitHub lists for a commit that were merged into the base."""
-    found = listed(api(p, f"commits/{sha}/pulls"), sha, number=int, base=dict)
+    found = listed(api(p, f"commits/{sha}/pulls"), sha, base=dict)
     return [x for x in found if x.get("merged_at") and x["base"].get("ref") == p.base]
 
 
@@ -175,7 +194,7 @@ def pull_from(p, branch):
     """The number of the pull request from a branch of the project's own repository, or None. A fork's can come from a
     branch of the same name."""
     found = gh_json(p, "pr", "list", "--head", branch, "--state", "all", "--json", "number,isCrossRepository")
-    found = listed(found, branch, number=int, isCrossRepository=bool)
+    found = listed(found, branch, isCrossRepository=bool)
     return next((x["number"] for x in found if not x["isCrossRepository"]), None)
 
 
@@ -195,7 +214,7 @@ def job_of(p, pr):
             job = parse(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if isinstance(job, dict) and job.get("pr") == pr:
+        if isinstance(job, dict) and type(job.get("pr")) is int and job["pr"] == pr:  # True and 1.0 equal 1
             return path.parent.name
     return None
 
@@ -226,17 +245,26 @@ def locked(p):
         raise Refused(f"cannot use {p.folder}: {e}") from None
 
 
-def write(path, data):
-    tmp, text = path.with_suffix(".tmp"), json.dumps(data, indent=2) + "\n"
+def patiently(change):
+    """What change() returns. Windows: someone who reads a file can keep it from being changed, so there a change that
+    is denied is made again for about 2 seconds."""
     for tries_left in range(20 if proc.WINDOWS else 0, -1, -1):
         try:
-            tmp.write_text(text, encoding="utf-8")
-            tmp.replace(path)
-            return
-        except PermissionError:  # Windows: a file can't be replaced while someone reads it
+            return change()
+        except PermissionError:
             if not tries_left:
                 raise
             time.sleep(0.1)
+
+
+def write(path, data):
+    tmp, text = path.with_suffix(".tmp"), json.dumps(data, indent=2) + "\n"
+
+    def change():
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
+
+    patiently(change)
 
 
 def read(path):
@@ -256,7 +284,8 @@ def load(path):
     r = read(path)
     if not (r and all(type(r.get(k, ...)) in kinds for k, kinds in FIELDS.items()) and r["schema_version"] == 1
             and r["id"] == path.parent.name and r["state"] in {*TRANSITIONS, *TERMINAL}
-            and SHA.fullmatch(r["merge_sha"]) and moment(r["opened"])):
+            and SHA.fullmatch(r["merge_sha"]) and moment(r["opened"])
+            and all(r[k] is None or r[k] > 0 for k in ("pr", "revert_pr"))):
         raise Refused(f"cannot read {path}: it is not a release this engine wrote")
     return r
 
@@ -286,18 +315,30 @@ def save(p, r):
 
 
 def policy_id(p):
+    home, name = os.environ["FACTORY_HOME"], os.environ["FACTORY_PROJECT"]
     try:
-        return proc.record_policy(os.environ["FACTORY_HOME"], os.environ["FACTORY_PROJECT"], config=p.config)
-    except (ValueError, RecursionError) as e:
-        raise Refused(f"cannot read the config: {e}") from None
+        return patiently(lambda: proc.record_policy(home, name, config=p.config))
+    except (ValueError, RecursionError, TypeError, LookupError, AttributeError) as e:  # the last three: an odd row
+        raise Refused(f"cannot read the config or {proc.POLICY_REVISIONS}: {type(e).__name__}: {e}") from None
 
 
 def log(p, row):
-    """Append a row to releases.jsonl. Every row has the same keys, null where it has nothing to say."""
+    """Append a row to releases.jsonl, whole or not at all. Every row has the same keys, null where it has nothing to
+    say."""
     keys = ("release", "kind", "job", "pr", "from", "to", "env", "merge_sha", "artifact", "reason", "policy_id")
     row = {"at": now(), **dict.fromkeys(keys), **row, "hsf": proc.hsf()}
-    with (p.folder / "releases.jsonl").open("a", encoding="utf-8") as f:
-        f.write(json.dumps(row) + "\n")
+    data, path = json.dumps(row).encode() + b"\n", p.folder / "releases.jsonl"
+    with patiently(lambda: path.open("a+b", buffering=0)) as f:
+        end = f.seek(0, os.SEEK_END)
+        f.seek(max(end - 1, 0))
+        if f.read(1) not in (b"", b"\n"):  # a process killed half way through a row left it there: not on its line
+            data = b"\n" + data
+        try:
+            if f.write(data) != len(data):
+                raise OSError(f"{path} took only a part of a row: the disk is full")
+        except BaseException:
+            f.truncate(end)
+            raise
 
 
 def put(p, r, was, policy):
@@ -310,7 +351,7 @@ def put(p, r, was, policy):
         log(p, {**row, "at": r["updated"], "release": r["id"], "from": was and was["state"], "to": r["state"],
                 "policy_id": policy})
     except BaseException:
-        write(path, was) if was else path.unlink()
+        write(path, was) if was else patiently(path.unlink)
         raise
     return r
 
@@ -345,7 +386,8 @@ def stop(p, why, reason):
 
 def open_release(p, sha):
     """The release of a commit on the base, new in watching-ci when it has none. What can't be read is Refused, for the
-    next step to ask again; what can't be written also holds everything. The caller holds release.lock."""
+    next step to ask again. A sha that is not on the base, or a release that can't be written, also holds everything
+    for a person, as design 4.6 has it. The caller holds release.lock."""
     if not SHA.fullmatch(sha):
         raise Refused(f"{sha!r} is not a full commit sha")
     for path in p.folder.glob(f"*-{sha[:12]}/release.json"):
@@ -353,7 +395,7 @@ def open_release(p, sha):
         if r["merge_sha"] == sha and r["kind"] == "release":
             return r
     if not on_base(p, sha):
-        raise Refused(f"{sha} is not a commit that landed on origin/{p.base}")
+        stop(p, "open-failed", f"{sha} is not a commit that landed on origin/{p.base}, so it has no release")
     pr, job = origin_of(p, sha)
     try:
         policy = policy_id(p)
@@ -377,8 +419,10 @@ def start(p):
         if read(p.folder / "cursor.json") is not None:
             raise Refused("the watch is already started")
         sha = git(p, "rev-parse", "--verify", f"{tip(p)}^{{commit}}")
-        log(p, {"kind": "start", "merge_sha": sha, "policy_id": policy_id(p),
-                "operator": gh(p, "api", "user", "--jq", ".login").strip()})
+        login = gh(p, "api", "user", "--jq", ".login").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]+(\[bot\])?", login):
+            raise Refused(f"gh does not say who starts the watch: {login[:100]!r} is not a GitHub login")
+        log(p, {"kind": "start", "merge_sha": sha, "policy_id": policy_id(p), "operator": login})
         write(p.folder / "cursor.json", {"sha": sha, "at": now()})
 
 
@@ -396,15 +440,19 @@ def watch_rule(watch):
 def judge(checks, required):
     """("green", ""), ("red", which), ("waiting", which) or ("unread", "") for a commit's checks, as (name, status,
     outcome). Every check with a required name has to pass. A list GitHub did not give, or gave only a part of, is
-    unread unless that part is red already."""
-    mine = [c for c in checks or [] if c[0] in required]
+    unread unless that part is red already. So is an answer that is no such list."""
+    try:
+        checks = [(name, status, outcome) for name, status, outcome in checks]
+    except (TypeError, ValueError):  # TypeError: None, when GitHub gave nothing
+        return "unread", ""
+    mine = [c for c in checks if c[0] in required]
     # Design 4.6: any outcome but success is red, cancelled too. Its open question 3 asks whether to wait for a rerun.
     red = {f"{name} {outcome}" for name, status, outcome in mine if status == "completed" and outcome != "success"}
     if red:
         return "red", ", ".join(sorted(red))
     # ponytail: a commit status still pending under UNREAD's name looks the same; commit_checks would have to say it
     # some other way. It only delays a red: merges stay held while a watch is open
-    if checks is None or UNREAD in checks:
+    if UNREAD in checks:
         return "unread", ""
     passed = {name for name, _, _ in mine} - {name for name, status, _ in mine if status != "completed"}
     waiting = [n for n in required if n not in passed]
@@ -421,10 +469,8 @@ def reconcile(p):
     since = cursor.get("sha")
     if not (isinstance(since, str) and SHA.fullmatch(since)):
         raise Refused(f"cannot read {path}: it names no commit")
-    res = call(["git", "merge-base", "--is-ancestor", since, tip(p)], p.repo)
-    if res.returncode == 1:
+    if git(p, "rev-list", "-n", "1", f"{since}^{{commit}}", "--not", tip(p)):  # it prints a commit that is not on it
         stop(p, "open-failed", f"{p.base} was rewritten: {since}, the last commit watched, is no longer on it")
-    output(res)
     for sha in git(p, "rev-list", "--first-parent", "--reverse", f"{since}..{tip(p)}").split():
         r = open_release(p, sha)
         print(f"{r['id']}: {r['state']}")
@@ -487,9 +533,10 @@ class NoRevert(Refused):
 
 
 def revert_args(p, r, line):
-    """(what `git revert` needs to undo a release's commit, how many commits that leaves, the pull request behind it or
-    None), by the shape its merge left. `line` is the base's own line of commits that ends at it, newest first, each a
-    list of its sha and its parents'. Refused when the shape isn't certain: half a revert would look like a whole one."""
+    """(what `git revert` needs to undo a release's commit, the commits that undoes, newest first, the pull request
+    behind it or None), by the shape its merge left. `line` is the base's own line of commits that ends at it, newest
+    first, each a list of its sha and its parents'. Refused when the shape isn't certain: half a revert would look like
+    a whole one."""
     sha, parents = r["merge_sha"], line[0][1:]
     try:
         pull = pull_of(p, sha)
@@ -498,17 +545,17 @@ def revert_args(p, r, line):
             raise
         pull = None  # a merge commit is undone the same way whichever pull request it was
     if len(parents) > 1:
-        return ["-m", "1", sha], 1, pull
+        return ["-m", "1", sha], [sha], pull
     if not pull:
         if r["pr"]:
             raise Refused(f"GitHub no longer lists #{r['pr']} for {sha}")
-        return [sha], 1, None
+        return [sha], [sha], None
     number, found = pull["number"], api(p, f"pulls/{pull['number']}")
     n = found.get("commits") if isinstance(found, dict) else None
     if type(n) is not int or not 1 <= n <= MAX_COMMITS:
         raise Refused(f"#{number} has {n} commits; the engine reverts 1 to {MAX_COMMITS}")
     if n == 1:
-        return [sha], 1, pull
+        return [sha], [sha], pull
     landed = []  # the commits in a row, ending at sha, that came from this pull request
     for commit in line[:n]:
         if number not in [x["number"] for x in pulls(p, commit[0])]:
@@ -520,45 +567,53 @@ def revert_args(p, r, line):
     if pull.get("merge_commit_sha") != sha or len(landed) not in (1, n) or any(len(x) != 2 for x in landed):
         raise Refused(f"#{number} has {n} commits and {len(landed)} of them end at {sha[:12]}: not a squash or a whole "
                       "rebase")
-    return [sha] if len(landed) == 1 else [f"{sha}~{n}..{sha}"], len(landed), pull
+    return [sha] if len(landed) == 1 else [f"{sha}~{n}..{sha}"], [x[0] for x in landed], pull
 
 
 def drop_reverts(p):
-    """Remove each temporary worktree of a revert that the clone lists, with its folder: this call's, or one left by a
-    call that was killed. The caller holds release.lock, so nobody is using one."""
-    found = call(["git", "worktree", "list", "--porcelain"], p.repo).stdout.splitlines()
-    trees = [Path(x.removeprefix("worktree ")) for x in found if x.startswith("worktree ")]
-    for tree in trees[1:]:  # the first is the clone itself
-        if tree.name == "repo" and tree.parent.name.startswith(TEMP):
-            # git locks a worktree until it is whole, and `worktree remove` takes neither a locked nor a half-made one
-            call(["git", "worktree", "unlock", str(tree)], p.repo)
-            shutil.rmtree(tree.parent, ignore_errors=True)
+    """Remove the temporary worktree of each revert, with its folder: this call's, or one that an earlier call could not
+    remove. They are the ones in releases/, where only the engine makes any; a person's is somewhere else, whatever it
+    is called. The caller holds release.lock, so nobody is using one."""
+    for folder in p.folder.glob(f"{TEMP}*"):
+        # git locks a worktree until it is whole, and `worktree remove` takes neither a locked nor a half-made one
+        call(["git", "worktree", "unlock", str(folder / "repo")], p.repo)
+        proc.remove_tree(folder)
     call(["git", "worktree", "prune"], p.repo)
 
 
-def push_revert(p, branch, args, count, pushed):
-    """Put a branch on origin whose last `count` commits are the revert, on top of origin/<base>. It is made in a
+def why_stopped(p, tree, onto, args, commits):
+    """After a `git revert` on top of `onto` that exited 1: NoRevert when it stopped at a conflict, or at a commit it
+    has nothing to undo of. Returns when git shows neither, for a revert that something else ended."""
+    conflicts = git(p, "diff", "--name-only", "--diff-filter=U", cwd=tree).splitlines()
+    if conflicts:
+        call(["git", "revert", "--abort"], tree)
+        raise NoRevert("revert_conflict", f"git revert conflicts in {', '.join(conflicts)}")
+    left = commits[int(git(p, "rev-list", "--count", f"{onto}..HEAD", cwd=tree)):]  # it commits them one by one
+    if not left or git(p, "diff", "--cached", "--name-only", cwd=tree):
+        return
+    output(call(["git", "revert", "--no-commit", *args[:-1], left[0]], tree))  # the one it stopped at, asked again
+    if not git(p, "diff", "--cached", "--name-only", cwd=tree):
+        which = f"{left[0][:12]}, one of {len(commits)} commits" if len(commits) > 1 else left[0][:12]
+        raise NoRevert("revert_manual", f"git revert finds nothing to change for {which}: that one is undone already")
+
+
+def push_revert(p, branch, args, commits, pushed):
+    """Put a branch on origin whose last commits are the revert of `commits`, on top of origin/<base>. It is made in a
     temporary worktree and never the main checkout. A branch that is on origin already, with `pushed` its last commit,
     stays as it is, and has to hold what this makes on top of the same commit."""
     onto, foreign = tip(p), NoRevert("revert_manual", f"{branch} is on origin already and is not this revert")
     if pushed:
         git(p, "fetch", "--no-tags", "origin", f"refs/heads/{branch}")
-        onto = git(p, "rev-list", "--first-parent", "-n", str(count + 1), pushed).split()[-1]
+        onto = git(p, "rev-list", "--first-parent", "-n", str(len(commits) + 1), pushed).split()[-1]
         if not on_base(p, onto):
             raise foreign
-    folder = tempfile.mkdtemp(prefix=TEMP)
-    tree = os.path.join(folder, "repo")
+    tree = os.path.join(tempfile.mkdtemp(prefix=TEMP, dir=p.folder), "repo")
     try:
         git(p, "worktree", "add", "--detach", tree, onto)
         res = call(["git", "revert", "--no-edit", *args], tree)
-        if res.returncode == 1:  # it stopped, and says so; any other failure is no answer
-            conflicts = git(p, "diff", "--name-only", "--diff-filter=U", cwd=tree).splitlines()
-            if conflicts:
-                call(["git", "revert", "--abort"], tree)
-                raise NoRevert("revert_conflict", f"git revert conflicts in {', '.join(conflicts)}")
-            if not git(p, "diff", "--cached", "--name-only", cwd=tree):
-                raise NoRevert("revert_manual", "git revert finds nothing to change: it is undone already")
-        output(res)
+        if res.returncode == 1:
+            why_stopped(p, tree, onto, args, commits)
+        output(res)  # any other failure is no answer
         if not pushed:
             git(p, "push", "origin", f"HEAD:refs/heads/{branch}", cwd=tree)
         elif len({git(p, "log", "--format=%T%n%B", f"{onto}..{end}", cwd=tree) for end in ("HEAD", pushed)}) > 1:
@@ -569,14 +624,14 @@ def push_revert(p, branch, args, count, pushed):
         raise
     finally:
         drop_reverts(p)
-        shutil.rmtree(folder, ignore_errors=True)
 
 
 def open_revert(p, r):
     """Open the pull request that undoes a red release's commit, for a person: the factory merges only jobs, and this
     has none. Returns the release with revert_pr, or with revert_conflict or revert_manual saying why a person has to
-    make it. When git, the push or opening it fails it is Refused and records nothing, and the next call goes on from
-    there. The caller holds release.lock."""
+    make it: design 4.6 has revert_manual also for a commit whose pull request GitHub can't tell at that moment, and
+    nothing asks again. When git, the push or opening it fails it is Refused and records nothing, and the next call goes
+    on from there. The caller holds release.lock."""
     if r["revert_pr"] or r.get("revert_conflict") or r.get("revert_manual"):
         return r
     if r["state"] not in ("ci-red", "rolled-back"):
@@ -587,14 +642,16 @@ def open_revert(p, r):
         raise Refused("config.json has no labels.human_merge, which says a person merges the revert")
     sha, branch = r["merge_sha"], f"factory/revert-{r['id']}"
     heads = [x.split("\t") for x in git(p, "ls-remote", "origin", f"refs/heads/{branch}").splitlines()]
+    if not all(len(x) == 2 and SHA.fullmatch(x[0]) for x in heads):
+        raise Refused(f"git ls-remote did not print a list of refs for {branch}")
     pushed = next((at for at, ref in heads if ref == f"refs/heads/{branch}"), None)  # git lists refs that end so too
     line = git(p, "rev-list", "--first-parent", "--parents", "-n", str(MAX_COMMITS), sha).splitlines()
     try:
         try:
-            args, count, pull = revert_args(p, r, [x.split() for x in line])
+            args, commits, pull = revert_args(p, r, [x.split() for x in line])
         except Refused as e:
             raise NoRevert("revert_manual", str(e)) from None
-        push_revert(p, branch, args, count, pushed)
+        push_revert(p, branch, args, commits, pushed)
     except NoRevert as e:
         print(f"{r['id']}: no revert PR, revert {sha[:12]} by hand: {e}")
         return save(p, {**r, e.key: str(e)})
@@ -607,7 +664,7 @@ def open_revert(p, r):
             "person decides.")
     url = gh(p, "pr", "create", "--base", p.base, "--head", branch, "--title", title, "--body",
              proc.footer(body, policy_id(p)), "--label", label)
-    made = re.search(r"/pull/(\d+)\s*$", url)
+    made = re.fullmatch(r"https?://\S+/pull/([1-9][0-9]{0,9})", (url.split() or [""])[-1])
     if not made:
         raise Refused(f"gh pr create did not print a pull request's address: {url.strip()[:200]}")
     print(f"{r['id']}: revert PR #{made[1]} waits for a person")

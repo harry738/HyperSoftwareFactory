@@ -34,10 +34,15 @@ def dirty(f):
     (f.repo / "new.txt").write_text("not tracked\n")
 
 
+def left(f):
+    """The folders of reverts that are still there, and whatever is in the temporary folder."""
+    return [x.name for x in (*f.folder.glob("factory-revert-*"), *(f.tmp / "t").iterdir())]
+
+
 def checkout(f):
-    """What a revert must not change: the branch, the commit, the uncommitted work, the worktrees, the temp folder."""
+    """What a revert must not change: the branch, the commit, the uncommitted work, the worktrees, the folders."""
     return (f.git("symbolic-ref", "HEAD"), f.git("rev-parse", "HEAD"), f.git("status", "--porcelain"),
-            f.git("worktree", "list", "--porcelain").count("worktree "), [x.name for x in (f.tmp / "t").iterdir()])
+            f.git("worktree", "list", "--porcelain").count("worktree "), left(f))
 
 
 def red(f, p, sha):
@@ -211,8 +216,44 @@ def test_a_conflict_and_a_change_already_undone_are_left_to_a_person():
         assert "b.txt" in r["revert_conflict"] and "revert_manual" not in r and r["revert_pr"] is None, r
         assert json.loads(record(f, conflicting).read_text()) == r and checkout(f) == before, checkout(f)
         r = revert(p, red(f, p, undone))
-        assert r["revert_manual"] and "revert_conflict" not in r and checkout(f) == before, r
+        assert "undone already" in r["revert_manual"] and "revert_conflict" not in r and checkout(f) == before, r
         assert not branches(f) and not created(f)
+
+
+def test_a_rebase_that_is_partly_undone_already_says_which_commit_is():
+    with project() as (f, p):
+        three = land(f, "rebase", "r1.txt", "r2.txt", "r3.txt")
+        f.git("revert", "--no-edit", three[1])
+        f.git("push", "-q", "origin", "main")
+        f.github(pulls=[pull(9, *three, commits=3)])
+        before = checkout(f)
+        why = revert(p, red(f, p, three[-1]))["revert_manual"]
+        assert three[1][:12] in why and "one of 3 commits" in why, why
+        assert {"r1.txt", "r3.txt"} <= files(f, "main") and not branches(f) and checkout(f) == before
+
+
+def test_a_revert_that_was_stopped_from_outside_is_made_again():
+    """Windows ends a git that someone stops with exit 1, which is also how `git revert` says there is nothing to do."""
+    with project() as (f, p):
+        three = land(f, "rebase", "r1.txt", "r2.txt", "r3.txt")
+        f.git("push", "-q", "origin", "main")
+        f.github(pulls=[pull(9, *three, commits=3)])
+        r, before, real = red(f, p, three[-1]), checkout(f), release.call
+        for reverted in range(4):  # how many of the three commits it came to
+            stopped = []
+
+            def call(cmd, cwd):
+                if cmd[:2] != ["git", "revert"] or stopped:
+                    return real(cmd, cwd)
+                stopped.append(cmd)
+                for sha in three[::-1][:reverted]:
+                    assert real(["git", "revert", "--no-edit", sha], cwd).returncode == 0
+                return subprocess.CompletedProcess(cmd, 1, "", "stopped")
+
+            with swapped(release, call=call):
+                assert "stopped" in refused(release.open_revert, p, r), reverted
+            assert stopped and noted(f, three[-1]) == {} and not branches(f) and checkout(f) == before, reverted
+        assert revert(p, r)["revert_pr"] == 99 and not {"r1.txt", "r2.txt", "r3.txt"} & files(f, branches(f)[0])
 
 
 def test_a_git_that_gives_no_answer_is_asked_again_not_left_to_a_person():
@@ -222,7 +263,8 @@ def test_a_git_that_gives_no_answer_is_asked_again_not_left_to_a_person():
         f.github(pulls=[pull(7, sha)])
         r, before = red(f, p, sha), checkout(f)
         for words, code in ((("rev-list",), 124), (("ls-remote",), 128), (("worktree", "add"), 124), (("revert",), 124),
-                            (("revert",), 128), (("push",), 124)):
+                            (("revert",), 128), (("push",), 124), (("rev-list",), 1), (("ls-remote",), 1),
+                            (("worktree", "add"), 1), (("revert",), 1), (("push",), 1)):
             with no_answer(release, "git", *words, code=code) as asked:
                 assert "no answer" in refused(revert, p, r), words
             assert asked and noted(f, sha) == {}, words
@@ -237,9 +279,12 @@ def test_no_worktree_outlives_a_call_that_was_cut_short():
         f.github(pulls=[pull(7, sha)])
         r, before, real = red(f, p, sha), checkout(f), release.call
         # an earlier call was killed in the middle: its worktree is whole, and so is its folder
-        f.git("worktree", "add", "-q", "--detach", f.tmp / "t" / "factory-revert-killed" / "repo", "main")
-        theirs = f.tmp / "t" / "someone-elses" / "repo"
+        f.git("worktree", "add", "-q", "--detach", f.folder / "factory-revert-killed" / "repo", "main")
+        (f.folder / "factory-revert-forgotten" / "repo").mkdir(parents=True)  # one the clone no longer lists
+        theirs = f.tmp / "t" / "factory-revert-of-my-own" / "repo"  # a person's, whatever it is called
         f.git("worktree", "add", "-q", "--detach", theirs, "main")
+        for unsaved in (theirs / "work.txt", theirs.parent / "notes.txt"):
+            unsaved.write_text("not committed\n")
 
         def cut(cmd, cwd):
             if cmd[1:3] != ["worktree", "add"]:
@@ -252,13 +297,57 @@ def test_no_worktree_outlives_a_call_that_was_cut_short():
         with swapped(release, call=cut):
             for _ in range(2):
                 assert "no answer" in refused(revert, p, r)
-                left = f.git("worktree", "list", "--porcelain")
-                assert left.count("worktree ") == 2 and "locked" not in left, left
-                assert [x.name for x in (f.tmp / "t").iterdir()] == ["someone-elses"]
-        assert theirs.exists(), "only the worktrees of reverts are the engine's to remove"
+                trees = f.git("worktree", "list", "--porcelain")
+                assert trees.count("worktree ") == 2 and "locked" not in trees, trees
+                assert left(f) == ["factory-revert-of-my-own"]
+        assert (theirs / "work.txt").exists() and (theirs.parent / "notes.txt").exists(), "not the engine's to remove"
         f.git("worktree", "remove", "--force", theirs)
+        (theirs.parent / "notes.txt").unlink()
         theirs.parent.rmdir()
         assert revert(p, r)["revert_pr"] == 99 and checkout(f) == before
+
+
+def test_a_file_someone_has_open_does_not_keep_a_reverts_folder_for_good():
+    with project() as (f, p):
+        first, second = f.commit("b.txt"), f.commit("c.txt")
+        f.git("push", "-q", "origin", "main")
+        f.github(pulls=[pull(7, first), pull(8, second)])
+        real, held = release.call, []
+
+        def call(cmd, cwd):
+            res = real(cmd, cwd)
+            if cmd[1:3] == ["worktree", "add"]:
+                held.append((Path(cmd[4]) / "a.txt").open())
+            return res
+
+        with swapped(release, call=call):
+            assert revert(p, red(f, p, first))["revert_pr"] == 99 and held
+        if release.proc.WINDOWS:  # nowhere else does a reader keep a file from being deleted
+            assert len(left(f)) == 1
+        for reader in held:
+            reader.close()
+        assert revert(p, red(f, p, second))["revert_pr"] == 99 and left(f) == []
+        assert f.git("worktree", "list", "--porcelain").count("worktree ") == 1
+
+
+def test_nothing_from_the_checked_out_tree_runs_while_a_revert_is_made():
+    with project() as (f, p):
+        (f.repo / ".githooks").mkdir()
+        ran = f.tmp / "ran.txt"
+        for hook in ("post-checkout", "pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "pre-push",
+                     "reference-transaction", "fsmonitor"):
+            (f.repo / ".githooks" / hook).write_text(f"#!/bin/sh\necho {hook} >> '{ran.as_posix()}'\n", newline="\n")
+        f.git("add", ".githooks")
+        f.git("update-index", "--chmod=+x", *[f".githooks/{x.name}" for x in (f.repo / ".githooks").iterdir()])
+        f.git("commit", "-q", "-m", "hooks in the tree")
+        sha = f.commit("b.txt")
+        f.git("push", "-q", "origin", "main")
+        f.github(pulls=[pull(7, sha)])
+        r = red(f, p, sha)
+        f.git("config", "core.hooksPath", ".githooks")  # as a project's own setup leaves it in the clone's config
+        f.git("config", "core.fsmonitor", ".githooks/fsmonitor")
+        assert revert(p, r)["revert_pr"] == 99
+        assert not ran.exists(), ran.read_text().split()
 
 
 def test_a_clone_in_a_folder_named_like_a_reverts_is_not_removed():
@@ -320,6 +409,32 @@ def test_an_answer_that_is_no_list_of_pull_requests_is_no_answer():
                                ([{"number": 5, "isCrossRepository": True}, {"number": 6, "isCrossRepository": False}], 6)):
             with swapped(release, gh=lambda p, *args: json.dumps(answer)):
                 assert release.pull_from(p, "factory/revert-x") == number, answer
+
+
+def test_what_git_and_gh_print_is_read_strictly():
+    with project() as (f, p):
+        sha = f.commit("b.txt")
+        f.git("push", "-q", "origin", "main")
+        f.github(pulls=[pull(7, sha)])
+        r, real_call, real_gh = red(f, p, sha), release.call, release.gh
+        for printed in ("no tab\n", "a\tb\tc\n", "x" * 100, f"{sha[:12]}\trefs/heads/x\n"):
+            def call(cmd, cwd):
+                listing = cmd[1:2] == ["ls-remote"]
+                return subprocess.CompletedProcess(cmd, 0, printed, "") if listing else real_call(cmd, cwd)
+
+            with swapped(release, call=call):
+                assert "ls-remote" in refused(release.open_revert, p, r), printed
+        assert not branches(f) and noted(f, sha) == {}
+        url = "https://example.test/your-org/project-alpha/pull/"
+        for printed in ("", "\n", "junk /pull/12\n", url, url + "0\n", url + "012\n", url + "\u0663\u0664\n",
+                        url + "9" * 5000 + "\n", url + "12\nmore\n", url + "12x\n"):
+            with swapped(release, gh=lambda p, *a: printed if a[:2] == ("pr", "create") else real_gh(p, *a)):
+                assert "address" in refused(revert, p, r), printed[:100]
+            assert noted(f, sha) == {}, printed[:100]
+        (f.home / "publish-guard.jsonl").write_bytes(b"\xff\n")
+        assert "publish" in refused(revert, p, r) and noted(f, sha) == {} and not created(f)
+        (f.home / "publish-guard.jsonl").unlink()
+        assert revert(p, r)["revert_pr"] == 99
 
 
 def test_a_title_with_a_denied_term_is_not_published_and_a_long_one_is_cut():

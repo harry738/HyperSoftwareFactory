@@ -99,6 +99,10 @@ def test_a_start_leaves_a_row_that_says_who_started_the_watch():
         f.github(down=["user"])
         assert "502" in refused(release.start, p) and not (f.folder / "cursor.json").exists() and not log.exists()
         f.github()
+        for login in ("\n", "two words\n", "a\nb\n", "\u0661\n"):
+            with swapped(release, gh=lambda p, *args: login):
+                assert "who" in refused(release.start, p), login
+            assert not (f.folder / "cursor.json").exists() and not log.exists(), "nobody is not who started it"
         release.start(p)
         row, = [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines()]
         assert (row["kind"], row["operator"], row["merge_sha"], row["release"]) == (
@@ -111,18 +115,20 @@ def test_a_git_that_gives_no_answer_is_asked_again_not_held_for_a_person():
     with factory() as f:
         p = release.project()
         release.start(p)
-        sha, = push(f, "b.txt")
-        for nth in range(1, 20):  # each git call of a step in turn
-            with no_answer(release, "git", nth=nth, code=124 if nth % 2 else 128) as asked:
-                try:
-                    release.step(p, WATCH, Checks())
-                except release.Refused as e:
-                    assert "no answer" in str(e) and states(p) == {} and cursor(f) == f.first, (nth, str(e))
-                    assert not (f.folder / "hold.json").exists(), (nth, (f.folder / "hold.json").read_text())
-                    continue
-            assert len(asked) < nth, asked
-            break
-        assert nth > 2 and states(p) == {sha: "watching-ci"} and cursor(f) == sha
+        for code in (1, 124, 128):  # 1: what Windows ends a git with when someone stops it
+            before, at = states(p), cursor(f)
+            sha, = push(f, f"{code}.txt")
+            for nth in range(1, 20):  # each git call of a step in turn
+                with no_answer(release, "git", nth=nth, code=code) as asked:
+                    try:
+                        release.step(p, WATCH, Checks())
+                    except release.Refused as e:
+                        assert "no answer" in str(e) and states(p) == before and cursor(f) == at, (code, nth, str(e))
+                        assert not (f.folder / "hold.json").exists(), (code, nth, str(e))
+                        continue
+                assert len(asked) < nth, asked
+                break
+            assert nth > 2 and states(p) == {**before, sha: "watching-ci"} and cursor(f) == sha
 
 
 def test_a_gh_that_cannot_be_started_does_not_stop_the_watch():
@@ -173,6 +179,12 @@ def test_only_a_success_of_every_required_check_is_green():
             (RED + [("lint", "pending", "pending")], "red", "tests failure"),
             (RED + [("lint", "completed", "error")], "red", "lint error, tests failure")):
         assert release.judge(checks, both) == (verdict, named), (checks, release.judge(checks, both))
+        if checks:  # the same answer after a trip through JSON, or as something that is read only once
+            for same in (json.loads(json.dumps(checks)), iter(checks)):
+                assert release.judge(same, both) == (verdict, named), (checks, "in another shape")
+    for no_checks in (5, True, "tests", {"tests": "success"}, [None], [("tests",)], GREEN + lint + [("a", "b")],
+                      [("tests", "completed", "success", "more")]):
+        assert release.judge(no_checks, both) == ("unread", ""), no_checks
     for outcome in ("failure", "timed_out", "error", "cancelled", "startup_failure", "action_required", "stale",
                     "neutral", "skipped", None, "an outcome GitHub adds later"):
         assert release.judge([("tests", "completed", outcome)], ["tests"])[0] == "red", outcome
@@ -242,10 +254,11 @@ def test_checks_that_cannot_be_read_decide_nothing():
         p = release.project()
         release.start(p)
         gone, hung, part = push(f, "b.txt", "c.txt", "d.txt")
-        checks = Checks(**{gone: None, hung: subprocess.TimeoutExpired("gh", 60),
-                           part: GREEN + [("(checks not read)", "pending", "pending")]})  # a later page was not read
-        release.step(p, WATCH, checks, later(600))
-        assert set(states(p).values()) == {"watching-ci"} and checks.asked == [gone, hung, part], states(p)
+        some = GREEN + [("(checks not read)", "pending", "pending")]  # a later page was not read
+        for answer in (some, json.loads(json.dumps(some))):
+            checks = Checks(**{gone: None, hung: subprocess.TimeoutExpired("gh", 60), part: answer})
+            release.step(p, WATCH, checks, later(600))
+            assert set(states(p).values()) == {"watching-ci"} and checks.asked == [gone, hung, part], states(p)
 
 
 def test_a_run_killed_after_a_merge_or_after_an_open_loses_nothing():

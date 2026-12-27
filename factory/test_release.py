@@ -286,10 +286,24 @@ def test_an_answer_from_github_in_another_shape_names_no_pull_request():
                               (json.dumps([{**good, "base": ["main"]}]), (None, None)),
                               (json.dumps([{**good, "number": True}]), (None, None)),
                               (json.dumps([{**good, "number": "7"}]), (None, None)), ("[7]", (None, None)),
+                              (json.dumps([{**good, "number": 0}]), (None, None)),
+                              (json.dumps([{**good, "number": -3}]), (None, None)),
                               ("{}", (None, None)), ("null", (None, None)), ("", (None, None)),
                               ("[" * 200_000, (None, None))):
             with swapped(release, gh=lambda p, *args: answer):
                 assert release.origin_of(p, f.first) == found, answer[:200]
+
+
+def test_only_a_job_that_names_the_pull_request_by_its_number_is_its_job():
+    release = load()
+    with factory() as f:
+        p = release.project()
+        for name, pr in (("001-a", True), ("002-b", 1.0), ("003-c", "1"), ("004-d", None)):
+            (f.jobs / name).mkdir()
+            (f.jobs / name / "job.json").write_text(json.dumps({"id": name, "pr": pr}))
+        assert release.job_of(p, 1) is None
+        (f.jobs / "004-d" / "job.json").write_text(json.dumps({"id": "004-d", "pr": 1}))
+        assert release.job_of(p, 1) == "004-d"
 
 
 def test_only_a_full_sha_on_the_base_opens():
@@ -303,12 +317,21 @@ def test_only_a_full_sha_on_the_base_opens():
         f.git("checkout", "-q", "side")
         side = f.commit("side.txt")
         f.git("checkout", "-q", "main")
-        for bad in (f.first[:12], f.first.upper(), "main", "HEAD", "0" * 40, side, f.first + "\n", "--help" + "0" * 34,
-                    f.git("rev-parse", "v1"), merged):  # a tag's own sha, and a commit that landed inside a merge
+        hold = f.folder / "hold.json"
+        for bad in (f.first[:12], f.first.upper(), "main", "HEAD", f.first + "\n", "--help" + "0" * 34):
             res = cli("open", bad)
             assert res.returncode == 1 and res.stderr.startswith("release: "), (bad, res.stdout, res.stderr)
+            assert not hold.exists(), (bad, "what is no sha names no commit that could not be opened")
+        # design 4.6: a sha that is not on the base is an open that failed, which holds everything for a person
+        for bad in ("0" * 40, side, f.git("rev-parse", "v1"), merged):  # v1: a tag's own sha; merged: inside a merge
+            res = cli("open", bad)
+            assert res.returncode == 1 and res.stderr.startswith("release: "), (bad, res.stdout, res.stderr)
+            held = json.loads(hold.read_text())
+            assert (held["why"], held["operator_only"]) == ("open-failed", True) and bad in held["reason"], held
+            hold.unlink()
         assert not list(f.folder.glob("*/release.json")) and not rows(f)
-        assert not (f.folder / "hold.json").exists(), "a mistyped sha stops nothing else"
+        f.git("update-ref", "-d", "refs/remotes/origin/main")
+        assert cli("open", side).returncode == 1 and not hold.exists(), "a base git can't read says nothing about a sha"
         for bad in (["open"], ["open", f.first, "x"], ["advance", "x", "healthy"], ["start"], ["step"]):
             assert cli(*bad).returncode == 1, bad
 
@@ -464,6 +487,9 @@ def test_status_shows_the_open_releases_and_an_unreadable_record_is_an_error():
                     json.dumps({**good, "job": 7}), json.dumps({**good, "pr": "7"}), json.dumps({**good, "pr": True}),
                     json.dumps({**good, "opened": "yesterday"}), json.dumps({**good, "opened": "2026-12-06T02:00:00"}),
                     json.dumps({**good, "opened": "2026-13-06T02:00:00Z"}),
+                    json.dumps({**good, "opened": "\uff12\uff10\uff12\uff16-12-06T02:00:00Z"}),  # fullwidth digits
+                    json.dumps({**good, "opened": "2026-12-6T02:00:00Z"}), json.dumps({**good, "pr": 0}),
+                    json.dumps({**good, "pr": -3}), json.dumps({**good, "revert_pr": 0}),
                     *(json.dumps({k: v for k, v in good.items() if k != gone}) for gone in good), "[" * 200_000):
             path.write_text(bad)
             res = cli("status")
@@ -488,11 +514,65 @@ def test_files_that_cannot_be_used_are_named_not_a_crash():
             res = cli("status")
             assert res.returncode == 1 and name in res.stderr, (res.stdout, res.stderr)
             (f.folder / name).unlink()
+        policies = f.home / "policy-revisions.jsonl"
+        for bad in ("[]", '{"rev": 1}', '"text"', "7", '{"file": "config.json"}', "{", "[" * 200_000,
+                    '{"file": "config.json", "hash": "x", "after": [1]}'):
+            policies.write_text(bad + "\n")
+            res = cli("open", f.first)
+            assert res.returncode == 1 and policies.name in res.stderr, (bad[:100], res.stdout, res.stderr)
+            assert not list(f.folder.glob("*/release.json")) and not (f.folder / "hold.json").exists(), bad[:100]
+        policies.unlink()
+        gh = os.environ["FACTORY_GH"]
+        for bad in ('"unbalanced', "", "  "):  # an empty one would run gh's first argument as a program
+            os.environ["FACTORY_GH"] = bad
+            res = cli("status")
+            assert res.returncode == 1 and "FACTORY_GH" in res.stderr, (bad, res.stdout, res.stderr)
+        os.environ["FACTORY_GH"] = gh
         shutil.rmtree(f.folder)
         f.folder.write_text("a file where the folder belongs")
         for command in (["status"], ["open", f.first]):
             res = cli(*command)
             assert res.returncode == 1 and res.stderr.startswith("release: "), (res.stdout, res.stderr)
+
+
+def test_a_row_cut_short_takes_no_other_row_with_it():
+    release = load()
+    with factory() as f:
+        p = release.project()
+        r = release.open_release(p, f.first)
+        log, real = f.folder / "releases.jsonl", Path.open
+        before = log.read_bytes()
+
+        class Full(io.FileIO):
+            """A file on a disk that fills up half way through a write, which ends as the system lets it end."""
+
+            def write(self, data):
+                super().write(bytes(data)[:len(data) // 2])
+                if raises:
+                    raise OSError("disk full")
+                return len(data) // 2
+
+        def opens(self, mode="r", *args, **kwargs):
+            if self.name != log.name or "a" not in mode:
+                return real(self, mode, *args, **kwargs)
+            raw = Full(self, "a+")
+            return raw if kwargs.get("buffering") == 0 else io.TextIOWrapper(io.BufferedRandom(raw), encoding="utf-8")
+
+        for raises in (True, False):
+            Path.open = opens
+            try:
+                release.advance(p, r, "watched")
+            except OSError:
+                pass
+            else:
+                raise AssertionError("the row did not fit and the change went through")
+            finally:
+                Path.open = real
+            assert log.read_bytes() == before and release.releases(p) == [r], "both, or what was there"
+        log.write_bytes(before + before[:40])  # a process killed half way through a row can't take it back
+        release.advance(p, r, "watched")
+        lines = log.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 3 and json.loads(lines[-1])["to"] == "watched", lines
 
 
 def test_a_file_someone_is_reading_is_written_later_or_refused():
@@ -516,6 +596,60 @@ def test_a_file_someone_is_reading_is_written_later_or_refused():
         command()
         assert [x["to"] for x in rows(f)] == ["watching-ci", "watched"]
         reader.close()
+
+
+@contextmanager
+def denied(owner, name, only=lambda *args: True, times=3):
+    """Windows, where someone who reads a file can keep it from being written: the first calls of owner.name for
+    which `only` holds are denied. Yields the list of those calls."""
+    real, asked = getattr(owner, name), []
+
+    def deny(*args, **kwargs):
+        if only(*args) and len(asked) < times:
+            asked.append(args)
+            raise PermissionError(13, "Permission denied")
+        return real(*args, **kwargs)
+
+    setattr(owner, name, deny)
+    try:
+        yield asked
+    finally:
+        setattr(owner, name, real)
+
+
+def test_a_log_or_policy_file_someone_is_reading_is_written_later():
+    release = load()
+    proc = release.proc
+    with factory() as f:
+        p = release.project()
+        r = release.open_release(p, f.first)
+        with swapped(proc, WINDOWS=True):  # nothing below starts a process or takes a lock
+            with denied(Path, "open", lambda path, *mode: path.name == "releases.jsonl") as asked:
+                release.log(p, {"release": r["id"], "to": "x"})
+            assert len(asked) == 3 and [x["to"] for x in rows(f)] == ["watching-ci", "x"]
+            with denied(proc, "record_policy") as asked, swapped(proc, lock=lambda held: True):
+                assert release.policy_id(p) == r["policy_id"] and len(asked) == 3
+
+            def no_room(p, row):
+                raise OSError("disk full")
+
+            path = record(f, f.first)
+            path.unlink()
+            with denied(Path, "unlink", lambda path, *rest: path.name == "release.json") as asked:
+                with swapped(release, log=no_room):
+                    try:
+                        release.put(p, r, None, r["policy_id"])
+                    except OSError as e:
+                        assert "disk full" in str(e), repr(e)
+            assert len(asked) == 3 and not path.exists(), "a release whose row does not fit is taken back"
+            with denied(Path, "open", lambda path, *mode: path.name == "releases.jsonl", times=99) as asked:
+                try:
+                    release.log(p, {"release": r["id"], "to": "y"})
+                except PermissionError:
+                    pass
+                else:
+                    raise AssertionError("the row went through")
+            assert 3 < len(asked) < 99, "it gives up in the end"
 
 
 if __name__ == "__main__":
