@@ -20,11 +20,12 @@ step is what a run would call once, after the PR policy check: the nonce its roa
 codes of that sync and of the policy check. With the mode off it does nothing at all. Otherwise it takes
 autopilot/autopilot.lock (held by another run: it logs `skipped` and ends) and runs the gate, which refuses by name
 unless every check holds. Then it grades: one outcome for each issue in autopilot/queued.jsonl, whoever merged its PR,
-appended to autopilot/grades.jsonl once it is known. Three failures among the last ten settled issues stop it: it
-writes autopilot/stopped.json, which refuses every later step, and files one GitHub issue to say so. Last, for each
-roadmap item whose last PR merged, it appends to autopilot/outcomes.jsonl what the item cost and, for the product
-metrics the operator declared, the mean before and after the merge. A refusal or an error is a row in
-autopilot/runs.jsonl and exit 0, so the run goes on.
+appended to autopilot/grades.jsonl once it is known, and again when a late revert changes it. Three failures among the
+last ten settled issues stop it: it writes autopilot/stopped.json, which refuses every later step, and files one GitHub
+issue to say so, or comments on the one that is still open. Last comes what is only reported: for each roadmap item
+whose last PR merged, it appends to autopilot/outcomes.jsonl what the item cost and, for the product metrics the
+operator declared, the mean before and after the merge. A refusal or an error is a row in autopilot/runs.jsonl and
+exit 0, so the run goes on.
 
 bar prints the three counts `mode: on` needs and only reads. spot-check draws the 20 roadmap statuses to check against
 GitHub. judge shows one of them, or one of the first ten reviewed drafts, and an approval hash; run again with that
@@ -338,8 +339,10 @@ def log(step, outcome, reason=None, **counts):
 
 
 def mode():
+    """The mode the project's config.json gives, or None for what is no word: the gate refuses it, by name."""
     block = CONFIG.get("autopilot")
-    return block.get("mode", "off") if isinstance(block, dict) else "off" if block is None else None
+    how = block.get("mode", "off") if isinstance(block, dict) else "off" if block is None else None
+    return how if isinstance(how, str) else None
 
 
 def dollars(v):
@@ -514,7 +517,7 @@ def dry_syncs():
             # Left out: what ran in mode `on`, this step's own line too, since the gate stops the autopilot when one of
             # those drifts; and a clean line whose run ended before the autopilot. A dry run there, or a line that is not
             # clean, is evidence whatever its time says: the switch overtook it, or a clock was wrong.
-            if run and run == RUN or modes.get(run, {"on"} if roadmap.clean(r) else {}) == {"on"}:
+            if run and run == RUN or modes.get(run, {"on"} if roadmap.clean(r) else set()) == {"on"}:
                 continue
             break
         if not (run and roadmap.clean(r) and all(dry.get(run, [False]))):
@@ -747,17 +750,17 @@ def outcomes():
             o["pr"] = pr
             if datetime.now(timezone.utc) - when(o["merged_at"]) < SETTLED:
                 continue
-            if pr not in verdicts and (got := check_merge(pr, o["merged_at"])):
+            # factory/bin/grade looks once, and a revert can come after that: every run looks in the list it has read
+            if by := [p["number"] for p in reverts if p["number"] != pr
+                      and grader().cites_pr(f"{p['title']}\n{p.get('body') or ''}", pr)]:
+                verdicts.setdefault(pr, []).append(("reverted", by))
+            elif pr not in verdicts and (got := check_merge(pr, o["merged_at"])):
                 verdicts[pr] = [got]
             if pr not in verdicts:
                 ungraded.append(pr)
                 if missed(runs, pr) + 1 >= MISSES:
                     o["outcome"] = "failure: ungraded"
                 continue
-            # factory/bin/grade looks once, and a revert can come after that: every run looks in the list it has read
-            if by := [p["number"] for p in reverts if p["number"] != pr
-                      and grader().cites_pr(f"{p['title']}\n{p.get('body') or ''}", pr)]:
-                verdicts[pr].append(("reverted", by))
             o["grade"], o["by"] = worst(verdicts[pr])
             o["outcome"] = ("failure: " if o["grade"] == "reverted" else "ok: ") + o["grade"]
         elif issues.get(n, {}).get("state") != "OPEN" or prs.get(own, {}).get("state") == "CLOSED":

@@ -33,8 +33,7 @@ elif args[:2] == ["issue", "list"]:
     print(json.dumps(world["issues"]))
 elif args[:2] == ["pr", "list"]:
     print(json.dumps([p for p in world["prs"] if p["mergedAt"]] if "--search" in args else world["prs"]))
-elif args[:2] == ["issue", "view"]:
-    print(json.dumps({"state": world["alert"]}))
+
 elif args[:2] == ["issue", "create"]:
     alerts.append({"title": args[args.index("--title") + 1], "url": f"https://example.invalid/issues/{900 + len(alerts)}"})
     made.write_text(json.dumps(alerts), encoding="utf-8")
@@ -318,6 +317,14 @@ def test_a_late_revert_is_found_on_the_next_run_with_no_new_search():
         w.prs.pop(99)
         w.step()
         assert w.graded() == {1: "failure: reverted"}, "a revert once seen stays"
+
+
+def test_a_revert_in_the_list_counts_though_the_grading_fails():
+    with world() as w:
+        w.merged(1, verdict="reverted")
+        w.fail = ["--search"]
+        w.step()
+        assert w.graded() == {1: "failure: reverted"} and w.row()["ungraded"] == [], w.row()
 
 
 def test_a_late_revert_is_found_however_old_the_merge_is():

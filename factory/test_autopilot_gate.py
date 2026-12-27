@@ -177,6 +177,16 @@ def test_an_unreadable_ledger_refuses_until_it_is_fixed():
                 assert gate_row(conf)["outcome"] == "ok", name
 
 
+def test_a_mode_that_is_no_word_leaves_a_row_the_next_run_can_read():
+    for bad in (["on"], {"on": 1}, 1, True, None):
+        with factory_home({**DRY, "autopilot": {"mode": bad}}) as conf:
+            clean_sync(conf)
+            assert "refused: config" in step(load()) and gate_row(conf)["mode"] is None, (bad, gate_row(conf))
+            configure(conf)
+            step(load())
+            assert gate_row(conf)["outcome"] == "ok", (bad, gate_row(conf))
+
+
 def test_the_refusal_after_a_torn_line_is_a_line_of_its_own():
     for torn in ('{"step": "ga', '{"run": null, "step": "gate", "outcome": "ok"}'):  # cut short, or whole and unended
         with factory_home() as conf:
