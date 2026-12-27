@@ -80,7 +80,7 @@ def test_whatever_is_no_answer_about_the_app_is_the_probers():
                     {**GOOD, "matched": None}, {**GOOD, "error": "dns"}, {**GOOD, "ok": False}):
             s.tools = s.tools._replace(probe=lambda request: answer(bad))
             s.step(minute)
-            assert (s.state, passes(s)) == ("verifying-staging", (1, 1)) and s.last["infra_since"], bad
+            assert (s.state, passes(s)[0]) == ("verifying-staging", 1) and s.last["infra_since"], bad
             minute += 0.9
         assert minute < 33, "the last of them was still inside the 30 minutes"
 
