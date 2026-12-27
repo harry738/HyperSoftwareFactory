@@ -375,6 +375,10 @@ def test_an_operator_or_posting_row_that_cannot_be_used_is_a_problem():
         broken(lambda h, review, match: match.update(issues=bad))
     for bad in ("reviwe", None, ["review"]):
         broken(lambda h, review, match: review.update(kind=bad))
+    for stray in ("020-y", "\0"):  # a job the event log never saw: whose answer is this?
+        broken(lambda h, review, match: review.update(job=stray), "events.jsonl")
+        broken(lambda h, review, match: match.update(job=stray), "events.jsonl")
+        broken(lambda h, review, match: h.posted[-1].update(job=stray), "events.jsonl")
 
 
 def test_a_council_with_no_decision_never_matches_an_operator_row_with_none():
@@ -593,6 +597,11 @@ def test_a_job_id_that_is_not_a_folder_name_is_a_problem_and_proves_nothing():
         rep = h.report()
         assert criterion(rep, "L1-b")["have"] == 0 and criterion(rep, "L1-a")["have"] == 9, (stray, rep["levels"]["L1"])
         assert rep["earned"] == "L0" and any(p.startswith("events.jsonl:") for p in rep["problems"]), (stray, rep["problems"])
+    for name, bad in (("to", None), ("to", ["merged"]), ("type", None), ("type", ""), ("type", ["mcp"])):
+        h = fresh(jobs=11)
+        h.events[-1][name] = bad  # a stage change that no longer says so: the ten other jobs are not enough
+        rep = h.report()
+        assert rep["earned"] == "L0" and rep["problems"][0].startswith("events.jsonl:"), (name, bad, rep["problems"])
     h = fresh()
     h.events.append({"at": at(5), "approval": "resume", "target": "x", "hash": "0" * 64, "ok": True})
     assert h.earned() == "L1", "proc.approved logs a check with no type and no job"

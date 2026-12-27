@@ -37,6 +37,7 @@ from kaizen import when  # a row's `at` as an aware datetime, or None
 LEVELS = ("L0", "L1", "L2", "L3-probation", "L3", "L4")  # lowest first
 HANDOFF = ("needs-human", "council")  # with a shadow council, job logs the move to a person as a move to council
 POSITION = {"merge": "MERGE", "changes": "REWRITE"}  # an operator review's decision, as the council words it
+GRADES = ("clean", "reverted", "hot-fixed")  # what factory/bin/grade writes; any other word is no grade
 KINDS = ("seeded", "review", "match", "ack", "release")  # the operator's rows; ack and release are the allowance's
 SKEW = timedelta(minutes=1)  # a row logged while the report runs, or by a clock a little ahead, is not from the future
 
@@ -112,11 +113,16 @@ def _who(row):  # `factory record` signs its rows with a nonce; a row without on
 
 
 def _wrong_event(row):
-    """A stage change (a row with no type and a `to`) must name a job by its folder's name: records are read from it."""
-    job = row.get("job")
-    if "type" in row or "to" not in row or (isinstance(job, str) and re.fullmatch(proc.PROJECT_NAME, job)):
+    """A row with no type is a stage change, or one of proc.approved's checks, which names no job. A stage change must
+    name its job as the job's folder is named, since records are read from there."""
+    if "type" in row:
+        return None if isinstance(row["type"], str) and row["type"] else "its type is not a name"
+    if "job" not in row and "to" not in row:
         return None
-    return f"{job!r} is not a job id"
+    job = row.get("job")
+    if not (isinstance(job, str) and re.fullmatch(proc.PROJECT_NAME, job)):
+        return f"{job!r} is not a job id"
+    return None if isinstance(row.get("to"), str) else "it names no stage"
 
 
 def _wrong_posting(row):
@@ -124,7 +130,9 @@ def _wrong_posting(row):
 
 
 def _wrong_grade(row):
-    return None if type(row.get("pr")) is int else "it names no PR"
+    if type(row.get("pr")) is int and row.get("grade") in GRADES:
+        return None
+    return f"it names no PR, or its grade is not one of {', '.join(GRADES)}"
 
 
 def _wrong_operator_row(row):
@@ -305,6 +313,9 @@ def report(home, project, now=None):
     for r in events:
         if "type" not in r and "to" in r:  # the other rows are not stage changes
             moves.setdefault(r["job"], []).append(r)
+    named = {r["job"] for r in (*operator, *posted) if isinstance(r.get("job"), str)}
+    problems += [f"events.jsonl: no job {j!r}, which operator-record.jsonl or verdicts-posted.jsonl names"
+                 for j in sorted(named - set(moves))]
     for job, found in moves.items():
         end = next((r for r in found if r.get("to") == "merged" or (r.get("to") == "rejected" and r.get("pr"))), None)
         if _counts(config) and since and end and when(end) >= min(since):

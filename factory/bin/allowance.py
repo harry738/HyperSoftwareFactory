@@ -42,7 +42,7 @@ GRANTS = tuple(x for x in autonomy.LEVELS if x != START)  # what a person can gr
 PROMOTE_AFTER = 20
 LIMIT = 1000  # the most results one GitHub search gives; the caller asks for this many
 WINDOW = timedelta(days=14)
-GRADES = {"clean", "reverted", "hot-fixed"}  # what factory/bin/grade writes; any other word is no grade
+GRADES = set(autonomy.GRADES)
 
 
 def _reaches(level, floor):

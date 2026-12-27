@@ -581,12 +581,16 @@ def test_the_report_gives_the_probation_cap_and_the_merges_of_the_day():
     assert (rep["allowance"], rep["daily_cap"]) == ("L0", 0), rep
 
 
-def test_a_grade_for_no_pr_is_a_problem():
+def test_a_grading_row_with_no_pr_or_no_grade_is_a_problem():
     log = started()
     log.merge(900, 40, grade="clean")
     assert allowance.report(home(log).path, "demo", [], ta.NOW)["streak"] == 1
     for bad in ("900", None, True, [900]):  # a grade that says reverted, and of what is lost
         log.grades = [log.grades[0], {**log.grades[0], "pr": bad, "grade": "reverted"}]
+        rep = allowance.report(home(log).path, "demo", [], ta.NOW)
+        assert rep["allowance"] == "L0" and rep["problems"][0].startswith("grading.jsonl:"), (bad, rep["problems"])
+    for bad in ("rever", None, ["reverted"]):  # it was graded, and nobody can tell how: not the same as not graded yet
+        log.grades = [{**log.grades[0], "grade": bad}]
         rep = allowance.report(home(log).path, "demo", [], ta.NOW)
         assert rep["allowance"] == "L0" and rep["problems"][0].startswith("grading.jsonl:"), (bad, rep["problems"])
 
@@ -642,7 +646,7 @@ def test_the_report_names_a_bad_grant_and_takes_the_lower_level():
         h.config["merge"], h.central["merge"] = project, central
         h.write()
         rep = allowance.report(h.path, "demo", [], ta.NOW)
-        assert rep["problems"] and rep["allowance"] == "L0" and rep["due"] == [], (project, rep)
+        assert rep["problems"] and (rep["allowance"], rep["daily_cap"], rep["due"]) == ("L0", 0, []), (project, rep)
 
 
 def test_the_report_writes_nothing():
