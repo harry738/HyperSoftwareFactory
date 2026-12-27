@@ -6,11 +6,12 @@ Run from anywhere: python factory/test_release_step.py
 """
 
 import json
+import os
 import subprocess
 import time
 from datetime import datetime, timedelta, timezone
 
-from test_release import cli, factory, load, pull, record, refused, rows
+from test_release import cli, disk_full, factory, load, no_answer, pull, record, refused, rows, swapped
 
 release = load()
 WATCH = {"required_checks": ["tests"], "ci_minutes": 60}
@@ -48,6 +49,10 @@ def later(minutes):
     return datetime.now(timezone.utc) + timedelta(minutes=minutes)
 
 
+def cursor(f):
+    return json.loads((f.folder / "cursor.json").read_text())["sha"]
+
+
 def test_every_commit_on_the_base_opens_a_release_whoever_merged_it():
     with factory() as f:
         p = release.project()
@@ -71,9 +76,85 @@ def test_every_commit_on_the_base_opens_a_release_whoever_merged_it():
         assert "already" in refused(release.start, p), "a restart would skip what landed since"
 
 
+def test_the_base_is_the_branch_on_origin_whatever_else_has_its_name():
+    with factory() as f:
+        p = release.project()
+        f.git("tag", "origin/main", f.first)  # `git fetch` brings such a tag from origin too
+        f.git("branch", "origin/main", f.first)
+        started, = push(f, "b.txt")
+        f.git("reset", "-q", "--hard", f.first)  # nor does the clone's own main have to be where origin's is
+        release.start(p)
+        assert cursor(f) == started
+        f.git("reset", "-q", "--hard", started)
+        shas = push(f, "c.txt", "d.txt")
+        f.git("reset", "-q", "--hard", f.first)
+        release.step(p, WATCH, Checks())
+        assert list(states(p)) == shas and cursor(f) == shas[-1], "a commit nobody watches would go unsaid"
+        assert cli("open", started).returncode == 0 and len(states(p)) == 3
+
+
+def test_a_start_leaves_a_row_that_says_who_started_the_watch():
+    with factory() as f:
+        p, log = release.project(), f.folder / "releases.jsonl"
+        f.github(down=["user"])
+        assert "502" in refused(release.start, p) and not (f.folder / "cursor.json").exists() and not log.exists()
+        f.github()
+        release.start(p)
+        row, = [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines()]
+        assert (row["kind"], row["operator"], row["merge_sha"], row["release"]) == (
+            "start", "octo-operator", f.first, None), row
+        release.open_release(p, f.first)
+        assert set(row) == {*rows(f)[0], "operator"}, "one shape of row for whoever reads the file"
+
+
+def test_a_git_that_gives_no_answer_is_asked_again_not_held_for_a_person():
+    with factory() as f:
+        p = release.project()
+        release.start(p)
+        sha, = push(f, "b.txt")
+        for nth in range(1, 20):  # each git call of a step in turn
+            with no_answer(release, "git", nth=nth, code=124 if nth % 2 else 128) as asked:
+                try:
+                    release.step(p, WATCH, Checks())
+                except release.Refused as e:
+                    assert "no answer" in str(e) and states(p) == {} and cursor(f) == f.first, (nth, str(e))
+                    assert not (f.folder / "hold.json").exists(), (nth, (f.folder / "hold.json").read_text())
+                    continue
+            assert len(asked) < nth, asked
+            break
+        assert nth > 2 and states(p) == {sha: "watching-ci"} and cursor(f) == sha
+
+
+def test_a_gh_that_cannot_be_started_does_not_stop_the_watch():
+    with factory() as f:
+        os.environ["FACTORY_GH"] = "gh-that-is-not-installed"
+        p, gone = release.project(), Checks(FileNotFoundError("no gh"))
+        (f.folder).mkdir()
+        (f.folder / "cursor.json").write_text(json.dumps({"sha": f.first, "at": "x"}))  # start() asks gh who it is
+        sha, = push(f, "b.txt")
+        release.step(p, WATCH, gone, later(600))
+        assert states(p) == {sha: "watching-ci"} and not (f.folder / "hold.json").exists()
+        assert json.loads(record(f, sha).read_text())["pr"] is None and gone.asked == [sha]
+
+
+def test_a_step_holds_the_lock_the_operators_commands_take():
+    with factory() as f:
+        p, free = release.project(), []
+        release.start(p)
+        push(f, "b.txt")
+
+        def checks(sha):
+            with (f.folder / "release.lock").open("w") as other:
+                free.append(release.proc.try_lock(other))
+
+        release.step(p, WATCH, checks)
+        assert free == [False]
+
+
 def test_only_a_success_of_every_required_check_is_green():
     both, lint = ["tests", "lint"], [("lint", "completed", "success")]
-    unread = [("(checks not read)", "pending", "pending")]
+    unread = [("(checks not read)", "pending", "pending")]  # as factory/bin/job adds it for pages it could not read
+    namesake = [("(checks not read)", "completed", "success")]
     for checks, verdict, named in (
             (GREEN + lint, "green", ""),
             (GREEN + lint + [("docs", "completed", "failure"), ("slow", "queued", None)], "green", ""),
@@ -84,6 +165,9 @@ def test_only_a_success_of_every_required_check_is_green():
             (None, "unread", ""),
             (GREEN + lint + unread, "unread", ""),
             (PENDING + unread, "unread", ""),
+            (PENDING + lint + namesake, "waiting", "tests"),
+            (GREEN + lint + namesake, "green", ""),
+            (GREEN + lint + [("(checks not read)", "queued", None)], "green", ""),
             (RED + unread, "red", "tests failure"),
             (GREEN + RED + lint, "red", "tests failure"),
             (RED + [("lint", "pending", "pending")], "red", "tests failure"),
@@ -134,6 +218,20 @@ def test_checks_that_never_turn_green_are_red_when_the_time_is_up():
         release.step(p, WATCH, checks, later(61))
         assert states(p) == {slow: "ci-red", none: "ci-red"}
         assert {r["reason"] for r in release.releases(p)} == {"ci-timeout: tests"}
+
+
+def test_the_time_runs_from_the_open_whatever_was_written_since():
+    with factory() as f:
+        p = release.project()
+        r = release.open_release(p, f.first)
+        release.write(record(f, f.first), {**r, "opened": later(-61).strftime("%Y-%m-%dT%H:%M:%SZ")})
+        release.start(p)
+        f.github(pulls=[pull(7, f.first)])
+        release.step(p, WATCH, Checks(None))  # writes the release again, with the pull request it had not found
+        r, = release.releases(p)
+        assert (r["pr"], r["state"]) == (7, "watching-ci") and r["updated"] > r["opened"], r
+        release.step(p, WATCH, Checks(PENDING))
+        assert states(p) == {f.first: "ci-red"}
 
 
 def test_checks_that_cannot_be_read_decide_nothing():
@@ -195,21 +293,13 @@ def test_an_operator_hold_stops_every_step_before_anything_else():
 
 def test_an_open_that_fails_stops_this_step_and_the_next():
     with factory() as f:
-        p, real, checks = release.project(), release.write, Checks(GREEN)
+        p, checks = release.project(), Checks(GREEN)
         release.start(p)
         sha, = push(f, "b.txt")
-
-        def full(path, data):
-            if path.name == "release.json" or not hold_fits:
-                raise OSError("disk full")
-            real(path, data)
-
         for hold_fits in (False, True):  # the hold itself may not be writable either
-            release.write = full
-            try:
+            full = ["release.json"] if hold_fits else ["release.json", "hold.json"]
+            with swapped(release, write=disk_full(release, *full)):
                 why = refused(release.step, p, WATCH, checks)
-            finally:
-                release.write = real
             assert sha in why and "disk full" in why, why
             assert (f.folder / "hold.json").exists() == hold_fits
             assert json.loads((f.folder / "cursor.json").read_text())["sha"] == f.first, "still to be opened"
@@ -220,6 +310,41 @@ def test_an_open_that_fails_stops_this_step_and_the_next():
         assert "open-failed" in cli("status").stdout and sha in cli("status").stdout
 
 
+def test_an_open_that_cannot_be_logged_leaves_no_release_and_is_made_again():
+    with factory() as f:
+        p, log = release.project(), f.folder / "releases.jsonl"
+        release.start(p)
+        sha, = push(f, "b.txt")
+        kept = log.read_bytes()
+        log.unlink()
+        log.mkdir()  # nothing can be appended to it
+        assert "releases.jsonl" in refused(release.step, p, WATCH, Checks()) and states(p) == {}
+        log.rmdir()
+        log.write_bytes(kept)
+        (f.folder / "hold.json").unlink()  # a person cleared it
+        release.step(p, WATCH, Checks())
+        log.rename(f.folder / "kept")
+        log.mkdir()
+        assert "releases.jsonl" in refused(release.step, p, WATCH, Checks(RED)), "nor is a verdict that has no row"
+        assert states(p) == {sha: "watching-ci"} and not (f.folder / "hold.json").exists()
+        log.rmdir()
+        (f.folder / "kept").rename(log)
+        release.step(p, WATCH, Checks(RED))
+        assert [(x["from"], x["to"]) for x in rows(f)] == [(None, "watching-ci"), ("watching-ci", "ci-red")]
+
+
+def test_a_cursor_that_cannot_be_written_is_refused_and_moves_later():
+    with factory() as f:
+        p = release.project()
+        release.start(p)
+        sha, = push(f, "b.txt")
+        with swapped(release, write=disk_full(release, "cursor.json")):
+            assert "disk full" in refused(release.step, p, WATCH, Checks())
+        assert states(p) == {sha: "watching-ci"} and not (f.folder / "hold.json").exists()
+        release.step(p, WATCH, Checks())
+        assert cursor(f) == sha and len(rows(f)) == 1
+
+
 def test_a_base_that_was_rewritten_is_held_for_a_person():
     with factory() as f:
         p = release.project()
@@ -228,8 +353,20 @@ def test_a_base_that_was_rewritten_is_held_for_a_person():
         f.git("reset", "-q", "--hard", f.first)
         f.commit("c.txt")
         f.git("push", "-q", "origin", "+HEAD:main")
+        hold = f.folder / "hold.json"
+        hold.write_text(json.dumps({"release": "x", "why": "ci-red", "at": "2026-12-06T02:00:00Z", "revert_pr": 124}))
         assert "rewritten" in refused(release.step, p, WATCH, Checks(GREEN)) and states(p) == {}
-        assert json.loads((f.folder / "hold.json").read_text())["why"] == "open-failed"
+        held = json.loads(hold.read_text())
+        assert (held["why"], held["operator_only"]) == ("open-failed", True) and "rewritten" in held["reason"], held
+        assert (held["release"], held["revert_pr"]) == ("x", 124), "which revert was awaited is written nowhere else"
+        before = hold.read_bytes()
+        with swapped(release, write=disk_full(release, "release.json")):
+            assert "disk full" in refused(release.cmd_open, p, f.first)
+        assert hold.read_bytes() == before, "the first reason to stop is the one a person has to see"
+        hold.unlink()
+        (f.folder / "cursor.json").write_text(json.dumps({"sha": "1" * 40, "at": "x"}))
+        refused(release.step, p, WATCH, Checks(GREEN))
+        assert not hold.exists(), "a commit git does not know says nothing about the base"
 
 
 def test_without_a_watch_block_nothing_opens_and_an_open_watch_stays():
@@ -251,7 +388,8 @@ def test_a_watch_that_was_not_started_or_could_not_judge_is_refused():
         push(f, "b.txt")
         for bad in ({}, {**WATCH, "required_checks": []}, {**WATCH, "required_checks": "tests"},
                     {**WATCH, "required_checks": [""]}, {**WATCH, "required_checks": [7]}, {**WATCH, "ci_minutes": 0},
-                    {**WATCH, "ci_minutes": "60"}, {**WATCH, "ci_minutes": True}, {"required_checks": ["tests"]}, []):
+                    {**WATCH, "ci_minutes": "60"}, {**WATCH, "ci_minutes": True}, {**WATCH, "ci_minutes": 9},
+                    {**WATCH, "ci_minutes": 241}, {**WATCH, "ci_minutes": 10 ** 12}, {"required_checks": ["tests"]}, []):
             assert "watch" in refused(release.step, p, bad, Checks(GREEN)), bad
         assert states(p) == {}, "an empty list of required checks would call every commit green"
         for broken in ('{"sha": "half', "{}", '{"sha": "main"}'):

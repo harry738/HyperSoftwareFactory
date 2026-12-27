@@ -5,14 +5,18 @@ origin and a stand-in for `gh`. test_release_revert.py and test_release_step.py 
 Run from anywhere: python factory/test_release.py
 """
 
+import functools
 import importlib.machinery
 import importlib.util
 import io
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -30,7 +34,11 @@ with (here / "gh.log").open("a") as f:
     f.write(json.dumps(a) + "\n")
 if s["hang"]:
     time.sleep(60)
-if a[0] == "api":
+if a[:2] == ["api", "user"]:
+    if "user" in s["down"]:
+        sys.exit("gh: HTTP 502")
+    print("octo-operator")
+elif a[0] == "api":
     path = a[1].removeprefix("repos/{owner}/{repo}/").split("/")
     if path[0] in s["down"]:
         sys.exit("gh: HTTP 502")
@@ -58,15 +66,37 @@ def load():
     return module
 
 
-def fixture_git(*args, cwd=None):
-    """A git call that sets up a test, never one the tests judge."""
+def patient(fn, *args, **kwargs):
+    """fn's result, asked again when Windows kept a file from git: something can hold one git just made open for a
+    moment (RM-006). Any other failure is raised."""
     for tries_left in (3, 2, 1, 0):
         try:
-            return run_git(["git", *args], cwd=cwd).stdout.strip()
-        except AssertionError as e:  # Windows: something can hold a file git just made open for a moment (RM-006)
-            if not (tries_left and "Permission denied" in str(e)):
+            return fn(*args, **kwargs)
+        except Exception as e:
+            if not (tries_left and re.search("Permission denied|unable to write", str(e))):
                 raise
             time.sleep(0.5)
+
+
+def fixture_git(*args, cwd=None):
+    """A git call that sets up a test, never one the tests judge."""
+    return patient(run_git, ["git", *args], cwd=cwd).stdout.strip()
+
+
+@functools.cache
+def template():
+    """A bare origin and its clone, whose `main` has one commit. Made once per process and copied for each test:
+    starting git is slow on Windows. (the folder, which goes when the process ends, and the commit)"""
+    made = tempfile.TemporaryDirectory(prefix="factory-release-test-")
+    origin, repo = Path(made.name) / "origin.git", Path(made.name) / "repo"
+    fixture_git("init", "-q", "--bare", "-b", "main", origin)
+    fixture_git("clone", "-q", origin, repo)
+    fixture_git("checkout", "-q", "-B", "main", cwd=repo)
+    (repo / "a.txt").write_text("a.txt\n", encoding="utf-8")
+    fixture_git("add", "a.txt", cwd=repo)
+    fixture_git("commit", "-q", "-m", "change a.txt", cwd=repo)
+    fixture_git("push", "-q", "-u", "origin", "main", cwd=repo)
+    return made, fixture_git("rev-parse", "HEAD", cwd=repo)
 
 
 @contextmanager
@@ -84,8 +114,10 @@ def factory():
                           GIT_COMMITTER_NAME="t", GIT_AUTHOR_EMAIL="t@example.test",
                           GIT_COMMITTER_EMAIL="t@example.test")
         repo, origin = work / "repo", tmp / "origin.git"
-        fixture_git("init", "-q", "--bare", "-b", "main", origin)
-        fixture_git("clone", "-q", origin, repo)
+        made, first = template()
+        shutil.copytree(Path(made.name) / "origin.git", origin)
+        shutil.copytree(Path(made.name) / "repo", repo)
+        fixture_git("remote", "set-url", "origin", origin, cwd=repo)
 
         def git(*args, cwd=repo):
             return fixture_git(*args, cwd=cwd)
@@ -106,9 +138,6 @@ def factory():
             return [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
 
         github()
-        git("checkout", "-q", "-B", "main")
-        first = commit("a.txt")
-        git("push", "-q", "-u", "origin", "main")
         yield SimpleNamespace(tmp=tmp, home=home, repo=repo, origin=origin, jobs=work / "jobs", first=first,
                               folder=work / "releases", git=git, commit=commit, github=github, calls=calls)
 
@@ -139,8 +168,10 @@ def record(f, sha):
 
 
 def rows(f):
+    """The rows of releases.jsonl that are about a release: a start of the watch leaves one that is not."""
     path = f.folder / "releases.jsonl"
-    return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+    found = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+    return [x for x in found if x["release"]]
 
 
 def refused(fn, *args, **kwargs):
@@ -151,6 +182,46 @@ def refused(fn, *args, **kwargs):
         assert type(e).__name__ == "Refused", repr(e)
         return str(e)
     raise AssertionError(f"{fn.__name__} was not refused")
+
+
+@contextmanager
+def swapped(module, **stand_ins):
+    """The module with these names replaced, and put back after."""
+    real = {name: getattr(module, name) for name in stand_ins}
+    vars(module).update(stand_ins)
+    try:
+        yield real
+    finally:
+        vars(module).update(real)
+
+
+@contextmanager
+def no_answer(release, *words, nth=1, code=124):
+    """The nth command starting with these words is not run and ends with this code, 124 for one that had no answer in
+    time. Yields the commands that matched."""
+    asked, real = [], release.call
+
+    def call(cmd, cwd):
+        if tuple(cmd[:len(words)]) == words:
+            asked.append(cmd)
+            if len(asked) == nth:
+                return subprocess.CompletedProcess(cmd, code, "", "no answer within 60 seconds")
+        return real(cmd, cwd)
+
+    with swapped(release, call=call):
+        yield asked
+
+
+def disk_full(release, *names):
+    """A stand-in for release.write that has no room for the files of these names."""
+    real = release.write
+
+    def write(path, data):
+        if path.name in names:
+            raise OSError("disk full")
+        real(path, data)
+
+    return write
 
 
 def test_opening_a_commit_twice_writes_one_release():
@@ -199,17 +270,57 @@ def test_a_commit_github_cannot_place_still_opens():
             assert (r["pr"], r["job"]) == (None, None), (state, r)
 
 
+def test_a_gh_that_cannot_be_started_is_no_answer():
+    with factory() as f:
+        os.environ["FACTORY_GH"] = "gh-that-is-not-installed"
+        res = process("open", f.first)
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert json.loads(record(f, f.first).read_text())["pr"] is None and not (f.folder / "hold.json").exists()
+
+
+def test_an_answer_from_github_in_another_shape_names_no_pull_request():
+    release = load()
+    with factory() as f:
+        p, good = release.project(), pull(7, f.first)
+        for answer, found in ((json.dumps([good]), (7, None)), (json.dumps([{**good, "base": "main"}]), (None, None)),
+                              (json.dumps([{**good, "base": ["main"]}]), (None, None)),
+                              (json.dumps([{**good, "number": True}]), (None, None)),
+                              (json.dumps([{**good, "number": "7"}]), (None, None)), ("[7]", (None, None)),
+                              ("{}", (None, None)), ("null", (None, None)), ("", (None, None)),
+                              ("[" * 200_000, (None, None))):
+            with swapped(release, gh=lambda p, *args: answer):
+                assert release.origin_of(p, f.first) == found, answer[:200]
+
+
 def test_only_a_full_sha_on_the_base_opens():
     with factory() as f:
+        f.git("tag", "-a", "v1", "-m", "x", f.first)
         f.git("checkout", "-q", "-b", "side")
+        merged = f.commit("merged.txt")
+        f.git("checkout", "-q", "main")
+        f.git("merge", "-q", "--no-ff", "-m", "Merge pull request", "side")
+        f.git("push", "-q", "origin", "main")
+        f.git("checkout", "-q", "side")
         side = f.commit("side.txt")
         f.git("checkout", "-q", "main")
-        for bad in (f.first[:12], f.first.upper(), "main", "HEAD", "0" * 40, side, f.first + "\n", "--help" + "0" * 34):
+        for bad in (f.first[:12], f.first.upper(), "main", "HEAD", "0" * 40, side, f.first + "\n", "--help" + "0" * 34,
+                    f.git("rev-parse", "v1"), merged):  # a tag's own sha, and a commit that landed inside a merge
             res = cli("open", bad)
             assert res.returncode == 1 and res.stderr.startswith("release: "), (bad, res.stdout, res.stderr)
         assert not list(f.folder.glob("*/release.json")) and not rows(f)
+        assert not (f.folder / "hold.json").exists(), "a mistyped sha stops nothing else"
         for bad in (["open"], ["open", f.first, "x"], ["advance", "x", "healthy"], ["start"], ["step"]):
             assert cli(*bad).returncode == 1, bad
+
+
+def test_an_open_that_cannot_be_written_is_held_for_a_person():
+    release = load()
+    with factory() as f:
+        p = release.project()
+        with swapped(release, write=disk_full(release, "release.json")):
+            assert "disk full" in refused(release.cmd_open, p, f.first)
+        held = json.loads((f.folder / "hold.json").read_text())
+        assert (held["why"], held["operator_only"]) == ("open-failed", True) and f.first in held["reason"], held
 
 
 ALLOWED = {
@@ -279,6 +390,28 @@ def test_a_change_that_cannot_be_logged_does_not_happen():
         (f.home / "config.json").write_text("{")  # the row could not say which policy the change was made under
         assert "config.json" in refused(release.advance, p, r, "watched")
         assert record(f, f.first).read_bytes() == before and len(rows(f)) == 1
+        (f.home / "config.json").unlink()
+        log = f.folder / "releases.jsonl"
+        kept = log.read_bytes()
+        log.unlink()
+        log.mkdir()  # nothing can be appended to it
+        try:
+            release.advance(p, r, "watched")
+        except OSError:
+            pass
+        else:
+            raise AssertionError("the change went through")
+        assert record(f, f.first).read_bytes() == before
+        second = f.commit("b.txt")
+        f.git("push", "-q", "origin", "main")
+        assert "releases.jsonl" in refused(release.open_release, p, second)
+        assert len(release.releases(p)) == 1, "no release without the row that says it was opened"
+        log.rmdir()
+        log.write_bytes(kept)
+        release.advance(p, r, "watched")
+        release.open_release(p, second)
+        assert [(x["merge_sha"], x["from"], x["to"]) for x in rows(f)] == [
+            (f.first, None, "watching-ci"), (f.first, "watching-ci", "watched"), (second, None, "watching-ci")]
 
 
 def test_an_open_that_died_before_its_record_is_opened_again():
@@ -300,6 +433,19 @@ def test_ids_sort_in_the_order_the_commits_were_opened():
         assert [r["merge_sha"] for r in release.releases(p)] == shas
 
 
+def test_a_folder_whose_name_is_not_an_id_is_named_or_left_out():
+    release = load()
+    with factory() as f:
+        p = release.project()
+        for stray in ("99991231235959-aaaaaaaaaaaa", "20261332000000-aaaaaaaaaaaa"):  # no second after it, no such month
+            (f.folder / stray).mkdir(parents=True)
+            assert stray in refused(release.open_release, p, f.first), stray
+            assert not (f.folder / "hold.json").exists(), "removing the folder is all there is to do"
+            (f.folder / stray).rmdir()
+        (f.folder / ("\u0662" * 14 + "-aaaaaaaaaaaa")).mkdir()  # digits, but not the ones an id is made of
+        assert release.open_release(p, f.first)["state"] == "watching-ci"
+
+
 def test_status_shows_the_open_releases_and_an_unreadable_record_is_an_error():
     release = load()
     with factory() as f:
@@ -313,10 +459,62 @@ def test_status_shows_the_open_releases_and_an_unreadable_record_is_an_error():
         path, good = record(f, f.first), json.loads(record(f, f.first).read_text())
         for bad in ('{"id": "half', "[]", "{}", json.dumps({**good, "state": "deployed"}),
                     json.dumps({**good, "schema_version": 2}), json.dumps({**good, "id": "other"}),
-                    json.dumps({**good, "merge_sha": "main"}), json.dumps({**good, "state": ["watched"]})):
+                    json.dumps({**good, "merge_sha": "main"}), json.dumps({**good, "state": ["watched"]}),
+                    json.dumps({**good, "schema_version": True}), json.dumps({**good, "schema_version": 1.0}),
+                    json.dumps({**good, "job": 7}), json.dumps({**good, "pr": "7"}), json.dumps({**good, "pr": True}),
+                    json.dumps({**good, "opened": "yesterday"}), json.dumps({**good, "opened": "2026-12-06T02:00:00"}),
+                    *(json.dumps({k: v for k, v in good.items() if k != gone}) for gone in good), "[" * 200_000):
             path.write_text(bad)
             res = cli("status")
-            assert res.returncode == 1 and path.parent.name in res.stderr, (bad, res.stdout, res.stderr)
+            assert res.returncode == 1 and path.parent.name in res.stderr, (bad[:500], res.stdout, res.stderr)
+
+
+def test_files_that_cannot_be_used_are_named_not_a_crash():
+    release = load()
+    with factory() as f:
+        config = f.home / "projects" / "demo" / "config.json"
+        good = json.loads(config.read_text(encoding="utf-8"))
+        for bad in ("", '{"base_branch": "ma', "[]", "{}", json.dumps({**good, "base_branch": 5}),
+                    json.dumps({**good, "base_branch": ""}), "[" * 200_000):
+            config.write_text(bad)
+            for command in (["status"], ["open", f.first]):
+                res = cli(*command)
+                assert res.returncode == 1 and "config.json" in res.stderr, (bad[:100], res.stdout, res.stderr)
+        config.write_text(json.dumps(good))
+        assert cli("status").returncode == 0
+        for name in ("hold.json", "cursor.json"):
+            (f.folder / name).write_text("[" * 200_000)
+            res = cli("status")
+            assert res.returncode == 1 and name in res.stderr, (res.stdout, res.stderr)
+            (f.folder / name).unlink()
+        shutil.rmtree(f.folder)
+        f.folder.write_text("a file where the folder belongs")
+        for command in (["status"], ["open", f.first]):
+            res = cli(*command)
+            assert res.returncode == 1 and res.stderr.startswith("release: "), (res.stdout, res.stderr)
+
+
+def test_a_file_someone_is_reading_is_written_later_or_refused():
+    release = load()
+    with factory() as f:
+        p = release.project()
+        r = release.open_release(p, f.first)
+        path = record(f, f.first)
+        before = path.read_bytes()
+
+        def command():
+            with release.locked(p):
+                release.advance(p, r, "watched")
+
+        if release.proc.WINDOWS:  # a file that is open can't be replaced there; anywhere else it can
+            with path.open("rb"):
+                assert "release.json" in refused(command)
+            assert path.read_bytes() == before and len(rows(f)) == 1
+        reader = path.open("rb")
+        threading.Timer(0.5, reader.close).start()
+        command()
+        assert [x["to"] for x in rows(f)] == ["watching-ci", "watched"]
+        reader.close()
 
 
 if __name__ == "__main__":
