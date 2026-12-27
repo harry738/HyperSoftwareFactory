@@ -18,14 +18,16 @@ file is written under a dot name and renamed into place, and only <seq>.json and
 half-written file is never seen. remote-in also holds two dot files of its own, which control ignores: the lock, and
 what the operator was last told.
 
-control must number its messages from above hermes.json's sent_through, also after `init` and `reset-state`, as Hermes
-numbers from above acked_through: a message at or below sent_through counts as sent, here and when control prunes.
+control must number its messages from above hermes.json's sent_through and above those still in out/, also after `init`
+and `reset-state`, as Hermes numbers from above acked_through: a message at or below sent_through counts as sent, here
+and when control prunes. Hermes cannot see that this rule is broken: such a message is never sent, and nothing says so.
 """
 
 import calendar
 import json
 import os
 import re
+import stat
 import sys
 import time
 from pathlib import Path
@@ -36,6 +38,9 @@ TEXT_MAX = 4096  # Telegram's own limit; as UTF-8 it leaves room in the envelope
 INBOX_MAX = 32 * 1024  # bytes; control refuses a larger envelope
 OUT_TEXT_MAX = 3500
 READ_MAX = 1 << 20  # bytes; far above any file control writes
+ACKED_MAX = 10 ** 14  # below the 15 digits of a file name, so that inbox_next can always count on from there
+REPEAT = 10_000  # how far below the last update_id one is a repeat; Telegram keeps an update for at most a day
+BAD_MAX = 1000  # names of bad outbox files kept for after a restart; control keeps no more messages than that
 SEQ = re.compile(r"[1-9][0-9]{0,14}\.json")
 STRAY = re.compile(rf"(?!{SEQ.pattern}$)[0-9]+\.json")  # 0.json, 007.json or too many digits: control writes none
 TIME = "%Y-%m-%dT%H:%M:%SZ"
@@ -92,7 +97,14 @@ def patiently(act):
 
 
 def read_json(path):
-    with open(path, "rb") as f:
+    """OSError when path is no regular file: to open a pipe waits for a writer, for ever if none comes, and a link may
+    lead out of the drop folder. What is checked is what was opened, as in the engine's own reader."""
+    flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    if not flags and path.is_symlink():  # Windows has neither; the container is Linux
+        raise OSError(f"{path.name}: a link")
+    with open(path, "rb", opener=lambda name, mode: os.open(name, mode | flags)) as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise OSError(f"{path.name}: not a regular file")
         return json.loads(f.read(READ_MAX).decode("utf-8"))
 
 
@@ -144,8 +156,6 @@ class Hermes:
             for key in ("inbox_next", "sent_through", "last_update_id", "dropped"))
         self.inbox_next = max([self.inbox_next, 1, *(seq + 1 for seq in seqs(self.inbox))])
         self.acked = 0
-        # ponytail: in memory only, so a restart names a stray file that is still there once more.
-        self.told_strays = set()
         self.recall()
         self.observe()
         self.remember()
@@ -156,13 +166,14 @@ class Hermes:
         # Until control's first heartbeat and scan, their age counts from the first start.
         self.beat_at = self.scan_at = stamp(self.clock())
         self.scan_from = stamp(0)
-        self.told_trouble, self.told_state = None, "ok"
+        # told_at: control's beat_at or scan_at when the trouble was told. bad: the outbox files named as malformed.
+        self.told_trouble, self.told_at, self.told_state, self.told_bad = None, stamp(0), "ok", set()
         try:
             told = read_json(self.told_file)
-            times = [told[key] for key in ("beat_at", "scan_at", "scan_from")]
+            times, bad = [told[key] for key in ("beat_at", "scan_at", "scan_from", "told_at")], set(told["bad"])
             if all(when(at) is not None for at in times) and told["trouble"] in TROUBLES and told["state"] in STATES:
-                self.beat_at, self.scan_at, self.scan_from = times
-                self.told_trouble, self.told_state = told["trouble"], told["state"]
+                self.beat_at, self.scan_at, self.scan_from, self.told_at = times
+                self.told_trouble, self.told_state, self.told_bad = told["trouble"], told["state"], bad
         except (FileNotFoundError, *BAD):
             pass
         self.control_state = self.told_state
@@ -171,13 +182,19 @@ class Hermes:
         # Not in hermes.json: the design fixes its fields, and control reads it.
         write_json(self.told_file, {"v": 1, "beat_at": self.beat_at, "scan_at": self.scan_at,
                                     "scan_from": self.scan_from, "trouble": self.told_trouble,
-                                    "state": self.told_state})
+                                    "told_at": self.told_at, "state": self.told_state,
+                                    "bad": sorted(self.told_bad)[:BAD_MAX]})
 
     def receive(self, update_id, sender, chat, chat_type, message_id, text, date):
-        """Write one message as an inbox envelope. False, and counted as dropped, when control could not take it.
+        """Write one message as an inbox envelope. False when none was written: control could not take it, and it is
+        counted as dropped, or it is an update that Telegram delivers again.
 
         date is the message's own time from Telegram: control refuses an old envelope as expired, so a backlog from
         while Hermes was down cannot run as if it were sent now."""
+        # Not every lower number: after a week without updates Telegram goes on from a random one, and the operator's
+        # commands would be skipped from then on.
+        if whole(update_id) and 0 <= self.last_update_id - update_id < REPEAT:
+            return False
         kept = (all(type(n) is int for n in (update_id, sender, chat, message_id, date))
                 and type(chat_type) is type(text) is str and len(text) <= TEXT_MAX)
         if kept:
@@ -228,10 +245,12 @@ class Hermes:
             beat = read_json(self.beat_file)
             at, state, acked, scan = beat["at"], beat["state"], beat["acked_through"], beat.get("scan")
             when(at)
-            if not whole(beat["v"]) or beat["v"] != 1 or state not in STATES or not whole(acked):
+            if not whole(beat["v"]) or beat["v"] != 1 or state not in STATES or not whole(acked) or acked >= ACKED_MAX:
                 return
         except (OSError, *BAD):
             return
+        gap, last_scan = when(at) - when(self.beat_at) > self.silent, self.scan_at
+        was_idle = self.told_trouble == "silent" or self.control_state in OFF
         self.beat_at, self.control_state, self.acked = at, state, acked
         self.inbox_next = max(self.inbox_next, acked + 1)  # control refuses a seq it has already passed
         try:
@@ -239,22 +258,29 @@ class Hermes:
             self.scan_at = scan["at"]
         except BAD:  # no scan yet
             pass
+        # A control that is up and on again gets silent_minutes for its first scan. After a gap in the heartbeats it may
+        # have just come up, also when it was Hermes that was away. That counts only once per scan or outage, or a
+        # Hermes that always polls this late would never tell. scan_from > at: the clock was set back.
+        if (state in OFF or self.scan_from > at
+                or gap and self.scan_at <= last_scan and (was_idle or self.scan_from <= last_scan)):
+            self.scan_from = at
 
     def report(self):
         """Tell the operator once when control goes silent, stops scanning or is back, and once per bad state."""
-        now = self.clock()
-        # abs: a time far in the future must not count as fresh until then
-        silent = abs(now - when(self.beat_at)) > self.silent
-        if silent or self.control_state in OFF or self.scan_from > stamp(now):  # the last: the clock was set back
-            self.scan_from = stamp(now)  # a control that is up and on again gets silent_minutes for its first scan
+        # abs: a time far in the future must not count as fresh until then. Once told, only a new heartbeat ends it: a
+        # clock that is set back makes the old one look fresh again.
+        silent = (abs(self.clock() - when(self.beat_at)) > self.silent
+                  or (self.told_trouble, self.told_at) == ("silent", self.beat_at))
         scanned = max(self.scan_at, self.scan_from)
         # Against the heartbeat, not the clock: a control that stops is silent, and its last scan is always the older.
-        late = abs(when(self.beat_at) - when(scanned)) > self.silent
+        # Once told, only a new scan ends it, or that control is switched off.
+        late = (abs(when(self.beat_at) - when(scanned)) > self.silent or self.control_state not in OFF
+                and (self.told_trouble, self.told_at) == ("not scanning", self.scan_at))
         trouble = "silent" if silent else "not scanning" if late else None
         if trouble != self.told_trouble:
             self.send(f"factory {trouble} since {self.beat_at if silent else scanned}" if trouble else "factory back")
             # ponytail: a stop between these lines says it once more after the restart, which beats not saying it.
-            self.told_trouble = trouble
+            self.told_trouble, self.told_at = trouble, self.beat_at if silent else self.scan_at
             self.remember()
         if self.control_state != self.told_state:
             if STATES[self.control_state]:
@@ -265,30 +291,34 @@ class Hermes:
     def send_outbox(self):
         """Send what waits in remote-out/out, at most SEND_MAX messages. True when that leaves some."""
         # Listed twice: a listing made while control renames files in may show a message and miss an earlier one, but
-        # every message up to the newest one seen was there before the second listing began.
-        newest = max(seqs(self.outbox), default=0)
-        waiting = [(f"{seq}.json", seq) for seq in seqs(self.outbox) if self.sent_through < seq <= newest]
-        strays = set(listing(self.outbox, STRAY))
-        self.told_strays &= strays
-        waiting += [(name, None) for name in sorted(strays - self.told_strays)]
+        # every message up to the newest one seen was there before the second listing began. A bad file is not that
+        # newest one: its number may be far above every message.
+        newest = max((seq for seq in seqs(self.outbox) if f"{seq}.json" not in self.told_bad), default=0)
+        there = {f"{seq}.json": seq for seq in seqs(self.outbox) if seq > self.sent_through}
+        there.update(dict.fromkeys(sorted(listing(self.outbox, STRAY))))
+        self.told_bad &= there.keys()
+        waiting = [(name, seq) for name, seq in there.items()
+                   if name not in self.told_bad and (seq is None or seq <= newest)]
         for name, seq in waiting[:SEND_MAX]:
-            if seq is None:
-                self.send(f"outbox file {name} is malformed and was not sent")
-                self.told_strays.add(name)
-                continue
             try:
-                text = self.outbox_text(seq)
+                text = seq and self.outbox_text(seq)
             except FileNotFoundError:  # control pruned it over its cap, and says how many it dropped
                 continue
-            self.send(text)
-            # ponytail: a stop between these lines sends this one message twice, which beats losing an alert.
-            self.sent_through = seq
-            self.save()
+            # ponytail: a stop between a send and what follows it sends that message twice, which beats losing an alert.
+            if text:
+                self.send(text)
+                self.sent_through = seq
+                self.save()
+            else:
+                # sent_through stays: moved to a number that is no message's, it would hide every later one below it.
+                self.send(f"outbox {f'message {seq}' if seq else f'file {name}'} is malformed and was not sent")
+                self.told_bad.add(name)
+                self.remember()
         return len(waiting) > SEND_MAX
 
     def outbox_text(self, seq):
-        """A message's text, or a line saying it is malformed: an alert is never skipped unnoticed, and one that cannot
-        be read does not hold back the ones after it."""
+        """A message's text, or None when it is malformed, which send_outbox says: an alert is never skipped unnoticed,
+        and one that cannot be read does not hold back the ones after it."""
         try:
             m = patiently(lambda: read_json(self.outbox / f"{seq}.json"))
             text = m["text"]
@@ -300,7 +330,7 @@ class Hermes:
             raise
         except (OSError, *BAD):
             pass
-        return f"outbox message {seq} is malformed and was not sent"
+        return None
 
 
 if __name__ == "__main__":

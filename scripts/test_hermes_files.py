@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -75,7 +76,10 @@ class Case:
         return json.loads((self.remote_in / "hermes.json").read_text(encoding="utf-8"))
 
 
-def message(h, text="/status", update_id=918273645, date=START):
+def message(h, text="/status", update_id=None, date=START):
+    """One operator message; without an update_id, Telegram's next one."""
+    if update_id is None:
+        update_id = h.last_update_id + 1
     return h.receive(update_id=update_id, sender=123456789, chat=987654321, chat_type="private", message_id=77,
                      text=text, date=date)
 
@@ -92,7 +96,7 @@ def raises(kind, call):
 
 def test_an_envelope_has_the_designs_fields():
     case = Case()
-    assert message(case.hermes(), "/stop alpha 004-dark-mode") is True
+    assert message(case.hermes(), "/stop alpha 004-dark-mode", update_id=918273645) is True
     assert case.envelope(1) == {
         "v": 1, "seq": 1, "at": hermes.stamp(START), "source": "telegram", "update_id": 918273645,
         "from": 123456789, "chat": 987654321, "chat_type": "private", "message_id": 77,
@@ -174,14 +178,15 @@ def test_text_that_is_not_utf8_and_wrong_types_are_dropped_not_raised():
     assert message(h, "/status", date=True) is False
     assert h.receive(5, "123", 1, "private", 1, "/status", START) is False
     assert h.receive(6, 123, 1, None, 1, "/status", START) is False
-    assert case.inbox() == [] and h.dropped == 6 and h.inbox_next == 1
+    assert message(h, "/status", update_id="7") is False
+    assert case.inbox() == [] and h.dropped == 7 and h.inbox_next == 1
     assert message(h) and case.inbox() == ["1.json"]
 
 
 def test_an_envelope_control_would_refuse_for_its_size_is_dropped():
     case = Case()
     h = case.hermes()
-    good = {"update_id": 5, "sender": 123, "chat": 456, "chat_type": "private", "message_id": 7, "text": "/status",
+    good = {"sender": 123, "chat": 456, "chat_type": "private", "message_id": 7, "text": "/status",
             "date": START}
     digits = 10 ** 3999
     for n, over in enumerate([
@@ -189,10 +194,11 @@ def test_an_envelope_control_would_refuse_for_its_size_is_dropped():
             {"text": "\x01" * 4096, "chat_type": "x" * 8_300},  # each of them alone fits
             {"text": "\x01" * 4096, "update_id": digits, "sender": digits, "chat": digits, "message_id": digits},
             {"update_id": 10 ** 5000}, {"sender": -10 ** 5000}, {"message_id": 10 ** 5000}], 1):  # json refuses these
-        assert h.receive(**{**good, **over}) is False, n
+        last = h.last_update_id if "update_id" in over else n  # one that no counter reaches is not kept
+        assert h.receive(**{**good, "update_id": n, **over}) is False, n
         assert case.inbox() == [] and h.inbox_next == 1, n
-        assert (case.state()["dropped"], case.state()["last_update_id"]) == (n, 5), n
-    assert h.receive(**{**good, "date": 10 ** 5000}) is True, "a date later than now counts as now"
+        assert (case.state()["dropped"], case.state()["last_update_id"]) == (n, last), n
+    assert h.receive(**{**good, "update_id": 7, "date": 10 ** 5000}) is True, "a date later than now counts as now"
     assert case.inbox() == ["1.json"]
 
 
@@ -205,6 +211,30 @@ def test_an_envelope_carries_the_messages_own_time():
     message(h, date=-1)
     assert [case.envelope(n)["at"] for n in (1, 2, 3)] == [
         hermes.stamp(START - 3600), hermes.stamp(START), "1970-01-01T00:00:00Z"]
+
+
+def test_an_update_that_telegram_delivers_twice_is_one_envelope():
+    case = Case()
+    h = case.hermes()
+    assert message(h, "/ok abc 123456", update_id=10) is True
+    for update_id in (10, 10, 5):  # 5 came before 10, so it was here before
+        assert message(h, "/ok abc 123456", update_id=update_id) is False
+    h = case.hermes()
+    assert message(h, "/ok abc 123456", update_id=10) is False, "also after a restart"
+    assert message(h, "\ud800", update_id=11) is False and message(h, "\ud800", update_id=11) is False
+    assert case.inbox() == ["1.json"] and h.inbox_next == 2
+    assert (case.state()["last_update_id"], case.state()["dropped"]) == (11, 1), "a repeat is not counted as dropped"
+    assert message(h, update_id=12) is True and case.inbox() == ["1.json", "2.json"]
+
+
+def test_a_command_after_a_quiet_week_is_not_taken_for_a_repeat():
+    # Telegram's Bot API: with no update for a week, the next update_id is random, so it may be far below the last one.
+    case = Case()
+    h = case.hermes()
+    message(h, update_id=918273645)
+    assert message(h, "/pause all", update_id=40_000) is True and message(h, "/pause all", update_id=40_000) is False
+    assert [case.envelope(n)["update_id"] for n in (1, 2)] == [918273645, 40_000] and h.last_update_id == 40_000
+    assert message(h, "/status", update_id=40_001) is True
 
 
 def test_after_a_restart_no_seq_is_reused():
@@ -244,7 +274,8 @@ def test_a_heartbeat_first_seen_later_still_lifts_the_next_seq():
 
 def test_an_acked_through_no_counter_reaches_is_refused():
     # Taken once, it would lift inbox_next, which hermes.json keeps: past 250 digits no envelope has a file name.
-    for digits in (16, 30, 300, 4300, 5000):
+    # 15 nines have a file name, but the seq after them has none.
+    for digits in (15, 16, 30, 300, 4300, 5000):
         case = Case()
         h = case.hermes()
         case.write(case.remote_out / "heartbeat.json", '{"v": 1, "at": "%s", "state": "flooded", "acked_through": %s}'
@@ -256,6 +287,15 @@ def test_an_acked_through_no_counter_reaches_is_refused():
         case.now += 16 * MINUTE
         h.tick()
         assert case.sent == [f"factory silent since {hermes.stamp(START)}"], (digits, "a bad heartbeat is not fresh")
+
+
+def test_the_largest_acked_through_that_is_taken_leaves_room_for_more_seqs():
+    case = Case()
+    case.beat(acked=10 ** 14 - 1)
+    for n in range(3):
+        assert message(case.hermes(), f"/job alpha {n}")
+    assert case.inbox() == [f"{10 ** 14 + n}.json" for n in range(3)]
+    assert [case.envelope(10 ** 14 + n)["text"] for n in range(3)] == [f"/job alpha {n}" for n in range(3)]
 
 
 def test_a_second_hermes_on_the_same_folders_is_refused():
@@ -531,6 +571,130 @@ def test_a_message_that_is_held_for_a_moment_is_still_sent():
         assert case.sent == ["m1", "m2"] and len(calls) == 2, (error, case.sent)
 
 
+def test_a_malformed_message_with_a_high_number_does_not_hide_the_ones_below_it():
+    # sent_through passes what was sent. Moved to the number of a junk file, it would hide every later alert for good.
+    top = "9" * 15
+    named = f"outbox message {top} is malformed and was not sent"
+    well_formed = {"v": 1, "seq": 2, "at": hermes.stamp(START), "kind": "alert", "reply_to": None, "severity": "high",
+                   "key": "k", "text": "two"}
+    for junk in ("junk", well_formed):  # the second is message 2 under a wrong name
+        case = Case()
+        case.beat()
+        case.outbox(1, "one")
+        h = case.hermes()
+        h.tick()
+        case.write(case.remote_out / "out" / f"{top}.json", junk)
+        h.tick()
+        assert case.state()["sent_through"] == 1, "control must not prune a message that was not sent"
+        case.outbox(2, "two")
+        case.outbox(3, "three")
+        h.tick()
+        h = case.hermes()
+        h.tick()
+        assert case.sent == ["one", named, "two", "three"] and case.state()["sent_through"] == 3, case.sent
+        case.outbox(4, "four")
+        h.tick()
+        assert case.sent[4:] == ["four"], case.sent
+
+
+def test_a_junk_file_with_a_high_number_does_not_hide_a_torn_listing():
+    case = Case()
+    case.beat()
+    case.write(case.remote_out / "out" / f"{'9' * 15}.json", "junk")
+    h, real, calls = case.hermes(), hermes.seqs, []
+    h.tick()
+
+    def torn(folder):
+        found = real(folder)
+        if folder.name == "out":
+            calls.append(1)
+            if len(calls) == 1:
+                for n in (1, 2):
+                    case.outbox(n, f"m{n}")
+            elif len(calls) == 2:
+                found.remove(1)
+        return found
+
+    hermes.seqs = torn
+    try:
+        h.tick()
+        h.tick()
+    finally:
+        hermes.seqs = real
+    assert case.sent[1:] == ["m1", "m2"], case.sent
+
+
+def test_a_bad_outbox_file_is_named_once_also_across_a_restart_and_again_when_it_comes_back():
+    for name, called in (("5.json", "message 5"), ("007.json", "file 007.json")):
+        case, said = Case(), f"outbox {called} is malformed and was not sent"
+        case.beat()
+        case.write(case.remote_out / "out" / name, "{")
+        for _ in range(3):
+            h = case.hermes()
+            h.tick()
+        h.tick()
+        assert case.sent == [said], case.sent
+        (case.remote_out / "out" / name).unlink()
+        h.tick()
+        case.write(case.remote_out / "out" / name, "{")
+        h.tick()
+        h.tick()
+        assert case.sent == [said] * 2, case.sent
+
+
+def test_more_bad_files_than_are_kept_do_not_stop_hermes():
+    # The file that keeps their names has a size limit, and one over it must not end every tick.
+    case = Case()
+    case.beat()
+    h = case.hermes()
+    h.told_bad = {f"{n:0250}.json" for n in range(6000)}
+    h.remember()
+    case.hermes().tick()
+    assert case.sent == []
+
+
+def test_a_link_in_the_outbox_is_not_followed():
+    # It may lead out of the drop folder, so it is not a message from control.
+    case = Case()
+    case.beat()
+    case.outbox(2, "from outside the drop folder")
+    os.replace(case.remote_out / "out" / "2.json", case.dir / "outside.json")
+    try:
+        os.symlink(case.dir / "outside.json", case.remote_out / "out" / "2.json")
+    except OSError:  # Windows without the right to make links
+        return
+    case.outbox(3, "three")
+    case.hermes().tick()
+    assert case.sent == ["outbox message 2 is malformed and was not sent", "three"], case.sent
+
+
+def test_a_pipe_does_not_hang_a_tick():
+    # Opening one for reading waits until something opens it for writing.
+    if not hasattr(os, "mkfifo"):  # Windows has none
+        return
+
+    def tick(h, pipe):
+        done = threading.Event()
+        threading.Thread(target=lambda: (h.tick(), done.set()), daemon=True).start()
+        if not done.wait(20):
+            os.close(os.open(pipe, os.O_RDWR))  # lets the thread go on
+            raise AssertionError(f"{pipe.name}: the tick hangs")
+
+    case = Case()
+    case.beat()
+    case.outbox(1, "one")
+    case.outbox(3, "three")
+    os.mkfifo(case.remote_out / "out" / "2.json")
+    h = case.hermes()
+    tick(h, case.remote_out / "out" / "2.json")
+    assert case.sent == ["one", "outbox message 2 is malformed and was not sent", "three"], case.sent
+    (case.remote_out / "heartbeat.json").unlink()
+    os.mkfifo(case.remote_out / "heartbeat.json")
+    case.now += 16 * MINUTE
+    tick(h, case.remote_out / "heartbeat.json")
+    assert case.sent[3:] == [f"factory silent since {hermes.stamp(START)}"], case.sent
+
+
 def test_a_file_name_that_is_a_number_but_no_seq_is_named_once():
     # Each matches the design's ^[0-9]+\.json$. Taken as the number it stands for, 007.json would open 7.json, and one
     # name of many digits would lift sent_through past every later message.
@@ -563,6 +727,9 @@ def test_a_backlog_is_sent_in_parts_so_the_inbox_is_polled_in_between():
     case.fail_on = None
     assert h.tick() is False and case.sent == [f"m{n}" for n in range(1, 46)]
     assert h.tick() is False
+    for n in range(46, 66):
+        case.outbox(n, f"m{n}")
+    assert h.tick() is False and len(case.sent) == 65, "20 waited and 20 were sent: nothing more waits"
 
 
 def test_a_malformed_outbox_message_is_named_and_does_not_block_the_next():
@@ -681,7 +848,9 @@ def test_what_was_told_is_kept_in_a_dot_file_and_a_damaged_one_counts_as_none():
     assert ".told.json" in own and all(n.startswith(".") and not n.endswith(".tmp") for n in own), own
     good = json.loads((case.remote_in / ".told.json").read_text(encoding="utf-8"))
     good["trouble"] = "silent"  # believed in part, a damaged copy would give a "factory back"
-    for bad in ("", "{", "[]", {}, {**good, "beat_at": None}, {**good, "scan_at": "now"}, {**good, "scan_from": 5},
+    for bad in ("", "{", "[]", {}, {**good, "bad": None}, {**good, "bad": [[]]}, {**good, "told_at": "now"},
+                {k: v for k, v in good.items() if k != "told_at"}, {**good, "beat_at": None},
+                {**good, "scan_at": "now"}, {**good, "scan_from": 5},
                 {**good, "trouble": "fine"}, {**good, "trouble": []}, {**good, "state": "fine"}, {**good, "state": []}):
         case = Case()
         case.write(case.remote_in / ".told.json", bad)
@@ -750,6 +919,111 @@ def test_a_control_that_is_off_or_misconfigured_gets_one_message_and_no_scan_ale
             case.beat(scan=scan)
             h.tick()
             assert case.sent[1:] == [f"factory not scanning since {last_off}"], (state, scan, case.sent)
+
+
+def test_a_control_that_is_on_again_gets_its_first_scan_time_also_across_a_restart():
+    case = Case()
+    scan = {"at": hermes.stamp(START - 10), "ok": True, "errors": {}}
+    for minute in range(30):  # off for 20 minutes, then on
+        case.beat(state="disabled" if minute < 20 else "ok", scan=scan)
+        case.hermes().tick()
+        case.now += MINUTE
+    assert case.sent == ["remote disabled"], case.sent
+
+
+def test_a_control_that_came_up_while_hermes_was_away_gets_silent_minutes_for_its_first_scan():
+    old = {"at": hermes.stamp(START), "ok": True, "errors": {}}
+    for restart in (True, False):  # Hermes was down; it was held up
+        for scan in (None, old):
+            case = Case()
+            case.beat()
+            h = case.hermes()
+            h.tick()
+            case.now += 20 * MINUTE
+            up = case.now
+            for _ in range(16):
+                case.beat(scan=scan)
+                h = case.hermes() if restart else h
+                h.tick()
+                case.now += MINUTE
+            assert case.sent == [], (restart, scan, case.sent)
+            case.beat(scan=scan)
+            h.tick()
+            assert case.sent == [f"factory not scanning since {hermes.stamp(up)}"], (restart, scan, case.sent)
+            case.now += 20 * MINUTE  # away again: that is no scan, so nothing is back
+            case.beat(scan=scan)
+            h.tick()
+            assert len(case.sent) == 1, (restart, scan, case.sent)
+            case.beat()
+            h.tick()
+            assert case.sent[1:] == ["factory back"], (restart, scan, case.sent)
+
+
+def test_the_first_scan_time_also_holds_when_hermes_had_seen_control_down_or_off():
+    for state, said in (("ok", [f"factory silent since {hermes.stamp(START)}"]), ("disabled", ["remote disabled"])):
+        for restart in (True, False):
+            case = Case()
+            case.beat()
+            h = case.hermes()
+            h.tick()
+            case.now += 16 * MINUTE
+            if state != "ok":
+                case.beat(state=state, scan=None)
+            h.tick()
+            assert case.sent == said, (state, restart, case.sent)
+            case.now += 20 * MINUTE  # Hermes is away, and control comes up or is switched on
+            case.beat(scan=None)
+            h = case.hermes() if restart else h
+            h.tick()
+            assert case.sent == said + ["factory back"] * (state == "ok"), (state, restart, case.sent)
+
+
+def test_a_hermes_that_polls_later_than_silent_minutes_still_says_not_scanning():
+    case = Case()
+    h = case.hermes(silent_minutes=1)
+    for _ in range(4):
+        case.beat(scan=None)
+        h.tick()
+        case.now += 61
+    assert len(case.sent) == 1 and case.sent[0].startswith("factory not scanning since "), case.sent
+
+
+def test_a_clock_set_back_in_an_outage_is_not_a_recovery():
+    for restart in (False, True):
+        case = Case()
+        case.beat()
+        h = case.hermes()
+        h.tick()
+        silent = f"factory silent since {hermes.stamp(START)}"
+        for step in (20, -10, 6, -30, 3, 60):  # control is down all the time: its heartbeat stays the same
+            case.now += step * MINUTE
+            h = case.hermes() if restart else h
+            h.tick()
+            assert case.sent == [silent], (restart, step, case.sent)
+        case.now = START + 5 * MINUTE  # a new heartbeat is a recovery, also by a clock that was set back
+        case.beat()
+        h.tick()
+        assert case.sent == [silent, "factory back"], (restart, case.sent)
+        case.now += 16 * MINUTE
+        h.tick()
+        assert case.sent[2:] == [f"factory silent since {hermes.stamp(START + 5 * MINUTE)}"], (restart, case.sent)
+
+
+def test_a_clock_set_back_is_not_a_scan():
+    # The same for a control that beats and does not scan: only a scan ends that.
+    for scan in ({"at": hermes.stamp(START), "ok": True, "errors": {}}, None):
+        for restart in (False, True):
+            case = Case()
+            h = case.hermes()
+            for step in (0, 5, 5, 6, -10, 6, -30, 3, 14, 14):
+                case.now += step * MINUTE
+                case.beat(scan=scan)
+                h = case.hermes() if restart else h
+                h.tick()
+            assert case.sent == [f"factory not scanning since {hermes.stamp(START)}"], (scan, restart, case.sent)
+            case.beat()
+            h.tick()
+            assert case.sent[1:] == ["factory back"], (scan, restart, case.sent)
 
 
 def test_a_scan_time_far_in_the_future_does_not_count_as_fresh():
@@ -832,9 +1106,11 @@ def test_no_scan_yet_counts_from_the_start_of_hermes():
         case.beat(state="flooded", scan=scan)
         h.tick()
         assert case.sent == ["remote inbox flooded"], (scan, case.sent)
-        case.now += 16 * MINUTE
-        case.beat(state="flooded", scan=scan)
-        h.tick()
+        for minute in range(1, 17):
+            assert case.sent[1:] == [], (scan, minute, case.sent)
+            case.now += MINUTE
+            case.beat(state="flooded", scan=scan)
+            h.tick()
         assert case.sent[1:] == [f"factory not scanning since {hermes.stamp(START)}"], (scan, case.sent)
 
 
