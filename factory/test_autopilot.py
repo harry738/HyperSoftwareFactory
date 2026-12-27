@@ -185,6 +185,46 @@ def test_a_metrics_folder_inside_the_factory_home_or_around_it_is_refused():
         assert "absolute" in ap.autopilot_problem(DRY, central(metrics_dir=str(home.parent / "a\0b")), home)
 
 
+def test_another_name_of_a_folder_inside_the_home_is_refused_too():
+    with factory_home() as conf:
+        ap, home, out = load(), conf.parents[1].resolve(), conf.parents[2].resolve() / "points"
+        out.mkdir()
+        if os.name == "nt":
+            share = lambda path: "\\\\localhost\\" + str(path).replace(":", "$", 1)
+            spellings = [lambda path: "\\\\?\\" + str(path), lambda path: "\\\\.\\" + str(path)]
+            spellings += [share] if os.path.isdir(share(home)) else []  # only an administrator has it
+        else:
+            (home.parent / "link").symlink_to(home.parent)
+            spellings = [lambda path: str(home.parent / "link" / path.relative_to(home.parent))]
+        for spell in spellings:
+            for bad in (home, home / "projects" / "demo", home / "not" / "there", home.parent):
+                got = ap.autopilot_problem(DRY, central(metrics_dir=spell(bad)), home)
+                assert got and got.startswith("central autopilot.metrics_dir:"), (spell(bad), got)
+            assert ap.autopilot_problem(DRY, central(metrics_dir=spell(out)), home) is None, spell(out)
+
+
+def test_a_metrics_folder_that_cannot_be_looked_up_is_refused_by_name():
+    def loop(conf, given=None):
+        path = conf.parents[2] / "metrics"  # the default; the collector's, so anything may be there
+        path.symlink_to(path)
+
+    nothing = lambda conf: None
+    for make, given in ([(nothing, {"metrics_dir": "C:\\a?b"})] if os.name == "nt" else  # a link needs an administrator
+                        [(loop, {}), (nothing, {"metrics_dir": "/\ud800"})]):
+        with factory_home(DRY, central(**given)) as conf:
+            make(conf)
+            out, code = said(load().main, ["check"])
+            assert code == 1 and "central autopilot.metrics_dir:" in out, (given, out)
+            out, code = said(load().main, ["bar"])
+            assert code == 0 and "bar: not met" in out, (given, out)
+            said(load().step, 0, "ab" * 8, 0)
+            row = lines(conf / "autopilot" / "runs.jsonl")[-1]
+            assert (row["step"], row["check"]) == ("gate", "config") and "metrics_dir" in row["reason"], row
+            if not given:  # nothing looks at the folder while the autopilot is off
+                configure(conf, {}, CENTRAL)
+                assert said(load().main, ["check"])[1] == 0
+
+
 def test_a_home_named_metrics_is_refused_only_once_something_would_read_the_default_folder():
     with factory_home() as conf:
         ap, home = load(), conf.parents[2] / "metrics"  # the default, <home>/../metrics, is the home itself
@@ -352,14 +392,40 @@ def test_the_central_allowance_and_other_settings_decide_the_switch_too():
 
 
 def test_a_dry_run_that_the_rules_refused_is_no_evidence():
-    with factory_home() as conf:
-        history(conf, *["dry-run"] * 25)
-        ledger = conf / "autopilot" / "runs.jsonl"
-        rows = lines(ledger)
-        rows[14].update(outcome="refused", check="config")  # dry-run in the file, off in effect
-        rows[20].update(outcome="refused", check="budget")  # a dry run like any other: the sync is what counts
-        put(ledger, *rows)
-        assert load().bar()["syncs"] == 10
+    # config: dry-run in the file, off in effect. The others: the sync itself failed, or the autopilot did nothing.
+    for check in ("config", "policy", "stop-file", "state", "stopped", "sync", "mismatch"):
+        with factory_home() as conf:
+            history(conf, *["dry-run"] * 25)
+            ledger = conf / "autopilot" / "runs.jsonl"
+            rows = lines(ledger)
+            rows[14].update(outcome="refused", check=check)
+            # dry runs like any other: the sync is what counts, and the gate had looked at it before these two
+            rows[20].update(outcome="refused", check="budget")
+            rows[22].update(outcome="refused", check="quota")
+            put(ledger, *rows)
+            assert load().bar()["syncs"] == 10, check
+
+
+def test_a_run_whose_step_was_refused_ends_the_count_of_dry_runs():
+    def stop_file(conf):
+        return conf.parents[1] / "work" / "demo" / "stop", ""
+    for args, make in (((1, 0), None), ((0, 3), None), ((0, 0), stop_file),
+                       ((0, 0), lambda conf: (conf / "autopilot" / "stopped.json", "{}")),
+                       ((0, 0), lambda conf: (conf / "autopilot" / "judgements.jsonl", "not json\n"))):
+        with factory_home() as conf:
+            history(conf, *["dry-run"] * 19)
+            for n, (sync_exit, policy_exit) in enumerate((args, (0, 0)), 19):
+                line = {"time": at(n), "origin": "run", "outcome": "ok", "mismatches": dict(ZERO), "run": f"{n:016x}"}
+                put(conf / "roadmap.runs.jsonl", *lines(conf / "roadmap.runs.jsonl"), line)
+                path, text = make(conf) if make and n == 19 else (None, None)
+                if path:
+                    path.write_text(text, encoding="utf-8")
+                said(load().step, sync_exit, line["run"], policy_exit)
+                if path:
+                    path.unlink()
+            last = [r for r in lines(conf / "autopilot" / "runs.jsonl") if r["step"] == "gate"][-2:]
+            assert [r["outcome"] for r in last] == ["refused", "ok"], last
+            assert load().bar()["syncs"] == 1, last[0]
 
 
 def test_the_same_run_nonce_counts_once():
@@ -535,18 +601,85 @@ def test_control_characters_in_a_draft_do_not_reach_the_terminal():
         assert code == 0 and "second line" in out and not set(out).intersection("\x1b\x07\r"), repr(out)
 
 
+def meet_the_bar(conf):
+    """Twenty dry runs, a full spot-check and ten judged drafts, and then mode `on`."""
+    status_file(conf)
+    draft_files(conf, 10)
+    ap = load()
+    said(ap.main, ["spot-check"])
+    for i in drawn(conf):
+        judge(ap, i, "accurate")
+    for n in range(1, 11):
+        judge(ap, f"D-2026-01-02-{n:03}", "acceptable")
+    history(conf, *["dry-run"] * 20)
+    revisions(conf, (at(0), DRY, CENTRAL), (at(20), ON, CENTRAL))
+
+
+def test_a_sync_that_drifted_stops_a_later_run_when_its_own_could_not():
+    def run(conf, n, clean=True, sync_exit=0, policy_exit=0, ap=None):
+        """Run n: its sync line and its step. Returns the step's last gate row."""
+        line = {"time": at(20 + n), "origin": "run", "outcome": "ok", "run": f"{n:x}" * 16,
+                "mismatches": dict(ZERO) if clean else {**ZERO, "4": 1, "total": 1}}
+        put(conf / "roadmap.runs.jsonl", *lines(conf / "roadmap.runs.jsonl"), line)
+        said((ap or load()).step, sync_exit, line["run"], policy_exit)
+        return [r for r in lines(conf / "autopilot" / "runs.jsonl") if r["step"] in ("gate", "lock")][-1]
+
+    def lock_held(conf, **sync):
+        ap = load()
+        with open(conf / "autopilot" / "autopilot.lock", "w") as held:
+            assert ap.proc.try_lock(held)
+            assert run(conf, 1, ap=ap, **sync)["reason"] == "locked"
+
+    def dies(error):
+        def make(conf):
+            ap = load()
+
+            def stop(*a):
+                raise error
+            ap.stop = stop
+            with contextlib.suppress(KeyboardInterrupt):
+                run(conf, 1, clean=False, ap=ap)
+        return make
+
+    stop_path = lambda conf: conf / "autopilot" / "stopped.json"
+    for missed, by_hand in ((lambda conf: lock_held(conf, clean=False), False),
+                            (lambda conf: lock_held(conf, sync_exit=1), True),
+                            (dies(KeyboardInterrupt), False), (dies(OSError("disk full")), True),
+                            (lambda conf: run(conf, 1, clean=False, policy_exit=2), False)):
+        with factory_home() as conf:
+            meet_the_bar(conf)
+            missed(conf)
+            assert not stop_path(conf).exists()
+            row = run(conf, 2)
+            assert (row["outcome"], row["check"]) == ("refused", "drift") and "1" * 16 in row["reason"], row
+            assert "sync" in json.loads(stop_path(conf).read_text(encoding="utf-8"))["reason"]
+            run(conf, 3, clean=False)  # still drifting while it is stopped
+            if by_hand:
+                stop_path(conf).unlink()
+            else:
+                out, code = said(load().main, ["resume"])
+                assert code == 0 and "2 roadmap sync(s)" in out and "3" * 16 in out, out
+                assert said(load().main, ["resume", out.split()[-1]])[1] == 0
+            for n in (4, 5):
+                assert run(conf, n)["outcome"] == "ok", "a resume covers the two before it"
+            assert run(conf, 6, clean=False)["check"] == "mismatch" and stop_path(conf).exists()
+
+
+def test_a_run_that_synced_twice_goes_by_its_last_line():
+    with factory_home() as conf:
+        meet_the_bar(conf)
+        for n in (1, 2):
+            both = [{"time": at(20 + n), "origin": "run", "outcome": "ok", "run": f"{n:x}" * 16, "mismatches": m}
+                    for m in ({**ZERO, "total": 1}, dict(ZERO))]
+            put(conf / "roadmap.runs.jsonl", *lines(conf / "roadmap.runs.jsonl"), *both)
+            said(load().step, 0, f"{n:x}" * 16, 0)
+            row = [r for r in lines(conf / "autopilot" / "runs.jsonl") if r["step"] == "gate"][-1]
+            assert row["outcome"] == "ok", row
+
+
 def test_bar_only_reads_and_the_gate_opens_once_it_is_met():
     with factory_home() as conf:
-        status_file(conf)
-        draft_files(conf, 10)
-        ap = load()
-        said(ap.main, ["spot-check"])
-        for i in drawn(conf):
-            judge(ap, i, "accurate")
-        for n in range(1, 11):
-            judge(ap, f"D-2026-01-02-{n:03}", "acceptable")
-        history(conf, *["dry-run"] * 20)
-        revisions(conf, (at(0), DRY, CENTRAL), (at(20), ON, CENTRAL))
+        meet_the_bar(conf)
         ap, before = load(), files(conf.parents[2])
         out, code = said(ap.main, ["bar"])
         assert code == 0 and "bar: met" in out and files(conf.parents[2]) == before, out

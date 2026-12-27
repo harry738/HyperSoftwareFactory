@@ -184,6 +184,39 @@ def test_one_metric_file_that_cannot_be_read_leaves_the_others_alone():
             assert row["points_skipped"] == 1 and "aa: " in row["metrics_unread"][0], row
 
 
+def test_a_measured_metric_stands_until_there_is_a_fuller_or_another_measurement():
+    before, after = [(26, 1), (24, 1), (21, 1)], [(19, 2), (17, 2), (14, 2)]
+    path = lambda w: w.at / "metrics" / "demo" / "checkout_conversion.jsonl"
+
+    def folder(w):
+        path(w).unlink()
+        path(w).mkdir()
+
+    for lose in (lambda w: path(w).unlink(), folder, lambda w: measure(w, *after), lambda w: measure(w, *before, *after[:2]),
+                 lambda w: measure(w, *after, (13.5, 9))):  # gone, unreadable, or trimmed on either side
+        with world(measured()) as w:
+            merged_and_measured(w)
+            measure(w, *before, *after)
+            w.step()
+            line = "RM-001 checkout_conversion: better, 1 before (3 points), 2 after (3 points)"
+            assert line in report()
+            lose(w)
+            w.step()
+            w.step()
+            assert line in report() and len(told(w, "checkout_conversion")) == 1, told(w, "checkout_conversion")
+            if path(w).is_dir():
+                assert "checkout_conversion: " in w.row()["metrics_unread"][0], w.row()
+                path(w).rmdir()
+            measure(w, *before, *after, (13.5, 6))  # a late point: a fuller measurement
+            w.step()
+            row = told(w, "checkout_conversion")[-1]
+            assert (row["points_after"], row["after"]) == (4, 3.0), row
+            configure(w.conf, measured(better="down"))  # and the operator may ask another question
+            measure(w, *before, *after)
+            w.step()
+            assert "RM-001 checkout_conversion: worse, 1 before (3 points), 2 after (3 points)" in report()
+
+
 def test_metrics_are_read_from_the_metrics_folder_only():
     with world(measured()) as w:
         merged_and_measured(w)

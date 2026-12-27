@@ -22,7 +22,8 @@ autopilot/autopilot.lock (held by another run: it logs `skipped` and ends) and r
 unless every check holds. Then it grades: one outcome for each issue in autopilot/queued.jsonl, whoever merged its PR,
 appended to autopilot/grades.jsonl once it is known, and again when a late revert changes it. Three failures among the
 last ten settled issues stop it: it writes autopilot/stopped.json, which refuses every later step, and files one GitHub
-issue to say so, or comments on the one that is still open. Last comes what is only reported: for each roadmap item
+issue to say so, or comments on the one that is still open. In mode `on` a roadmap sync that was not clean stops it too,
+in the next step when its own run's step was skipped or cut short. Last comes what is only reported: for each roadmap item
 whose last PR merged, it appends to autopilot/outcomes.jsonl what the item cost and, for the product metrics the
 operator declared, the mean before and after the merge. A refusal or an error is a row in autopilot/runs.jsonl and
 exit 0, so the run goes on.
@@ -30,7 +31,8 @@ exit 0, so the run goes on.
 bar prints the three counts `mode: on` needs and only reads. spot-check draws the 20 roadmap statuses to check against
 GitHub. judge shows one of them, or one of the first ten reviewed drafts, and an approval hash; run again with that
 hash it records the verdict. resume shows why it stopped and an approval hash; run again with that hash it removes
-stopped.json, and only failures from then on count. These are the operator's: nothing in the engine calls them.
+stopped.json, and only failures and unclean syncs from then on count. These are the operator's: nothing in the engine
+calls them.
 
 report prints how accurate the autopilot has been: clean syncs, issues merged, the 14-day revert rate, duplicate
 issues, and what each merged item did. It reads files only: no lock, no GitHub call, no change.
@@ -41,6 +43,7 @@ operator fixes it.
 Needs FACTORY_HOME and FACTORY_PROJECT, as factory/bin/run sets them.
 """
 
+import contextlib
 import functools
 import hashlib
 import importlib.machinery
@@ -147,7 +150,20 @@ def metrics_dir(central, home):
     """Where the operator's collector writes product metrics: outside the factory home, so it needs no write access
     beside config.json (4.8)."""
     given = central.get("autopilot", {}).get("metrics_dir")
-    return (Path(given) if given else Path(home).resolve().parent / "metrics").resolve()
+    return Path(given) if given else Path(home).resolve().parent / "metrics"
+
+
+def holds(outer, inner):
+    """Whether inner is outer or lies below it, both resolved. A network share, a `\\\\?\\` path and a bind mount are other
+    names of a folder, so each folder on the way up is compared by what it is as well as by its name."""
+    def there(path):
+        try:
+            return os.stat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+    top = there(outer)
+    return inner.is_relative_to(outer) or bool(top) and any(
+        os.path.samestat(top, s) for p in (inner, *inner.parents) if (s := there(p)))
 
 
 def autopilot_problem(project, central, home):
@@ -165,8 +181,12 @@ def autopilot_problem(project, central, home):
     most, mine = central.get("autopilot", {}), project.get("autopilot", {})
     mode = mine.get("mode", "off")
     if "metrics_dir" in most or mode != "off":  # nothing reads the default while the autopilot is off
-        where, inside = metrics_dir(central, home), Path(home).resolve()
-        if where.is_relative_to(inside) or inside.is_relative_to(where):
+        try:
+            where, inside = metrics_dir(central, home).resolve(), Path(home).resolve()
+            clash = holds(inside, where) or holds(where, inside)
+        except (OSError, ValueError, RuntimeError) as e:  # a loop of links, no access, or no name this system can hold
+            return f"central autopilot.metrics_dir: the folder cannot be looked up ({type(e).__name__})"
+        if clash:
             return ("central autopilot.metrics_dir: it must be outside the factory home, and not a folder that holds it "
                     "(when it is not set it is the folder `metrics` beside the home)")
     for key in (*COUNTS, "daily_budget_usd"):
@@ -230,19 +250,31 @@ def finite(v):
         return False
 
 
+def run_row(r):
+    """Whether r is a row of runs.jsonl with every field that is read here from a row of its step."""
+    if not all(isinstance(r.get(k), str) for k in ("step", "outcome")) or "run" not in r \
+            or not typed(r, run=str, mode=str, check=str):
+        return False
+    if r["step"] == "resume":
+        return isinstance(r.get("seen"), dict) and isinstance(r.get("drifted"), list)
+    return (r["step"], r["outcome"]) != ("grade", "ok") or isinstance(r.get("ungraded"), list)
+
+
 LEDGERS = {  # name -> whether a row of it has what this script reads from it
-    "runs.jsonl": lambda r: (all(isinstance(r.get(k), str) for k in ("step", "outcome"))
-                             and typed(r, run=str, mode=str, check=str, ungraded=list)),
+    "runs.jsonl": run_row,
     "queued.jsonl": lambda r: roadmap.is_int(r.get("issue")) and all(isinstance(r.get(k), str) for k in ("item", "draft")),
     "grades.jsonl": lambda r: (roadmap.is_int(r.get("issue")) and isinstance(r.get("outcome"), str) and is_time(r.get("time"))
                                and r.get("grade") in (None, *GRADES) and typed(r, pr=int, by=list)),
     "outcomes.jsonl": lambda r: (isinstance(r.get("item"), str) and roadmap.is_int(r.get("pr")) and is_time(r.get("merged"))
                                  and isinstance(r.get("metric", 0), (str, type(None)))
+                                 and typed(r, points_before=int, points_after=int)
                                  and all(r.get(k) is None or finite(r[k]) for k in ("before", "after"))),
     "judgements.jsonl": lambda r: (r.get("verdict") in list(VERDICTS) and r.get("kind") == VERDICTS[r["verdict"]]
                                    and isinstance(r.get("target"), str) and isinstance(r.get("shown"), str)),
 }
-JOB_LEDGERS = {"events.jsonl": lambda r: typed(r, issue=int, pr=int, job=str, to=str),
+JOB_LEDGERS = {"events.jsonl": lambda r: (typed(r, issue=int, pr=int, job=str, to=str)
+                                          and (not r.get("to") or all(r.get(k) is None or finite(r[k])
+                                                                      for k in ("cost_usd", "minutes", "round")))),
                "grading.jsonl": lambda r: typed(r, pr=int, by=list)}
 RUN = None  # the nonce of the run this step belongs to, on each row it logs
 
@@ -431,28 +463,27 @@ def valid_nonce(v):
 
 def gate(sync_exit, nonce, policy_exit):
     """(check, why) of the first check that does not hold, or None. The autopilot does nothing past its log unless
-    every one holds."""
+    every one holds. Failed, which is the check `state`, when a file it goes by cannot be read."""
     if why := autopilot_problem(CONFIG, CENTRAL, HOME):
         return "config", why
     if policy_exit != 0:
         return "policy", f"the PR policy check did not pass (exit {policy_exit})"
     if (JOBS.parent / "stop").exists():
         return "stop-file", "the project's stop file is there"
-    try:
-        policy()
-        for name in LEDGERS:
-            rows(name)
-        for name in JOB_LEDGERS:
-            job_rows(name)
-        added()
-    except Failed as e:
-        return "state", str(e)
+    policy()
+    for name in LEDGERS:
+        rows(name)
+    for name in JOB_LEDGERS:
+        job_rows(name)
+    added()
     if os.path.lexists(STOPPED):
         return "stopped", "autopilot/stopped.json is there; the operator resumes"
     if (last := last_row("stop", "resume")) and last["step"] == "stop":
         resumed("autopilot/stopped.json was removed by hand")
     if mode() == "on" and (why := bar()["why"]):
         return "bar", "; ".join(why)
+    if runs := new_drift():
+        return "drift", drift_text(runs)
     mine = own_sync(nonce)
     if not mine:
         return "sync", "no run sync line carries this run's nonce"
@@ -505,8 +536,11 @@ def dry_syncs():
     since, dry, modes, seen = switched_on(), {}, {}, set()
     for r in rows("runs.jsonl"):
         modes.setdefault(r["run"], set()).add(r.get("mode"))
-        if r["step"] == "gate":  # refused by `config`, it was no dry run: the mode in force was off
-            dry.setdefault(r["run"], []).append(r.get("mode") == "dry-run" and r.get("check") != "config")
+        if r["step"] == "gate":
+            # A dry run is one whose gate got past the check of the sync itself, which the budget and the quota come
+            # after. Refused before that, the sync had failed or the autopilot was off, stopped or could not read its state.
+            dry.setdefault(r["run"], []).append(r.get("mode") == "dry-run" and (r["outcome"] == "ok"
+                                                                                or r.get("check") in ("budget", "quota")))
     for r in reversed(sync_rows()):
         if r and r.get("origin") == "manual":
             continue
@@ -514,9 +548,10 @@ def dry_syncs():
             break
         run = r["run"] if valid_nonce(r.get("run")) else ""
         if since and r["time"] >= since:
-            # Left out: what ran in mode `on`, this step's own line too, since the gate stops the autopilot when one of
-            # those drifts; and a clean line whose run ended before the autopilot. A dry run there, or a line that is not
-            # clean, is evidence whatever its time says: the switch overtook it, or a clock was wrong.
+            # Left out: what ran in mode `on`, this step's own line too, since the gate stops the autopilot for one of
+            # those that drifted, then or in a later run (new_drift); and a clean line whose run ended before the
+            # autopilot. A dry run there, or a line that is not clean, is evidence whatever its time says: the switch
+            # overtook it, or a clock was wrong.
             if run and run == RUN or modes.get(run, {"on"} if roadmap.clean(r) else set()) == {"on"}:
                 continue
             break
@@ -524,6 +559,30 @@ def dry_syncs():
             break
         seen.add(run)
     return len(seen)
+
+
+def drifted():
+    """The runs since the mode became `on` whose sync was not clean or did not exit 0, oldest first, by their last sync
+    line. Not this step's own: the gate looks at that one itself. None in any other mode."""
+    since, last = switched_on() if mode() == "on" else None, {}
+    if since is None:
+        return []
+    bad = {r["run"] for r in rows("runs.jsonl") if r.get("sync_exit", 0) != 0}
+    for r in sync_rows():
+        if r and r.get("origin") == "run" and valid_nonce(r.get("run")) and is_time(r.get("time")) and r["time"] >= since:
+            last[r["run"]] = r
+    return [run for run, r in last.items() if run != RUN and (run in bad or not roadmap.clean(r))]
+
+
+def new_drift():
+    """Those of them that no resume has covered. Each run looks at all of them again, so one whose own step was skipped,
+    refused for something else or cut short before it could stop the autopilot stops it now."""
+    known = (last_row("resume") or {"drifted": []})["drifted"]
+    return [run for run in drifted() if run not in known]
+
+
+def drift_text(runs):
+    return f"{len(runs)} roadmap sync(s) of earlier runs were not clean since the mode became on (the last: run {runs[-1]})"
 
 
 def drawn():
@@ -708,7 +767,7 @@ def missed(runs, pr):
     n = 0
     for r in reversed(runs):
         if r["step"] == "grade" and r.get("outcome") == "ok":
-            if pr not in r.get("ungraded", []):
+            if pr not in r["ungraded"]:
                 break
             n += 1
     return n
@@ -768,14 +827,21 @@ def outcomes():
     return out, ungraded
 
 
+def history():
+    """{issue: every outcome on record for it, oldest first}, with the issue as text, as JSON has it."""
+    out = {}
+    for r in rows("grades.jsonl"):
+        out.setdefault(str(r["issue"]), []).append(r["outcome"])
+    return out
+
+
 def window(table, resume=None):
-    """The rows the self-stop counts: the last ten in queue order that are not pending, less those that ended as they
-    had when the operator last resumed, with no change in between. Counting a pending one as a success would let ten
-    fresh merges hide a run of reverts."""
-    seen = resume["seen"] if resume else {}
-    moved = {r["issue"] for r in rows("grades.jsonl") if resume and r["time"] > resume["time"]}
+    """The rows the self-stop counts: the last ten in queue order that are not pending, less those with nothing new on
+    record since the operator last resumed. That goes by the rows there are and not by their times, since a clock can
+    be set back. Counting a pending one as a success would let ten fresh merges hide a run of reverts."""
+    seen, known = resume["seen"] if resume else {}, history()
     return [o for o in table if o["outcome"] != "pending"
-            and (seen.get(str(o["issue"])) != o["outcome"] or o["issue"] in moved)][-WINDOW:]
+            and seen.get(str(o["issue"])) != known.get(str(o["issue"]))][-WINDOW:]
 
 
 def grade_step():
@@ -859,9 +925,15 @@ def telemetry():
             pr, at = merged[i]
             before = [v for t, v in points if when(at) - span <= t < when(at)]
             after = [v for t, v in points if when(at) < t <= when(at) + span]
+            asked, old = {"window_days": m["window_days"], "better": m["better"]}, told.get((i, pr, m["name"]), {})
+            # Fewer points than it was measured with: the collector trimmed the file, or it could not be read this time.
+            # That is no new measurement, so the one on record stands, unless the operator now asks for another.
+            if all(old.get(k) == v for k, v in asked.items()) and (len(before) < (old.get("points_before") or 0)
+                                                                   or len(after) < (old.get("points_after") or 0)):
+                continue
             new += tell({"item": i, "pr": pr, "merged": at, "metric": m["name"], "before": mean(before),
                          "after": mean(after), "points_before": len(before), "points_after": len(after),
-                         "direction": direction(before, after, m["better"])})
+                         "direction": direction(before, after, m["better"]), **asked})
     return {"outcomes": new, "points_skipped": skipped, "metrics_unread": unread}
 
 
@@ -1060,11 +1132,9 @@ def alert(reason, failed):
         log("alert", "failed", error(e))
 
 
-def log_lost_stop():
-    """Log the `stop` row of a stopped.json that has none, because the step died between the two: the alert and a removal
-    by hand both go by that row. A file the operator wrote to halt it has no such row, and needs no alert."""
-    if (last := last_row("stop", "resume")) and last["step"] == "stop":
-        return
+def alert_again():
+    """Alert for the stop in force when that has not worked yet: it failed, or the step died first. That stop is the one
+    stopped.json holds, so not one that was resumed since, and not a file the operator wrote to halt it."""
     try:
         doc = parse(STOPPED.read_text(encoding="utf-8"))
         if not (is_time(doc["time"]) and isinstance(doc["reason"], str) and "run" in doc
@@ -1072,21 +1142,18 @@ def log_lost_stop():
             return
     except (OSError, ValueError, KeyError, TypeError):
         return
-    log("stop", "ok", doc["reason"], rows=doc["rows"])
-
-
-def alert_again():
-    """A stop whose alert did not go out, failed or cut short, tried once more."""
-    log_lost_stop()
-    if (last := last_row("stop", "alert")) and (last["step"], last["outcome"]) != ("alert", "ok"):
-        row = last_row("stop")
-        alert(row["reason"], row.get("rows") or [])
+    last = last_row("stop", "alert", "resume")
+    if last and (last["step"], last["outcome"]) == ("alert", "ok"):
+        return
+    if not last or last["step"] == "resume":  # it died between the file and the row, which a removal by hand goes by
+        log("stop", "ok", doc["reason"], rows=doc["rows"])
+    alert(doc["reason"], doc["rows"])
 
 
 def resumed(reason=None):
-    """Record a resume: the outcomes the operator has now seen, which the self-stop does not count again."""
-    log("resume", "ok", reason, position=len({r["issue"] for r in rows("queued.jsonl")}),
-        seen={str(r["issue"]): r["outcome"] for r in rows("grades.jsonl")})
+    """Record a resume: the outcomes and the unclean syncs that the self-stop does not count again."""
+    log("resume", "ok", reason, position=len({r["issue"] for r in rows("queued.jsonl")}), seen=history(),
+        drifted=drifted())
 
 
 def resume(given=None):
@@ -1096,21 +1163,34 @@ def resume(given=None):
             sys.exit("autopilot: it is not stopped")
         try:
             doc = parse(STOPPED.read_text(encoding="utf-8"))
-            return doc, [f"stopped {doc['time']}: {doc['reason']}", *(
+            lines = [f"stopped {doc['time']}: {doc['reason']}", *(
                 f"#{r['issue']} ({r['item']}): {r['outcome']}" for r in doc["rows"])]
         except (OSError, ValueError, KeyError, TypeError) as e:
             sys.exit(f"autopilot: autopilot/stopped.json cannot be read ({type(e).__name__}); see autopilot/runs.jsonl for "
                      "why it stopped, and remove the file by hand to resume")
-    doc, lines = current()
+        runs = new_drift()  # a resume covers these too, so they are shown, also when it stopped for something else
+        return [doc, runs], lines + ([drift_text(runs)] if runs else [])
+    shown, lines = current()
     if not given:
         print(plain("\n".join(lines)))
-        return print(f"\nto resume: autopilot resume {proc.approval('autopilot-resume', CONF.name, doc)}")
+        return print(f"\nto resume: autopilot resume {proc.approval('autopilot-resume', CONF.name, shown)}")
     with (STATE / "autopilot.lock").open("w") as held:
         proc.lock(held)
         if not proc.approved(JOBS, "autopilot-resume", CONF.name, current()[0], given):  # as it is now, under the lock
             sys.exit("autopilot: that approval is not for this stop; run resume without one to see it")
-        resumed()  # before the file goes: a crash between the two leaves it stopped
-        STOPPED.unlink()
+        gone = STOPPED.with_name("stopped.json.resumed")
+        try:
+            os.replace(STOPPED, gone)  # Windows: refused while another program has the file open
+        except OSError as e:
+            sys.exit(f"autopilot: still stopped: autopilot/stopped.json could not be moved away ({error(e)}); close what has "
+                     "it open and give the same approval again")
+        try:
+            resumed()
+        except BaseException:  # it is not on record, so it has not happened
+            os.replace(gone, STOPPED)
+            raise
+        with contextlib.suppress(OSError):  # a leftover that nothing reads
+            gone.unlink()
 
 
 # ---- The report (4.7) ------------------------------------------------------
@@ -1179,25 +1259,31 @@ def step(sync_exit, nonce, policy_exit):
         STATE.mkdir(exist_ok=True)
         with (STATE / "autopilot.lock").open("w") as held:
             if not proc.try_lock(held):
-                return log("lock", "skipped", "locked")
+                return log("lock", "skipped", "locked", sync_exit=sync_exit)
             steps(sync_exit, nonce, policy_exit)
     except (Exception, SystemExit) as e:  # roadmap's own readers end the process instead of raising
         try:
-            log("step", "failed", error(e))
+            log("step", "failed", error(e), sync_exit=sync_exit)
         except (Exception, SystemExit) as again:
             print(f"autopilot: step: failed: {error(e)}; and that could not be logged: {error(again)}", file=sys.stderr)
 
 
 def steps(sync_exit, nonce, policy_exit):
-    if refused := gate(sync_exit, nonce, policy_exit):
+    try:
+        refused = gate(sync_exit, nonce, policy_exit)
+    except Failed as e:
+        refused = "state", str(e)
+    if refused:
         check, why = refused
-        log("gate", "refused", f"{check}: {why}", check=check)
+        log("gate", "refused", f"{check}: {why}", check=check, sync_exit=sync_exit)
         if check == "stopped":
             alert_again()
+        elif check == "drift":
+            stop(why)
         elif check in ("sync", "mismatch") and mode() == "on" and own_sync(nonce):  # so the bar was met, and it drifted
             stop(f"a roadmap sync was not clean after the switch-on bar was met ({check})")
         return
-    log("gate", "ok")
+    log("gate", "ok", sync_exit=sync_exit)
     try:
         grade_step()
     except (Exception, SystemExit) as e:

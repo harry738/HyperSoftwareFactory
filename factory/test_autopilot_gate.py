@@ -161,8 +161,14 @@ def test_a_missing_or_malformed_nonce_never_matches():
 
 def test_an_unreadable_ledger_refuses_until_it_is_fixed():
     told = {"item": "RM-1", "pr": 1, "merged": "2026-01-02T00:00:00Z", "metric": "x", "before": 1, "after": None}
+    ran = {"run": None, "outcome": "ok"}
     wrong = {"outcomes.jsonl": [json.dumps({**told, **bad}) + "\n" for bad in ({"before": "x"}, {"after": [1]}, {"before": True},
-                                                                              {"after": 10 ** 400}, {"pr": "1"})]}
+                                                                              {"after": 10 ** 400}, {"pr": "1"},
+                                                                              {"points_before": "3"}, {"points_after": 3.0})],
+             "runs.jsonl": [json.dumps(row) + "\n" for row in (
+                 {"step": "note", "outcome": "ok"}, {**ran, "step": "gate", "run": 1}, {**ran, "step": "grade", "ungraded": None},
+                 {**ran, "step": "grade"}, {**ran, "step": "grade", "ungraded": 7}, {**ran, "step": "resume"},
+                 {**ran, "step": "resume", "seen": {}}, {**ran, "step": "resume", "seen": None, "drifted": []})]}
     for name in ("runs.jsonl", "queued.jsonl", "grades.jsonl", "judgements.jsonl", "outcomes.jsonl"):
         for text in ("{\"step\": \"ga", "[1]\n", "{\"a\": 1, \"a\": 2}\n", "{\"a\": NaN}\n", *wrong.get(name, [])):
             with factory_home() as conf:
@@ -172,6 +178,9 @@ def test_an_unreadable_ledger_refuses_until_it_is_fixed():
                 path.write_text(text, encoding="utf-8")
                 out = step(load())
                 assert "refused: state" in out and name in out, (name, text, out)
+                path.write_text(text, encoding="utf-8")  # without the row of that refusal
+                out, code = said(load().main, ["bar"])
+                assert code == 0 and (name not in ("runs.jsonl", "judgements.jsonl") or f"{name} line 1" in out), (text, out)
                 path.unlink()
                 step(load())
                 assert gate_row(conf)["outcome"] == "ok", name

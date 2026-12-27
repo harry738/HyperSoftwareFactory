@@ -275,7 +275,8 @@ def test_a_failed_read_is_a_failed_grade_row_and_nothing_is_graded():
 
 def test_a_job_ledger_that_cannot_be_read_refuses_at_the_gate():
     for name, bad in (("grading.jsonl", ('{"pr": 1', '{"pr": [1]}', '{"pr": 1, "by": 2}')), ("events.jsonl", (
-            '{"pr": 1', '{"pr": [1]}', '{"issue": [1], "to": "x"}', '{"to": ["x"]}', '{"job": {}, "to": "x"}'))):
+            '{"pr": 1', '{"pr": [1]}', '{"issue": [1], "to": "x"}', '{"to": ["x"]}', '{"job": {}, "to": "x"}',
+            '{"to": "x", "cost_usd": "1"}', '{"to": "x", "cost_usd": 1e999}', '{"to": "x", "minutes": [1]}'))):
         with world() as w:
             w.merged(1)
             for text in bad:
@@ -502,6 +503,23 @@ def test_a_stop_file_the_operator_wrote_stops_it_without_an_alert():
             assert w.row("gate")["outcome"] == "ok"
 
 
+def test_a_stop_file_the_operator_wrote_sends_no_alert_of_an_older_stop():
+    for looked in (True, False):  # with a run between the resume by hand and the new file, or without one
+        with world() as w:
+            fails(w, 1, 2, 3)
+            w.fail = ["--author"]
+            w.step()
+            path = w.conf / "autopilot" / "stopped.json"
+            path.unlink()
+            if looked:
+                w.step()
+                assert w.row("alert")["outcome"] == "failed" and w.row("gate")["outcome"] == "ok"
+            w.fail = []
+            path.write_text("{}", encoding="utf-8")
+            assert "refused: stopped" in w.step() and "refused: stopped" in w.step()
+            assert not w.calls("issue", "create") and not w.calls("issue", "comment"), (looked, w.calls("issue"))
+
+
 def test_it_stops_even_when_the_alert_fails_and_the_next_run_tries_again():
     with world() as w:
         fails(w, 1, 2, 3)
@@ -564,6 +582,44 @@ def test_a_resume_that_dies_half_way_leaves_it_stopped():
         assert approve(w)[1] == 0 and not stopped(w)
 
 
+def test_a_resume_that_cannot_remove_the_file_says_so_and_is_not_logged():
+    @contextlib.contextmanager
+    def held_open(path):  # Windows: a viewer, a backup or a scanner is reading it
+        with open(path, encoding="utf-8"):
+            yield
+
+    @contextlib.contextmanager
+    def refused(path):
+        real = os.replace
+
+        def replace(a, b):
+            if Path(a) == path:
+                raise PermissionError(13, "in use")
+            return real(a, b)
+        os.replace = replace
+        try:
+            yield
+        finally:
+            os.replace = real
+
+    for busy in (refused, held_open) if os.name == "nt" else (refused,):
+        with world() as w:
+            fails(w, 1, 2, 3)
+            w.step()
+            given = said(load().main, ["resume"])[0].split()[-1]
+            with busy(w.conf / "autopilot" / "stopped.json"):
+                out, code = said(load().main, ["resume", given])
+            assert code == 1 and "still stopped" in out and "resume: ok" not in out and stopped(w), out
+            ledger = lines(w.conf / "autopilot" / "runs.jsonl")
+            assert [r for r in ledger if r["step"] == "resume"] == [], ledger[-1]
+            assert "refused: stopped" in w.step()
+            assert [r["step"] for r in lines(w.conf / "autopilot" / "runs.jsonl")].count("stop") == 1
+            assert len(w.calls("issue", "create")) == 1 and not w.calls("issue", "comment"), w.calls("issue")
+            assert said(load().main, ["resume", given])[1] == 0 and not stopped(w), "the same approval still holds"
+            assert w.row("resume")["outcome"] == "ok"
+            assert not [p.name for p in (w.conf / "autopilot").iterdir() if p.name.startswith("stopped.json")]
+
+
 def test_resume_waits_for_a_running_step():
     with world() as w:
         fails(w, 1, 2, 3)
@@ -615,22 +671,39 @@ def test_a_seen_success_that_turns_into_a_revert_counts_again():
 
 
 def test_a_seen_failure_that_reopens_and_fails_again_counts_again():
+    for clock in (ago(), ago(hours=1), ago(hours=-1)):  # the second of the resume, or a clock set back or on since
+        with world() as w:
+            for n in (1, 2, 3):
+                w.queue(n, "CLOSED")
+            w.step()
+            assert approve(w)[1] == 0
+            w.tweak = lambda ap: setattr(ap, "now", lambda: clock)
+            w.step()
+            assert not stopped(w) and w.row()["window"] == [], "nothing new has happened"
+            for n in (1, 2, 3):
+                w.issues[n]["state"] = "OPEN"
+            w.step()
+            assert w.graded() == {1: "pending", 2: "pending", 3: "pending"} and w.row()["pending"] == 3, w.graded()
+            assert "settled: 0 ok, 0 failed, 3 pending" in said(load().main, ["report"])[0]
+            for n in (1, 2, 3):
+                w.issues[n]["state"] = "CLOSED"
+            w.step()
+            assert stopped(w) and w.row()["window"] == [1, 2, 3], "the operator saw the first failure, not this one"
+
+
+def test_outcomes_that_went_from_the_ledger_after_a_resume_count_again():
     with world() as w:
-        for n in (1, 2, 3):
-            w.queue(n, "CLOSED")
+        for state in ("CLOSED", "OPEN", "CLOSED"):
+            for n in (1, 2, 3):
+                w.queue(n, state)
+            w.step()
+            if state == "CLOSED":
+                assert stopped(w) and approve(w)[1] == 0
         w.step()
-        assert approve(w)[1] == 0
-        ledger = w.conf / "autopilot" / "runs.jsonl"  # the resume was a minute ago: rows are timed to the second
-        put(ledger, *({**r, "time": ago(minutes=1)} for r in lines(ledger)))
-        for n in (1, 2, 3):
-            w.issues[n]["state"] = "OPEN"
+        assert not stopped(w)
+        (w.conf / "autopilot" / "grades.jsonl").unlink()
         w.step()
-        assert w.graded() == {1: "pending", 2: "pending", 3: "pending"} and w.row()["pending"] == 3, w.graded()
-        assert "settled: 0 ok, 0 failed, 3 pending" in said(load().main, ["report"])[0]
-        for n in (1, 2, 3):
-            w.issues[n]["state"] = "CLOSED"
-        w.step()
-        assert stopped(w) and w.row()["window"] == [1, 2, 3], "the operator saw the first failure, not this one"
+        assert stopped(w), "what the operator saw cannot be told from what is new, so it stops"
 
 
 def test_an_unclean_sync_after_the_bar_stops_it():
