@@ -82,7 +82,7 @@ JOBS, REPO = LAYOUT["jobs"], LAYOUT["repo"]
 STATE = CONF / "autopilot"
 STOPPED = STATE / "stopped.json"  # there while the autopilot is halted, whatever it holds
 ALERT = STATE / "stopped-issue"  # the URL of the issue that says so
-REVISIONS = CONF / "roadmap.revisions.jsonl"  # each change the autopilot made to roadmap.json, whole, before and after
+REVISIONS = CONF / "roadmap.revisions.jsonl"  # each change the autopilot made to roadmap.json: added() reads it
 QUOTA_FILE = Path(os.environ.get("QUOTA_FILE", "/run/quota/quota.json"))  # as factory/bin/run reads it
 roadmap = script("roadmap")
 try:
@@ -984,23 +984,41 @@ MOST, LEAST = 0.7, 0.05  # the highest confidence it may write, and the lowest i
 FINE = 10_000  # confidences are written to four decimals
 
 
+def sources_now():
+    """{item id: its source} in roadmap.json as it is now, or {} when it is not there or not valid. No refusal for that:
+    the run's own sync has one, and with {} no item passes for the autopilot's."""
+    try:
+        doc = parse(roadmap.ROADMAP.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {} if roadmap.too_deep(doc) or roadmap.check(doc) else {i["id"]: i["source"] for i in doc["items"]}
+
+
 def added(ever=False):
-    """{id: the item as it was added} of every item in the roadmap that is there because the autopilot added it. An item
-    that has gone since, by an undo or by the operator's hand, is not one: whoever uses its id again made another item.
-    With `ever`, of every item it ever added."""
-    def whole(doc):
-        items = doc.get("items") if isinstance(doc, dict) else None
-        return isinstance(items, list) and all(isinstance(i, dict) and isinstance(i.get("id"), str)
-                                               and i.get("source") in roadmap.SOURCES for i in items)
+    """{id: the item as it was added} of every item in the roadmap that is there because the autopilot added it. Each
+    row of roadmap.revisions.jsonl holds only the items it changed: `before` and `after` map the same ids to the item's
+    entry, or to null where it was not there. An add is one in a row with a proposal, which an undo has not. It is still
+    there only when roadmap.json has that id with the same source now, and no later row says that it had gone in between:
+    whoever uses its id again made another item. An item that an undo closed is still there. With `ever`, every item the
+    autopilot ever added."""
+    def whole(r):
+        sides = r.get("before"), r.get("after")
+        return (all(isinstance(s, dict) for s in sides) and sides[0].keys() == sides[1].keys()
+                and all(i is None or isinstance(i, dict) and i.get("id") == name and i.get("source") in roadmap.SOURCES
+                        for s in sides for name, i in s.items()))
     out = {}
-    for r in ledger(REVISIONS, lambda r: whole(r.get("before")) and whole(r.get("after"))):
-        before, after = ({i["id"]: i for i in r[k]["items"]} for k in ("before", "after"))
-        if not ever:  # nothing the autopilot does to an item changes its source
-            out = {i: item for i, item in out.items()
-                   if all(i in doc and doc[i]["source"] == item["source"] for doc in (before, after))}
-        if r.get("proposal"):  # an undo is a revision too, with no proposal
-            out.update({i: item for i, item in after.items() if i not in before})
-    return out
+    for r in ledger(REVISIONS, whole):
+        for name, old in r["before"].items():
+            new = r["after"][name]
+            # nothing the autopilot does to an item changes its source
+            if not ever and name in out and any(i is None or i["source"] != out[name]["source"] for i in (old, new)):
+                del out[name]
+            if old is None and new and r.get("proposal"):
+                out[name] = new
+    if ever:
+        return out
+    here = sources_now()
+    return {name: item for name, item in out.items() if here.get(name) == item["source"]}
 
 
 def factor(ok, failures):

@@ -24,9 +24,23 @@ def roadmap_doc(*items, stages=("now", "next", "later"), current="next", scoring
     return {"version": 1, "stages": list(stages), "current_stage": current, "scoring": scoring, "items": list(items)}
 
 
-def revision(rev, before, after, proposal="2026-01-02"):
+def adds(*items):
+    """The changes of a revision that adds items."""
+    return {i["id"]: (None, i) for i in items}
+
+
+def revision(rev, changes, proposal="2026-01-02"):
+    """A row as `apply` and `undo` write it: only the items it changed, {item id: (its entry before, its entry after)},
+    None where it was not there."""
+    before, after = ({i: pair[n] for i, pair in changes.items()} for n in (0, 1))
     return {"rev": rev, "time": "2026-01-02T00:00:00Z", "before": before, "after": after, "proposal": proposal,
             "signals": {}, "policy_id": "c0.p0"}
+
+
+def revised(conf, *revisions, now):
+    """The ledger with these revisions, and roadmap.json with the items `now`."""
+    put(conf / "roadmap.revisions.jsonl", *revisions)
+    put(conf / "roadmap.json", roadmap_doc(*({**i, "stage": "next"} for i in now)))
 
 
 def calibration(w):
@@ -44,11 +58,10 @@ def test_the_factor_follows_the_formula_between_a_half_and_one():
 
 def test_the_step_counts_the_items_it_added_by_source():
     with world() as w:
-        old = roadmap_doc(item("RM-001"))
-        new = roadmap_doc(*old["items"], item("RM-002", "ci"), item("RM-003", "ci"), item("RM-004", "review-followup"),
-                          item("RM-005", "failed-job"))
-        undone = roadmap_doc(*new["items"], item("RM-006", "ci"))  # the operator's own edit, not a proposal
-        put(w.conf / "roadmap.revisions.jsonl", revision(1, old, new), revision(2, new, undone, proposal=None))
+        new = [item("RM-002", "ci"), item("RM-003", "ci"), item("RM-004", "review-followup"), item("RM-005", "failed-job")]
+        by_hand = item("RM-006", "ci")  # a revision with no proposal adds nothing of the autopilot's
+        revised(w.conf, revision(1, adds(*new)), revision(2, adds(by_hand), proposal=None),
+                now=[item("RM-001"), *new, by_hand])
         w.merged(1, item="RM-002")
         w.merged(2, item="RM-002")
         w.merged(3, item="RM-003", verdict="reverted")
@@ -66,31 +79,67 @@ def test_the_step_counts_the_items_it_added_by_source():
         assert calibration(w)["review-followup"] == {"ok": 1, "failures": 0, "factor": 2 / 3}, calibration(w)
 
 
-def test_an_add_that_was_undone_is_no_longer_the_autopilots():
+def test_an_add_that_is_gone_is_no_longer_the_autopilots():
     with world() as w:
-        old, own = roadmap_doc(item("RM-001")), roadmap_doc(item("RM-001"), item("RM-005", value=1, confidence=0.1))
-        new = roadmap_doc(*old["items"], item("RM-005", "ci"), item("RM-006", "ci"), item("RM-007", "ci"))
-        undone = roadmap_doc(*old["items"], item("RM-007", "ci"))
-        edited = roadmap_doc(*own["items"], item("RM-007", "ci"))  # the operator put an item of their own in its place
-        put(w.conf / "roadmap.revisions.jsonl", revision(1, old, new),
-            revision(2, edited, roadmap_doc(*edited["items"], item("RM-008", "ci"))))
-        assert set(load().added()) == {"RM-007", "RM-008"}
-        put(w.conf / "roadmap.revisions.jsonl", revision(1, old, new), revision(2, new, undone, proposal=None))
+        five, six, seven, eight = (item(f"RM-00{n}", "ci") for n in (5, 6, 7, 8))
+        own = item("RM-005", value=1, confidence=0.1)  # the operator put an item of their own in its place
+        first = revision(1, adds(five, six, seven))
+        revised(w.conf, first, revision(2, adds(eight)), now=[item("RM-001"), own, seven, eight])
         ap = load()
-        assert set(ap.added()) == {"RM-007"}
-        doc = roadmap_doc(*own["items"], item("RM-009", "ci", confidence=0.7))  # the operator reuses the id
+        assert set(ap.added()) == {"RM-007", "RM-008"}
+        assert set(ap.added(ever=True)) == {"RM-005", "RM-006", "RM-007", "RM-008"}
+        doc = roadmap_doc(item("RM-001"), own, item("RM-009", "ci", confidence=0.7))  # the operator reuses the id
         got, refused = ap.below_operator(doc, {"RM-005", "RM-009"}, {*ap.added(), "RM-009"}, {"RM-009"})
         assert refused == ["RM-009"] or got["items"][-1]["confidence"] < 0.1, (got, refused)
         w.merged(1, item="RM-005")  # what the operator's item of that id did is no credit to the source
-        w.merged(2, item="RM-006", verdict="reverted")  # but undoing an add does not make its failure go away
+        w.merged(2, item="RM-006", verdict="reverted")  # but an add that is gone does not take its failure along
         w.merged(3, item="RM-007")
         w.step()
         assert calibration(w)["ci"] == {"ok": 1, "failures": 1, "factor": 0.5}, calibration(w)
 
 
+def test_a_later_revision_can_end_an_add_but_not_a_change_to_it():
+    five, own = item("RM-005", "ci"), item("RM-005")
+    closed = {**five, "closed": {"as": "superseded", "reason": "undone: revision 1"}}  # what `undo` makes of an add
+    with factory_home() as conf:
+        for changes, proposal, there in (
+                ({"RM-005": (five, {**five, "effort": 5})}, "2026-01-03", True), ({"RM-005": (five, closed)}, None, True),
+                ({"RM-005": (five, None)}, None, False),  # though an item of that id and source is there now
+                (adds(five), None, False),  # it had gone in between, and no proposal put it back
+                (adds(five), "2026-01-03", True), ({"RM-005": (own, five)}, "2026-01-03", False),
+                ({"RM-005": (five, own)}, "2026-01-03", False), ({"RM-001": (item("RM-001"), None)}, None, True)):
+            revised(conf, revision(1, adds(five)), revision(2, changes, proposal), now=[five])
+            ap = load()
+            assert set(ap.added()) == ({"RM-005"} if there else set()), (changes, proposal)
+            assert set(ap.added(ever=True)) == {"RM-005"}, (changes, proposal)
+
+
+def test_a_roadmap_that_does_not_say_gives_no_credit_and_keeps_the_failures():
+    good, bad = item("RM-005", "ci"), item("RM-006", "ci")
+    table = [{"item": "RM-005", "outcome": "ok: clean"}, {"item": "RM-006", "outcome": "failure: reverted"}]
+    with factory_home() as conf:
+        revised(conf, revision(1, adds(good, bad)), now=[good, bad])
+        path, ap = conf / "roadmap.json", load()
+        assert ap.calibrate(table)["ci"] == {"ok": 1, "failures": 1, "factor": 0.5}
+        whole = json.loads(path.read_text(encoding="utf-8"))
+        five = whole["items"][0]
+        for text in (None, "{", "[]", "[" * 200 + "]" * 200, json.dumps({**whole, "items": [five, five]}),
+                     json.dumps({**whole, "items": [five, 1]}),
+                     json.dumps({**whole, "items": [{**five, "source": "operator"}]})):
+            path.unlink(missing_ok=True)
+            if text is not None:
+                path.write_text(text, encoding="utf-8")
+            assert ap.added() == {} and ap.calibrate(table)["ci"] == {"ok": 0, "failures": 1, "factor": 0.5}, text
+
+
 def test_revisions_that_cannot_be_read_refuse_at_the_gate():
-    for text in ("{", json.dumps({"rev": 1, "proposal": "x"}), json.dumps(revision(1, {"items": []}, {"items": [1]})),
-                 json.dumps(revision(1, {"items": []}, {"items": [{"id": "RM-1", "source": "unheard of"}]}))):
+    five, whole = item("RM-005", "ci"), roadmap_doc(item("RM-005", "ci"))
+    row = revision(1, adds(five))
+    for text in ("{", json.dumps({"rev": 1, "proposal": "x"}), json.dumps({**row, "before": roadmap_doc(), "after": whole}),
+                 *(json.dumps({**row, **part}) for part in (
+                     {"before": {}}, {"before": None}, {"after": {}}, {"after": []}, {"after": {"RM-005": 1}},
+                     {"after": {"RM-005": item("RM-006", "ci")}}, {"after": {"RM-005": {**five, "source": "unheard of"}}},
+                     {"before": {"RM-005": {**five, "source": ["ci"]}}}))):
         with world() as w:
             (w.conf / "roadmap.revisions.jsonl").write_text(text + "\n", encoding="utf-8")
             assert "refused: state" in w.step(), text
