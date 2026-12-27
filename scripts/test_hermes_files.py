@@ -658,13 +658,18 @@ def test_a_link_in_the_outbox_is_not_followed():
     case = Case()
     case.beat()
     case.outbox(2, "from outside the drop folder")
-    os.replace(case.remote_out / "out" / "2.json", case.dir / "outside.json")
-    try:
-        os.symlink(case.dir / "outside.json", case.remote_out / "out" / "2.json")
-    except OSError:  # Windows without the right to make links
-        return
     case.outbox(3, "three")
-    case.hermes().tick()
+    message_2, outside, is_symlink = case.remote_out / "out" / "2.json", case.dir / "outside.json", Path.is_symlink
+    os.replace(message_2, outside)
+    try:
+        os.symlink(outside, message_2)
+    except OSError:  # Windows without the right to make links: a file that says it is one
+        os.replace(outside, message_2)
+        hermes.Path.is_symlink = lambda path: path == message_2
+    try:
+        case.hermes().tick()
+    finally:
+        hermes.Path.is_symlink = is_symlink
     assert case.sent == ["outbox message 2 is malformed and was not sent", "three"], case.sent
 
 
@@ -688,11 +693,18 @@ def test_a_pipe_does_not_hang_a_tick():
     h = case.hermes()
     tick(h, case.remote_out / "out" / "2.json")
     assert case.sent == ["one", "outbox message 2 is malformed and was not sent", "three"], case.sent
+    pipe = case.remote_out / "out" / "4.json"  # one with a writer, and a message in it
+    os.mkfifo(pipe)
+    writer = os.open(pipe, os.O_RDWR)
+    os.write(writer, (case.remote_out / "out" / "3.json").read_bytes().replace(b'"seq": 3', b'"seq": 4'))
+    tick(h, pipe)
+    os.close(writer)
+    assert case.sent[3:] == ["outbox message 4 is malformed and was not sent"], case.sent
     (case.remote_out / "heartbeat.json").unlink()
     os.mkfifo(case.remote_out / "heartbeat.json")
     case.now += 16 * MINUTE
     tick(h, case.remote_out / "heartbeat.json")
-    assert case.sent[3:] == [f"factory silent since {hermes.stamp(START)}"], case.sent
+    assert case.sent[4:] == [f"factory silent since {hermes.stamp(START)}"], case.sent
 
 
 def test_a_file_name_that_is_a_number_but_no_seq_is_named_once():
@@ -976,6 +988,25 @@ def test_the_first_scan_time_also_holds_when_hermes_had_seen_control_down_or_off
             h = case.hermes() if restart else h
             h.tick()
             assert case.sent == said + ["factory back"] * (state == "ok"), (state, restart, case.sent)
+
+
+def test_a_control_that_was_switched_on_and_then_went_down_gets_its_first_scan_time_again():
+    # The time given when it was switched on is over by then, and no scan was seen since.
+    case = Case()
+    h = case.hermes()
+    case.now += MINUTE
+    case.beat(state="disabled", scan=None)
+    h.tick()
+    case.now += MINUTE
+    case.beat(scan=None)
+    h.tick()
+    case.now += 16 * MINUTE
+    h.tick()
+    case.now += MINUTE
+    case.beat(scan=None)
+    h.tick()
+    assert case.sent == ["remote disabled", f"factory silent since {hermes.stamp(START + 2 * MINUTE)}",
+                         "factory back"], case.sent
 
 
 def test_a_hermes_that_polls_later_than_silent_minutes_still_says_not_scanning():
