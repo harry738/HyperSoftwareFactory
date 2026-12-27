@@ -420,6 +420,47 @@ def validate_learnings(draft, sources, current=""):
     return ""
 
 
+# ---- The learner's draft -----------------------------------------------------------------------------------------
+
+BUDGET = 1  # dollars one draft may spend when the project's config.json does not say
+
+
+def budget(central, project):
+    """The dollars one draft may spend: learnings.budget_usd in the project's config, or BUDGET. ValueError when that is
+    above a job's budget or the central learnings.budget_usd, as proc.run_limits_problem refuses a looser run limit."""
+    block = central.get("learnings", {})
+    if not isinstance(block, dict):
+        raise ValueError("the central learnings: give it as a JSON object")
+    limits = [(name, where[key]) for name, where, key in (
+        ("the central learnings.budget_usd", block, "budget_usd"), ("the central job_budget_usd", central, "job_budget_usd"),
+        ("the project's job_budget_usd", project, "job_budget_usd")) if key in where]
+    own = project["learnings"].get("budget_usd", BUDGET)
+    for name, value in (*limits, ("learnings.budget_usd", own)):
+        if not proc._limit(value, "cpus"):  # "cpus": any positive number
+            raise ValueError(f"{name}: give it as a positive number")
+    if "budget_usd" not in project["learnings"]:
+        return min([BUDGET, *(most for _, most in limits)])
+    for name, most in limits:
+        if own > most:
+            raise ValueError(f"learnings.budget_usd: {own} is above {name} of {most}")
+    return own
+
+
+def learner_folder(work, week, inputs):
+    """work/learner/<week>, the learner's in place of a job folder: outside jobs/, so nothing takes it for a job. inputs/
+    holds exactly the given {name: bytes} (None: left out) and out/ is empty; usage.jsonl and sessions/ stay."""
+    week_range(week)  # ValueError: a name that is no week could lead out of learner/
+    folder = work / "learner" / week
+    for name in ("inputs", "out"):
+        proc.remove_tree(folder / name)  # never raises, so mkdir does when something is still there
+        (folder / name).mkdir(parents=True)
+    (folder / "sessions").mkdir(exist_ok=True)
+    for name, data in inputs.items():
+        if data is not None:
+            (folder / "inputs" / name).write_bytes(data)
+    return folder
+
+
 def main(argv):
     proc.setup()
     if argv[:1] != ["extract"] or not (len(argv) == 1 or len(argv) == 3 and argv[1] == "--week"):
