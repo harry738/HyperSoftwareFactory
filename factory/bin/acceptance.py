@@ -14,7 +14,12 @@ line `NARROWED: AC-<n>: <why>`. Then the job stops for a person (`narrowings`): 
 
 Explicit scope constraints: the list items under the issue's `Out of scope` heading get IDs OOS-1, OOS-2, ... the
 same way. The spec carries each as `OOS-N: <the issue's words>` under `## Out of scope`, and the code review gives
-`OOS-N: RESPECTED` or `VIOLATED` under `## Scope`; a VIOLATED or missing verdict counts like a FAIL."""
+`OOS-N: RESPECTED` or `VIOLATED` under `## Scope`; a VIOLATED or missing verdict counts like a FAIL.
+
+Stable requirement IDs: the list items under the issue's `Requirements` heading get IDs REQ-1, REQ-2, ... the same
+way. The spec carries each as `REQ-N: <the issue's words> (AC-1, AC-3)` under `## Requirements`, with no words added,
+naming at least one AC ID it has, so the verdicts on those ACs cover the requirement (`requirement_problems`). A note
+after an entry, or prose in another section, is not read: whether it narrows a requirement is the reviewers' to judge."""
 
 import re
 
@@ -22,10 +27,17 @@ ISSUE_HEADING = re.compile(r"#{1,6}\s*acceptance(?:\s+criteria)?\s*:?|(\*\*|__)a
                            r"|acceptance(?: criteria)?:", re.I)
 OTHER_HEADING = re.compile(r"#{1,6}\s|(\*\*|__)[^*_].*\1:?$")
 SCOPE_HEADING = re.compile(r"#{1,6}\s*out of scope\s*:?|(\*\*|__)out of scope[.:]?\1:?|out of scope:", re.I)
+REQ_HEADING = re.compile(r"#{1,6}\s*requirements\s*:?|(\*\*|__)requirements[.:]?\1:?|requirements:", re.I)
+REQ_SECTION = re.compile(r"# requirements$|#{2,6} .*\brequirements")
 LABEL = re.compile(r"[A-Za-z][^:]{0,60}:")  # `Out of scope:` on a line of its own, not indented
+ENDS_ITEM = re.compile(r"[`~]{3}|>|[-_*]{3,}\s*$"  # a fence, quote or rule under a list item is not more of its text,
+                       # nor is a line with nothing but block tags (and whole comments: see ends_item)
+                       r"|(?:\s|</?(?:details|summary|div|p|table|hr)(?:[\s/][^<>]*)?>)+$", re.I)
+OUT_MARK = re.compile(r"(?:^|[^\w\s]\s*)out of scope\b|out of scope\s*:")  # not words like `a path that is out of scope`
 ITEM = re.compile(r"(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.*)")
-SPEC_ENTRY, SCOPE_ENTRY = (re.compile(rf"(\s*)((?:[-*+]|\d+[.)])?)\s*[*_`]*({p}-\d+)\b[*_`]*[:.)]?\s*(.*)")
-                           for p in ("AC", "OOS"))
+SPEC_ENTRY, SCOPE_ENTRY, REQ_ENTRY = (
+    re.compile(rf"(\s*)((?:[-*+]|\d+[.)])?)\s*[*_`]*({p}-\d+)\b[*_`]*[:.)]?\s*(.*)") for p in ("AC", "OOS", "REQ"))
+REQ_END = re.compile(r"\(\s*ac-\d+(?:(?:\s*,|,? and)\s*ac-\d+)*\s*\)|\(?out of scope:\s*[^\s)].*")  # all that may follow a REQ
 NARROWED = re.compile(r"\s*(?:[-*+]\s+)?[*_`]*NARROWED:[*_`]*\s*[*_`]*(AC-\d+)\b[*_`]*\W*(.*)")
 VERDICT = re.compile(r"\b(AC-\d+)\b\W*(PASS|FAIL)\b")
 SCOPE_VERDICT = re.compile(r"\b(OOS-\d+)\b\W*(RESPECTED|VIOLATED)\b")
@@ -41,23 +53,46 @@ def issue_body(issue_md):
     return [re.sub(r"^> ?", "", line) for line in body.splitlines()]
 
 
+def ends_item(line):
+    """Whether a line right under a list item is not more of its text. Whole comments do not count as words."""
+    words, end = "", 0
+    while line[0] == "<" and (start := line.find("<!--", end)) >= 0:
+        close = line.find("-->", start + 4)
+        comment = line[start + 4:close]
+        if close < 0 or comment.startswith((">", "->")) or "--!>" in comment:  # these end a comment early: words follow
+            return False
+        words, end = words + line[end:start] + "<p>", close + 3  # a whole tag, so the text around it cannot join up
+    return bool(ENDS_ITEM.match(words + line[end:]))
+
+
 def issue_criteria(issue_md, heading=ISSUE_HEADING):
-    """The issue's acceptance criteria, in order: criterion N is AC-N. With SCOPE_HEADING, item N is OOS-N."""
-    criteria, inside = [], False
+    """The issue's acceptance criteria, in order: criterion N is AC-N. With SCOPE_HEADING, item N is OOS-N;
+    with REQ_HEADING, REQ-N, and an unindented line right under an item is part of it, as in Markdown."""
+    criteria, inside, under = [], False, False
     for line in issue_body(issue_md):
         bare = line.strip()
-        if heading.fullmatch(bare):
+        # Inside a requirement, an indented `Acceptance:` or the like is the requirement's own words, not a heading.
+        head = line.rstrip() if heading is REQ_HEADING and criteria else bare
+        if heading.fullmatch(head):
             inside = True
             continue
         if not inside:
             continue
-        if OTHER_HEADING.match(bare) or (criteria and LABEL.fullmatch(line)):
+        # Right under a requirement, Markdown reads a bold or `label:` line as more of its words; only `#` is a heading there.
+        goes_on = under and not head.startswith("#")
+        if not goes_on and (OTHER_HEADING.match(head) or (criteria and LABEL.fullmatch(line))):
             break
+        if heading is REQ_HEADING and (ISSUE_HEADING.fullmatch(head) or SCOPE_HEADING.fullmatch(head)):
+            break  # an empty `Requirements:` does not take the next list's items
         item = ITEM.fullmatch(line)
         if item:
             criteria.append(item.group(1))
-        elif bare and line[0].isspace() and criteria:  # a criterion that goes on over more lines
+        elif bare and criteria and (line[0].isspace() or (under and not ends_item(line))):  # it goes on over more lines
             criteria[-1] += " " + bare
+        else:
+            under = under and bool(re.match(r"<[^!]", line))  # an HTML block runs to the next blank line, a comment does not
+            continue
+        under = heading is REQ_HEADING
     return [norm(c) for c in criteria if norm(c)]
 
 
@@ -67,18 +102,25 @@ def section(text, heading):
     return m.group(1).splitlines() if m else []
 
 
-def spec_entries(spec_md, heading="Acceptance", entry=SPEC_ENTRY):
-    """{AC-N: its text} from the spec's `## Acceptance criteria`, and any ID given twice."""
-    entries, twice, last = {}, [], None
+def spec_entries(spec_md, heading="Acceptance", entry=SPEC_ENTRY, indented=False):
+    """{AC-N: its text} from the spec's `## Acceptance criteria`, and any ID given twice. With `indented`, a line
+    with no indent ends the entry before it if it is a list item, a heading or follows a blank line; else, as in
+    Markdown, it goes on that entry, and so does an ID nested under it."""
+    entries, twice, last, blank, depth = {}, [], None, False, 0
     for line in section(spec_md, heading):
         m = entry.fullmatch(line)
-        if m and (m.group(2) or not m.group(1)):  # an indented line with no bullet goes on the entry before it
-            last = m.group(3)
+        indent = len(m.group(1).expandtabs(4)) if m else 0
+        nested = indented and last and indent > depth + 1
+        if m and (m.group(2) or not m.group(1)) and not nested:  # an indented line with no bullet goes on the entry before it
+            last, depth = m.group(3), indent
             if last in entries:
                 twice.append(last)
             entries[last] = m.group(4)
+        elif indented and line[:1].strip() and (blank or ITEM.fullmatch(line) or re.match(r"#{1,6}\s", line)):
+            last = None
         elif last:
             entries[last] += " " + line.strip()
+        blank = not line.strip()
     return {k: norm(v) for k, v in entries.items()}, twice
 
 
@@ -121,7 +163,83 @@ def problems(issue_md, spec_md, rescoped=False):
     why += [f"{i} is given twice." for i in dict.fromkeys(twice)]
     why += [f"OOS-{n} must carry the issue's out-of-scope item {n} word for word under `## Out of scope`: \"{item}\"."
             for n, item in enumerate(issue_criteria(issue_md, SCOPE_HEADING), 1) if item not in scope.get(f"OOS-{n}", "")]
-    return " ".join(why)
+    return " ".join(why + requirement_problems(issue_md, spec_md, rescoped))
+
+
+def indent_fences(text):
+    """`text` with the lines in each code fence indented, so that no heading in one counts. From an indented fence or
+    an HTML line on, nothing changes: which later lines open or close a fence is no longer sure."""
+    fence, lines, unsure = "", [], False
+    for line in text.split("\n"):
+        m = re.match(r"(`{3,})[^`]*$|(~{3,})", line)
+        if fence and re.fullmatch(rf" {{0,3}}{fence}{fence[0]}*\s*", line):
+            fence = ""
+        elif fence:
+            line = "    " + line
+        elif re.match(r"\s+(?:`{3}|~{3})|\s*<", line):
+            unsure = True
+        elif m and not unsure:
+            fence = m.group(1) or m.group(2)
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def requirement_headings(spec_md):
+    """Each heading that says requirements, at any level or as a `Requirements:` label. The spec's `# Title` may use the word."""
+    heads, lines = [], spec_md.split("\n")
+    for line, after in zip(lines, lines[1:] + [""]):
+        rule = re.fullmatch(r" {0,3}(?:(=+)|-+)\s*", after)  # underlined: a heading too
+        if rule and re.match(r" {0,3}[^\s#]", line) and not ITEM.fullmatch(line.strip()):
+            line = ("# " if rule.group(1) else "## ") + line
+        if re.match(r" {0,3}\S", line) and (REQ_HEADING.fullmatch(line.strip()) or REQ_SECTION.match(norm(line))):
+            heads.append(norm(line))
+    return heads
+
+
+def requirement_problems(issue_md, spec_md, rescoped=False):
+    """Why the spec does not carry the issue's requirements, one reason each: [] when it does or the issue lists none."""
+    reqs = issue_criteria(issue_md, REQ_HEADING)
+    if not reqs:
+        return []
+    acs, own = spec_entries(spec_md)[0], issue_criteria(issue_md)
+    spec_md = indent_fences(re.sub(r"[\v\f\x1c-\x1e\x85\u2028\u2029]", " ", spec_md))  # `splitlines` ends a line at these
+    entries, twice = spec_entries(spec_md, "Requirements", REQ_ENTRY, indented=True)
+    # An ID may be given in any form (a table, a heading, `req-01`), so each may be named only once in the section.
+    said, words = norm(" ".join(section(spec_md, "Requirements"))), " ".join(reqs)
+    count = lambda n, text: len(re.findall(rf"\breq\W*0*{n}\b", text))
+    twice += [f"REQ-{n}" for n in range(1, len(reqs) + 1) if count(n, said) > 1 + count(n, words)]
+    why = [f"{i} is given twice." for i in dict.fromkeys(twice)]
+    heads = requirement_headings(spec_md)
+    if len(heads) > 1:  # `section` reads only the first
+        why.append("`## Requirements` is given twice.")
+    for n, req in enumerate(reqs, 1):
+        text = entries.get(f"REQ-{n}", "")
+        if not text.startswith(req):
+            why.append(f"REQ-{n} must carry the issue's requirement {n} word for word under `## Requirements`: \"{req}\".")
+            continue
+        # ponytail: checks that the ACs named exist, not that they cover the requirement; the reviewers judge that.
+        rest = text[len(req):].lstrip(" .;:,")  # an AC ID in the issue's own words is not the mapping
+        named = [i.upper() for i in dict.fromkeys(re.findall(r"\bac-\d+\b", rest))]
+        unknown = [i for i in named if i not in acs]
+        if unknown:
+            why.append(f"REQ-{n} names {', '.join(unknown)}, which is not under the spec's `## Acceptance criteria`.")
+        hollow = [i for i in named if int(i[3:]) > len(own) and i in acs  # `problems` checks the issue's own ACs
+                  and (re.match(r"\W*(check:|$)", acs[i]) or (OUT_MARK.search(acs[i]) and not rescoped))]
+        if hollow:
+            why.append(f"REQ-{n} names {', '.join(hollow)}, which has no words or is marked out of scope.")
+        if "out of scope" in rest and not rescoped:
+            why.append(f"REQ-{n} is marked out of scope, but intake did not rescope the issue.")
+        elif not named and not re.search(r"out of scope:\s*\S", rest):
+            why.append(f"REQ-{n} names no acceptance criterion: end it with the AC IDs that cover it, like `(AC-1, AC-3)`.")
+        elif not REQ_END.fullmatch(rest):
+            why.append(f"REQ-{n} adds words to the issue's requirement {n}: after \"{req}\" write only the AC IDs that"
+                       " cover it, like `(AC-1, AC-3)`.")
+    if len(heads) < 2 and heads != ["## requirements"]:
+        why.append("Write the heading as `## Requirements`, with no words added.")
+    first = next((line for line in section(spec_md, "Requirements") if line.strip()), "")
+    if first and not REQ_ENTRY.match(first):
+        why.append("Write nothing between `## Requirements` and its first `REQ-N` entry.")
+    return why
 
 
 def scope_entries(spec_md):
