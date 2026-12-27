@@ -5,7 +5,10 @@ Usage:
   dag check <job>                show the DAG a job's plan.json asks for, every issue it would open and what it may
                                  cost; exit 1 with the reasons when the plan is refused. Changes nothing
   dag approve <job>              the same, and refused when the job cannot have a DAG now
-  dag approve <job> <approval>   open the issues of the plan that was shown, or finish what a stopped run left
+  dag approve <job> <approval>   open the issues of the plan that was shown, or finish what a stopped run left, and
+                                 start the DAG: its parent leaves the queue and its job goes to split
+  dag release [<dag-id>]         bring a DAG, or every one, to where its nodes' jobs are. Safe to run at any time: it
+                                 finishes whatever an earlier command left half done
 
 The DAG's id is its parent job's id. This script is the only writer of <work>/<project>/dags/<id>/dag.json, which it
 changes only while it holds dag.lock beside it. An approval is the hash of all that was shown, so it approves nothing
@@ -17,6 +20,7 @@ The plan's rules are in factory/bin/dagplan.py; reference/design/rm092-dag.md ha
 
 import ast
 import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -48,6 +52,9 @@ except ValueError as e:
 GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))
 JOB = shlex.split(os.environ["FACTORY_JOB"]) if "FACTORY_JOB" in os.environ else [
     sys.executable, str(Path(__file__).resolve().parent / "job")]
+LABELS = CONFIG["labels"]
+QUEUE_LABELS = f"{LABELS['ready']},{LABELS['queue']}"  # what makes the factory work on an issue
+MARKER = "<!-- factory -->"  # factory/bin/job starts its comments with it
 STATES = ("creating", "running", "done", "stopped", "abandoned")
 LEASE = 300  # seconds, as factory/bin/run claims a job
 CALL_TIMEOUT = 120  # seconds for one gh or job command, so nothing holds dag.lock for ever
@@ -99,17 +106,25 @@ def job_can_split():
     return False
 
 
+def comment(number, body):
+    """As job's comment(): not posted when it is already there, so a step that failed can be run again."""
+    body = f"{MARKER}\n{body}"
+    posted = json.loads(gh("issue", "view", str(number), "--json", "comments"))["comments"]
+    if not any(proc.without_footer(c["body"]).strip() == body.strip() for c in posted):
+        gh("issue", "comment", str(number), "--body", proc.footer(body, policy()))
+
+
 # ---- Files ------------------------------------------------------------------
 
 
-_policy = None
+@functools.lru_cache(None)
+def policy():
+    return proc.record_policy(HOME, os.environ["FACTORY_PROJECT"], CENTRAL, CONFIG)
 
 
 def log(kind, d, **more):
     """A row in the jobs folder's events.jsonl, with the policy id every row of `job` carries."""
-    global _policy
-    _policy = _policy or proc.record_policy(HOME, os.environ["FACTORY_PROJECT"], CENTRAL, CONFIG)
-    claim._log(JOBS, {"at": now(), "type": kind, "job": d["dag"], "dag": d["dag"], **more, "policy_id": _policy,
+    claim._log(JOBS, {"at": now(), "type": kind, "job": d["dag"], "dag": d["dag"], **more, "policy_id": policy(),
                       "hsf": proc.hsf()})
 
 
@@ -131,6 +146,7 @@ def _valid(d, dag_id):
             and all(a in nodes for up in after.values() for a in up) and len(dagplan.order(after)) == len(nodes)
             and all(type(n["issue"]) in (int, type(None)) and type(n["released"]) is bool and type(n["title"]) is str
                     and n["kind"] in dagplan.KINDS and dagplan._strings(n["owns"]) and dagplan._strings(n["acceptance"])
+                    and dagplan._strings(n["unmirrored"])
                     for n in nodes.values())
             and d["issues"] == made and len(made) == sum(n["issue"] is not None for n in nodes.values())
             and (len(made) == len(nodes) or d["state"] not in ("running", "done"))
@@ -150,6 +166,13 @@ def load(dag_id):
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         whole = False
     require(whole, f"{dag_id}: dag.json cannot be read, so nothing is done. Put back a whole copy of {path}")
+    return d
+
+
+def find(dag_id):
+    """A DAG that must be there. Its id becomes a path, so it is checked first."""
+    d = load(dag_id) if re.fullmatch(proc.PROJECT_NAME, dag_id) else None
+    require(d, f"no DAG {dag_id!r}")
     return d
 
 
@@ -270,6 +293,8 @@ def cmd_check(job_id):
 
 def parent_problem(job, d):
     """Why this job cannot be the parent of a DAG now, or None."""
+    if d and d["state"] not in ("creating", "stopped"):
+        return f"it already has one, and it is {d['state']}"
     if job.get("dag"):
         return "it is itself a node of a DAG"
     if job["stage"] != "needs-human" and not (job["stage"] == "split" and d and d["state"] == "stopped"):
@@ -305,7 +330,7 @@ def begin(job_id, given):
         d = d or {"version": 1, "dag": job_id, "parent": {"job": job_id, "issue": found["issue"]},
                   "plan_sha256": found["plan_sha256"], "issues": {}, "nodes": {
                       n["id"]: {"issue": None, "title": n["title"], "kind": n["kind"], "after": n["after"],
-                                "owns": n["owns"], "acceptance": n["acceptance"], "released": False}
+                                "owns": n["owns"], "acceptance": n["acceptance"], "released": False, "unmirrored": []}
                       for n in found["nodes"]}}
         d.update(state="creating", creating=None, budget_usd=found["budget_usd"],
                  approved={"hash": given, "at": now(), "over": over})
@@ -360,6 +385,77 @@ def create(d, found, lost):
         print(f"{n['id']}: #{number}")
 
 
+def mirror(d):
+    """Show each edge on GitHub as a blocked_by link. For people only: nothing here reads one to decide, so one that
+    cannot be written is logged and shown in the status, and stops nothing."""
+    for i, n in d["nodes"].items():
+        n["unmirrored"] = []
+        path = f"repos/{{owner}}/{{repo}}/issues/{n['issue']}/dependencies/blocked_by"
+        for up in n["after"]:
+            blocker = d["nodes"][up]["issue"]
+            linked = lambda: str(blocker) in gh("api", "--paginate", path, "--jq", ".[].number").split()
+            try:
+                if not linked():
+                    number_id = gh("api", f"repos/{{owner}}/{{repo}}/issues/{blocker}", "--jq", ".id").strip()
+                    gh("api", "-X", "POST", path, "-F", f"issue_id={number_id}")
+                    require(linked(), "GitHub does not show the link it was given")
+                    log("dag-edge-mirrored", d, node=i, after=up)
+            except Refused as e:
+                n["unmirrored"].append(up)
+                log("dag-edge-mirror-failed", d, node=i, after=up, reason=str(e))
+                print(f"{i}: its blocked_by link to {up} is not on GitHub ({e}); the DAG runs without it")
+    save(d)
+
+
+# ---- Run --------------------------------------------------------------------
+
+
+def node_table(d):
+    rows = [f"| {i} | #{n['issue']} | {', '.join(n['after']) or '-'} |" for i, n in d["nodes"].items()]
+    return "\n".join(["| Node | Issue | Comes after |", "|---|---|---|", *rows])
+
+
+def split_parent(d):
+    """Take the parent out of the queue and move its job to split. The move is last, so until it is made the next call
+    does the rest again. Only while no node is released: `job` may hold a parent's lock while it waits for dag.lock to
+    report a merged node, and no node can have merged before then."""
+    stage, issue = read_job(d["dag"])["stage"], str(d["parent"]["issue"])
+    if stage == "split":
+        return
+    if stage != "needs-human" or any(n["released"] for n in d["nodes"].values()):
+        why = f"the parent job {d['dag']} is in {stage}, not split"
+        stop(d, why)
+        raise Refused(f"{d['dag']} is stopped: {why}")
+    gh("issue", "edit", issue, "--remove-label", QUEUE_LABELS)
+    comment(issue, f"### Factory: worked as {len(d['nodes'])} smaller issues\n\n{node_table(d)}\n\n"
+                   "Each starts when all it comes after have merged. This issue closes when the last one has.")
+    call([*JOB, "advance", d["dag"], "split"])
+
+
+def settle(d):
+    """Bring a DAG to where its nodes' jobs are, under dag.lock. It reads what is so and does what is missing, so any
+    call finishes what a crash left, and a second call changes nothing."""
+    if d["state"] != "running":
+        return
+    if not dagplan.enabled(CENTRAL):
+        print(f"{d['dag']}: held: dag_enabled is not true in the central config.json")
+        return
+    split_parent(d)
+
+
+def cmd_release(dag_id=None):
+    failed = 0
+    for i in [dag_id] if dag_id else sorted(p.parent.name for p in DAGS.glob("*/dag.json")):
+        try:
+            find(i)  # before locked() makes a folder for it
+            with locked(i):
+                settle(find(i))
+        except (Refused, OSError) as e:  # one DAG that cannot be read must not hold up the others
+            print(f"dag: {e}", file=sys.stderr)
+            failed = 1
+    return failed
+
+
 def cmd_approve(job_id, given):
     read_job(job_id)
     if given is None:
@@ -376,6 +472,10 @@ def cmd_approve(job_id, given):
         with claim.heartbeat(JOBS, job_id, owner, LEASE) as lost, locked(job_id):
             d, found = begin(job_id, given)
             create(d, found, lost)
+            mirror(d)
+            d["state"] = "running"
+            save(d)
+            settle(d)
     finally:
         claim.release(JOBS, job_id, owner)
 
@@ -390,6 +490,8 @@ def main(argv):
             cmd_check(args[0])
         elif cmd == "approve" and len(args) in {1, 2}:
             cmd_approve(args[0], *args[1:] or [None])
+        elif cmd == "release" and len(args) < 2:
+            return cmd_release(*args)
         else:
             raise Refused(f"bad arguments: {' '.join(argv)}\n\n{__doc__.strip()}")
     except (Refused, OSError) as e:

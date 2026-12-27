@@ -115,7 +115,7 @@ class Hub:
         i = s["issues"][path.split("/")[4]]
         if path.endswith("/dependencies/blocked_by"):
             if "POST" in a:
-                i["blocked_by"].append(int(flag("-F").removeprefix("issue_id=")) - 9000)
+                i["blocked_by"] += [] if s.get("deaf") else [int(flag("-F").removeprefix("issue_id=")) - 9000]
                 return ""
             return "".join(f"{n}\n" for n in i["blocked_by"])
         assert flag("--jq") == ".id", a
@@ -163,12 +163,13 @@ for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "CLAUDE_CODE_OAU
 spec = importlib.util.spec_from_loader("dag_script", importlib.machinery.SourceFileLoader("dag_script", str(BIN / "dag")))
 dag = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(dag)
-CONFIG, KILL = dict(dag.CONFIG), []
+CONFIG, KILL, JOB_FAILS = dict(dag.CONFIG), [], []
 
 
 def in_process(cmd, data=None):
     """dag.call without a child process: the same stand-ins, called here. KILL names a gh call that never returns,
-    as when the machine dies once GitHub has done it."""
+    as when the machine dies once GitHub has done it; JOB_FAILS makes the next `job` call fail, True for after it
+    has done its work."""
     try:
         if cmd[:len(dag.GH)] == dag.GH:
             args = cmd[len(dag.GH):]
@@ -177,7 +178,11 @@ def in_process(cmd, data=None):
                 KILL.pop()
                 raise KeyboardInterrupt
             return out
-        job_standin(JOBS, cmd[len(dag.JOB):])
+        after = JOB_FAILS.pop() if JOB_FAILS else None
+        if after is not False:
+            job_standin(JOBS, cmd[len(dag.JOB):])
+        if after is not None:
+            raise RuntimeError("job: stand-in failure")
         return ""
     except RuntimeError as e:
         raise dag.Refused(str(e)) from None
@@ -188,6 +193,7 @@ def setup(plan=None, **job):
     for folder in (JOBS, DAGS):
         shutil.rmtree(folder, ignore_errors=True)
     KILL.clear()
+    JOB_FAILS.clear()
     HUB.reset()
     dag.call = in_process
     dag.CENTRAL.clear()
@@ -513,7 +519,8 @@ def test_an_unreadable_dag_json_is_never_written_over():
     given = approval()
     (DAGS / PARENT).mkdir(parents=True)
     path = DAGS / PARENT / "dag.json"
-    node = {"issue": None, "after": [], "owns": ["a"], "kind": "contract", "acceptance": [], "title": "x", "released": False}
+    node = {"issue": None, "after": [], "owns": ["a"], "kind": "contract", "acceptance": [], "title": "x", "released": False,
+            "unmirrored": []}
     b = {**node, "after": ["a"], "owns": ["b"], "kind": "child"}
     whole = {"version": 1, "dag": PARENT, "parent": {"job": PARENT, "issue": 41}, "plan_sha256": "x", "budget_usd": 45,
              "approved": {"hash": given, "at": "x", "over": None}, "creating": None, "issues": {}, "state": "creating",
@@ -529,6 +536,84 @@ def test_an_unreadable_dag_json_is_never_written_over():
         for args in (("approve", PARENT, given), ("approve", PARENT), ("check", PARENT)):
             bad("dag.json cannot be read", *args)
         assert path.read_text(encoding="utf-8") == text and not writes()
+
+
+# ---- Slice 4b: the links GitHub shows, and the parent leaves the queue ------
+
+
+def approved(plan=None):
+    """An approved DAG of the design's four nodes, #42 to #45, as `dag approve` leaves it."""
+    setup(plan)
+    ok("approve", PARENT, approval())
+
+
+def failing(match, skip=0, after=False):
+    s = HUB.read()
+    s["fail"].append({"match": match, "skip": skip, "after": after})
+    HUB.write(s)
+
+
+def test_the_edges_are_shown_on_github_as_blocked_by_links():
+    approved()
+    assert {n: i["blocked_by"] for n, i in issues().items()} == {41: [], 42: [], 43: [42], 44: [42], 45: [43, 44]}
+    posts = [c for c in HUB.read()["calls"] if "POST" in c]
+    path = "repos/{owner}/{repo}/issues/43/dependencies/blocked_by"
+    assert ["api", "-X", "POST", path, "-F", "issue_id=9042"] in posts, posts  # the blocker's id, not its number
+    assert [(r["node"], r["after"]) for r in events("dag-edge-mirrored")] == [
+        ("csv", "contract"), ("pdf", "contract"), ("wire", "csv"), ("wire", "pdf")]
+    assert not events("dag-edge-mirror-failed") and not any(n["unmirrored"] for n in record()["nodes"].values())
+
+
+def test_a_link_that_cannot_be_written_stops_nothing():
+    for deaf in (False, True):
+        setup()
+        given = approval()
+        s = HUB.read()
+        s["deaf"] = deaf  # GitHub says yes and keeps nothing
+        HUB.write(s)
+        if not deaf:
+            failing("POST repos/{owner}/{repo}/issues/45", skip=1)
+        ok("approve", PARENT, given)
+        d = record()
+        assert d["state"] == "running" and d["nodes"]["wire"]["unmirrored"] == (["csv", "pdf"] if deaf else ["pdf"]), d
+        assert len(events("dag-edge-mirror-failed")) == (4 if deaf else 1)
+
+
+def test_the_parent_leaves_the_queue():
+    approved()
+    d, parent = record(), issues()[41]
+    assert d["state"] == "running" and parent["labels"] == ["factory:needs-human"]  # job's own to remove
+    assert dag.read_job(PARENT)["stage"] == "split"
+    [text] = parent["comments"]
+    assert text.startswith("<!-- factory -->\n") and "| csv | #43 | contract |" in text and "HSF " in text
+    assert "| wire | #45 | csv, pdf |" in text and parent["state"] == "open"
+
+
+def test_a_start_that_failed_half_way_is_finished_by_release():
+    for match in ("--remove-label", "issue comment", "issue view", "job"):
+        for after in (False, True):
+            setup()
+            given = approval()
+            if match == "job":
+                JOB_FAILS.append(after)
+            else:
+                failing(match, after=after)
+            bad("stand-in failure", "approve", PARENT, given)
+            assert record()["state"] == "running" and not any(n["released"] for n in record()["nodes"].values()), match
+            bad("it is running", "approve", PARENT, given)
+            ok("release", PARENT)
+            assert dag.read_job(PARENT)["stage"] == "split" and "factory" not in issues()[41]["labels"], match
+            assert len(issues()[41]["comments"]) == 1 and len(issues()) == 5, (match, after)
+
+
+def test_a_parent_that_went_elsewhere_stops_the_dag():
+    setup()
+    given = approval()
+    failing("--remove-label")
+    bad("stand-in failure", "approve", PARENT, given)
+    write_job(PARENT, 41, "rejected")
+    bad("rejected", "release", PARENT)
+    assert record()["state"] == "stopped" and not any(n["released"] for n in record()["nodes"].values())
 
 
 if __name__ == "__main__":
