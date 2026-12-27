@@ -125,8 +125,8 @@ def _always_stop(f):
 
 def _ci(f):
     names = [] if f["required_checks"] is None else f["required_checks"]
-    if not (isinstance(names, list) and all(isinstance(n, str) and n for n in names)):
-        return "merge.required_checks is not a list of check names"
+    if not isinstance(names, list):
+        return "merge.required_checks is not a list"
     checks = f["checks"]
     if not isinstance(checks, list) or len(checks) >= CHECKS_PAGE:
         return "the checks on the merge commit cannot be read in full"
@@ -298,7 +298,7 @@ def _ask(home, project, facts, now, found, early, reasons, record):
     reasons += [f"the hold of {h.get('at')} is active: {h.get('because')}" for h in rep["holds"]]
     if why := over_cap(config, central, level, rep["merged_today"]):
         reasons.append(why)
-    if (home / "work" / project / "stop").exists():
+    if os.path.lexists(home / "work" / project / "stop"):
         reasons.append("the project's stop file is there")
     reasons += unattended_evidence({**facts, **_read_from_home(home, project, facts, config, central)}, early)
 

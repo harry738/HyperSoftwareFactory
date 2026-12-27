@@ -421,7 +421,7 @@ def test_each_switch_alone_says_no():
             ("merge", "level", "L3-probation", "merge.level is not one of"),
             ("merge", "ceiling", "TOP", "merge.ceiling"), ("merge", "promote_after", 1, "promote_after"),
             ("merge", "required_checks", "test (linux)", "required_checks"), ("merge", "levle", "L3", "levle"),
-            ("central", "runner", None, "docker"), ("central", "runner", "local", "E6"),
+            ("central", "runner", None, "E6"), ("central", "runner", "local", "E6"), ("central", "runner", "local", "docker"),
             ("central", "merge", None, "above the central"), ("central", "merge", ["L3"], "above the central"),
             ("top", "max_level", None, "above the central"), ("top", "max_daily_cap", None, "above the central"),
             ("top", "max_daily_cap", "5", "max_daily_cap"), ("top", "max_lvl", "L3", "max_lvl")):
@@ -496,6 +496,10 @@ def test_a_grant_lowered_during_the_ci_wait_refuses_the_merge():
 
 def test_a_config_that_changes_while_it_is_read_says_no():
     h, real = ready(), allowance.report
+    before = facts_of(h)
+    h.config["sensitive_paths"] = ["src/*"]
+    after = facts_of(h)
+    assert before["policy_id"] != after["policy_id"]
 
     def report(*args):
         got = real(*args)
@@ -505,11 +509,11 @@ def test_a_config_that_changes_while_it_is_read_says_no():
 
     allowance.report = report
     try:
-        for facts in (facts_of(h), facts_of(h, policy_id=policy_id(h))):
-            may, reasons, _ = ma.merge_authority(h.path, "demo", facts, tla.ta.NOW, [])
-            assert may is False and any("changed" in r for r in reasons), reasons
+        for facts in (before, after):
             del h.config["sensitive_paths"]
             h.write()
+            may, reasons, _ = ma.merge_authority(h.path, "demo", facts, tla.ta.NOW, [])
+            assert may is False and any("changed" in r for r in reasons), reasons
     finally:
         allowance.report = real
 
