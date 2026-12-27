@@ -596,8 +596,8 @@ def _settle(p, name, summary, tracked, now):
     try:
         _write(p.folder / "envelopes" / name / "summary.json", _json(summary))
     except (OSError, ValueError):
-        # The engine's own fault, so it is no try of the alert's. The day's count stays, for a summariser did run: a
-        # disk nobody mends then starts no more of them than max_summaries_per_day.
+        # The engine's own fault, so it is no try of the alert's. The day's count stays, for a summariser did run.
+        # The next ingest finds the fault before it starts one: see summed_up.
         with state(p) as st:
             st["incidents"][name]["summariser_runs"] -= 1
         raise
@@ -932,7 +932,7 @@ def ingest(home, project, summarise, isolated, gh, now=None):
     _needs_run_lock(p)
     with state(p) as st:  # a file that cannot be read stops the ingest here, before an alert moves
         unsummarised, counted = [i for i, row in st["incidents"].items() if row["status"] == "received"], st["counted"]
-    tracked = None
+    tracked, broken = None, []
 
     def summed_up(name):
         """Run the summariser on one incident's raw alert and settle it; what happened, as a line. NotStarted when it,
@@ -946,6 +946,13 @@ def ingest(home, project, summarise, isolated, gh, now=None):
             return _refuse(p, name, [f"the summariser ran {tries} times and gave no answer"], now)
         if waits:
             return waits
+        try:  # before a summariser is paid for: can its answer be saved? If not, only this alert waits
+            _write(p.folder / "envelopes" / name / "summary.json", b"")
+            (p.folder / "envelopes" / name / "summary.json").unlink()
+        except (OSError, ValueError) as e:
+            broken.append(f"{name}: waits, its summary could not be saved: {_why(e)}")
+            _event(p, now, name, "stopped", why=_why(e))
+            return broken[-1]
         if tracked is None:  # the first of this ingest
             try:
                 why = isolated()
@@ -997,6 +1004,7 @@ def ingest(home, project, summarise, isolated, gh, now=None):
     # Neither of these needs a summariser. Closing again, and before filing: a place that is free now is used now
     said += [line for line in close_pass(p, gh, now) if line not in said]
     said += _file_all(p, gh, now)
-    if stopped:
-        raise ValueError("\n".join([stopped, *said]))
+    if stopped or broken:
+        first = [stopped] if stopped else []
+        raise ValueError("\n".join([*first, *broken, *(line for line in said if line not in broken)]))
     return said
