@@ -148,7 +148,7 @@ def _graph_problems(nodes):
     after, why = edges(nodes), []
     for i in ids:
         why += [f"node {i}: after: {ascii(a)[1:-1]} is not another node" for a in after[i] if a not in kind or a == i]
-        why += [f"node {i}: after: {a} is listed twice" for a in sorted({a for a in after[i] if after[i].count(a) > 1})]
+        why += [f"node {i}: after: {a} is listed twice" for a in ids if after[i].count(a) > 1]
     contracts = [i for i in ids if kind[i] == "contract"]
     if len(contracts) != 1:
         why.append(f"plan: kind: exactly one contract node, not {len(contracts)}")
@@ -315,8 +315,8 @@ def _render(n, plan, dag_id, issue, criteria, scope):
 
 def propose(data, issue_md, intake_md, dag_id, issue, limits, protected, sensitive):
     """All that the operator approves, from the plan's bytes read once: (proposal, []), or (None, why). `limits` is
-    dag_limits' answer plus job_budget_usd. The approval is a hash of the whole proposal, so changing the plan, an issue body,
-    a mark or a budget after it was shown is refused."""
+    dag_limits' answer plus job_budget_usd. The approval is a hash of the whole proposal, so changing the plan, an
+    issue body, a mark or a budget after it was shown is refused."""
     try:
         plan = parse(data)
     except ValueError as e:

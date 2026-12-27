@@ -92,6 +92,7 @@ def test_rule_4_edges_name_nodes_and_have_no_cycle():
     assert "node csv: after: csv is not another node" in refused(lambda p, a, b, *n: b.update(after=["contract", "csv"]))
     assert "node csv: after" in refused(lambda p, a, b, *n: b.update(after="contract"))
     assert "node csv: after" in refused(lambda p, a, b, *n: b.update(after=[["contract"]]))
+    assert "\x1b" not in refused(lambda p, a, b, c, d: d.update(after=["\x1b[2J", "\x1b[2J"]))  # an operator reads this
     assert "node wire: after: csv is listed twice" in refused(lambda p, a, b, c, d: d.update(after=["csv", "pdf", "csv"]))
     cycle = refused(lambda p, a, b, c, d: (b.update(after=["contract", "pdf"]), c.update(after=["csv"])))
     assert "nodes csv, pdf, wire: after: the edges form a cycle" in cycle, cycle
