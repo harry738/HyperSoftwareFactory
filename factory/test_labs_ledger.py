@@ -276,6 +276,25 @@ def test_a_full_reading_with_no_reset_refuses():
     assert "quota_5h_pct" in ask({"utilization": 1.0}, now=NOW + 9e9, observed_at="yesterday")
 
 
+def test_a_reset_in_another_format_holds_for_the_later_of_two_rules():
+    """A full window whose reset_at is not as the ledger writes times is full while that text sorts after now, and
+    until its whole length has passed since the reading."""
+    def ask(reset_at, age, now=NOW):
+        tmp, home, quota = homes()
+        (quota / "codex.json").write_text(json.dumps({"5h": {"utilization": 0.95, "reset_at": reset_at},
+                                                      "observed_at": labs.stamp(now - age)}), encoding="utf-8")
+        return reserve(home, quota, now=now)[1]
+    old, day = 6 * 3600, 86400
+    ahead = labs.stamp(NOW + day)
+    for reset in (ahead.replace("Z", "+00:00"), ahead.replace("Z", ".123Z"), ahead[:10], "soon"):
+        why = ask(reset, old)
+        assert why and "quota_5h_pct" in why and reset in why and why.reset_at is None, (reset, why)
+    assert "quota_5h_pct" in ask("2027-1-15T07:00:00Z", old)  # an hour ago, but it sorts after 2027-01-15T08:00:00Z
+    past = ahead.replace("Z", "+00:00")
+    assert ask(past, old, now=NOW + 2 * day) is None
+    assert "quota_5h_pct" in ask(past, old - 2 * 3600, now=NOW + 2 * day)  # sorts before now, but read 4 hours ago
+
+
 def test_refused_stage_limits():
     other = ("codex", "project-beta", "001")  # rows from another project count against the windows
     scenario(lambda home, quota: write_rows(home, (60, "used"), (60, "reserved", *other), (100, "used", *other)),

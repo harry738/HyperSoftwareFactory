@@ -167,10 +167,13 @@ def lab_headroom(entry, project_name, lab, job, n, lines, home=None, quota_dir=N
         used, reset = w.get("utilization"), seconds(w.get("reset_at"))
         if number(used) and used * 100 < pct and w.get("status") != "rejected":
             continue
-        # with no reset reported, a window has passed once its whole length has since it was last seen
-        if (reset if reset is not None else max(seen, default=math.inf) + span) > now:
+        # with no reset reported, a window has passed once its whole length has since it was last seen; a reset in
+        # another time format holds it for as long as that text sorts after now, too
+        text = w.get("reset_at")
+        ahead = isinstance(text, str) and text > stamp(now)
+        if ahead or (reset if reset is not None else max(seen, default=math.inf) + span) > now:
             how = f"{used:.0%} used" if number(used) else "not shown to have room"
-            until = w["reset_at"] if reset is not None else f"{window} after a reading that gives no reset"
+            until = text if ahead or reset is not None else f"{window} after a reading that gives no reset"
             return Refusal(f"labs.{lab}.{key}: the {window} window is {how} (the gate is at {pct}%) until {until}",
                            reset_at=None if reset is None else w["reset_at"])
     counted = {f"max_stages_{window}": (sum(age < span for age, _ in slots), f"in the last {window}")
