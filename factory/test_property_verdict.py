@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "factory" / "bin"
 sys.path.insert(0, str(BIN))
 import ledger  # noqa: E402
-from testgit import run_git  # noqa: E402
+from testgit import clean_env, run_git  # noqa: E402
 
 TMP = Path(tempfile.mkdtemp(prefix="factory-property-verdict-"))
 SPEC = "## Acceptance criteria\n1. AC-1: one\n2. AC-2: two\n"
@@ -75,9 +75,8 @@ subprocess.run = run
 
 
 def git(cwd, *args):
-    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
-    env.update(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.test", GIT_COMMITTER_NAME="t",
-               GIT_COMMITTER_EMAIL="t@example.test")
+    env = clean_env(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.test", GIT_COMMITTER_NAME="t",
+                    GIT_COMMITTER_EMAIL="t@example.test")
     res = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=env)
     assert res.returncode == 0, f"git {args} failed: {res.stderr}"
     return res.stdout.strip()

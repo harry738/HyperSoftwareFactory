@@ -28,6 +28,7 @@ def git(*args):
 
 def changes(base, head):
     """[(status, path)] for the diff; a rename or copy gives both its old and its new path."""
+    # rename-ok: the loop below reads both paths of an R or C record
     parts = git("diff", "--name-status", "-z", "-M", base, head).split("\0")[:-1]
     out, i = [], 0
     while i < len(parts):

@@ -137,6 +137,39 @@ def test_an_edit_runs_no_gh_and_writes_no_other_file():
     assert names == {"config.json", "roadmap.json", "roadmap.lock", "roadmap.edits.jsonl"}, names
 
 
+# The edit log opens, takes part of a line and then fails, as a full disk does.
+FULL_LOG = r"""
+import builtins
+real = builtins.open
+class Full:
+    def __init__(self, f): self.f = f
+    def __enter__(self): return self
+    def __exit__(self, *a): self.f.close()
+    def __getattr__(self, name): return getattr(self.f, name)
+    def write(self, data):
+        self.f.write(data[:10])
+        self.f.flush()
+        raise OSError(28, "No space left on device")
+def fake(path, *a, **kw):
+    f = real(path, *a, **kw)
+    return Full(f) if str(path).endswith("roadmap.edits.jsonl") else f
+builtins.open = fake
+"""
+
+
+def test_an_edit_whose_log_line_fails_is_undone():
+    h = two()
+    edited(h, "pin", "R1.2")
+    path, log = h.conf / "roadmap.json", h.conf / "roadmap.edits.jsonl"
+    before, logged = path.read_bytes(), log.read_bytes()
+    (h.stand / "sitecustomize.py").write_text(FULL_LOG, encoding="utf-8")
+    res = h.run("pin", "R1.1", PYTHONPATH=str(h.stand))
+    assert res.returncode == 3 and "No space left" in res.stderr, (res.returncode, res.stdout, res.stderr)
+    assert path.read_bytes() == before, "the edit stayed in roadmap.json with no log line"
+    assert log.read_bytes() == logged, log.read_bytes()
+    assert "edited:" not in res.stdout, res.stdout
+
+
 def test_an_unknown_field_is_refused():
     assert "R1.1: pined: not an item field" in refused(two(), "set", "R1.1", "pined=true")
 

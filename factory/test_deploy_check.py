@@ -334,7 +334,7 @@ def test_replace_refs_and_the_callers_git_environment_change_nothing():
         refused(bad, NONE)
     finally:
         git("replace", "-d", bad)
-    ok(merged, env={"GIT_DIR": str(TMP / "nowhere"), "GIT_INDEX_FILE": str(TMP / "nowhere")})
+    ok(merged, env=dict(GIT_DIR=str(TMP / "nowhere"), GIT_INDEX_FILE=str(TMP / "nowhere")))
 
 
 def test_a_git_failure_is_reported_as_git_says_it():

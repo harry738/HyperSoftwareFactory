@@ -71,7 +71,7 @@ and refuses it as check does, makes its change in memory, and runs check on the
 result. It then opens roadmap.edits.jsonl beside it, writes roadmap.json as
 2-space JSON through a temp file and one rename, and appends one line: the time,
 the origin (`cli`), the command, the item ID and the sha256 of the file before
-and after. It prints `edited: <path>: <command> <id>` and exits 0. add appends
+and after. When that line cannot be written the old roadmap.json is put back. It prints `edited: <path>: <command> <id>` and exits 0. add appends
 an item with value 3, confidence 0.5, effort 5, source operator and the rest
 empty or false; set takes JSON values, or the string as typed when one does not
 parse, and refuses id, status, score and any other name not an item field. An
@@ -1095,9 +1095,18 @@ def edit(project, change, origin):
         line = {"time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "origin": origin,
                 "command": command, "id": id, "before_sha256": hashlib.sha256(raw).hexdigest(),
                 "after_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
-        with open(folder / EDIT_LOG.name, "a", encoding="utf-8", newline="\n") as log:  # opened first: no edit unlogged
+        entry = (json.dumps(line, ensure_ascii=False) + "\n").encode("utf-8")
+        # ponytail: a kill between the two writes still leaves an unlogged edit; before_sha256 of the next line shows it
+        with open(folder / EDIT_LOG.name, "ab", buffering=0) as log:  # opened first; unbuffered, so a failure is seen here
+            end = log.seek(0, os.SEEK_END)
             write(folder / ROADMAP.name, text)
-            log.write(json.dumps(line, ensure_ascii=False) + "\n")
+            try:
+                if log.write(entry) != len(entry):
+                    raise OSError(f"{EDIT_LOG.name}: the line was not written whole")
+            except BaseException:  # no edit unlogged: the old roadmap.json goes back, and any part of the line goes
+                write(folder / ROADMAP.name, raw.decode("utf-8"))
+                log.truncate(end)
+                raise
     print(f"edited: {folder / ROADMAP.name}: {command} {id}")
 
 
@@ -1125,10 +1134,10 @@ def main(argv):
         return print(f"ok: {ROADMAP}")
     ORIGIN = "run" if argv == ["sync", "--run"] else "manual"
     try:
-        doc = load()  # no roadmap.json: exit here, with no lock file
+        load()  # no roadmap.json: exit here, with no lock file
         with open(LOCK, "w") as held:  # a run's sync and the dashboard's SYNC are two processes: one at a time
             proc.lock(held)
-            sync(doc)
+            sync(load())  # read again under the lock: an edit may have finished while this waited
     except Exception as e:  # a refused file or a halted read exits through sys.exit, which is not caught here
         print(f"roadmap: unexpected error: {type(e).__name__}: {e}", file=sys.stderr)
         traceback.print_exc()

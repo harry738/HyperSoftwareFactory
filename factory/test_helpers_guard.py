@@ -27,7 +27,7 @@ LEGACY_SCRUB = {
     "factory/test_gate_properties.py", "factory/test_gate_properties_docker.py", "factory/test_holdouts.py",
     "factory/test_i321_policy.py", "factory/test_i327_gate_hash.py", "factory/test_mutation_docker.py",
     "factory/test_mutation_gate.py", "factory/test_mutation_lines.py", "factory/test_risk_tiers.py",
-    "factory/test_rm109_archive.py", "factory/test_run.py", "factory/test_services_docker.py",
+    "factory/test_rm109_archive.py", "factory/test_services_docker.py",
     "factory/test_setup.py", "factory/test_test_drive.py",
 }
 
