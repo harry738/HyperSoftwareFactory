@@ -9,10 +9,11 @@ import contextlib
 import json
 import os
 import sys
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from test_autopilot import DRY, ZERO, factory_home, files, lines, load, put, said
+from test_autopilot import DRY, ON, ZERO, factory_home, files, lines, load, put, said
 
 GH = '''"""A stand-in for gh: it answers from gh.json beside it and logs each call to gh.log."""
 import json, sys
@@ -46,7 +47,7 @@ class World:
     def __init__(self, conf):
         self.conf, self.jobs = conf, conf.parents[1] / "work" / "demo" / "jobs"
         self.issues, self.prs, self.queued, self.runs, self.fail, self.alert = {}, {}, [], 0, [], "OPEN"
-        self.at = conf.parents[2]
+        self.at, self.bar = conf.parents[2], False
         (self.at / "gh.py").write_text(GH, encoding="utf-8")
         os.environ["FACTORY_GH"] = f'"{Path(sys.executable).as_posix()}" "{(self.at / "gh.py").as_posix()}"'
 
@@ -86,7 +87,10 @@ class World:
         (self.at / "gh.json").write_text(json.dumps({
             "issues": list(self.issues.values()), "prs": list(self.prs.values()), "fail": self.fail,
             "alert": self.alert}), encoding="utf-8")
-        out, code = said(load().step, 0, nonce, 0)
+        ap = load()
+        if self.bar:  # test_autopilot.py proves the bar itself
+            ap.bar = lambda: {"why": []}
+        out, code = said(ap.step, 0, nonce, 0)
         assert code == 0, out
         return out
 
@@ -243,6 +247,205 @@ def test_nothing_queued_asks_github_nothing():
     with world() as w:
         w.step()
         assert w.row()["outcome"] == "ok" and w.calls() == [], w.row()
+
+
+# ---- slice 2: the self-stop ------------------------------------------------
+
+
+def stopped(w):
+    path = w.conf / "autopilot" / "stopped.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+
+def fails(w, *issues):
+    """Issues whose jobs intake rejected: failures that need no grading."""
+    for n in issues:
+        w.queue(n)
+        w.job(n, "rejected", decision="REJECT")
+
+
+def approve(w):
+    out, code = said(load().main, ["resume"])
+    assert code == 0, out
+    return said(load().main, ["resume", out.split()[-1]])
+
+
+def test_three_failures_stop_it_and_two_do_not():
+    with world() as w:
+        fails(w, 1, 2)
+        w.queue(3)
+        w.step()
+        assert not stopped(w) and w.row("gate")["outcome"] == "ok"
+        fails(w, 4)
+        out = w.step()
+        doc = stopped(w)
+        assert "autopilot: stopped: 3 of the last 3" in out and [r["issue"] for r in doc["rows"]] == [1, 2, 4], (out, doc)
+        assert "refused: stopped" in w.step() and w.row("gate")["check"] == "stopped"
+
+
+def test_the_window_is_the_last_ten_settled_in_queue_order():
+    for between, stops in ((7, True), (8, False)):
+        with world() as w:
+            fails(w, 1, 2)
+            for n in range(3, 3 + between):
+                w.merged(n)
+            w.merged(11, days=2)  # pending: it neither counts nor pushes a failure out
+            fails(w, 12)
+            w.step()
+            assert bool(stopped(w)) is stops, (between, w.row())
+
+
+def test_a_stop_files_one_issue_that_nothing_picks_up():
+    with world() as w:
+        fails(w, 1, 2, 3)
+        w.step()
+        (create,) = w.calls("issue", "create")
+        title, body = create[create.index("--title") + 1], create[create.index("--body") + 1]
+        assert title.startswith("Roadmap autopilot stopped: 3 of the last 3") and "--label" not in create, create
+        assert all(f"| #{n} |" in body for n in (1, 2, 3)) and "intake-rejected" in body and "policy c0.p0" in body, body
+        assert (w.conf / "autopilot" / "stopped-issue").read_text().strip() == "https://example.invalid/issues/900"
+        w.step()
+        assert len(w.calls("issue", "create")) == 1 and not w.calls("issue", "comment"), "one alert for one stop"
+        assert approve(w)[1] == 0
+        fails(w, 4, 5, 6)
+        w.step()
+        assert stopped(w) and len(w.calls("issue", "create")) == 1 and len(w.calls("issue", "comment")) == 1, w.calls()
+        assert approve(w)[1] == 0
+        w.alert = "CLOSED"
+        fails(w, 7, 8, 9)
+        w.step()
+        assert len(w.calls("issue", "create")) == 2, "the operator closed the first one, so a new stop gets a new issue"
+
+
+def test_it_stops_even_when_the_alert_fails_and_the_next_run_tries_again():
+    with world() as w:
+        fails(w, 1, 2, 3)
+        w.fail = ["issue create"]
+        w.step()
+        assert stopped(w) and w.row("alert")["outcome"] == "failed", w.row("alert")
+        w.fail = []
+        assert "refused: stopped" in w.step() and w.row("alert")["outcome"] == "ok"
+        w.step()
+        assert len(w.calls("issue", "create")) == 2, "one that failed and one that worked"
+        ledger = w.conf / "autopilot" / "runs.jsonl"  # as when the process died between the stop and its alert
+        put(ledger, *(r for r in lines(ledger) if r["step"] != "alert"))
+        w.step()
+        assert w.row("alert")["outcome"] == "ok" and len(w.calls("issue", "comment")) == 1, w.calls()
+    with world() as w:  # the denylist refuses the text: nothing is published, and it is still stopped
+        (w.conf.parents[1] / "denylist.txt").write_text("autopilot stopped\n", encoding="utf-8")
+        fails(w, 1, 2, 3)
+        w.step()
+        assert stopped(w) and w.row("alert")["outcome"] == "failed" and not w.calls("issue", "create")
+
+
+def test_resume_needs_the_approval_of_what_it_shows():
+    with world() as w:
+        out, code = said(load().main, ["resume"])
+        assert code == 1 and "not stopped" in out
+        fails(w, 1, 2, 3)
+        w.step()
+        before = files(w.at)
+        out, code = said(load().main, ["resume"])
+        assert code == 0 and "3 of the last 3" in out and "#2" in out and files(w.at) == before, out
+        given = out.split()[-1]
+        assert said(load().main, ["resume", "0" * 16])[1] == 1 and stopped(w)
+        path = w.conf / "autopilot" / "stopped.json"
+        text = path.read_text(encoding="utf-8")
+        path.write_text(text.replace('"issue": 3', '"issue": 4'), encoding="utf-8")
+        assert said(load().main, ["resume", given])[1] == 1 and stopped(w), "it is not what was shown any more"
+        path.write_text(text, encoding="utf-8")
+        assert said(load().main, ["resume", given])[1] == 0 and not stopped(w)
+        assert w.row("resume")["position"] == 3, w.row("resume")
+
+
+def test_resume_waits_for_a_running_step():
+    with world() as w:
+        fails(w, 1, 2, 3)
+        w.step()
+        ap = load()
+        given = said(ap.main, ["resume"])[0].split()[-1]
+        with open(w.conf / "autopilot" / "autopilot.lock", "w") as held:
+            assert ap.proc.try_lock(held)
+            t = threading.Thread(target=ap.resume, args=(given,))
+            t.start()
+            t.join(0.6)
+            assert t.is_alive() and stopped(w)
+        t.join(30)
+        assert not stopped(w)
+
+
+def test_after_a_resume_only_new_failures_count():
+    for by_hand in (False, True):
+        with world() as w:
+            fails(w, 1, 2, 3)
+            w.queue(4)  # still open when the operator resumes
+            w.step()
+            if by_hand:
+                (w.conf / "autopilot" / "stopped.json").unlink()
+            else:
+                assert approve(w)[1] == 0
+            w.step()
+            assert not stopped(w) and w.row("gate")["outcome"] == "ok", "the failures the operator has seen"
+            assert ("by hand" in (w.row("resume")["reason"] or "")) is by_hand, w.row("resume")
+            w.job(4, "rejected", decision="REJECT")
+            fails(w, 5)
+            w.step()
+            assert not stopped(w) and w.row()["window"] == [4, 5], w.row()
+            fails(w, 6)
+            w.step()
+            assert [r["issue"] for r in stopped(w)["rows"]] == [4, 5, 6]
+
+
+def test_a_seen_success_that_turns_into_a_revert_counts_again():
+    with world() as w:
+        fails(w, 1, 2, 3)
+        w.merged(4)
+        w.step()
+        assert approve(w)[1] == 0
+        fails(w, 5, 6)
+        put(w.jobs / "grading.jsonl", {"pr": 40, "grade": "reverted", "by": [41]})
+        w.step()
+        assert [r["issue"] for r in stopped(w)["rows"]] == [4, 5, 6]
+
+
+def test_an_unclean_sync_after_the_bar_stops_it():
+    for project, met, stops in ((ON, True, True), (ON, False, False), (DRY, True, False)):
+        with world(project) as w:
+            w.bar = met
+            w.step(clean=False)
+            assert bool(stopped(w)) is stops, (project, met, w.row("gate"))
+            if stops:
+                assert "sync" in stopped(w)["reason"] and len(w.calls("issue", "create")) == 1
+    with world(ON) as w:  # no line of this run's own: refused, and nothing is known to have drifted
+        w.bar = True
+        w.step()
+        ap = load()
+        ap.bar = lambda: {"why": []}
+        said(ap.step, 0, "f" * 16, 0)
+        assert w.row("gate")["check"] == "sync" and not stopped(w)
+
+
+def test_grading_that_fails_three_runs_in_a_row_stops_it():
+    with world() as w:
+        w.merged(1)
+        w.fail = ["issue list"]
+        w.step()
+        w.step()
+        assert not stopped(w)
+        w.step()
+        assert "grade" in stopped(w)["reason"], stopped(w)
+        assert approve(w)[1] == 0
+        w.step()
+        assert not stopped(w), "the count starts again"
+
+
+def test_a_stop_file_nobody_can_read_still_stops_it():
+    with world() as w:
+        w.step()
+        (w.conf / "autopilot" / "stopped.json").write_text("{", encoding="utf-8")
+        assert "refused: stopped" in w.step()
+        out, code = said(load().main, ["resume"])
+        assert code == 1 and "by hand" in out, out
 
 
 if __name__ == "__main__":

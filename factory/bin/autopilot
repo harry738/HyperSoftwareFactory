@@ -7,6 +7,7 @@ Usage: autopilot check
        autopilot spot-check
        autopilot judge <item id> accurate|inaccurate [<approval>]
        autopilot judge <draft id> acceptable|unacceptable [<approval>]
+       autopilot resume [<approval>]
 
 Off unless the operator turns it on in two files: `allowed: true` in the central config.json's `autopilot` block and a
 `mode` in the project's. Nothing in the engine calls this script yet, and it calls no model, writes no roadmap.json,
@@ -18,12 +19,14 @@ step is what a run would call once, after the PR policy check: the nonce its roa
 codes of that sync and of the policy check. With the mode off it does nothing at all. Otherwise it takes
 autopilot/autopilot.lock (held by another run: it logs `skipped` and ends) and runs the gate, which refuses by name
 unless every check holds. Then it grades: one outcome for each issue in autopilot/queued.jsonl, whoever merged its PR,
-appended to autopilot/grades.jsonl once it is known. A refusal or an error is a row in autopilot/runs.jsonl and exit 0,
+appended to autopilot/grades.jsonl once it is known. Three failures among the last ten settled issues stop it: it
+writes autopilot/stopped.json, which refuses every later step, and files one GitHub issue to say so. A refusal or an error is a row in autopilot/runs.jsonl and exit 0,
 so the run goes on.
 
 bar prints the three counts `mode: on` needs and only reads. spot-check draws the 20 roadmap statuses to check against
 GitHub. judge shows one of them, or one of the first ten reviewed drafts, and an approval hash; run again with that
-hash it records the verdict. These are the operator's: nothing in the engine calls them.
+hash it records the verdict. resume shows why it stopped and an approval hash; run again with that hash it removes
+stopped.json, and only failures from then on count. These are the operator's: nothing in the engine calls them.
 
 State is in <home>/projects/<project>/autopilot/. A ledger there that cannot be read refuses every step until the
 operator fixes it.
@@ -40,6 +43,7 @@ import json
 import os
 import re
 import secrets
+import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -62,9 +66,10 @@ def script(name):
 
 LAYOUT = proc.layout()  # <home>/projects/<project>/ and <home>/work/<project>/
 HOME, CONF = Path(os.environ["FACTORY_HOME"]), LAYOUT["config"].parent
-JOBS = LAYOUT["jobs"]
+JOBS, REPO = LAYOUT["jobs"], LAYOUT["repo"]
 STATE = CONF / "autopilot"
 STOPPED = STATE / "stopped.json"  # there while the autopilot is halted, whatever it holds
+ALERT = STATE / "stopped-issue"  # the URL of the issue that says so
 QUOTA_FILE = Path(os.environ.get("QUOTA_FILE", "/run/quota/quota.json"))  # as factory/bin/run reads it
 roadmap = script("roadmap")
 try:
@@ -192,7 +197,8 @@ class Failed(Exception):
 GRADES = ("clean", "hot-fixed", "reverted")  # as factory/bin/grade gives them, the worst last
 VERDICTS = {"accurate": "status", "inaccurate": "status", "acceptable": "draft", "unacceptable": "draft"}
 LEDGERS = {  # name -> whether a row of it has what this script reads from it
-    "runs.jsonl": lambda r: isinstance(r.get("step"), str) and isinstance(r.get("run"), (str, type(None))),
+    "runs.jsonl": lambda r: all(isinstance(r.get(k), str) for k in ("step", "outcome")) and isinstance(
+        r.get("run"), (str, type(None))),
     "queued.jsonl": lambda r: roadmap.is_int(r.get("issue")) and all(isinstance(r.get(k), str) for k in ("item", "draft")),
     "grades.jsonl": lambda r: (roadmap.is_int(r.get("issue")) and isinstance(r.get("outcome"), str)
                                and r.get("grade") in (None, *GRADES)),
@@ -348,6 +354,12 @@ def sync_rows():
     return out
 
 
+def own_sync(nonce):
+    """The last line of roadmap.runs.jsonl that the run with this nonce logged, or None."""
+    mine = [r for r in sync_rows() if r and r.get("origin") == "run" and valid_nonce(nonce) and r.get("run") == nonce]
+    return mine[-1] if mine else None
+
+
 def valid_nonce(v):
     return isinstance(v, str) and re.fullmatch(r"[0-9a-f]{8,64}", v) is not None
 
@@ -370,14 +382,16 @@ def gate(sync_exit, nonce, policy_exit):
         return "state", str(e)
     if os.path.lexists(STOPPED):
         return "stopped", "autopilot/stopped.json is there; the operator resumes"
+    if (last := last_row("stop", "resume")) and last["step"] == "stop":
+        resumed("autopilot/stopped.json was removed by hand")
     if mode() == "on" and (why := bar()["why"]):
         return "bar", "; ".join(why)
-    mine = [r for r in sync_rows() if r and r.get("origin") == "run" and valid_nonce(nonce) and r.get("run") == nonce]
+    mine = own_sync(nonce)
     if not mine:
         return "sync", "no run sync line carries this run's nonce"
-    if mine[-1].get("outcome") != "ok" or sync_exit != 0:
-        return "sync", f"this run's roadmap sync ended {mine[-1].get('outcome')}, exit {sync_exit}"
-    if not roadmap.clean(mine[-1]):
+    if mine.get("outcome") != "ok" or sync_exit != 0:
+        return "sync", f"this run's roadmap sync ended {mine.get('outcome')}, exit {sync_exit}"
+    if not roadmap.clean(mine):
         return "mismatch", "this run's roadmap sync found mismatches"
     for name, (ok, why) in (("budget", budget_ok()), ("quota", quota_ok())):
         if not ok:
@@ -674,22 +688,117 @@ def outcomes():
     return out, {"checked": checked, "ungraded": ungraded}
 
 
-def window(table):
-    """The rows the self-stop counts: the last ten in queue order that are not pending. Counting a pending one as a
-    success would let ten fresh merges hide a run of reverts."""
-    return [o for o in table if o["outcome"] != "pending"][-WINDOW:]
+def window(table, seen=None):
+    """The rows the self-stop counts: the last ten in queue order that are not pending, less those the operator saw end
+    this way at a resume. Counting a pending one as a success would let ten fresh merges hide a run of reverts."""
+    return [o for o in table if o["outcome"] != "pending" and (seen or {}).get(str(o["issue"])) != o["outcome"]][-WINDOW:]
 
 
 def grade_step():
-    """Grade, append each outcome that is new or has changed to grades.jsonl, and return what the run log says of it."""
+    """Grade, append each outcome that is new or has changed to grades.jsonl, and stop on too many failures."""
     table, asked = outcomes()
     last = {r["issue"]: (r["outcome"], r.get("pr")) for r in rows("grades.jsonl")}
     for o in table:
         if o["outcome"] != "pending" and last.get(o["issue"]) != (o["outcome"], o["pr"]):
             append("grades.jsonl", {**stamp(), **o})
+    counted = window(table, (last_row("resume") or {}).get("seen"))
     count = lambda kind: sum(o["outcome"].startswith(kind) for o in table)
-    return {"pending": count("pending"), "ok": count("ok"), "failures": count("failure"),
-            "window": [o["issue"] for o in window(table)], **asked}
+    log("grade", "ok", pending=count("pending"), ok=count("ok"), failures=count("failure"),
+        window=[o["issue"] for o in counted], **asked)
+    failed = [o for o in counted if o["outcome"].startswith("failure")]
+    if len(failed) >= FAILURES:
+        stop(f"{len(failed)} of the last {len(counted)} settled issues failed", failed)
+
+
+# ---- The self-stop (4.7) ---------------------------------------------------
+
+FAILURES = 3
+
+
+def last_row(*steps):
+    """The last runs.jsonl row of one of these steps, or None."""
+    return next((r for r in reversed(rows("runs.jsonl")) if r["step"] in steps), None)
+
+
+def gh(*args):
+    """gh's output for a call the script built. Failed when it does not work, PublishRefused for a denylisted text."""
+    proc.guard_gh(args, cwd=REPO)
+    res = subprocess.run([*roadmap.GH, *args], cwd=REPO, capture_output=True, timeout=60)
+    if res.returncode:
+        why = " ".join(plain(res.stderr.decode("utf-8", "replace")).split())[:200]
+        raise Failed(f"gh {args[0]} {args[1]} failed with exit {res.returncode}: {why}")
+    return res.stdout.decode("utf-8", "replace").strip()
+
+
+def stop(reason, failed=()):
+    """Halt the autopilot until the operator resumes. The file comes first: nothing after it can undo the stop."""
+    failed = [{k: o[k] for k in ("issue", "item", "pr", "job", "outcome")} for o in failed]
+    roadmap.write(STOPPED, json.dumps({**stamp(), "run": RUN, "reason": reason, "rows": failed}, indent=2) + "\n")
+    print(f"autopilot: stopped: {reason}", flush=True)
+    log("stop", "ok", reason, rows=failed)
+    alert(reason, failed)
+
+
+def alert(reason, failed):
+    """Tell the operator on GitHub: one issue, without a label, so nothing queues it, or a comment while the last one
+    is open. Its text is this script's own words and numbers. A failure is logged and the next run tries again."""
+    table = "| Issue | Item | PR | Outcome |\n|---|---|---|---|\n" + "".join(
+        f"| #{o['issue']} | {o['item']} | {'#' + str(o['pr']) if o['pr'] else '-'} | {o['outcome']} |\n" for o in failed)
+    body = proc.footer(f"The roadmap autopilot stopped: {reason}. It does nothing until the operator resumes it with "
+                       "`autopilot resume`, which shows these rows and asks for an approval.\n\n"
+                       + (table if failed else ""), stamp()["policy_id"])
+    try:
+        url = ALERT.read_text(encoding="utf-8").strip() if ALERT.exists() else None
+        if url and json.loads(gh("issue", "view", url, "--json", "state")).get("state") == "OPEN":
+            gh("issue", "comment", url, "--body", body)
+        else:
+            url = gh("issue", "create", "--title", f"Roadmap autopilot stopped: {reason}", "--body", body)
+            if not re.fullmatch(r"https://\S+/issues/[0-9]+", url):
+                raise Failed("gh issue create printed no issue URL")
+            roadmap.write(ALERT, url + "\n")
+        log("alert", "ok", url=url)
+    except Exception as e:
+        log("alert", "failed", str(e) if isinstance(e, Failed) else f"{type(e).__name__}: {e}")
+
+
+def alert_again():
+    """A stop whose alert did not go out, failed or cut short, tried once more."""
+    if (last := last_row("stop", "alert")) and (last["step"], last["outcome"]) != ("alert", "ok"):
+        row = last_row("stop")
+        alert(row["reason"], row.get("rows") or [])
+
+
+def resumed(reason=None):
+    """Record a resume: the outcomes the operator has now seen, which the self-stop does not count again."""
+    log("resume", "ok", reason, position=len({r["issue"] for r in rows("queued.jsonl")}),
+        seen={str(r["issue"]): r["outcome"] for r in rows("grades.jsonl")})
+
+
+def resume(given=None):
+    """Show why the autopilot stopped and the hash that approves going on, or with that hash go on."""
+    def current():
+        if not os.path.lexists(STOPPED):
+            sys.exit("autopilot: it is not stopped")
+        try:
+            doc = parse(STOPPED.read_text(encoding="utf-8"))
+            return doc, [f"stopped {doc['time']}: {doc['reason']}", *(
+                f"#{r['issue']} ({r['item']}): {r['outcome']}" for r in doc["rows"])]
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            sys.exit(f"autopilot: autopilot/stopped.json cannot be read ({type(e).__name__}); see autopilot/runs.jsonl for "
+                     "why it stopped, and remove the file by hand to resume")
+    try:
+        if not given:
+            doc, lines = current()
+            print(plain("\n".join(lines)))
+            return print(f"\nto resume: autopilot resume {proc.approval('autopilot-resume', CONF.name, doc)}")
+        with (STATE / "autopilot.lock").open("w") as held:
+            proc.lock(held)
+            if not proc.approved(JOBS, "autopilot-resume", CONF.name, current()[0], given):
+                sys.exit("autopilot: that approval is not for this stop; run resume without one to see it")
+            resumed()  # before the file goes: a crash between the two leaves it stopped
+            STOPPED.unlink()
+    except Failed as e:
+        sys.exit(f"autopilot: {e}")
 
 
 def step(sync_exit, nonce, policy_exit):
@@ -702,15 +811,29 @@ def step(sync_exit, nonce, policy_exit):
     with (STATE / "autopilot.lock").open("w") as held:
         if not proc.try_lock(held):
             return log("lock", "skipped", "locked")
-        at = "step"
         try:
-            if refused := gate(sync_exit, nonce, policy_exit):
-                return log("gate", "refused", f"{refused[0]}: {refused[1]}", check=refused[0])
-            log("gate", "ok")
-            at = "grade"
-            log("grade", "ok", **grade_step())
+            steps(sync_exit, nonce, policy_exit)
         except (Exception, SystemExit) as e:  # roadmap's own readers end the process instead of raising
-            log(at, "failed", str(e) if isinstance(e, Failed) else f"{type(e).__name__}: {e}")
+            log("step", "failed", f"{type(e).__name__}: {e}")
+
+
+def steps(sync_exit, nonce, policy_exit):
+    if refused := gate(sync_exit, nonce, policy_exit):
+        check, why = refused
+        log("gate", "refused", f"{check}: {why}", check=check)
+        if check == "stopped":
+            alert_again()
+        elif check in ("sync", "mismatch") and mode() == "on" and own_sync(nonce):  # so the bar was met, and it drifted
+            stop(f"a roadmap sync was not clean after the switch-on bar was met ({check})")
+        return
+    log("gate", "ok")
+    try:
+        grade_step()
+    except (Exception, SystemExit) as e:
+        log("grade", "failed", str(e) if isinstance(e, Failed) else f"{type(e).__name__}: {e}")
+        recent = itertools.takewhile(lambda r: r["step"] != "resume", reversed(rows("runs.jsonl")))
+        if [r["outcome"] for r in recent if r["step"] == "grade"][:MISSES] == ["failed"] * MISSES:
+            stop(f"it could not grade its issues for {MISSES} runs in a row")
 
 
 def cmd_check():
@@ -726,6 +849,8 @@ def main(argv):
         return commands[argv[0]]()
     if argv[:1] == ["judge"] and len(argv) in (3, 4):
         return judge(*argv[1:])
+    if argv[:1] == ["resume"] and len(argv) in (1, 2):
+        return resume(*argv[1:])
     if argv[:1] == ["step"] and argv[1::2] == ["--nonce", "--sync-exit", "--policy-exit"] and len(argv) == 7 \
             and all(re.fullmatch(r"-?[0-9]+", n) for n in (argv[4], argv[6])):
         return step(int(argv[4]), argv[2], int(argv[6]))
