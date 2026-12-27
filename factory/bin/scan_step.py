@@ -12,8 +12,9 @@ step takes the engine's own clone (`repo`), the project's work folder <home>/wor
 hashes, the policy of each kind (scan.judge), the scanner image by digest, the version of the vulnerability database and
 the project's semgrep/ folder (`rules`). It writes the files of both commits and range.patch itself, so nothing a
 container wrote is scanned, and calls run(command, db) once per scan: that starts container() for the two, waits, and
-returns its exit code, 124 when it ran too long (db is None for a command that takes no database). An exception that is not an OSError, ValueError or SubprocessError, such
-as the gate's own for a stop file, goes through: there is then no record. Every other failure is a FAIL.
+returns its exit code, 124 when it ran too long (db is None for a command that takes no database). An exception from it
+that is not an OSError, ValueError or SubprocessError, such as the gate's own for a stop file, goes through: there is
+then no record. Every other failure is a FAIL, one to write the record too, and an argument of the wrong type.
 
   jobs/<job>/round-<n>/scans.md               the record (merge-scans.md with `merge`): counts, and the place of each new
                                               finding that blocks. Never what a scanner matched
@@ -32,6 +33,7 @@ the semgrep rules, and one writable folder, /out. Its mounts, all from the proje
   /osv      caches/osv/<version>          one version of the vulnerability database (deps)
 """
 
+import contextlib
 import hashlib
 import json
 import os
@@ -40,6 +42,7 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import threading
 from collections import Counter
 from pathlib import Path
 
@@ -111,7 +114,10 @@ def container(project, job, command, db, image, limits, volume, docker=("docker"
 
 
 GIT_SECONDS = 600
-SIZE_LIMIT = 100_000_000  # bytes of one file, as on GitHub, and of range.patch: both are read into memory
+SIZE_LIMIT = 100_000_000  # bytes of one file, as on GitHub, and of what else git writes: each is read into memory
+TREE_LIMIT = 2_000_000_000  # bytes of the files of a commit, each with a BLOCK: a few objects can name one many times
+BLOCK = 4096  # what a file takes on the disk, however small
+LINK_LIMIT = 4096  # bytes of a link: Linux takes no longer one
 REPORT_LIMIT = 50_000_000  # bytes of one report. proc.OUTPUT_LIMIT is too low: osv-scanner writes each advisory whole
 ROWS = 50  # of a list in the record, which the builder and the reviewers are given; the engine's own record has them all
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -119,17 +125,41 @@ SEVERITIES = (None, "critical", "high", "medium", "low", "error", "warning", "in
 SUPPRESSIONS = (".gitleaks.toml", ".gitleaksignore", ".semgrepignore", "osv-scanner.toml")
 ALLOW = b"gitleaks" + b":allow"  # in two parts, or a branch that adds this line would add a suppression
 LEFT_OUT = {b"120000": "links", b"160000": "submodules"}
+UNREAD = {"links": "a link that leads to no file of the commit", "submodules": "a submodule"}
+# What Windows takes as a folder, a drive, a stream, a wildcard or a device, and the dot or space it drops at the end of a
+# name: the file would be somewhere else, or nowhere. git does not check these out there either
+WINDOWS_NAME = re.compile(r'[\\:*?"<>|\x00-\x1f]|[. ]\Z|'
+                          r"\A(?:con|prn|aux|nul|(?:com|lpt)[0-9\u00b9\u00b2\u00b3]|conin\$|conout\$) *(?:\.|\Z)", re.I)
 
 
-def git(repo, *args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE):
-    """What git writes. ScanError when it fails: what it wrote until then can read as a whole answer."""
-    done = subprocess.run(["git", "--no-replace-objects", *args], cwd=repo, stdin=stdin, stdout=stdout,
-                          stderr=subprocess.PIPE, timeout=GIT_SECONDS)
-    if done.returncode:
-        word = next(arg for arg in args if arg[0] != "-" and "=" not in arg)  # scan.LOG has options before it
-        raise scan.ScanError(f"git {word} failed, exit {done.returncode}: "
-                             + done.stderr.decode("utf-8", "replace").strip()[-200:])
-    return done.stdout
+@contextlib.contextmanager
+def running(repo, *args, stdin=subprocess.DEVNULL):
+    """git, to read what it writes as it comes, so that a limit stops it and nothing else has to hold it. ScanError when
+    it fails or takes too long: what it wrote until then can read as a whole answer."""
+    with tempfile.TemporaryFile() as errors, subprocess.Popen(["git", "--no-replace-objects", *args], cwd=repo, stdin=stdin,
+                                                              stdout=subprocess.PIPE, stderr=errors) as run:
+        timer = threading.Timer(GIT_SECONDS, run.kill)
+        timer.start()
+        try:
+            yield run
+            run.communicate()  # the end of what it reads, and of what it writes
+        finally:
+            timer.cancel()
+            run.kill()  # nothing when it has ended
+        if run.returncode:
+            word = next(arg for arg in args if arg[0] != "-" and "=" not in arg)  # scan.LOG has options before it
+            errors.seek(max(0, errors.seek(0, os.SEEK_END) - 200))
+            raise scan.ScanError(f"git {word} failed, exit {run.returncode}: "
+                                 + errors.read().decode("utf-8", "replace").strip())
+
+
+def git(repo, *args, what="the list of files"):
+    """All that git writes, which is `what`."""
+    with running(repo, *args) as run:
+        data = run.stdout.read(SIZE_LIMIT + 1)
+        if len(data) > SIZE_LIMIT:
+            raise scan.ScanError(f"{what} is too large to scan")
+    return data
 
 
 def suppression(path):
@@ -137,52 +167,109 @@ def suppression(path):
     return any(part.lower() in SUPPRESSIONS for part in path.split("/"))
 
 
+def follow(links, path):
+    """Where a path of a commit leads through its links, {path: text}, or None when that is outside the commit or
+    nowhere."""
+    todo, at, followed = path.split("/")[::-1], [], 0
+    while todo:
+        part = todo.pop()
+        if part == "..":
+            if not at:
+                return None
+            at.pop()
+        elif part not in ("", "."):
+            at.append(part)
+            if (to := links.get("/".join(at))) is not None:
+                followed += 1
+                if to.startswith("/") or followed > 40:  # as many as Linux follows
+                    return None
+                at.pop()
+                todo += to.split("/")[::-1]
+    return "/".join(at)
+
+
 def write_tree(repo, commit, folder):
-    """Write the files of a commit as git stores them, but for the suppressions, and return how many links and submodules
-    it has: those are left out. Not with git archive, which leaves out what the branch's .gitattributes marks
-    export-ignore and rewrites what it marks export-subst, eol or working-tree-encoding. A link's text is in range.patch,
-    and what it points to is scanned where it is; what a submodule holds is not in the clone."""
-    files, left_out = [], dict.fromkeys(LEFT_OUT.values(), 0)
+    """Write the files of a commit as git stores them, but for the suppressions, and return {path: "links" or
+    "submodules"} of what is left out. Not with git archive, which leaves out what the branch's .gitattributes marks
+    export-ignore and rewrites what it marks export-subst, eol or working-tree-encoding. A link becomes the file it leads
+    to, as the name decides whether a scanner reads a file as a manifest: one that leads to no file of the commit is left
+    out. So is a submodule: the clone does not have its files."""
+    entries, texts, links, left_out, room = [], {}, {}, {}, TREE_LIMIT
     for entry in git(repo, "ls-tree", "-r", "-z", "--full-tree", commit).split(b"\0")[:-1]:
         meta, path = entry.split(b"\t", 1)
         (mode, _, oid), path = meta.split(b" "), os.fsdecode(path)
         # a tree git itself would not check out: it leaves the folder, or is in one the scanners skip
-        if any(part in ("", ".", "..") or part.lower() == ".git" for part in path.split("/")) or (
-                proc.WINDOWS and ("\\" in path or ":" in path)):  # Windows: a folder, a drive or a stream
+        if any(part in ("", ".", "..") or part.lower() == ".git" or proc.WINDOWS and WINDOWS_NAME.search(part)
+               for part in path.split("/")):
             raise scan.ScanError(f"a path of {commit} cannot be scanned: {path!r}")
-        if mode in LEFT_OUT:
-            left_out[LEFT_OUT[mode]] += 1
-        elif not suppression(path):
-            files.append((oid, path))
+        entries.append((mode, oid, path))
+    files = {path: oid for mode, oid, path in entries if mode not in LEFT_OUT}
     folder.mkdir()
-    with tempfile.TemporaryFile() as names, tempfile.TemporaryFile() as blobs:
-        names.write(b"".join(oid + b"\n" for oid, _ in files))
-        names.seek(0)
-        git(repo, "cat-file", "--batch", stdin=names, stdout=blobs)
-        blobs.seek(0)
-        for oid, path in files:
-            head = blobs.readline().split()  # "<object> blob <size>", or "<object> missing" and exit 0
+    with running(repo, "cat-file", "--batch", stdin=subprocess.PIPE) as cat:
+        def blob(oid, path, limit):
+            nonlocal room
+            cat.stdin.write(oid + b"\n")
+            cat.stdin.flush()
+            head = cat.stdout.readline().split()  # "<object> blob <size>", or "<object> missing" and no failure
             if head[:2] != [oid, b"blob"]:
                 raise scan.ScanError(f"git cat-file did not give {path!r}")
-            if int(head[2]) > SIZE_LIMIT:
+            size = int(head[2])
+            if size > limit:
                 raise scan.ScanError(f"too large to scan: {path!r}")
-            data = blobs.read(int(head[2]) + 1)  # git ends each with a newline of its own
+            room -= size + BLOCK
+            if room < 0:
+                raise scan.ScanError(f"the files of {commit} are too large to scan")
+            return cat.stdout.read(size + 1)[:-1]  # git ends each with a newline of its own
+
+        for mode, oid, path in entries:
+            if LEFT_OUT.get(mode) == "links":
+                if oid not in texts:
+                    texts[oid] = os.fsdecode(blob(oid, path, LINK_LIMIT))
+                links[path] = texts[oid]
+        for mode, oid, path in entries:
+            if cat.poll() is not None:  # it ran out of time, and links to follow may take long too
+                raise scan.ScanError("git cat-file ended before the last file")
+            if suppression(path):
+                continue
+            if mode in LEFT_OUT:
+                oid = files.get(follow(links, path)) if path in links else None
+                if oid is None:
+                    left_out[path] = LEFT_OUT[mode]
+                    continue
+            data = blob(oid, path, SIZE_LIMIT)
             (folder / path).parent.mkdir(parents=True, exist_ok=True)
             with open(folder / path, "xb") as f:  # x: two names that are one file here fail
-                f.write(data[:-1])
+                f.write(data)
     # With none, semgrep skips what its own list names: tests/, vendor/ and more. An empty one leaves nothing out.
     with open(folder / ".semgrepignore", "xb"):
         pass
     return left_out
 
 
-def suppressions(repo, base, commit, patch):
-    """What the branch adds that could keep a finding out of a scan. The files are not in the trees and the marker is
-    ignored, so none of it works; it is a failure because it was tried."""
-    changed = git(repo, "diff", "--name-only", "-z", "--diff-filter=d", f"{base}...{commit}")
-    found = [path for path in map(os.fsdecode, changed.split(b"\0")[:-1]) if suppression(path)]
+def refusals(repo, base, commit, patch, left_out):
+    """What the branch adds that could keep a finding out of a scan. The suppression files are not in the trees and the
+    marker is ignored, so neither works; each is a failure because it was tried. What write_tree left out is one because
+    no scan reads it."""
+    # none: a .gitmodules can have git diff leave a submodule out
+    changed = git(repo, "diff", "--name-only", "-z", "--diff-filter=d", "--ignore-submodules=none", f"{base}...{commit}")
+    changed = [os.fsdecode(path) for path in changed.split(b"\0")[:-1]]
+    found = [path for path in changed if suppression(path)]
     found += [f"{path}:{line}" for path, line, text in scan.added_lines(patch).values() if ALLOW in text]
-    return [f"scanner suppression added: {shown(where)}" for where in found]
+    return [f"scanner suppression added: {shown(where)}" for where in found] + [
+        f"{UNREAD[left_out[path]]} is not scanned, and the branch adds it: {shown(path)}" for path in changed if path in left_out]
+
+
+def clear(folder):
+    """Delete a folder. A container has the engine's user, and can leave a folder in it that is closed or nested too deep
+    for proc.remove_tree. No link in it is followed. Never raises: what is still there fails the mkdir that comes next."""
+    if proc.WINDOWS:  # where no container wrote it
+        proc.remove_tree(folder)
+        return
+    for command in (["rm", "-rf"], ["chmod", "-R", "u+rwx"], ["rm", "-rf"]):
+        if os.path.lexists(folder):
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run([*command, "--", folder], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=GIT_SECONDS)
 
 
 def digest(folder):
@@ -199,12 +286,18 @@ def cached(file):
 
 
 def keep(file, counts):
+    """Keep a base result for later jobs. One that cannot be kept is no failure: this scan has it, and the next makes its
+    own. Windows: that is so while another job reads the file."""
     # ponytail: nothing deletes old keys; each is a few small files
-    file.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp = tempfile.mkstemp(dir=file.parent)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(counts, f)
-    os.replace(temp, file)  # a job that reads it meanwhile sees all of it or nothing
+    with contextlib.suppress(OSError):
+        file.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp = tempfile.mkstemp(dir=file.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(counts, f)
+            os.replace(temp, file)  # a job that reads it meanwhile sees all of it or nothing
+        finally:
+            Path(temp).unlink(missing_ok=True)
 
 
 def scanned(run, repo, work, job, base, commit, policies, kinds, image, db, rules, raw):
@@ -214,7 +307,9 @@ def scanned(run, repo, work, job, base, commit, policies, kinds, image, db, rule
         raise scan.ScanError("the scanner image is not named by its digest")
     if "deps" in kinds and db is None:
         raise scan.ScanError("there is no such version of the vulnerability database: refresh the scan database")
-    if "sast" in kinds and not (rules and Path(rules).is_dir()):
+    if not isinstance(repo, (str, os.PathLike)):
+        raise scan.ScanError("there is no clone to scan")
+    if "sast" in kinds and not (isinstance(rules, (str, os.PathLike)) and Path(rules).is_dir()):
         raise scan.ScanError("sast is on and the project has no semgrep/ folder")
     for path in (trees, folder / "in"):
         path.mkdir(parents=True)
@@ -226,7 +321,7 @@ def scanned(run, repo, work, job, base, commit, policies, kinds, image, db, rule
     def runs(tree, names):
         done, out = {}, folder / "out"
         for name in names:
-            proc.remove_tree(out)
+            clear(out)
             out.mkdir()  # fails if anything is left of the run before
             code = run(COMMANDS[tree][name], db if name == "deps" else None)
             report = proc.read_output(out, f"{name}.json", REPORT_LIMIT)
@@ -253,12 +348,12 @@ def scanned(run, repo, work, job, base, commit, policies, kinds, image, db, rule
             else:
                 keep(cache / f"{kind}.json", counts[kind])
     left_out = write_tree(repo, commit, trees / "candidate")
-    with open(trees / "range.patch", "wb") as f:
-        git(repo, *scan.LOG, f"{base}..{commit}", stdout=f)
-        if f.tell() > SIZE_LIMIT:
-            raise scan.ScanError("range.patch is too large to scan")
-    patch = (trees / "range.patch").read_bytes()
-    problems += suppressions(repo, base, commit, patch)
+    if many := git(repo, "rev-list", "--min-parents=3", f"{base}..{commit}").decode().split():
+        raise scan.ScanError(f"{many[0]} merges more than two branches at once, and git shows no change of such a merge: "
+                             "merge them one by one")
+    patch = git(repo, *scan.LOG, f"{base}..{commit}", what="range.patch")
+    (trees / "range.patch").write_bytes(patch)
+    problems += refusals(repo, base, commit, patch, left_out)
     names = [name for kind in kinds for name in ((kind, scan.RANGE) if kind == "secrets" else (kind,))]
     verdict, found, diffs = scan.judge(policies, counts, runs("candidate", names), reader("candidate"), patch)
     return "FAIL" if problems else verdict, problems + [shown(p) for p in found], diffs, left_out
@@ -290,8 +385,9 @@ def body(policies, problems, diffs, left_out):
                  for severity in (*SEVERITIES, "other") if any(c[severity] for c in counts)
                  ] or [f"| {kind} | {policy} | | 0 | 0 | 0 |"]
     text = "## Findings\n" + "\n".join(rows) + "\n"
-    if left_out and any(left_out.values()):
-        text += "\nNot scanned in the candidate: " + " and ".join(f"{n} {what}" for what, n in left_out.items()) + ".\n"
+    if left_out:
+        count = Counter(left_out.values())
+        text += "\nNot scanned in the candidate: " + " and ".join(f"{count[what]} {what}" for what in UNREAD) + ".\n"
     if problems:
         text += "\n## Problems\n" + "\n".join(listed([f"- {p}" for p in problems], "problems")) + "\n"
     if blocking := [f for diff in diffs.values() for f in diff.blocking]:
@@ -303,33 +399,62 @@ def body(policies, problems, diffs, left_out):
     return text
 
 
+def as_json(value):
+    """A caller's value as the engine's record can hold it: itself when scan.strict_json reads it back, or its text."""
+    try:
+        scan.strict_json(json.dumps(value, allow_nan=False).encode())
+    except (TypeError, ValueError, RecursionError):
+        return repr(value)
+    return value
+
+
 def step(run, *, repo, work, job, number, base, commit, policies, image, db, rules, merge=False):
     if not plain(job) or not all(isinstance(sha, str) and SHA.fullmatch(sha) for sha in (base, commit)):
         raise ValueError(f"the scans step takes a plain job name and two full hashes, not {job!r}, {base!r} and {commit!r}")
     work, name = Path(work), "merge-scans" if merge else "scans"
     record = work / "jobs" / job / f"round-{number}" / f"{name}.md"
     raw = work / "jobs" / job / "assurance" / f"round-{number}" / name
-    record.unlink(missing_ok=True)  # a step that does not get to its end leaves no verdict, and not an earlier one
     kinds = [kind for kind in scan.KINDS if policies.get(kind) != "off"] if isinstance(policies, dict) else []
-    db = db if "deps" in kinds and plain(db) and (work / OSV / db).is_dir() else None
+    db = db if "deps" in kinds and plain(db) and os.path.isdir(work / OSV / db) else None
     ours = work / TREES.format(job), work / RUN.format(job)
-    for old in (raw, *ours):
-        proc.remove_tree(old)
-    raw.mkdir(parents=True)
     try:
-        verdict, problems, diffs, left_out = scanned(run, Path(repo), work, job, base, commit, policies, kinds, image, db,
-                                                     rules, raw)
+        for old in (raw, *ours):
+            clear(old)
+        raw.mkdir(parents=True)
+        try:  # a step that does not get to its end leaves no verdict, and not an earlier one
+            record.unlink(missing_ok=True)
+        except PermissionError:  # Windows: something is reading it, and it can be emptied but not deleted
+            record.write_bytes(b"")
+        verdict, problems, diffs, left_out = scanned(run, repo, work, job, base, commit, policies, kinds, image, db, rules, raw)
     except (OSError, ValueError, subprocess.SubprocessError) as e:  # ValueError: a ScanError, or a name the system refuses
         verdict, problems, diffs, left_out = "FAIL", [shown(f"the scans did not finish: {e}")], {}, None
     finally:
         for old in ours:
-            proc.remove_tree(old)
-    (raw / "scans.json").write_text(json.dumps({
-        "version": 1, "verdict": verdict, "commit": commit, "base": base, "db_version": db, "image": image,
-        "policies": policies, "problems": problems,
-        "findings": {kind: {part: [f._asdict() for f in found] for part, found in diff._asdict().items()}
-                     for kind, diff in diffs.items()}}, indent=1), encoding="utf-8", newline="\n")
-    header = {"SCANS": verdict, "COMMIT": commit, "BASE": base, "DB_VERSION": db or "none"}
-    record.write_text(round_record.gate_header(header) + body(policies, problems, diffs, left_out), encoding="utf-8",
-                      newline="\n")
+            clear(old)
+
+    def write(file, text):
+        nonlocal verdict, problems
+        try:
+            file.write_text(text(), encoding="utf-8", newline="\n")
+        except OSError as e:
+            with contextlib.suppress(OSError):
+                file.unlink(missing_ok=True)  # a part of it could say PASS
+            verdict, problems = "FAIL", [*problems, shown(f"{file.name} could not be written: {e}")]
+            return False
+        return True
+
+    def full():
+        return json.dumps({
+            "version": 1, "verdict": verdict, "commit": commit, "base": base, "db_version": db, "image": as_json(image),
+            "policies": as_json(policies), "problems": problems,
+            "findings": {kind: {part: [f._asdict() for f in found] for part, found in diff._asdict().items()}
+                         for kind, diff in diffs.items()}}, indent=1)
+
+    def short():
+        header = {"SCANS": verdict, "COMMIT": commit, "BASE": base, "DB_VERSION": db or "none"}
+        return round_record.gate_header(header) + body(policies, problems, diffs, left_out)
+
+    write(raw / "scans.json", full)
+    if not write(record, short):
+        write(raw / "scans.json", full)  # the one that is there can say PASS
     return verdict

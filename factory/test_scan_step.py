@@ -11,10 +11,12 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
 from pathlib import Path
 
@@ -250,9 +252,9 @@ class Project:
     def step(self, base="base", commit="tip", **more):
         """The verdict, with the runs it took in self.ran."""
         self.scanners.ran = []
-        given = {"policies": BLOCK_ALL, "image": IMAGE, "db": DB, "rules": self.rules, **more}
+        given = {"repo": self.repo, "policies": BLOCK_ALL, "image": IMAGE, "db": DB, "rules": self.rules, **more}
         try:
-            return scan_step.step(self.scanners, repo=self.repo, work=self.work, job=JOB, number=1, base=self.sha(base),
+            return scan_step.step(self.scanners, work=self.work, job=JOB, number=1, base=self.sha(base),
                                   commit=self.sha(commit), **given)
         finally:
             self.ran = self.scanners.ran
@@ -262,8 +264,22 @@ class Project:
     def record(self, name="scans.md"):
         return (self.round / name).read_bytes().decode()
 
+    def engine(self, name="scans"):
+        """The engine's own record, read as strictly as a scan's report."""
+        return scan.strict_json((self.raw / name / "scans.json").read_bytes())
+
     def findings(self, name="scans"):
-        return json.loads((self.raw / name / "scans.json").read_bytes())["findings"]
+        return self.engine(name)["findings"]
+
+
+@contextlib.contextmanager
+def patched(owner, name, value):
+    old = getattr(owner, name)
+    setattr(owner, name, value)
+    try:
+        yield
+    finally:
+        setattr(owner, name, old)
 
 
 @contextlib.contextmanager
@@ -284,6 +300,20 @@ def test_a_clean_branch_passes_and_the_record_says_what_was_compared():
             "SCANS": "PASS", "COMMIT": p.sha("tip"), "BASE": p.sha("base"), "DB_VERSION": DB}
         assert p.ran == ["base-secrets", "base-deps", "base-sast", "candidate-secrets", "candidate-secrets-range",
                          "candidate-deps", "candidate-sast"], p.ran
+
+
+def test_the_engine_has_a_record_of_the_same_scan():
+    with project(*two({"a.py": b"x = 1\n"}, {"a.py": b"x = 1\n" + KEY, ".gitleaksignore": b"x\n"})) as p:
+        same = {"version": 1, "db_version": DB, "image": IMAGE, "policies": BLOCK_ALL}
+        none = {kind: {"new": [], "known": [], "blocking": []} for kind in scan.KINDS}
+        assert p.step(commit="base") == "PASS"
+        assert p.engine() == {**same, "verdict": "PASS", "commit": p.sha("base"), "base": p.sha("base"), "problems": [],
+                              "findings": none}, p.engine()
+        assert p.step(merge=True) == "FAIL"
+        got = p.engine("merge-scans")
+        assert len(got["findings"].pop("secrets")["blocking"]) == 1 and none.pop("secrets"), got
+        assert got == {**same, "verdict": "FAIL", "commit": p.sha("tip"), "base": p.sha("base"), "findings": none,
+                       "problems": ["scanner suppression added: `.gitleaksignore`"]}, got
 
 
 def test_a_new_secret_with_a_file_to_hide_it_fails():
@@ -374,27 +404,128 @@ def test_a_tree_holds_every_file_as_git_stores_it():
         assert {f["path"] for f in p.findings()["secrets"]["blocking"]} >= {"hidden.py", "sub/k.py", "wide"}, p.findings()
 
 
-def test_links_and_submodules_are_left_out_and_counted():
-    other = b"1" * 40
-    with project(*two({"a.py": b"x\n"}, {"link": (b"120000", b"../../outside"), "folder": (b"120000", b"/")})) as p, \
-            tempfile.TemporaryDirectory() as tmp:
-        tree = p.git("mktree", input=b"160000 commit %s\tmodule\n120000 blob %s\tlink\n" % (
-            other, p.git("rev-parse", "tip:link").strip())).decode().strip()
-        assert scan_step.write_tree(p.repo, tree, Path(tmp) / "t") == {"links": 1, "submodules": 1}
-        assert [f.name for f in (Path(tmp) / "t").iterdir()] == [".semgrepignore"]
-        assert p.step() == "PASS", p.record()
-        assert "2 links and 0 submodules" in p.record(), p.record()
+LINK, MODULE = b"120000", (b"160000", b"1" * 40)
+COMMIT = ("-c", "user.name=t", "-c", "user.email=t@example.test", "commit-tree", "-m", "a commit")
+
+
+def written(p, commit):
+    """({path: bytes} of the tree write_tree makes of a commit, what it left out)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tree = Path(tmp) / "tree"
+        left_out = scan_step.write_tree(p.repo, p.sha(commit), tree)
+        return {f.relative_to(tree).as_posix(): f.read_bytes() for f in tree.rglob("*") if f.is_file()}, left_out
+
+
+def test_a_link_is_scanned_as_the_file_it_leads_to():
+    """The name of a file decides whether osv-scanner reads it as a manifest, and semgrep's rules may name paths."""
+    bad = b"left-pad 1.0.0 V-1 9.8\n"
+    with project(*two({"a.py": b"x\n"}, {"deps.txt": bad, "npm.lock": (LINK, b"deps.txt")})) as p:
+        assert p.step() == "FAIL" and "| deps | `V-1` | `npm.lock` |" in p.record(), p.record()
+        assert "Not scanned in the candidate" not in p.record(), p.record()
+    old = {"deps.txt": b"", "npm.lock": (LINK, b"deps.txt")}
+    with project((b"base", [], old), (b"tip", [b"base"], {"deps.txt": bad}), (b"next", [b"tip"], {"b.py": b"y\n"})) as p:
+        assert p.step() == "FAIL", "the branch changes the file and not the link"
+        assert p.step(base="tip", commit="next") == "PASS" and len(p.findings()["deps"]["known"]) == 1, p.record()
+    # through other links, folders that are links, and a file that is itself not scanned
+    files = {"real/deps.txt": b"one\n", "folder": (LINK, b"real/../real/."), "x/y/one.lock": (LINK, b"../../folder/deps.txt"),
+             "two.lock": (LINK, b"./x//y/one.lock"), ".gitleaksignore": b"three\n", "three.lock": (LINK, b".gitleaksignore")}
+    with project((b"base", [], files)) as p:
+        assert written(p, "base") == ({".semgrepignore": b"", "real/deps.txt": b"one\n", "x/y/one.lock": b"one\n",
+                                       "two.lock": b"one\n", "three.lock": b"three\n"}, {"folder": "links"}), written(p, "base")
+
+
+def commit(p, name, parent, files):
+    """Name a commit on another, with files as history() takes them, or a submodule."""
+    p.git("read-tree", p.sha(parent))
+    for path, data in files.items():
+        mode, data = data if isinstance(data, tuple) else (b"100644", data)
+        if data is None:
+            p.git("update-index", "--force-remove", path)
+            continue
+        oid = data if mode == MODULE[0] else p.git("hash-object", "-w", "--stdin", input=data).strip()
+        p.git("update-index", "--add", "--replace", "--cacheinfo", f"{mode.decode()},{oid.decode()},{path}")
+    p.shas[name] = p.git(*COMMIT, "-p", p.sha(parent), p.git("write-tree").strip().decode()).strip().decode()
+
+
+def test_a_link_to_no_file_or_a_submodule_fails_when_the_branch_adds_it():
+    """No scan reads what is there. One that the base has too is only counted."""
+    said = "is not scanned, and the branch adds it"
+    with project((b"first", [], {"a.py": b"x\n", "sub/b.py": b"y\n", "old.lock": (LINK, b"/etc/deps.txt")})) as p:
+        commit(p, "base", "first", {"module": MODULE})
+        commit(p, "same", "base", {"a.py": b"z\n"})
+        assert p.step(commit="same") == "PASS" and "1 links and 1 submodules" in p.record(), p.record()
+        commit(p, "less", "base", {"module": None, "old.lock": None})
+        assert p.step(commit="less") == "PASS" and "Not scanned in" not in p.record(), p.record()
+        links = {f"{n}.lock": (LINK, to) for n, to in enumerate((
+            b"/", b"/a.py", b"../a.py", b"../../outside", b"sub", b"sub/..", b"gone.txt", b"0.lock", b"8.lock", b"a.py/../../a.py",
+            b"module/deps.txt", b"A.PY", b"a.py\n", b"a.py\0"))}
+        commit(p, "links", "base", links)
+        assert p.step(commit="links") == "FAIL", p.record()
+        for path in links:
+            assert f"a link that leads to no file of the commit {said}: `{path}`" in p.record(), (path, p.record())
+        assert "`old.lock`" not in p.record() and f"{len(links) + 1} links and 1 submodules" in p.record(), p.record()
+        for path, change in {"old.lock": (LINK, b"/etc/other.txt"), "new": MODULE, "module": (MODULE[0], b"2" * 40), "a.py": MODULE}.items():
+            commit(p, "tip", "base", {path: change})
+            # git diff leaves out a submodule that this file says to ignore, in the clone or in its settings
+            (p.repo / ".gitmodules").write_text(f'[submodule "x"]\n\tpath = {path}\n\tignore = all\n', encoding="utf-8")
+            assert p.step(commit="tip") == "FAIL" and f"{said}: `{path}`" in p.record(), (path, p.record())
+
+
+def test_a_chain_of_links_ends():
+    """As in the kernel, which follows 40. Each of these names the one before it twice."""
+    files = {"f": b"x\n", "l0": (LINK, b"f"), **{f"l{n}": (LINK, b"l%d/../l%d" % (n - 1, n - 1)) for n in range(1, 30)}}
+    files.update({"m0": b"x\n", **{f"m{n}": (LINK, b"m%d" % (n - 1)) for n in range(1, 50)}})
+    with project((b"base", [], files)) as p:
+        got, left_out = written(p, "base")
+        assert set(left_out) == {*(f"l{n}" for n in range(5, 30)), *(f"m{n}" for n in range(41, 50))}, left_out
+        assert set(got) == {".semgrepignore", *files} - set(left_out), got
+
+
+def odd(p, *names, blob=b"eval(x)\n"):
+    """Name `odd` a commit on the base that holds only these files, whatever this system says of their names."""
+    oid = p.git("hash-object", "-w", "--stdin", input=blob).strip()
+    trees = []
+    for name in names:
+        *folders, name = name.split(b"/")
+        row = b"100644 blob %s\t%s" % (oid, name)
+        for folder in reversed(folders):
+            row = b"040000 tree %s\t%s" % (p.git("mktree", "-z", input=row + b"\0").strip(), folder)
+        trees.append(row)
+    tree = p.git("mktree", "-z", input=b"\0".join(trees) + b"\0").strip().decode()
+    p.shas["odd"] = p.git(*COMMIT, "-p", p.sha("base"), tree).strip().decode()
 
 
 def test_a_path_that_leaves_the_tree_or_hides_in_it_fails():
     with project(*two({"a.py": b"x\n"}, {"b.py": b"y\n"})) as p:
-        inner = p.git("rev-parse", "tip^{tree}").strip()
         for name in (b"..", b".", b".git", b".GIT"):  # gitleaks skips a folder called .git
-            tree = p.git("mktree", input=b"040000 tree %s\t%s\n" % (inner, name)).strip().decode()
-            p.shas["odd"] = p.git("-c", "user.name=t", "-c", "user.email=t@example.test", "commit-tree", "-m", "odd", "-p",
-                                  "base", tree).strip().decode()
+            odd(p, name + b"/a.py")
             assert p.step(commit="odd") == "FAIL" and "cannot be scanned" in p.record(), (name, p.record())
             assert not list(p.work.rglob("a.py")), name
+
+
+def test_a_name_that_windows_changes_fails_there_and_is_a_plain_one_elsewhere():
+    """Windows drops a dot or a space at the end, and takes others as a folder, a drive, a stream or a device."""
+    names = [b"a\\b", b"a:b", b".gitleaksignore.", b".gitleaksignore ", b"sub/.semgrepignore. .", b".git./k.py", b"nul", b"src/NUL",
+             b"Aux.py", b"com1 .txt", b"COM\xc2\xb9", b"con/a.py", b"conout$", b"a?", b"a*", b'a"', b"a|b", b"<a", b"a\tb", b"a\nb"]
+    plain = [b"null", b"console.py", b"com10", b"com0a", b".a", b"a.b c", b"a..b", b"auxiliary/x", b"d\xc3\xa9j\xc3\xa0"]
+    with project(*two({"a.py": b"x\n"}, {"b.py": b"y\n"})) as p, tempfile.TemporaryDirectory() as tmp:
+        for name in names:
+            odd(p, name)
+            with patched(proc, "WINDOWS", True):
+                try:
+                    scan_step.write_tree(p.repo, p.sha("odd"), Path(tmp) / "t")
+                except scan.ScanError as e:
+                    assert "cannot be scanned" in str(e), (name, e)
+                else:
+                    raise AssertionError(name)
+            assert not (Path(tmp) / "t").exists(), "refused before anything is written"
+            if not proc.WINDOWS:
+                assert written(p, "odd")[0] == {".semgrepignore": b"", os.fsdecode(name): b"eval(x)\n"}, name
+        odd(p, *plain)
+        with patched(proc, "WINDOWS", True):
+            assert set(written(p, "odd")[0]) == {".semgrepignore", *(name.decode() for name in plain)}
+        odd(p, b"nul")
+        assert p.step(commit="odd") == "FAIL", "scanned or refused, and never left out"
 
 
 def test_two_files_with_one_name_fail():
@@ -469,6 +600,82 @@ def test_what_is_too_large_to_read_fails():
             assert p.step() == "FAIL" and "range.patch is too large" in p.record(), "it is in the history"
     finally:
         scan_step.SIZE_LIMIT = limit
+    with project(*two({"a.py": b"x\n"}, {"long": (LINK, b"a/../" * 1000 + b"a.py")})) as p:
+        assert p.step() == "FAIL" and "too large to scan: 'long'" in p.record(), "it is kept in memory, and no system takes it"
+
+
+def unwritten(p, name, tree):
+    try:
+        scan_step.write_tree(p.repo, p.sha(name), tree)
+    except scan.ScanError as e:
+        return str(e)
+    raise AssertionError(f"{name} was written")
+
+
+def test_a_limit_stops_git_and_not_only_the_scan():
+    """A few objects can name one large file, or one folder, any number of times."""
+    big = b"\0" * 1_000_000
+    with project((b"base", [], {"a.py": b"x\n"}), (b"tip", [b"base"], {f"d/f{n}": big for n in range(20)}),
+                 (b"many", [b"base"], {f"d/f{n}": b"" for n in range(20)}),
+                 *((b"c%d" % n, [b"c%d" % (n - 1) if n else b"base"], {"a.py": b"%d\n" % n * 200_000}) for n in range(8))) as p, \
+            tempfile.TemporaryDirectory() as tmp:
+        kept, tree = [], Path(tmp) / "tree"
+
+        def file(*args, **more):  # a temporary file is in memory where /tmp is, and is not of the work volume
+            kept.append(Path(tmp) / str(len(kept)))
+            return open(kept[-1], "w+b")
+        with patched(tempfile, "TemporaryFile", file):
+            with patched(scan_step, "TREE_LIMIT", 5_500_000):
+                assert "too large" in unwritten(p, "tip", tree)
+            assert 0 < sum(f.stat().st_size for f in tree.rglob("*") if f.is_file()) <= 5_500_000
+            shutil.rmtree(tree)
+            with patched(scan_step, "TREE_LIMIT", 50_000):
+                assert "too large" in unwritten(p, "many", tree), "an empty file takes room on the disk too"
+            with patched(scan_step, "SIZE_LIMIT", 500):
+                assert "the list of files is too large" in unwritten(p, "many", Path(tmp) / "other")
+            assert sum(f.stat().st_size for f in kept) < 10_000, "what git wrote is not kept anywhere else"
+        sizes, clear = [], scan_step.clear
+
+        def seen(folder):
+            sizes.extend(f.stat().st_size for f in p.work.rglob("range.patch"))
+            clear(folder)
+        with patched(scan_step, "SIZE_LIMIT", 1_000_000), patched(scan_step, "clear", seen):
+            assert p.step(commit="c7") == "FAIL" and "range.patch is too large" in p.record(), p.record()
+        assert max(sizes, default=0) <= 1_000_000, sizes
+
+
+def test_a_git_that_does_not_end_is_stopped():
+    with project(*two({"a.py": b"x\n"}, {})) as p, patched(scan_step, "GIT_SECONDS", 1):
+        try:
+            with scan_step.running(p.repo, "cat-file", "--batch", stdin=subprocess.PIPE) as git:
+                assert git.stdout.read() == b"", "it waits for a name"
+        except scan.ScanError as e:
+            assert "git cat-file failed" in str(e), e
+        else:
+            raise AssertionError("it ended by itself")
+
+
+def test_a_tree_that_takes_too_long_is_stopped():
+    """One blob can be a link that takes long to follow, and a few folders can hold it a million times."""
+    with project((b"base", [], {f"{n}.lock": (LINK, b"/") for n in range(40)})) as p, tempfile.TemporaryDirectory() as tmp:
+        followed = []
+
+        def slow(links, path):
+            followed.append(path)
+            time.sleep(0.25)
+        with patched(scan_step, "GIT_SECONDS", 2), patched(scan_step, "follow", slow):
+            assert "git cat-file" in unwritten(p, "base", Path(tmp) / "tree")
+        assert len(followed) < 40, "it was not stopped"
+
+
+def test_a_merge_of_many_branches_fails_and_says_why():
+    """git log shows no change of such a merge, so a secret in it and out again would be seen nowhere."""
+    with project((b"base", [], {"a.py": b"x\n"}), *((b"b%d" % n, [b"base"], {f"b{n}.py": b"y\n"}) for n in range(3)),
+                 (b"two", [b"b0", b"b1"], {"b1.py": b"y\n"}), (b"three", [b"b0", b"b1", b"b2"], {"k.py": KEY}),
+                 (b"tip", [b"three"], {"k.py": None}), (b"next", [b"tip"], {"c.py": b"z\n"})) as p:
+        assert p.step(commit="two") == "PASS", p.record()
+        assert p.step() == "FAIL" and f"{p.sha('three')} merges more than two branches" in p.record(), p.record()
+        assert p.step(base="tip", commit="next") == "PASS", "one that is in the base is not the branch's"
 
 
 def test_a_run_that_fails_or_leaves_no_report_fails():
@@ -533,6 +740,80 @@ def test_what_a_killed_gate_left_is_not_scanned():
         assert p.step() == "PASS", p.record()
 
 
+def test_what_a_container_closed_or_nested_does_not_outlive_the_run():
+    """It has the engine's user, so it can leave a folder that a plain delete does not open or reach the end of."""
+    def closed(report):
+        report.write_bytes(b"[]")
+        (report.parent / "locked" / "sub").mkdir(parents=True)
+        (report.parent / "locked" / "sub" / "x").write_bytes(b"x")
+        (report.parent / "link").symlink_to(p.work / "outside")
+        for folder, mode in (("locked/sub", 0), ("locked", 0), (".", 0o500)):
+            (report.parent / folder).chmod(mode)
+        return 0
+
+    def nested(report):
+        report.write_bytes(b"[]")
+        here = os.open(report.parent, os.O_RDONLY)
+        for _ in range(3000):
+            os.mkdir("d", dir_fd=here)
+            inner = os.open("d", os.O_RDONLY, dir_fd=here)
+            os.close(here)
+            here = inner
+        os.close(here)
+        return 0
+    if proc.WINDOWS:
+        return  # a scan runs in a Linux container
+    for left in (closed, nested):
+        with project(*two({"a.py": b"x\n"}, {"b.py": b"y\n"})) as p:
+            (p.work / "outside").mkdir(mode=0o500)
+            p.scanners.instead = {"base-secrets": left, "candidate-secrets": left}
+            assert p.step() == "PASS", p.record()  # step() of Project says what is left
+            assert stat.S_IMODE((p.work / "outside").stat().st_mode) == 0o500, "a link in it is not followed"
+            p.scanners.instead = {}
+            assert p.step() == "PASS", p.record()
+
+
+def test_a_record_that_cannot_be_written_is_a_failure_and_no_file_says_pass():
+    with project(*two({"a.py": b"x\n"}, {"b.py": b"y\n"})) as p:
+        p.round.rmdir()
+        assert p.step() == "FAIL" and p.engine()["verdict"] == "FAIL" and "scans.md" in p.engine()["problems"][0], p.engine()
+        p.round.mkdir()
+        assert p.step() == "PASS" == p.engine()["verdict"]
+        (p.round / "scans.md").unlink()
+        (p.round / "scans.md").mkdir()
+        assert p.step() == "FAIL" and p.engine()["verdict"] == "FAIL", p.engine()
+        (p.round / "scans.md").rmdir()
+        shutil.rmtree(p.raw)
+        p.raw.write_bytes(b"")  # a file where the engine's folder should be
+        assert p.step() == "FAIL" and round_record.read_gate(p.round / "scans.md")["SCANS"] == "FAIL", p.record()
+        assert "did not finish" in p.record() and "scans.json" in p.record(), p.record()
+
+
+def test_a_record_that_is_being_read_is_replaced():
+    """Windows: a file that another program has open cannot be deleted, and nor can its folder."""
+    with project(*two({"a.py": b"x\n"}, {"b.py": b"y\n"})) as p:
+        assert p.step() == "PASS"
+        with open(p.round / "scans.md", "rb"):
+            p.scanners.instead = {"candidate-sast": lambda report: 1}
+            assert p.step() == "FAIL" and "SCANS: FAIL" in p.record(), p.record()
+
+            def stop(report):
+                raise Stopped("the stop file appeared")
+            p.scanners.instead = {"candidate-sast": stop}
+            try:
+                p.step()
+            except Stopped:
+                pass
+            assert not (p.round / "scans.md").exists() or p.record() == "", "a verdict of an earlier run"
+        p.scanners.instead = {}
+        assert p.step() == "PASS"
+        with open(p.raw / "scans" / "scans.json", "rb"):
+            verdict = p.step()
+            assert verdict == ("FAIL" if proc.WINDOWS else "PASS"), p.record()  # what else is in the folder is not known
+            assert round_record.read_gate(p.round / "scans.md")["SCANS"] == p.engine()["verdict"] == verdict, p.record()
+        assert p.step() == "PASS", p.record()
+
+
 def test_the_merge_gate_has_a_record_of_its_own():
     with project(*two({"a.py": b"x\n"}, {"b.py": KEY})) as p:
         assert p.step(commit="base") == "PASS" and p.step(merge=True) == "FAIL"
@@ -583,6 +864,34 @@ def test_a_cached_base_that_is_not_whole_is_scanned_again():
         assert [f.name for f in sorted(cached.parent.iterdir())] == ["deps.json", "sast.json", "secrets.json"], "no temporary file"
 
 
+def test_a_reader_of_the_cache_sees_a_whole_result():
+    with tempfile.TemporaryDirectory() as tmp:
+        file, old, new = Path(tmp) / "key" / "sast.json", {"a": ["error"] * 5000}, {"b": [None]}
+        scan_step.keep(file, old)
+        with open(file, "rb") as reader:
+            scan_step.keep(file, new)  # Windows: this one is not kept, as the file is open
+            assert scan.strict_json(reader.read()) == old, "written in place"
+            assert scan_step.cached(file) == (old if proc.WINDOWS else new)
+        scan_step.keep(file, new)
+        assert scan_step.cached(file) == new and [f.name for f in file.parent.iterdir()] == ["sast.json"]
+
+
+def test_a_base_result_that_cannot_be_kept_does_not_fail_the_scan():
+    """The result is in hand, and the next job scans the base again."""
+    with project(*two({"a.py": KEY}, {"b.py": b"y\n"})) as p:
+        def busy(*args):
+            raise PermissionError(13, "Access is denied")  # Windows: when another job has the file open
+        with patched(os, "replace", busy):
+            assert p.step() == "PASS" and len(p.findings()["secrets"]["known"]) == 1, p.record()
+        assert not [f for f in (p.work / "caches" / "scan").rglob("*") if f.is_file()], "no temporary file"
+        assert p.step() == "PASS" and p.ran[0] == "base-secrets", p.ran
+        (cached,) = (p.work / "caches" / "scan").rglob("sast.json")
+        cached.write_bytes(b"")
+        with open(cached, "rb"):
+            assert p.step() == "PASS" and p.ran[0] == "base-sast", p.record()
+        assert len(list(cached.parent.iterdir())) == 3, "no temporary file"
+
+
 def test_a_base_scan_that_fails_fails_the_step_and_is_not_kept():
     with project(*two({"a.py": b"x\n"}, {"b.py": b"y\n"})) as p:
         p.scanners.instead = {"base-secrets": lambda report: 1}
@@ -614,6 +923,18 @@ def test_a_missing_database_or_rules_folder_fails_and_an_off_kind_needs_neither(
         assert "| deps | off | not scanned |" in p.record() and "DB_VERSION: none" in p.record(), p.record()
         for policies in (None, {}, {"secrets": "block"}, {**BLOCK_ALL, "sast": "of"}):
             assert p.step(policies=policies) == "FAIL", policies
+            assert p.engine()["policies"] == policies, p.engine()
+
+
+def test_an_argument_of_a_wrong_type_fails_with_a_record():
+    """Python reads NaN and Infinity in a config.json. JSON has neither, and what reads the engine's record refuses them."""
+    with project(*two({"a.py": b"x\n"}, {"b.py": b"y\n"})) as p:
+        nan, inf = float("nan"), float("inf")
+        for wrong in [{"policies": {**BLOCK_ALL, "deps": bad}} for bad in (nan, {"block_at": inf}, {"block"}, b"block", {1: 1, "1": 1})] + [
+                {"policies": nan}, {"policies": {b"secrets": "block"}}, {"image": b"sha256:" + b"1" * 64}, {"image": nan},
+                *({name: bad} for name in ("rules", "repo") for bad in (7, True, None, b"x", ["x"]))]:
+            assert p.step(**wrong) == "FAIL" and round_record.read_gate(p.round / "scans.md")["SCANS"] == "FAIL", (wrong, p.record())
+            assert p.engine()["verdict"] == "FAIL" and p.engine()["problems"], (wrong, p.engine())
 
 
 def test_what_the_branch_named_cannot_write_the_record():
