@@ -2,7 +2,8 @@
 """The durable scheduler (RM-014): which jobs run, across every project of one factory home.
 The design is reference/design/rm014-scheduler.md.
 
-Usage: scheduler                      start it; the dispatch loop is slice 5b, so today it only checks that it could
+Usage: scheduler                      start it, once the operator has set "enabled" in the central scheduler block; the
+                                      dispatch loop is slice 5b, so today it only checks that it could
        scheduler status               print its workers, pauses, backoff and last events; writes nothing
        scheduler resume [<project>]   lift the pause on one project, or the one on every project; says what still holds
 
@@ -233,8 +234,66 @@ def started(home):
         yield folder
 
 
+# ---- Settings (slice 4a) -----------------------------------------------------
+
+
+def _between(low, high):
+    return f"a whole number from {low} to {high}", lambda v: type(v) is int and low <= v <= high
+
+
+HOST = "a positive number", lambda v: proc._limit(v, "cpus") and v < 1e9
+SETTINGS = {  # what the scheduler block of $FACTORY_HOME/config.json may set -> (its default, what it must be, the check)
+    "enabled": (False, "true or false", lambda v: type(v) is bool),  # only the operator turns dispatch on
+    "max_jobs": (1, *_between(1, 10)),
+    "max_jobs_per_project": (1, "1, until disjoint file ownership (RM-092) lands", _between(1, 1)[1]),
+    "lease_seconds": (300, *_between(60, 3600)),
+    "host_cpus": (None, *HOST), "host_memory_mb": (None, *HOST),
+    "containers_per_job": (4, *_between(1, 16)),
+    "max_reclaims": (2, *_between(0, 5)),
+    "max_failed_dispatches": (5, *_between(1, 20)),
+}
+
+
+def scheduler_settings(central):
+    """The scheduler block of the central config.json with its defaults filled in: `settings` below. Raises Refused,
+    naming the key, for a block that is not valid."""
+    block = central.get("scheduler", {})
+    if not isinstance(block, dict):
+        raise Refused("central scheduler: give it as an object")
+    for key, value in block.items():
+        if key not in SETTINGS:
+            raise Refused(f"central scheduler.{key}: unknown setting; it may set {', '.join(SETTINGS)}")
+        if not SETTINGS[key][2](value):
+            raise Refused(f"central scheduler.{key}: give it as {SETTINGS[key][1]}")
+    settings = {key: block.get(key, default) for key, (default, _, _) in SETTINGS.items()}
+    mode = central.get("runner", "local")
+    if mode not in proc.RUNNERS:
+        raise Refused(f"central runner: {mode!r} is not one of {', '.join(proc.RUNNERS)}")
+    if settings["max_jobs"] > 1:
+        if mode != "docker":
+            raise Refused('central scheduler.max_jobs: more than 1 needs `runner` "docker"')
+        for key in ("host_cpus", "host_memory_mb"):
+            if settings[key] is None:
+                raise Refused(f"central scheduler.{key}: a max_jobs above 1 needs it")
+    return settings
+
+
+def project_config(home, project):
+    """A project's config.json. Raises Refused for one that cannot be read, that every run would refuse for its
+    schedule, tests, merge or deploy block, or that has a scheduler block: that one is central."""
+    try:
+        config = proc.json_object(home / "projects" / project / "config.json")
+    except (OSError, ValueError, RecursionError) as e:
+        raise Refused(f"{project}: {e}") from None
+    why = proc.profile_problem(config)
+    if "scheduler" in config:
+        why = "scheduler: a central setting; a project's config.json cannot set it"
+    if why:
+        raise Refused(f"{project}: {why}")
+    return config
+
+
 # ---- Host capacity (slice 5a) ------------------------------------------------
-# `settings` here is the central scheduler block, already validated, with its defaults filled in (slice 4a, proc.py).
 
 
 def footprint(central, project, settings):
@@ -454,8 +513,10 @@ def main(argv):
             print(resume(folder, project or ALL))
         else:
             with started(home):
+                if not scheduler_settings(proc.central_config(home))["enabled"]:
+                    raise Refused(f"scheduler.enabled is not true in {home / 'config.json'}, so nothing was started")
                 raise Refused("there is no dispatch loop yet (RM-014, slice 5b), so nothing was started")
-    except (Refused, OSError) as e:
+    except (Refused, OSError, ValueError) as e:  # ValueError: a central config.json that is not a JSON object
         sys.exit(f"scheduler: {e}")
 
 

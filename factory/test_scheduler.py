@@ -102,8 +102,8 @@ def test_a_second_scheduler_is_refused():
         assert held == folder
         res = cli(top)
         assert res.returncode == 1 and "a scheduler is already running" in res.stderr, res.stdout + res.stderr
-    res = cli(top)  # the lock went with its holder; there is no dispatch loop to run yet
-    assert res.returncode == 1 and "already running" not in res.stderr and "slice 5b" in res.stderr, res.stderr
+    res = cli(top)  # the lock went with its holder; the operator has not turned dispatch on
+    assert res.returncode == 1 and "already running" not in res.stderr and "scheduler.enabled" in res.stderr, res.stderr
 
 
 def test_a_stop_file_refuses_the_start_and_stays():
@@ -460,6 +460,73 @@ def test_usage_and_a_missing_home():
         assert res.returncode == 1 and "Usage" in res.stderr, (args, res.stderr)
     res = cli(top / "nowhere", "resume")
     assert res.returncode == 1 and "no factory home" in res.stderr and not (top / "nowhere").exists(), res.stderr
+
+
+# ---- Slice 4a: the central settings ----
+
+DEFAULTS = {"enabled": False, "max_jobs": 1, "max_jobs_per_project": 1, "lease_seconds": 300, "host_cpus": None,
+            "host_memory_mb": None, "containers_per_job": 4, "max_reclaims": 2, "max_failed_dispatches": 5}
+
+
+def test_the_settings_and_their_defaults():
+    assert scheduler.scheduler_settings({}) == scheduler.scheduler_settings({"scheduler": {}}) == DEFAULTS
+    three = {"enabled": True, "max_jobs": 3, "host_cpus": 24.5, "host_memory_mb": 49152, "max_reclaims": 0}
+    assert scheduler.scheduler_settings({"runner": "docker", "scheduler": three}) == {**DEFAULTS, **three}
+
+
+def test_an_invalid_scheduler_block_refuses_and_names_the_key():
+    nan = float("nan")
+    for block in ([], "on", None, 1, True):
+        assert "central scheduler" in refused(scheduler.scheduler_settings, {"scheduler": block}), block
+    for key, values in {
+            "enabled": (1, "true", None), "max_jobs": (0, 11, -1, "2", 1.0, True, None, nan),
+            "max_jobs_per_project": (0, 2, 3, "1", True, None), "lease_seconds": (0, 59, 3601, "300", -5, 1e9, 300.0, nan),
+            "host_cpus": (0, -1, "8", None, nan, float("inf"), True, 10 ** 400),
+            "host_memory_mb": (0, -1, "8", None, nan, True), "containers_per_job": (0, 17, "4", 4.0, None),
+            "max_reclaims": (-1, 6, "2", None, True), "max_failed_dispatches": (0, 21, "5", None),
+            "max_job": (1,)}.items():
+        for value in values:
+            central = {"runner": "docker", "scheduler": {key: value}}
+            assert f"central scheduler.{key}:" in refused(scheduler.scheduler_settings, central), (key, value)
+
+
+def test_more_than_one_job_needs_docker_and_the_host_numbers():
+    two = {"max_jobs": 2, "host_cpus": 16, "host_memory_mb": 32768}
+    assert scheduler.scheduler_settings({"runner": "docker", "scheduler": two})["max_jobs"] == 2
+    for central in ({"scheduler": two}, {"runner": "local", "scheduler": two}):
+        why = refused(scheduler.scheduler_settings, central)
+        assert "central scheduler.max_jobs" in why and "docker" in why, why
+    for gone in ("host_cpus", "host_memory_mb"):
+        block = {k: v for k, v in two.items() if k != gone}
+        assert f"central scheduler.{gone}" in refused(scheduler.scheduler_settings, {"runner": "docker", "scheduler": block})
+    assert "runner" in refused(scheduler.scheduler_settings, {"runner": "podman"})  # every script would exit on it
+
+
+def test_a_project_cannot_set_the_scheduler_block():
+    top, _ = home()
+    path = top / "projects" / "demo" / "config.json"
+    path.write_text("{}")
+    assert scheduler.project_config(top, "demo") == {}
+    for text, said in (('{"scheduler": {"max_jobs": 1}}', "a project's config.json cannot set it"), ("{", "not valid JSON"),
+                       ('{"scheduler": null}', "cannot set it"), ("[]", "must be a JSON object"),
+                       ('{"schedule": {"windows": [{}]}}', "schedule.windows"), ("[" * 200_000, "demo")):
+        path.write_text(text)
+        assert said in refused(scheduler.project_config, top, "demo"), text[:40]
+
+
+def test_nothing_starts_until_the_operator_turns_it_on():
+    top, folder = home()
+    for central in (None, {}, {"scheduler": {"enabled": False}}, {"scheduler": {"max_jobs": 1}}):
+        if central is not None:
+            put(top, "config.json", central)
+        res = cli(top)
+        assert res.returncode == 1 and "scheduler.enabled" in res.stderr, res.stdout + res.stderr
+    put(top, "config.json", {"scheduler": {"enabled": True, "max_jobs": 11}})
+    assert "scheduler.max_jobs" in cli(top).stderr
+    put(top, "config.json", "{")
+    res = cli(top)
+    assert res.returncode == 1 and "config.json" in res.stderr and "Traceback" not in res.stderr, res.stderr
+    assert sorted(p.name for p in folder.iterdir()) == ["scheduler.lock"], "a refused start left something behind"
 
 
 # ---- Slice 5a: host capacity ----
