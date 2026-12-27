@@ -149,7 +149,7 @@ def test_a_confirmed_command_always_has_its_outcome_in_the_log():
     assert d.tail("decision", "exit") == [("previewed", None), ("confirmed", None), ("refused", 1)]
     after = len(d.rows())
     refused(d.say(f"/ok {approval}"), "expired")
-    assert len(d.rows()) == after, "one that never ran is still only counted"
+    assert [r["decision"] for r in d.rows(after)] == ["expired"], "and so has one that never ran"
 
 
 def test_a_request_ends_after_confirm_minutes():
@@ -309,6 +309,62 @@ def test_nothing_runs_without_its_row():
     finally:
         remote.audit_append = real
     assert d.calls == [] and d.checks() == []
+
+
+def test_pause_all_names_what_it_cannot_touch():
+    untouched = "not touched, takes no commands: "
+    d = Engine(("alpha",))
+    (d.home / "projects" / "alpha" / "config.json").write_text('{"daily_budget_usd": 5,}', encoding="utf-8")
+    reply = d.say("/pause all")
+    refused(reply, "nothing was paused", untouched + "alpha")
+    assert "already paused" not in reply and not d.stopped(), reply
+    d = Engine()
+    for project in ("alpha", "beta"):
+        d.config({"remote": {"enabled": False}}, project)
+    reply = d.say("/pause all")
+    refused(reply, "nothing was paused", untouched + "alpha, beta")
+    assert "already paused" not in reply, reply
+    d.config({}, "alpha")
+    reply = d.say(f"/ok {d.preview('/pause all')}")
+    assert "paused: alpha" in reply and untouched + "beta" in reply, reply
+    refused(d.say("/pause all"), untouched + "beta", "already paused: alpha")
+    d.central["remote"]["projects"] = []
+    d.config()
+    refused(d.say("/pause all"), "nothing was paused", "no project is listed")
+    assert "no project is listed" in d.say("/status")
+
+
+def test_nothing_is_done_when_the_approval_check_says_no():
+    d = Engine()
+    d.job()
+    d.actions = d.actions._replace(approve=lambda *args: False)
+    refused(d.say(f"/ok {d.preview('/pause alpha')}"), "changed")
+    refused(d.say(f"/ok {d.preview('/pause all')}"), "failed: alpha", "beta")
+    refused(d.say(f"/ok {d.preview(f'/stop alpha {JOB}')}"), "changed")
+    assert not d.stopped("alpha") and not d.stopped("beta") and d.calls == []
+
+
+def test_a_request_is_spent_before_anything_runs():
+    class Killed(BaseException):
+        pass
+
+    def stop(*args):
+        seen.append((d.state["pending"], d.rows()[-1]["decision"]))  # what a restart would read
+        raise Killed
+
+    d, seen = Engine(), []
+    d.job()
+    d.actions, real = d.actions._replace(stop=stop), d.actions
+    approval = d.preview(f"/stop alpha {JOB}")
+    try:
+        d.say(f"/ok {approval}")
+        raise AssertionError("it was not killed")
+    except Killed:
+        pass
+    assert seen == [({}, "confirmed")]
+    d.service, d.actions = None, real
+    refused(d.say(f"/ok {approval}"), "expired")
+    assert d.calls == []
 
 
 if __name__ == "__main__":

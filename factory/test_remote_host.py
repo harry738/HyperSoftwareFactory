@@ -5,6 +5,7 @@ Run from anywhere: python factory/test_remote_host.py
 """
 
 import base64
+import contextlib
 import io
 import os
 import re
@@ -327,6 +328,211 @@ def test_an_unknown_command_only_shows_the_usage():
         code, out, err = d.run(*argv)
         assert code == 2 and "reset-state" in err and not out, argv
     assert not d.remote.exists()
+
+
+@contextlib.contextmanager
+def patched(owner, name, value):
+    real = getattr(owner, name)
+    setattr(owner, name, value)
+    try:
+        yield real
+    finally:
+        setattr(owner, name, real)
+
+
+def replies(messages):
+    return [m["reply_to"] for m in messages if m["kind"] == "reply"]
+
+
+def test_one_reset_state_ends_a_flood():
+    with patched(remote, "INBOX_FULL", 5):
+        d = Host()
+        d.ok("init")
+        for seq in range(1, 7):
+            d.envelope(seq, "/status")
+        d.tick()
+        assert (d.beat["state"], d.beat["acked_through"]) == ("flooded", 0)
+        d.service, before = None, d.beat
+        d.ok("reset-state")
+        # Hermes deletes only what the heartbeat acks. The rest still says when `serve` ticked last, and how that was.
+        assert d.beat == {**before, "acked_through": 6, "audit_head": d.state["audit_head"]}
+        d.envelope(7, "/status alpha")  # and it has deleted nothing yet
+        assert replies(d.tick()) == [7] and d.beat["state"] == "ok", d.beat
+        d.service = None
+        for seq in range(8, 12):
+            d.envelope(seq, "/status alpha")
+        assert replies(d.tick()) == [8, 9, 10, 11], "a restart does not count them again"
+        d.envelope(12, "/status")
+        d.tick()
+        assert d.beat["state"] == "flooded", "what came after the reset counts, handled or not"
+        d.service = None
+        (d.out / "heartbeat.json").unlink()
+        d.ok("reset-state")
+        assert not (d.out / "heartbeat.json").exists(), "there is no last tick to tell of"
+
+
+def test_reset_state_says_when_the_inbox_is_too_full_even_so():
+    with patched(remote, "INBOX_FULL", 5):
+        for junk in (False, True):
+            d = Host()
+            d.ok("init")
+            for seq in range(1, 52):
+                d.envelope(seq, "/status")
+            if junk:
+                for n in range(6):
+                    (d.into / "in" / f"00{n}.json").touch()
+            d.tick()
+            d.service = None
+            assert "too many files" in d.ok("reset-state")
+            d.prune()
+            d.envelope(52, "/status alpha")
+            assert replies(d.tick()) == ([] if junk else [52]), "Hermes deletes its own files, and no others"
+        d = Host()
+        d.ok("init")
+        assert "too many" not in d.ok("reset-state")
+
+
+def test_init_beside_a_full_inbox_is_no_flood():
+    with patched(remote, "INBOX_FULL", 5):
+        d = Host()
+        for seq in range(1, 8):
+            d.envelope(seq, "/status")
+        d.ok("init")
+        d.envelope(8, "/status alpha")
+        assert replies(d.tick()) == [8] and d.beat["state"] == "ok"
+
+
+def test_reset_state_keeps_what_it_knew_of_the_outbox_and_the_refusals():
+    # hermes.json is away for a moment, and Hermes still holds its number: anything at or below that is never sent.
+    d = Host()
+    d.ok("init")
+    d.hermes(sent_through=499)
+    d.tick()
+    d.service, refusals = None, {"hour": "2026-12-06T12", "counts": {"malformed": 35}}
+    d.change(locked=True, outbox_dropped=7, refusals=refusals)
+    seen = d.state["hermes_seen"]
+    for path in (*(d.out / "out").iterdir(), d.into / "hermes.json"):
+        path.unlink()
+    d.ok("reset-state")
+    assert list(d.sent()) == [500, 501, 502] and d.sent()[500]["key"].startswith("lock:")
+    assert (d.state["outbox_next"], d.state["hermes_seen"], d.state["refusals"]) == (503, seen, refusals)
+    d.hermes(sent_through=499)
+    assert d.tick() == [] and list(d.sent()) == [500, 501, 502], "none was taken as sent"
+    d.hermes(sent_through=502)
+    assert ["7 message(s)" in m["text"] for m in d.tick()] == [True], "what was dropped is still told"
+
+
+def test_a_state_with_a_wrong_field_is_refused_by_name():
+    at = "2026-12-06T12:00:00Z"
+    for field, bads in (
+            ("refusals", ({"hour": "2026-12-06T11"}, {"hour": "x", "counts": []}, {"hour": 5, "counts": {}},
+                          {"hour": "2026-12-06T11", "counts": {"malformed": "many"}})),
+            ("hermes_seen", ({"at": 5, "sent_through": 0}, {"at": at}, {"at": at, "sent_through": None}, {"at": "today", "sent_through": 0})),
+            ("alerted", ({"lock:x": None}, {"lock:x": 5}, {"nocolon": at}, {"lock:x": "today"})),
+            ("watch", ({"alpha": {"last_event_at": 7}}, {"alpha": {"last_event_at": "x"}}, {"alpha": None}, {"alpha": []},
+                       {"alpha": {"stopped": [[]]}}, {"alpha": {"events_offset": "1"}}, {"alpha": {"events_offset": -1}},
+                       {"alpha": {"else": 1}})),
+            ("totp_failures", ([5], [{}], [{"at": "x"}])),
+            ("pending", ({"a" * 16: {**dict.fromkeys(remote.PENDING, at), "project": 5}},)),
+            ("inbox_missing", ({"seq": 1}, {"seq": "1", "since": at}, {"seq": 1, "since": "x"})),
+            ("inbox_skipped", (None, -1, True))):
+        for bad in bads:
+            d = Host()
+            d.ok("init")
+            d.change(**{field: bad})
+            for argv in (["serve", "--once"], ["unlock"], ["enroll"]):
+                said = d.no(*argv)
+                assert "bad state" in said and field in said, (field, bad, argv, said)
+        # Such a state says nothing for sure, so reset-state takes it as one it cannot read, and copies none of it.
+        remote.write_json(d.out / "heartbeat.json", {"v": 1, "audit_head": d.state["audit_head"]})
+        d.ok("reset-state")
+        assert d.state["locked"] is True and d.state["refusals"] is None
+        assert d.run("serve", "--once")[0] == 0, field
+
+
+def test_init_beside_an_old_totp_key_gives_no_used_code_back():
+    d = Host()
+    d.actions = d.actions._replace(approve=proc.approved)
+    stop = d.home / "work" / "alpha" / "stop"
+
+    def resume():
+        stop.touch()
+        d.said = d.state["inbox_through"]
+        ok = re.search(r"/ok [0-9a-f]{16}", d.say("/resume alpha"))[0]
+        reply = d.say(f"{ok} {code}")
+        d.service = None
+        return reply
+
+    d.ok("init")
+    d.ok("enroll")
+    code = remote.totp((d.remote / "totp.key").read_bytes(), int(d.now.timestamp()) // 30)
+    assert "alpha: resumed" in resume()
+    for name in ("state.json", "audit.key", "audit.jsonl"):
+        (d.remote / name).unlink()
+    assert "factory remote unlock" in d.ok("init"), "nothing says that it was not locked"
+    assert d.state["locked"] is True and d.state["totp_last_step"] == int(d.now.timestamp()) // 30 + 1
+    d.ok("unlock")
+    assert "code used" in resume() and stop.exists()
+
+
+def test_init_does_not_go_on_beside_the_old_heartbeat():
+    d, real = Host(), Path.unlink
+    remote.write_json(d.out / "heartbeat.json", {"v": 1, "audit_head": {"count": 812, "hash": "0" * 64}})
+
+    def unlink(path, *args, **more):
+        if path.name == "heartbeat.json":
+            raise PermissionError(13, "a reader has it open")  # as Windows says
+        return real(path, *args, **more)
+
+    with patched(Path, "unlink", unlink):
+        assert "heartbeat.json" in d.no("init")
+    d.ok("init")
+    d.ok("audit", "verify")
+
+
+def test_enroll_says_it_made_a_key_only_when_it_did():
+    d = Host()
+    d.ok("init")
+
+    def full(*args):
+        raise OSError(28, "No space left on device")
+
+    for name in ("_write_key", "audit_append"):  # the key, or its row
+        with patched(remote, name, full):
+            assert "No space left" in d.no("enroll"), name
+    assert [r["command"] for r in d.rows()] == ["init"]
+    (d.remote / ".totp.key.tmp").write_bytes(b"x" * 20)  # what a stop in the middle leaves: a key nobody was shown
+    d.ok("enroll")
+    assert (d.remote / "totp.key").read_bytes() != b"x" * 20 and not (d.remote / ".totp.key.tmp").exists()
+    assert [r["command"] for r in d.rows()] == ["init", "enroll"]
+
+
+def test_audit_verify_beside_a_busy_serve():
+    d = Host()
+    d.ok("init")
+    d.tick()
+    for seq in range(1, 9):
+        d.envelope(seq)
+    real, saw = remote._walk, []
+
+    def busy(path, key, anchors):  # after verify read the anchors, and before it reads the log
+        d.service.handle(d.service.state["inbox_through"] + 1)
+        d.service.beat("ok")
+        saw.append(anchors["state.json"]["count"])
+        return real(path, key, anchors)
+
+    with patched(remote, "_walk", busy):
+        assert "2 rows, every one in order" in d.ok("audit", "verify")
+    assert saw == [0, 1], "the anchor got to where the log was"
+
+    def unanchored(path, key, anchors):  # rows that no state.json ever anchors are not a busy serve's
+        remote.audit_append(path, key, ahead, {"decision": "ran"}, d.now)
+        return real(path, key, anchors)
+
+    ahead = d.state
+    with patched(remote, "_walk", unanchored):
+        code, _, said = d.run("audit", "verify")
+    assert code == 1 and "goes on after row 2" in said, said
 
 
 if __name__ == "__main__":

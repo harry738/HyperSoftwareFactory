@@ -167,7 +167,10 @@ def test_a_clock_set_back_does_not_hold_the_inbox():
     d.now -= timedelta(hours=3)
     d.envelope(2)
     d.tick()
-    assert d.beat["acked_through"] == 2
+    d.tick(58)
+    assert d.beat["acked_through"] == 0
+    d.tick(2)
+    assert d.beat["acked_through"] == 2, "a minute after that, not three hours"
 
 
 def test_twenty_a_tick():
@@ -329,6 +332,50 @@ def test_a_project_can_only_opt_out():
     (d.home / "projects" / "beta" / "config.json").unlink()
     assert "opted out" in d.say("/jobs beta")
     assert "opted out" not in (d.say("/jobs alpha") or "")
+
+
+def test_a_clock_set_back_starts_the_wait_again():
+    d = Desk()
+    d.envelope(2)
+    d.tick()
+    d.now -= timedelta(seconds=10)
+    d.tick(0)
+    assert d.beat["acked_through"] == 0, "1 may still come"
+    d.envelope(1)
+    d.tick()
+    assert inbox(d) == [(1, "refused", "unknown command"), (2, "refused", "unknown command")]
+
+
+def test_the_wait_goes_on_over_a_restart():
+    d = Desk()
+    d.envelope(2)
+    for seconds, through in ((0, 0), (30, 0), (29, 0), (2, 2)):
+        d.now += timedelta(seconds=seconds)
+        assert serve(d)[0] == 0  # a process of its own each time
+        assert d.state["inbox_through"] == through, seconds
+    assert inbox(d) == [(None, "gap", "inbox files 1 to 1 never came"), (2, "refused", "unknown command")]
+
+
+def test_a_log_cut_back_with_its_state_is_not_served():
+    d = Desk()
+    d.say("/nope")
+    old = {name: (d.remote / name).read_bytes() for name in ("audit.jsonl", "state.json")}
+    d.say("/nope")
+    for name, data in old.items():  # the two agree, and only heartbeat.json, in another volume, knows of the row
+        (d.remote / name).write_bytes(data)
+    beat = d.beat
+    code, said = serve(d)
+    assert code == 1 and "truncated after row 1" in said and "heartbeat.json" in said, said
+    assert d.beat == beat
+
+
+def test_every_refusal_of_a_command_has_its_row():
+    d = Desk()
+    for seq in range(1, 36):
+        d.envelope(seq)
+    d.tick()
+    d.tick()
+    assert [r["inbox_seq"] for r in d.rows(1)] == list(range(1, 36)) and d.state["refusals"] is None
 
 
 if __name__ == "__main__":

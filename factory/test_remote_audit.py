@@ -290,6 +290,17 @@ def test_refusals_past_thirty_in_an_hour_are_one_summary_row():
     assert remote.audit_verify(path, KEY, state["audit_head"]) is None
 
 
+def test_only_what_is_not_the_operators_is_counted_and_not_written():
+    path, state = log(0)
+    for _ in range(35):
+        remote.audit_refused(path, KEY, state, remote.Refused("wrong code", "it is not the code of this moment"), {}, NOW)
+    assert len(lines(path)) == 36 and state.get("refusals") is None
+    for reason in ("malformed", "identity"):
+        for _ in range(35):
+            remote.audit_refused(path, KEY, state, remote.Refused(reason, "what was wrong"), {}, NOW)
+    assert len(lines(path)) == 96 and state["refusals"]["counts"] == {"malformed": 35, "identity": 35}
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

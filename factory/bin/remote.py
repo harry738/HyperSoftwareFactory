@@ -11,7 +11,7 @@ starts no process.
   scan(home, state, now)              the watchdog: alerts from the files the engine writes, each once
   check_totp(state, key, code, now)   the one-time code of a loosen command: its window, replay and the lockout
   audit_append(path, key, state, row, now)  one row on the hash-chained, signed audit log, anchored in the state
-  audit_refused(path, key, state, refusal, row, now)  a refusal's row, or only a count past 30 an hour for its reason
+  audit_refused(path, key, state, refusal, row, now)  a refusal's row, or only a count past 30 an hour if it is in SILENT
   audit_hour(path, key, state, now)   the summary rows of an hour that went past that limit, once it is over
   audit_verify(path, key, state_head, heartbeat_head)  what is wrong with the log, or None
   Service(home, remote_in, remote_out, actions)  one tick() after another: commands in, replies and alerts out
@@ -658,7 +658,8 @@ ROW = {"inbox_seq": None, "from": None, "chat": None, "command": None, "project"
 LONG = {"job": JOB_LIMIT, "reason": 2000}  # characters of these; 200 of any other text. /pause all names every project
 TOTP_SAID = ("ok", "bad", "replay", "n/a")
 DECISIONS = ("ran", "refused", "previewed", "confirmed", "expired", "malformed", "locked", "gap", "flooded", "host")
-REFUSALS_AN_HOUR = 30  # rows for one reason; the rest of that hour is one summary row
+SILENT = ("malformed", "identity")  # refusals of what the operator did not send: no reply, so whoever tries learns nothing
+REFUSALS_AN_HOUR = 30  # rows for one reason in SILENT; the rest of that hour is one summary row
 
 
 def _audit_key(key):
@@ -751,12 +752,15 @@ def audit_hour(path, key, state, now=None):
 
 
 def audit_refused(path, key, state, refusal, row, now=None):
-    """The audit row of a Refused, with `row`'s fields; past REFUSALS_AN_HOUR for its reason it is only counted, in
-    state["refusals"], so a flood of bad messages cannot fill the log."""
+    """The audit row of a Refused, with `row`'s fields. One in SILENT is only counted past REFUSALS_AN_HOUR for its
+    reason, in state["refusals"], so a flood of bad messages cannot fill the log. Any other always has its row: it is of
+    something the operator sent, as far as control can tell."""
     audit_hour(path, key, state, now)
-    hour = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H")
-    seen = state["refusals"] = state.get("refusals") or {"hour": hour, "counts": {}}
-    seen["counts"][refusal.reason] = count = seen["counts"].get(refusal.reason, 0) + 1
+    count = 0
+    if refusal.reason in SILENT:
+        hour = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H")
+        seen = state["refusals"] = state.get("refusals") or {"hour": hour, "counts": {}}
+        seen["counts"][refusal.reason] = count = seen["counts"].get(refusal.reason, 0) + 1
     if count <= REFUSALS_AN_HOUR:
         audit_append(path, key, state, {**row, "reason": str(refusal),
                                         "decision": refusal.reason if refusal.reason in DECISIONS else "refused"}, now)
@@ -765,12 +769,17 @@ def audit_refused(path, key, state, refusal, row, now=None):
 def audit_verify(path, key, state_head, heartbeat_head=None):
     """What is wrong with the audit log, or None. It names the first row that was altered, removed or moved. The chain
     cannot show rows cut off its end, so the last row must be the one state.json's audit_head anchors. heartbeat.json,
-    in another volume, may be a tick behind, so the row it anchors must be there; None when it cannot be read. While
-    `serve` runs, a row can be written and its anchor not yet: read the anchors again before believing that one."""
-    last, problem = _walk(path, key, {"state.json": state_head,
-                                      **({} if heartbeat_head is None else {"heartbeat.json": heartbeat_head})})
-    if problem or last == state_head["count"]:
-        return problem
+    in another volume, may be a tick behind, so the row it anchors must be there; None when it cannot be read. For a log
+    that `serve` does not write to now: see _verify."""
+    last, problem = _walk(path, key, _anchors(state_head, heartbeat_head))
+    return problem or (_goes_on(state_head) if last > state_head["count"] else None)
+
+
+def _anchors(state_head, heartbeat_head):
+    return {"state.json": state_head, **({} if heartbeat_head is None else {"heartbeat.json": heartbeat_head})}
+
+
+def _goes_on(state_head):
     return f"the log goes on after row {state_head['count']}, the last one state.json anchors"
 
 
@@ -872,6 +881,22 @@ def inbox_seqs(folder):
     return sorted(int(name[:-5]) for name in _listing(folder) if INBOX_NAME.fullmatch(name))
 
 
+def inbox_names(folder, skipped):
+    """(the names of the files in the inbox, whether they are too many to read any). An envelope that init or reset-state
+    passed over, so numbered `skipped` or below, is not among them: it is never read, and Hermes may still have to
+    delete it. A listing that goes on and on is too many, whatever the names are."""
+    names, entries = [], 0
+    with os.scandir(folder) as found:
+        for entry in found:
+            entries += 1
+            if inbox_seq(entry.name) is not None and not (INBOX_NAME.fullmatch(entry.name)
+                                                          and inbox_seq(entry.name) <= skipped):
+                names.append(entry.name)
+            if len(names) > INBOX_FULL or entries > 10 * INBOX_FULL:
+                return names, True
+    return names, False
+
+
 def outbox_seqs(folder):
     """The numbers of the messages in the outbox, in order."""
     return sorted(int(name[:-5]) for name in _listing(folder) if OUTBOX_NAME.fullmatch(name))
@@ -895,29 +920,73 @@ def outbox_put(folder, state, message, at, reply_to=None):
 
 
 def _delete(path):
+    """Whether the file at `path` is gone now."""
     try:
         path.unlink(missing_ok=True)
+        return True
     except PermissionError:  # Windows: a reader has it open. The next tick deletes it
-        pass
+        return False
 
 
 # ---- The state -------------------------------------------------------------
 
-STATE = {"v": int, "inbox_through": int, "outbox_next": int, "outbox_dropped": int, "totp_last_step": int,
-         "totp_failures": list, "locked": bool, "flooded": bool, "audit_head": (dict, type(None)),
-         "hermes_seen": (dict, type(None)), "pending": dict, "watch": dict, "alerted": dict, "refusals": (dict, type(None))}
+STATE = {"v": int, "inbox_through": int, "inbox_skipped": int, "inbox_missing": (dict, type(None)), "outbox_next": int,
+         "outbox_dropped": int, "totp_last_step": int, "totp_failures": list, "locked": bool, "flooded": bool,
+         "audit_head": (dict, type(None)), "hermes_seen": (dict, type(None)), "pending": dict, "watch": dict, "alerted": dict,
+         "refusals": (dict, type(None))}
 PENDING = {"command", "project", "job", "shown", "class", "expires", "inbox_seq"}  # a request that waits for its /ok
 
 
+def _whole(value):
+    return type(value) is int and value >= 0
+
+
+def _text(value):
+    return isinstance(value, str)
+
+
+def _texts(value):
+    return isinstance(value, list) and all(map(_text, value))
+
+
+def _at(value):
+    return _text(value) and _is_time(value)
+
+
+def _has(value, **checks):
+    """Whether `value` is an object with these keys only, each as its check wants it."""
+    return isinstance(value, dict) and set(value) == set(checks) and all(ok(value[key]) for key, ok in checks.items())
+
+
+WATCH = {"events_offset": _whole, "events_head": _text, "stopped": _texts, "red_base": _text, "quota_alerted": _texts,
+         "budget_alerted_day": _text, "quiet_alerted": _text, "last_event_at": _at}  # a watch entry; null is nothing yet
+INNER = {  # what must hold inside a field of STATE, None aside: `serve` uses these as they are
+    "inbox_missing": lambda v: _has(v, seq=_whole, since=_at),
+    "totp_failures": lambda v: all(_has(failure, at=_at) for failure in v),
+    "hermes_seen": lambda v: _has(v, at=lambda at: at is None or _at(at), sent_through=_whole),
+    "pending": lambda v: all(isinstance(entry, dict) and set(entry) == PENDING and _at(entry["expires"])
+                             and _texts([entry["command"], entry["project"], entry["class"], entry["job"] or ""])
+                             for entry in v.values()),
+    "watch": lambda v: all(isinstance(entry, dict) and set(entry) <= set(WATCH)
+                           and all(value is None or WATCH[key](value) for key, value in entry.items())
+                           for entry in v.values()),
+    "alerted": lambda v: all(":" in key and _at(sent) for key, sent in v.items()),
+    "refusals": lambda v: _has(v, hour=_text, counts=lambda counts: isinstance(counts, dict)
+                               and all(map(_whole, counts.values())))}
+
+
 def fresh_state(inbox_through=0, outbox_next=1):
-    """remote/state.json before anything happened."""
-    return {"v": 1, "inbox_through": inbox_through, "outbox_next": outbox_next, "outbox_dropped": 0, "totp_last_step": 0,
-            "totp_failures": [], "locked": False, "flooded": False, "audit_head": None, "hermes_seen": None, "pending": {},
-            "watch": {}, "alerted": {}, "refusals": None}
+    """remote/state.json before anything happened. `inbox_skipped` is the last envelope passed over unread, and
+    `inbox_missing` the one that is waited for: its number and since when."""
+    return {"v": 1, "inbox_through": inbox_through, "inbox_skipped": inbox_through, "inbox_missing": None,
+            "outbox_next": outbox_next, "outbox_dropped": 0, "totp_last_step": 0, "totp_failures": [], "locked": False,
+            "flooded": False, "audit_head": None, "hermes_seen": None, "pending": {}, "watch": {}, "alerted": {},
+            "refusals": None}
 
 
 def load_state(folder):
-    """remote/state.json, refused when it is missing or a field of it is: nothing here guesses what it said."""
+    """remote/state.json, refused when it is missing or a field of it is, or what is in one is not as this engine writes
+    it: nothing here guesses what it said."""
     try:
         state, _ = _read(folder / "state.json", dict)
     except (OSError, Refused) as e:
@@ -926,12 +995,9 @@ def load_state(folder):
         raise Refused("bad state", "remote/state.json is missing")
     for key, kind in STATE.items():
         value = state.get(key, ...)
-        if not isinstance(value, kind) or kind is int and (type(value) is bool or value < 0):
+        if (not isinstance(value, kind) or kind is int and not _whole(value)
+                or value is not None and key in INNER and not INNER[key](value)):
             raise Refused("bad state", f"remote/state.json: {key} is missing or not as it was written")
-    for entry in state["pending"].values():
-        if not (isinstance(entry, dict) and set(entry) == PENDING and isinstance(entry["expires"], str)
-                and _is_time(entry["expires"])):
-            raise Refused("bad state", "remote/state.json: a request in pending is not as it was written")
     if state["v"] != 1 or set(state) != set(STATE):
         raise Refused("bad state", "remote/state.json is not of version 1, or has a field this engine does not know")
     return state
@@ -1004,15 +1070,22 @@ REMOTE_IN, REMOTE_OUT = "/run/remote-in", "/run/remote-out"  # where control mou
 USAGE = "usage: factory remote init | enroll | unlock | reset-state | audit verify | serve [--once]"
 
 
-def _present(h, **kept):
+def _unsure(h):
+    """The second factor of a state that cannot say what was used or locked: every code up to now is used, and it is
+    locked."""
+    return {"totp_last_step": int(h.now.timestamp()) // TOTP_SECONDS + 1, "locked": True}
+
+
+def _present(h, number=1, **kept):
     """(the state that starts at the present, what the scan has to say of it): nothing that waits in the inbox is run,
-    the outbox counts on above what Hermes has sent, and the watchdog watches from now. `kept` goes into the state."""
+    the outbox counts on from `number` and above what Hermes has sent, and the watchdog watches from now. `kept` goes
+    into the state."""
     for folder in (h.remote_in, h.remote_out):
         if not folder.is_dir():
             raise Refused("no folder", f"{folder.name} is not there: is its volume mounted?")
     hermes = read_hermes(h.remote_in)
     through = max([0, *inbox_seqs(h.remote_in / "in"), hermes["inbox_next"] - 1 if hermes else 0])
-    state = {**fresh_state(through, outbox_next(h.remote_out / "out", hermes)), **kept}
+    state = {**fresh_state(through, outbox_next(h.remote_out / "out", hermes, number)), **kept}
     messages, state, _ = scan(h.home, state, h.now)
     return state, messages
 
@@ -1041,12 +1114,15 @@ def _init(h):
         if os.path.lexists(h.folder / name):
             raise Refused("not new", f"remote/{name} is there. To start again, put all three of state.json, audit.key and "
                                      "audit.jsonl away by hand")
-    state, messages = _present(h)
+    enrolled = os.path.lexists(h.folder / "totp.key")  # its codes may be used, or locked, in the state that was put away
+    state, messages = _present(h, **(_unsure(h) if enrolled else {}))
+    if not _delete(h.remote_out / "heartbeat.json"):  # it anchors the log that was put away: `serve` would refuse on that
+        raise Refused("busy", "remote-out/heartbeat.json is open in another program and cannot be deleted. Try again")
     key = secrets.token_bytes(AUDIT_KEY)
     _write_key(h.folder / "audit.key", key)
-    _delete(h.remote_out / "heartbeat.json")  # it anchors the log that was put away, and `serve` would refuse on that
     _finish(h, key, state, messages, "init", f"inbox from {state['inbox_through'] + 1}, outbox from {state['outbox_next']}")
-    print("remote is set up. Next: factory remote enroll")
+    print("remote is set up. " + ("resume and retry are locked, as remote/totp.key is from before. Next: factory remote unlock"
+                                  if enrolled else "Next: factory remote enroll"))
 
 
 def _enroll(h):
@@ -1056,9 +1132,14 @@ def _enroll(h):
     audit_key, state = read_audit_key(h.folder), load_state(h.folder)
     if os.path.lexists(h.folder / "totp.key"):
         raise Refused("not new", "remote/totp.key is there. To enroll another app, delete it by hand first")
-    key = secrets.token_bytes(TOTP_KEY)
-    _finish(h, audit_key, state, [], "enroll", "a new totp.key")
-    _write_key(h.folder / "totp.key", key)
+    key, tmp = secrets.token_bytes(TOTP_KEY), h.folder / ".totp.key.tmp"
+    tmp.unlink(missing_ok=True)  # of an enroll that was stopped: nobody was shown that key
+    try:  # the row says that there is a key, so the key is on the disk first, and gets its name last
+        _write_key(tmp, key)
+        _finish(h, audit_key, state, [], "enroll", "a new totp.key")
+        os.replace(tmp, h.folder / "totp.key")
+    finally:
+        tmp.unlink(missing_ok=True)
     print("Add this to your authenticator app now. It is not shown again:\n"
           f"  otpauth://totp/HSF:operator?secret={base64.b32encode(key).decode()}&issuer=HSF&algorithm=SHA1&digits=6"
           f"&period={TOTP_SECONDS}")
@@ -1082,9 +1163,11 @@ def _reset(h):
     try:
         old = load_state(h.folder)
         anchors["state.json"] = old["audit_head"]
-        kept = {name: old[name] for name in ("totp_last_step", "totp_failures", "locked", "refusals")}
-    except Refused:  # it does not say what was used or locked: every code up to now is used, and it is locked
-        kept = {"totp_last_step": int(h.now.timestamp()) // TOTP_SECONDS + 1, "locked": True}
+        kept = {name: old[name] for name in ("totp_last_step", "totp_failures", "locked", "refusals", "hermes_seen",
+                                             "outbox_dropped")}
+        kept["number"] = old["outbox_next"]  # hermes.json may be away for now, and Hermes still know what it sent
+    except Refused:
+        kept = _unsure(h)
     head = heartbeat_head(h.remote_out)
     if head is not None:
         anchors["heartbeat.json"] = head
@@ -1099,22 +1182,43 @@ def _reset(h):
     state, messages = _present(h, audit_head=_anchor(_last_row(log)), **kept)
     _finish(h, key, state, messages, "reset-state",
             f"inbox from {state['inbox_through'] + 1}, outbox from {state['outbox_next']}, after row {last}")
+    _ack(h, state)
     print("the state is new. " + ("resume and retry are locked: factory remote unlock" if state["locked"] else ""))
+    with contextlib.suppress(FileNotFoundError):  # Hermes has not made the folder yet
+        if inbox_names(h.remote_in / "in", state["inbox_skipped"])[1]:
+            print("There are still too many files in the inbox, so `serve` would find it flooded again. Hermes now deletes "
+                  "those it wrote: wait for that, and delete any others by hand, before you start `serve`")
+
+
+def _ack(h, state):
+    """Put a new state's inbox_through in the heartbeat: Hermes deletes only what is acked there, and `serve`, which does
+    not run now, may find too many files. The rest of it stays: its `at` is when `serve` last ticked."""
+    path = h.remote_out / "heartbeat.json"
+    try:
+        beat, _ = _read(path, dict)
+    except (OSError, Refused):  # `serve` writes a new one
+        return
+    if beat is not None:
+        write_json(path, {**beat, "acked_through": state["inbox_through"], "audit_head": state["audit_head"]})
 
 
 def _verify(h):
-    """audit verify: the log against its key and both anchors. Reads only, so it may run beside `serve`: then a row can be
-    there and its anchor not yet, so a problem is believed when it stays."""
-    key = read_audit_key(h.folder)
-    for left in reversed(range(3)):
+    """audit verify: the log against its key and both anchors. Reads only, so it may run beside `serve`, which can write a
+    row between a look at the anchors and one at the log, each time. So the rows after the anchor are no problem once a
+    later anchor gets to where the log ended at first, and any other problem is believed when it stays."""
+    key, end = read_audit_key(h.folder), None
+    for left in reversed(range(5)):
         try:
             state, _ = _read(h.folder / "state.json", dict)
         except (OSError, Refused):
             state = None
         head = (state or {}).get("audit_head")
-        problem = audit_verify(h.folder / "audit.jsonl", key, head, heartbeat_head(h.remote_out))
+        last, problem = _walk(h.folder / "audit.jsonl", key, _anchors(head, heartbeat_head(h.remote_out)))
         if not problem:
-            return print(f"audit log: {head['count'] + 1} rows, every one in order and signed")
+            end = last if end is None else end
+            if head["count"] >= end:
+                return print(f"audit log: {head['count'] + 1} rows, every one in order and signed")
+            problem = _goes_on(head)
         if left:
             time.sleep(0.3)
     raise Refused("audit", problem)
@@ -1329,9 +1433,9 @@ TICK, SCAN_EVERY = 2, 30  # seconds
 AHEAD = timedelta(minutes=1)  # how far ahead of this clock Hermes's may be
 INBOX_PER_TICK, INBOX_FULL = 20, 500  # envelopes a tick, and files in the inbox that are too many
 GAP_WAIT = 60  # seconds a missing envelope is waited for
-SILENT = ("malformed", "identity")  # refusals without a reply, so whoever tries learns nothing
-# Left out of the audit row's hash of the text: a million tries at the rest of the text would give the code back.
-CODE = re.compile(r"(?<!\S)[0-9]{6}(?!\S)")
+# Left out of the audit row's hash of a message: every digit but an approval's. With the rest of the text known, a million
+# tries would give a one-time code back, and one that was typed wrong (871 246) is still good.
+DIGITS = re.compile(r"(?<!\S)([0-9a-f]{16})(?!\S)|\d+")
 
 
 class Actions(NamedTuple):
@@ -1359,7 +1463,6 @@ class Service:
         self.config, self.scan = None, None  # this tick's remote_config(), and the heartbeat's scan field
         self.opted = set()  # the listed projects that take no commands
         self.scanned, self.flags = None, None  # when the last scan was, and FLAGS as it saw them
-        self.missing = None  # (the number of an envelope that is missing, since when)
         self.told, self.strays = set(), set()  # problems with the settings, and wrong names in the inbox, in the log
 
     def at(self):
@@ -1389,9 +1492,9 @@ class Service:
             self.watch()
             if self.state["flooded"]:
                 mode = "flooded"
-        audit_hour(self.log, self.key, self.state, self.clock())
         self.cap()
-        self.save()
+        audit_hour(self.log, self.key, self.state, self.clock())
+        self.save()  # at once, as in audit()
         self.beat(mode)
         return mode != "runner-local"
 
@@ -1455,23 +1558,17 @@ class Service:
     def waiting(self):
         """The numbers of the envelopes that are not handled yet, in order. Too many files at once is a flood: then
         nothing is read until the host resets the state."""
-        folder, names, entries = self.remote_in / "in", [], 0
+        folder = self.remote_in / "in"
         try:
             if folder.is_symlink():
                 raise NotADirectoryError
-            with os.scandir(folder) as found:
-                for entry in found:
-                    entries += 1
-                    if inbox_seq(entry.name) is not None:
-                        names.append(entry.name)
-                    if len(names) > INBOX_FULL or entries > 10 * INBOX_FULL:
-                        break
+            names, flood = inbox_names(folder, self.state["inbox_skipped"])
         except FileNotFoundError:  # Hermes has not made it yet
             return []
         except OSError as e:  # Hermes owns the folder, and must not be able to end the watchdog with it
             self.tell(f"the inbox cannot be read ({type(e).__name__})")
             return []
-        if len(names) > INBOX_FULL or entries > 10 * INBOX_FULL:
+        if flood:
             self.state["flooded"] = True
             self.audit(decision="flooded", reason=f"more than {INBOX_FULL} files in the inbox")
             return []
@@ -1492,9 +1589,12 @@ class Service:
             if (now - began).total_seconds() >= SCAN_EVERY:  # slow commands: the settings and the watchdog come first
                 return
             if seq != due:
-                if self.missing is None or self.missing[0] != due:
-                    self.missing = due, now
-                if 0 <= (now - self.missing[1]).total_seconds() < GAP_WAIT:  # below 0 the clock was set back
+                wait, waited = self.state["inbox_missing"], -1
+                if wait and wait["seq"] == due:
+                    waited = (now.replace(tzinfo=None) - datetime.strptime(wait["since"], TIME)).total_seconds()
+                if waited < 0:  # the wait starts now, or again as the clock was set back. In the state: a restart goes on
+                    self.state["inbox_missing"] = {"seq": due, "since": now.strftime(TIME)}
+                if waited < GAP_WAIT:
                     return
                 self.state["inbox_through"] = seq - 1
                 self.audit(decision="gap", reason=f"inbox files {due} to {seq - 1} never came")
@@ -1508,8 +1608,9 @@ class Service:
         through, self.state["inbox_through"] = self.state["inbox_through"], seq
         try:
             envelope = read_envelope(self.remote_in / "in", f"{seq}.json", through)
+            text = DIGITS.sub(lambda found: found[1] or "<code>", envelope["text"])
             row.update({"from": envelope["from"], "chat": envelope["chat"],
-                        "text_sha256": hashlib.sha256(CODE.sub("<code>", envelope["text"]).encode("utf-8")).hexdigest()})
+                        "text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()})
             check_sender(envelope, self.config)
             sent = datetime.strptime(envelope["at"], TIME).replace(tzinfo=timezone.utc)
             if abs(self.clock() - sent) > timedelta(minutes=self.config["confirm_minutes"]):
@@ -1616,11 +1717,16 @@ class Service:
                 raise Refused("no change", f"{project} is {'already' if shown['paused'] else 'not'} paused")
             return (name, project, shown), PAUSE_SAID if name == "pause" else RESUME_SAID
         paused = {p: is_paused(self.home, p) for p in self.config["projects"] if p not in self.opted}
-        if all(paused.values()):
-            raise Refused("no change", "every project that takes commands is already paused")
-        return ("pause-all", EVERY, paused), _lists(("will pause", [p for p in paused if not paused[p]]),
-                                                    ("already paused", [p for p in paused if paused[p]]),
-                                                    ("not touched, takes no commands", sorted(self.opted))) + f". {PAUSE_SAID}"
+        already = "already paused", [p for p in paused if paused[p]]
+        if all(paused.values()):  # so also when none takes commands: then it must not read as if all were paused
+            raise Refused("no change", "nothing was paused. "
+                          + (_lists(self.untouched(), already) or "no project is listed in remote.projects"))
+        return ("pause-all", EVERY, paused), _lists(("will pause", [p for p in paused if not paused[p]]), already,
+                                                    self.untouched()) + f". {PAUSE_SAID}"
+
+    def untouched(self):
+        """The projects that `/pause all` leaves running, if they run, for _lists()."""
+        return "not touched, takes no commands", sorted(self.opted)
 
     def confirm(self, command, row):
         """/ok: do what a request asked for, if it is still what was shown. The request is spent and has its row in the
@@ -1680,7 +1786,9 @@ class Service:
                 done.append(project)
             except Exception as e:  # whatever is wrong with one project, the others are still paused
                 failed.append(f"{project} ({_why(e)})")
-        said = _lists(("paused", done), ("skipped", [p for p, paused in what[2].items() if paused]), ("failed", failed))
+        # What still runs comes before what was paused earlier: a refusal is cut at 200 characters.
+        said = _lists(("paused", done), ("failed", failed), self.untouched(),
+                      ("skipped", [p for p, paused in what[2].items() if paused]))
         if not done:
             raise Refused("failed", said)
         return said
@@ -1693,7 +1801,8 @@ class Service:
             return job_text(self.home, command.project, row["job"], job)
         return "\n\n".join(f"{project}: takes no commands, by its own config.json" if project in self.opted
                            else status_text(self.home, project, self.clock())
-                           for project in ([command.project] if command.project else self.config["projects"]))
+                           for project in ([command.project] if command.project else self.config["projects"])
+                           ) or "no project is listed in remote.projects"
 
     def jobs(self, project):
         return self.home / "work" / project / "jobs"
@@ -1716,8 +1825,7 @@ class Service:
 
     def cap(self):
         for seq in outbox_seqs(self.outbox)[:-OUTBOX_KEEP]:
-            _delete(self.outbox / f"{seq}.json")
-            self.state["outbox_dropped"] += 1
+            self.state["outbox_dropped"] += _delete(self.outbox / f"{seq}.json")
 
     def watch(self):
         """The watchdog's scan, every SCAN_EVERY seconds and at once when a flag of the state turned."""

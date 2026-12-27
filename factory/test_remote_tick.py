@@ -81,6 +81,12 @@ class Desk:
                  "chat": OPERATOR, "chat_type": "private", "message_id": seq, "text": text, **more}
         (self.into / "in" / f"{seq}.json").write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
 
+    def prune(self):
+        """Delete the inbox files the heartbeat acks, as Hermes does."""
+        for path in (self.into / "in").iterdir():
+            if remote.INBOX_NAME.fullmatch(path.name) and int(path.stem) <= self.beat["acked_through"]:
+                path.unlink()
+
     def say(self, text, **more):
         """Send one message and tick: the text of the reply to it, or None."""
         self.said += 1
@@ -317,6 +323,62 @@ def test_another_runner_ends_it():
     d.now += timedelta(seconds=30)
     assert d.service.tick() is False
     assert d.beat["state"] == "runner-local" and d.sent() == {}
+
+
+def test_a_message_that_could_not_be_deleted_is_not_counted_as_dropped():
+    d, real, keep = Desk(), Path.unlink, remote.OUTBOX_KEEP
+    d.hermes()
+    (d.out / "out").mkdir()
+    for n in range(1, 6):
+        (d.out / "out" / f"{n}.json").write_text("{}", encoding="utf-8")
+
+    def unlink(path, *args, **more):
+        if path.name == "1.json":
+            raise PermissionError(13, "a reader has it open")  # as Windows says
+        return real(path, *args, **more)
+
+    remote.OUTBOX_KEEP, Path.unlink = 3, unlink
+    try:
+        for _ in range(3):
+            d.tick()
+        assert (d.state["outbox_dropped"], list(d.sent())) == (1, [1, 3, 4, 5])
+        Path.unlink = real
+        d.tick()
+        assert (d.state["outbox_dropped"], list(d.sent())) == (2, [3, 4, 5]), "once, when it is gone"
+    finally:
+        remote.OUTBOX_KEEP, Path.unlink = keep, real
+
+
+def test_the_state_is_saved_before_hermes_hears_of_it():
+    # Hermes deletes what the heartbeat acks, so a stop after the heartbeat must find that in state.json.
+    d, real, beats = Desk(), remote.write_json, []
+
+    def write(path, value, *args, **more):
+        if path.name == "heartbeat.json":
+            beats.append(value["acked_through"])
+            assert d.state == json.loads(json.dumps(d.service.state)), beats
+        return real(path, value, *args, **more)
+
+    d.event()
+    for seq in (1, 2, 3):
+        d.envelope(seq, v=2 if seq == 3 else 1)
+    remote.write_json = write
+    try:
+        d.tick()
+        d.tick(3600)  # the hour's end may write a row too
+    finally:
+        remote.write_json = real
+    assert beats == [1, 2, 3, 3, 3]
+
+
+def test_a_lockout_shows_in_both_files():
+    d = Desk()
+    d.tick()
+    assert (d.beat["locked"], d.status["locked"]) == (False, False)
+    remote.write_json(d.remote / "state.json", {**d.state, "locked": True})
+    d.service = None
+    d.tick()
+    assert (d.beat["locked"], d.status["locked"]) == (True, True)
 
 
 if __name__ == "__main__":

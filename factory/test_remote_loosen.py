@@ -214,6 +214,36 @@ def test_feedback_is_no_command():
     assert d.calls == []
 
 
+def test_no_code_comes_back_from_the_hash_of_a_message():
+    """A code that was typed wrong is not spent, so for a minute the log must not give it back: whatever its digits are,
+    the row is the same."""
+    d = Loose()
+    approval, code = d.preview("/resume alpha"), d.code()
+
+    def said(text):
+        d.say(text)
+        row = d.rows()[-1]
+        assert text not in json.dumps(row) and row["decision"] in ("refused", "expired") and row["totp"] == "n/a", row
+        return row["text_sha256"]
+
+    arabic = str.maketrans("0123456789", "".join(chr(0x660 + n) for n in range(10)))
+    for form in (lambda c: f"/ok {approval} {c[:3]} {c[3:]}", lambda c: f"/ok {approval} {c}.",
+                 lambda c: f"/ok {approval}{c}", lambda c: f"/ok {approval} <{c}>", lambda c: f"/ok {approval} {' '.join(c)}",
+                 lambda c: f"/ok {approval} {c[:3]}-{c[3:]}", lambda c: f"/ok {approval} {c.translate(arabic)}",
+                 lambda c: c, lambda c: f"/ok{c} {approval}", lambda c: f"/ok {approval} {c}\n{c}"):
+        assert said(form(code)) == said(form("908172" if code != "908172" else "908173")), form("123456")
+    assert d.state["totp_last_step"] == 0 and d.state["totp_failures"] == [], "none was a try"
+    assert said("/nope alpha") != said("/nope beta") and said(f"/ok {'a' * 16}") != said(f"/ok {'1' * 16}")
+    assert "alpha: resumed" in d.say(f"/ok {approval} {d.later()}")
+
+
+def test_resume_waits_for_the_approval_check():
+    d = Loose()
+    d.actions = d.actions._replace(approve=lambda *args: False)
+    refused(d.say(f"/ok {d.preview('/resume alpha')} {d.code()}"), "changed")
+    assert d.stop.exists() and d.state["totp_last_step"], "and the code is spent all the same"
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
