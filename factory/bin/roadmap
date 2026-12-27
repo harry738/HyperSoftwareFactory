@@ -68,10 +68,11 @@ only reads: no process, no network, no file written.
 The edit commands are the only writers of roadmap.json, all through one path.
 Each takes roadmap.lock (a sync or another edit waits), reads roadmap.json once
 and refuses it as check does, makes its change in memory, and runs check on the
-result. It then opens roadmap.edits.jsonl beside it, writes roadmap.json as
-2-space JSON through a temp file and one rename, and appends one line: the time,
+result. It then appends one line to roadmap.edits.jsonl beside it: the time,
 the origin (`cli`), the command, the item ID and the sha256 of the file before
-and after. When that line cannot be written the old roadmap.json is put back. It prints `edited: <path>: <command> <id>` and exits 0. add appends
+and after. Then it writes roadmap.json as 2-space JSON through a temp file and
+one rename. When either write fails, roadmap.json is as it was, the line is
+taken back and the exit code is 3. It prints `edited: <path>: <command> <id>` and exits 0. add appends
 an item with value 3, confidence 0.5, effort 5, source operator and the rest
 empty or false; set takes JSON values, or the string as typed when one does not
 parse, and refuses id, status, score and any other name not an item field. An
@@ -1096,16 +1097,22 @@ def edit(project, change, origin):
                 "command": command, "id": id, "before_sha256": hashlib.sha256(raw).hexdigest(),
                 "after_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
         entry = (json.dumps(line, ensure_ascii=False) + "\n").encode("utf-8")
-        # ponytail: a kill between the two writes still leaves an unlogged edit; before_sha256 of the next line shows it
-        with open(folder / EDIT_LOG.name, "ab", buffering=0) as log:  # opened first; unbuffered, so a failure is seen here
+        # The line goes in before the edit, so no edit is ever unlogged; undoing it only shortens the log, which a full
+        # disk allows. ponytail: a kill between the two leaves a line whose edit never happened: its after_sha256 is not
+        # the next line's before_sha256.
+        with open(folder / EDIT_LOG.name, "a+b", buffering=0) as log:  # unbuffered, so a failed write is seen here
             end = log.seek(0, os.SEEK_END)
-            write(folder / ROADMAP.name, text)
+            if end:
+                log.seek(end - 1)
+                if log.read(1) != b"\n":  # a torn last line keeps to itself
+                    entry = b"\n" + entry
             try:
                 if log.write(entry) != len(entry):
                     raise OSError(f"{EDIT_LOG.name}: the line was not written whole")
-            except BaseException:  # no edit unlogged: the old roadmap.json goes back, and any part of the line goes
-                write(folder / ROADMAP.name, raw.decode("utf-8"))
-                log.truncate(end)
+                write(folder / ROADMAP.name, text)
+            except BaseException:
+                if (folder / ROADMAP.name).read_bytes() == raw:  # not when the edit is in, as on a Ctrl+C just after it
+                    log.truncate(end)
                 raise
     print(f"edited: {folder / ROADMAP.name}: {command} {id}")
 

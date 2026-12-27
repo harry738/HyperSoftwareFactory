@@ -137,9 +137,18 @@ def test_an_edit_runs_no_gh_and_writes_no_other_file():
     assert names == {"config.json", "roadmap.json", "roadmap.lock", "roadmap.edits.jsonl"}, names
 
 
-# The edit log opens, takes part of a line and then fails, as a full disk does.
+# The edit log opens, takes part of a line and then fails, as a full disk does, and roadmap.json can be replaced only
+# once: an edit that needs a second replace to undo itself stays in the file.
 FULL_LOG = r"""
-import builtins
+import builtins, os
+swap, swaps = os.replace, []
+def once(src, dst, *a, **kw):
+    if str(dst).endswith("roadmap.json"):
+        swaps.append(dst)
+        if len(swaps) > 1:
+            raise OSError(28, "No space left on device")
+    return swap(src, dst, *a, **kw)
+os.replace = once
 real = builtins.open
 class Full:
     def __init__(self, f): self.f = f
@@ -157,7 +166,7 @@ builtins.open = fake
 """
 
 
-def test_an_edit_whose_log_line_fails_is_undone():
+def test_an_edit_whose_log_line_fails_changes_nothing():
     h = two()
     edited(h, "pin", "R1.2")
     path, log = h.conf / "roadmap.json", h.conf / "roadmap.edits.jsonl"
@@ -168,6 +177,39 @@ def test_an_edit_whose_log_line_fails_is_undone():
     assert path.read_bytes() == before, "the edit stayed in roadmap.json with no log line"
     assert log.read_bytes() == logged, log.read_bytes()
     assert "edited:" not in res.stdout, res.stdout
+
+
+# roadmap.json cannot be replaced: what Windows says while another process has it open, or a full disk.
+NO_REPLACE = """
+import os
+real = os.replace
+def fake(src, dst, *a, **kw):
+    if str(dst).endswith("roadmap.json"):
+        raise PermissionError(13, "in use")
+    return real(src, dst, *a, **kw)
+os.replace = fake
+"""
+
+
+def test_an_edit_that_cannot_replace_the_roadmap_leaves_no_log_line():
+    h = two()
+    edited(h, "pin", "R1.2")
+    path, log = h.conf / "roadmap.json", h.conf / "roadmap.edits.jsonl"
+    before, logged = path.read_bytes(), log.read_bytes()
+    (h.stand / "sitecustomize.py").write_text(NO_REPLACE, encoding="utf-8")
+    res = h.run("pin", "R1.1", PYTHONPATH=str(h.stand))
+    assert res.returncode == 3 and "in use" in res.stderr, (res.returncode, res.stdout, res.stderr)
+    assert path.read_bytes() == before and log.read_bytes() == logged, log.read_bytes()
+
+
+def test_a_log_line_after_a_torn_one_is_whole():
+    h = two()
+    log = h.conf / "roadmap.edits.jsonl"
+    log.write_bytes(b'{"par')
+    res = h.run("pin", "R1.1")
+    assert res.returncode == 0, (res.stdout, res.stderr)
+    torn, line = log.read_text(encoding="utf-8").splitlines()
+    assert torn == '{"par' and json.loads(line)["id"] == "R1.1", (torn, line)
 
 
 def test_an_unknown_field_is_refused():
