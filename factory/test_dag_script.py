@@ -411,6 +411,26 @@ def test_a_config_file_that_is_not_whole_is_refused_as_the_script_starts():
         conf.write_text(whole, encoding="utf-8")
 
 
+def test_a_folder_for_a_config_or_no_command_for_gh_is_refused_as_the_script_starts():
+    central, aside = HOME / "config.json", HOME / "config.json.aside"
+
+    def refuses(want, **env):
+        ran = subprocess.run([sys.executable, "-X", "utf8", str(BIN / "dag"), "status"], timeout=100, env={**os.environ, **env},
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        said = ran.stdout.decode()
+        assert ran.returncode == 1 and said.startswith("factory: ") and want in said and "Traceback" not in said, (env, said)
+    for name in ("FACTORY_GH", "FACTORY_JOB"):
+        for value in ("gh 'x", "", "  "):
+            refuses(name, **{name: value})
+    central.rename(aside)
+    central.mkdir()
+    try:
+        refuses("config.json")
+    finally:
+        central.rmdir()
+        aside.rename(central)
+
+
 def test_only_intakes_own_answer_lets_a_criterion_be_left_out():
     plan = {**sample(), "out_of_scope": ["AC-2"]}
     plan["nodes"][0]["acceptance"] = ["AC-1"]
@@ -586,6 +606,40 @@ def test_text_with_a_token_or_a_local_path_is_never_posted():
         del os.environ["ANTHROPIC_API_KEY"]
 
 
+def test_a_path_is_found_however_its_slashes_are_doubled():
+    pattern = dag.path_pattern("/home/someone")
+    for text in ("/home/someone", "see /home/someone/x", "//home//someone", "C:/home/someone", "https://home/someone",
+                 "\\\\home\\\\someone", "src//home/someone", "(/HOME/someone)", "a /home\\someone.", "////home/someone"):
+        assert pattern.search(text), text
+    for text in ("src/home/someone", "/home/someone2", "/home/someone-else", "~/home/someone", "home/someone", "./home/someone"):
+        assert not pattern.search(text), text
+
+
+def test_a_long_run_in_the_issue_is_checked_in_seconds():
+    """The issue's text is anyone's, and approve checks it while it holds the DAG's locks. From each slash of a run the
+    path pattern went over the rest of it: over a minute for one that fits in an issue."""
+    pattern, began = dag.path_pattern("/home/someone"), time.monotonic()
+    for run in ("/", "\\", "/home/", "//home/", "/home//", "/home/someone-", "/ "):
+        assert not pattern.search("see " + run * (60_000 // len(run)))
+    setup()
+    path = JOBS / PARENT / "issue.md"
+    path.write_text(issue(scope=["see " + "/" * 25_000, "and " + "\\" * 25_000]), encoding="utf-8")
+    ok("check", PARENT)
+    path.write_text(issue(scope=["/c" * 12_000, "~" * 25_000]), encoding="utf-8")
+    ok("check", PARENT)
+    assert time.monotonic() - began < 15, time.monotonic() - began  # under 1 s on an idle machine
+
+
+def test_a_long_run_in_a_comment_is_read_in_seconds():
+    approved()
+    s = HUB.read()
+    s["issues"]["41"]["comments"] += ["<!-- factory -->" + "\n" * 60_000 + "x"] * 3
+    HUB.write(s)
+    began = time.monotonic()
+    ok("stop", PARENT)
+    assert time.monotonic() - began < 10 and "is stopped" in issues()[41]["comments"][-1]
+
+
 def test_a_term_on_the_denylist_is_refused_before_the_first_issue():
     setup()
     given = approval()
@@ -702,6 +756,49 @@ def test_what_was_done_is_logged_after_a_crash_in_between():
         rows = events(kind)
         assert len(rows) == times and all(r["policy_id"] and r["hsf"] and r["dag"] == PARENT for r in rows), (kind, rows)
         assert not record()["unlogged"]
+
+
+@contextlib.contextmanager
+def unloggable():
+    """events.jsonl cannot be written, as when another program has it open on Windows."""
+    def refused(jobs, row):
+        raise PermissionError(13, "Permission denied", str(jobs / "events.jsonl"))
+    real, dag.claim._log = dag.claim._log, refused
+    try:
+        yield
+    finally:
+        dag.claim._log = real
+
+
+def test_a_stop_or_an_abandon_does_not_wait_for_the_log():
+    for command, state in (("stop", "stopped"), ("abandon", "abandoned")):
+        half_way()
+        label(45, *QUEUED)  # by hand
+        args = (command, PARENT, *([approval(command)] if command == "abandon" else []))
+        assert queued() == [42, 43, 44, 45]
+        with unloggable():
+            for again in (args, args, ("release", PARENT)):  # it says so until it is logged
+                bad("events.jsonl", *again)
+                assert queued() == ([42] if command == "abandon" else [42, 43]), (command, queued())
+        assert record()["state"] == state and not events(f"dag-{state}")
+        ok("release", PARENT)
+        [row] = events(f"dag-{state}")
+        assert row["dag"] == PARENT and record()["reported"] and not record()["unlogged"]
+        assert len([c for c in issues()[41]["comments"] if f"this DAG is {state}" in c]) == 1
+        assert dag.read_job(PARENT)["stage"] == ("split" if command == "stop" else "needs-human")
+
+
+def test_nothing_is_released_that_cannot_be_logged():
+    approved()
+    node_job("contract", "merged")
+    d = record()
+    dag.log("dag-order-violation", d, node="csv", waiting_for=[])
+    dag.write(d)
+    with unloggable():
+        bad("events.jsonl", "release", PARENT)
+        assert queued() == [42]
+    ok("release", PARENT)
+    assert queued() == [42, 43, 44] and len(events("dag-order-violation")) == 1
 
 
 def test_a_reader_does_not_get_in_the_way_of_a_writer():
@@ -959,6 +1056,18 @@ def test_a_release_that_died_half_way_is_finished():
     assert record()["nodes"]["csv"]["released"] and not record()["nodes"]["pdf"]["released"]
     ok("release")
     assert released() == ["contract", "csv", "pdf"] and len(events("dag-released")) == 3
+
+
+def test_the_newest_job_of_a_node_counts_whatever_its_number():
+    for old, new in (("099-contract", "100-contract"), ("999-contract", "1000-contract"), ("9999-a", "10000-b")):
+        approved()
+        for job_id, stage in ((old, "rejected"), (new, "merged")):
+            write_job(job_id, 42, stage, dag={"id": PARENT, "node": "contract"}, pr=70)
+        ok("on-merged", new)
+        assert record()["state"] == "running" and released() == ["contract", "csv", "pdf"], new
+        write_job(new, 42, "rejected", dag={"id": PARENT, "node": "contract"}, pr=70)
+        write_job(old, 42, "merged", dag={"id": PARENT, "node": "contract"}, pr=70)
+        assert "the job of node contract was rejected" in ok("release"), new
 
 
 # ---- Slice 8, the dag half: what `job` calls when a node ends --------------
@@ -1238,6 +1347,87 @@ def test_every_stop_is_said_on_the_parent_issue():
         assert len([c for c in issues()[41]["comments"] if "this DAG is abandoned" in c]) == 2
     finally:
         shutil.rmtree(TMP / "aside")
+
+
+def test_a_second_dag_that_made_no_issue_is_said_on_the_parent_too():
+    said = lambda what: len([c for c in issues()[41]["comments"] if f"this DAG is {what}" in c])
+    real, clock = dag.now, iter(range(10, 60))
+    dag.now = lambda: f"2026-12-27T08:00:{next(clock)}Z"
+    setup()
+    try:
+        for dags in (1, 2):
+            given = approval()
+            failing("issue create")
+            bad("stand-in failure", "approve", PARENT, given)
+            for _ in "twice":
+                ok("stop", PARENT)
+            assert not record()["issues"] and said("stopped") == dags
+            given = approval("abandon")
+            for _ in "twice":
+                ok("abandon", PARENT, given)
+            assert said("abandoned") == dags
+            shutil.move(DAGS / PARENT, TMP / f"aside{dags}")
+    finally:
+        dag.now = real
+        for dags in (1, 2):
+            shutil.rmtree(TMP / f"aside{dags}", ignore_errors=True)
+
+
+def test_an_issue_gh_cannot_edit_keeps_no_other_in_the_queue():
+    """An issue that was deleted or moved away. The command goes on to fail, and says which one it is."""
+    for command in ("stop", "abandon"):
+        half_way()
+        (JOBS / JOB_OF["csv"] / "job.json").unlink()
+        label(45, *QUEUED)  # by hand
+        args = (command, PARENT, *([approval(command)] if command == "abandon" else []))
+        real = dag.call
+
+        def gone(cmd, data=None):
+            if cmd[len(dag.GH):][:3] == ["issue", "edit", "43"]:
+                raise dag.Refused("gh: could not resolve #43 to an issue")
+            return real(cmd, data)
+        dag.call = gone
+        try:
+            for _ in "twice":
+                bad("could not resolve #43", *args)
+                assert queued() == [42, 43], (command, queued())
+                assert len(events("dag-stopped") + events("dag-abandoned")) == 1
+            assert command == "stop" or [issues()[n]["state"] for n in (43, 44, 45)] == ["open", "closed", "closed"]
+            assert not record()["reported"] and dag.read_job(PARENT)["stage"] == "split"  # not finished while one is open
+        finally:
+            dag.call = real
+        ok("release")
+        assert queued() == [42] and record()["reported"]
+
+
+def test_an_answer_of_gh_that_has_another_shape_is_refused():
+    odd = ("null", "[]", "{}", "7", '"x"', "[" * 100_000, "{")
+    views = [*odd, *(json.dumps({k: v for k in ("comments", "labels")}) for v in (
+        None, {}, 7, [{}], [None], [{"body": None, "name": None}], [{"body": 1, "name": ["x"]}], "ab"))]
+    rows = [*odd, '{"number": 5}', *(json.dumps({"number": 60, "title": "x", "body": "x", "user": "operator", "pull": False, **more})
+                                     for more in ({"number": "60"}, {"number": -1}, {"title": None}, {"body": 7}, {"user": []},
+                                                  {"pull": None}))]
+
+    def answers(match, text, *args):
+        real = dag.call
+        dag.call = lambda cmd, data=None: text if match in " ".join(cmd) else real(cmd, data)
+        try:
+            return bad("gh did not list", *args)
+        finally:
+            dag.call = real
+    for text in views:
+        approved()
+        node_job("contract", "merged")
+        answers("--json labels", text, "on-merged", JOB_OF["contract"])
+        assert queued() == [42], text
+        answers("--json comments", text, "stop", PARENT)
+        assert record()["state"] == "stopped" and not record()["reported"], text
+    for text in rows:
+        setup()
+        answers("issues?state=open", text, "approve", PARENT, approval())
+        assert not [c for c in writes() if c[:2] == ["issue", "create"]], text
+    HUB.add(70, "x", None)  # an issue with no text at all is a whole answer
+    ok("approve", PARENT, approval())
 
 
 def test_a_resume_finishes_a_dag_whose_last_node_merged_meanwhile():

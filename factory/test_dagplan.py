@@ -354,9 +354,29 @@ def test_the_issues_words_are_made_fit_to_post():
     found, why = propose(issue_md=issue(acs))
     assert not why, why
     text = "\n".join(n["body"] for n in found["nodes"])
-    assert "Tell `@maintainer` and `@org/team` [parent" in text, text  # in a code span, so nobody is mentioned
+    assert "`Tell @maintainer and @org/team` [parent" in text, text  # in a code span, so nobody is mentioned
     assert "Hide <! -- this" in text and "Zerowidth [2J" in text and not dagplan.unprintable(text.replace("\n", ""))
     assert "pdf opens [parent ac-4 of #41]" in acceptance.issue_criteria(read_back(body_of(found, "pdf")))
+
+
+def test_nobody_is_notified_by_the_issues_words():
+    """A renderer shows a code span as it is written, wherever it stands, if it starts the line and nothing in it ends
+    it. So each line of the issue's words that could show an @, or hold a tag, must be one such span and no more."""
+    import re
+    texts = ["ask @octocat", "ask \\@octocat", "ask \\`@octocat", "<div>@octocat", "<p>@octocat and @your-org/team",
+             "ask &#64;octocat", "ask &#x40;octocat", "ask &commat;octocat", "ask @&#111;ctocat", "``` @octocat", "`@octocat",
+             "@\u200boctocat", "&com\u200bmat;octocat", "[x] @octocat", "a <select> opens", "a <div title='", "@octocat"]
+    span = re.compile(r"(?:- |\d+\. )`[^`]+`(?: \[parent AC-\d of #41\])?")
+    for k, given in enumerate(texts):
+        found, why = propose(issue_md=issue([given, *ACS[1:]], scope=[given]))
+        assert not why, (given, why)
+        for n in found["nodes"]:
+            words = n["body"].split("\n## Brief\n")[0]
+            wild = [x for x in words.splitlines() if re.search("ctocat|<(?!!-- factory-dag)", x)]
+            assert len(wild) == 1 + (n["id"] == "contract"), (given, wild)
+            assert all(span.fullmatch(x) for x in wild), (given, wild)
+    found, why = propose(issue_md=issue(["Copy & paste **works** in `a.py`", *ACS[1:]]))  # and other words are left alone
+    assert "1. Copy & paste **works** in `a.py` [parent AC-1 of #41]" in body_of(found, "contract")
 
 
 def test_a_body_github_would_refuse_is_refused_first():

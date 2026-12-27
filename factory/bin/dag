@@ -60,12 +60,21 @@ HOME, REPO, JOBS = Path(os.environ["FACTORY_HOME"]), LAYOUT["repo"], LAYOUT["job
 DAGS = JOBS.parent / "dags"
 try:
     CONFIG, CENTRAL = proc.json_object(LAYOUT["config"]), proc.central_config()
-except (ValueError, RecursionError) as e:
+except (OSError, ValueError, RecursionError) as e:
     sys.exit(f"factory: {e}")
-# tests point these two at stand-ins
-GH = shlex.split(os.environ.get("FACTORY_GH", "gh"))
-JOB = shlex.split(os.environ["FACTORY_JOB"]) if "FACTORY_JOB" in os.environ else [
-    sys.executable, str(Path(__file__).resolve().parent / "job")]
+
+
+def command(name, usual):
+    """The command tests point at a stand-in with the environment variable `name`."""
+    try:
+        words = shlex.split(os.environ[name]) if name in os.environ else usual
+    except ValueError as e:
+        sys.exit(f"factory: {name} is not a command: {e}")
+    return words or sys.exit(f"factory: {name} is not a command: it is empty")
+
+
+GH = command("FACTORY_GH", ["gh"])
+JOB = command("FACTORY_JOB", [sys.executable, str(Path(__file__).resolve().parent / "job")])
 LABELS = CONFIG.get("labels")
 if not (isinstance(LABELS, dict) and all(isinstance(LABELS.get(k), str) and LABELS[k] for k in ("ready", "queue"))
         and isinstance(LABELS.get("human_merge", ""), str)):
@@ -126,12 +135,37 @@ def job_can_split():
     return False
 
 
+def listed(number, field, key):
+    """The text each of an issue's comments or labels has, as gh answers. Refused when it answers something else."""
+    try:
+        rows = json.loads(gh("issue", "view", str(number), "--json", field))[field]
+        texts = [r[key] for r in rows] if type(rows) is list else None
+    except (ValueError, LookupError, TypeError, RecursionError):
+        texts = None
+    require(dagplan._strings(texts), f"gh did not list the {field} of #{number}, so nothing is done with them")
+    return texts
+
+
 def comment(number, body):
     """As job's comment(): not posted when it is already there, so a step that failed can be run again."""
-    body = f"{MARKER}\n{body}"
-    posted = json.loads(gh("issue", "view", str(number), "--json", "comments"))["comments"]
-    if not any(proc.without_footer(c["body"]).strip() == body.strip() for c in posted):
+    body = f"{MARKER}\n{body}".strip()
+    # Anyone can comment, and the time without_footer takes grows with the square of a run of line ends: one much longer
+    # than this text and a footer is not it.
+    posted = [c for c in listed(number, "comments", "body") if len(c) < len(body) + 500]
+    if not any(proc.without_footer(c).strip() == body for c in posted):
         gh("issue", "comment", str(number), "--body", proc.footer(body, policy()))
+
+
+def each(items, do=lambda step: step()):
+    """do(item) for all of them, also after one that failed: an issue gh cannot edit must not keep the rest in the
+    queue. Then refused, with every reason, so the next call tries those again."""
+    why = []
+    for item in items:
+        try:
+            do(item)
+        except (Refused, OSError, ValueError) as e:  # as main() has them
+            why.append(str(e))
+    require(not why, "\n".join(why))
 
 
 # ---- Files ------------------------------------------------------------------
@@ -209,7 +243,7 @@ def _valid(d):
             and (d["creating"] is None or d["creating"] in nodes) and proc._limit(d["budget_usd"], "cpus")
             and type(d["reported"]) is bool and all(map(_number, d["strays"]))
             and type(d["unlogged"]) is list and all(isinstance(row, dict) for row in d["unlogged"])
-            and type(d["plan_sha256"]) is str and type(d["approved"]["hash"]) is str
+            and type(d["plan_sha256"]) is str and type(d["approved"]["hash"]) is str and type(d["approved"]["at"]) is str
             and type(d["approved"]["over"]) in (str, type(None)))
 
 
@@ -230,7 +264,9 @@ def load(dag_id):
 
 
 def all_jobs():
-    return [_job(p.parent.name) for p in sorted(JOBS.glob("*/job.json"))]
+    """Every job, oldest first. `job` numbers them, and after 999 the order of the names is another one."""
+    number = lambda name: int(re.match(r"[0-9]{1,18}|", name)[0] or 0)
+    return [_job(i) for i in sorted((p.parent.name for p in JOBS.glob("*/job.json")), key=lambda i: (number(i), i))]
 
 
 def find(dag_id):
@@ -248,7 +284,8 @@ def write(d):
 
 def save(d):
     """Write dag.json, and then the rows noted since the last time to events.jsonl. dag.json holds them until they are
-    there, so a crash in between loses none, and what cannot be logged (a stop, say) has still been done."""
+    there, so a crash in between loses none. What a stop or an abandon has to undo on GitHub uses write() alone and
+    comes first: it must not wait for a log that cannot be written."""
     write(d)
     if d["unlogged"]:
         for row in d["unlogged"]:  # with the policy id and build every row of `job` carries
@@ -283,10 +320,12 @@ def job_locked(job_id, wait=30):
 
 def path_pattern(path):
     """`path` in a text, as job's path_pattern: either slash, any case, and a Windows drive also as Git Bash and WSL
-    write it. A longer name that starts or ends the same way (src/root for /root) is another path."""
+    write it. A longer name that starts or ends the same way (src/root for /root) is another path. A run of slashes is
+    tried from its first one only (two or more are never the inside of src/root): from each, it would take minutes."""
     parts = [p for p in re.split(r"[\\/]+", str(path)) if p]
     drive = re.fullmatch(r"([A-Za-z]):", parts[0]) if parts else None
-    head = rf"(?<!\w)(?:{drive[1]}:|(?:/cygdrive|/mnt)?/{drive[1]})" if drive else r"(?<![\w.~-])"
+    head = rf"(?<!\w)(?:{drive[1]}:|(?:/cygdrive|/mnt)?/{drive[1]})" if drive else \
+        r"(?<![\\/])(?:(?<![\w.~-])|(?=[\\/]{2}))"
     parts = parts[1:] if drive else parts
     return re.compile(head + "".join(r"[\\/]+" + re.escape(p) for p in parts) + r"(?![\w-])", re.I) if parts else None
 
@@ -390,9 +429,10 @@ def parent_problem(job, d):
 
 
 def stop(d, why):
+    """Write that d is stopped. report_stop does the rest, and logs it."""
     d.update(state="stopped", stopped=why, creating=None, reported=False, stops=d["stops"] + 1)
     log("dag-stopped", d, reason=why)
-    save(d)
+    write(d)
     print(f"{d['dag']} is stopped: {why}")
 
 
@@ -443,7 +483,13 @@ def marked_issues(d):
                    '.[] | {number, title, body, user: .user.login, pull: has("pull_request")} | tojson').split("\n"):
         if not line:  # not splitlines(): a body may hold a U+2028, which jq does not escape
             continue
-        r = json.loads(line)
+        try:
+            r = json.loads(line)
+            whole = (_number(r["number"]) and type(r["title"]) is str and type(r["body"]) in (str, type(None))
+                     and type(r["user"]) in (str, type(None)) and type(r["pull"]) is bool)
+        except (ValueError, LookupError, TypeError, RecursionError):
+            whole = False
+        require(whole, "gh did not list the open issues, so which of them are this DAG's is not known")
         dag_id, node = dagplan.marked(r["body"]) or (None, None)
         if r["user"] == operator() and not r["pull"] and dag_id == d["dag"]:
             found.setdefault(node, []).append(r)
@@ -464,6 +510,7 @@ def adopt(d, n):
     else:
         return rows[0]["number"]
     stop(d, why)
+    save(d)
     raise Refused(f"{d['dag']} is stopped: {why}, then approve again: `factory dag check {d['dag']}`")
 
 
@@ -550,27 +597,30 @@ def fault(d, mine):
 
 
 def own_issues(d):
-    """What tells this DAG's comments on the parent from those of one before it: comment() posts no text twice."""
-    return f"Its issues: {', '.join(f'#{number}' for number in d['issues']) or 'none yet'}."
+    """What tells this DAG's comments on the parent from those of one before it, which may have had no issue either:
+    comment() posts no text twice."""
+    return (f"It was approved at {d['approved']['at']}. Its issues: "
+            f"{', '.join(f'#{number}' for number in d['issues']) or 'none yet'}.")
 
 
 def unqueue(d, jobs):
     """Take every node no job has started on out of the queue, also one dag.json does not call released: a release that
     was cut off may have labelled it, or a person. A DAG that goes on releases them again."""
     started = {j["issue"] for j in jobs}
-    for n in d["nodes"].values():
-        if n["issue"] and n["issue"] not in started:
-            gh("issue", "edit", str(n["issue"]), "--remove-label", QUEUE_LABELS)
-            if n["released"]:
-                n["released"] = False
-                save(d)
+
+    def take(n):
+        gh("issue", "edit", str(n["issue"]), "--remove-label", QUEUE_LABELS)
+        if n["released"]:
+            n["released"] = False
+            write(d)
+    each([n for n in d["nodes"].values() if n["issue"] and n["issue"] not in started], take)
 
 
 def report_stop(d, jobs):
     """Take a stopped DAG's unstarted nodes out of the queue, and say on the parent issue that it stopped."""
-    unqueue(d, jobs)
-    comment(d["parent"]["issue"], f"### Factory: this DAG is stopped\n\n{d['stopped']}\n\nNo more of its nodes start. "
-                                  f"{own_issues(d)} This is its stop number {d['stops']}.")
+    said = (f"### Factory: this DAG is stopped\n\n{d['stopped']}\n\nNo more of its nodes are released. {own_issues(d)} "
+            f"This is its stop number {d['stops']}.")
+    each([lambda: unqueue(d, jobs), lambda: comment(d["parent"]["issue"], said), lambda: save(d)])
     d["reported"] = True
     save(d)
     if left := unfinished(node_jobs(d, jobs)):
@@ -583,19 +633,18 @@ def unfinished(mine):
 
 def report_abandoned(d, mine):
     """Close every issue of an abandoned DAG that did not merge."""
+    nodes = {n["issue"]: n for n in map(d["nodes"].get, not_merged(d, mine)) if not n["closed"]}
+
     def close(number):
         gh("issue", "edit", str(number), "--remove-label", QUEUE_LABELS)
         comment(number, f"### Factory: not planned\n\nThe DAG of #{d['parent']['issue']} was abandoned.")
         gh("issue", "close", str(number), "--reason", "not planned")
-    for i in not_merged(d, mine):
-        if not d["nodes"][i]["closed"]:
-            close(d["nodes"][i]["issue"])
-            d["nodes"][i]["closed"] = True
-            save(d)
-    while d["strays"]:
-        close(d["strays"][0])
-        d["strays"].pop(0)
-        save(d)
+        if number in nodes:
+            nodes[number]["closed"] = True
+        else:
+            d["strays"].remove(number)
+        write(d)
+    each([lambda: each([*nodes, *d["strays"]], close), lambda: save(d)])
     comment(d["parent"]["issue"], f"### Factory: this DAG is abandoned\n\n{own_issues(d)} Those that had not merged are "
                                   "closed as not planned. What has merged stays.")
     d["reported"] = True
@@ -617,7 +666,7 @@ def close_merged(d, merged):
                 print(f"{i}: its issue is not closed yet: {e}")
                 continue
             d["nodes"][i]["closed"] = True
-            save(d)
+            write(d)
 
 
 def report_done(d, mine):
@@ -634,10 +683,9 @@ def settle(d, from_job=False):
     """Bring a DAG to where its nodes' jobs are, under dag.lock. It reads what is so and does what is missing, so any
     call finishes what a crash left, and a second call changes nothing. from_job: `job` is waiting for this and may
     hold the parent's lock, so the parent is not moved."""
-    if d["unlogged"]:
-        save(d)
     jobs = all_jobs()
     mine = node_jobs(d, jobs)
+    merged = [i for i in d["nodes"] if i in mine and mine[i]["stage"] == "merged"]
     if d["state"] == "running":
         why, early = fault(d, mine)
         for i, left in early.items():
@@ -645,13 +693,15 @@ def settle(d, from_job=False):
         if why:
             stop(d, why)
     if d["state"] == "stopped" and not d["reported"]:
-        report_stop(d, jobs)
-    if d["state"] not in ("running", "done", "abandoned") or d["reported"]:
-        return
-    merged = [i for i in d["nodes"] if i in mine and mine[i]["stage"] == "merged"]
-    close_merged(d, merged)
-    if d["state"] == "abandoned":
+        return report_stop(d, jobs)
+    if d["state"] == "abandoned" and not d["reported"]:
+        close_merged(d, merged)
         return report_abandoned(d, mine)
+    if d["unlogged"]:  # before anything is released: nothing starts that cannot be logged
+        save(d)
+    if d["state"] not in ("running", "done") or d["reported"]:
+        return
+    close_merged(d, merged)
     if len(merged) == len(d["nodes"]):
         if d["state"] == "running":  # before the comment and the close, so that whoever comes next only repeats those
             d["state"] = "done"
@@ -670,8 +720,7 @@ def settle(d, from_job=False):
     if d["state"] != "running":  # the parent went elsewhere
         return report_stop(d, jobs)
     held = LABELS.get("human_merge", "human-merge")  # on the parent, it says a person merges this work
-    have = json.loads(gh("issue", "view", str(d["parent"]["issue"]), "--json", "labels"))["labels"]
-    labels = QUEUE_LABELS + (f",{held}" if held in {x["name"] for x in have} else "")
+    labels = QUEUE_LABELS + (f",{held}" if held in listed(d["parent"]["issue"], "labels", "name") else "")
     for i in ready:
         if i not in mine:
             gh("issue", "edit", str(d["nodes"][i]["issue"]), "--add-label", labels)
@@ -750,7 +799,7 @@ def cmd_abandon(dag_id, given=None):
                     f"`factory dag abandon {dag_id}`")
             d.update(state="abandoned", creating=None, reported=False, strays=strays)
             log("dag-abandoned", d, approval=given)
-            save(d)
+            write(d)  # report_abandoned logs it
     bring(dag_id)
 
 

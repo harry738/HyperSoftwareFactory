@@ -306,12 +306,12 @@ def digest(n):
 
 
 def _quiet(text):
-    """The issue's own words, fit to post from the operator's account: nothing invisible, no HTML comment, and an
-    @name in a code span, so nobody is notified. The words themselves stay (acceptance.norm ignores backticks)."""
+    """The issue's own words, fit to post from the operator's account: nothing invisible, no HTML comment, and nobody
+    notified. A text with an @, however it is written (`&#64;`), or with a tag goes in one code span whole: a span
+    around the @name alone is undone by a `\\` before it or a tag around it, and a tag can undo a later line's too.
+    This one starts its line, and holds no backtick to end it. The words stay (acceptance.norm ignores backticks)."""
     text = "".join(c for c in text if not unprintable(c)).replace("<!--", "<! --")
-    if re.search(r"@\w", text):
-        text = re.sub(r"@[\w/-]+", r"`\g<0>`", text.replace("`", ""))
-    return text
+    return f"`{text.replace('`', '')}`" if re.search(r"[@<]|&#|&commat", text) else text
 
 
 def _words(issue_md, heading):
