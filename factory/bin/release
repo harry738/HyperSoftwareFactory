@@ -394,6 +394,8 @@ def open_release(p, sha):
         r = load(path)
         if r["merge_sha"] == sha and r["kind"] == "release":
             return r
+    if not on_base(p, sha):  # nor may it be fetched yet, when a person names a commit that has just landed
+        git(p, "fetch", "--no-tags", "origin", f"+refs/heads/{p.base}:{tip(p)}")
     if not on_base(p, sha):
         stop(p, "open-failed", f"{sha} is not a commit that landed on origin/{p.base}, so it has no release")
     pr, job = origin_of(p, sha)

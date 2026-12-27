@@ -336,6 +336,23 @@ def test_only_a_full_sha_on_the_base_opens():
             assert cli(*bad).returncode == 1, bad
 
 
+def test_a_commit_that_is_not_fetched_yet_opens_and_holds_nothing():
+    release = load()
+    with factory() as f:
+        f.git("clone", "-q", f.origin, f.tmp / "other")
+        (f.tmp / "other" / "z.txt").write_text("z\n", encoding="utf-8")
+        f.git("add", "z.txt", cwd=f.tmp / "other")
+        f.git("commit", "-q", "-m", "merged on GitHub", cwd=f.tmp / "other")
+        f.git("push", "-q", "origin", "HEAD:main", cwd=f.tmp / "other")
+        sha, hold = f.git("rev-parse", "HEAD", cwd=f.tmp / "other"), f.folder / "hold.json"
+        with no_answer(release, "git", "fetch"):
+            assert "git fetch" in refused(release.open_release, release.project(), sha)
+        assert not hold.exists() and not rows(f), "a base that can't be fetched says nothing about a sha"
+        res = cli("open", sha)
+        assert res.returncode == 0 and not hold.exists(), res.stderr
+        assert json.loads(record(f, sha).read_text())["merge_sha"] == sha
+
+
 def test_an_open_that_cannot_be_written_is_held_for_a_person():
     release = load()
     with factory() as f:
