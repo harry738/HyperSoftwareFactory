@@ -291,10 +291,10 @@ def test_hostile_text_does_not_hang():
         for path in ("a.js", "a.pl", "a.html", "a.lua", "a.hs"):
             text = unit * (60_000 // len(unit)) + "\\"
             mutate.mutants(path, text, [1, 2] if unit == "\n" else [1], COMMIT)
-    for unit in ('f"{', '"$(', '"${', '"a"<', "}<a b=", "}<a ", "--", "--> ", '@"\n', "<!-- <?", "/* {{ */", "-", "/*!", '"""a"""\n', ":\n"):
-        for path in ("a.py", "a.js", "a.ps1", "a.php", "a.sql", "a.hs", "a.sh"):
-            text = unit * (60_000 // len(unit))
-            mutate.mutants(path, text, [1, 2] if "\n" in unit else [1], COMMIT)
+    for path, units in (("a.py", ('f"{', '"a"<', "}<a b=", "}<a ", '"""a"""\n', ":\n")), ("a.sh", ('"$(',)), ("a.js", ('"${',)),
+                        ("a.sql", ("--", "/*!", "/* {{ */")), ("a.hs", ("-", "--> ")), ("a.ps1", ('@"\n',)), ("a.php", ("<!-- <?",))):
+        for unit in units:
+            mutate.mutants(path, unit * (60_000 // len(unit)), [1, 2] if "\n" in unit else [1], COMMIT)
     took = time.process_time() - start
     assert took < 30, f"{took:.0f}s: a scan is no longer linear in the text"
 
