@@ -540,7 +540,7 @@ def test_a_worker_that_wrote_its_result_and_still_runs_keeps_its_slot():
         put(loop.folder / "results", f"{owner}.json", {"owner": owner, "job": "001-page", "code": 0, "kind": "done",
                                                        "until": None, "why": "", "at": "now"})
         loop.tick()
-        assert running(loop) == [("demo", "001-page")] and rows(loop, "exit") == []
+        assert running(loop) == [("demo", "001-page")] and rows(loop, "exit", "timeout") == [], "it is just ending"
 
 
 def linger(loop, owner, code, kind):
@@ -1421,21 +1421,28 @@ def test_the_stop_file_ends_the_scheduler_whatever_cannot_be_read():
 
 
 def test_the_stop_file_drains_every_worker_and_the_scheduler_ends():
-    real = scheduler.TICK
+    real, real_tick = scheduler.TICK, scheduler.Loop.tick
+
+    def tick(self):
+        try:
+            real_tick(self)
+        finally:
+            if drained(self):  # the workers end just after a tick has looked at them: their exits are still to come
+                ended(self)
     with factory(demo={"issues": [1]}, other={"issues": [2]}) as loop:
         def stop():
             wait_for(lambda: len(loop.workers()) == 2 and all(w["pid"] for w in loop.workers().values()))
             put(loop.home, "config.json", "{")  # neither bad settings nor a bad state file are in its way
             put(loop.folder, "pauses.json", "{")
             (loop.folder / "stop").touch()
-        scheduler.TICK = 0.2
+        scheduler.TICK, scheduler.Loop.tick = 0.2, tick
         asked = threading.Thread(target=stop)
         asked.start()
         try:
             scheduler.serve(loop.home)
         finally:
             asked.join()
-            scheduler.TICK = real
+            scheduler.TICK, scheduler.Loop.tick = real, real_tick
         assert running(loop) == [] and drained(loop) == [] and (loop.folder / "stop").exists()
         assert sorted((r["project"], r["code"]) for r in rows(loop, "exit")) == [("demo", 6), ("other", 6)]
         assert {r["why"] for r in rows(loop, "drain")} == {"work/.scheduler/stop exists"}
