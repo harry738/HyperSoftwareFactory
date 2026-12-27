@@ -17,7 +17,9 @@ check prints `autopilot: <mode>` and the caps in force, or the setting that is w
 step is what a run would call once, after the PR policy check: the nonce its roadmap sync logged as `run`, and the exit
 codes of that sync and of the policy check. With the mode off it does nothing at all. Otherwise it takes
 autopilot/autopilot.lock (held by another run: it logs `skipped` and ends) and runs the gate, which refuses by name
-unless every check holds. A refusal or an error is a row in autopilot/runs.jsonl and exit 0, so the run goes on.
+unless every check holds. Then it grades: one outcome for each issue in autopilot/queued.jsonl, whoever merged its PR,
+appended to autopilot/grades.jsonl once it is known. A refusal or an error is a row in autopilot/runs.jsonl and exit 0,
+so the run goes on.
 
 bar prints the three counts `mode: on` needs and only reads. spot-check draws the 20 roadmap statuses to check against
 GitHub. judge shows one of them, or one of the first ten reviewed drafts, and an approval hash; run again with that
@@ -29,6 +31,7 @@ operator fixes it.
 Needs FACTORY_HOME and FACTORY_PROJECT, as factory/bin/run sets them.
 """
 
+import functools
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -39,7 +42,7 @@ import re
 import secrets
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -186,14 +189,17 @@ class Failed(Exception):
 
 # ---- State files (4.4) -----------------------------------------------------
 
+GRADES = ("clean", "hot-fixed", "reverted")  # as factory/bin/grade gives them, the worst last
 VERDICTS = {"accurate": "status", "inaccurate": "status", "acceptable": "draft", "unacceptable": "draft"}
 LEDGERS = {  # name -> whether a row of it has what this script reads from it
     "runs.jsonl": lambda r: isinstance(r.get("step"), str) and isinstance(r.get("run"), (str, type(None))),
-    "queued.jsonl": lambda r: True,
-    "grades.jsonl": lambda r: True,
+    "queued.jsonl": lambda r: roadmap.is_int(r.get("issue")) and all(isinstance(r.get(k), str) for k in ("item", "draft")),
+    "grades.jsonl": lambda r: (roadmap.is_int(r.get("issue")) and isinstance(r.get("outcome"), str)
+                               and r.get("grade") in (None, *GRADES)),
     "judgements.jsonl": lambda r: (r.get("verdict") in list(VERDICTS) and r.get("kind") == VERDICTS[r["verdict"]]
                                    and isinstance(r.get("target"), str) and isinstance(r.get("shown"), str)),
 }
+JOB_LEDGERS = [JOBS / "events.jsonl", JOBS / "grading.jsonl"]
 RUN = None  # the nonce of the run this step belongs to, on each row it logs
 
 
@@ -210,14 +216,19 @@ def parse(text):
 
 
 def rows(name):
-    """Every row of a ledger under autopilot/, oldest first. Failed when one line of it cannot be read or is not such
+    return ledger(STATE / name, LEDGERS[name])
+
+
+def ledger(path, good=lambda r: True):
+    """Every row of the JSON Lines file at path, oldest first. Failed when one line of it cannot be read or is not such
     a row: a ledger with a hole in it could hide a failure."""
+    name = f"{path.parent.name}/{path.name}"
     try:
-        lines = (STATE / name).read_text(encoding="utf-8").split("\n")
+        lines = path.read_text(encoding="utf-8").split("\n")
     except FileNotFoundError:
         return []
     except (OSError, ValueError) as e:
-        raise Failed(f"autopilot/{name} cannot be read ({type(e).__name__})") from None
+        raise Failed(f"{name} cannot be read ({type(e).__name__})") from None
     out = []
     for n, line in enumerate(lines, 1):
         if line.strip():
@@ -225,8 +236,8 @@ def rows(name):
                 row = parse(line)
             except ValueError:
                 row = None
-            if not (isinstance(row, dict) and LEDGERS[name](row)):
-                raise Failed(f"autopilot/{name} line {n} is not a row of it; fix or remove that line")
+            if not (isinstance(row, dict) and good(row)):
+                raise Failed(f"{name} line {n} is not a row of it; fix or remove that line")
             out.append(row)
     return out
 
@@ -353,6 +364,8 @@ def gate(sync_exit, nonce, policy_exit):
     try:
         for name in LEDGERS:
             rows(name)
+        for path in JOB_LEDGERS:
+            ledger(path)
     except Failed as e:
         return "state", str(e)
     if os.path.lexists(STOPPED):
@@ -554,6 +567,131 @@ def judge(target, verdict, given=None):
         sys.exit(f"autopilot: {e}")
 
 
+# ---- Outcomes of what it queued (4.7) --------------------------------------
+
+SETTLED = timedelta(days=14)  # as factory/bin/grade's WINDOW
+WINDOW = 10
+MISSES = 3
+
+
+def github(kind, fields):
+    """Every issue or PR of the project, as the roadmap sync reads them: all of them, or Failed."""
+    try:
+        return roadmap.gh_list(kind, fields)
+    except SystemExit:
+        raise Failed(f"gh {kind} list failed or was cut off") from None
+
+
+def when(text):
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+@functools.cache
+def grader():
+    return script("grade")
+
+
+def check_merge(pr, merged_at):
+    """factory/bin/grade's own check of one merged PR: (grade, the PRs behind it), or None when it could not tell."""
+    try:
+        return grader().grade({"pr": pr}, merged_at)
+    except (Exception, SystemExit) as e:
+        print(f"autopilot: PR #{pr} could not be graded ({type(e).__name__})", file=sys.stderr)
+        return None
+
+
+def missed(runs, pr):
+    """How many of the last grade steps in a row could not grade pr. One that failed as a whole says nothing of it."""
+    n = 0
+    for r in reversed(runs):
+        if r["step"] == "grade" and r.get("outcome") == "ok":
+            if pr not in r.get("ungraded", []):
+                break
+            n += 1
+    return n
+
+
+def outcomes():
+    """(one row per issue the autopilot queued, in queue order, each with its `outcome`; what the grade step logs of
+    the checks it made). Worked out from scratch every run, so a revert that shows up late changes its row in place."""
+    queued = {}
+    for r in rows("queued.jsonl"):
+        queued.setdefault(r["issue"], r)
+    if not queued:
+        return [], {"checked": [], "ungraded": []}
+    # The issues first: a PR that merges between the two reads then shows as open work, not as closed unmerged.
+    issues = {i["number"]: i for i in github("issue", "number,title,state")}
+    prs = {p["number"]: p for p in github("pr", "number,state,mergedAt,closingIssuesReferences")}
+    try:
+        jobs = {j.get("issue"): j for j in roadmap.read_jobs()}  # by folder name, so the newest job of an issue
+    except SystemExit:
+        raise Failed("a job record cannot be read") from None
+    ended = {r.get("issue"): r["to"] for r in ledger(JOBS / "events.jsonl") if r.get("to")}  # outlives the job folder
+    runs, verdicts = rows("runs.jsonl"), {}
+    for r in (*ledger(JOBS / "grading.jsonl"), *rows("grades.jsonl")):
+        if r.get("grade") in GRADES:
+            verdicts.setdefault(r.get("pr"), []).append((r["grade"], r.get("by") or []))
+    seen = {pr for r in runs if r["step"] == "grade" and str(r.get("time"))[:10] == now()[:10] for pr in r.get("checked", [])}
+    checked, ungraded = [], []
+
+    def ask(o):
+        if got := check_merge(o["pr"], o["merged_at"]):
+            verdicts.setdefault(o["pr"], []).append(got)
+            checked.append(o["pr"])
+        return got
+
+    def grade(o):
+        o["grade"], o["by"] = max(verdicts[o["pr"]], key=lambda v: GRADES.index(v[0]))
+        o["outcome"] = ("failure: " if o["grade"] == "reverted" else "ok: ") + o["grade"]
+
+    out = []
+    for n, q in queued.items():
+        job = jobs.get(n) or {}
+        linked = [p for p in prs.values() if p["number"] == job.get("pr") or n in [
+            c.get("number") for c in p.get("closingIssuesReferences") or []]]
+        merged = sorted((p for p in linked if p.get("mergedAt")),
+                        key=lambda p: (p["number"] != job.get("pr"), p["mergedAt"]))
+        o = {"issue": n, "item": q["item"], "draft": q["draft"], "job": job.get("id"), "outcome": "pending", "pr": None,
+             "merged_at": None, "grade": None, "by": []}
+        out.append(o)
+        if "rejected" in (job.get("stage"), ended.get(n)) or (job.get("intake") or {}).get("decision") == "REJECT":
+            o["outcome"] = "failure: intake-rejected"
+        elif merged:
+            o["pr"], o["merged_at"] = merged[0]["number"], merged[0]["mergedAt"]
+            if datetime.now(timezone.utc) - when(o["merged_at"]) < SETTLED:
+                continue
+            if o["pr"] in verdicts or ask(o):
+                grade(o)
+            else:
+                ungraded.append(o["pr"])
+                if missed(runs, o["pr"]) + 1 >= MISSES:
+                    o["outcome"] = "failure: ungraded"
+        elif issues.get(n, {}).get("state") != "OPEN" or (linked and all(p["state"] == "CLOSED" for p in linked)):
+            o["outcome"] = "failure: closed-unmerged"
+    for o in window(out):  # a second look, once a day, at those the self-stop counts: a revert can come after day 14
+        if o["grade"] in GRADES[:-1] and o["pr"] not in {*seen, *checked} and ask(o):
+            grade(o)
+    return out, {"checked": checked, "ungraded": ungraded}
+
+
+def window(table):
+    """The rows the self-stop counts: the last ten in queue order that are not pending. Counting a pending one as a
+    success would let ten fresh merges hide a run of reverts."""
+    return [o for o in table if o["outcome"] != "pending"][-WINDOW:]
+
+
+def grade_step():
+    """Grade, append each outcome that is new or has changed to grades.jsonl, and return what the run log says of it."""
+    table, asked = outcomes()
+    last = {r["issue"]: (r["outcome"], r.get("pr")) for r in rows("grades.jsonl")}
+    for o in table:
+        if o["outcome"] != "pending" and last.get(o["issue"]) != (o["outcome"], o["pr"]):
+            append("grades.jsonl", {**stamp(), **o})
+    count = lambda kind: sum(o["outcome"].startswith(kind) for o in table)
+    return {"pending": count("pending"), "ok": count("ok"), "failures": count("failure"),
+            "window": [o["issue"] for o in window(table)], **asked}
+
+
 def step(sync_exit, nonce, policy_exit):
     """The whole autopilot step of one run, under autopilot.lock. Whatever happens in it, the run goes on."""
     global RUN
@@ -564,12 +702,15 @@ def step(sync_exit, nonce, policy_exit):
     with (STATE / "autopilot.lock").open("w") as held:
         if not proc.try_lock(held):
             return log("lock", "skipped", "locked")
+        at = "step"
         try:
             if refused := gate(sync_exit, nonce, policy_exit):
                 return log("gate", "refused", f"{refused[0]}: {refused[1]}", check=refused[0])
             log("gate", "ok")
+            at = "grade"
+            log("grade", "ok", **grade_step())
         except (Exception, SystemExit) as e:  # roadmap's own readers end the process instead of raising
-            log("step", "failed", f"{type(e).__name__}: {e}")
+            log(at, "failed", str(e) if isinstance(e, Failed) else f"{type(e).__name__}: {e}")
 
 
 def cmd_check():

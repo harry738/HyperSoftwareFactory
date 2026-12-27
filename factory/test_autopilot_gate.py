@@ -272,10 +272,11 @@ def test_the_command_line():
                                            timeout=60)
         res = run("step", "--nonce", NONCE, "--sync-exit", "0", "--policy-exit", "0")
         assert res.returncode == 0 and gate_row(conf)["outcome"] == "ok", res
+        logged = files(conf)
         for args in ((), ("step",), ("step", "--nonce", NONCE), ("step", "--nonce", NONCE, "--sync-exit", "x",
                                                                  "--policy-exit", "0")):
             res = run(*args)
-            assert res.returncode != 0 and len(lines(conf / "autopilot" / "runs.jsonl")) == 1, (args, res)
+            assert res.returncode != 0 and files(conf) == logged, (args, res)
 
 
 if __name__ == "__main__":
