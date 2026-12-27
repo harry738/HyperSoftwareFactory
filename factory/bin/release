@@ -12,8 +12,8 @@ Usage:
 
 <sha> is the full 40-character sha. Needs FACTORY_HOME and FACTORY_PROJECT, as `factory` sets them. The design is
 reference/design/rm016-release.md. Nothing in the engine calls this yet: start(), step() (the post-merge watch, what a
-red release does, and the deploy of a green one) and baseline() are functions only, tested by the
-factory/test_release_*.py files. step() and baseline() get what reaches outside, the deploy adapter, the prober and the
+red release does, the deploy of a green one and its rollback), baseline() and roll_back() are functions only, tested by
+the factory/test_release_*.py files. The last three get what reaches outside, the deploy adapter, the prober and the
 evidence writer, as Tools.
 
 Files in releases/ (each JSON file is replaced whole, so a crash leaves the last good one):
@@ -62,7 +62,9 @@ FIELDS = {"schema_version": (NUMBER,), "id": (TEXT,), "kind": (TEXT,), "merge_sh
           "infra_since": (TEXT, NULL), "revert_pr": (NUMBER, NULL), "reason": (TEXT, NULL), "policy_id": (TEXT,),
           "hsf": (TEXT,), "opened": (TEXT,), "updated": (TEXT,)}  # of a release.json, schema_version 1
 # What a release has besides, once it is deployed: how often this run was asked for, and what the adapter said to that.
-EXTRA = {"dispatches": (NUMBER,), "refused": (TEXT, NULL)}
+# Once it is taken back: the environments still to do, the one in `env` first, and whether that one's run is done. Then
+# settled: why its commit no longer has to come off the base.
+EXTRA = {"dispatches": (NUMBER,), "refused": (TEXT, NULL), "undo": (list,), "rolled": (bool,), "settled": (TEXT, NULL)}
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 ID = re.compile(r"[0-9]{14}-[0-9a-f]{12}")
@@ -400,9 +402,19 @@ def who(p):
     return login
 
 
+def asker(p):
+    """who(), or None when gh does not say: for what only tightens, and so does not wait for GitHub."""
+    try:
+        return who(p)
+    except Refused as e:
+        print(f"release: not recorded who asks for this: {e}", file=sys.stderr)
+        return None
+
+
 def undone(r):
     """Whether the commit of a release that failed still has to come off the base."""
-    return r["state"] == "ci-red"
+    return r["kind"] == "release" and (
+        r["state"] == "ci-red" or r["state"] in ("rolled-back", "rollback-failed") and not r.get("settled"))
 
 
 def rehold(p, found, cleared=False):
@@ -427,6 +439,14 @@ def rehold(p, found, cleared=False):
 def operator_only(hold):
     """Whether a hold stops every step until a person clears it. Any value but a missing one or false does."""
     return bool(hold) and hold.get("operator_only", False) is not False
+
+
+def standing(p):
+    """hold.json, or None when nothing is held. One that can't be read holds everything, and only a person ends that."""
+    try:
+        return read(p.folder / "hold.json")
+    except Refused as e:
+        return {"why": "unreadable", "reason": str(e), "operator_only": True}
 
 
 def halt(p, why, reason, r=None):
@@ -580,9 +600,16 @@ def step(p, watch, commit_checks, at=None, tools=None):
 
 def move(p, watch, commit_checks, at, tools):
     """What a step does before its rows go to the evidence."""
-    hold = read(p.folder / "hold.json")
+    hold = standing(p)
     if operator_only(hold):
-        raise Refused(f"held for a person ({hold.get('why')}): {hold.get('reason')}")
+        said = [f"held for a person ({hold.get('why')}): {hold.get('reason')}"]
+        for r in releases(p):
+            if r["state"] == "rolling-back":  # an environment is not left with what failed until a person comes
+                try:
+                    fly(p, r, deploy_rule(p), at, tools)
+                except Refused as e:
+                    said.append(str(e))
+        raise Refused("; ".join(said))
     required, minutes = watch_rule(watch) if watch is not None else (None, None)
     block = deploy_rule(p)
     if required:
@@ -801,14 +828,12 @@ def fly(p, r, block, at, tools):
     meanwhile, and needs the environment to be in the block still."""
     if tools is None:
         raise Refused(f"{r['id']} is {r['state']}, and there is no adapter to ask about it")
-    if not (r["dispatched_at"] and r["deadline"] and "dispatches" in r and "refused" in r and r["env"] in r["previous"]):
+    back = r["state"] == "rolling-back"
+    if not (r["dispatched_at"] and r["deadline"] and "dispatches" in r and "refused" in r and r["env"] in r["previous"]
+            and (not back or "rolled" in r and r.get("undo") and r["undo"][0] == r["env"])):
         raise Refused(f"cannot read {p.folder / r['id'] / 'release.json'}: it does not say what is on its way where")
-    env = environment(block, r["env"])
-    if r["state"].startswith("deploying-"):
-        return deploying(p, r, env, block, at, tools)
-    if r["state"].startswith("verifying-"):
-        return verifying(p, r, env, block, at, tools)
-    return r
+    how = rolling_back if back else deploying if r["state"].startswith("deploying-") else verifying
+    return how(p, r, environment(block, r["env"]), block, at, tools)
 
 
 def deploying(p, r, env, block, at, tools):
@@ -829,9 +854,9 @@ def deploying(p, r, env, block, at, tools):
         if how == "nothing" and r["env"] == next(iter(r["previous"])):  # nothing was changed anywhere
             advance(p, r, "abandoned", reason=f"adapter: {said}")
         else:
-            fail(p, r, f"adapter: {said}", block, at, tools)
+            back_out(p, r, f"adapter: {said}", block, at, tools)
         raise Refused(f"{r['id']}: {said}")
-    return fail(p, r, said, block, at, tools)
+    return back_out(p, r, said, block, at, tools)
 
 
 def probed(check, tools):
@@ -859,7 +884,7 @@ def verify(p, r, env, block, at, tools):
     health, refused, since, dark = dict(r["health"]), [], r["infra_since"], False
     if not since and at >= moment(r["deadline"]):
         short = [k for k in env["health"] if health.get(k, {}).get("passes", 0) < block["health"][k]["passes"]]
-        return r, f"{r['env']} was not healthy within {env['deadline_minutes']} minutes: {', '.join(short)}"
+        return r, f"{r['env']} was not healthy within {env['deadline_minutes']} minutes: {', '.join(short) or 'too late'}"
     for key in env["health"]:
         check, was = block["health"][key], health.get(key) or {"passes": 0, "last": None}
         if was["last"] and at < moment(was["last"]["at"]) + timedelta(seconds=check["every_seconds"]):
@@ -894,7 +919,7 @@ def verifying(p, r, env, block, at, tools):
     if why is None:
         return r
     if why:
-        return fail(p, r, why, block, at, tools)
+        return back_out(p, r, why, block, at, tools)
     names = list(r["previous"])
     if following := names[names.index(r["env"]) + 1:]:
         env = environment(block, following[0])
@@ -905,9 +930,103 @@ def verifying(p, r, env, block, at, tools):
     return advance(p, r, "healthy")
 
 
-def fail(p, r, why, block, at, tools):
-    """Take a release that failed back out of the environments it was put in."""
-    return advance(p, r, "rolling-back", reason=why)  # the rollback itself is slice 17
+# ---- Rollback ---------------------------------------------------------------
+
+
+def back_out(p, r, why, block, at, tools, by=None):
+    """Take a release back out of the environments it was put in: the one it is in first, staging last."""
+    names = list(r["previous"])
+    undo = names[names.index(r["env"])::-1]
+    r = advance(p, r, "rolling-back", by=by, reason=why, undo=undo, rolled=False,
+                **flight(environment(block, undo[0]), at, r["dispatched_at"]))
+    return go_back(p, r, tools)
+
+
+def go_back(p, r, tools):
+    """Ask for the rollback of the environment a release is in, once it says so."""
+    good, why = target(p, r["env"])
+    return dispatch(p, r, "rollback", good["sha"], tools) if good else lost(p, r, why)
+
+
+def target(p, name):
+    """(an environment's known-good release, None), or (None, why there is none to go back to)."""
+    try:
+        good = known_good(p).get(name)
+    except Refused as e:
+        return None, str(e)
+    return good, None if good else f"{name} has no known-good release to go back to"
+
+
+def lost(p, r, why):
+    """A rollback that failed is never tried again: what runs there now is for a person to find out."""
+    why = f"{r['reason']}; its rollback failed: {why}"
+    halt(p, "rollback-failed", f"{r['id']}: {why}", r)
+    advance(p, r, "rollback-failed", reason=why)
+    raise Refused(f"{r['id']}: {why}")
+
+
+def misplaced(r, good, tools):
+    """Why an environment does not run its known-good release: "" when it does, None when nobody can say."""
+    there, error = ask(tools.adapter.current, r["env"])
+    if error:
+        print(f"{r['id']}: what runs in {r['env']} can't be read, still waiting: {error}")
+        return None
+    if there["sha"] != good["sha"]:
+        return f"{r['env']} runs {there['sha'][:12]} and not its known-good release {good['sha'][:12]}"
+    if good["digest"] and there["digest"] != good["digest"]:
+        return f"{r['env']} runs another artifact of {good['sha'][:12]} than the one that was found healthy"
+    return ""
+
+
+def rolling_back(p, r, env, block, at, tools):
+    good, why = target(p, r["env"])
+    if not good:
+        return lost(p, r, why)
+    if not r["rolled"]:
+        r, how, said = chase(p, r, "rollback", good["sha"], at, tools)
+        if how == "wait" and at >= moment(r["deadline"]):
+            how, said = "unread", f"nobody could say by its deadline whether the rollback of {r['env']} was done"
+        if how not in ("wait", "done"):
+            return lost(p, r, said)
+        if how == "wait" or (why := misplaced(r, good, tools)) is None:
+            return r
+        return lost(p, r, why) if why else save(p, {**r, "rolled": True})
+    r, why = verify(p, r, env, block, at, tools)
+    if why == "":  # and once more, for a deploy that went on all the while and ended after its rollback
+        why = misplaced(r, good, tools)
+    if why is None:
+        return r
+    if why:
+        return lost(p, r, why)
+    if undo := r["undo"][1:]:
+        was, env = r, environment(block, undo[0])
+        r = {**r, "undo": undo, "rolled": False, **flight(env, at, r["dispatched_at"])}
+        return go_back(p, put(p, r, was, policy_id(p), env=was["env"], health=was["health"]), tools)
+    return advance(p, r, "rolled-back")
+
+
+def roll_back(p, name, tools, at=None):
+    """Take an environment back to its known-good release now, for a person, whatever holds the merges. A release that
+    is on its way is taken back as a whole; without one this is a release of its own. step() sees it through."""
+    with locked(p):
+        at, block = at or datetime.now(timezone.utc), deploy_rule(p)
+        env, (good, why) = environment(block, name), target(p, name)
+        if tools is None or not good:
+            raise Refused("there is no adapter to roll back with" if tools is None else why)
+        if r := next((r for r in releases(p) if r["state"] in FLIGHT), None):
+            if r["state"] == "rolling-back":
+                raise Refused(f"{r['id']} is being rolled back already")
+            return back_out(p, r, f"a person asked for a rollback of {name}", block, at, tools, by=asker(p))
+        login, policy = asker(p), policy_id(p)
+        r = {"schema_version": 1, "id": new_id(p, good["sha"]), "kind": "rollback", "merge_sha": good["sha"], "pr": None,
+             "job": None, "base": p.base, "state": "rolling-back", "artifact": None, "revert_pr": None, "undo": [name],
+             "previous": {name: good["release"]}, "reason": f"a person asked for a rollback of {name}", "rolled": False,
+             "policy_id": policy, "hsf": proc.hsf(), "opened": now(), **flight(env, at)}
+        (p.folder / r["id"]).mkdir(parents=True, exist_ok=True)
+        return go_back(p, put(p, r, None, policy, operator=login), tools)
+
+
+# ---- Evidence ---------------------------------------------------------------
 
 
 def prove(p, tools):
@@ -1056,7 +1175,7 @@ def open_revert(p, r):
     on from there. The caller holds release.lock."""
     if r["revert_pr"] or r.get("revert_conflict") or r.get("revert_manual"):
         return r
-    if r["state"] not in ("ci-red", "rolled-back"):
+    if not undone(r):
         raise Refused(f"{r['id']} is {r['state']}, and only a release that failed is reverted")
     labels = p.config.get("labels")
     label = labels.get("human_merge") if isinstance(labels, dict) else None
@@ -1098,7 +1217,7 @@ def revert_merged(p, r):
     pull, = listed([api(p, f"pulls/{r['revert_pr']}")], f"#{r['revert_pr']}", base=dict)
     if not pull.get("merged_at") and pull.get("state") == "closed":
         print(f"{r['id']}: revert PR #{r['revert_pr']} was closed and not merged. It stays held: revert "
-              f"{r['merge_sha'][:12]} by hand, then abandon the release")
+              f"{r['merge_sha'][:12]} by hand, then abandon the release, or clear the hold when it was rolled back")
     sha = pull.get("merge_commit_sha")
     return bool(pull["number"] == r["revert_pr"] and pull.get("merged_at") and pull["base"].get("ref") == p.base
                 and isinstance(sha, str) and on_base(p, sha))
@@ -1111,7 +1230,8 @@ def see_reverted(p, r):
         if not r["revert_pr"]:
             return open_revert(p, r)
         if revert_merged(p, r):
-            return advance(p, r, "reverted")
+            return advance(p, r, "reverted") if r["state"] == "ci-red" else save(p, {
+                **r, "settled": f"#{r['revert_pr']} is merged"})
     except Refused as e:
         print(f"{r['id']}: its revert has to wait: {e}")
     return r
@@ -1133,29 +1253,26 @@ def cmd_hold(p, reason):
         if (hold := read(path)) is not None:
             raise Refused(f"already held ({hold.get('why')}): {hold.get('reason')}")
         write(path, {"release": None, "why": "operator", "reason": reason, "at": now(), "revert_pr": None})
-        try:
-            login = who(p)
-        except Refused as e:
-            login = None
-            print(f"release: held, but not recorded by whom: {e}", file=sys.stderr)
-        log(p, {"kind": "hold", "reason": reason, "policy_id": policy_id(p), "operator": login})
+        log(p, {"kind": "hold", "reason": reason, "policy_id": policy_id(p), "operator": asker(p)})
     print("held: the factory merges nothing until `release clear-hold`")
 
 
 def cmd_clear_hold(p, reason):
+    """End the hold there is. After one that only a person may clear, a release that failed still holds the merges until
+    its revert is merged; clearing that one too says that its commit may stay on the base."""
     with locked(p):
-        path, found = p.folder / "hold.json", releases(p)
-        try:
-            hold = read(path)
-        except Refused as e:  # no step can read it either, so it holds everything, and only a person can end that
-            hold = {"why": "unreadable", "reason": str(e), "operator_only": True}
+        found, hold = releases(p), standing(p)
         if hold is None:
             raise Refused("nothing is held")
-        r = next((r for r in found if r["id"] == hold.get("release")), None)
-        if r and undone(r) and not operator_only(hold):
+        n, r = next(((n, r) for n, r in enumerate(found) if r["id"] == hold.get("release")), (None, None))
+        stays = r and undone(r) and not operator_only(hold)
+        if stays and r["state"] == "ci-red":
             raise Refused(f"{r['id']} is {r['state']} and holds the merges until its revert is merged; to go on "
                           f"without that: release abandon {r['id']}")
-        log(p, {"kind": "clear-hold", "reason": reason, "policy_id": policy_id(p), "operator": who(p)})
+        log(p, {"kind": "clear-hold", "release": r and r["id"], "reason": reason, "policy_id": policy_id(p),
+                "operator": who(p)})
+        if stays:
+            found[n] = save(p, {**r, "settled": f"the hold was cleared: {reason}"})
         rehold(p, found, cleared=True)
 
 
