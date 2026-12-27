@@ -139,7 +139,7 @@ def test_hidden_text_is_shown():
         shown = "".join(c.encode("unicode_escape").decode() for c in hidden)
         assert f"title: Good idea{shown}\n"[:127] in text and f"\nBody{shown}x\n" in text and text.isascii()
         path = at / "projects" / ALPHA / "knowledge-inbox" / f"{name}.md"
-        for old, line in (("title: Good", "line 4 holds"), ("\nBody", "its body holds")):
+        for old, line in (("title: Good", "its title holds"), ("\nBody", "its body holds")):
             path.write_text(text.replace(old, old + "\ufe0f"), encoding="utf-8")
             unchanged(at, lambda: accept(at, name), f"^{name}.md: {line} a character that does not print$")
         path.write_text(text, encoding="utf-8")

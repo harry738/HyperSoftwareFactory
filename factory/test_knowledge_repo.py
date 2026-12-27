@@ -6,7 +6,7 @@ import json
 import os
 import subprocess
 
-from test_knowledge import home, ids, knowledge, node
+from test_knowledge import home, ids, knowledge, links_work, node
 from test_knowledge_check import main
 from test_knowledge_revisions import ALPHA, edit, folder, refused, rows, sha
 from testgit import run_git
@@ -293,6 +293,13 @@ def test_an_enclosing_repository_is_not_the_clone():
             assert git(at, "rev-parse", "origin/main") == base  # it is found from the empty folder
             refused(lambda: load(at, base), "^the pinned base commit .* cannot be read in the project's clone$")
             assert main(at, "check", ALPHA)[1].startswith(f"project knowledge\n  problem: {need}")
+        if links_work():  # and not the one above the folder that a link stands for
+            (at / "other").mkdir()
+            clone.rename(at / "other" / "repo")
+            os.symlink(at / "other" / "repo", clone, target_is_directory=True)
+            refused(lambda: load(at, base), "^the pinned base commit .* cannot be read in the project's clone$")
+        else:
+            print("skip: no symlinks here")
 
 
 def test_the_clone_is_read_whatever_the_environment_says():

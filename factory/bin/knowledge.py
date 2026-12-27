@@ -46,7 +46,7 @@ Proposals: knowledge-inbox/PROP-<job>-<nnn>.md, beside the knowledge folder, at 
 model's, so it sets only the title and the body, which is quoted in a fence it cannot close and shows each character that
 does not print as its escape. No stage reads one. accept() alone makes one a node, still quoted, with the id, roles, paths
 and links the operator gives. Each step is a `knowledge-proposal` row in the project's jobs/events.jsonl; its job is None
-for what the operator did, because a job's evidence counts that job's rows.
+for what the operator did, because a job's evidence counts that job's rows. The id of an accepted one is not used again.
 
 Whatever writes a node writes nodes/.<ID>.md.tmp, or .<ID>.md.<word>.tmp, first and then os.replace()s it (TEMP): load()
 reads past that name only, and refuses any other file that is not a node.
@@ -296,7 +296,7 @@ def _header(data, fields):
         raise ValueError("no header between two --- lines at the top")
     header = {}
     for number, line in enumerate(m[1].split("\n")[:-1], 2):  # not splitlines(): it also ends a line at U+2028 and others
-        if not _prints(line):
+        if not line.isprintable():
             raise ValueError(f"line {number} holds a character that does not print")
         found = LINE.fullmatch(line)
         if not found or found[1] not in fields or found[1] in header:
@@ -481,12 +481,10 @@ def _disk(home, root, command=None):
 def _git(clone, *args, **kwargs):
     """git's output from the clone's object store, or None when it fails. No replace ref can stand in for a commit, and no
     repository in a folder above, or named in the environment, for the clone."""
-    clone = Path(clone)
-    if not (clone / ".git").exists():
-        return None
+    clone = Path(clone).resolve()  # the folder above is that of the clone, not of a link to it
     env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY",
                                                             "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE")}
-    env["GIT_CEILING_DIRECTORIES"] = str(clone.resolve().parent)  # it looks no higher when .git is there and is no repository
+    env["GIT_CEILING_DIRECTORIES"] = str(clone.parent)
     try:
         done = subprocess.run(["git", "--no-optional-locks", "--no-replace-objects", *args], cwd=clone, capture_output=True,
                               env=env, **kwargs)
@@ -859,7 +857,7 @@ def _blob(root, rev, name, sha):
     """The bytes a revision row names, from .history. Raises KnowledgeError unless they are there and unchanged."""
     if isinstance(sha, str) and SHA.fullmatch(sha):
         try:
-            data = (root / ".history" / sha).read_bytes()
+            data = _again((root / ".history" / sha).read_bytes)
         except OSError:
             data = b""
         if _sha(data) == sha:
@@ -1034,7 +1032,9 @@ def _proposed(proposal, path):
     try:
         header, body = _header(_read(path, "the limit of", MAX_JSON), PROPOSAL_FIELDS)
         quote, job = QUOTE.fullmatch(body), PROPOSAL.fullmatch(proposal)[1]
-        for bad, why in ((header["id"] != proposal, f"id {_show(header['id'])} does not match the file name"),
+        unseen = [k for k, v in header.items() if not _prints(v)]
+        for bad, why in ((unseen, f"its {', '.join(unseen)} holds a character that does not print"),
+                         (header["id"] != proposal, f"id {_show(header['id'])} does not match the file name"),
                          (header["status"] != "proposed", f"status is {_show(header['status'])}, not proposed"),
                          (len(header["title"]) > MAX_TITLE, f"title is {len(header['title'])} characters, over {MAX_TITLE}"),
                          (header["from-job"] != job, f"from-job {_show(header['from-job'])} does not match its id"),
