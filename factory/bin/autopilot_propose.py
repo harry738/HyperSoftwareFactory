@@ -13,6 +13,8 @@ autopilot.lock, and FACTORY_HOME and FACTORY_PROJECT name the project, as for ev
   apply(settings, policy_id, factors)
                                   writes the entries that passed to roadmap.json as one revision, with its row in
                                   roadmap.revisions.jsonl. In dry-run it only says what it would write. No model.
+  undo(rev, policy_id, given)     puts back what one revision changed, on the operator's approval. No model. It is the
+                                  operator's own act, so it needs no mode, and it takes autopilot.lock itself.
 
 `settings` is the project's effective `autopilot` block. A step runs only when its `mode` is `dry-run` or `on`.
 Each step returns the fields of its runs.jsonl row. Refused means the step stopped with nothing changed; its text is
@@ -384,11 +386,12 @@ def revisions(where):
 
 
 def added_by_autopilot(ledger):
-    """{item id: its entry as a revision last wrote it} for every item the autopilot ever added."""
+    """{item id: its entry as the autopilot last wrote it} for every item it ever added. What an undo wrote is the
+    operator's, so an item an undo changed is no longer the autopilot's to change."""
     added = {}
     for row in ledger:
         for name, before in row["before"].items():
-            if before is None or name in added:
+            if before is None or name in added and "undoes" not in row:
                 added[name] = row["after"][name]
     return added
 
@@ -484,7 +487,7 @@ def entry_problem(op, entry, doc, added, kinds):
     if old["id"] not in added:
         return "id: not an item the autopilot added"
     if old != added[old["id"]]:
-        return "id: the operator has edited the item"
+        return "id: the operator has edited the item, or undone a change to it"
     return rewrite_problem(entry["fields"], old, doc) if op == "rewrite" else None
 
 
@@ -854,3 +857,46 @@ def apply(settings, policy_id, factors=None, now=None):
         return step_row("apply", would=changes, dropped=dropped)
     write_revision(where, sha, doc, changes, rev, now, policy_id, proposal=book["date"], signals=signals, why=why)
     return step_row("apply", rev=rev, changed=list(changes), dropped=dropped)
+
+
+# ---- Undo ------------------------------------------------------------------
+
+
+def undo(rev, policy_id, given=None, now=None):
+    """Put back what revision `rev` changed, as a new revision. Without `given`, only {shown, approval}: what that
+    changes now, and the approval it takes. Only the fields the revision changed go back, so an edit the operator made
+    since stays, and an item the revision added is closed, not removed: a sync reports an id that is gone for good."""
+    where, now = places(), now or datetime.now(timezone.utc)
+    where.state.mkdir(parents=True, exist_ok=True)
+    with (where.state / "autopilot.lock").open("w") as held:
+        proc.lock(held)
+        ledger = revisions(where)
+        row = next((r for r in ledger if r["rev"] == rev), None)
+        if row is None:
+            raise Refused(f"there is no revision {rev}")
+        sha, doc = read_roadmap(where)
+        items, changes = {i["id"]: i for i in doc["items"]}, {}
+        for name, before in row["before"].items():
+            if name not in items:
+                raise Refused(f"{name}, which revision {rev} changed, is no longer in roadmap.json")
+            old, after = items[name], row["after"][name]
+            if before is None:
+                back = {} if old["closed"] else {"closed": {"as": "superseded", "reason": f"undone: revision {rev}"}}
+            else:
+                back = {k: v for k, v in before.items() if after.get(k) != v}
+            if (new := {**old, **back}) != old:
+                changes[name] = new
+        if not changes:
+            raise Refused(f"nothing of revision {rev} is left to undo")
+        revised(doc, changes)  # one that cannot be written is not worth an approval
+        shown = {"changes": {name: {k: [items[name].get(k), v] for k, v in new.items() if items[name].get(k) != v}
+                             for name, new in changes.items()},
+                 "edited_since": [name for name in changes if items[name] != row["after"][name]], "roadmap_sha256": sha}
+        what = "autopilot-undo", f"{where.config.parent.name}/{rev}", shown
+        if given is None:
+            return {"shown": shown, "approval": proc.approval(*what)}
+        if not proc.approved(where.jobs, *what, given):
+            raise Refused(f"revision {rev} is not what that approval was for; look at it again")
+        new = len(ledger) + 1
+        write_revision(where, sha, doc, changes, new, now, policy_id, proposal=None, signals={}, why={}, undoes=rev)
+        return step_row("undo", rev=new, undoes=rev, changed=list(changes))
