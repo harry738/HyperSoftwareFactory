@@ -364,7 +364,6 @@ def drop(home, project, source, stream, now=None):
     source = "default" if source is None else source
     if not _source_name(source):
         raise ValueError(f"source {source[:100]!r} is not a plain folder name of at most 100 characters")
-    source = _source(p, source)
     inbox, refused, name, limit = p.folder / "inbox", p.folder / "refused", _new_name(), p.settings["max_alert_bytes"]
     data = stream.read(limit + 1) or b""
     try:
@@ -764,8 +763,8 @@ def _dismissal(p, st, name):
     if row["status"] not in (*OPEN, "refused"):
         raise ValueError(f"{name} is {row['status']}: there is nothing to dismiss")
     keys = ("status", "source", "environment", "service", "severity", "issue", "job", "rollback_request")
-    return {"incident": name, **{k: row[k] for k in keys},
-            "label_removed_from_issue": _label(p, "queue", "factory"), "days_repeats_are_ignored": p.settings["dismiss_days"]}
+    return {"incident": name, **{k: row[k] for k in keys}, "label_removed_from_issue": _label(p, "queue", "factory"),
+            "days_repeats_are_ignored": p.settings["dismiss_days"]}
 
 
 def _unqueue(p, number, gh):

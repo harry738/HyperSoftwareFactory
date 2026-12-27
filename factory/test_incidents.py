@@ -1144,6 +1144,7 @@ def test_an_issue_closed_before_it_was_adopted_is_not_filed_again():
 
 def test_a_filing_that_never_arrived_is_sent_again():
     home, gh = half_filed(broken=["issue", "create"])
+    central(home, max_new_per_day=1)  # its own place that day is still its own
     ingest(home, gh=gh)
     assert rows(home)["inc-0001"]["issue"] == 41 and gh.issues[41]["body"] == body_of(home)
 
