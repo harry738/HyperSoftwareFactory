@@ -814,7 +814,7 @@ def test_plain_text_about_code_is_not_taken_for_a_url_or_html():
                  "See style.css:10, App.tsx:12, a.test.ts:4, config.json:4, run.sh:5, main.go:33 and README.md:3.",
                  "Contrast is at least 4.5:1, or 2.39:1; the image is 16:9.", "It ran at 12:30:45, 3:2.",
                  "See Main.hs:12, server.log:120, main.zig:10, util.cxx:44, types.hh:9, core.clj:7, run.jl:8, token.sol:20, "
-                 "show.erb:3, build.groovy:8, paper.tex:14, schema.prisma:9, x.cmake:3 and go.mod:5.",
+                 "show.erb:3, a.bc:1, build.groovy:8, paper.tex:14, schema.prisma:9, x.cmake:3 and go.mod:5.",
                  "Run app.py:main, config.json:key and README.md:Setup; read **user.name:** and `user.name:`, then user.name: x.",
                  "The mask 10.0.0.0/255.255.255.0, or 10.0.0.0/32, 0.0.0.0/0.", "Match \\d+\\.\\d+, or \"\\\\w+\\\\d\".",
                  "In C:\\\\work\\\\a.b or C:\\work\\a.b; ..\\\\src\\\\a.b and \\n too.", "Python 3.11: use it. **3.11:** too.",

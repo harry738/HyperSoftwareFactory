@@ -948,6 +948,7 @@ def test_what_is_in_the_way_of_the_record_stops_accept_and_reject_before_they_ch
         code, said = run(at, command, sha, stdin="No.")
         assert code == 1 and files(HOME) == before, said
         spot.unlink()
+        before = files(HOME)
         for end in ("md", "json")[:1 if command == "accept" else 2]:  # a folder where the draft or the reason goes
             (spot / f"{sha}.{end}").mkdir(parents=True)
             code, said = run(at, command, sha, stdin="No.")

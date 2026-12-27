@@ -381,7 +381,7 @@ UNSEEN = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\uf
 # ponytail: a bare `example.test` passes: it reads like a file name (`README.md`). So does `example.sh:80`, a file and a
 # line of it, for a host whose last part is one of these. Another ending goes in only when it is no top-level domain
 # (data.iana.org/TLD): not ads, cl, cr, ml, mm, mk, pm, properties, re or sv.
-FILES = ("adb|asm|astro|bash|bat|bib|bzl|cc|cfg|cjs|cljs?|cmake|conf|cpp|cs|csproj|css|csv|cxx|dart|diff|edn|ejs|elm|env|erb"
+FILES = ("adb|asm|astro|bash|bat|bc|bib|bzl|cc|cfg|cjs|cljs?|cmake|conf|cpp|cs|csproj|css|csv|cxx|dart|diff|edn|ejs|elm|env|erb"
          "|erl|exs?|fsx?|go|gradle|graphql|groovy|haml|hbs|hcl|hh|hpp|hs|html?|hxx|ini|ipynb|java|jinja|jl|jsonl?|jsx?|kts?"
          "|less|lisp|lock|log|lua|mdc|mdx?|mjs|mli|mod|mts|nim|nix|pas|patch|php|pl|plist|prisma|proto|ps1|psm1|purs|pyi?"
          "|rake|rb|rkt|rs|rst|sbt|scala|scm|scss|sh|sol|sql|sum|svelte|svg|swift|tcl|tex|tf|tfvars|thrift|toml|tsx?|txt|vb"
@@ -769,10 +769,11 @@ def record(layout, data, **extra):
 def record_folder(layout, name, sha):
     """learnings/<name>/, where the draft is kept once it is decided on. Made before the decision takes effect, so that
     what is in its way, or in that of a file there, stops accept or reject while nothing has changed yet."""
-    folder = usable(layout["jobs"].parent, f"learnings/{name}", folder=True)
+    work = layout["jobs"].parent
+    folder = usable(work, f"learnings/{name}", folder=True)
     folder.mkdir(exist_ok=True)
     for end in ("md", "json"):
-        usable(folder, f"{sha}.{end}")
+        usable(work, f"learnings/{name}/{sha}.{end}")
     return folder
 
 
