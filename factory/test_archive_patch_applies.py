@@ -64,12 +64,12 @@ def run(d, repo, wt, docker=False):
 
 def refused(d, repo, wt, *words, docker=False, never="\0"):
     try:
-        run(d, repo, wt, docker)
+        out = run(d, repo, wt, docker)
     except RuntimeError as e:
         assert all(w in str(e) for w in words) and never not in str(e), e
         assert not (d / "archive").exists() and wt.is_dir()
         return
-    raise AssertionError(f"not refused: {(d / 'archive' / 'manifest.json').read_text()}")
+    raise AssertionError(f"not refused: {out and (out / 'manifest.json').read_text()}")  # None: nothing to archive
 
 
 def restores(d, out):
@@ -133,10 +133,13 @@ def test_a_tracked_change_with_an_empty_patch_is_refused_until_it_is_undone():
 
 
 def test_work_inside_a_submodule_is_refused_until_it_is_moved_out():
-    for config, also in (({}, None), ({}, "a.txt"), ({"diff_ignoreSubmodules": "all"}, None)):
+    for config, also in (({}, None), ({}, "a.txt"), ({"diff_ignoreSubmodules": "all"}, None),
+                         ({"status_showUntrackedFiles": "no"}, None)):
         d, repo, wt = make(**config)
         run_git(["git", "init", "-q", wt / "sub"])
         git(wt / "sub", "commit", "-q", "--allow-empty", "-m", "sub")
+        for key, value in config.items():  # the submodule's own config is read too
+            git(wt / "sub", "config", key.replace("_", "."), value)
         git(wt, "add", "sub")
         git(wt, "commit", "-q", "-m", "move sub")
         (wt / "sub" / "new.txt").write_bytes(b"work\n")
@@ -145,6 +148,17 @@ def test_work_inside_a_submodule_is_refused_until_it_is_moved_out():
         refused(d, repo, wt, "submodule sub ", "push", "move")
         (wt / "sub" / "new.txt").rename(d.parents[1] / "new.txt")  # what the message says to do
         assert run(d, repo, wt), (config, also)
+
+
+def test_files_in_a_submodule_folder_that_is_not_a_checkout_are_refused():
+    for gitfile in (None, b"gitdir: gone\n"):  # never initialised, or its repository is gone: git status shows neither
+        d, repo, wt = make()
+        assert run(d, repo, wt) is None  # an empty folder holds nothing to lose
+        (wt / "sub" / "new.txt").write_bytes(b"work\n")
+        if gitfile:
+            (wt / "sub" / ".git").write_bytes(gitfile)
+        assert not git(wt, "status", "--porcelain")
+        refused(d, repo, wt, "submodule sub ", "move")
 
 
 def test_an_unstaged_submodule_move_is_seen_when_git_is_set_to_ignore_it():
@@ -166,7 +180,7 @@ def test_untracked_files_alone_still_archive():
 def docker(status, patch=None, **config):
     """archive_unmerged's arguments with a stand-in archive run: `status` and `patch` (None: a good one) are what the
     run wrote. The clone is a bare folder, so any git run in it would fail."""
-    d, repo, wt = make()
+    d, repo, wt = make(**config)
     edit(wt)
     out = d.parent / "run" / "out"
     out.mkdir(parents=True)
@@ -196,10 +210,14 @@ def test_docker_mode_refuses_an_empty_or_broken_patch_and_keeps_a_good_one():
         refused(*docker(b" M sub\n", f"diff --git a/sub b/sub\n{dirty}".encode()), "submodule sub ", *unsafe,
                 docker=True)
         refused(*docker(b" M a.txt\n", b"\x1b[1mdiff --git a/a.txt b/a.txt\x1b[m\n"), "does not apply", docker=True)
+        # With no context lines git apply can put a line in the wrong place and still report success.
+        refused(*docker(b" M a.txt\n", diff_context="0"), "other contents", *unsafe, docker=True)
         d, repo, wt = docker(b" M a.txt\n")
+        objects = git(repo, "count-objects", "-v")
         index = (repo / ".git" / "index").read_bytes()
         restores(d, run(d, repo, wt, docker=True))
         assert (repo / ".git" / "index").read_bytes() == index, "the check used the engine's own index"
+        assert git(repo, "count-objects", "-v") == objects, "the check left objects in the engine's repo"
         d, repo, wt = docker(b"?? notes.txt\n", b"")
         assert json.loads((run(d, repo, wt, docker=True) / "manifest.json").read_text())["patch"] is None
     finally:
