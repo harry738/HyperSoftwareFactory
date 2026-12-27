@@ -654,7 +654,8 @@ def test_select_sorts_by_kind_then_id():
 
 
 def pack(store, role="builder", paths=()):
-    return knowledge.pack("home", "project-alpha", store, role, paths)
+    with home() as at:  # an empty one, so the store is always its revision 1
+        return knowledge.pack(at, "project-alpha", store, role, paths)
 
 
 def test_pack_text_and_manifest():
@@ -663,7 +664,7 @@ def test_pack_text_and_manifest():
     conf = b'{"version": 1}\n'
     data, manifest = pack(load(files, conf=conf, base="c" * 40), paths=["src/b", "src/a", "src/b"])
     sha = lambda b: hashlib.sha256(b).hexdigest()
-    inside = {"version": 1, "revision": None, "base": "c" * 40, "role": "builder", "paths": ["src/a", "src/b"],
+    inside = {"version": 1, "revision": 1, "base": "c" * 40, "role": "builder", "paths": ["src/a", "src/b"],
               "knowledge_json_sha256": sha(conf),
               "nodes": [[i, sha(files[f"{i}.md"].encode("utf-8"))] for i in ("INV-0001", "ADR-0002")]}
     assert manifest == {**inside, "sha256": sha(data)}  # the text holds all of it but its own hash

@@ -6,6 +6,8 @@ branch under build cannot change them (RM-018, RM-098; reference/design/rm018-kn
   problems(store)             every validation failure of a Store, empty when it is valid; load() raises these
   select(store, role, paths)  the accepted nodes a stage reads when its work touches these repo paths
   pack(home, project, store, role, paths)  those nodes as the one file the stage reads, and its manifest
+  record(home, project, store)  the store as a revision row, when it differs from the project's last one; its number
+  revisions(home)             every revision row
   enabled(central, config)    whether a project's config.json turns knowledge on; KnowledgeError when the runner forbids it
   readiness(home, project)    the `knowledge` row of `factory check`
 
@@ -18,12 +20,16 @@ name files and header fields, never a body or a local path, because a stopped jo
 there it is cut at MAX_REASON characters. A file over its limit is refused unread, and so is every node of a store over
 max_nodes, which is then the one problem named.
 
+Revisions: knowledge-revisions.jsonl in the factory home holds one row per recorded change of any project's store, and
+knowledge/.history/<sha256> the bytes of every nodes/ file and knowledge.json a row names. Rows and nodes are written under
+knowledge-revisions.lock, which load() takes too, so it never reads a store that is half way through a change.
+
 Whatever writes a node writes nodes/.<ID>.md.tmp, or .<ID>.md.<word>.tmp, first and then os.replace()s it (TEMP): load()
-reads past that name only, and refuses any other file that is not a node. Windows: os.replace() can fail with
-PermissionError while a load() has the node open, so the writer tries again.
+reads past that name only, and refuses any other file that is not a node.
 """
 
 import collections.abc
+import contextlib
 import fnmatch
 import graphlib
 import hashlib
@@ -34,6 +40,7 @@ import reprlib
 import sys
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 import proc
@@ -57,6 +64,7 @@ DEFAULTS = {"max_node_bytes": 4000, "max_pack_bytes": 32000, "max_nodes": 500}
 ID = re.compile(rf"({'|'.join(KINDS)})-[0-9]{{4}}")
 NODE = re.compile(rf"nodes/({ID.pattern})\.md")
 TEMP = re.compile(rf"\.{ID.pattern}\.md(\.\w+)?\.tmp")  # a node still being written
+REVISIONS, LOCK = "knowledge-revisions.jsonl", "knowledge-revisions.lock"  # in the factory home
 COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 SOURCE = re.compile(r"operator|repo:.+@[0-9a-f]{7,64}|inbox:PROP-[A-Za-z0-9-]+-[0-9]{3}")
 HEADER = re.compile(r"\A---\n(.*?)^---(?:\n|\Z)(.*)\Z", re.S | re.M)
@@ -80,6 +88,10 @@ class KnowledgeError(ValueError):
         return text if len(text) <= MAX_REASON else f"{text[:MAX_REASON]}... [cut; problems in all: {len(self.args)}]"
 
 
+def _sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
 @dataclass(frozen=True)
 class Node:
     file: str  # "nodes/<ID>.md"
@@ -97,7 +109,7 @@ class Node:
 
     @property
     def sha256(self):
-        return hashlib.sha256(self.data).hexdigest()
+        return _sha(self.data)
 
     @property
     def replaces(self):
@@ -182,6 +194,15 @@ def _settings(data):
     return {"repo_sources": [], **DEFAULTS, **conf}
 
 
+def _limits(home, raw):
+    """knowledge.json's settings, inside the caps in the central config.json. Raises KnowledgeError."""
+    settings = _settings(raw)
+    above = knowledge_limits_problem(_config(home / "config.json", "the central config.json"), settings)
+    if above:
+        raise KnowledgeError(above)
+    return settings
+
+
 def _node(file, data):
     """The Node in a file's bytes, its field values not yet checked. Raises ValueError when they have no header."""
     try:
@@ -213,19 +234,49 @@ def _link(path):
     return path.is_symlink() or getattr(os.path, "isjunction", lambda _: False)(path)
 
 
-def _read(path, limit, most):
-    """The file's bytes. Raises ValueError, naming the limit, for a file of more than `most` bytes, before it is read.
-    Windows: opening a file that os.replace() is swapping fails for a moment, so it tries again."""
-    for wait in (0.01, 0.05, 0.25, None) if proc.WINDOWS else (None,):
+def _again(do):
+    """do(). Windows: os.replace() on a file and a read of it make each other fail for a moment, so it tries again."""
+    for wait in (0.01, 0.05, 0.25) if proc.WINDOWS else ():
         try:
-            size = path.stat().st_size
-            if size > most:
-                raise ValueError(f"{size} bytes, over {limit} {most}")
-            return path.read_bytes()
+            return do()
         except PermissionError:
-            if wait is None:
-                raise
             time.sleep(wait)
+    return do()
+
+
+def _read(path, limit, most):
+    """The file's bytes. Raises ValueError, naming the limit, for a file of more than `most` bytes, before it is read."""
+    def read():
+        size = path.stat().st_size
+        if size > most:
+            raise ValueError(f"{size} bytes, over {limit} {most}")
+        return path.read_bytes()
+    return _again(read)
+
+
+def _write(path, data):
+    """The whole file at once: a temporary file beside it (TEMP), then os.replace(). The caller holds the lock."""
+    part = path.with_name(f".{path.name}.tmp")
+    part.write_bytes(data)
+    _again(lambda: os.replace(part, path))
+
+
+@contextlib.contextmanager
+def _locked(path, mode="a"):
+    """Hold the lock file at path. Raises KnowledgeError when it cannot be opened."""
+    try:
+        held = path.open(mode)
+    except OSError as e:
+        raise KnowledgeError(f"cannot open {path.name}: {e.strerror}") from e
+    with held:
+        proc.lock(held)
+        yield
+
+
+def _reading(home):
+    """Hold LOCK while reading, and create nothing: without a lock file no row was ever written, so there is no writer."""
+    lock = Path(home) / LOCK
+    return _locked(lock, "rb") if lock.exists() else contextlib.nullcontext()
 
 
 def _cycles(graph):
@@ -244,21 +295,10 @@ def _cycles(graph):
     return list(found)
 
 
-def load(conf, clone=None, base=None):
-    """The Store in <conf>/knowledge, each file read once; conf is <home>/projects/<project>. base is the round's pinned
-    base commit, a full id or None, which the pack's manifest names; slice 7 reads repo_sources at it from clone, and
-    until then clone is not used.
-    Raises KnowledgeError on any problem."""
-    if base is not None and not (isinstance(base, str) and COMMIT.fullmatch(base)):
-        raise KnowledgeError("base is not a full commit id")
-    try:
-        conf = Path(conf)
-    except TypeError:
-        conf = Path()
-    if conf.parent.name != "projects":  # "" is the current folder, which can be the clone; elsewhere no cap is found
-        raise KnowledgeError("conf does not name the project's config folder")
-    root = conf / "knowledge"
-    nodes, refused = [], []
+def _disk(home, root):
+    """What is in the knowledge folder now: knowledge.json's bytes and settings, {"nodes/<ID>.md": bytes}, and (file, why)
+    for each file in nodes/ that is not read. Raises KnowledgeError for a folder or a knowledge.json that is no use."""
+    files, refused = {}, []
     reading = "knowledge"  # an error from read() does not say which file it was
     try:
         for folder, name in ((root, "knowledge"), (root / "nodes", "knowledge/nodes")):
@@ -272,31 +312,57 @@ def load(conf, clone=None, base=None):
             raw = _read(manifest, "the limit of", MAX_JSON)
         except ValueError as e:
             raise KnowledgeError(f"knowledge.json: {e}") from None
-        settings = _settings(raw)
-        above = knowledge_limits_problem(_config(conf.parent.parent / "config.json", "the central config.json"), settings)
-        if above:
-            raise KnowledgeError(above)
+        settings = _limits(home, raw)
         reading = "knowledge/nodes"
-        files = [p for p in sorted((root / "nodes").iterdir()) if not TEMP.fullmatch(p.name)]
-        if len(files) > settings["max_nodes"]:
-            raise KnowledgeError(f"{len(files)} nodes, over max_nodes {settings['max_nodes']}")
-        for path in files:
+        found = [p for p in sorted((root / "nodes").iterdir()) if not TEMP.fullmatch(p.name)]
+        if len(found) > settings["max_nodes"]:
+            raise KnowledgeError(f"{len(found)} nodes, over max_nodes {settings['max_nodes']}")
+        for path in found:
             reading = path.name if path.name.isprintable() else ascii(path.name)
             file = f"nodes/{reading}"
             if _link(path) or not path.is_file():
                 refused.append((file, "a link or not a regular file"))
                 continue
             try:
-                nodes.append(_node(file, _read(path, "max_node_bytes", settings["max_node_bytes"])))
+                files[file] = _read(path, "max_node_bytes", settings["max_node_bytes"])
             except ValueError as e:
                 refused.append((file, str(e)))
     except OSError as e:
         raise KnowledgeError(f"cannot read {reading}: {e.strerror}") from e
-    store = Store(settings, raw, base, tuple(nodes), tuple(refused))
+    return raw, settings, files, refused
+
+
+def _store(raw, settings, files, refused, base):
+    """The Store those files make. Raises KnowledgeError, naming every problem, when it is not valid."""
+    nodes, refused = [], list(refused)
+    for file, data in files.items():
+        try:
+            nodes.append(_node(file, data))
+        except ValueError as e:
+            refused.append((file, str(e)))
+    store = Store(settings, raw, base, tuple(nodes), tuple(sorted(refused)))
     found = problems(store)
     if found:
         raise KnowledgeError(*found)
     return store
+
+
+def load(conf, clone=None, base=None):
+    """The Store in <conf>/knowledge, each file read once; conf is <home>/projects/<project>. base is the round's pinned
+    base commit, a full id or None, which the pack's manifest names; slice 7 reads repo_sources at it from clone, and
+    until then clone is not used. Writes nothing. Raises KnowledgeError on any problem."""
+    if base is not None and not (isinstance(base, str) and COMMIT.fullmatch(base)):
+        raise KnowledgeError("base is not a full commit id")
+    try:
+        conf = Path(conf)
+    except TypeError:
+        conf = Path()
+    if conf.parent.name != "projects":  # "" is the current folder, which can be the clone; elsewhere no cap is found
+        raise KnowledgeError("conf does not name the project's config folder")
+    home = conf.parent.parent
+    with _reading(home):
+        found = _disk(home, conf / "knowledge")
+    return _store(*found, base)
 
 
 def problems(store):
@@ -391,28 +457,6 @@ def select(store, role, paths):
     return sorted((accepted[i] for i in {n.id for n in direct} | linked), key=lambda n: (order.index(n.kind), n.id))
 
 
-def pack(home, project, store, role, paths):
-    """The context pack for a role whose work touches these repo paths, as (bytes, manifest). The same store, role and
-    paths give the same bytes, and a role with no nodes still gets a pack. The text holds the manifest without its own
-    sha256. home and project name the log slice 5a records the store's revision in; until then the manifest's revision
-    is None. Raises KnowledgeError as select() does, and for a pack over max_pack_bytes: nothing is ever left out to
-    make it fit."""
-    paths = _touched(paths)
-    nodes = select(store, role, paths)
-    manifest = {"version": store.settings["version"], "revision": None, "base": store.base, "role": role, "paths": paths,
-                "knowledge_json_sha256": hashlib.sha256(store.knowledge_json).hexdigest(),
-                "nodes": [[n.id, n.sha256] for n in nodes]}
-    # One line of ASCII JSON: a file name in paths, which a branch chooses, cannot end the block.
-    text = f"{PREAMBLE}\n\n```json\n{json.dumps(manifest)}\n```\n"
-    text += "".join(f"\n## {n.id} | {n.kind} | {n.title} | {n.source}\n\n{n.body}\n" for n in nodes)
-    data, most = text.encode("utf-8"), store.settings["max_pack_bytes"]
-    if len(data) > most:
-        sizes = ", ".join(f"{n.id} {len(n.data)}" for n in nodes) or "no nodes"
-        raise KnowledgeError(f"the {role} pack is {len(data)} bytes, over max_pack_bytes {most}: {sizes}, "
-                             f"matched paths {len(paths)}")
-    return data, {**manifest, "sha256": hashlib.sha256(data).hexdigest()}
-
-
 def _place(home, project):
     """<home>/projects/<project>. Raises KnowledgeError for a name that is not a plain folder name, or not onboarded."""
     if not (isinstance(project, str) and re.fullmatch(proc.PROJECT_NAME, project)):
@@ -423,45 +467,138 @@ def _place(home, project):
     return conf
 
 
+def revisions(home):
+    """Every row of knowledge-revisions.jsonl, oldest first. Raises KnowledgeError for a line that is not a whole row
+    numbered by its place, because the next number is the count of the rows."""
+    try:
+        lines = (Path(home) / REVISIONS).read_bytes().splitlines(keepends=True)
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        raise KnowledgeError(f"cannot read {REVISIONS}: {e.strerror}") from e
+    rows = []
+    for number, line in enumerate(lines, 1):
+        try:
+            row = json.loads(line) if line.endswith(b"\n") else None
+        except (ValueError, RecursionError):
+            row = None
+        if not (isinstance(row, dict) and row.get("rev") == number and {"project", "hash", "base", "knowledge_json"} <= row.keys()
+                and isinstance(row.get("files"), dict) and isinstance(row.get("repo_files"), dict)):
+            raise KnowledgeError(f"{REVISIONS}: line {number} is not a whole row for revision {number}")
+        rows.append(row)
+    return rows
+
+
+def _last(rows, project):
+    return next((r for r in reversed(rows) if r["project"] == project), None)
+
+
+def _state(raw, own):
+    """What a revision row says about a store, from knowledge.json's bytes and {id: bytes} of its nodes/ files."""
+    state = {"base": None, "files": {i: _sha(own[i]) for i in sorted(own)}, "knowledge_json": _sha(raw), "repo_files": {}}
+    return {"hash": proc.policy_hash(state), **state}
+
+
+def _append(home, project, raw, own, by):
+    """Append the revision row for that state, unless the project's last row has its hash, and return its row. Its blobs
+    are written first, so no row names one that is not there. The caller holds LOCK."""
+    state, rows = _state(raw, own), revisions(home)
+    last = _last(rows, project)
+    if last and last["hash"] == state["hash"]:
+        return last
+    before = last["files"] if last else {}
+    if not last or (before, last["knowledge_json"]) != (state["files"], state["knowledge_json"]):
+        by = "hand-edit"
+    row = {"rev": len(rows) + 1, "time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "project": project,
+           "hash": state["hash"], "added": sorted(state["files"].keys() - before),
+           "changed": sorted(i for i, sha in state["files"].items() if before.get(i, sha) != sha),
+           "removed": sorted(before.keys() - state["files"]), **state, "hsf": proc.hsf(), "by": by}
+    history = _place(home, project) / "knowledge" / ".history"
+    try:
+        if _link(history) or (history.exists() and not history.is_dir()):
+            raise KnowledgeError("knowledge/.history is a link or not a folder")
+        history.mkdir(exist_ok=True)
+        for data in (raw, *own.values()):
+            blob = history / _sha(data)
+            if not blob.is_file() or _sha(blob.read_bytes()) != blob.name:
+                _write(blob, data)
+        with (Path(home) / REVISIONS).open("ab") as f:
+            f.write(json.dumps(row).encode("utf-8") + b"\n")
+    except OSError as e:
+        raise KnowledgeError(f"cannot write {REVISIONS} or knowledge/.history: {e.strerror}") from e
+    return row
+
+
+def record(home, project, store, by="run"):
+    """The number of the revision row with the store's hash: the project's last row, or a new one when the store differs
+    from it. A new row is by "hand-edit" when nodes/ or knowledge.json changed, which no command recorded, and by `by`
+    when only the base did. Raises KnowledgeError when the row cannot be written: no stage starts on unrecorded knowledge."""
+    _place(home, project)
+    with _locked(Path(home) / LOCK):
+        return _append(home, project, store.knowledge_json, {n.id: n.data for n in store.nodes}, by)["rev"]
+
+
+def pack(home, project, store, role, paths):
+    """The context pack for a role whose work touches these repo paths, as (bytes, manifest). The same store, role and
+    paths give the same bytes, and a role with no nodes still gets a pack. The text holds the manifest without its own
+    sha256. The manifest's revision is a row with this store's hash: the project's last one, or a new one when the store
+    has changed since. Raises KnowledgeError as select() and record() do, and for a pack over max_pack_bytes: nothing is
+    ever left out to make it fit."""
+    paths = _touched(paths)
+    nodes = select(store, role, paths)
+    manifest = {"version": store.settings["version"], "revision": record(home, project, store, "pack"), "base": store.base, "role": role, "paths": paths,
+                "knowledge_json_sha256": _sha(store.knowledge_json),
+                "nodes": [[n.id, n.sha256] for n in nodes]}
+    # One line of ASCII JSON: a file name in paths, which a branch chooses, cannot end the block.
+    text = f"{PREAMBLE}\n\n```json\n{json.dumps(manifest)}\n```\n"
+    text += "".join(f"\n## {n.id} | {n.kind} | {n.title} | {n.source}\n\n{n.body}\n" for n in nodes)
+    data, most = text.encode("utf-8"), store.settings["max_pack_bytes"]
+    if len(data) > most:
+        sizes = ", ".join(f"{n.id} {len(n.data)}" for n in nodes) or "no nodes"
+        raise KnowledgeError(f"the {role} pack is {len(data)} bytes, over max_pack_bytes {most}: {sizes}, "
+                             f"matched paths {len(paths)}")
+    return data, {**manifest, "sha256": _sha(data)}
+
+
 def _inspect(home, project):
-    """(on, store, problems) for a project: whether knowledge is on, its Store, or None when there is none that loads, and
-    every problem that stops a stage once it is on. A folder is checked while knowledge is off, so it can be put right
-    before it is turned on."""
+    """(what, problems, whether it is on) for a project: its knowledge in a line, and every problem that stops a stage once
+    it is on. A folder is checked while knowledge is off, so it can be put right before it is turned on. Reads only."""
     conf = _place(home, project)
     try:
         central = _config(Path(home) / "config.json", "the central config.json")
         config = _config(conf / "config.json", "the project's config.json")
     except KnowledgeError as e:
-        return True, None, [*e.args]
+        return "project knowledge", [*e.args], True
     try:
         on, found = enabled(central, config), []
     except KnowledgeError as e:
         on, found = True, [*e.args]
+    what = "project knowledge" if on else "project knowledge: off"
     if on or os.path.lexists(conf / "knowledge"):
         try:
-            return on, load(conf), found
+            store = load(conf)
+            state = _state(store.knowledge_json, {n.id: n.data for n in store.nodes})
+            with _reading(home):
+                last = _last(revisions(home), project)
+            if on and not found:
+                what += (f": {len(store.nodes)} node{'' if len(store.nodes) == 1 else 's'}, " + (
+                    "not recorded yet" if not last else
+                    f"{'' if last['hash'] == state['hash'] else 'changed since '}revision {last['rev']}"))
         except KnowledgeError as e:
             found += e.args
-    return on, None, found
-
-
-def _summary(on, store):
-    if not on:
-        return "project knowledge: off"
-    return "project knowledge" + (f": {len(store.nodes)} node{'' if len(store.nodes) == 1 else 's'}" if store else "")
+    return what, found, on
 
 
 def readiness(home, project):
     """The project's `knowledge` row for `factory check`, shaped as readiness_rows() makes them. Reads only."""
-    on, store, found = _inspect(home, project)
+    what, found, on = _inspect(home, project)
     ok = not on or not found
-    return {"id": "knowledge", "ok": ok, "what": _summary(on, store if ok else None),
-            "fix": "" if ok else str(KnowledgeError(*found)), "change": ""}
+    return {"id": "knowledge", "ok": ok, "what": what, "fix": "" if ok else str(KnowledgeError(*found)), "change": ""}
 
 
 def _check(home, project):
-    on, store, found = _inspect(home, project)
-    print(_summary(on, store))
+    what, found, _ = _inspect(home, project)
+    print(what)
     for problem in found:
         print(f"  problem: {problem}")
     return 1 if found else 0
