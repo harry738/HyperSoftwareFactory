@@ -110,6 +110,18 @@ def test_required_checks_every_grades_builder():
     assert check(p={**CONFIG, "grades": own}) is None
 
 
+def test_required_refuses_a_builder_whose_family_is_unverified():
+    """Nothing can be shown to be of another family than one nobody knows."""
+    grades = {g: {"builder": "altlab:alt-u", "holdout": "sonnet"} for g in GRADES}
+    for reviewer in ("sonnet", "altlab:alt-1"):
+        p = {"routing": {t: {"code": reviewer} for t in TIERS}, "holdouts": True}
+        refused("grades.easy: the builder altlab:alt-u", central(grades=grades), p)
+        one = {**{g: {"builder": "altlab:alt-1", "holdout": "sonnet"} for g in GRADES}, "hard": grades["hard"]}
+        refused("altlab:alt-u" if reviewer == "sonnet" else "otherco", central(grades=one), p)
+        for mode in ("shadow", "off"):
+            assert check(central(grades=grades, separation=mode), p) is None
+
+
 def test_no_other_lab_is_switched_on():
     """In this version only claude has an adapter, so `required` refuses every run."""
     assert proc.LAB_ADAPTERS == {"claude"}

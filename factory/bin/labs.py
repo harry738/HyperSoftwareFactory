@@ -12,8 +12,9 @@ Usage, from a script in factory/bin:
     labs.separation_problem(central, project, project_name)  # why `separation` would stop jobs, or None
 
 State lives in <home>/labs/ (home defaults to $FACTORY_HOME): ledger.jsonl, labs.lock and <lab>.down. Nothing is read
-or created at import. Every doubtful case refuses: a bad ledger line holds a slot of every lab and job, an unreadable
-ledger refuses the reservation, and a lab or limit that is not configured is never unlimited.
+or created at import. Every doubtful case refuses: a bad ledger line holds a slot of every lab and job until it is
+mended, a reservation nobody settled counts as used, a ledger or quota reading that cannot be read refuses the
+reservation, and a lab or limit that is not configured is never unlimited.
 """
 
 import json
@@ -57,7 +58,18 @@ def folder(home):
 
 def number(value):
     """A real, finite number: json.loads takes NaN and Infinity, and a NaN `at` would hold no slot."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    try:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    except OverflowError:  # an int past any float
+        return False
+
+
+def parse(text):
+    """json.loads, with ValueError for nesting too deep to read as well."""
+    try:
+        return json.loads(text)
+    except RecursionError:
+        raise ValueError("nested too deeply") from None
 
 
 @contextmanager
@@ -80,73 +92,88 @@ def read(ledger):
 def row(line):
     """The row a line holds, or None when it is not one this module could have written."""
     try:
-        r = json.loads(line)
+        r = parse(line)
     except ValueError:
         return None
-    return r if isinstance(r, dict) and number(r.get("at")) and r.get("state") in STATES else None
+    ours = isinstance(r, dict) and isinstance(r.get("lab"), str) and {"project", "job"} <= r.keys()
+    return r if ours and number(r.get("at")) and r.get("state") in STATES else None
 
 
-def held(lines, lab, now, life):
-    """(age, (project, job)) of each row that holds a slot of the lab: used, or reserved for less than `life`. A line
-    that is not a row may be a slot of any lab and job, so it counts as one used now, with None for its job."""
+def held(lines, lab, now):
+    """(age, (project, job)) of each row that holds a slot of the lab: used, or reserved, as the stage behind a
+    reservation nobody settled may have run, or run still. A line that is not a row may be a slot of any lab and job,
+    so it counts as one used now, with None for its job.
+    ponytail: age is from the reservation, so a stage that runs for over 5 hours leaves the 5h window before it ends;
+    the 7d one still holds it."""
     for line in lines:
         if not line.strip():
             continue
         r = row(line)
         if r is None:
             yield 0, None
-        elif r.get("lab") == lab and (r["state"] == "used" or r["state"] == "reserved" and now - r["at"] < life):
+        elif r.get("lab") == lab and r["state"] != "released":
             yield now - r["at"], (r.get("project"), r.get("job"))
 
 
 def reading(lab, quota_dir):
-    """The lab's quota reading, {} when there is none or it cannot be read: the stage caps are the backstop."""
+    """The lab's quota reading, {} when there is none (the stage caps are the backstop), or None when it cannot be
+    read."""
     if quota_dir is None:
         quota_dir = Path(os.environ.get("QUOTA_FILE", "/run/quota/quota.json")).parent
     where = Path(quota_dir)
     try:
-        r = json.loads((where / f"{lab}.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        r = parse((where / f"{lab}.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return {}
-    return r if isinstance(r, dict) else {}
+    except (OSError, ValueError):
+        return None
+    return r if isinstance(r, dict) else None
 
 
-def lab_headroom(entry, project_name, lab, job, n, lines, home=None, quota_dir=None, now=None, life=7800):
+def lab_headroom(entry, project_name, lab, job, n, lines, home=None, quota_dir=None, now=None):
     """Why `n` more stages of job `job` may not run on `lab` now, naming the setting, or None (design 5.6). `entry` is
     the lab's effective config and `lines` the ledger's lines, read under the ledger lock."""
     check(lab)
     now = time.time() if now is None else now
-    slots = list(held(lines, lab, now, life))
-    mine = sum(who in (None, (project_name, job)) for _, who in slots)
+    slots = list(held(lines, lab, now))
+    mine, bad = (sum(who == whose for _, who in slots) for whose in ((project_name, job), None))
     if mine + n > entry["max_stages_per_job"]:  # first: a job that no wait can help must not wait for a window
         return Refusal(f"labs.{lab}.max_stages_per_job: {project_name} {job} has {mine} stages plus {n}, over the limit "
                        f"of {entry['max_stages_per_job']}", final=True)
     if (mark := down(lab, home)) is not None:
         return f"lab {lab} is down ({lab}.down: {mark.get('reason')}); reset the lab to clear it"
-    stamp = datetime.fromtimestamp(now, timezone.utc).strftime(STAMP)
     quota = reading(lab, quota_dir)
-    for window in WINDOWS:
+    if quota is None:
+        return f"the quota reading {lab}.json cannot be read, and it may say lab {lab} is full; mend or remove it"
+    seen = [at for key in ("observed_at", "limited_at") if (at := seconds(quota.get(key))) is not None]
+    for window, span in WINDOWS.items():
         key = f"quota_{window}_pct"
         pct = entry.get(key, proc.LAB_DEFAULTS[key])
         if not number(pct):
             return f"labs.{lab}.{key}: not set to a number, and a gate that is not a number is no gate"
-        w = quota.get(window)
-        used = w.get("utilization") if isinstance(w, dict) else None
-        # a NaN or +/-Infinity reading (json.loads takes them) refuses, as it did before number() checked finite
-        if (isinstance(used, (int, float)) and not isinstance(used, bool)
-                and (not math.isfinite(used) or not used * 100 < pct)
-                and isinstance(w.get("reset_at"), str) and w["reset_at"] > stamp):
-            return Refusal(f"labs.{lab}.{key}: the {window} window is {used:.0%} used (the gate is at {pct}%) "
-                           f"until {w['reset_at']}", reset_at=w["reset_at"])
-    for window, span in WINDOWS.items():
-        key = f"max_stages_{window}"
-        have = sum(age < span for age, _ in slots)
+        if window not in quota:  # nothing reported: the stage caps are the backstop
+            continue
+        w = quota[window] if isinstance(quota[window], dict) else {}
+        used, reset = w.get("utilization"), seconds(w.get("reset_at"))
+        if number(used) and used * 100 < pct and w.get("status") != "rejected":
+            continue
+        # with no reset reported, a window has passed once its whole length has since it was last seen
+        if (reset if reset is not None else max(seen, default=math.inf) + span) > now:
+            how = f"{used:.0%} used" if number(used) else "not shown to have room"
+            until = w["reset_at"] if reset is not None else f"{window} after a reading that gives no reset"
+            return Refusal(f"labs.{lab}.{key}: the {window} window is {how} (the gate is at {pct}%) until {until}",
+                           reset_at=None if reset is None else w["reset_at"])
+    counted = {f"max_stages_{window}": (sum(age < span for age, _ in slots), f"in the last {window}")
+               for window, span in WINDOWS.items()}
+    for key, (have, where) in {**counted, "max_stages_per_job": (mine + bad, f"of {project_name} {job}")}.items():
         if have + n > entry[key]:
-            return f"labs.{lab}.{key}: {have} stages in the last {window} plus {n} is over the limit of {entry[key]}"
+            damage = f"; {bad} of them are lines of ledger.jsonl that cannot be read, and count until it is mended"
+            return (f"labs.{lab}.{key}: {have} stages {where} plus {n} is over the limit of {entry[key]}"
+                    + (damage if bad else ""))
     return None
 
 
-def lab_reserve(central, project, project_name, lab, job, agent, n=1, home=None, quota_dir=None, now=None, life=7800):
+def lab_reserve(central, project, project_name, lab, job, agent, n=1, home=None, quota_dir=None, now=None):
     """Reserve `n` stage slots of `lab` for a job: (ids, None), or ([], why) with nothing written. The headroom check
     and the append happen under one lock, so two threads, runs or projects never both take the last slot."""
     check(lab)
@@ -162,18 +189,19 @@ def lab_reserve(central, project, project_name, lab, job, agent, n=1, home=None,
             return [], f"labs.{lab}.{key}: not set to a number, and a missing limit is not unlimited"
     now = time.time() if now is None else now
     labs = folder(home)
-    labs.mkdir(parents=True, exist_ok=True)
-    with ledger_lock(labs) as ledger:
-        try:
+    try:
+        labs.mkdir(parents=True, exist_ok=True)
+        with ledger_lock(labs) as ledger:
             text = read(ledger)
-        except (OSError, ValueError) as e:  # ValueError: not UTF-8
-            return [], f"the lab ledger {ledger} cannot be read: {e}"
-        if why := lab_headroom(entry, project_name, lab, job, n, text.splitlines(), home, quota_dir, now, life):
-            return [], why
-        rows = [{"id": uuid.uuid4().hex, "lab": lab, "project": project_name, "job": job, "agent": agent, "at": now,
-                 "state": "reserved"} for _ in range(n)]
-        with ledger.open("a", encoding="utf-8", newline="\n") as f:
-            f.write(("\n" if text and not text.endswith("\n") else "") + "".join(json.dumps(r) + "\n" for r in rows))
+            if why := lab_headroom(entry, project_name, lab, job, n, text.splitlines(), home, quota_dir, now):
+                return [], why
+            rows = [{"id": uuid.uuid4().hex, "lab": lab, "project": project_name, "job": job, "agent": agent, "at": now,
+                     "state": "reserved"} for _ in range(n)]
+            with ledger.open("a", encoding="utf-8", newline="\n") as f:
+                f.write("\n" if text and not text.endswith("\n") else "")
+                f.writelines(json.dumps(r) + "\n" for r in rows)
+    except (OSError, ValueError) as e:  # ValueError: not UTF-8
+        return [], f"the lab ledger in {labs} cannot be read or written: {e}"
     return [r["id"] for r in rows], None
 
 
@@ -225,10 +253,10 @@ def down(lab, home=None):
     check(lab)
     path = folder(home) / f"{lab}.down"
     try:
-        mark = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
+        mark = parse(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
+        if isinstance(e, FileNotFoundError) and not path.is_symlink():  # a link to nothing takes mark_down's place
+            return None
         return {"at": None, "reason": f"the marker {path.name} cannot be read: {e}"}
     return mark if isinstance(mark, dict) else {"at": None, "reason": f"the marker {path.name} is not an object"}
 
@@ -243,7 +271,7 @@ def reset(lab, home=None):
         return False
 
 
-def counts(lab, home=None, now=None, life=7800):
+def counts(lab, home=None, now=None):
     """The slots of the lab held in each window, {"5h": n, "7d": n}, read under the ledger lock."""
     check(lab)
     now = time.time() if now is None else now
@@ -251,7 +279,7 @@ def counts(lab, home=None, now=None, life=7800):
     if not labs.is_dir():
         return {window: 0 for window in WINDOWS}
     with ledger_lock(labs) as ledger:
-        slots = list(held(read(ledger).splitlines(), lab, now, life))
+        slots = list(held(read(ledger).splitlines(), lab, now))
     return {window: sum(age < span for age, _ in slots) for window, span in WINDOWS.items()}
 
 
@@ -304,24 +332,21 @@ def waits(events, job, stage):
     return found
 
 
-def wait_expired(first_wait_at, entry, reset_at=None, now=None):
-    """Whether a wait has lasted too long (design 5.6): past the lab's max_wait_hours, or past an hour after the reset
-    the lab reported when that is later. Pass the reset of this lab's first wait: a later one slides on for as long as
-    others keep the window full. One further ahead than the longest window is not believed, and a wait whose start or
-    limit cannot be read is over."""
+def wait_expired(first_wait_at, entry, resets=(), now=None):
+    """Whether a wait has lasted too long (design 5.6): past the lab's max_wait_hours, or past an hour after the latest
+    of `resets`, the times the lab reported, when that is later. One further from the first wait than the longest window
+    is not believed: a reset slides on for as long as others keep the window full, and the wait must end. A wait whose
+    start or limit cannot be read is over."""
     now = time.time() if now is None else now
-    first, reset = seconds(first_wait_at), seconds(reset_at)
+    first = seconds(first_wait_at)
     hours = entry.get("max_wait_hours", proc.LAB_DEFAULTS["max_wait_hours"])
-    if first is None or first > now + HOUR or not number(hours):
+    if first is None or first > now + HOUR or not number(hours) or not number(hours * HOUR):
         return True
-    bound = first + hours * HOUR
-    if reset is not None and reset <= first + WINDOWS["7d"]:
-        bound = max(bound, reset + HOUR)
-    return now > bound
+    believed = [r for r in map(seconds, resets) if r is not None and r <= first + WINDOWS["7d"]]
+    return now > max([first + hours * HOUR, *(r + HOUR for r in believed)])
 
 
-def stage_start(central, project, project_name, lab, job, stage, agent, events, home=None, quota_dir=None, now=None,
-                life=7800):
+def stage_start(central, project, project_name, lab, job, stage, agent, events, home=None, quota_dir=None, now=None):
     """What an attempt of `agent` for a job in `stage` does on a lab other than claude (design 5.6), asked before each
     one with the project's parsed events.jsonl rows:
       ("run", ids)      one slot is reserved; stage_end() settles it, or lab_release(ids) when nothing started
@@ -336,20 +361,21 @@ def stage_start(central, project, project_name, lab, job, stage, agent, events, 
     if lab not in proc.LAB_ADAPTERS:
         return "stop", f"no adapter for lab {lab} in this HSF version"
     now = time.time() if now is None else now
-    waited = waits(events, job, stage)
+    # a row ahead of a clock that was set back starts no wait, the next one does; an unreadable time stays, and ends it
+    waited = [w for w in waits(events, job, stage) if (seconds(w.get("at")) or 0) <= now]
     hold = next((w for w in reversed(waited) if w.get("lab") == lab and (seconds(w.get("hold_until")) or 0) > now), None)
     if hold:  # the lab itself said when: trying sooner only takes another slot
         why = Refusal(hold.get("reason"), hold.get("reset_at"))
     else:
-        ids, why = lab_reserve(central, project, project_name, lab, job, agent, 1, home, quota_dir, now, life)
+        ids, why = lab_reserve(central, project, project_name, lab, job, agent, 1, home, quota_dir, now)
         if ids:
             return "run", ids
         if getattr(why, "final", False):
             return "stop", why
     if waited:
-        first, entry = waited[0].get("at"), proc.effective_labs(central, project)[lab]  # first: whatever lab it was for
-        reset = next((w.get("reset_at") for w in waited if w.get("lab") == lab), getattr(why, "reset_at", None))
-        if wait_expired(first, entry, reset, now):
+        first = min(waited, key=lambda w: seconds(w.get("at")) or 0).get("at")  # whatever lab it was for
+        resets = [w.get("reset_at") for w in waited if w.get("lab") == lab] + [getattr(why, "reset_at", None)]
+        if wait_expired(first, proc.effective_labs(central, project)[lab], resets, now):
             hours = "too many" if seconds(first) is None else int((now - seconds(first)) // HOUR)
             return "stop", f"waited {hours} hours in {stage} for {lab}, since {first}: {why}"
     return "wait", {"stage": stage, "agent": agent, "lab": lab, "reason": str(why),
@@ -364,19 +390,23 @@ def stage_end(lab, ids, row, stage, agent, home=None, now=None):
     under build, and this can take a lab away from every job."""
     check(lab)
     now = time.time() if now is None else now
-    lab_use(ids, home)
-    wait = {"stage": stage, "agent": agent, "lab": lab, "reset_at": None, "hold_until": None}
+    wait = None
     if row.get("class") == "config":
         why = f"the login was refused, or the CLI did not start, in a {agent} stage"
-        mark_down(lab, why, home)
-        return {**wait, "reason": f"lab {lab} is down: {why}; mend it, then `factory lab-reset {lab}`"}
-    if row.get("class") == "quota":
+        mark_down(lab, why, home)  # before the slot: a ledger that fails must not lose the marker
+        wait = {"reason": f"lab {lab} is down: {why}; mend it, then `factory lab-reset {lab}`", "reset_at": None,
+                "hold_until": None}
+    elif row.get("class") == "quota":
         reset = seconds(row.get("retry_not_before"))
         reset = stamp(reset) if reset is not None and now < reset <= now + WINDOWS["7d"] else None
         until = reset or stamp(now + HOUR)
-        return {**wait, "reason": f"lab {lab} reported its usage limit; held until {until}", "reset_at": reset,
+        wait = {"reason": f"lab {lab} reported its usage limit; held until {until}", "reset_at": reset,
                 "hold_until": until}
-    return None
+    try:
+        lab_use(ids, home)
+    except (OSError, ValueError):
+        pass  # the slot stays reserved, which counts as used, and the next reservation names the ledger's trouble
+    return wait and {"stage": stage, "agent": agent, "lab": lab, **wait}
 
 
 def flat_row(row):
@@ -392,7 +422,8 @@ def separation_problem(central, project, project_name):
     """Why `separation` would stop jobs under this config, naming the missing piece, or None (RM-088, design 5.3).
     proc.labs_problem() leaves this to route, which finds out one paid intake at a time; asked at the start of a run,
     after labs_problem, it refuses first. `required` asks route's own proc.separate() for every tier, surface and
-    grade a job can have, so the rule has one copy."""
+    grade a job can have, so the rule has one copy; it also refuses a builder whose family is `unverified`, which
+    separate() lets pass: no reviewer can be shown to be of another family than one nobody knows."""
     if why := proc.labs_problem(central, project, project_name):
         return why
     mode = proc.effective_separation(central, project)
@@ -416,7 +447,10 @@ def separation_problem(central, project, project_name):
                 where = f"surface_reviewers.{surface}" if "code" in extra else f"routing.{tier}"
                 cases.setdefault((extra.get("code", kinds["code"]), g["builder"], g.get("holdout")),
                                  (tier, f"{where} with grades.{grade}"))
+    eff = proc.effective_labs(central, project)
     for (code, builder, holdout), (tier, where) in cases.items():
+        if proc.ref_family(builder, eff) == "unverified":
+            return f"{where}: the builder {builder} is of an unverified family, which no reviewer is independent of"
         agents = {"version": 2, "builder": builder, "holdout": holdout, "reviewers": {"code": code}}
         try:
             proc.separate(agents, tier, central, project, project_name, proc.holdouts_on(project))

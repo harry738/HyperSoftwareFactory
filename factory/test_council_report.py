@@ -1,6 +1,6 @@
-"""RM-066, multi-lab design slice 9b: council_report.report() is council.report() with nothing counted for the council
-that the records do not show. Each case that must not count is first shown counted by council.report(), then not by
-council_report.
+"""RM-066, multi-lab design slice 9b: council_report.report() maps what the operator did as the design's table does
+(section 5.6), with nothing counted for the council that the records do not show, and survives a damaged row or record.
+Each case that must not count is first shown counted by council.report(), then not by council_report.
 
 Run from anywhere: python factory/test_council_report.py
 Fixture job folders only. No factory command, no model, no network.
@@ -27,7 +27,7 @@ class Jobs:
     run and job write them."""
 
     def __init__(self, tmp):
-        self.path, self.rows = Path(tmp), []
+        self.path, self.rows, self.raw = Path(tmp), [], []
 
     def row(self, at, job, old, new, rnd=1, **extra):
         self.rows.append({"at": at, "job": job, "from": old, "to": new, "round": rnd, **extra})
@@ -52,14 +52,23 @@ class Jobs:
         os.utime(f, (council._at(at).timestamp(),) * 2)
         self.row(at, job, "needs-human", "build", rnd)
 
-    def reject(self, job, at, by="@operator"):
+    def reject(self, job, at, by="@operator", why="no"):
         if by:
-            (self.path / job / "rejection.md").write_text(f"REJECTED\n\nBy {by} while the job was needs-human.\n\nno\n")
+            (self.path / job / "rejection.md").write_text(
+                f"REJECTED\n\nBy {by} while the job was needs-human.\n\n{why}\n")
         self.row(at, job, "needs-human", "rejected")
+
+    def merged_by_factory(self, job, at, rnd=1):
+        """`job merge` notes the merge it made in job.json, for `job watch`."""
+        (self.path / job / "job.json").write_text(json.dumps({"id": job, "stage": "merged", "watch": "green"}))
+        self.row(at, job, "merging", "merged", rnd)
+
+    def write(self):
+        (self.path / "events.jsonl").write_text("".join(ln + "\n" for ln in [*map(json.dumps, self.rows), *self.raw]))
 
     def reports(self, **kw):
         """(council.report's answer, council_report's) for the same folder."""
-        (self.path / "events.jsonl").write_text("".join(json.dumps(r) + "\n" for r in self.rows))
+        self.write()
         args = {"decision_days": 14, "now": NOW, **kw}
         return council.report(self.path, **args), council_report.report(self.path, **args)
 
@@ -70,6 +79,12 @@ def jobs(test):
             test(Jobs(tmp))
     run.__name__ = test.__name__
     return run
+
+
+def closed(how):
+    """What `job superseded` writes when it finds the issue closed."""
+    return (f"Issue #7 was closed{how}, and this job has no open PR of its own. Its unmerged work, if any, is archived "
+            "in the job's archive/ folder.")
 
 
 def outcomes(rep):
@@ -100,22 +115,87 @@ def test_the_design_table_reads_as_before(j):
 
 
 @jobs
-def test_a_merge_the_factory_made_is_not_the_operators(j):
-    j.council("a", "2026-03-01T00:00:00Z", MERGE)
-    j.row("2026-03-01T02:00:00Z", "a", "merging", "merged", 2)  # after CI feedback, merged unattended
-    old, new = j.reports()
-    assert outcomes(old) == {("a", 1): "MERGE"} and old["tally"] == {"agree": 1, "of": 1}
-    assert outcomes(new) == {("a", 1): "factory"} and new["tally"] == {"agree": 0, "of": 0} and new["factory"] == 1, new
+def test_a_merge_on_github_counts_from_any_stage(j):
+    """The table's second row. `job` saves the same row whichever stage it finds the PR merged in."""
+    stages = ("needs-human", "build", "gate", "review", "approve", "merging")
+    for stage in stages:
+        j.council(stage, "2026-03-01T00:00:00Z", MERGE)
+        (j.path / stage / "job.json").write_text(json.dumps({"id": stage, "stage": "merged"}))
+        j.row("2026-03-01T02:00:00Z", stage, stage, "merged")
+    _, new = j.reports()
+    assert set(outcomes(new).values()) == {"MERGE"} and new["tally"] == {"agree": len(stages), "of": len(stages)}, new
+    assert new["factory"] == 0, new
 
 
 @jobs
-def test_a_job_the_factory_closed_is_not_the_operators(j):
-    for job, by in (("a", "the factory"), ("b", None)):  # superseded elsewhere; no rejection.md to say who
-        j.council(job, "2026-03-01T00:00:00Z", ESCALATE)
-        j.reject(job, "2026-03-01T02:00:00Z", by)
+def test_a_merge_the_factory_made_is_not_the_operators(j):
+    j.council("a", "2026-03-01T00:00:00Z", MERGE)
+    j.merged_by_factory("a", "2026-03-01T02:00:00Z", 2)  # after CI feedback, merged unattended
     old, new = j.reports()
-    assert old["tally"] == {"agree": 2, "of": 2}
-    assert set(outcomes(new).values()) == {"factory"} and new["tally"] == {"agree": 0, "of": 0}, new
+    assert outcomes(old) == {("a", 1): "MERGE"} and old["tally"] == {"agree": 1, "of": 1}
+    assert outcomes(new) == {("a", 1): "undecided"} and new["tally"] == {"agree": 0, "of": 0}, new
+    assert new["factory"] == new["undecided"] == 1 and new["councils"][0]["factory"] is True, new
+
+
+@jobs
+def test_an_issue_closed_by_hand_is_the_operator_turning_the_job_down(j):
+    j.council("a", "2026-03-01T00:00:00Z", ESCALATE)
+    j.reject("a", "2026-03-01T02:00:00Z", "the factory", closed(" (GitHub reports no closing PR)"))
+    _, new = j.reports()
+    assert outcomes(new) == {("a", 1): "ESCALATE"} and new["tally"] == {"agree": 1, "of": 1}, new
+
+
+@jobs
+def test_a_job_another_pr_closed_is_not_the_operators(j):
+    for job, by, why in (("a", "the factory", closed(" by PR #9")), ("b", None, ""),  # b: no rejection.md to say who
+                         ("c", "the factory", "x"), ("d", "somebody", closed(" (GitHub reports no closing PR)"))):
+        j.council(job, "2026-03-01T00:00:00Z", ESCALATE)
+        j.reject(job, "2026-03-01T02:00:00Z", by, why)
+    old, new = j.reports()
+    assert old["tally"] == {"agree": 4, "of": 4}
+    assert set(outcomes(new).values()) == {"undecided"} and new["tally"] == {"agree": 0, "of": 0}, new
+    assert new["factory"] == 4, new
+
+
+def test_job_still_writes_what_is_read_here():
+    """The marks that tell the operator's decision from the factory's own are job's words, not this module's."""
+    source = (BIN / "job").read_text(encoding="utf-8")
+    for mark in ('job["watch"] = "pending"', "REJECTED\\n\\nBy @{operator()} while", "REJECTED\\n\\nBy the factory while",
+                 "was closed", "(GitHub reports no closing PR)"):
+        assert mark in source, mark
+
+
+@jobs
+def test_feedback_then_the_factorys_own_merge_is_rewrite(j):
+    j.council("a", "2026-03-01T00:00:00Z", REWRITE)
+    j.feedback("a", "2026-03-01T02:00:00Z")
+    j.merged_by_factory("a", "2026-03-01T03:00:00Z", 2)
+    _, new = j.reports()
+    assert outcomes(new) == {("a", 1): "REWRITE"} and new["tally"] == {"agree": 1, "of": 1}, new
+    assert new["factory"] == 0, new
+
+
+@jobs
+def test_a_skipped_council_is_never_scored(j):
+    d = j.path / "a" / "council" / "round-1"
+    d.mkdir(parents=True)
+    (d / "record.json").write_text(json.dumps({"job": "a", "round": 1, "started": "2026-03-01T00:00:00Z", "seats": {},
+                                               "skipped": "the daily budget is spent", "tally": None}))
+    j.row("2026-03-01T00:00:00Z", "a", "council", "needs-human")
+    j.row("2026-03-01T02:00:00Z", "a", "needs-human", "merged")
+    _, new = j.reports()
+    assert outcomes(new) == {("a", 1): "skipped"} and new["tally"] == {"agree": 0, "of": 0}, new
+    assert (new["skipped"], new["lost"]) == (1, 0), new
+
+
+@jobs
+def test_a_majority_the_tally_did_not_give_does_not_agree(j):
+    """Two seats said MERGE and one gave no answer, so run tallied ESCALATE: the council did not say MERGE."""
+    j.council("a", "2026-03-01T00:00:00Z", ["MERGE", "MERGE", "INVALID"])
+    j.row("2026-03-01T02:00:00Z", "a", "needs-human", "merged")
+    _, new = j.reports()
+    assert outcomes(new) == {("a", 1): "MERGE"} and new["tally"] == {"agree": 0, "of": 1}, new
+    assert new["seats"]["architect"]["agree"] == 1 and new["seats"]["product"]["invalid"] == 1, new
 
 
 @jobs
@@ -148,6 +228,82 @@ def test_a_lost_record_counts_against_the_council(j):
     assert outcomes(new) == {("a", 1): "MERGE", ("gone", 1): "MERGE", ("torn", 1): "MERGE"}, new
     assert new["lost"] == 2 and new["tally"] == {"agree": 1, "of": 3}, new
     assert [c.get("lost", False) for c in new["councils"]] == [False, True, True]
+
+
+@jobs
+def test_one_council_is_counted_once_whatever_its_record_says_of_itself(j):
+    for job, changes in (("none", {"round": None}), ("text", {"round": "1"}), ("list", {"round": [1]}),
+                         ("other", {"round": 7, "job": "elsewhere"}), ("jobs", {"job": ["jobs"]})):
+        j.council(job, "2026-03-01T00:00:00Z", MERGE)
+        f = j.path / job / "council" / "round-1" / "record.json"
+        f.write_text(json.dumps({**json.loads(f.read_text()), **changes}))
+        j.row("2026-03-01T02:00:00Z", job, "needs-human", "merged")
+    j.write()
+    new = council_report.report(j.path, now=NOW)
+    assert outcomes(new) == {(job, 1): "MERGE" for job in ("none", "text", "list", "other", "jobs")}, new
+    assert len(new["councils"]) == new["decided"] == 5 and new["tally"] == {"agree": 5, "of": 5}, new
+    assert new["lost"] == 0, new
+
+
+@jobs
+def test_a_damaged_row_or_record_never_ends_the_report(j):
+    j.council("a", "2026-03-01T00:00:00Z", MERGE)
+    j.row("2026-03-01T02:00:00Z", "a", "needs-human", "merged")
+    at = "2026-03-02T00:00:00Z"
+    for rnd in ([2], {"n": 1}, "2", None, True):
+        j.row(at, "b", "council", "needs-human", rnd)
+        j.row(at, "b", "needs-human", "build", 1)
+        j.row(at, "b", "needs-human", "build", rnd)
+        j.rows.append({"at": at, "job": "b", "type": "council", "event": "start", "round": rnd})
+    for job in (["a"], {}, None, 5, "", "..", "../a", "a\x00b"):
+        j.row(at, job, "needs-human", "build", 2)
+        j.row(at, job, "needs-human", "rejected", 2)
+    j.raw = ["[" * 100000, "null", "5", '"x"', "[1]", "{", "{}"]
+    for i, record in enumerate(("[" * 100000, "[1]", '"x"', "null", '{"started": 5}', '{"started": "junk"}')):
+        j.council(f"r{i}", at, MERGE)
+        (j.path / f"r{i}" / "council" / "round-1" / "record.json").write_text(record)
+    for i, part in enumerate(({"seats": ["x"]}, {"seats": {s: "MERGE" for s in SEATS}}, {"tally": "MERGE"},
+                              {"seats": {s: {"r2": "MERGE"} for s in SEATS}}, {"tally": {"position": ["MERGE"]}},
+                              {"seats": {s: {"r2": {"position": ["MERGE"]}} for s in SEATS}})):
+        j.council(f"p{i}", at, MERGE)  # what is left of it agrees with nothing
+        f = j.path / f"p{i}" / "council" / "round-1" / "record.json"
+        f.write_text(json.dumps({**json.loads(f.read_text()), **part}))
+    for job in [f"r{i}" for i in range(6)] + [f"p{i}" for i in range(6)]:
+        j.row("2026-03-02T02:00:00Z", job, "needs-human", "merged")
+    j.write()
+    with (j.path / "events.jsonl").open("ab") as f:
+        f.write(b'{"job": "\xff\xfe\n')
+    new = council_report.report(j.path, now=NOW)
+    assert new["lost"] == 6 and new["decided"] == 13 and new["tally"] == {"agree": 1, "of": 13}, new
+    assert all(o == "MERGE" for o in outcomes(new).values()), outcomes(new)
+    council_report.text(new)
+
+
+@jobs
+def test_a_signature_is_read_past_bytes_that_are_not_utf8(j):
+    """job writes these files in the host's own encoding, so a dash in the text need not be UTF-8."""
+    j.council("a", "2026-03-01T00:00:00Z", ESCALATE)
+    j.reject("a", "2026-03-01T02:00:00Z")
+    f = j.path / "a" / "rejection.md"
+    f.write_bytes(f.read_bytes() + b"not now \x97 later\n")
+    j.council("b", "2026-03-02T00:00:00Z", REWRITE)
+    j.feedback("b", "2026-03-02T02:00:00Z")
+    f = j.path / "b" / "feedback-1.md"
+    f.write_bytes(f.read_bytes() + b"again \x97 please\n")
+    os.utime(f, (council._at("2026-03-02T02:00:00Z").timestamp(),) * 2)
+    j.write()
+    new = council_report.report(j.path, now=NOW)
+    assert outcomes(new) == {("a", 1): "ESCALATE", ("b", 1): "REWRITE"} and new["tally"] == {"agree": 2, "of": 2}, new
+
+
+@jobs
+def test_feedback_whose_round_is_damaged_is_not_passed_over(j):
+    """Taken for a retry, it would leave the later merge to count for the council."""
+    j.council("a", "2026-03-01T00:00:00Z", MERGE)
+    j.feedback("a", "2026-03-01T02:00:00Z", rnd="2")
+    j.row("2026-03-01T03:00:00Z", "a", "needs-human", "merged", 2)
+    j.write()
+    assert outcomes(council_report.report(j.path, now=NOW)) == {("a", 1): "REWRITE"}
 
 
 @jobs
@@ -202,12 +358,14 @@ def test_last_n_counts_the_most_recent_and_lost_ones_too(j):
 def test_an_empty_folder_and_bad_days(j):
     _, new = j.reports()
     assert new["councils"] == [] and new["tally"] == {"agree": 0, "of": 0}
-    for days in (0, -1, True, "14", None):
+    for days in (0, -1, True, "14", None, float("nan"), float("inf"), 10 ** 400):
         try:
             council_report.report(j.path, decision_days=days, now=NOW)
         except ValueError:
             continue
         raise AssertionError(f"{days!r} was accepted")
+    j.council("a", "2026-03-01T00:00:00Z", MERGE)
+    assert outcomes(council_report.report(j.path, decision_days=4_000_000, now=NOW)) == {("a", 1): "open"}
 
 
 @jobs
@@ -215,9 +373,10 @@ def test_the_text_says_what_was_not_counted(j):
     j.council("a", "2026-03-01T00:00:00Z", MERGE, record=False)
     j.row("2026-03-01T02:00:00Z", "a", "needs-human", "merged")
     j.council("b", "2026-03-02T00:00:00Z", MERGE)
-    j.row("2026-03-02T02:00:00Z", "b", "merging", "merged")
+    j.merged_by_factory("b", "2026-03-02T02:00:00Z")
     text = council_report.text(j.reports()[1])
-    assert "tally  0/1 (0%)" in text and "lost 1" in text and "factory 1" in text and "open 0" in text, text
+    assert "tally  0/1 (0%)" in text and "lost 1" in text and "open 0" in text, text
+    assert "undecided 1 (1 ended by the factory)" in text, text
     assert "a round 1  tally -  -> MERGE" in text, text
 
 
@@ -243,11 +402,17 @@ def test_the_command_reads_only_and_refuses_what_it_does_not_know():
         assert res.returncode == 0 and json.loads(res.stdout)["tally"] == {"agree": 1, "of": 1}, res.stdout + res.stderr
         res = command(home, "demo")
         assert res.returncode == 0 and "tally  1/1 (100%)" in res.stdout, res.stdout + res.stderr
-        for args in ((), ("nope",), ("../demo",), ("demo", "--last", "0"), ("demo", "--write")):
+        def refused(*args):
             res = command(home, *args)
-            assert res.returncode == 1 and res.stderr and not res.stdout, (args, res)
-        (home / "config.json").write_text("[]")
-        assert command(home, "demo").returncode == 1
+            assert res.returncode == 1 and not res.stdout and len(res.stderr.splitlines()) == 1, (args, res)
+            assert res.stderr.startswith(("usage: ", "council-report: ")), (args, res)
+        for args in ((), ("nope",), ("../demo",), ("demo", "--last", "0"), ("demo", "--write"),
+                     ("demo", "--last", "\u00b2")):
+            refused(*args)
+        for conf in ("[]", "[" * 100000, '{"council": {"decision_days": Infinity}}',
+                     '{"council": {"decision_days": "x"}}'):
+            (home / "config.json").write_text(conf)
+            refused("demo")
         (home / "config.json").write_text(json.dumps({"council": {"decision_days": 30}}))
         assert {p: p.read_bytes() for p in home.rglob("*") if p.is_file()} == before
 

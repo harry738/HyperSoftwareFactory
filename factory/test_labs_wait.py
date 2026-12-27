@@ -93,21 +93,24 @@ def test_the_bound_and_either_side_of_it():
 
 def test_a_later_reset_moves_the_bound_to_an_hour_after_it():
     entry, reset = {"max_wait_hours": 2}, at(NOW + 3 * DAY)
-    assert labs.wait_expired(at(NOW), entry, reset, now=NOW + 3 * DAY + HOUR) is False
-    assert labs.wait_expired(at(NOW), entry, reset, now=NOW + 3 * DAY + HOUR + 1) is True
-    assert labs.wait_expired(at(NOW), entry, at(NOW + 60), now=NOW + 2 * HOUR) is False  # an earlier one shortens nothing
-    assert labs.wait_expired(at(NOW), entry, at(NOW + 60), now=NOW + 2 * HOUR + 1) is True
+    for resets in ([reset], [None, reset], [reset, at(NOW + HOUR)]):  # the latest, wherever it stands
+        assert labs.wait_expired(at(NOW), entry, resets, now=NOW + 3 * DAY + HOUR) is False, resets
+        assert labs.wait_expired(at(NOW), entry, resets, now=NOW + 3 * DAY + HOUR + 1) is True, resets
+    assert labs.wait_expired(at(NOW), entry, [at(NOW + 60)], now=NOW + 2 * HOUR) is False  # early: it shortens nothing
+    assert labs.wait_expired(at(NOW), entry, [at(NOW + 60)], now=NOW + 2 * HOUR + 1) is True
 
 
 def test_a_reset_past_the_longest_window_is_not_believed():
     for reset in (at(NOW + 7 * DAY + 1), "9999-01-01T00:00:00Z", "soon", None, 5):
-        assert labs.wait_expired(at(NOW), {"max_wait_hours": 2}, reset, now=NOW + 2 * HOUR + 1) is True, reset
+        assert labs.wait_expired(at(NOW), {"max_wait_hours": 2}, [reset], now=NOW + 2 * HOUR + 1) is True, reset
+        # and it does not hide one that is
+        assert labs.wait_expired(at(NOW), {"max_wait_hours": 2}, [reset, at(NOW + DAY)], now=NOW + DAY) is False, reset
 
 
 def test_a_wait_whose_start_or_limit_cannot_be_read_is_over():
     for first in (None, "", "yesterday", 5, at(NOW + DAY)):  # the last one is in the future: it would never run out
         assert labs.wait_expired(first, {}, now=NOW) is True, first
-    for hours in ("24", None, float("nan"), float("inf")):
+    for hours in ("24", None, float("nan"), float("inf"), 10 ** 400, 10 ** 307):  # the last two are past a float
         assert labs.wait_expired(at(NOW), {"max_wait_hours": hours}, now=NOW) is True, hours
 
 
@@ -160,7 +163,7 @@ def test_room_after_a_long_wait_runs():
     assert j.start(NOW + 3 * HOUR)[0] == "run"  # the slots aged out: the wait is over, whatever its age
 
 
-def test_the_reset_that_counts_is_the_one_the_wait_began_with():
+def test_a_reset_that_slides_past_the_longest_window_is_not_waited_for():
     j = Job(max_wait_hours=2)
     j.reading("7d", 0.95, NOW + 2 * DAY)
     what, row = j.start()
@@ -170,12 +173,93 @@ def test_the_reset_that_counts_is_the_one_the_wait_began_with():
     assert j.start(NOW + 2 * DAY + HOUR + 1)[0] == "stop"
 
 
+def test_the_latest_reset_the_lab_reported_is_waited_for():
+    """The first `wait` row can name the shorter window, or no reset at all."""
+    j = Job()  # max_wait_hours 24
+    both = {"5h": {"utilization": 0.99, "reset_at": at(NOW + 2 * HOUR)},
+            "7d": {"utilization": 0.99, "reset_at": at(NOW + 3 * DAY)}}
+    (j.quota / "codex.json").write_text(json.dumps(both), encoding="utf-8")
+    assert j.start()[1]["reset_at"] == at(NOW + 2 * HOUR)
+    what, row = j.start(NOW + 3 * HOUR)
+    assert what == "wait" and row["reset_at"] == at(NOW + 3 * DAY), row
+    assert j.start(NOW + 25 * HOUR)[0] == "wait" and j.start(NOW + 3 * DAY)[0] == "run"
+    j = Job()
+    (j.quota / "codex.json").write_text(json.dumps(both), encoding="utf-8")
+    j.start()
+    assert j.start(NOW + 25 * HOUR)[0] == "wait"  # the refusal in hand counts too, before any row names it
+    j = Job()
+    j.fill(NOW - 4 * HOUR)
+    assert j.start()[1]["reset_at"] is None  # full by its stage cap: the lab said nothing yet
+    ids = j.start(NOW + 2 * HOUR)[1]
+    assert j.end(ids, NOW + 2 * HOUR, **{"class": "quota", "retry_not_before": at(NOW + 3 * DAY)})["reset_at"]
+    assert j.start(NOW + 25 * HOUR)[0] == "wait" and j.start(NOW + 3 * DAY)[0] == "run"
+
+
+def test_a_window_that_never_empties_still_ends_the_wait():
+    j, when = Job(), NOW
+    while True:
+        j.reading("5h", 0.95, when + 5 * HOUR)  # filled again before every look
+        what, _ = j.start(when)
+        if what != "wait":
+            break
+        when += 4 * HOUR
+        assert when < NOW + 8 * DAY, "the wait slides on for ever"
+    assert what == "stop" and when > NOW + DAY, (what, when - NOW)
+
+
+def test_a_wait_row_ahead_of_the_clock_does_not_stop_the_job():
+    """The clock was set back after the row was logged: the wait is counted from the next row, not stopped."""
+    for ahead in (50 * 60, 2 * HOUR, 9 * DAY):
+        j = Job(max_wait_hours=3, max_stages_5h=9, max_stages_7d=1)
+        j.fill(NOW - 60)
+        j.events.append({"at": at(NOW + ahead), "job": "001", "type": "wait", "stage": "review", "lab": "codex",
+                         "reason": "x", "reset_at": None, "hold_until": at(NOW + ahead + HOUR)})
+        for when in (NOW, NOW + 3 * HOUR):
+            what, row = j.start(when)
+            assert what == "wait" and "max_stages_7d" in row["reason"], (ahead, when - NOW, row)
+        what, why = j.start(NOW + 3 * HOUR + 1)
+        assert what == "stop" and "waited 3 hours" in why, (ahead, why)
+
+
 def test_a_job_at_its_own_cap_stops_at_once():
     j = Job(max_stages_per_job=1)
     ids = j.start()[1]
     j.end(ids, **{"class": "ok"})
     what, why = j.start()  # the 5-hour window is full too: waiting for it could never help this job
     assert what == "stop" and "max_stages_per_job" in why, why
+
+
+def test_a_slot_that_was_never_settled_still_counts():
+    """Its run died, or its stage is still going: either way the lab was used."""
+    j = Job(max_stages_7d=1, max_stages_per_job=1)
+    assert j.start()[0] == "run"
+    for when in (7801, 8 * DAY):
+        what, why = j.start(NOW + when)
+        assert what == "stop" and "max_stages_per_job" in why, (when, what, why)
+    a = Job()
+    b = Job("project-beta", home=a.home)
+    assert a.start()[0] == "run"
+    assert b.start(NOW + 7801)[0] == "wait" and b.start(NOW + 5 * HOUR)[0] == "run"
+    assert labs.counts("codex", a.home, NOW + 5 * HOUR) == {"5h": 1, "7d": 2}
+
+
+def test_a_damaged_ledger_line_never_stops_a_job_as_its_own():
+    torn = '{"id": "abc", "lab": "codex", "proj\n' * 5
+    j = Job(max_stages_5h=100, max_stages_7d=100, max_wait_hours=2)  # max_stages_per_job 5
+    (j.home / "labs").mkdir()
+    (j.home / "labs" / "ledger.jsonl").write_text(torn, encoding="utf-8", newline="\n")
+    for when in (NOW, NOW + 2 * HOUR):  # it still holds the slots, and says why
+        what, row = j.start(when)
+        assert what == "wait" and "max_stages_per_job" in row["reason"], row
+        assert "ledger.jsonl" in row["reason"] and "cannot be read" in row["reason"], row
+    what, why = j.start(NOW + 2 * HOUR + 1)
+    assert what == "stop" and "waited 2 hours" in why and "cannot be read" in why, why
+    j = Job(max_stages_per_job=1)  # a job at its own cap by rows that can be read still stops at once
+    j.end(j.start()[1], **{"class": "ok"})
+    with (j.home / "labs" / "ledger.jsonl").open("a", encoding="utf-8", newline="\n") as f:
+        f.write(torn)
+    what, why = j.start()
+    assert what == "stop" and "has 1 stages" in why and "waited" not in why, why
 
 
 def test_a_removed_lab_stops_and_never_waits():
@@ -222,6 +306,12 @@ def test_an_unreadable_ledger_waits():
     (j.home / "labs" / "ledger.jsonl").write_bytes(b"\xff\xfe torn\n")
     what, row = j.start()
     assert what == "wait" and "cannot be read" in row["reason"], row
+    j = Job()
+    (j.home / "labs" / "labs.lock").mkdir(parents=True)  # nor locked
+    assert j.start()[0] == "wait"
+    j = Job()
+    (j.home / "labs").write_text("not a folder")
+    assert j.start()[0] == "wait"
 
 
 def test_another_labs_wait_counts_but_its_reset_does_not():
@@ -239,7 +329,7 @@ def test_another_labs_wait_counts_but_its_reset_does_not():
     j.events.append({"at": at(NOW), "job": "001", "type": "wait", "stage": "review", "lab": "gemini", "reason": "x",
                      "reset_at": None, "hold_until": None})
     assert j.start(NOW + 3 * HOUR)[0] == "wait"
-    j.reading("7d", 0.95, NOW + 4 * DAY)
+    j.reading("7d", 0.95, NOW + 10 * DAY)
     assert j.start(NOW + 2 * DAY + HOUR)[0] == "wait"
     assert j.start(NOW + 2 * DAY + HOUR + 1)[0] == "stop"
 
@@ -282,6 +372,26 @@ def test_a_refused_login_marks_the_lab_down_for_every_job():
     assert j.start(NOW + 2 * HOUR + 1)[0] == "stop"
     labs.reset("codex", home=j.home)
     assert other.start(NOW + 120)[0] == "run"
+
+
+def test_a_ledger_that_cannot_be_settled_loses_neither_the_marker_nor_the_wait():
+    def torn(folder):
+        (folder / "ledger.jsonl").write_bytes(b"\xff\xfe\n")
+
+    def not_replaced(folder):  # a full disk, or on Windows any other open handle
+        (folder / "ledger.part").mkdir()
+    for damage in (torn, not_replaced):
+        for cls in ("config", "quota", "ok"):
+            j = Job()
+            ids = j.start()[1]
+            before = (j.home / "labs" / "ledger.jsonl").read_bytes()
+            damage(j.home / "labs")
+            row = j.end(ids, **{"class": cls, "retry_not_before": at(NOW + 4 * HOUR)})
+            assert (labs.down("codex", j.home) is not None) == (cls == "config"), (damage, cls)
+            assert (row is None) == (cls == "ok"), (damage, cls, row)
+            assert cls != "quota" or row["hold_until"] == at(NOW + 4 * HOUR), row
+            (j.home / "labs" / "ledger.jsonl").write_bytes(before)  # mended: the stage that ran is still counted
+            assert labs.counts("codex", j.home, NOW + 3 * HOUR) == {"5h": 1, "7d": 1}, (damage, cls)
 
 
 def test_a_far_usage_limit_holds_the_stage_until_its_reset():
