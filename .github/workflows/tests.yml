@@ -58,6 +58,7 @@ jobs:
             git cat-file -e "${GITHUB_SHA}^{commit}" || return 1
             tmp=$(mktemp)
             # git diff without --exit-code exits 0 whether or not paths differ.
+            # rename-ok: R and C records are read with both their paths below
             git diff --name-status -z "$base" "$GITHUB_SHA" > "$tmp" || return 1
             docs_only=true
             count=0
