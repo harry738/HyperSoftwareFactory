@@ -8,6 +8,7 @@ No network, token, gh or claude: factory/bin/run and factory/bin/job are stand-i
 import json
 import os
 import shlex
+import subprocess
 import sys
 import time
 from contextlib import contextmanager
@@ -92,6 +93,17 @@ print("making it")
 print(name)
 '''
 
+PROC = '''"""A stand-in for factory/bin/proc.py: proc.py launch count <job> <json cmd>"""
+import json, os, sys
+from pathlib import Path
+home, project = Path(os.environ["FACTORY_HOME"]), os.environ["FACTORY_PROJECT"]
+plan = json.loads((home / "plan.json").read_text())[project]
+with (home / f"calls-{project}").open("a") as f:
+    f.write(" ".join(["proc.py", *sys.argv[1:]]) + "\\n")
+print(plan.get("count", "0"))
+sys.exit(2 if "count" in plan.get("fails", []) else 0)
+'''
+
 ON = {"enabled": True, "max_jobs": 2, "host_cpus": 24, "host_memory_mb": 49152}  # room for three jobs of 8 and 16384
 
 
@@ -113,6 +125,7 @@ def factory(settings=None, **plans):
     engine.mkdir()
     put(engine, "run", RUN)
     put(engine, "job", JOB)
+    put(engine, "proc.py", PROC)
     real, scheduler.BIN = scheduler.BIN, engine
     loop = scheduler.Loop(top, folder)
     try:
@@ -618,16 +631,148 @@ def test_state_that_turns_unreadable_stops_dispatch():
 def test_the_loop_needs_the_modes_it_calls():
     docker, local = {"runner": "docker"}, {}
     with factory(demo={}) as loop:
-        put(scheduler.BIN, "launcher", '"""A launcher that enforces containers_per_job."""')
+        put(scheduler.BIN, "launcher", '"""A launcher that enforces containers_per_job and answers `count`."""')
         assert scheduler.missing(docker) == scheduler.missing(local) == []
         put(scheduler.BIN, "launcher", '"""A launcher."""\ncontainers_per_job = 4')
-        assert scheduler.missing(docker) == ["launcher: containers_per_job"] and scheduler.missing(local) == []
+        assert scheduler.missing(docker) == ["launcher: containers_per_job", "launcher: `count`"]
+        assert scheduler.missing(local) == []
         put(scheduler.BIN, "run", '"""run [<issue>]"""')
         put(scheduler.BIN, "job", '"""job queue [<issue>]"""')
         assert scheduler.missing(local) == ["run: --worker", "run: --preamble", "run: --room", "job: queue --read",
                                             "job: FACTORY_WORKER_OWNER"]
         assert "run: --worker" in refused(scheduler.serve, loop.home)
         assert not (loop.folder / "status.json").exists() and calls(loop, "demo") == []
+
+
+# ---- Slice 7a: crashes ----
+
+
+def expire(loop, project, job="001-page", owner=None):
+    """Let the claim of a job run out, as it does when nothing renews it."""
+    path = loop.home / "work" / project / "jobs" / "claims" / f"{job}.json"
+    row = json.loads(path.read_text())
+    path.write_text(json.dumps({**row, "expires_at": time.time() - 1, "owner": owner or row["owner"]}))
+
+
+def kill(loop):
+    for child in loop.children.values():
+        child.kill()
+        child.wait()
+
+
+def test_a_killed_worker_is_recovered():
+    with factory(demo={"issues": [1], "count": "2"}) as loop:
+        loop.tick()
+        put(loop.home / "work/demo/jobs/001-page", "job.json", {"id": "001-page", "issue": 1, "stage": "gate"})
+        first, = loop.children
+        kill(loop)
+        loop.tick()
+        row, = rows(loop, "exit")
+        assert (row["code"], row["kind"], row["stage"], row["owner"]) == (7, "crash", "gate", first), row
+        assert claims(loop, "demo") == {"001-page": first} and running(loop) == []
+        assert rows(loop, "refuse")[-1]["why"] == f"held by {first}", "it waits for the claim to expire"
+        asked = "proc.py launch count 001-page []"
+        assert asked not in calls(loop, "demo")
+        expire(loop, "demo")
+        for count in ("2", "", "none", "0\n0", "-0", "00"):  # whatever is not the one word 0 is no proof
+            replan(loop, "demo", count=count)
+            loop.tick()
+            assert running(loop) == [] and claims(loop, "demo") == {"001-page": first}, count
+            assert "containers" in rows(loop, "refuse")[-1]["why"], count
+        replan(loop, "demo", count="0", fails=["count"])  # what today's launcher does: it refuses the role
+        loop.tick()
+        assert running(loop) == [] and asked in calls(loop, "demo") and rows(loop, "reclaim") == []
+        replan(loop, "demo", fails=[])
+        loop.tick()
+        second, = loop.children
+        assert running(loop) == [("demo", "001-page")] and rows(loop, "dispatch")[-1]["stage"] == "gate"
+        assert claims(loop, "demo") == {"001-page": second} and second != first
+        assert [(r["job"], r["owner"], r["expired_owner"]) for r in rows(loop, "reclaim")] == [
+            ("001-page", second, first)]
+
+
+def test_a_crashed_job_needs_the_proof_though_its_claim_is_gone():
+    with factory(demo={"issues": [1], "work": "die", "count": "1"}) as loop:
+        loop.tick()
+        ended(loop)
+        loop.reap()
+        (loop.home / "work/demo/jobs/claims/001-page.json").unlink()  # `factory run` drops expired claims at its start
+        loop.tick()
+        assert running(loop) == [] and "containers" in rows(loop, "refuse")[-1]["why"]
+
+
+def test_without_containers_no_process_of_the_dead_worker_may_be_left():
+    with factory({"max_jobs": 1}, demo={"issues": [1], "work": "die"}) as loop:
+        put(loop.home, "config.json", {"runner": "local", "scheduler": {"enabled": True}})
+        loop.tick()
+        ended(loop)
+        owner, = loop.children
+        # Windows: what a worker started dies with it, so there is nothing to look for.
+        left = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True,
+                                env={**os.environ, "FACTORY_WORKER_OWNER": owner})
+        try:
+            loop.reap()
+            expire(loop, "demo")
+            loop.tick()
+            assert running(loop) == ([("demo", "001-page")] if proc.WINDOWS else [])
+            if proc.WINDOWS:
+                return
+            assert f"process {left.pid}" in rows(loop, "refuse")[-1]["why"]
+        finally:
+            left.kill()
+            left.wait()
+        expire(loop, "demo", owner="run-1-ab")  # not one of the scheduler's: nothing marks what it started
+        loop.tick()
+        assert running(loop) == [] and "cannot be told" in rows(loop, "refuse")[-1]["why"]
+        expire(loop, "demo", owner=owner)
+        loop.tick()
+        assert running(loop) == [("demo", "001-page")]
+
+
+def test_a_traceback_is_a_crash():
+    with factory(demo={}) as loop, at(T):
+        for result in ({"code": 7, "kind": "crash", "why": "KeyError: 'x'"}, None):
+            owner, row = after_result(loop, result)
+            assert (row["code"], row["kind"]) == (7, "crash") and claims(loop, "demo") == {"001-page": owner}
+        entry = scheduler.read(loop.folder, "backoff.json")["demo/001-page"]
+        assert (entry["failures"], entry["crashes"]) == (0, 2), entry  # never a failed stage
+        after_result(loop, {"code": 6, "kind": "drained"})
+        assert scheduler.read(loop.folder, "backoff.json")["demo/001-page"]["crashes"] == 2
+        after_result(loop, {"code": 7, "kind": "crash"}, stage="gate")
+        entry = scheduler.read(loop.folder, "backoff.json")["demo/001-page"]
+        assert (entry["stage"], entry["crashes"]) == ("gate", 1), "another stage starts a new count"
+
+
+def test_a_job_that_keeps_crashing_goes_to_a_person():
+    for most, crashes in ((2, 3), (0, 1)):
+        with factory({"max_reclaims": most}, demo={"issues": [1], "work": "die", "count": "0"}) as loop:
+            for n in range(crashes):
+                loop.tick()
+                assert len(rows(loop, "dispatch")) == n + 1 and rows(loop, "reclaim-limit") == []
+                ended(loop)
+                loop.reap()
+                expire(loop, "demo")
+            replan(loop, "demo", count="1")
+            loop.tick()
+            assert job_json(loop, "demo")["stage"] == "build", "not while its containers may run"
+            replan(loop, "demo", count="0")
+            loop.tick()
+            job = job_json(loop, "demo")
+            assert (job["stage"], job["why"]) == ("needs-human", f"the worker crashed {crashes} times in build"), job
+            assert [r["why"] for r in rows(loop, "reclaim-limit")] == [job["why"]] and claims(loop, "demo") == {}
+            loop.tick()
+            assert len(rows(loop, "dispatch")) == crashes and scheduler.read(loop.folder, "backoff.json") == {}
+
+
+def test_a_crash_count_that_is_not_valid_refuses():
+    entry = {"stage": "build", "failures": 0, "next_at": T}
+    with factory(demo={}) as loop:
+        for bad in ({"crashes": 0}, {"crashes": "3"}, {"crashes": None}, {"crashed": 7}, {"crashed": "../x"}):
+            put(loop.folder, "backoff.json", {"demo/001-page": {**entry, **bad}})
+            assert next(iter(bad)) in refused(scheduler.read, loop.folder, "backoff.json"), bad
+        for good in ({}, {"crashes": 3, "crashed": "sched-1-ab-1"}):
+            put(loop.folder, "backoff.json", {"demo/001-page": {**entry, **good}})
+            assert scheduler.read(loop.folder, "backoff.json") == {"demo/001-page": {**entry, **good}}
 
 
 if __name__ == "__main__":

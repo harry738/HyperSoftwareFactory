@@ -14,7 +14,7 @@ Its state is in $FACTORY_HOME/work/.scheduler/, a name no project can have:
   workers.json    owner -> project, job, pid, started, footprint: the workers it started
   pauses.json     a project's name, or "all" for every project -> why, kind, until (null: until the operator resumes);
                   what is paused for a second reason too has that one under <name>/<kind>
-  backoff.json    project/job -> stage, failures, next_at
+  backoff.json    project/job -> stage, failures, next_at; and crashes, crashed (the last owner) once a worker crashed
   events.jsonl    one row per event, appended under events.lock
   status.json     what runs, what waits and why, rewritten at every tick for the dashboard
   results/        <owner>.json: how a worker ended, {"owner", "job", "code", "kind", "until", "why", "at"}, which it
@@ -32,6 +32,11 @@ let through: not in backoff, within max_jobs and the declared host, with budget 
 worker's owner name. The worker gets that name as FACTORY_WORKER_OWNER and the lease as FACTORY_LEASE_SECONDS. The
 scheduler holds work/<project>/run.lock for as long as a worker runs, so `factory run` is refused beside it. It never
 runs a stage, never writes job.json and never imports run.
+
+A worker that ends without a valid result file crashed. Its claim is left to expire, and its job starts again, in the
+stage it was in, only once nothing that worker started is left: the launcher counts no container of the job or, without
+docker, no process carries the worker's owner name. No answer is not a yes. A job that fails or crashes too often goes
+to the operator (`job stop`), and `job retry` brings it back.
 """
 
 import bisect
@@ -100,6 +105,7 @@ STATE = {  # state file -> (what its keys look like, each field of an entry and 
     "backoff.json": (_match(f"(?:{proc.PROJECT_NAME})/{JOB}"), {"stage": _text, "failures": _whole(0),
                                                                 "next_at": _epoch}),
 }
+CRASHES = {"crashes": _whole(1), "crashed": _match(OWNER)}  # of a backoff.json entry, once a worker of the job crashed
 
 
 def _check(path, data):
@@ -112,6 +118,9 @@ def _check(path, data):
         for field, valid in fields.items():
             if field not in entry or not valid(entry[field]):
                 raise Refused(f"{path}: {k}: {field} is missing or not valid")
+        for field in CRASHES if path.name == "backoff.json" else ():
+            if field in entry and not CRASHES[field](entry[field]):
+                raise Refused(f"{path}: {k}: {field} is not valid")
         if path.name == "pauses.json":
             scope, _, kind = k.partition("/")
             if (entry["kind"], scope == ALL) not in EXIT_PAUSES.values() or kind not in ("", entry["kind"]):
@@ -489,13 +498,13 @@ BIN = Path(__file__).resolve().parent  # tests point it at stand-ins
 PYTHON = [sys.executable, "-X", "utf8"]  # Windows: with it, proc.setup() needs no second process
 TICK, PREAMBLE_EVERY, HOLD = 15, 300, 600  # seconds
 TIMEOUTS = {"run --preamble": 300, "run --room": 30, "job queue": 30, "job create": 600, "job advance": 60,
-            "job stop": 30, "pr.max_open": 60}
+            "job stop": 30, "pr.max_open": 60, "launch count": 30}
 KINDS = {0: "done", 1: "failed", 3: "daily", 4: "quota", 5: "lost", 6: "drained", 7: "crash", 8: "ci",
          9: "daily-held", 10: "wait", 11: "isolation"}  # a worker's exit codes
 CRASH, KEEPS_CLAIM = 7, (5, 7)  # lost: the claim is another's; crash: it holds the job until it expires
 ACTIONS = ("new", "resume", "hold", "wait", "skip")  # the first column of `job queue`
 NEEDS = {"run": ("--worker", "--preamble", "--room"), "job": ("queue --read", "FACTORY_WORKER_OWNER"),
-         "launcher": ("containers_per_job",)}
+         "launcher": ("containers_per_job", "`count`")}
 TROUBLE = (Refused, OSError, ValueError, RecursionError)  # what one project's files or commands can raise
 MAX_OPEN = """
 import json, sys
@@ -517,6 +526,21 @@ def missing(central):
 def _last_line(*texts):
     """The last line that says something, of the first text that has one."""
     return next((t.strip().splitlines()[-1][:300] for t in texts if t.strip()), "it said nothing")
+
+
+def _processes(owner):
+    """The pids of the live processes that carry a worker's owner name: the worker and all it started, in whatever
+    session. None when that cannot be told: there is no /proc, or this owner is not one the scheduler gave.
+    ponytail: it does not see a process that cleared its environment or that is hidden from this user. Without docker
+    only one job runs at a time; containers are counted by the launcher."""
+    if not (owner.startswith("sched-") and os.path.exists("/proc/self/environ")):
+        return None
+    pids = []
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        with suppress(OSError):  # it has ended, or it is another user's
+            if f"FACTORY_WORKER_OWNER={owner}".encode() in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0"):
+                pids.append(pid)
+    return pids
 
 
 class Loop:
@@ -701,12 +725,14 @@ class Loop:
         name = job or f"#{issue}"
         if self.held.get((project, issue), 0) > now():
             return False
-        entry = read(self.folder, "backoff.json").get(f"{project}/{job}")
-        if entry and entry["failures"] >= self.settings["max_failed_dispatches"]:
-            return self.hand_over(project, job, "fail-limit",
-                                  f"the job failed {entry['failures']} dispatches in {stage}")
-        if entry and entry["next_at"] > now():
-            return False
+        if entry := read(self.folder, "backoff.json").get(f"{project}/{job}"):
+            failures, crashes = entry["failures"], entry.get("crashes", 0)
+            if failures >= self.settings["max_failed_dispatches"]:
+                return self.hand_over(project, job, "fail-limit", f"the job failed {failures} dispatches in {stage}")
+            if crashes > self.settings["max_reclaims"]:
+                return self.hand_over(project, job, "reclaim-limit", f"the worker crashed {crashes} times in {stage}")
+            if entry["next_at"] > now():
+                return False
         size, workers = footprint(self.central, config, self.settings), self.workers().values()
         why = fits([w["footprint"] for w in workers], size, self.settings)[1]
         if len(workers) >= self.settings["max_jobs"]:
@@ -750,12 +776,34 @@ class Loop:
         os.environ["FACTORY_POLICY"] = proc.record_policy(self.home, project, self.central, config)
         with claim._locked(self.jobs(project), job) as (_, row):
             pass
-        took = False
-        if not row:
-            took, row = claim.claim(self.jobs(project), job, owner, self.settings["lease_seconds"])
+        if row and row["expires_at"] > time.time():
+            return self.refuse(project, name, f"held by {row['owner']}")
+        # A run drops expired claims when it starts, so the crashed owner is in backoff.json too.
+        crashed = row["owner"] if row else read(self.folder, "backoff.json").get(f"{project}/{job}", {}).get("crashed")
+        if why := crashed and self.leftovers(project, job, crashed):
+            return self.refuse(project, name, why)
+        took, row = claim.claim(self.jobs(project), job, owner, self.settings["lease_seconds"])
         if not took:
             return self.refuse(project, name, f"held by {row['owner']}")
+        if row:
+            log(self.folder, "reclaim", project=project, job=job, owner=owner, expired_owner=row["owner"])
         return owner
+
+    def leftovers(self, project, job, owner):
+        """Why something that a crashed worker started may still work on its job, or None once nothing does: an
+        expired claim is no proof of that."""
+        if self.central.get("runner") == "docker":
+            code, out, err = self.call(project, "launch count", argv=[*PYTHON, str(BIN / "proc.py"), "launch", "count",
+                                                                      job, "[]"])
+            if code == 0 and out.strip() == "0":
+                return None
+            return f"{owner} crashed, and its containers may still run: the launcher said {_last_line(err, out)!r}"
+        if proc.WINDOWS:  # Windows: proc.setup()'s job object killed what the worker started
+            return None
+        pids = _processes(owner)
+        if pids is None:
+            return f"{owner} is gone, and whether what it started still runs cannot be told: `factory run` can take it"
+        return f"{owner} crashed, and process {', '.join(pids)} that it started still runs" if pids else None
 
     def spawn(self, project, job, owner):
         """Start a worker. Off Windows it holds the project's run lock too, so the lock outlives this process with
@@ -838,6 +886,8 @@ class Loop:
                 backoff[key] = {**entry, "failures": n, "next_at": now() + min(300 * 2 ** (n - 1), 3600)}
             elif code == 10:
                 backoff[key] = {**entry, "next_at": now() + HOLD}
+            elif code == CRASH:
+                backoff[key] = {**entry, "crashes": entry.get("crashes", 0) + 1, "crashed": owner}
         log(self.folder, "exit", project=project, job=job, owner=owner, code=code, kind=KINDS[code], stage=stage,
             why=why, until=until)
         if code not in KEEPS_CLAIM:
