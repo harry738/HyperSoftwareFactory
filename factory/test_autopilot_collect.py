@@ -183,6 +183,18 @@ def test_one_ref_is_one_signal_of_the_first_kind():
     found = by_ref(collect()[1])
     assert {r: s["kind"] for r, s in found.items()} == {"#4": "ci", "#40": "grading"}
     assert "reverted" in found["#40"]["title"], found["#40"]  # the worse verdict wins
+    gh([issue(40, "The operator's own words")])  # an operator signal, read before the grading: still the grading's
+    assert [(s["ref"], s["kind"]) for s in collect()[1]] == [("#40", "grading")]
+
+
+def test_the_projects_own_queue_label_is_the_one_that_counts():
+    fresh()
+    write(CONF / "config.json", {**CONFIG, "labels": {"queue": "build-me"}})
+    gh([issue(1, labels=["build-me"]), issue(2, labels=["factory"])])
+    assert [s["ref"] for s in collect()[1]] == ["#2"]
+    for labels in (["build-me"], {"queue": ["build-me"]}):
+        write(CONF / "config.json", {**CONFIG, "labels": labels})
+        refused(collect, "labels")
 
 
 # AC-3: which stopped jobs are failures.
@@ -199,10 +211,11 @@ def test_a_job_waiting_for_the_operators_merge_is_not_a_failure():
     make_job("007-approved-then-closed", "needs-human", approved, pr=27)
     make_job("008-building", "build", pr=28)
     make_job("009-merged", "merged", approved, pr=29)
-    gh(prs={"21": "OPEN", "22": "OPEN", "26": "MERGED", "27": "CLOSED"})
+    make_job("010-approved-then-stopped", "needs-human", approved, pr=30, stopped_in="review")
+    gh(prs={"21": "OPEN", "22": "OPEN", "26": "MERGED", "27": "CLOSED", "30": "OPEN"})
     found = by_ref(collect()[1])
     assert sorted(found) == ["job:002-escalated", "job:003-no-pr", "job:004-asked", "job:005-rejected",
-                             "job:007-approved-then-closed"], sorted(found)
+                             "job:007-approved-then-closed", "job:010-approved-then-stopped"], sorted(found)
     assert "The gate failed twice." in found["job:002-escalated"]["text"]
     assert "See the log" not in found["job:002-escalated"]["text"]
     assert "stopped in spec" in found["job:003-no-pr"]["text"]
@@ -249,7 +262,11 @@ def test_a_read_that_is_not_whole_appends_nothing():
     for fake, says in (({"fail": ["issue list"]}, "issue list"), ({"fail": ["api user"]}, "api user"),
                        ({"fail": ["pr view"]}, "pr view"), ({"login": ""}, "who the operator is"),
                        ({"raw": "not json"}, "issue list"), ({"raw": "{}"}, "issue list"),
-                       ({"raw": '[{"number": "1"}]'}, "issue list"),
+                       ({"raw": '[{"number": "1"}]'}, "issue list"), ({"raw": "[" * 200_000}, "issue list"),
+                       *(({"raw": json.dumps([{**one, **odd}])}, "issue list") for odd in (
+                           {"author": {"login": ["x"]}}, {"author": "x"}, {"body": {"a": 1}}, {"title": None}, {"url": None},
+                           {"labels": [{"name": ["x"]}]}, {"labels": None}, {"number": True})),
+                       ({"prs": {"22": None}}, "pr view"), ({"prs": {"22": ["OPEN"]}}, "pr view"),
                        ({"issues": [issue(n) for n in range(1, ap.LIMIT + 1)]}, "the limit")):
         gh(**{**fine, **fake})
         refused(collect, says)
@@ -263,7 +280,13 @@ def test_a_local_record_that_cannot_be_read_stops_the_step():
                        (JOBS / "stopped-checks.json", "[1]"), (JOBS / "grading.jsonl", '{"pr": 1'),
                        (JOBS / "grading.jsonl", '{"pr": 1, "grade": "clean"}'),  # cut short: no newline
                        (JOBS / "grading.jsonl", '{"grade": "reverted"}\n'), (STATE / "grades.jsonl", "[]\n"),
-                       (STATE / "signals.jsonl", '{"id": "S-1"}\n')):
+                       (STATE / "grades.jsonl", '{"outcome": "ok: hot-fixed", "pr": 1, "job": ["x"]}\n'),
+                       (STATE / "grades.jsonl", '{"pr": ' + "[" * 200_000 + "\n"),
+                       (JOBS / "001-a" / "job.json", '{"id": "001-a", "stage": "build", "followup_issue": 5}'),
+                       (JOBS / "001-a" / "job.json", "[" * 200_000), (JOBS / "stopped-checks.json", '{"a": 5}'),
+                       (STATE / "signals.jsonl", '{"id": "S-1"}\n'),
+                       (STATE / "signals.jsonl", json.dumps({"id": "S-2026-12-06-" + "9" * 5000, "kind": "ci", "ref": "x"}) + "\n"),
+                       (STATE / "signals.jsonl", '{"id": "S-2026-12-06-001", "kind": ["ci"], "ref": "x"}\n')):
         fresh()
         gh([issue(1)])
         write(path, text)
@@ -288,6 +311,9 @@ def test_signal_text_is_scrubbed_before_a_model_can_see_it():
     row, found = collect()
     shown = json.dumps([found, lines(STATE / "signals.jsonl")], ensure_ascii=False)
     assert "ghp_" not in shown and "@someone" not in shown and HOME.as_posix() not in shown and "\u202e" not in shown
+    gh([issue(1, "Half \ud83d", body="a pair cut in half: \udfff.")])  # valid JSON, and no file can hold it as UTF-8
+    _, found = collect()
+    assert "cut in half: ?." in found[0]["text"] and ap.signals_md(found)[0].encode("utf-8")
 
 
 if __name__ == "__main__":

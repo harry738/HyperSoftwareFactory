@@ -66,7 +66,7 @@ line, with nothing in front of it. Other text in the file is ignored.
   draft it must be a file. A `PASS` without that counts as a `FAIL`.
 - Write each number exactly once. A missing number and a number written twice
   both count as a `FAIL`. Do not quote a verdict line anywhere else in the
-  file.
+  file. For a draft, use no number past its last criterion.
 
 When you're done, reply with one line: how many you passed and how many you
 failed.

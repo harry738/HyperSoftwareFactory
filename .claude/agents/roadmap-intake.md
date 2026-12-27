@@ -51,17 +51,19 @@ item. For each signal, ask in this order:
 ```
 
 All four keys are required, a list may be empty, and no other key is allowed
-anywhere. The script drops an entry that breaks one of these rules:
+anywhere. A file with more than 200 entries in all is thrown away whole. The
+script drops an entry that breaks one of these rules:
 
-- `signals`: one or more ids from `signals.md`. The signals of one `add` must
-  all be of one kind; `ci` and `grading` count as the same kind.
+- `signals`: one or more ids from `signals.md`, each once. The signals of one
+  `add` must all be of one kind; `ci` and `grading` count as the same kind.
 - `title`: one plain line of at most 200 characters that says what will be true
   when the work is done. No links, no markup, no `@name`, no local path, and
   not the title of an item that exists.
 - `value`: 1 to 5. `effort`: 1, 2, 3, 5, 8 or 13. `confidence`: 0 to 0.7, how
   sure you are that the work is worth its value. Do not round up to look sure:
   the script lowers it further by how earlier proposals turned out.
-- `depends_on`: ids of items in `roadmap.json` that must be done first.
+- `depends_on`: ids of items in `roadmap.json` that must be done first, each
+  once.
 - `stage`: leave it out, or give the last stage in `roadmap.json`.
 - `rewrite` and `supersede`: only an open item whose `notes` start with
   `autopilot:`, that is not `pinned` and not `never_queue`, and only once per

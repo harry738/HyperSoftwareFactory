@@ -17,7 +17,8 @@ DAY = "2026-12-06"
 BOOK = STATE / "proposals" / f"{DAY}.json"
 LEDGER = CONF / "roadmap.revisions.jsonl"
 EXPORT = TMP / "export"  # stands for the read-only export of origin/<base> a stage reads
-write(EXPORT / "src" / "export.py", "pass\n")
+for path in ("src/export.py", "docs/my file.md", "docs/a[1] (b).md"):
+    write(EXPORT / path, "pass\n")
 
 
 def item(name, **changes):
@@ -40,7 +41,7 @@ def roadmap(items=None, day="2026-12-01", **top):
                                   "scoring": {"value": 1, "confidence": 1, "effort": 1}, "items": items, **top})
     write(CONF / "roadmap.status.json", {"version": 1, "items": [
         {"id": i["id"], "status": "planned", "evidence": "none", "rank": n, "ready": i["closed"] is None and not i["never_queue"]}
-        for n, i in enumerate(items, 1)]})
+        for n, i in enumerate(items, 1)], "missing": [], "unmapped": [], "mismatches": []})
     ids = {i["id"] for i in items}
     added = [i for i in ADDED if i["id"] in ids]
     write(LEDGER, json.dumps({"rev": 1, "time": f"{day}T00:00:00Z", "before": {i["id"]: None for i in added},
@@ -145,7 +146,9 @@ def test_the_run_log_counts_too_and_an_unreadable_one_refuses():
     row = {"time": f"{DAY}T01:00:00Z", "step": "propose", "outcome": "failed", "stages": 1}
     for changes, outcome in (({}, "skipped"), ({"stages": None}, "skipped"), ({"time": None}, "skipped"),
                              ({"stages": 0, "outcome": "refused"}, "ok"), ({"time": "2026-12-05T23:59:59Z"}, "ok"),
-                             ({"step": "review"}, "ok")):
+                             ({"step": "review"}, "ok"), ({"stages": False}, "skipped"),
+                             ({"time": 1796523000}, "skipped"), ({"time": ["2026-12-05T23:59:59Z"]}, "skipped"),
+                             ({"time": "5 December"}, "skipped"), ({"time": "2026-12-07T00:00:00Z"}, "skipped")):
         start()
         write(STATE / "runs.jsonl", json.dumps({**row, **changes}) + "\n")
         assert propose(proposal())["outcome"] == outcome, changes
@@ -155,6 +158,16 @@ def test_the_run_log_counts_too_and_an_unreadable_one_refuses():
         stage = Stage(proposal())
         refused(lambda: propose(stage), "runs.jsonl")
         assert stage.calls == [] and not BOOK.exists()
+
+
+def test_a_clock_that_goes_back_gives_no_second_day():
+    start()
+    stage = Stage(proposal())
+    propose(stage, now=NOW + timedelta(days=1))
+    refused(lambda: propose(stage), "clock")
+    start(day="2026-12-07")  # the last revision is of tomorrow
+    refused(lambda: propose(stage), "clock")
+    assert len(stage.calls) == 1 and not BOOK.exists()
 
 
 def test_nothing_to_propose_from_launches_nothing():
@@ -215,7 +228,10 @@ def test_each_add_rule_drops_the_entry():
     for changes, says in (({"signals": []}, "signals"), ({"signals": ["S-2026-12-06-099"]}, "signals"),
                           ({"signals": S1}, "signals"), ({"signals": [[S1]]}, "signals"), ({"signals": ...}, "missing signals"),
                           ({"signals": [S1, S2]}, "mixed sources"), ({"why": " "}, "why"), ({"why": 3}, "why"),
-                          ({"why": "x" * 5000}, "why"), ({"source": "operator"}, "unknown field source"),
+                          ({"why": "x" * 5000}, "why"), ({"why": "\u200b\n\x00"}, "why"),
+                          ({"signals": [S1] * 9000}, "signals: cites one twice"),
+                          ({"depends_on": ["RM-002"] * 9000}, "depends_on: names an item twice"),
+                          ({"source": "operator"}, "unknown field source"),
                           ({"pinned": True}, "unknown field pinned"), ({"title": ""}, "title"), ({"title": None}, "title"),
                           ({"title": "x" * 201}, "title"), ({"title": "two\nlines"}, "title"),
                           ({"title": "See [this](https://example.test)"}, "title"), ({"title": "Ask @someone"}, "title"),
@@ -249,7 +265,8 @@ def test_each_rewrite_rule_drops_the_entry():
                          ({"stage": "P1"}, "stage"), ({"pinned": True}, "pinned"), ({"closed": None}, "closed"),
                          ({"value": "low"}, "value"), ({"effort": 4}, "effort"), ({"depends_on": ["RM-001", "RM-005"]}, "depends_on"),
                          ({"title": "a <b>"}, "title"), ({"effort": 3}, "changes nothing"),
-                         ({"depends_on": ["RM-001", "RM-404"]}, "depends_on")):
+                         ({"depends_on": ["RM-001", "RM-404"]}, "depends_on"),
+                         ({"depends_on": ["RM-001", "RM-002", "RM-002"]}, "depends_on: names an item twice")):
         why = verdict_of(rewrites=[rewrite(**fields)])
         assert why and says in why, (fields, why)
     for entry, says in (({**rewrite(), "fields": {}}, "fields"), ({**rewrite(), "fields": [1]}, "fields"),
@@ -265,7 +282,8 @@ def test_only_open_unpinned_items_the_autopilot_added_can_change():
         for kinds in ({"rewrites": [rewrite(name)]}, {"supersedes": [supersede(name)]}):
             why = verdict_of(**kinds)
             assert why and says in why, (name, kinds, why)
-    for reason in ("", "  ", None):
+    # what is written is one printable line, so that is what must say something
+    for reason in ("", "  ", None, "\u200b", "\x00\x01", "\x7f", "\u200b\u200b\n\u200b", "\u2028\u00a0"):
         why = verdict_of(supersedes=[supersede(reason=reason)])
         assert why and "reason" in why, why
 
@@ -300,7 +318,8 @@ def test_a_file_that_is_not_a_proposal_is_refused_whole():
     for text, says in (("", "JSON"), ("[]", "exactly"), (proposal(extra=1), "exactly"), ('{"version": 1, "add": []}', "exactly"),
                        (proposal(version=2), "version"), (proposal(version=True), "version"), (proposal(add={}), "list"),
                        (proposal([add()]).replace("0.6", "NaN"), "NaN"), ('{"version": 1, ' + proposal()[1:], "twice"),
-                       (proposal().replace('"add": []', f'"add": {deep}'), "deep"), ("x" * 1_000_001, "too long")):
+                       (proposal().replace('"add": []', f'"add": {deep}'), "deep"), ("x" * 1_000_001, "too long"),
+                       (proposal([add()] * 150, [rewrite()] * 51), "more than 200 entries")):
         start()
         row = propose(text)
         assert row["outcome"] == "failed" and says in row["reason"], (text[:60], row)
@@ -378,15 +397,28 @@ def test_a_quoted_line_break_starts_no_line():
     assert one["dropped"] is None and two["dropped"] is None
 
 
+def test_a_pass_with_another_line_break_in_it_is_no_pass():
+    for sep in ("\u2028", "\u2029", "\u0085", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\r"):
+        one, two = reviewed(f"E-1 PASS: {S1}{sep}E-1 FAIL: it is wrong{sep}E-2 FAIL: so is this\nE-2 PASS: {S1}\n")
+        assert "2 verdicts" in one["dropped"] and "2 verdicts" in two["dropped"], (sep, one, two)
+        one, two = reviewed(f"E-1 PASS: {S1}{sep}but see below\n{sep}E-2 PASS: {S1}\n")
+        assert "no verdict" in one["dropped"] and "no verdict" in two["dropped"], (sep, one, two)
+        assert "AC-1" in ap.draft_problem(f"AC-1 PASS: src/export.py{sep}AC-1 FAIL: no\n", 1, EXPORT), sep
+
+
 # Slice 3, AC-2: an uncited or empty PASS, a missing entry and one with two lines are dropped.
 
 def test_a_pass_must_cite_a_signal_it_was_given_or_a_file_in_the_export():
     for good in (S1, f"see {S1}, it is slow", "src/export.py has no cache", "`src/export.py:1` has none",
-                 "(src/export.py).", "[x](src/export.py)", "src/export.py#L1-L2"):
+                 "(src/export.py).", "[x](src/export.py)", "src/export.py#L1-L2", "./src/export.py has none",
+                 "**src/export.py**", "src/export.py:10:5", "src/export.py!", "is it in src/export.py?", "src/export.py...",
+                 "src/export.py::test_it", "`docs/my file.md`", "see docs/my file.md for why", "docs/a[1] (b).md has it"):
         assert passed(good), good
+    # a folder is not enough: its name can be any word of a sentence
     for bad in ("", " ", "it looks right", "S-2026-12-06-099", f"x{S1}", f"{S1}9", "src", "src/", ".", "/", "src/none.py",
                 "src/../src/export.py", "../export/src/export.py", (EXPORT / "src" / "export.py").as_posix(),
-                str(EXPORT / "src" / "export.py"), "x" * 5000, "a\x00b"):
+                str(EXPORT / "src" / "export.py"), "x" * 5000, "a\x00b", "the src/ folder", "src/export.pyc", "src/export.py.bak",
+                "src/export.py-old", "src/export.py/x", "my-src/export.py", "old/src/export.py", "docs/my", "file.md"):
         assert not passed(bad), bad
 
 
@@ -417,6 +449,8 @@ def test_a_draft_needs_one_cited_pass_for_each_criterion():
     for text, count, says in ((ok, 3, "AC-3"), (ok + "AC-2 PASS: src/export.py\n", 2, "AC-2"), ("", 1, "AC-1"),
                               (None, 1, "review.md"), (ok, 0, "no criteria"),
                               (ok.replace("AC-2 PASS", "AC-2 FAIL"), 2, "AC-2"), (ok.replace("AC-", "E-"), 2, "AC-1"),
+                              (ok + "AC-3 FAIL: src/export.py lacks it\n", 2, "AC-3"), (ok + "AC-3 PASS: fine\n", 2, "AC-3"),
+                              ("AC-" + "9" * 5000 + " PASS: src/export.py\n", 1, "AC-1"),
                               (f"AC-1 PASS: {S1} says so\n", 1, "AC-1")):  # a signal is no evidence for a draft
         why = ap.draft_problem(text, count, EXPORT)
         assert why and says in why, (text, count, why)
@@ -463,6 +497,46 @@ def test_only_a_new_proposal_with_entries_left_is_reviewed():
     assert review(stage)["outcome"] == "skipped" and len(stage.calls) == 1
     write(BOOK, '{"state": "proposed"}')
     refused(lambda: review(stage), BOOK.name)
+
+
+def test_an_older_proposal_is_reviewed_before_a_newer_one():
+    tomorrow = NOW + timedelta(days=1)
+    newer = STATE / "proposals" / "2026-12-07.json"
+
+    def two(first):
+        start()
+        propose(proposal(first))
+        propose(proposal([add(title="Tomorrow's")]), now=tomorrow)
+    two([add()])
+    stage = Stage(f"E-1 PASS: {S1}\n")
+    review(stage, now=tomorrow)
+    assert (book()["state"], book(newer)["state"]) == ("reviewed", "proposed")
+    review(stage, now=tomorrow)
+    assert book(newer)["state"] == "reviewed" and len(stage.calls) == 2
+    two([add(value=9)])  # nothing of the older one is left, so this step still reviews the newer
+    assert review(stage, now=tomorrow)["kept"] == 1 and book()["state"] == book(newer)["state"] == "reviewed"
+    two([add()])
+    for _ in range(ap.REVIEWS):
+        assert review(None, now=tomorrow)["outcome"] == "failed"
+    assert review(stage, now=tomorrow)["outcome"] == "ok" and book(newer)["state"] == "reviewed"  # nor does one that failed
+
+
+def test_a_proposal_file_that_is_not_whole_refuses():
+    start()
+    propose(proposal([add()]))
+    good = book()
+    first = good["entries"][0]
+    for bad in ({"entries": [{**first, "n": "X"}]}, {"entries": [{**first, "n": "E-" + "9" * 5000}]}, {"entries": [{**first, "op": "drop"}]},
+                {"entries": [{**first, "entry": {}}]}, {"entries": [{**first, "entry": {**add(), "signals": [["x"]]}}]},
+                {"entries": [{**first, "entry": add(signals=["S-2026-12-06-099"])}]}, {"entries": [1]}, {"entries": None},
+                {"signals": {S1: ["x"]}}, {"signals": {S1: "gossip"}}, {"signals": []}, {"reviews": "1"}, {"reviews": -1},
+                {"date": "2026-12-05"}):
+        write(BOOK, {**good, **bad})
+        stage = Stage(f"E-1 PASS: {S1}\n")
+        refused(lambda: review(stage), BOOK.name)
+        assert stage.calls == []
+    write(BOOK, "[" * 200_000)
+    refused(lambda: review(""), BOOK.name)
 
 
 def test_an_entry_whose_signal_is_gone_is_dropped_before_the_review():

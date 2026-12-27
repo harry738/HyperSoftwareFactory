@@ -20,11 +20,20 @@ autopilot.lock, and FACTORY_HOME and FACTORY_PROJECT name the project, as for ev
 Each step returns the fields of its runs.jsonl row. Refused means the step stopped with nothing changed; its text is
 the row's reason.
 
+Where the design leaves room, this module takes the stricter side:
+  - A signal gets one change, a rewrite too. Only when the day's cap or the review left out another entry that cites
+    it can it be proposed again.
+  - An item the operator has edited in any way, or undone a change to, is no longer the autopilot's to change.
+  - Evidence names a file of the repo; a folder's name can be any word of a sentence.
+  - Only what an entry writes is held below the operator's items; items of earlier revisions are not touched.
+  - While the clock is behind the autopilot's own records, nothing is proposed or applied.
+
 `stage(agent, inputs, output)` runs one model stage and is the caller's: `inputs` maps the files of the stage's
 read-only input folder to their text, and it returns the text of the one file named `output`, or None when the stage
 wrote none. It raises NotLaunched when it refused before the model started, and anything else when the stage failed.
 """
 
+import contextlib
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -34,6 +43,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -42,7 +52,7 @@ from types import SimpleNamespace
 import acceptance  # norm, for titles that say the same, factory/bin/acceptance.py
 import proc  # helpers shared by the factory scripts, factory/bin/proc.py
 
-BIN =Path(__file__).resolve().parent
+BIN = Path(__file__).resolve().parent
 LIMIT = 1000  # ponytail: one list call, so a project with this many open issues cannot be collected
 # Every signal kind, first match first: a ref that fits two kinds is one signal of the earlier one. The value is the
 # roadmap item `source` it maps to; the script picks it, never the model.
@@ -51,17 +61,23 @@ KINDS = {"ci": "ci", "review-followup": "review-followup", "failed-job": "failed
 BAD_GRADES = ("hot-fixed", "reverted")  # the worse one last
 MARKER = "Written by the roadmap autopilot"  # how the body of every issue the autopilot files starts
 SIGNAL_CHARS = 4000  # of one signal's text a model sees
-SIGNAL_ID = re.compile(r"S-\d{4}-\d\d-\d\d-\d{3,}", re.A)
+SIGNAL_ID = re.compile(r"S-\d{4}-\d\d-\d\d-\d{3,9}", re.A)
+STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", re.A)  # what stamp() writes
 TOTAL_CHARS = 40000  # of every signal in one proposal
 MAX_CONFIDENCE = 0.7  # the most the autopilot may write
 MIN_CONFIDENCE = 0.05  # an entry that must go below this to stay under the operator's items is dropped
+MAX_ENTRIES = 200  # of one proposal: each is checked against the whole roadmap, while every other run waits for the lock
 # The fields of each kind of proposal entry: those it must have, and those it may have.
 FIELDS = {"add": ({"title", "value", "confidence", "effort", "depends_on", "signals", "why"}, {"stage"}),
           "rewrite": ({"id", "fields", "signals", "why"}, set()),
           "supersede": ({"id", "reason", "signals"}, set())}
 REVIEWS = 3  # launches of the review stage one proposal gets
-VERDICT = re.compile(r"(E|AC)-([1-9]\d*) (PASS|FAIL):(?: (.*))?", re.A)  # a whole line of review.md
+VERDICT = re.compile(r"(E|AC)-([1-9]\d{0,5}) (PASS|FAIL):(?: (.*))?", re.A)  # a whole line of review.md
 REWRITES = ("title", "value", "confidence", "effort", "depends_on")  # never stage, a flag, closed or notes
+# Why an entry that breaks no rule was left out all the same: how these reasons start. Its signals can be proposed again.
+NO_ROOM, REVIEWED = "over max_new_items_per_day", "review: "
+# What reading a file or an answer raises when it is not what it should be.
+UNREADABLE = (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError)
 
 
 class Refused(Exception):
@@ -91,6 +107,7 @@ def places():
     conf = where["config"].parent
     return SimpleNamespace(**where, state=conf / "autopilot", roadmap=conf / "roadmap.json",
                            status=conf / "roadmap.status.json", ledger=conf / "roadmap.revisions.jsonl",
+                           scratch=conf / "roadmap.json.tmp",  # there only between a revision's row and its rename
                            proposal=lambda day: conf / "autopilot" / "proposals" / f"{day}.json")
 
 
@@ -111,7 +128,7 @@ def rows(path):
     ledger said is never guessed."""
     try:
         text = path.read_text(encoding="utf-8")
-        found = [json.loads(line) for line in text.split("\n") if line.strip()]
+        found = [strict(line) for line in text.split("\n") if line.strip()]
     except FileNotFoundError:
         return []
     except (OSError, ValueError) as e:
@@ -154,7 +171,9 @@ def step_row(step, outcome="ok", reason=None, stages=0, **counts):
 
 
 def scrub(text):
-    """text as it may leave the factory home: no token, local path, @mention or control character."""
+    """text as it may leave the factory home: no token, local path, @mention or control character, and nothing that
+    UTF-8 cannot hold."""
+    text = text.encode("utf-8", "replace").decode("utf-8")
     return script("job").publishable({}, text, len(text) * 9 + 99)  # never cut here: publishable keeps the end
 
 
@@ -195,15 +214,15 @@ def trusted(where, config):
 
 def open_issues(where):
     try:
-        found = json.loads(gh(where, "issue", "list", "--state", "open", "--limit", str(LIMIT), "--json",
-                              "number,title,body,author,labels,url"))
-        whole = isinstance(found, list) and all(type(i["number"]) is int and isinstance(i["title"], str) for i in found)
-        found = [SimpleNamespace(number=i["number"], title=i["title"], body=str(i["body"] or ""), url=str(i["url"]), raw=i,
-                                 author=(i["author"] or {}).get("login"), labels={x["name"] for x in i["labels"]})
-                 for i in found]
-        if not whole:
+        raw = json.loads(gh(where, "issue", "list", "--state", "open", "--limit", str(LIMIT), "--json",
+                            "number,title,body,author,labels,url"))
+        found = [SimpleNamespace(number=i["number"], title=i["title"], body=i["body"] or "", url=i["url"], raw=i,
+                                 author=(i["author"] or {}).get("login") or "", labels={x["name"] for x in i["labels"]})
+                 for i in raw]
+        if not (isinstance(raw, list) and all(type(i.number) is int and all(
+                isinstance(text, str) for text in (i.title, i.body, i.url, i.author, *i.labels)) for i in found)):
             raise ValueError
-    except (ValueError, TypeError, KeyError, AttributeError):
+    except UNREADABLE:
         raise Refused("gh issue list did not print a list of issues") from None
     if len(found) >= LIMIT:
         raise Refused(f"gh issue list returned {len(found)} rows, the limit, so the list may be cut short")
@@ -216,9 +235,10 @@ def read_jobs(where):
     for path in sorted(where.jobs.glob("*/job.json")):
         try:
             job = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except UNREADABLE:
             job = None
-        if not (isinstance(job, dict) and isinstance(job.get("id"), str) and isinstance(job.get("stage"), str)):
+        if not (isinstance(job, dict) and isinstance(job.get("id"), str) and isinstance(job.get("stage"), str)
+                and isinstance(job.get("followup_issue") or "", str)):
             raise Refused(f"{path.parent.name}/job.json is not a job record")
         jobs[job["id"]] = job, path.parent
     return jobs
@@ -235,7 +255,9 @@ def failed(where, job, folder):
         return True
     try:
         state = json.loads(gh(where, "pr", "view", str(job["pr"]), "--json", "state"))["state"]
-    except (ValueError, TypeError, KeyError):
+        if state not in ("OPEN", "CLOSED", "MERGED"):
+            raise ValueError
+    except UNREADABLE:
         raise Refused(f"gh pr view did not give the state of PR #{job['pr']}") from None
     decision = folder / "decision.md"
     approved = not job.get("stopped_in") and decision.exists() and \
@@ -275,8 +297,8 @@ def bad_grades(where):
             grade = str(row.get("grade") or row.get("outcome")).rsplit(": ", 1)[-1]
             if grade not in BAD_GRADES:
                 continue
-            if type(row.get("pr")) is not int:
-                raise Refused(f"{path.name} has a {grade} row with no PR number")
+            if type(row.get("pr")) is not int or not isinstance(row.get("job") or "", str):
+                raise Refused(f"{path.name} has a {grade} row that does not name its PR and its job")
             if BAD_GRADES.index(grade) >= BAD_GRADES.index(found.get(row["pr"], BAD_GRADES)[0]):
                 found[row["pr"]] = grade, row.get("job")
     return found
@@ -288,7 +310,10 @@ def candidates(where, config, kinds):
     jobs = read_jobs(where)
     records = [j for j, _ in jobs.values()]
     who, flaky, alert = trusted(where, config), read_url(job.FLAKE_ISSUE), read_url(where.state / "stopped-issue")
-    queue = (config.get("labels") or {}).get("queue", "factory")
+    labels = config.get("labels") or {}
+    queue = labels.get("queue", "factory") if isinstance(labels, dict) else None
+    if not isinstance(queue, str):
+        raise Refused("config.json: labels must be an object, and its queue a string")
     for i in open_issues(where):
         # Every issue the engine and the autopilot file is by the operator's login. The autopilot's own never come
         # back as signals of any kind, or it would feed itself.
@@ -300,7 +325,7 @@ def candidates(where, config, kinds):
         yield kind, f"#{i.number}", i.title, i.body, cites(i.title)
     try:
         stopped = {str(k): ", ".join(f"#{n}" for n in v) for k, v in job.stopped_checks().items()}
-    except (OSError, ValueError, TypeError, AttributeError):
+    except UNREADABLE:
         raise Refused("stopped-checks.json cannot be read") from None
     for name, prs in stopped.items():
         yield "ci", f"check:{one_line(name)}", f"{name} stopped the line", f"{name} stopped the line on {prs}", None
@@ -325,13 +350,13 @@ def collect(settings, now=None):
         raise Refused(f"intake_sources: must be a list of {', '.join(sorted(KINDS))}")
     try:
         config = proc.json_object(where.config)
-    except ValueError:
+    except UNREADABLE:
         raise Refused("config.json cannot be read") from None
 
     log = where.state / "signals.jsonl"
     seen = rows(log)
-    if not all(isinstance(s.get("id"), str) and SIGNAL_ID.fullmatch(s["id"]) and s.get("kind") in KINDS
-               and isinstance(s.get("ref"), str) for s in seen):
+    if not all(all(isinstance(s.get(k), str) for k in ("id", "kind", "ref")) and SIGNAL_ID.fullmatch(s["id"])
+               and s["kind"] in KINDS for s in seen):
         raise Refused("signals.jsonl holds a row that is not a signal")
     ids = {(s["kind"], s["ref"]): s["id"] for s in seen}
     day = now.strftime("%Y-%m-%d")
@@ -373,16 +398,44 @@ def read_roadmap(where):
     return hashlib.sha256(data).hexdigest(), doc
 
 
+def is_revision(row, rev):
+    """Whether row is revision number `rev`, with everything this module reads from one in its form."""
+    before, after, cited, left = (row.get(k) for k in ("before", "after", "signals", "left"))
+    if not all(isinstance(part, dict) for part in (before, after, cited, row.get("sha256", {}))):
+        return False
+    ids = [*cited.values(), [] if left is None else left]
+    return (type(row.get("rev")) is int and row["rev"] == rev and STAMP.fullmatch(str(row.get("time"))) is not None
+            and set(before) == set(after) and all(isinstance(i, dict) for i in after.values())
+            and all(i is None or isinstance(i, dict) for i in before.values())
+            and all(isinstance(some, list) and all(isinstance(s, str) for s in some) for some in ids))
+
+
 def revisions(where):
     """Every row of roadmap.revisions.jsonl. `before` and `after` map each item a revision changed to its entry, null
-    before it was added."""
+    before it was added. The last row is struck out when the file it was to put in place of roadmap.json is still beside
+    it: the run was killed before that rename, so the revision did not happen."""
     found = rows(where.ledger)
-    if not all(type(r.get("rev")) is int and isinstance(r.get("time"), str) and isinstance(r.get("signals"), dict)
-               and isinstance(r.get("before"), dict) and isinstance(r.get("after"), dict)
-               and set(r["before"]) == set(r["after"]) and all(isinstance(s, list) for s in r["signals"].values())
-               for r in found) or [r["rev"] for r in found] != list(range(1, len(found) + 1)):
+    if not all(is_revision(row, rev) for rev, row in enumerate(found, 1)):
         raise Refused(f"{where.ledger.name} holds a row that is not a revision, or lacks one")
+    try:
+        if found and hashlib.sha256(where.scratch.read_bytes()).hexdigest() == found[-1].get("sha256", {}).get("after"):
+            os.truncate(where.ledger, where.ledger.read_bytes().rstrip().rfind(b"\n") + 1)
+            where.scratch.unlink()
+            found.pop()
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        raise Refused(f"the last row of {where.ledger.name} cannot be struck out ({type(e).__name__})") from None
     return found
+
+
+def on_time(where, ledger, now):
+    """Refuse while the clock is behind what the autopilot has written: its limits are per UTC day, and a day that came
+    a second time would have them twice."""
+    days = [path.stem for path in (where.state / "proposals").glob("????-??-??.json")]
+    last = max([*days, *(row["time"] for row in ledger)], default="")
+    if last > stamp(now):
+        raise Refused(f"the clock reads {stamp(now)}, but the autopilot's records go up to {last}")
 
 
 def added_by_autopilot(ledger):
@@ -397,8 +450,9 @@ def added_by_autopilot(ledger):
 
 
 def used_signals(ledger):
-    """The signals a revision cites. Each gets one change, ever, an undone one too."""
-    return {s for r in ledger for cited in r["signals"].values() for s in cited}
+    """The signals that have had their one change, an undone one too: those a revision cites, but not those it says it
+    `left` with another entry that the day's cap or the review kept out."""
+    return {s for r in ledger for cited in r["signals"].values() for s in cited if s not in r.get("left", ())}
 
 
 def room_today(settings, ledger, day):
@@ -421,8 +475,14 @@ def title_problem(title):
 def item_problem(doc, item):
     """What factory/bin/roadmap's check says is wrong with doc once item is in it, or None. doc itself is valid."""
     others = [i for i in doc["items"] if i["id"] != item["id"]]
-    problems = script("roadmap").check({**doc, "items": [*others, item]})
-    return problems[0].split(": ", 1)[1] if problems else None
+    if problems := script("roadmap").check({**doc, "items": [*others, item]}):
+        return problems[0].split(": ", 1)[1]
+    return "depends_on: names an item twice" if len(set(item["depends_on"])) < len(item["depends_on"]) else None
+
+
+def said(text):
+    """A model's reason as one printable line, which is how roadmap.json gets it; "" when it says nothing."""
+    return one_line(" ".join(text.split()))
 
 
 def new_item(entry, name, source, notes=""):
@@ -478,7 +538,9 @@ def entry_problem(op, entry, doc, added, kinds):
     cited, why = entry["signals"], "reason" if op == "supersede" else "why"
     if not (isinstance(cited, list) and cited and all(isinstance(s, str) and s in kinds for s in cited)):
         return "signals: must cite one or more of the signals given, and nothing else"
-    if not (isinstance(entry[why], str) and entry[why].strip() and len(entry[why]) <= 2000):
+    if len(set(cited)) < len(cited):
+        return "signals: cites one twice"
+    if not (isinstance(entry[why], str) and len(entry[why]) <= 2000 and said(entry[why])):
         return f"{why}: must be 1 to 2000 characters of text"
     if op == "add":
         return add_problem(entry, doc, kinds)
@@ -504,8 +566,7 @@ def judge(entries, doc, ledger, kinds, room):
         why = entry_problem(op, entry, doc, added, kinds)
         if why is None and op == "add":
             title = acceptance.norm(entry["title"])
-            why = "title: a duplicate of an earlier entry's" if title in titles else \
-                "over max_new_items_per_day" if room <= 0 else None
+            why = "title: a duplicate of an earlier entry's" if title in titles else NO_ROOM if room <= 0 else None
             if why is None:
                 e["source"] = KINDS[kinds[entry["signals"][0]]]
                 titles.add(title)
@@ -526,6 +587,8 @@ def parse_proposal(text):
     if not all(isinstance(doc[op], list) for op in FIELDS):
         raise ValueError(f"{', '.join(FIELDS)} must each be a list")
     pairs = [(op, entry) for op in FIELDS for entry in doc[op]]
+    if len(pairs) > MAX_ENTRIES:
+        raise ValueError(f"more than {MAX_ENTRIES} entries")
     return [{"n": f"E-{n}", "op": op, "entry": entry, "dropped": None} for n, (op, entry) in enumerate(pairs, 1)]
 
 
@@ -584,10 +647,12 @@ def counted(settings, entries):
 
 def proposed_today(where, day):
     """Whether a propose stage was launched this UTC day: runs.jsonl says so, or the file the launch itself left does.
-    A row that does not say when, or how many stages it launched, counts."""
-    return where.proposal(day).exists() or any(
-        r.get("step") == "propose" and r.get("stages") != 0 and str(r.get("time") or day).startswith(day)
-        for r in rows(where.state / "runs.jsonl"))
+    A propose row counts unless it says that it launched none, or that it was on an earlier day."""
+    def counts(row):
+        none = type(row.get("stages")) is int and row["stages"] == 0
+        earlier = STAMP.fullmatch(str(row.get("time"))) and row["time"][:10] < day
+        return row.get("step") == "propose" and not none and not earlier
+    return where.proposal(day).exists() or any(counts(row) for row in rows(where.state / "runs.jsonl"))
 
 
 def propose(settings, found, stage, now=None):
@@ -599,6 +664,7 @@ def propose(settings, found, stage, now=None):
         return step_row("propose", "skipped", "already proposed today")
     _, doc = read_roadmap(where)
     ledger = revisions(where)
+    on_time(where, ledger, now)
     room = room_today(settings, ledger, day)
     used = used_signals(ledger)
     fresh = [s for s in found if s["id"] not in used]
@@ -624,99 +690,122 @@ def propose(settings, found, stage, now=None):
 # ---- Review ----------------------------------------------------------------
 
 
-def latest(where, now, state):
-    """(its path, the proposal) of the newest one in `state`, from this UTC day or the one before, so a run that goes
-    past midnight is finished. (None, None) when there is none."""
-    for back in (0, 1):
-        path = where.proposal((now - timedelta(days=back)).strftime("%Y-%m-%d"))
+def broke_a_rule(e):
+    """Whether the script dropped entry e for what it says, not for want of room or by the review."""
+    return bool(e["dropped"]) and not e["dropped"].startswith((NO_ROOM, REVIEWED))
+
+
+def is_book(book, day):
+    """Whether book is the proposal of `day` with everything this module reads from one in its form. May raise."""
+    kinds = book["signals"]
+    return (book["date"] == day and type(book["reviews"]) is int and book["reviews"] >= 0
+            and isinstance(kinds, dict) and all(kind in KINDS for kind in kinds.values())
+            and all(re.fullmatch(r"E-[1-9]\d{0,5}", e["n"], re.A)
+                    and (broke_a_rule(e) or (FIELDS[e["op"]][0] <= set(e["entry"])
+                                             and set(e["entry"]["signals"]) <= set(kinds)))
+                    for e in book["entries"]))
+
+
+def recent(where, now, state):
+    """[(its path, the proposal)] of those in `state` from the UTC day before and from this one. The older comes first,
+    so what a run that went past midnight left is finished, and before anything newer can take its place."""
+    found = []
+    for day in ((now - timedelta(days=back)).strftime("%Y-%m-%d") for back in (1, 0)):
+        path = where.proposal(day)
         if not path.exists():
             continue
         try:
             book = proc.json_object(path)
-            if not (type(book["reviews"]) is int and isinstance(book["signals"], dict) and isinstance(book["date"], str)
-                    and all(e["dropped"] or FIELDS[e["op"]][0] <= set(e["entry"]) for e in book["entries"])):
+            if not is_book(book, day):
                 raise ValueError
-        except (ValueError, KeyError, TypeError):
+        except UNREADABLE:
             raise Refused(f"{path.name} is not a proposal") from None
         if book.get("state") == state:
-            return path, book
-    return None, None
+            found.append((path, book))
+    return found
 
 
 def verdicts(text, prefix):
     """{number: [(PASS or FAIL, the evidence), ...]} from the lines of a review.md that have exactly the form
     `<prefix>-<n> PASS: <evidence>` or `<prefix>-<n> FAIL: <evidence>`. Only a line feed ends a line, so nothing the
-    reviewer quotes can start one."""
+    reviewer quotes can start one. A line with another line break in it may read as several, so a verdict anywhere in it
+    is UNCLEAR, but for a FAIL at its start."""
     found = {}
     for line in text.split("\n"):
-        if (m := VERDICT.fullmatch(line.removesuffix("\r"))) and m[1] == prefix:
-            found.setdefault(int(m[2]), []).append((m[3], m[4] or ""))
+        parts = line.removesuffix("\r").splitlines()
+        for n, part in enumerate(parts):
+            if (m := VERDICT.fullmatch(part)) and m[1] == prefix:
+                clear = len(parts) == 1 or (n == 0 and m[3] == "FAIL")
+                found.setdefault(int(m[2]), []).append((m[3] if clear else "UNCLEAR", m[4] or ""))
     return found
 
 
-def cites(evidence, export, signals=()):
-    """Whether evidence names one of the signals, or a file of the repo export."""
+def repo_files(export):
+    """The path of every file in the repo export, from its root."""
+    return [(Path(folder) / name).relative_to(export).as_posix()
+            for folder, _, names in os.walk(export) for name in names]
+
+
+def cites(evidence, files, signals=()):
+    """Whether evidence names one of the signals, or one of the files by its whole path from the root."""
     evidence = evidence[:2000]
     if set(re.findall(rf"(?<![\w-]){SIGNAL_ID.pattern}(?![\w-])", evidence, re.A)).intersection(signals):
         return True
-    # Brackets are part of some file names and wrap others, so both readings are tried.
-    for word in re.findall(r"[^\s`'\"<>,;]+", evidence) + re.findall(r"[^\s`'\"<>,;()\[\]]+", evidence):
-        name = re.sub(r"(:\d+(-\d+)?|#L\d+(-L?\d+)?)$", "", word.rstrip(".:"))
-        if re.search(r"[\\:]", name) or {"", ".", ".."}.intersection(name.split("/")):  # only paths inside the export
-            continue
-        try:
-            if (export / name).is_file():
-                return True
-        except (OSError, ValueError):
-            pass
-    return False
+    return any(name in evidence and re.search(rf"(?<![\w./\\:-])(?:\./)?{re.escape(name)}(?![\w/\\]|[.-]\w)", evidence)
+               for name in files)
 
 
-def verdict_problem(lines, export, signals=()):
+def verdict_problem(lines, files, signals=()):
     """Why what verdicts() found for one entry or criterion is no pass, or None."""
     if len(lines) != 1:
-        return f"review: {len(lines)} verdicts" if lines else "review: no verdict"
+        return f"{REVIEWED}{len(lines)} verdicts" if lines else f"{REVIEWED}no verdict"
     (verdict, evidence), = lines
     if verdict == "FAIL":
-        return f"review: failed: {evidence}"
-    return None if cites(evidence, export, signals) else "review: a pass that cites nothing it was given"
+        return f"{REVIEWED}failed: {evidence}"
+    if verdict != "PASS":
+        return f"{REVIEWED}no verdict on a line of its own"
+    return None if cites(evidence, files, signals) else f"{REVIEWED}a pass that cites nothing it was given"
 
 
 def draft_problem(text, count, export):
     """Why review.md does not pass a draft issue with `count` acceptance criteria, or None: each needs its own cited
-    PASS, and only a file of the repo export is evidence. For the slice step of RM-024."""
+    PASS, and only a file of the repo export is evidence. A verdict on a criterion past those must be one too: a
+    reviewer who counts more of them and fails one has failed the draft. For the slice step of RM-024."""
     if count < 1:
         return "the draft has no criteria"
     if not isinstance(text, str):
         return "the stage wrote no review.md"
-    found = verdicts(text, "AC")
-    for n in range(1, count + 1):
-        if why := verdict_problem(found.get(n, []), Path(export)):
+    found, files = verdicts(text, "AC"), repo_files(Path(export))
+    for n in sorted({*range(1, count + 1), *found}):
+        if why := verdict_problem(found.get(n, []), files):
             return f"AC-{n}: {one_line(why)}"
     return None
 
 
 def review(settings, found, stage, export, now=None):
-    """The row of one review step: an independent stage judges the newest proposal's entries. collect's found gives the
-    signals' text again."""
+    """The row of one review step: an independent stage judges the entries of the oldest proposal that waits for it.
+    collect's found gives the signals' text again."""
     mode(settings)
     where, now, export = places(), now or datetime.now(timezone.utc), Path(export)
     if not export.is_dir():
         raise Refused("the repo export is not there")
-    path, book = latest(where, now, "proposed")
-    if not book:
-        return step_row("review", "skipped", "no new proposal")
-    if book["reviews"] >= REVIEWS:
-        return step_row("review", "skipped", f"{REVIEWS} reviews of this proposal have failed")
-    cited = {s for e in standing(book["entries"]) for s in e["entry"]["signals"]}
-    text, given = signals_md([s for s in found if s["id"] in cited])
-    given = {s["id"] for s in given}
-    for e in standing(book["entries"]):
-        if not given.issuperset(e["entry"]["signals"]):
-            e["dropped"] = "signals: one it cites is no longer there to review"
-    if not (entries := standing(book["entries"])):
+    skipped = "no new proposal"
+    for path, book in recent(where, now, "proposed"):
+        if book["reviews"] >= REVIEWS:
+            skipped = f"{REVIEWS} reviews of this proposal have failed"
+            continue
+        cited = {s for e in standing(book["entries"]) for s in e["entry"]["signals"]}
+        text, given = signals_md([s for s in found if s["id"] in cited])
+        given = {s["id"] for s in given}
+        for e in standing(book["entries"]):
+            if not given.issuperset(e["entry"]["signals"]):
+                e["dropped"] = f"{REVIEWED}a signal it cites is no longer there"
+        if entries := standing(book["entries"]):
+            break
         write_json(path, {**book, "state": "reviewed"})
-        return step_row("review", "skipped", "no entry left to review")
+        skipped = "no entry left to review"
+    else:
+        return step_row("review", "skipped", skipped)
     inputs = {**model_inputs(where, text),
               "entries.json": json.dumps([{k: e[k] for k in ("n", "op", "entry")} for e in entries], indent=2) + "\n"}
     write_json(path, {**book, "reviews": book["reviews"] + 1})  # before the launch: a run killed in the stage counts
@@ -727,11 +816,11 @@ def review(settings, found, stage, export, now=None):
         raise
     book["reviews"] += 1
     if why is None:
-        book["state"] = "reviewed"
+        book["state"], files = "reviewed", repo_files(export)
         for e in entries:
             mine = lines.get(int(e["n"][2:]), [])
             e["review"] = [one_line(f"{verdict}: {evidence}") for verdict, evidence in mine]
-            bad = verdict_problem(mine, export, given)
+            bad = verdict_problem(mine, files, given)
             e["dropped"] = bad and one_line(bad)
     write_json(path, book)
     return step_row("review", "failed" if why else "ok", why, 1, **({} if why else counted(settings, entries)))
@@ -746,11 +835,10 @@ def read_status(where):
     try:
         doc = proc.json_object(where.status)
         ready = {i["id"]: i["ready"] for i in doc["items"]}
-        cited = {script("roadmap").citation(str(u["title"])) for u in doc.get("unmapped", [])}
         if not all(isinstance(r, bool) for r in ready.values()):
             raise ValueError
-        return ready, cited.union(doc.get("missing", []))
-    except (OSError, ValueError, KeyError, TypeError):
+        return ready, {m["id"] for m in doc["mismatches"] if m["kind"] == 4}.union(doc["missing"])
+    except UNREADABLE:
         raise Refused(f"{where.status.name} cannot be read") from None
 
 
@@ -782,25 +870,36 @@ def rank_below_operators(new, doc, ready, added):
     return None
 
 
-def revised(doc, changes):
-    """doc with each entry of changes ({item id: entry}) in the place of the item it has, and new ones at the end."""
+def revised(where, doc, changes):
+    """The bytes of roadmap.json with each entry of changes ({item id: entry}) in the place of the item it has, and new
+    ones at the end. Refused when they are not valid or could not be written, so a dry run and a preview say so too."""
     here = {i["id"] for i in doc["items"]}
     new = {**doc, "items": [changes.get(i["id"], i) for i in doc["items"]]
            + [i for name, i in changes.items() if name not in here]}
     if problems := script("roadmap").check(new):
         raise Refused(f"the result would not be valid: {one_line(problems[0])}")
-    return new
+    try:
+        kind = os.lstat(where.roadmap).st_mode
+        data = (json.dumps(new, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    except UnicodeEncodeError:
+        raise Refused("roadmap.json holds half of a character pair, which UTF-8 cannot write") from None
+    except OSError as e:
+        raise Refused(f"roadmap.json cannot be read ({type(e).__name__})") from None
+    if stat.S_ISLNK(kind):
+        raise Refused("roadmap.json is a link: a rename would replace it and leave the file it names as it was")
+    if not kind & stat.S_IWUSR:
+        raise Refused("roadmap.json is read-only")
+    return data
 
 
 def write_revision(where, sha, doc, changes, rev, now, policy_id, **about):
     """Write roadmap.json with changes in it, and its row in the ledger first: a change with no row would pass for the
     operator's. sha is that of the bytes doc was read from; anything saved since refuses."""
-    data = (json.dumps(revised(doc, changes), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    data, tmp = revised(where, doc, changes), where.scratch
     old = {i["id"]: i for i in doc["items"]}
     row = {"rev": rev, "time": stamp(now), "before": {name: old.get(name) for name in changes}, "after": changes,
            **about, "policy_id": policy_id, "hsf": proc.hsf(),
            "sha256": {"before": sha, "after": hashlib.sha256(data).hexdigest()}}
-    tmp = where.roadmap.with_name(where.roadmap.name + ".tmp")
     size = where.ledger.stat().st_size if where.ledger.exists() else 0
     try:
         tmp.write_bytes(data)
@@ -810,38 +909,61 @@ def write_revision(where, sha, doc, changes, rev, now, policy_id, **about):
             raise Refused("roadmap.json was changed during this step; the next run tries again")
         append(where.ledger, [row])
         os.replace(tmp, where.roadmap)
-    except OSError as e:
-        if where.ledger.exists():
-            os.truncate(where.ledger, size)  # the revision did not happen
-        raise Refused(f"roadmap.json could not be written ({type(e).__name__})") from None
-    finally:
-        tmp.unlink(missing_ok=True)
+    except BaseException as e:  # an interrupt too
+        with contextlib.suppress(OSError):  # what this cannot clean up, or a killed run leaves, revisions() does
+            if tmp.exists():  # not renamed: the revision did not happen
+                if where.ledger.exists():
+                    os.truncate(where.ledger, size)
+                tmp.unlink()
+        if isinstance(e, OSError):
+            raise Refused(f"roadmap.json could not be written ({type(e).__name__})") from None
+        raise
 
 
 def apply(settings, policy_id, factors=None, now=None):
-    """The row of one apply step: the entries of the newest reviewed proposal, checked again against roadmap.json as it
-    is now, become one revision. factors maps an item source to its calibration, 0.5 for a source with no record."""
+    """The row of one apply step: the entries of one reviewed proposal, checked again against roadmap.json as it is now,
+    become one revision. The older of two goes first, and one with nothing left to apply does not hold up the other.
+    factors maps an item source to its calibration, 0.5 for a source with no record."""
     dry, where, now = mode(settings) == "dry-run", places(), now or datetime.now(timezone.utc)
     factors = {**dict.fromkeys(KINDS.values(), 0.5), **(factors or {})}
     if not all(type(f) in (int, float) and 0.5 <= f <= 1 for f in factors.values()):
         raise Refused("calibration: a factor must be a number from 0.5 to 1")
     if (where.jobs.parent / "stop").exists() or os.path.lexists(where.state / "stopped.json"):
         raise Refused("a stop file is there")
-    _, book = latest(where, now, "reviewed")
     ledger = revisions(where)
-    if not book or any(r.get("proposal") == book["date"] for r in ledger):
+    on_time(where, ledger, now)
+    applied = [r.get("proposal") for r in ledger]
+    books = [book for _, book in recent(where, now, "reviewed") if book["date"] not in applied]
+    if not books:
         return step_row("apply", "skipped", "no new reviewed proposal")
     sha, doc = read_roadmap(where)
     ready, taken = read_status(where)
+    room, rev = room_today(settings, ledger, now.strftime("%Y-%m-%d")), len(ledger) + 1
+    for book in reversed(books) if dry else books:  # in mode on, yesterday's would not have been left by a dry run
+        changes, cited, dropped = plan(book, doc, ledger, room, rev, ready, taken, factors)
+        if changes:
+            break
+    else:
+        return step_row("apply", "skipped", "no entry left to apply", proposal=book["date"], dropped=dropped)
+    if dry:
+        revised(where, doc, changes)
+        return step_row("apply", proposal=book["date"], would=changes, dropped=dropped)
+    write_revision(where, sha, doc, changes, rev, now, policy_id, proposal=book["date"], **cited)
+    return step_row("apply", rev=rev, proposal=book["date"], changed=list(changes), dropped=dropped)
+
+
+def plan(book, doc, ledger, room, rev, ready, taken, factors):
+    """What applying a reviewed proposal as revision `rev` would write: ({item id: its new entry}, what the ledger keeps
+    of the citations, {entry number: why it was dropped in this step})."""
     entries, added, used = standing(book["entries"]), added_by_autopilot(ledger), used_signals(ledger)
     unused = {s: kind for s, kind in book["signals"].items() if s not in used}  # an older proposal may have applied since
-    judge(entries, doc, ledger, unused, room_today(settings, ledger, now.strftime("%Y-%m-%d")))
-    rev, names, items = len(ledger) + 1, free_ids(doc, ledger, taken), {i["id"]: i for i in doc["items"]}
+    judge(entries, doc, ledger, unused, room)
+    names, items = free_ids(doc, ledger, taken), {i["id"]: i for i in doc["items"]}
     changes, signals, why = {}, {}, {}
     for e in standing(entries):
         op, entry = e["op"], e["entry"]
         if op == "supersede":
-            new = {**items[entry["id"]], "closed": {"as": "superseded", "reason": one_line(entry["reason"])}}
+            new = {**items[entry["id"]], "closed": {"as": "superseded", "reason": said(entry["reason"])}}
         else:
             given = entry if op == "add" else entry["fields"]
             notes = f"autopilot: rev {rev}, signals {', '.join(entry['signals'])}, proposal {book['date']}"
@@ -854,14 +976,10 @@ def apply(settings, policy_id, factors=None, now=None):
             new["id"] = new["id"] or next(names)
         changes[new["id"]] = new
         signals[e["n"]], why[e["n"]] = entry["signals"], entry["reason" if op == "supersede" else "why"]
-    dropped = {e["n"]: e["dropped"] for e in entries if e["dropped"]}
-    if not changes:
-        return step_row("apply", "skipped", "no entry left to apply", dropped=dropped)
-    if dry:
-        revised(doc, changes)
-        return step_row("apply", would=changes, dropped=dropped)
-    write_revision(where, sha, doc, changes, rev, now, policy_id, proposal=book["date"], signals=signals, why=why)
-    return step_row("apply", rev=rev, changed=list(changes), dropped=dropped)
+    left = {s for e in book["entries"] if e["dropped"] and not broke_a_rule(e) for s in e["entry"]["signals"]}
+    left &= {s for some in signals.values() for s in some}
+    return (changes, {"signals": signals, "why": why, **({"left": sorted(left)} if left else {})},
+            {e["n"]: e["dropped"] for e in entries if e["dropped"]})
 
 
 # ---- Undo ------------------------------------------------------------------
@@ -876,9 +994,9 @@ def undo(rev, policy_id, given=None, now=None):
     with (where.state / "autopilot.lock").open("w") as held:
         proc.lock(held)
         ledger = revisions(where)
-        row = next((r for r in ledger if r["rev"] == rev), None)
-        if row is None:
+        if type(rev) is not int or not 1 <= rev <= len(ledger):
             raise Refused(f"there is no revision {rev}")
+        row = ledger[rev - 1]
         sha, doc = read_roadmap(where)
         items, changes = {i["id"]: i for i in doc["items"]}, {}
         for name, before in row["before"].items():
@@ -893,7 +1011,7 @@ def undo(rev, policy_id, given=None, now=None):
                 changes[name] = new
         if not changes:
             raise Refused(f"nothing of revision {rev} is left to undo")
-        revised(doc, changes)  # one that cannot be written is not worth an approval
+        revised(where, doc, changes)  # one that cannot be written is not worth an approval
         shown = {"changes": {name: {k: [items[name].get(k), v] for k, v in new.items() if items[name].get(k) != v}
                              for name, new in changes.items()},
                  "edited_since": [name for name in changes if items[name] != row["after"][name]], "roadmap_sha256": sha}

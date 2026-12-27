@@ -7,16 +7,29 @@ Uses the temp project of test_autopilot_collect.py: no model, no network, no Git
 
 import hashlib
 import json
+import os
 import shutil
+import stat
+import subprocess
+import sys
 from datetime import timedelta
+from pathlib import Path
 
 import test_autopilot_collect as base
-from test_autopilot_collect import CONF, DRY, NOW, ON, STATE, WORK, ap, lines, refused, write
-from test_autopilot_propose import (ADDED, DAY, LEDGER, OPERATORS, S1, S3, add, item, proposal, propose, review, rewrite,
-                                    start, supersede)
+from test_autopilot_collect import CONF, DRY, NOW, ON, STATE, TMP, WORK, ap, lines, refused, write
+from test_autopilot_propose import (ADDED, DAY, FOUND, LEDGER, OPERATORS, S1, S3, Stage, add, item, proposal, propose,
+                                    review, rewrite, signal, start, supersede)
 
 FILE = CONF / "roadmap.json"
+SCRATCH = CONF / "roadmap.json.tmp"
 EVEN = {"review-followup": 1.0, "failed-job": 1.0, "ci": 1.0, "operator": 1.0}  # calibration that lowers nothing
+TOMORROW = NOW + timedelta(days=1)
+SYNC_GH = TMP / "sync_gh.py"  # what `roadmap sync` calls: the issues in sync_gh.json, and no PR
+SYNC_GH.write_text('''
+import json, sys
+from pathlib import Path
+print(Path(__file__).with_suffix(".json").read_text(encoding="utf-8") if sys.argv[1] == "issue" else "[]")
+''', encoding="utf-8", newline="\n")
 
 
 def files():
@@ -47,6 +60,15 @@ def edit(name, **changes):
     """The operator's edit of one item, in roadmap.json."""
     doc = json.loads(FILE.read_text(encoding="utf-8"))
     write(FILE, {**doc, "items": [{**i, **changes} if i["id"] == name else i for i in doc["items"]]})
+
+
+def sync(*titles):
+    """The status file the real `roadmap sync` writes when these are the titles of the open issues."""
+    write(SYNC_GH.with_suffix(".json"), [{"number": n, "title": t, "state": "OPEN"} for n, t in enumerate(titles, 1)])
+    env = {**os.environ, "FACTORY_GH": f'"{Path(sys.executable).as_posix()}" "{SYNC_GH.as_posix()}"'}
+    res = subprocess.run([sys.executable, str(base.BIN / "roadmap"), "sync"], env=env, capture_output=True, text=True, timeout=60)
+    assert res.returncode == 0, res.stdout + res.stderr
+    return json.loads((CONF / "roadmap.status.json").read_text(encoding="utf-8"))
 
 
 # Slice 4, AC-1: only reviewed entries apply, and no item that is not the autopilot's to change.
@@ -113,6 +135,15 @@ def test_the_revision_holds_the_citations_and_both_sides():
     assert items()["RM-009"] == {**before["RM-009"], "closed": {"as": "superseded", "reason": "RM-002 covers it."}}
 
 
+def test_a_superseded_item_keeps_the_whole_reason():
+    for reason in ("Reason:\nRM-002 covers it.\u200b", "\u200b\nReason: RM-002 covers it."):
+        pending(supersedes=[supersede(reason=reason)])
+        assert sync()["mismatch_counts"]["total"] == 0
+        apply()
+        assert items()["RM-005"]["closed"] == {"as": "superseded", "reason": "Reason: RM-002 covers it."}
+        assert sync()["mismatch_counts"]["total"] == 0
+
+
 def test_new_ids_follow_the_files_own_scheme():
     def next_id(names, **more):
         pending([add(depends_on=[])], items=[item(n, stage="P1") for n in names])
@@ -122,8 +153,10 @@ def test_new_ids_follow_the_files_own_scheme():
     assert next_id(["R1.08", "R1.09"]) == "R1.10"
     assert next_id(["RM-998", "RM-999"]) == "RM-1000"
     # an id a sync still remembers, and one an open issue already cites, are taken
-    assert next_id(["RM-001"], missing=["RM-002"],
-                   unmapped=[{"number": 1, "state": "OPEN", "title": "Plan it (RM-003, slice 1)"}]) == "RM-004"
+    assert next_id(["RM-001"], missing=["RM-002"], mismatches=[{"kind": 4, "issue": 1, "id": "RM-003"}]) == "RM-004"
+    pending([add(depends_on=[])], items=[item("RM-001", stage="P1"), item("RM-002", stage="P1")])
+    assert sync("Plan the export cache (RM-003, slice 1)", "No citation here")["mismatch_counts"]["4"] == 1
+    assert apply()["changed"] == ["RM-004"]
     pending([add(depends_on=[])], items=[item("RM-001")])
     write(LEDGER, json.dumps({"rev": 1, "time": "2026-12-01T00:00:00Z", "before": {"RM-007": None},
                               "after": {"RM-007": item("RM-007")}, "proposal": "2026-12-01", "signals": {},
@@ -200,6 +233,92 @@ def test_a_write_that_fails_leaves_no_revision():
     assert apply()["outcome"] == "ok"
 
 
+def interrupted():
+    """(the ledger, the scratch file) as they are when apply is about to rename, where it is then interrupted."""
+    replace, seen = ap.os.replace, []
+
+    def cut(tmp, to):
+        seen.append((LEDGER.read_bytes(), Path(tmp).read_bytes()))
+        raise KeyboardInterrupt
+    ap.os.replace = cut
+    try:
+        apply()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        ap.os.replace = replace
+    (got,) = seen
+    return got
+
+
+def test_a_run_killed_before_the_rename_leaves_no_revision():
+    pending([add()], [rewrite()])
+    before = files()
+    ledger, scratch = interrupted()
+    assert files() == before and not SCRATCH.exists()  # an interrupt cleans up after itself
+    assert len(ledger) > len(before[1])
+
+    def killed():  # a kill leaves both files
+        LEDGER.write_bytes(ledger)
+        SCRATCH.write_bytes(scratch)
+    killed()
+    assert apply()["changed"] == ["RM-010", "RM-005"]  # the next run finishes it, as revision 2
+    assert [r["rev"] for r in lines(LEDGER)] == [1, 2] and items()["RM-005"]["effort"] == 5 and not SCRATCH.exists()
+    pending([add()], [rewrite()])
+    killed()
+    refused(lambda: ap.undo(2, "c.p", now=NOW), "no revision 2")
+    assert LEDGER.read_bytes() == before[1] and not SCRATCH.exists()
+    pending([add()], [rewrite()])
+    killed()
+    stage = Stage(proposal([add()], [rewrite()]))
+    assert propose(stage, now=TOMORROW)["kept"] == 2 and LEDGER.read_bytes() == before[1]
+
+
+def test_a_revision_that_was_written_is_never_struck_out():
+    pending([add()])
+    old = FILE.read_bytes()
+    apply()
+    ledger = LEDGER.read_bytes()
+    FILE.write_bytes(old)  # the operator puts yesterday's file back: the revision still happened
+    assert propose(proposal(), found=FOUND[:1], now=TOMORROW)["reason"] == "no new signals"
+    SCRATCH.write_bytes(b"{}\n")  # left by a later run that was killed before it wrote its row
+    assert propose(proposal(), found=FOUND[:1], now=TOMORROW)["reason"] == "no new signals"
+    assert LEDGER.read_bytes() == ledger
+
+
+def test_a_file_a_rename_would_replace_for_the_worse_is_refused():
+    pending([add()])
+    before = files()
+    os.chmod(FILE, stat.S_IREAD)
+    try:
+        for settings in (DRY, ON, ON):
+            refused(lambda: apply(settings), "read-only")
+    finally:
+        os.chmod(FILE, stat.S_IREAD | stat.S_IWRITE)
+    assert files() == before and not SCRATCH.exists()
+    real = TMP / "elsewhere.json"
+    os.replace(FILE, real)
+    try:
+        os.symlink(real, FILE)
+    except OSError:  # Windows: a link needs a privilege
+        os.replace(real, FILE)
+    else:
+        for settings in (DRY, ON):
+            refused(lambda: apply(settings), "is a link")
+        assert FILE.is_symlink() and files() == before
+        FILE.unlink()
+        os.replace(real, FILE)
+    assert apply()["outcome"] == "ok"
+
+
+def test_text_no_file_can_hold_is_refused_in_both_modes():
+    pending([add()], items=[item("RM-001", notes="half a pair: \ud83d"), item("RM-002")])
+    before = files()
+    for settings in (DRY, ON):
+        refused(lambda: apply(settings), "UTF-8")
+    assert files() == before
+
+
 # Slice 4, AC-5: the daily cap holds in this step too.
 
 def test_the_daily_cap_holds_when_it_applies():
@@ -210,6 +329,19 @@ def test_the_daily_cap_holds_when_it_applies():
         row = apply({**ON, "max_new_items_per_day": cap})
         assert len(row.get("changed", [])) == count, (cap, day, row)
         assert all("max_new_items_per_day" in why for why in row["dropped"].values()) and len(row["dropped"]) == 3 - count
+
+
+def test_a_clock_that_goes_back_gives_no_second_cap():
+    pending([add()])
+    assert apply({**ON, "max_new_items_per_day": 1})["changed"] == ["RM-010"]
+    yesterday = NOW - timedelta(days=1)
+    before = files()
+    write(STATE / "proposals" / "2026-12-05.json", {**json.loads((STATE / "proposals" / f"{DAY}.json").read_text(encoding="utf-8")),
+                                                    "date": "2026-12-05"})
+    refused(lambda: apply({**ON, "max_new_items_per_day": 1}, now=yesterday), "clock")
+    write(LEDGER, json.dumps(lines(LEDGER)[0]) + "\n")
+    refused(lambda: apply(now=yesterday), "clock")  # the proposal of the later day is a record too
+    assert FILE.read_bytes() == before[0]
 
 
 # Calibration and the operator's items (4.7).
@@ -257,6 +389,27 @@ def test_a_new_item_never_ranks_above_the_operators():
     row, doc, now = written([item("RM-001", pinned=True, **weak), item("RM-002", closed={"as": "done"}, **weak),
                              item("RM-003", never_queue=True, **weak), item("RM-004", stage="P1", **weak)], **strong)
     assert now["RM-005"]["confidence"] == 0.7
+    pending([add(stage="P2", confidence=0.7, effort=1)],
+            items=[item("RM-001", stage="P1"), item("RM-002", depends_on=["RM-001"], **weak)])
+    assert [i["ready"] for i in sync()["items"]] == [True, False]  # RM-002 waits for RM-001
+    apply(factors=EVEN)
+    assert items()["RM-003"]["confidence"] == 0.7
+    # nor does another item of the autopilot's, here RM-005 with a score of 0.4
+    pending([add(stage="P2", depends_on=[])], items=[item("RM-001"), {**ADDED[0], "depends_on": []}])
+    apply(factors=EVEN)
+    assert items()["RM-006"]["confidence"] == 0.6
+    # 0.05 is the least it may write
+    for theirs, got in ((0.06, 0.05), (0.05, None)):
+        row, doc, now = written([item("RM-001", value=1, confidence=theirs, effort=1)], value=1, confidence=0.7, effort=1)
+        assert now.get("RM-002", {}).get("confidence") == got, (theirs, row)
+
+
+def test_an_item_the_proposal_does_not_name_keeps_its_rank():
+    # RM-005 already scores above the operator's RM-001; only what an entry writes is held below the operator's items
+    pending(supersedes=[supersede("RM-009")], items=[item("RM-001", value=1, confidence=0.1, effort=13),
+                                                     {**ADDED[0], "depends_on": []}, ADDED[4]])
+    before = items()["RM-005"]
+    assert apply()["changed"] == ["RM-009"] and items()["RM-005"] == before
 
 
 def test_a_rewritten_item_stays_below_an_operators_item_added_since():
@@ -289,8 +442,33 @@ def test_a_proposal_applies_once():
     pending([add(), add(title="Other", signals=[S3])])
     assert apply({**ON, "max_new_items_per_day": 1})["changed"] == ["RM-010"]
     assert apply(now=NOW + timedelta(days=1))["outcome"] == "skipped" and len(items()) == 10
+    assert propose(proposal([add(title="Other", signals=[S3])]), now=TOMORROW)["kept"] == 1
     pending([add()])
     assert apply(now=NOW + timedelta(days=2))["outcome"] == "skipped"  # too old
+
+
+def test_a_signal_with_work_left_over_can_be_proposed_again():
+    def next_day(*signals):
+        return propose(proposal([add(title="Thing 1", signals=[S1])]), found=list(signals), now=TOMORROW)
+    cap = {**ON, "max_new_items_per_day": 1}
+    two = [add(title="Thing 0"), add(title="Thing 1")]
+    pending(two)  # room for both when it was proposed, and for one when it applied
+    assert apply(cap)["changed"] == ["RM-010"] and next_day(FOUND[0])["kept"] == 1
+    review(f"E-1 PASS: {S1}\n", now=TOMORROW)
+    assert apply(now=TOMORROW)["changed"] == ["RM-011"]
+    later = NOW + timedelta(days=2)
+    assert propose(proposal(), found=FOUND[:1], now=later)["reason"] == "no new signals"  # nothing is left over now
+    start()
+    propose(proposal(two), settings=cap)  # no room for the second when it was proposed
+    review(f"E-1 PASS: {S1}\n")
+    assert apply(cap)["changed"] == ["RM-010"] and next_day(FOUND[0])["kept"] == 1
+    pending(two, text=f"E-1 PASS: {S1}\nE-2 FAIL: {S1} does not say this\n")
+    assert apply()["changed"] == ["RM-010"] and next_day(FOUND[0])["kept"] == 1
+    # an entry that broke a rule leaves nothing over, and a signal with every change applied has had its one, small or not
+    for kinds in ({"adds": [add(), add(value=9)]}, {"rewrites": [rewrite()]}):
+        pending(**kinds)
+        apply()
+        assert next_day(FOUND[0])["reason"] == "no new signals", kinds
 
 
 def test_a_signal_gets_one_change_even_from_two_proposals():
@@ -301,6 +479,22 @@ def test_a_signal_gets_one_change_even_from_two_proposals():
     review(f"E-1 PASS: {S1}\nE-2 PASS: {S3}\n", now=tomorrow)
     row = apply(now=tomorrow)
     assert row["changed"] == ["RM-011"] and "signals" in row["dropped"]["E-1"], row
+
+
+def test_an_older_reviewed_proposal_applies_before_a_newer_one():
+    def two(first):
+        pending(first)
+        propose(proposal([add(title="Tomorrow's", signals=[S3])]), now=TOMORROW)
+        review(f"E-1 PASS: {S3}\n", now=TOMORROW)
+    two([add()])  # its own day refused it, so it is still there
+    assert list(apply(DRY, now=TOMORROW)["would"].values())[0]["title"] == "Tomorrow's"  # in dry-run nothing is ever left
+    assert apply(now=TOMORROW)["proposal"] == DAY and items()["RM-010"]["title"] == "Cache the export"
+    assert apply(now=TOMORROW)["proposal"] == "2026-12-07" and items()["RM-011"]["title"] == "Tomorrow's"
+    assert apply(now=TOMORROW)["reason"] == "no new reviewed proposal"
+    two([add(depends_on=["RM-009"])])
+    edit("RM-009", id="RM-099")  # nothing is left of the older one: it does not hold up the newer
+    row = apply(now=TOMORROW)
+    assert row["proposal"] == "2026-12-07" and len(row["changed"]) == 1, row
 
 
 def test_a_stop_during_the_run_refuses():
@@ -320,6 +514,13 @@ def test_a_ledger_or_status_file_with_a_hole_refuses():
     row, good = lines(LEDGER)[0], CONF / "roadmap.status.json"
     for path, text in ((LEDGER, "{\n"), (LEDGER, json.dumps(row)), (LEDGER, json.dumps({**row, "rev": 2}) + "\n"),
                        (LEDGER, (json.dumps(row) + "\n") * 2), (LEDGER, json.dumps({**row, "after": {}}) + "\n"),
+                       *((LEDGER, json.dumps({**row, **odd}) + "\n") for odd in (
+                           {"signals": {"E-1": [["x"]]}}, {"signals": {"E-1": "x"}}, {"before": dict.fromkeys(row["before"], [])},
+                           {"after": dict.fromkeys(row["after"])}, {"rev": True}, {"time": "2026-12-1T00:00:00Z"}, {"time": 5},
+                           {"left": "S"}, {"left": [["x"]]}, {"sha256": "x"})),
+                       (LEDGER, '{"rev": ' + "[" * 200_000 + "\n"), (good, "[" * 200_000),
+                       (good, '{"items": [], "missing": []}'), (good, '{"items": [], "missing": [], "mismatches": [{"kind": 4}]}'),
+                       (good, '{"items": [], "missing": [["x"]], "mismatches": []}'),
                        (good, "{"), (good, "[]"), (good, '{"items": [{"id": "RM-001"}]}')):
         old = path.read_bytes()
         write(path, text)

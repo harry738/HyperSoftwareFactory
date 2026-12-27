@@ -84,6 +84,9 @@ def test_the_operators_later_edits_stay():
     five, ten = items()["RM-005"], items()["RM-010"]
     assert (five["effort"], five["pinned"], five["notes"]) == (3, True, "mine now")
     assert ten["title"] == "Better words" and ten["closed"]["as"] == "superseded"
+    applied([add()], [rewrite()])
+    edit("RM-010", closed={"as": "done"})  # it was built, and stays built
+    assert approve(2)["changed"] == ["RM-005"] and items()["RM-010"]["closed"] == {"as": "done"}
 
 
 def test_an_undo_can_be_undone():
@@ -95,7 +98,7 @@ def test_an_undo_can_be_undone():
 
 def test_what_cannot_be_undone_is_refused():
     applied([add()], [rewrite(depends_on=["RM-001", "RM-002"])])
-    for rev in (0, 3, -1, None):
+    for rev in (0, 3, -1, None, True, 2.0, "2", [2]):
         refused(lambda: undo(rev), "no revision")
     approve(2)
     refused(lambda: undo(2), "nothing")  # it is undone already
