@@ -42,15 +42,17 @@ HOSTS = "staging.project-alpha.example\n"  # deploy/allow/health/project-alpha.t
 LOOSE = {"min_passes": 1, "min_observation_seconds": 10, "max_every_seconds": 300, "max_max_ms": 30000,
          "max_deadline_minutes": 120, "max_rehearsal_age_days": 90, "max_ci_minutes": 240}
 OUT = object()  # a setting left out of a block, which JSON null is not
-# Text that no Python prints (half a surrogate pair), that forges a line, that a terminal obeys, or that cp1252 lacks.
-ODD = ("\ud800", "x: fine\nwatch.ok", "\x1b[2J", "\u65e5\u672c")
+# Text that no Python prints (half a surrogate pair), that forges a line, that a terminal obeys, that cp1252 lacks, or that
+# is far too long to print.
+ODD = ("\ud800", "x: fine\nwatch.ok", "\x1b[2J", "\u65e5\u672c", "\U0001f469" * 3000)
 # Names that only some Pythons call printable (U+1FAE9 and U+1C89 are from Unicode 16), or none does.
 RARE = ("\U0001fae9 lint", "\u1c89", "\U0001f469\u200d\U0001f4bb lint", "build\u00a0linux")
 
 
 def one_line(why):
-    """A refusal is printed and logged, by a Windows console too, so it is one line of plain ASCII whatever it quotes."""
+    """A refusal is printed and logged, by a Windows console too, so it is one short line of plain ASCII whatever it quotes."""
     assert why.isascii() and why.isprintable(), ascii(why)
+    assert len(why) <= 1500, (len(why), why[:200])
 
 
 def refused(why, *parts):
@@ -145,6 +147,31 @@ def test_an_unknown_setting_is_named_on_one_line():
     refused(deploy(**{ODD[2]: 1}), "deploy.\\u001b[2J: unknown setting")
     refused(health(**{ODD[3]: 1}), "deploy.health.home.\\u65e5\\u672c: unknown setting")
     refused(watch({"deploy_limits": {ODD[0]: 1}}), "central deploy_limits.\\ud800: unknown setting")
+
+
+def test_a_refusal_quotes_only_the_start_of_a_long_name():
+    staging, long = DEPLOY["environments"][0], "ab" * 500_000
+    cut = "ab" * 50 + "..."
+    refused(watch(**{long: 1}), f"watch.{cut}: unknown setting")
+    refused(deploy(health={long: 1}), f'deploy.health: "{cut}": name a check')
+    refused(deploy(environments=[{**staging, "health": [long]}]), f'deploy.environments[0].health: "{cut}" is not in')
+    refused(deploy(protected_scripts=["ab/" * 100]), "deploy.protected_scripts")
+    refused(deploy(protected_scripts=["ab/" * 100 + "c"]), f'deploy.protected_scripts: "{("ab/" * 100)[:100]}..." is not in')
+    refused(watch(**{"b" * 100: 1}), f"watch.{'b' * 100}: unknown setting")  # the longest that is shown whole
+
+
+def test_the_project_name_is_a_plain_folder_name():
+    """It is in the path of the allow list and is quoted in reasons, and the prober refuses any other name (design 4.5)."""
+    assert deploy_config.PROJECT_NAME.pattern == proc.PROJECT_NAME, "proc.py's rule for the name and this one have drifted"
+    for name in ("a", "Project_2.alpha-b", "p" * 255):
+        assert deploy_config.deploy_problem(PROJECT, {"deploy_environments": {name: ["staging", "canary"]}}, name, HOSTS) is None
+        refused(deploy_config.deploy_problem(PROJECT, CENTRAL, name, ""), f"deploy/allow/health/{name}.txt")
+        refused(deploy_config.deploy_problem(PROJECT, {"deploy_environments": {name: 1}}, name, HOSTS), f"deploy_environments.{name}: ")
+    for bad in ("", ".", "..", ".hidden", "a.", "a/b", "a\\b", "../a", "a\n", "a b", "p" * 256, *ODD, None, 7, True, [], {}, [NAME]):
+        for project in (PROJECT, {}, {"deploy": {"health_url": "https://app.example/"}}):
+            refused(deploy_config.deploy_problem(project, CENTRAL, bad, HOSTS), "project name: ", "folder name")
+        if isinstance(bad, str):  # listed centrally or not
+            refused(deploy_config.deploy_problem(PROJECT, {"deploy_environments": {bad: "staging"}}, bad, HOSTS), "project name: ")
 
 
 def test_a_watch_block_that_is_not_the_two_settings_is_refused():
@@ -251,6 +278,10 @@ def test_the_adapter_is_github_actions_and_its_workflow_a_file_name():
     for bad in ("deploy", "deploy.yml\n", "../deploy.yml", "sub/deploy.yml", "sub\\deploy.yml", ".yml", "deploy.yml.sh",
                 "d\u00e9ploy.yml", "", 7, ["deploy.yml"]):
         refused(deploy(workflow=bad), "deploy.workflow")
+    for end in (".yml", ".yaml"):  # no file name is longer than 255 bytes, so the first dispatch would fail
+        assert deploy(workflow="a" * (255 - len(end)) + end) is None
+        for length in (256 - len(end), 10 ** 6):
+            refused(deploy(workflow="a" * length + end), "deploy.workflow", "255 characters")
 
 
 def test_what_the_deploy_runs_is_protected():
@@ -286,8 +317,11 @@ def test_protected_scripts_are_plain_paths_in_the_repo():
                         ([f"s{n}" for n in range(21)], False), ("a.sh", False), ({"a.sh": 1}, False), (None, False)):
         assert (with_scripts(scripts) is None) == ok, (scripts, with_scripts(scripts))
     assert deploy(protected_scripts=["Scripts/Deploy.sh"]) is None, "the gate matches paths without their case"
-    assert with_scripts(["x", "a" * 500, *RARE]) is None
-    for bad in ("", ".", "..", "/a.sh", "//a.sh", "../a.sh", "a/../b.sh", "a/..", "./a.sh", "a//b.sh", "a/", "a\\b.sh",
+    folder = "a" * 244 + "/"
+    assert with_scripts(["x", folder * 2 + "b" * 10, "a/" + "b" * 255, "\u00e9" * 127, *RARE]) is None
+    # 501 characters in all, and then a file or a folder whose name is over 255 bytes, which protects nothing
+    for bad in (folder * 2 + "b" * 11, "b" * 256, "a/" + "b" * 256 + "/c", "\u00e9" * 128,
+                "", ".", "..", "/a.sh", "//a.sh", "../a.sh", "a/../b.sh", "a/..", "./a.sh", "a//b.sh", "a/", "a\\b.sh",
                 "C:/a.sh", "scripts/*.sh", "a?.sh", "a[1].sh", "a\n.sh", "a\x1b.sh", "\ud800", "a" * 501, 7, None):
         refused(with_scripts(["ok.sh", bad]), "deploy.protected_scripts", "path")
     refused(deploy(protected_scripts=["\u65e5\u672c.sh"]), 'deploy.protected_scripts: "\\u65e5\\u672c.sh" is not in protected_paths')
@@ -438,6 +472,12 @@ def test_a_health_url_is_plain_https_on_443():
         refused(health(url=url), "deploy.health.home.url", "2000 characters")
     request = {"project": "p" * 255, "url": longest, "status": 399, "contains": "\U0001f469" * 64, "max_ms": 30000}
     assert len(json.dumps(request)) < 64 * 1024, "the prober refuses a longer request line"
+    # Nor a host that no lookup can find, which would make every probe fail: a part over 63 characters, or over 253 in all.
+    part, listed = "a" * 63, "project-alpha.example"
+    for found in (f"{part}.{listed}", ".".join([part, part, part, "a" * 39, listed])):
+        assert health(url=f"https://{found}/", hosts=f"{HOSTS}.{listed}") is None, found
+    for lost in (f"{part}a.{listed}", ".".join([part, part, part, "a" * 40, listed]), "a." * 900 + listed):
+        refused(health(url=f"https://{lost}/", hosts=f"{HOSTS}.{listed}\n{lost}"), "deploy.health.home.url", "253", "63")
     # The prober refuses a URL of any other shape, and the deploy would then be rolled back for its config.
     prober = ROOT / "deploy" / "prober.py"  # RM-071, slice 12: on a branch of its own until it merges
     if prober.exists():

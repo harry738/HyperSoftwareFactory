@@ -7,7 +7,7 @@
 A missing block is valid: no watch, no deploy. `project` and `central` are the two config.json files as objects, `name`
 is the project's name, and `hosts` is the text of deploy/allow/health/<name>.txt, read as utf-8-sig as proxy.py reads its
 lists, or None when there is no such file. Nothing here reads a file, runs a command or uses the network. It must not
-import proc.py, which will import it. Every reason is one line of plain ASCII, whatever the config holds.
+import proc.py, which will import it. Every reason is one short line of plain ASCII, whatever the config holds.
 
 Central `deploy_limits` only tighten: each has a direction, and a project value on its loose side is refused. A limit the
 centre leaves out has a default, so a missing one is never "no limit". Design: reference/design/rm016-release.md, 4.2.
@@ -31,6 +31,8 @@ LIMITS = {
     "max_rehearsal_age_days": (30, 1, 90),
     "max_ci_minutes": (120, 10, 240),
 }
+NAME_CAP = 255  # the most bytes in the name of a file or a folder
+PROJECT_NAME = re.compile(r"[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9_-])?")  # proc.py's own rule for it
 WORKFLOW = re.compile(r"[A-Za-z0-9._-]+\.ya?ml")
 CHECK_NAME = re.compile(r"[A-Za-z0-9_-]{1,40}")
 ENVIRONMENT = re.compile(r"[a-z0-9-]{1,40}")
@@ -45,6 +47,7 @@ RULE = re.compile(r"\.?(?:[a-z0-9-]+\.)+(?![0-9]+\Z)[a-z0-9-]+")
 # would be valid on one host and refused on another.
 HALF_PAIR = re.compile(r"[\ud800-\udfff]")  # half a surrogate pair, which is in no UTF-8 text
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
+QUOTE_CAP = 100  # the most characters of any text from a config that a reason quotes
 
 
 def _whole(value, low, high):
@@ -56,13 +59,17 @@ def _text(value, longest, never=CONTROL):
     return isinstance(value, str) and 1 <= len(value) <= longest and not never.search(value)
 
 
+def _quote(text):
+    """The start of a config's text as JSON writes it, so a line break in it cannot start a line of the output."""
+    return json.dumps(text if len(text) <= QUOTE_CAP else text[:QUOTE_CAP] + "...")
+
+
 def _keys(where, block, required, optional=()):
     """Why block is not an object with every required key and no unknown one, or None."""
     if not isinstance(block, dict):
         return f"{where}: give it as an object"
     if unknown := sorted(set(block) - {*required, *optional}):
-        name = json.dumps(unknown[0])[1:-1]  # as JSON writes it: a line break in it cannot start a line of the output
-        return f"{where}.{name}: unknown setting; {where} may set {', '.join((*required, *optional))}"
+        return f"{where}.{_quote(unknown[0])[1:-1]}: unknown setting; {where} may set {', '.join((*required, *optional))}"
     if missing := [key for key in required if key not in block]:
         return f"{where}.{missing[0]}: not set"
     return None
@@ -126,7 +133,7 @@ def _environment_name(name):
     if not (isinstance(name, str) and ENVIRONMENT.fullmatch(name)):
         return "give the name of a GitHub environment as 1 to 40 of a-z, 0-9 and -"
     if PRODUCTION.search(name):
-        return f"{json.dumps(name)} looks like production, and nothing deploys there (RM-021)"
+        return f"{_quote(name)} looks like production, and nothing deploys there (RM-021)"
     return None
 
 
@@ -147,10 +154,11 @@ def _protected(project, deploy):
         return "deploy.protected_scripts: give it as a list of up to 20 paths"
     for path in scripts:
         if not (_text(path, 500) and posixpath.normpath(path) == path and path.split("/")[0] not in ("", ".", "..")
-                and not re.search(r"[\\:*?\[]", path)):
+                and not re.search(r"[\\:*?\[]", path)
+                and all(len(part.encode()) <= NAME_CAP for part in path.split("/"))):
             return "deploy.protected_scripts: give each as a plain path from the top of the repo, like scripts/deploy.sh"
         if not any(fnmatchcase(path.lower(), p) for p in patterns):
-            return f"deploy.protected_scripts: {json.dumps(path)} is not in protected_paths"
+            return f"deploy.protected_scripts: {_quote(path)} is not in protected_paths"
     return None
 
 
@@ -166,6 +174,8 @@ def _probe_url(where, url, name, rules):
         return (f"{where}: give it as https://host/path on port 443, with no user, query or fragment, "
                 f"in at most {URL_CAP} characters")
     host = parts[1].lower()
+    if len(host) > 253 or max(map(len, host.split("."))) > 63:  # no lookup can find it, so every probe would fail
+        return f"{where}: give a host of at most 253 characters, with at most 63 between two dots"
     # A rule is the host itself, or its end from one of its dots on.
     if host in rules or any(host[dot.start():] in rules for dot in re.finditer(r"\.", host)):
         return None
@@ -205,20 +215,23 @@ def _environments(environments, health, listed, limits):
         if why := _environment_name(name):
             return f"{where}.name: {why}"
         if name not in listed:
-            return f"{where}.name: {json.dumps(name)} is not in this project's central deploy_environments"
+            return f"{where}.name: {_quote(name)} is not in this project's central deploy_environments"
         if k and name == environments[0]["name"]:
             return f"{where}.name: give the canary a different environment from staging"
         if not (isinstance(checks, list) and 1 <= len(checks) <= 5 and all(isinstance(c, str) for c in checks)
                 and len(set(checks)) == len(checks)):
             return f"{where}.health: give it as a list of 1 to 5 different names from deploy.health"
         if unknown := [c for c in checks if c not in health]:
-            return f"{where}.health: {json.dumps(unknown[0])} is not in deploy.health"
+            return f"{where}.health: {_quote(unknown[0])} is not in deploy.health"
         if why := _number(f"{where}.deadline_minutes", env["deadline_minutes"], "max_deadline_minutes", limits):
             return why
     return None
 
 
 def deploy_problem(project, central, name, hosts):
+    if not (isinstance(name, str) and len(name) <= NAME_CAP and PROJECT_NAME.fullmatch(name)):
+        return (f"project name: give it as a plain folder name: 1 to {NAME_CAP} ASCII letters, digits, '.', '_' and '-', "
+                "with a letter or digit first and no '.' last")
     if (why := watch_problem(project, central)) or "deploy" not in project:
         return why
     deploy, limits = project["deploy"], _limits(central)[0]
@@ -239,8 +252,10 @@ def deploy_problem(project, central, name, hosts):
         return "deploy.enabled: true is not built yet: a deploy first needs the rehearsed rollback (RM-071, slice 19)"
     if deploy["adapter"] != "github-actions":
         return 'deploy.adapter: use "github-actions"; "script" is not built'
-    if not (isinstance(deploy["workflow"], str) and WORKFLOW.fullmatch(deploy["workflow"])):
-        return "deploy.workflow: give it as the name of a .yml or .yaml file in .github/workflows, without its folder"
+    workflow = deploy["workflow"]
+    if not (isinstance(workflow, str) and len(workflow) <= NAME_CAP and WORKFLOW.fullmatch(workflow)):
+        return ("deploy.workflow: give it as the name of a .yml or .yaml file in .github/workflows, without its folder, "
+                f"in at most {NAME_CAP} characters")
     if why := _protected(project, deploy):
         return why
     if why := _number("deploy.rehearsal_max_age_days", deploy["rehearsal_max_age_days"], "max_rehearsal_age_days", limits):
@@ -251,7 +266,7 @@ def deploy_problem(project, central, name, hosts):
     rules = _rules(hosts)
     for key, check in health.items():
         if not CHECK_NAME.fullmatch(key):
-            return f"deploy.health: {json.dumps(key)}: name a check with 1 to 40 of A-Z, a-z, 0-9, _ and -"
+            return f"deploy.health: {_quote(key)}: name a check with 1 to 40 of A-Z, a-z, 0-9, _ and -"
         if why := _health(f"deploy.health.{key}", check, limits, name, rules):
             return why
     listed = central.get("deploy_environments", {})
