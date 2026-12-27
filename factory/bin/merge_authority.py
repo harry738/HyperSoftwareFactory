@@ -113,7 +113,7 @@ def _reviews(f):
     if not (isinstance(names, list) and isinstance(reviews, dict) and all(_name(r) for r in (*names, *reviews))
             and all(isinstance(r, (list, tuple)) and len(r) == 2 for r in reviews.values())):
         return "the reviewers are not a list of names, or a review is not a verdict and the commit it is for"
-    bad =[f"{r} says {verdict} for commit {commit}" for r, (verdict, commit) in reviews.items()
+    bad = [f"{r} says {verdict} for commit {commit}" for r, (verdict, commit) in reviews.items()
            if (verdict, commit) != ("PASS", head)] + [f"{r} gave no review" for r in names if r not in reviews]
     if not _sha(head) or not names or bad:
         return f"not every reviewer passed the reviewed head {head}: {'; '.join(bad) or 'none on record'}"
@@ -299,9 +299,11 @@ def _switch_problem(config, central, mode):
 
 def _key_in_home(home):
     """Where in the home the private key of a signer it trusts lies, by its name or by what the file holds, or False.
-    Raises OSError for what cannot be read: that may be the key.
-    ponytail: a key in an archive or in another format than signing_key() makes is not seen. It reads every small file,
-    work/ too: skip the clones' .git if that takes long."""
+    Raises OSError for what cannot be read: that may be the key. The clones in work/ hold too many files to read while
+    the merge lock is held, so there only a file that is its owner's alone is, as ssh-keygen makes a key and mv and cp
+    leave it.
+    ponytail: a key in an archive, in another format than signing_key() makes, or in work/ and open to others (on
+    Windows, where no mode says so, any there) is seen by its name only."""
     signers = [base64.b64decode(key) for key in re.findall(rb"AAAA[\w+/]+=*", (home / evidence.ALLOWED).read_bytes())]
 
     def unreadable(error):
@@ -309,14 +311,15 @@ def _key_in_home(home):
             raise error
 
     for folder, folders, files in os.walk(home, onerror=unreadable):
+        others = 0o077 if Path(folder).relative_to(home).parts[:1] == ("work",) else 0
         for name in (*folders, *files):
             path = Path(folder, name)
             if evidence.SIGNING_KEY in name.lower() and not name.lower().endswith(".pub"):
                 return path.relative_to(home).as_posix()
             try:
                 info = os.lstat(path)
-                small = stat.S_ISREG(info.st_mode) and 0 < info.st_size <= KEY_SIZE
-                key = PRIVATE_KEY.search(path.read_bytes()) if small else None
+                read = stat.S_ISREG(info.st_mode) and 0 < info.st_size <= KEY_SIZE and not info.st_mode & others
+                key = PRIVATE_KEY.search(path.read_bytes()) if read else None
                 if key and any(signer in base64.b64decode(key[1]) for signer in signers):
                     return path.relative_to(home).as_posix()
             except (FileNotFoundError, binascii.Error):  # gone, or no key that ssh-keygen could read

@@ -133,7 +133,7 @@ def test_ci_must_have_finished_and_passed_on_the_merge_commit():
                    [("a", "completed", "failure")], [("a", *done), ("b", "completed", "cancelled")],
                    [("a", "completed", "skipped")], [("a", *done), ("b", "completed", "neutral")],
                    [("a", "pending", "success")], [("a",)], [None], [(f"c{n}", *done) for n in range(100)],
-                   [dict.fromkeys(("a", *done))], [(None, *done)], [("", *done)], [(1, *done)], [("a", *done), (None, *done)]):
+                   [{0: "a", **dict.fromkeys(done)}], [(None, *done)], [("", *done)], [(1, *done)], [("a", *done), (None, *done)]):
         for names in ([], ["a"]):
             got = items(green(required_checks=names, checks=checks))
             named = isinstance(checks, list) and all(isinstance(c, (list, tuple)) and isinstance(c[0], str) for c in checks)
@@ -510,11 +510,15 @@ def test_the_signing_key_is_found_wherever_in_the_home_it_was_put():
     notes, deep = h.path / "notes.txt", h.folder / "042-x" / "round-2" / "a"
     deep.parent.mkdir(parents=True)
     for path, data in ((h.path / f"{evidence.SIGNING_KEY}.bak", b"x"), (h.path / f".{evidence.SIGNING_KEY}.123", b"x"),
-                       (h.path / evidence.SIGNING_KEY.upper(), b"x"), (deep, key), (notes, key),
-                       (notes, key.replace(b"\n", b"\r\n")), (notes, b"the old key:\n" + key)):
+                       (h.path / evidence.SIGNING_KEY.upper(), b"x"), (deep.with_name(evidence.SIGNING_KEY), b"x"),
+                       (notes, key), (notes, key.replace(b"\n", b"\r\n")), (notes, b"the old key:\n" + key), (deep, key)):
         path.write_bytes(data)
-        [why] = ask(h)[1]
-        assert why.startswith("E5: ") and path.name in why and str(h.path) not in why, (path, why)
+        if path == deep:  # of the many files in work/, only one that is its owner's alone is read, as mv leaves a key
+            path.chmod(0o600)
+        may, reasons, _ = ask(h)
+        if path != deep or os.name == "posix":
+            assert may is False and len(reasons) == 1 and reasons[0].startswith("E5: "), (path, reasons)
+            assert path.relative_to(h.path).as_posix() in reasons[0] and str(h.path) not in reasons[0], (path, reasons)
         path.unlink()
     (h.path / "secrets").mkdir()
     for name in (evidence.SIGNING_KEY, "x"):
@@ -530,9 +534,10 @@ def test_the_signing_key_is_found_wherever_in_the_home_it_was_put():
 def test_a_public_key_or_a_key_nobody_trusts_is_not_the_signing_key():
     """A clone in work/ may hold a key of its own as a test file: that signs no bundle this home accepts."""
     h, other = ready(), Path(tempfile.mkdtemp(prefix="factory-merge-authority-test-"))
-    shutil.copy(evidence.signing_key(other), h.folder / "id_test")
+    for folder in (h.folder, h.path):
+        shutil.copy(evidence.signing_key(other), folder / "id_test")
     shutil.copy(SIGNER / f"{evidence.SIGNING_KEY}.pub", h.path)
-    (h.folder / "broken").write_bytes(b"-----BEGIN OPENSSH PRIVATE KEY-----\nA\n-----END OPENSSH PRIVATE KEY-----\n")
+    (h.path / "broken").write_bytes(b"-----BEGIN OPENSSH PRIVATE KEY-----\nA\n-----END OPENSSH PRIVATE KEY-----\n")
     assert ask(h)[0] is True
     with (h.path / evidence.ALLOWED).open("ab") as f:
         f.write((other / evidence.ALLOWED).read_bytes())  # a second signer the home trusts
@@ -627,7 +632,21 @@ def test_no_grade_at_all_once_a_merge_was_due_for_one_says_no():
     log = tla.started()
     log.merge(899, 39, grade="clean")
     log.merge(900, 40)
-    assert ask(ready(log))[0] is True, "one merge without its grade stops the streak, and no more (section 5.9)"
+    h, real = ready(log), allowance.report
+    assert ask(h)[0] is True, "one merge without its grade stops the streak, and no more (section 5.9)"
+    rows = (h.folder / "grading.jsonl").read_bytes()
+
+    def report(*args):  # grade writes its first row right after the levels were read without it
+        (h.folder / "grading.jsonl").unlink()
+        got = real(*args)
+        (h.folder / "grading.jsonl").write_bytes(rows)
+        return got
+
+    allowance.report = report
+    try:
+        assert answer(h)[0] is False
+    finally:
+        allowance.report = real
 
 
 def test_a_policy_with_no_row_of_its_own_says_no():
