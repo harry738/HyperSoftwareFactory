@@ -6,14 +6,25 @@ over text and dicts, with no file, network or model call; factory/bin/dag does t
   edges(nodes)                 {node id: the ids it comes after}, from a plan's nodes
   order(after)                 node ids, upstream first; a node in or behind a cycle is left out
   upstream(after, node)        every node that must merge before `node`, however far up
+  path_rules(nodes, protected, sensitive)      why a node may not own a path, and each node's marks for the operator
+  coverage_problems(plan, issue_md, rescoped)  why the nodes do not cover the parent issue's acceptance criteria
+  enabled(central)             whether DAGs are on, which only the central config.json can say
+  dag_limits(central, project), dag_limits_problem(central, project)  the effective limits, and why they are refused
 
 plan.json is untrusted model output. Each rule is one of reference/design/rm092-dag.md 4.3's and fails closed.
 """
 
+import fnmatch
 import json
+import posixpath
 import re
 import unicodedata
 
+import acceptance
+import proc
+
+# Flat keys of the central config.json, and what each means when it is not there. A project may only lower one.
+LIMITS = {"dag_max_nodes": 8, "dag_budget_factor": 3}
 PLAN_LIMIT = 200_000  # bytes: 8 nodes of 4000-character briefs and long path lists fit many times over
 PLAN_KEYS = {"version", "nodes", "out_of_scope"}
 NODE_KEYS = {"id", "kind", "title", "owns", "after", "acceptance", "brief"}
@@ -167,3 +178,88 @@ def problems(plan, max_nodes):
     for at, n in enumerate(nodes, 1):
         why += _node_problems(n, at)
     return why or _graph_problems(nodes) + _ownership_problems(nodes)  # these read every field, so each must be valid
+
+
+def is_protected(path, patterns):
+    """A copy of factory/bin/gate's is_protected: gate acts when it is loaded, so it cannot be imported.
+    factory/test_dagplan.py fails when the two differ."""
+    p = posixpath.normpath(path.replace("\\", "/")).lower()
+    return any(fnmatch.fnmatchcase(p, pat.lower()) or pat.lower().startswith(p + "/") for pat in patterns)
+
+
+def _touches(entry, patterns):
+    """Whether an entry could hold a path one of `patterns` names. For a folder, by comparing its path with the
+    pattern's text up to its first glob character, so it says yes when it cannot tell (`*.pem` is in every folder)."""
+    if not entry.endswith("/**"):
+        return is_protected(entry, patterns)
+    folder = fold(entry[:-2])
+    heads = [fold(re.split(r"[*?\[]", pat, maxsplit=1)[0]) for pat in patterns]
+    return any(folder.startswith(head) or head.startswith(folder) for head in heads)
+
+
+def path_rules(nodes, protected, sensitive):
+    """Rule 7, as (why, {node: marks}): a protected file no node may own, and what the operator is told about the
+    rest. A mark never allows anything: the gate still fails a change to a protected file in an owned folder."""
+    why, marks = [], {}
+    for n in nodes:
+        why += [f"node {n['id']}: owns: {p} is protected: the gate fails any change to it" for p in n["owns"]
+                if not p.endswith("/**") and is_protected(p, protected)]
+        marks[n["id"]] = ["always-stop"] * any(_touches(p, sensitive) for p in n["owns"]) + \
+            ["contains protected paths"] * any(_touches(p, protected) for p in n["owns"])
+    return why, marks
+
+
+def coverage_problems(plan, issue_md, rescoped):
+    """Rule 8: each acceptance criterion of the parent's issue.md is in exactly one node, or, when intake rescoped the
+    issue, in the plan's out_of_scope."""
+    count = len(acceptance.issue_criteria(issue_md))
+    if not count:
+        return ["plan: acceptance: a DAG needs acceptance criteria to split; add an Acceptance section"]
+    known, held, why = [f"AC-{k}" for k in range(1, count + 1)], {}, []
+    for n in plan["nodes"]:
+        who = f"node {n['id']}: acceptance:"
+        # A contract may have none: it ships an interface, and dagplan gives its issue a criterion of its own.
+        if not n["acceptance"] and n["kind"] != "contract":
+            why.append(f"{who} name at least one of the issue's criteria")
+        for i in n["acceptance"]:
+            if i not in known:
+                why.append(f"{who} {i} is not one of the issue's {count} criteria")
+            elif i in held:
+                why.append(f"{who} {i} is already in {held[i]}")
+            held.setdefault(i, f"node {n['id']}")
+    out = plan.get("out_of_scope", [])
+    if not _strings(out):
+        return [*why, "plan: out_of_scope: give it as a list of the issue's criterion ids"]
+    if out and not rescoped:
+        why.append("plan: out_of_scope: only a job intake rescoped (RESCOPED: yes) may leave a criterion out")
+    why += [f"plan: out_of_scope: {ascii(i)[1:-1]} is not one of the issue's {count} criteria" for i in out if i not in known]
+    why += [f"plan: out_of_scope: {i} is in out_of_scope and in {held[i]}" for i in out if i in held]
+    return why + [f"plan: acceptance: {i} is in no node" for i in known if i not in held and i not in out]
+
+
+def enabled(central):
+    """Whether DAGs are on: `dag_enabled` true in the central config.json, and nothing else."""
+    return central.get("dag_enabled") is True
+
+
+def dag_limits(central, project):
+    """The effective {dag_max_nodes, dag_budget_factor}. Valid only for configs dag_limits_problem accepts."""
+    return {key: project.get(key, central.get(key, default)) for key, default in LIMITS.items()}
+
+
+def dag_limits_problem(central, project):
+    """Why the DAG keys of either config.json cannot be used, naming the setting, or None. Not proc.RUN_LIMITS: a
+    project must set every limit the centre sets there, and here one that sets none inherits the centre's."""
+    if "dag_enabled" in project:
+        return "dag_enabled: only the central config.json may set it"
+    if not isinstance(central.get("dag_enabled", False), bool):
+        return "central dag_enabled: give it as true or false"
+    for key, default in LIMITS.items():
+        kind = "cpus" if key == "dag_budget_factor" else key  # proc._limit: any positive number, else a whole one
+        for where, conf in (("central ", central), ("", project)):
+            if key in conf and not proc._limit(conf[key], kind):
+                return f"{where}{key}: give it as a positive {'number' if kind == 'cpus' else 'whole number'}"
+        most = central.get(key, default)
+        if project.get(key, most) > most:
+            return f"{key}: {project[key]} is above the central limit of {most}"
+    return None

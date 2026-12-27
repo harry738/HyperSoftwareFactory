@@ -136,6 +136,128 @@ def test_every_reason_is_given_at_once():
     assert all(w in why for w in ("node csv: title", "node pdf: owns", "node wire: brief")), why
 
 
+# ---- Slice 2: limits, protected paths, coverage ----------------------------
+
+PROTECTED = ["factory/bin/*", ".claude/*", "src/keys/*.pem", "AGENTS.md"]
+SENSITIVE = ["*package.json", "infra/*"]
+
+
+def test_rule_7_a_literal_protected_path_is_refused_and_a_folder_is_marked():
+    def rules(*owns):
+        plan = sample()
+        plan["nodes"][1]["owns"] = list(owns)
+        why, marks = dagplan.path_rules(plan["nodes"], PROTECTED, SENSITIVE)
+        return " | ".join(why), marks["csv"]
+    # what the gate's protected check would match: any case, and a file standing in for a protected folder
+    for path in ("factory/bin/run", "AGENTS.md", "agents.md", ".Claude/agents/x.md", ".claude", "src/keys/a.pem"):
+        why, _ = rules("src/ok.ts", path)
+        assert f"node csv: owns: {path} is protected" in why, (path, why)
+    assert rules("src/**") == ("", ["always-stop", "contains protected paths"])  # *package.json could be under src/
+    for path in ("src/keys/**", "SRC/**", ".claude/agents/**", "factory/**"):
+        why, marks = rules(path)
+        assert not why and "contains protected paths" in marks, (path, why, marks)
+    assert rules("docs/x.md") == ("", []) and rules("web/package.json") == ("", ["always-stop"])
+    plan = sample()
+    plan["nodes"][1]["owns"] = ["docs/**"]
+    assert dagplan.path_rules(plan["nodes"], PROTECTED, ["infra/*"])[1]["csv"] == []
+    assert dagplan.path_rules(plan["nodes"], ["*.pem"], [])[1]["csv"] == ["contains protected paths"]
+    assert dagplan.path_rules(plan["nodes"], [], ["d*"])[1]["csv"] == ["always-stop"]
+
+
+def test_the_protected_check_is_the_gates():
+    """gate has no extension and acts when loaded, so dagplan holds a copy of is_protected: this keeps the two equal."""
+    import ast
+    source = (Path(dagplan.__file__).parent / "gate").read_text(encoding="utf-8")
+    [node] = [n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == "is_protected"]
+    scope = {}
+    exec("import fnmatch, posixpath\n" + ast.unparse(node), scope)
+    for path in ("factory/bin/run", "Factory/BIN/x/y", ".claude", ".claude/a", "src/keys", "src/keys/a.pem", "src", "x.md",
+                 "AGENTS.md", "docs/AGENTS.md"):
+        for patterns in (PROTECTED, SENSITIVE, ["*.pem"], ["*/x/*"], []):
+            assert dagplan.is_protected(path, patterns) == scope["is_protected"](path, patterns), (path, patterns)
+
+
+ACS = ["Types are exported", "The stubs exist", "CSV has a `Header` row", "PDF opens", "Both are registered"]
+
+
+def issue(criteria=ACS, heading="## Acceptance", scope=()):
+    """An issue.md as factory/bin/job writes it, with the body quoted."""
+    body = ["We need exports.", "", heading, *(f"- {c}" for c in criteria)]
+    body += ["", "## Out of scope", *(f"- {s}" for s in scope)] if scope else []
+    return "# Issue #41: Export\n\nOpened by @someone.\n\n## Body\n\n" + "\n".join("> " + line for line in body) + "\n"
+
+
+def uncovered(change, issue_md=None, rescoped=False):
+    plan = copy.deepcopy(sample())
+    change(plan, *plan["nodes"])
+    return " | ".join(dagplan.coverage_problems(plan, issue_md or issue(), rescoped))
+
+
+def test_rule_8_every_criterion_is_in_exactly_one_node():
+    assert not uncovered(lambda p, *n: None)
+    assert "plan: acceptance: AC-3 is in no node" in uncovered(lambda p, a, b, *n: b.update(acceptance=[]))
+    assert "node pdf: acceptance: AC-3 is already in node csv" in uncovered(
+        lambda p, a, b, c, d: c.update(acceptance=["AC-3", "AC-4"]))
+    assert "node csv: acceptance: AC-3 is already in node csv" in uncovered(
+        lambda p, a, b, *n: b.update(acceptance=["AC-3", "AC-3"]))
+    assert "node csv: acceptance: AC-9 is not one of the issue's 5" in uncovered(
+        lambda p, a, b, *n: b.update(acceptance=["AC-3", "AC-9"]))
+    assert "plan: acceptance: AC-6 is in no node" in uncovered(lambda p, *n: None, issue([*ACS, "A sixth"]))
+    for ids in (["ac-3"], ["AC-0"], ["AC-03"], "AC-3", [3], None):
+        assert "node csv: acceptance" in refused(lambda p, a, b, *n: b.update(acceptance=ids)), ids
+
+
+def test_rule_8_a_node_that_builds_behaviour_names_a_criterion():
+    assert "node csv: acceptance: name at least one" in uncovered(
+        lambda p, a, b, c, d: (b.update(acceptance=[]), c.update(acceptance=["AC-3", "AC-4"])))
+    # the contract ships an interface, which no criterion of the issue may describe
+    assert not uncovered(lambda p, a, b, c, d: (a.update(acceptance=[]), b.update(acceptance=["AC-1", "AC-2", "AC-3"])))
+
+
+def test_rule_8_out_of_scope_needs_a_rescoped_intake():
+    leave_out = lambda p, a, b, c, d: (p.update(out_of_scope=["AC-2"]), a.update(acceptance=["AC-1"]))
+    assert "plan: out_of_scope: only a job intake rescoped" in uncovered(leave_out)
+    assert not uncovered(leave_out, rescoped=True)
+    assert "AC-1 is in out_of_scope and in node contract" in uncovered(
+        lambda p, *n: p.update(out_of_scope=["AC-1"]), rescoped=True)
+    assert "plan: out_of_scope: AC-9 is not one" in uncovered(lambda p, *n: p.update(out_of_scope=["AC-9"]), rescoped=True)
+    for bad in ("AC-2", [2], {"AC-2": 1}, None):
+        assert "plan: out_of_scope" in uncovered(lambda p, *n: p.update(out_of_scope=bad), rescoped=True), bad
+
+
+def test_rule_8_an_issue_with_no_criteria_is_refused():
+    for issue_md in (issue(heading="## Notes"), issue([]), ""):
+        assert "a DAG needs acceptance criteria to split; add an Acceptance section" in uncovered(
+            lambda p, *n: None, issue_md or "nothing"), issue_md
+
+
+def test_limits_are_inherited_and_only_lowered():
+    assert dagplan.dag_limits({}, {}) == {"dag_max_nodes": 8, "dag_budget_factor": 3}
+    assert dagplan.dag_limits({"dag_max_nodes": 5}, {}) == {"dag_max_nodes": 5, "dag_budget_factor": 3}
+    assert dagplan.dag_limits({"dag_max_nodes": 5}, {"dag_max_nodes": 4, "dag_budget_factor": 1.5}) == {
+        "dag_max_nodes": 4, "dag_budget_factor": 1.5}
+    problem = dagplan.dag_limits_problem
+    assert problem({}, {}) is None and problem({"dag_max_nodes": 20}, {"dag_max_nodes": 20}) is None
+    assert "dag_max_nodes: 9 is above the central limit of 8" in problem({}, {"dag_max_nodes": 9})
+    assert "dag_budget_factor: 3 is above the central limit of 2" in problem({"dag_budget_factor": 2}, {"dag_budget_factor": 3})
+    for bad in (0, -1, "8", None, True, 2.5, [], float("nan"), float("inf")):
+        assert "central dag_max_nodes" in problem({"dag_max_nodes": bad}, {}), bad
+        assert problem({}, {"dag_max_nodes": bad}).startswith("dag_max_nodes"), bad
+        if bad != 2.5:
+            assert "central dag_budget_factor" in problem({"dag_budget_factor": bad}, {}), bad
+    # a project that sets none of them still passes the run limits, which need every central key set
+    import proc
+    assert proc.run_limits_problem({"dag_max_nodes": 8, "dag_budget_factor": 3}, {}) is None
+
+
+def test_only_the_central_config_turns_dags_on():
+    assert dagplan.enabled({"dag_enabled": True})
+    for off in ({}, {"dag_enabled": False}, {"dag_enabled": "true"}, {"dag_enabled": 1}, {"dag_enabled": None}):
+        assert not dagplan.enabled(off), off
+    assert "dag_enabled: only the central config.json" in dagplan.dag_limits_problem({}, {"dag_enabled": True})
+    assert "central dag_enabled" in dagplan.dag_limits_problem({"dag_enabled": "yes"}, {})
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
