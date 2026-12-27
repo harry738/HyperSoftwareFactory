@@ -154,6 +154,7 @@ def trust():
     if not bundle and paths.capath:  # Debian's bundle; OpenSSL would open the folder's files during the handshake
         bundle = os.path.join(paths.capath, "ca-certificates.crt")
     context = ssl.create_default_context(cafile=bundle)  # no bundle: Windows, whose certificates are not in files
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     if not context.cert_store_stats()["x509"]:  # not x509_ca: a target's own self-signed certificate can be trusted too
         raise FileNotFoundError("no trusted certificates")
     context.sslsocket_class = TimedSocket

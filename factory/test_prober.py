@@ -145,6 +145,7 @@ def start_server(cert="leaf.pem"):
     key = TMP / "leaf.key"
     key.write_text(leaf_key_pem(), encoding="ascii")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(TLS / cert, key)
     server = Server(("127.0.0.1", 0), Handler)
     # the handshake runs in the request's own thread, so one stalled client cannot hold up the next test
