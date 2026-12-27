@@ -520,11 +520,11 @@ def test_an_unreadable_dag_json_is_never_written_over():
     (DAGS / PARENT).mkdir(parents=True)
     path = DAGS / PARENT / "dag.json"
     node = {"issue": None, "after": [], "owns": ["a"], "kind": "contract", "acceptance": [], "title": "x", "released": False,
-            "unmirrored": []}
+            "unmirrored": [], "closed": False}
     b = {**node, "after": ["a"], "owns": ["b"], "kind": "child"}
     whole = {"version": 1, "dag": PARENT, "parent": {"job": PARENT, "issue": 41}, "plan_sha256": "x", "budget_usd": 45,
              "approved": {"hash": given, "at": "x", "over": None}, "creating": None, "issues": {}, "state": "creating",
-             "nodes": {"a": node, "b": b}}
+             "reported": False, "nodes": {"a": node, "b": b}}
     path.write_text(json.dumps(whole), encoding="utf-8")
     assert dag.load(PARENT) == whole  # so each of these is refused for its own fault
     for broken in ("", "{", "null", "[]", "{}", {"state": "other"}, {"dag": "x"}, {"issues": {"42": "a"}}, {"nodes": {}},
@@ -582,7 +582,7 @@ def test_a_link_that_cannot_be_written_stops_nothing():
 def test_the_parent_leaves_the_queue():
     approved()
     d, parent = record(), issues()[41]
-    assert d["state"] == "running" and parent["labels"] == ["factory:needs-human"]  # job's own to remove
+    assert d["state"] == "running" and parent["labels"] == ["factory:needs-human"]  # that one is job's to remove
     assert dag.read_job(PARENT)["stage"] == "split"
     [text] = parent["comments"]
     assert text.startswith("<!-- factory -->\n") and "| csv | #43 | contract |" in text and "HSF " in text
@@ -612,8 +612,191 @@ def test_a_parent_that_went_elsewhere_stops_the_dag():
     failing("--remove-label")
     bad("stand-in failure", "approve", PARENT, given)
     write_job(PARENT, 41, "rejected")
-    bad("rejected", "release", PARENT)
+    assert "is in rejected, not split" in ok("release", PARENT)
     assert record()["state"] == "stopped" and not any(n["released"] for n in record()["nodes"].values())
+
+
+# ---- Slice 5: a node is released when all it comes after has merged ---------
+
+QUEUED = {"factory", "ready-for-agent"}
+JOB_OF = {"contract": "015-contract", "csv": "016-csv", "pdf": "017-pdf", "wire": "018-wire"}
+
+
+def node_job(node, stage, **more):
+    """The job `job create` would make for a node's issue."""
+    n = numbers()[node]
+    write_job(JOB_OF[node], n, stage, **{"dag": {"id": PARENT, "node": node}, "pr": 100 + n, **more})
+
+
+def released():
+    """The released nodes, which dag.json and the labels on GitHub must agree on."""
+    d = record()
+    seen = [i for i, n in d["nodes"].items() if n["released"]]
+    assert seen == [i for i, n in d["nodes"].items() if set(issues()[n["issue"]]["labels"]) == QUEUED], (seen, issues())
+    return seen
+
+
+def test_only_the_contract_is_released_at_first():
+    approved()
+    assert released() == ["contract"] and [r["node"] for r in events("dag-released")] == ["contract"]
+    before = len(writes())
+    ok("release", PARENT)
+    ok("release")
+    assert len(writes()) == before and len(events("dag-released")) == 1  # a second call changes nothing
+
+
+def test_a_node_waits_for_every_node_it_comes_after_to_have_merged():
+    approved()
+    for stage in ("intake", "review", "needs-human", "merging"):
+        node_job("contract", stage)
+        ok("release")
+        assert released() == ["contract"], stage
+    node_job("contract", "merged")
+    ok("release")
+    assert released() == ["contract", "csv", "pdf"]
+    node_job("csv", "merged")
+    ok("release")
+    assert "wire" not in released()
+    node_job("pdf", "merged")
+    ok("release")
+    assert released() == ["contract", "csv", "pdf", "wire"]
+
+
+def test_nothing_on_github_and_no_other_job_counts_as_merged():
+    approved()
+    s = HUB.read()
+    s["issues"]["42"].update(state="closed", reason="completed")  # closed by hand
+    s["issues"]["43"]["blocked_by"] = []  # and its link taken off
+    HUB.write(s)
+    ok("release")
+    assert not record()["nodes"]["csv"]["released"]
+    for more in ({"dag": None}, {"dag": {"id": "013-other", "node": "contract"}}, {"dag": {"id": PARENT, "node": "csv"}}):
+        node_job("contract", "merged", **more)
+        ok("release")
+        assert not record()["nodes"]["csv"]["released"], more
+    write_job(JOB_OF["contract"], 99, "merged", dag={"id": PARENT, "node": "contract"}, pr=7)  # not the node's issue
+    ok("release")
+    assert not record()["nodes"]["csv"]["released"]
+
+
+def test_a_label_the_parent_carries_for_a_person_goes_to_every_node():
+    setup()
+    s = HUB.read()
+    s["issues"]["41"]["labels"].append("human-merge")
+    HUB.write(s)
+    ok("approve", PARENT, approval())
+    assert set(issues()[42]["labels"]) == {*QUEUED, "human-merge"}
+
+
+def test_nothing_is_released_while_dags_are_off():
+    approved()
+    node_job("contract", "merged")
+    dag.CENTRAL["dag_enabled"] = False
+    assert "dag_enabled" in ok("release")
+    assert released() == ["contract"]
+    dag.CENTRAL["dag_enabled"] = True
+    ok("release")
+    assert released() == ["contract", "csv", "pdf"]
+
+
+def test_one_bad_dag_does_not_hold_up_the_others():
+    approved()
+    node_job("contract", "merged")
+    (DAGS / "001-broken").mkdir()
+    (DAGS / "001-broken" / "dag.json").write_text("{", encoding="utf-8")
+    bad("001-broken", "release")
+    assert released() == ["contract", "csv", "pdf"]
+    for name in ("nobody", "../jobs", ""):
+        bad("no DAG", "release", name)
+        assert not (DAGS / "nobody").exists()
+
+
+def test_a_release_that_died_half_way_is_finished():
+    approved()
+    node_job("contract", "merged")
+    failing("issue edit 44", after=True)  # GitHub labelled it; dag.json does not know
+    bad("stand-in failure", "release")
+    assert record()["nodes"]["csv"]["released"] and not record()["nodes"]["pdf"]["released"]
+    ok("release")
+    assert released() == ["contract", "csv", "pdf"] and len(events("dag-released")) == 3
+
+
+# ---- Slice 8, the dag half: what `job` calls when a node ends --------------
+
+
+def test_a_merged_node_closes_its_issue_and_releases_what_comes_after():
+    approved()
+    node_job("contract", "merged")
+    ok("on-merged", JOB_OF["contract"])
+    done = issues()[42]
+    assert (done["state"], done["reason"]) == ("closed", "completed")  # `Closes #n` does nothing on another base
+    assert record()["nodes"]["csv"]["released"] and record()["nodes"]["pdf"]["released"]
+    assert issues()[41]["state"] == "open"
+    before = len(writes())
+    ok("on-merged", JOB_OF["contract"])
+    assert len(writes()) == before
+
+
+def test_an_issue_that_cannot_be_closed_holds_up_nothing():
+    approved()
+    node_job("contract", "merged")
+    failing("issue close 42")
+    ok("on-merged", JOB_OF["contract"])
+    assert record()["nodes"]["csv"]["released"] and issues()[42]["state"] == "open"
+    ok("release")
+    assert issues()[42]["state"] == "closed"  # the next call tries again
+
+
+def test_a_rejected_node_stops_the_dag():
+    approved()
+    node_job("contract", "merged")
+    ok("on-merged", JOB_OF["contract"])
+    node_job("csv", "rejected")
+    out = ok("on-rejected", JOB_OF["csv"])
+    d = record()
+    assert d["state"] == "stopped" and "csv" in d["stopped"] and "csv" in out
+    assert not set(issues()[44]["labels"]) & QUEUED and not d["nodes"]["pdf"]["released"]  # no job had started on it
+    assert "stopped" in issues()[41]["comments"][-1] and len(events("dag-stopped")) == 1
+    node_job("pdf", "merged")
+    before = len(writes())
+    ok("on-merged", JOB_OF["pdf"])
+    ok("on-rejected", JOB_OF["csv"])
+    ok("release")
+    assert len(writes()) == before and not d["nodes"]["wire"]["released"]
+
+
+def test_a_merge_out_of_order_is_logged_and_stops_the_dag():
+    approved()
+    node_job("contract", "needs-human")
+    node_job("csv", "merged")  # made by hand, or forced
+    ok("on-merged", JOB_OF["csv"])
+    [row] = events("dag-order-violation")
+    assert (row["node"], row["waiting_for"]) == ("csv", ["contract"])
+    assert record()["state"] == "stopped" and not record()["nodes"]["pdf"]["released"]
+
+
+def test_a_call_from_job_never_waits_for_the_parents_job():
+    """`job` calls on-merged while it holds job locks, the parent's perhaps, so on-merged may not ask `job` to move
+    the parent: each would wait for the other."""
+    setup()
+    given = approval()
+    failing("--remove-label")
+    bad("stand-in failure", "approve", PARENT, given)
+    node_job("contract", "merged")
+    JOB_FAILS.append(False)
+    ok("on-merged", JOB_OF["contract"])
+    assert JOB_FAILS and dag.read_job(PARENT)["stage"] == "needs-human" and not record()["nodes"]["csv"]["released"]
+    JOB_FAILS.clear()
+    ok("release")
+    assert record()["nodes"]["csv"]["released"]
+
+
+def test_only_a_nodes_job_can_report():
+    approved()
+    write_job("020-other", 70, "merged")
+    for command in ("on-merged", "on-rejected"):
+        bad("not a node", command, "020-other")
+        bad("no job", command, "nobody")
 
 
 if __name__ == "__main__":

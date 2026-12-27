@@ -8,7 +8,11 @@ Usage:
   dag approve <job> <approval>   open the issues of the plan that was shown, or finish what a stopped run left, and
                                  start the DAG: its parent leaves the queue and its job goes to split
   dag release [<dag-id>]         bring a DAG, or every one, to where its nodes' jobs are. Safe to run at any time: it
-                                 finishes whatever an earlier command left half done
+                                 finishes whatever an earlier command left half done, closes the issue of a node that
+                                 merged, and releases each node (its issue gets the queue labels) once every node it
+                                 comes after has merged
+  dag on-merged <job>            the same, for the DAG of a node's job: `job` calls these two when a node ends
+  dag on-rejected <job>
 
 The DAG's id is its parent job's id. This script is the only writer of <work>/<project>/dags/<id>/dag.json, which it
 changes only while it holds dag.lock beside it. An approval is the hash of all that was shown, so it approves nothing
@@ -146,11 +150,12 @@ def _valid(d, dag_id):
             and all(a in nodes for up in after.values() for a in up) and len(dagplan.order(after)) == len(nodes)
             and all(type(n["issue"]) in (int, type(None)) and type(n["released"]) is bool and type(n["title"]) is str
                     and n["kind"] in dagplan.KINDS and dagplan._strings(n["owns"]) and dagplan._strings(n["acceptance"])
-                    and dagplan._strings(n["unmirrored"])
+                    and dagplan._strings(n["unmirrored"]) and type(n["closed"]) is bool
                     for n in nodes.values())
             and d["issues"] == made and len(made) == sum(n["issue"] is not None for n in nodes.values())
             and (len(made) == len(nodes) or d["state"] not in ("running", "done"))
             and (d["creating"] is None or d["creating"] in nodes) and proc._limit(d["budget_usd"], "cpus")
+            and type(d["reported"]) is bool
             and type(d["plan_sha256"]) is str and type(d["approved"]["hash"]) is str
             and type(d["approved"]["over"]) in (str, type(None)))
 
@@ -167,6 +172,10 @@ def load(dag_id):
         whole = False
     require(whole, f"{dag_id}: dag.json cannot be read, so nothing is done. Put back a whole copy of {path}")
     return d
+
+
+def all_jobs():
+    return [read_job(p.parent.name) for p in sorted(JOBS.glob("*/job.json"))]
 
 
 def find(dag_id):
@@ -306,9 +315,10 @@ def parent_problem(job, d):
 
 
 def stop(d, why):
-    d.update(state="stopped", stopped=why, creating=None)
+    d.update(state="stopped", stopped=why, creating=None, reported=False)
     save(d)
     log("dag-stopped", d, reason=why)
+    print(f"{d['dag']} is stopped: {why}")
 
 
 def begin(job_id, given):
@@ -328,9 +338,10 @@ def begin(job_id, given):
         if d and d["state"] == "creating":
             return d, found
         d = d or {"version": 1, "dag": job_id, "parent": {"job": job_id, "issue": found["issue"]},
-                  "plan_sha256": found["plan_sha256"], "issues": {}, "nodes": {
+                  "plan_sha256": found["plan_sha256"], "issues": {}, "reported": False, "nodes": {
                       n["id"]: {"issue": None, "title": n["title"], "kind": n["kind"], "after": n["after"],
-                                "owns": n["owns"], "acceptance": n["acceptance"], "released": False, "unmirrored": []}
+                                "owns": n["owns"], "acceptance": n["acceptance"], "released": False, "closed": False,
+                                "unmirrored": []}
                       for n in found["nodes"]}}
         d.update(state="creating", creating=None, budget_usd=found["budget_usd"],
                  approved={"hash": given, "at": now(), "over": over})
@@ -423,29 +434,106 @@ def split_parent(d):
     if stage == "split":
         return
     if stage != "needs-human" or any(n["released"] for n in d["nodes"].values()):
-        why = f"the parent job {d['dag']} is in {stage}, not split"
-        stop(d, why)
-        raise Refused(f"{d['dag']} is stopped: {why}")
+        return stop(d, f"the parent job {d['dag']} is in {stage}, not split")
     gh("issue", "edit", issue, "--remove-label", QUEUE_LABELS)
     comment(issue, f"### Factory: worked as {len(d['nodes'])} smaller issues\n\n{node_table(d)}\n\n"
                    "Each starts when all it comes after have merged. This issue closes when the last one has.")
     call([*JOB, "advance", d["dag"], "split"])
 
 
-def settle(d):
+def node_jobs(d, jobs):
+    """{node: its job}. Only a job that `job` made for this node of this DAG, on the node's own issue, is one."""
+    return {i: j for j in jobs for i, n in d["nodes"].items()
+            if j.get("dag") == {"id": d["dag"], "node": i} and j["issue"] == n["issue"]}
+
+
+def fault(d, mine):
+    """(why this DAG cannot go on, or None; {a node that merged early: the nodes it should have waited for})."""
+    merged, after = {i for i, j in mine.items() if j["stage"] == "merged"}, {i: n["after"] for i, n in d["nodes"].items()}
+    early = {i: left for i in sorted(merged) if (left := sorted(set(dagplan.upstream(after, i)) - merged))}
+    why = [f"the job of node {i} was rejected" for i, j in mine.items() if j["stage"] == "rejected"]
+    why += [f"node {i} merged before {', '.join(left)}, which it comes after" for i, left in early.items()]
+    return "; ".join(why) or None, early
+
+
+def report_stop(d, jobs):
+    """Take a stopped DAG's unstarted nodes out of the queue, and say on the parent issue that it stopped."""
+    started = {j["issue"] for j in jobs}
+    for i, n in d["nodes"].items():
+        if n["released"] and n["issue"] not in started:
+            gh("issue", "edit", str(n["issue"]), "--remove-label", QUEUE_LABELS)
+            n["released"] = False  # so that a DAG that goes on releases it again
+            save(d)
+    comment(d["parent"]["issue"], f"### Factory: this DAG is stopped\n\n{d['stopped']}\n\nNo more of its nodes start.")
+    d["reported"] = True
+    save(d)
+
+
+def close_merged(d, merged):
+    """`Closes #n` in a PR does nothing on a base that is not the default branch. A failure here holds up no node."""
+    for i in merged:
+        if not d["nodes"][i]["closed"]:
+            try:
+                gh("issue", "close", str(d["nodes"][i]["issue"]), "--reason", "completed")
+            except Refused as e:
+                print(f"{i}: its issue is not closed yet: {e}")
+                continue
+            d["nodes"][i]["closed"] = True
+            save(d)
+
+
+def settle(d, from_job=False):
     """Bring a DAG to where its nodes' jobs are, under dag.lock. It reads what is so and does what is missing, so any
-    call finishes what a crash left, and a second call changes nothing."""
+    call finishes what a crash left, and a second call changes nothing. from_job: `job` is waiting for this and may
+    hold the parent's lock, so the parent is not moved."""
+    jobs = all_jobs()
+    mine = node_jobs(d, jobs)
+    if d["state"] == "running":
+        why, early = fault(d, mine)
+        for i, left in early.items():
+            log("dag-order-violation", d, node=i, waiting_for=left)
+        if why:
+            stop(d, why)
+    if d["state"] == "stopped" and not d["reported"]:
+        report_stop(d, jobs)
     if d["state"] != "running":
         return
-    if not dagplan.enabled(CENTRAL):
-        print(f"{d['dag']}: held: dag_enabled is not true in the central config.json")
+    merged = [i for i in d["nodes"] if i in mine and mine[i]["stage"] == "merged"]
+    close_merged(d, merged)
+    after = {i: n["after"] for i, n in d["nodes"].items()}
+    ready = [i for i, n in d["nodes"].items() if not n["released"] and set(dagplan.upstream(after, i)) <= set(merged)]
+    if not ready:
         return
+    if not dagplan.enabled(CENTRAL):
+        return print(f"{d['dag']}: held: dag_enabled is not true in the central config.json")
+    if from_job and read_job(d["dag"])["stage"] != "split":
+        return print(f"{d['dag']}: its parent is not in split yet; `factory dag release` goes on with it")
     split_parent(d)
+    if d["state"] != "running":  # the parent went elsewhere
+        return report_stop(d, jobs)
+    held = LABELS.get("human_merge", "human-merge")  # on the parent, it says a person merges this work
+    have = json.loads(gh("issue", "view", str(d["parent"]["issue"]), "--json", "labels"))["labels"]
+    labels = QUEUE_LABELS + (f",{held}" if held in {x["name"] for x in have} else "")
+    for i in ready:
+        if i not in mine:
+            gh("issue", "edit", str(d["nodes"][i]["issue"]), "--add-label", labels)
+        d["nodes"][i]["released"] = True
+        save(d)
+        log("dag-released", d, node=i, issue=d["nodes"][i]["issue"])
+        print(f"{i}: #{d['nodes'][i]['issue']} released")
+
+
+def cmd_ended(job_id):
+    node = read_job(job_id).get("dag")
+    require(isinstance(node, dict) and isinstance(node.get("id"), str), f"{job_id} is not a node of a DAG")
+    find(node["id"])
+    with locked(node["id"]):
+        settle(find(node["id"]), from_job=True)
 
 
 def cmd_release(dag_id=None):
     failed = 0
-    for i in [dag_id] if dag_id else sorted(p.parent.name for p in DAGS.glob("*/dag.json")):
+    for i in [dag_id] if dag_id is not None else sorted(p.parent.name for p in DAGS.glob("*/dag.json")):
         try:
             find(i)  # before locked() makes a folder for it
             with locked(i):
@@ -476,6 +564,7 @@ def cmd_approve(job_id, given):
             d["state"] = "running"
             save(d)
             settle(d)
+            require(d["state"] == "running", f"{job_id} did not start: {d.get('stopped')}")
     finally:
         claim.release(JOBS, job_id, owner)
 
@@ -492,6 +581,8 @@ def main(argv):
             cmd_approve(args[0], *args[1:] or [None])
         elif cmd == "release" and len(args) < 2:
             return cmd_release(*args)
+        elif cmd in {"on-merged", "on-rejected"} and len(args) == 1:
+            cmd_ended(args[0])
         else:
             raise Refused(f"bad arguments: {' '.join(argv)}\n\n{__doc__.strip()}")
     except (Refused, OSError) as e:
