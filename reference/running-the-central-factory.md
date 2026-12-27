@@ -83,6 +83,7 @@ echo "Out of scope for this project." | python factory/bin/job reject <issue>
 `<issue>` can also be a job id such as `004-dark-mode`.
 
 - `job retry` puts a job that a limit stopped back in the stage it stopped in, with a fresh budget. Run without an approval, it only shows the stage it stopped in, its round, PR, head commit and spend, and prints the approval for exactly that. Run with it, it retries only if none of those changed in between, and refuses otherwise (`RM-103`). Each approval it checks is a row in `events.jsonl`.
+- `job plan <job> [<approval>]` approves the spec of a job the plan gate stopped and starts its build. Run without an approval, it only shows what it would approve and prints the approval for exactly that. It refuses any other stop, and a `spec.md` changed since the gate stopped the job (`RM-013`, [`plan_gate`](config.md#plan_gate)).
 - `job feedback` reads your feedback from standard input and sends a job that waits for a person back to build. It refuses a job that a limit stopped in `intake` or `spec`, before anything was built: use `job retry` for that.
 - `job reject` reads your reason from standard input and moves a job that waits for information or for a person to rejected. It posts the reason on the issue and, if the job has a pull request, closes it and tries to delete its remote branch. Like any finished job, it then tries to remove the job's worktree and local branch. Each deletion is best effort and most failures are silent, so a branch or worktree can be left behind, and unmerged work on the branch may be lost.
 
