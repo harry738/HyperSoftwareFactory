@@ -22,9 +22,9 @@ autopilot/autopilot.lock (held by another run: it logs `skipped` and ends) and r
 unless every check holds. Then it grades: one outcome for each issue in autopilot/queued.jsonl, whoever merged its PR,
 appended to autopilot/grades.jsonl once it is known. Three failures among the last ten settled issues stop it: it
 writes autopilot/stopped.json, which refuses every later step, and files one GitHub issue to say so. Last, for each
-roadmap item whose last PR merged, it appends to autopilot/outcomes.jsonl what the item cost and, for the product metrics
-the operator declared, the mean before and after the merge. A refusal or an error is a row in autopilot/runs.jsonl and exit 0,
-so the run goes on.
+roadmap item whose last PR merged, it appends to autopilot/outcomes.jsonl what the item cost and, for the product
+metrics the operator declared, the mean before and after the merge. A refusal or an error is a row in
+autopilot/runs.jsonl and exit 0, so the run goes on.
 
 bar prints the three counts `mode: on` needs and only reads. spot-check draws the 20 roadmap statuses to check against
 GitHub. judge shows one of them, or one of the first ten reviewed drafts, and an approval hash; run again with that
@@ -61,7 +61,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import proc  # noqa: E402
 
 proc.setup()
-
 
 
 def script(name):
@@ -209,7 +208,7 @@ LEDGERS = {  # name -> whether a row of it has what this script reads from it
     "runs.jsonl": lambda r: all(isinstance(r.get(k), str) for k in ("step", "outcome")) and isinstance(
         r.get("run"), (str, type(None))),
     "queued.jsonl": lambda r: roadmap.is_int(r.get("issue")) and all(isinstance(r.get(k), str) for k in ("item", "draft")),
-    "grades.jsonl": lambda r: (roadmap.is_int(r.get("issue")) and isinstance(r.get("outcome"), str)
+    "grades.jsonl": lambda r: (roadmap.is_int(r.get("issue")) and isinstance(r.get("outcome"), str) and is_time(r.get("time"))
                                and r.get("grade") in (None, *GRADES)),
     "outcomes.jsonl": lambda r: (isinstance(r.get("item"), str) and roadmap.is_int(r.get("pr")) and is_time(r.get("merged"))
                                  and isinstance(r.get("metric", 0), (str, type(None)))),
@@ -243,6 +242,7 @@ def rows(name):
 def ledger(path, good=lambda r: True):
     """Every row of the JSON Lines file at path, oldest first. Failed when one line of it cannot be read or is not such
     a row: a ledger with a hole in it could hide a failure."""
+    # ponytail: the whole file, several times a step; read it once and pass it on if a step ever takes seconds
     name = f"{path.parent.name}/{path.name}"
     try:
         lines = path.read_text(encoding="utf-8").split("\n")
@@ -604,8 +604,6 @@ def judge(target, verdict, given=None):
 SETTLED = timedelta(days=14)  # as factory/bin/grade's WINDOW
 WINDOW = 10
 MISSES = 3
-
-
 PR_FIELDS = "number,state,mergedAt,closingIssuesReferences"
 
 
@@ -720,25 +718,30 @@ def outcomes():
     return out, {"checked": checked, "ungraded": ungraded}
 
 
-def window(table, seen=None):
-    """The rows the self-stop counts: the last ten in queue order that are not pending, less those the operator saw end
-    this way at a resume. Counting a pending one as a success would let ten fresh merges hide a run of reverts."""
-    return [o for o in table if o["outcome"] != "pending" and (seen or {}).get(str(o["issue"])) != o["outcome"]][-WINDOW:]
+def window(table, resume=None):
+    """The rows the self-stop counts: the last ten in queue order that are not pending, less those that ended as they
+    had when the operator last resumed, with no change in between. Counting a pending one as a success would let ten
+    fresh merges hide a run of reverts."""
+    seen = resume["seen"] if resume else {}
+    moved = {r["issue"] for r in rows("grades.jsonl") if resume and r["time"] > resume["time"]}
+    return [o for o in table if o["outcome"] != "pending"
+            and (seen.get(str(o["issue"])) != o["outcome"] or o["issue"] in moved)][-WINDOW:]
 
 
 def grade_step():
     """Grade, append each outcome that is new or has changed to grades.jsonl, and stop on too many failures."""
     table, asked = outcomes()
     sources = calibrate(table)
-    last = {r["issue"]: (r["outcome"], r.get("pr")) for r in rows("grades.jsonl")}
-    for o in table:
-        if o["outcome"] != "pending" and last.get(o["issue"]) != (o["outcome"], o["pr"]):
+    last = {r["issue"]: r for r in rows("grades.jsonl")}
+    for o in table:  # `pending` is a row only for an issue that had ended and is open again
+        old = last.get(o["issue"], {"outcome": "pending"})
+        if o["outcome"] != old["outcome"] or (o["outcome"] != "pending" and o["pr"] != old.get("pr")):
             append("grades.jsonl", {**stamp(), **o})
     try:
         told = telemetry()
     except (Exception, SystemExit) as e:  # reported only: it neither stops the autopilot nor hides a failure from it
         told = {"telemetry": str(e) if isinstance(e, Failed) else f"{type(e).__name__}: {e}"}
-    counted = window(table, (last_row("resume") or {}).get("seen"))
+    counted = window(table, last_row("resume"))
     count = lambda kind: sum(o["outcome"].startswith(kind) for o in table)
     log("grade", "ok", pending=count("pending"), ok=count("ok"), failures=count("failure"),
         window=[o["issue"] for o in counted], **asked, **told)
@@ -1026,7 +1029,7 @@ def cmd_report():
         sys.exit(f"autopilot: {e}")
     share = lambda n, of: f" ({n / of:.0%})" if of else ""
     merged = sum(ended.get(n) == "merged" or bool(ends.get(n, {}).get("merged_at")) for n in queued)
-    settled = [ends[n]["outcome"].split(":")[0] for n in queued if n in ends]
+    settled = [ends[n]["outcome"].split(":")[0] for n in queued if ends.get(n, {}).get("outcome", "pending") != "pending"]
     grades = [r["grade"] for r in ends.values() if r.get("grade")]
     same, lost = {}, 0
     for n in queued:

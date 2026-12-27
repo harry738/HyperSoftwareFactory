@@ -408,6 +408,25 @@ def test_a_seen_success_that_turns_into_a_revert_counts_again():
         assert [r["issue"] for r in stopped(w)["rows"]] == [4, 5, 6]
 
 
+def test_a_seen_failure_that_reopens_and_fails_again_counts_again():
+    with world() as w:
+        for n in (1, 2, 3):
+            w.queue(n, "CLOSED")
+        w.step()
+        assert approve(w)[1] == 0
+        ledger = w.conf / "autopilot" / "runs.jsonl"  # the resume was a minute ago: rows are timed to the second
+        put(ledger, *({**r, "time": ago(minutes=1)} for r in lines(ledger)))
+        for n in (1, 2, 3):
+            w.issues[n]["state"] = "OPEN"
+        w.step()
+        assert w.graded() == {1: "pending", 2: "pending", 3: "pending"} and w.row()["pending"] == 3, w.graded()
+        assert "settled: 0 ok, 0 failed, 3 pending" in said(load().main, ["report"])[0]
+        for n in (1, 2, 3):
+            w.issues[n]["state"] = "CLOSED"
+        w.step()
+        assert stopped(w) and w.row()["window"] == [1, 2, 3], "the operator saw the first failure, not this one"
+
+
 def test_an_unclean_sync_after_the_bar_stops_it():
     for project, met, stops in ((ON, True, True), (ON, False, False), (DRY, True, False)):
         with world(project) as w:

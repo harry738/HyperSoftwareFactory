@@ -310,6 +310,17 @@ def test_the_central_allowance_and_other_settings_decide_the_switch_too():
         assert load().bar()["syncs"] == 20
 
 
+def test_a_dry_run_that_the_rules_refused_is_no_evidence():
+    with factory_home() as conf:
+        history(conf, *["dry-run"] * 25)
+        ledger = conf / "autopilot" / "runs.jsonl"
+        rows = lines(ledger)
+        rows[14].update(outcome="refused", check="config")  # dry-run in the file, off in effect
+        rows[20].update(outcome="refused", check="budget")  # a dry run like any other: the sync is what counts
+        put(ledger, *rows)
+        assert load().bar()["syncs"] == 10
+
+
 def test_the_same_run_nonce_counts_once():
     with factory_home() as conf:
         history(conf, *["dry-run"] * 3)
