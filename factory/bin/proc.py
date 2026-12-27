@@ -314,8 +314,8 @@ def holdouts_on(config):
 
 
 def property_ledger_on(config):
-    """RM-111: whether always_stop checks the job's property ledger. Like holdouts_on: any value but a missing key, null
-    or false turns it on, so a typo tightens. factory/bin/job asks this."""
+    """RM-111: whether the gate verdict and always_stop check the job's property ledger. Like holdouts_on: any value but
+    a missing key, null or false turns it on, so a typo tightens. factory/bin/gate and factory/bin/job ask this."""
     v = config.get("property_ledger")
     return v is not None and v is not False  # identity, not ==: 0 == False would turn it off
 
