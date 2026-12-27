@@ -142,7 +142,8 @@ def test_a_whole_rebase_of_up_to_50_commits_is_reverted():
                           + (f"from {f.first}\n" if n == 0 else "") + f"M 100644 inline r{n}.txt\ndata 1\n{n % 10}\n"
                           for n in range(50))
         f.git("checkout", "-q", "--detach")
-        subprocess.run(["git", "fast-import", "--quiet"], cwd=f.repo, input=commits.encode(), check=True, timeout=60)
+        (f.tmp / "commits").write_bytes(commits.encode())  # a file: Windows line ends in what git is sent break it
+        f.git("-c", f"alias.load=!git fast-import --quiet <'{(f.tmp / 'commits').as_posix()}'", "load")
         f.git("push", "-q", "origin", "main")
         sha = f.git("rev-parse", "main")
         answers = {"pulls/9": {"commits": 50}}
