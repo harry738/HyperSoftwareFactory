@@ -217,7 +217,7 @@ HSF is a supervised pilot, not a certified security boundary. [SECURITY.md](SECU
 | Policy revisions and rollback | Implemented | Append-only config history | `factory/test_policy_revisions.py` (`RM-102`) |
 | Hash-bound approvals | Implemented | An approval binds the exact change shown | `RM-103` |
 | Evidence bundle | Partial | Hash-chained, HMAC-signed first slice | `factory/test_evidence.py` (`RM-091`) |
-| Dashboard | Implemented | Kanban, roadmap view, evidence trail, localhost actions | `scripts/factory-dashboard.py`, `scripts/test_dashboard_browser.py` |
+| Dashboard | Implemented | Kanban, roadmap view, evidence trail, localhost actions; Analytics view (`RM-068`) | `scripts/factory-dashboard.py`, `scripts/test_dashboard_browser.py`, `scripts/test_dashboard_analytics.py` |
 | Concurrency | Partial | Two jobs on disjoint declared paths | `factory/test_concurrency.py` (`RM-049`) |
 | Durable claims | Partial | Atomic claim with lease and reclaim; a reclaim is a `claim-reclaimed` row in `events.jsonl` | `factory/test_claims.py` (`RM-014`) |
 | Roadmap autopilot | Partial | Read-only check, sync and view | `factory/test_roadmap*.py` (`RM-023`) |
