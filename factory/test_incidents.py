@@ -312,8 +312,10 @@ def test_a_rule_for_a_source_no_alert_can_have_is_refused():
 
 
 def test_a_config_the_engine_cannot_use_is_refused_by_every_function():
-    deep = '{"incidents": ' + nested(100000) + "}"
-    for where, text in (("projects/alpha/config.json", deep), ("config.json", deep),
+    # How deep json reads differs from one Python to the next: one depth every one reads, one that none does
+    read, unread = ('{"incidents": ' + nested(n) + "}" for n in (500, 1000000))
+    for where, text in (("projects/alpha/config.json", read), ("config.json", read),
+                        ("projects/alpha/config.json", unread), ("config.json", unread),
                         ("projects/alpha/config.json", '{"base_branch": 5}'), ("projects/alpha/config.json", '{"base_branch": ""}'),
                         ("projects/alpha/config.json", '{"base_branch": ' + nested(5000) + "}")):
         home, gh = filed()
@@ -321,7 +323,8 @@ def test_a_config_the_engine_cannot_use_is_refused_by_every_function():
         for look in (lambda: drop(home, "x"), lambda: ingest(home, gh=gh), lambda: dismiss(home, gh),
                      lambda: incidents.listing(home, "alpha", now=NOW)):
             why = why_refused(look)
-            assert why and ("config.json" in why or "base_branch" in why), (where, text[:30], why)
+            said = "incidents: give it as an object" if text is read else "config.json" if text is unread else "base_branch"
+            assert why and (said in why or "config.json" in why and text is not read), (where, text[:30], why)
 
 
 def test_a_labels_block_that_names_no_label_is_refused():
