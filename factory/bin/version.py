@@ -312,6 +312,25 @@ def _fsync_dir(directory):
         os.close(fd)
 
 
+BUSY_SECONDS = 2
+
+
+def _when_free(call, *paths):
+    """call(*paths), tried again for a moment while another program holds a file.
+
+    Windows: a virus scanner opens a file just after it is written, and until it lets go a move or delete fails with
+    winerror 5 or 32. Any other refusal is raised at once, and one that lasts is raised after BUSY_SECONDS.
+    """
+    end = time.monotonic() + BUSY_SECONDS
+    while True:
+        try:
+            return call(*paths)
+        except PermissionError as e:
+            if getattr(e, "winerror", None) not in (5, 32) or time.monotonic() >= end:
+                raise
+        time.sleep(0.02)
+
+
 def _atomic_write_bytes(path, data):
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
     tmp = Path(tmp_name)
@@ -325,7 +344,7 @@ def _atomic_write_bytes(path, data):
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        _when_free(os.replace, tmp, path)
         _fsync_dir(path.parent)
     except BaseException:
         try:
@@ -521,7 +540,7 @@ def fold_changelog(changelog_path=None, fragments_dir=None):
                     raise ValueError(f"{staging}: staging path must be a regular directory")
                 for src in live:
                     dst = _unique_stage_dest(staging, src.name)
-                    os.rename(src, dst)
+                    _when_free(os.rename, src, dst)
                     claimed.append((dst, src, src))
 
             all_staged = sorted(recovered + claimed, key=lambda item: (item[2].name, item[0].name))
@@ -561,7 +580,7 @@ def fold_changelog(changelog_path=None, fragments_dir=None):
             _atomic_write_bytes(cpath, new_text.encode("utf-8"))
         folded = []
         for staged_path, orig_path, _ in parsed:
-            staged_path.unlink()
+            _when_free(staged_path.unlink)
             folded.append(orig_path)
         if staging.is_dir():
             try:
