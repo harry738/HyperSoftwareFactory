@@ -20,7 +20,10 @@ def alive(pid):
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    return True
+    try:  # a killed orphan stays a zombie where PID 1 reaps nothing (some containers): it no longer runs
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+    except FileNotFoundError:  # it ended just now, or this system has no /proc
+        return not Path("/proc/self/stat").exists()
 
 
 def test_a_timeout_leaves_no_grandchild():
