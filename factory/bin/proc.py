@@ -201,9 +201,29 @@ def _one_of(*allowed):
     return lambda v: None if any(v == a and type(v) is type(a) for a in allowed) else "use " + " or ".join(map(json.dumps, allowed))
 
 
+def _range(low, high):
+    return (f" from {low} to {high}" if low is not None and high is not None else f" of at least {low}"
+            if low is not None else f" of at most {high}" if high is not None else "")
+
+
+def finite_number(value, low=None, high=None):
+    """Why a JSON value is not a number within [low, high], or None. bool, NaN, Infinity (1e400 parses as it) and
+    strings are refused; an int too big for a float is compared as an int, not converted."""
+    if (isinstance(value, bool) or not isinstance(value, (int, float)) or isinstance(value, float)
+            and not abs(value) < float("inf") or low is not None and value < low or high is not None and value > high):
+        return "give it as a finite number" + _range(low, high)
+    return None
+
+
+def whole_number(value, low, high):
+    """Why a JSON value is not a whole number from low to high, or None. bool, floats and digit strings are refused."""
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        return "give it as a whole number" + _range(low, high)
+    return None
+
+
 def _whole(low, high):
-    return lambda v: (None if isinstance(v, int) and not isinstance(v, bool) and low <= v <= high
-                      else f"give it as a whole number from {low} to {high}")
+    return lambda v: whole_number(v, low, high)
 
 
 def _windows(windows):
@@ -314,10 +334,20 @@ def holdouts_on(config):
 
 
 def property_ledger_on(config):
-    """RM-111: whether always_stop checks the job's property ledger. Like holdouts_on: any value but a missing key, null
-    or false turns it on, so a typo tightens. factory/bin/job asks this."""
+    """RM-111: whether the gate verdict and always_stop check the job's property ledger. Like holdouts_on: any value but
+    a missing key, null or false turns it on, so a typo tightens. factory/bin/gate and factory/bin/job ask this."""
     v = config.get("property_ledger")
     return v is not None and v is not False  # identity, not ==: 0 == False would turn it off
+
+
+def plan_gate_needs(config, risk):
+    """RM-013: whether a person must approve the spec before the build, for a job intake rated `risk`. `plan_gate`
+    missing, null or false: never. "high": high; "medium": medium and high, and in both a missing or unknown risk. Any
+    other value holds every job, so a typo tightens. run and job both ask this."""
+    v = config.get("plan_gate")
+    if v is None or v is False:  # identity, not ==: 0 == False would turn it off
+        return False
+    return risk not in {"high": ("low", "medium"), "medium": ("low",)}.get(v if isinstance(v, str) else "", ())
 
 
 def evidence_gate_on(config):
@@ -617,7 +647,7 @@ def login_route(names=()):
 def port(config, job_id, offset):
     """Job job_id's port from the `ports` block of a project's config.json: offset 0 for the builder, 1 for the
     reviewers' dev server. Raises ValueError for a job id that does not start with its number."""
-    if not job_id[:3].isdigit():
+    if not (job_id[:3].isascii() and job_id[:3].isdigit()):
         raise ValueError(f"job {job_id!r} does not start with its number")
     return config["ports"]["base"] + config["ports"]["step"] * int(job_id[:3]) + offset
 
@@ -1727,6 +1757,28 @@ def _read_no_links(root, name, limit):
             os.close(fd)
 
 
+def approver_answer(job_folder):
+    """docker mode: the bytes of the answer in the approver's output folder, or None when there is none or it is an
+    APPROVE. One that cannot be read (too large, a link, a folder) is an ESCALATE that says so."""
+    out = Path(job_folder).parents[1] / "runs" / Path(job_folder).name / "approver" / "out"
+    names = ("decision.md", "job/decision.md")  # the two places `run` copies it from
+    for name in names:
+        data = read_output(out, name)
+        if data is not None:  # the first line as `job` and `run` read it, where a bare CR ends a line too
+            line = data.decode("utf-8", "replace").replace("\r", "\n").split("\n", 1)[0].strip()
+            return None if line == "APPROVE" else data
+    if any(os.path.lexists(out / name) for name in names):
+        return b"ESCALATE\n\n## Why\nThe approver's decision.md could not be read: it is too large, or not a plain file.\n"
+    return None
+
+
+def rescue_decision(job_folder):
+    """Copy what the approver wrote before its run was killed, as `run` would have. An APPROVE is asked for again."""
+    data = approver_answer(job_folder)
+    if data is not None:
+        (Path(job_folder) / "decision.md").write_bytes(data)
+
+
 def bash():  # Windows: outside Git Bash, "bash" on PATH is WSL, which can't read E:/ paths
     git = shutil.which("git") if WINDOWS else None
     for root in (Path(git).resolve().parents[1:3] if git else ()):
@@ -1815,10 +1867,11 @@ def approval(action, target, shown):
     return hashlib.sha256(json.dumps([action, target, shown], sort_keys=True).encode()).hexdigest()[:16]
 
 
-def approved(jobs, action, target, shown, given):
+def approved(jobs, action, target, shown, given, allowed=True):
     """Whether `given` approves what `shown` is now. Re-hashed at the moment of acting, so an approval of
-    something that has since changed is refused. Each check is a row in the jobs folder's events.jsonl."""
-    ok = given == approval(action, target, shown)
+    something that has since changed is refused. Each check is a row in the jobs folder's events.jsonl.
+    allowed: False when the caller refuses it for another reason, so the row does not say ok."""
+    ok = allowed and given == approval(action, target, shown)
     jobs.mkdir(parents=True, exist_ok=True)
     with (jobs / "events.lock").open("w") as held:  # as job's log_event: a run may be logging too
         lock(held)
@@ -1877,7 +1930,7 @@ def stop_port(port):
 if __name__ == "__main__":
     if len(sys.argv) == 5 and sys.argv[1] == "launch":
         sys.exit(launch(sys.argv[2], sys.argv[3], json.loads(sys.argv[4])))
-    if len(sys.argv) == 3 and sys.argv[1] == "stop-port" and sys.argv[2].isdigit():
+    if len(sys.argv) == 3 and sys.argv[1] == "stop-port" and sys.argv[2].isascii() and sys.argv[2].isdigit():
         stopped = stop_port(int(sys.argv[2]))
         print(f"port {sys.argv[2]}: " + (f"stopped {', '.join(map(str, sorted(stopped)))}" if stopped else "nothing listening"))
     else:
