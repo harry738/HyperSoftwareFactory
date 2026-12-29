@@ -89,7 +89,7 @@ A failed gate or a `CHANGES` verdict sends the job back to the builder with the 
 | Observability | Local dashboard: Kanban, roadmap view, job evidence trail | Implemented, localhost |
 | GitHub integration | Engine-only `gh` calls: issues, PRs, CI status, merges | Implemented |
 | Container runtime | [`deploy/`](deploy/README.md): launcher, egress proxies, job containers | Implemented; the factory's own jobs run from it (`RM-005`) |
-| Roadmap autopilot | `factory/bin/roadmap`: check, sync, view, and edit commands checked before every write (`RM-112`); every sync also writes a standalone `ROADMAP.html` page, printed by `view --html`, with each stage's `stage_info` title and outcome on its station (`RM-084`, Issue #583, Issue #584, `factory/test_roadmap_page.py`); the status file's `changes` list and the page's "Changed since the last sync" section show what moved since the previous sync (Issue #585) | Dry-run (`RM-023`) |
+| Roadmap autopilot | `factory/bin/roadmap`: check, sync, view, and edit commands checked before every write (`RM-112`); every sync also writes a standalone `ROADMAP.html` page, printed by `view --html`, with each stage's `stage_info` title and outcome on its station (`RM-084`, Issue #583, Issue #584, `factory/test_roadmap_page.py`); the status file's `changes` list and the page's "Changed since the last sync" section show what moved since the previous sync (Issue #585); the dashboard's Roadmap view has PIN / UNPIN, BLOCK / UNBLOCK and CLOSE on each row, through a previewed, approval-bound POST to `/<slug>/roadmap/edit` that runs the edit command and logs origin `dashboard` (Issue #557, `scripts/test_factory_dashboard_roadmap_edit.py`) | Dry-run (`RM-023`) |
 | Cross-lab verification, Dev council, deploy and rollback | | Planned |
 
 ## 06 / Architecture
@@ -280,7 +280,7 @@ python factory/bin/factory --version
 python factory/bin/factory roadmap project-alpha streak  # clean run syncs in a row toward 20 (RM-023)
 ```
 
-**Dashboard:** `python scripts/factory-dashboard.py`, then open `http://localhost:8020/`. On `127.0.0.1` only, confirmed actions POST to `/pause`, `/resume` and `/sync` (the loop's stop file and a roadmap sync), beside FIX, RETRY, STOP and FEEDBACK.
+**Dashboard:** `python scripts/factory-dashboard.py`, then open `http://localhost:8020/`. On `127.0.0.1` only, confirmed actions POST to `/pause`, `/resume` and `/sync` (the loop's stop file and a roadmap sync), beside FIX, RETRY, STOP and FEEDBACK, and the Roadmap view's PIN, BLOCK and CLOSE POST to `/roadmap/edit`, which runs `factory roadmap <project> <command> <id>`; the dashboard never writes `roadmap.json` itself.
 
 **Tests:** `bash scripts/test.sh` (the command CI runs). `bash scripts/test.sh engine` and `bash scripts/test.sh others` run the two halves. A run past `FACTORY_TEST_TIMEOUT_MINUTES` (default 180, `0` for none) is killed with its process tree and exits 124. No GitHub access or model calls.
 
