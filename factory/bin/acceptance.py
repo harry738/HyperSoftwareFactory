@@ -100,13 +100,14 @@ def requirements(issue_md):
     notes or the like is skipped. An unindented line right under an item is part of it, as in Markdown."""
     # ponytail: lists only, REQ IDs need list items: a table or prose is not read. Nor is a second bold group in a section
     # that itself starts with a bold or `label:` line: nothing shows where that section ends.
-    items, inside, under, start = [], False, False, 0
+    items, inside, under, start, pad = [], False, False, 0, 0  # pad: the indent of the list being read
     level = skip = 0  # the `#` count of the section, and of the part of it that is skipped; 0: none
     lines = issue_body(issue_md)
     for line, unfenced in zip(lines, indent_fences("\n".join(lines)).split("\n")):
         if unfenced != line:  # in a code fence
             under = False
             continue
+        whole, line = line, re.sub(rf"^ {{0,{pad}}}", "", line)
         bare = line.strip()
         # After an item, an indented `Acceptance:` or the like is the item's own words, not a heading.
         head = line.rstrip() if items else bare
@@ -135,7 +136,10 @@ def requirements(issue_md):
             inside = not other and (level < 7 or not begun)
             start = len(items)
             continue
-        item = ITEM.fullmatch(line if begun else re.sub(r"^ {1,3}", "", line))
+        if not begun:
+            pad = len(m.group()) if (m := re.match(r" {1,3}(?! )", whole)) else 0
+            line = whole[pad:]
+        item = ITEM.fullmatch(line)
         if item:
             items.append(item.group(1))
         elif bare and begun and (line[0].isspace() or (under and not ends_item(line))):  # it goes on over more lines

@@ -335,6 +335,22 @@ def test_what_a_requirements_section_reads_and_skips():
     assert reqs("## Requirements\n  - a\n") == ["a"]
 
 
+def test_a_list_indented_as_a_whole_keeps_its_items_apart():
+    def read(*lines):
+        return acceptance.requirements("## Requirements\n\n" + "\n".join(lines) + "\n")
+    for pad in (" ", "  ", "   "):
+        assert read(f"{pad}- First", f"{pad}- Second", "", f"{pad}- Third") == ["first", "second", "third"], pad
+        assert read(f"{pad}1. First", f"{pad}2. Second") == ["first", "second"], pad
+        # deeper lines still belong to the item above them
+        assert read(f"{pad}- First", f"{pad}  - nested", f"{pad}  more", f"{pad}- Second") == [
+            "first - nested more", "second"], pad
+        # a part at the list's own indent ends it, as it does in a list with no indent
+        assert read(f"{pad}- First", "", f"{pad}Out of scope:", f"{pad}- Never") == ["first"], pad
+    # each section's list has its own indent
+    assert read("  - First", "  - Second", "", "### More", "- Third", "  - nested", "- Fourth") == [
+        "first", "second", "third - nested", "fourth"]
+
+
 def test_no_requirements_heading_changes_nothing():
     for plain in (HEAD + AC, HEAD + "> ## Requirements\n> As we discussed.\n>\n" + AC):
         assert acceptance.issue_criteria(plain, acceptance.REQ_HEADING) == []
