@@ -640,7 +640,8 @@ def test_folders_without_job_json_are_not_jobs():
 
 
 def test_roadmap_view():
-    """The Roadmap view shows totals, stages with the current one marked, ready next and the filtered items."""
+    """The Roadmap view shows totals, stages with the current one marked, ready next and the filtered items, and each
+    row's PIN / UNPIN, BLOCK / UNBLOCK and CLOSE, which preview first and then send the approval (RM-084)."""
     from playwright.sync_api import sync_playwright
 
     site = Path(tempfile.mkdtemp(prefix="dash-browser-"))
@@ -654,11 +655,32 @@ def test_roadmap_view():
     item = lambda id, stage, status, rank, ready=False: {"id": id, "title": f"Item {id}", "stage": stage,
                                                           "status": status, "rank": rank, "ready": ready}
     (site / "alpha" / "roadmap.json").write_text(json.dumps({"stages": ["S1", "S2", "S3"], "current_stage": "S2", "items": [
-        item("A1", "S1", "released", 5), item("A2", "S1", "implemented", 4), item("A3", "S2", "in progress", 3),
-        item("A4", "S2", "planned", 2, True), item("A5", "S3", "planned", 1, True),
-        {"id": "A6", "title": "Item A6", "status": "superseded", "rank": 6, "ready": False},
-        item("A7", "S2", "blocked", 7)]}), encoding="utf-8")
-    server = serve(site)
+        {**item("A1", "S1", "released", 5), "closed": {"as": "done"}}, item("A2", "S1", "implemented", 4),
+        {**item("A3", "S2", "in progress", 3), "pinned": True}, item("A4", "S2", "planned", 2, True),
+        item("A5", "S3", "planned", 1, True), {"id": "A6", "title": "Item A6", "status": "superseded", "rank": 6, "ready": False},
+        {**item("A7", "S2", "blocked", 7), "never_queue": True}]}), encoding="utf-8")
+    posts = []
+
+    class Editor(SimpleHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            posts.append((self.path, body))
+            out = json.dumps({"ok": True, "output": f"edited {body['id']}"} if "approval" in body
+                             else {"ok": True, "output": f"preview of {body['command']} {body['id']}",
+                                   "approval": "00112233445566ff"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(Editor, directory=str(site)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    acts = lambda page, id: page.eval_on_selector_all(f"#r-items [data-item='{id}'] .r-edit",
+                                                      "els => els.map(e => e.textContent)")
     url = f"http://127.0.0.1:{server.server_address[1]}/dashboard.html"
     ids = lambda page, sel: page.eval_on_selector_all(sel, "els => els.map(e => e.dataset.item)")
     try:
@@ -690,7 +712,52 @@ def test_roadmap_view():
                 wide = page.evaluate("() => [...document.querySelectorAll('#roadmap *')].filter(e => "
                                      "e.getBoundingClientRect().right > document.documentElement.clientWidth).length")
                 assert wide == 0, f"{wide} roadmap elements overflow a phone-width screen"
+                page.click("#r-items [data-item='A4'] [data-edit='close']")
+                wide = page.evaluate("() => [...document.querySelectorAll('#roadmap *')].filter(e => "
+                                     "e.getBoundingClientRect().right > document.documentElement.clientWidth).length")
+                assert wide == 0, f"{wide} roadmap elements overflow a phone-width screen with CLOSE open"
                 page.close()
+            page = browser.new_page(viewport={"width": 1280, "height": 900})
+            page.goto(url)
+            page.wait_for_selector("#roadmap #r-items")
+            assert acts(page, "A4") == ["PIN", "BLOCK", "CLOSE"], acts(page, "A4")
+            assert acts(page, "A3") == ["UNPIN", "BLOCK", "CLOSE"], "a pinned item offers UNPIN"
+            assert acts(page, "A7") == ["PIN", "UNBLOCK", "CLOSE"], "a blocked item offers UNBLOCK"
+            assert acts(page, "A1") == ["PIN", "BLOCK"], "a closed item has no CLOSE"
+            names = page.eval_on_selector_all("#roadmap [data-item]", "els => els.flatMap(li => [...li.querySelectorAll("
+                                              "'button')].map(b => [li.dataset.item, b.type, b.getAttribute('aria-label')]))")
+            assert names and all(t == "button" and n and id in n for id, t, n in names), names
+            page.click("#r-items [data-item='A4'] [data-edit='close']")
+            row = "#r-items [data-item='A4']"
+            assert acts(page, "A4") == ["PIN", "BLOCK", "DONE", "SUPERSEDED", "CANCEL"], acts(page, "A4")
+            assert page.locator(f"{row} input.r-reason[maxlength='500']").count() == 1, "a reason input"
+            assert "A4" in page.get_attribute(f"{row} input.r-reason", "aria-label")
+            page.click("#r-items [data-item='A5'] [data-edit='close']")
+            assert page.locator("#roadmap input.r-reason").count() == 1, "one row's choice open at a time"
+            page.click("#r-items [data-item='A5'] [data-edit='cancel']")
+            assert page.locator("#roadmap input.r-reason").count() == 0 and not posts, "CANCEL sends nothing"
+            page.click(f"{row} [data-edit='close']")
+            page.fill(f"{row} input.r-reason", "   ")
+            page.click(f"{row} [data-edit='close-superseded']")
+            assert not posts, "SUPERSEDED with no reason sent a POST"
+            assert "reason" in page.inner_text("#roadmap [role='status']"), page.inner_text("#roadmap [role='status']")
+            asked = []
+            page.once("dialog", lambda d: (asked.append(d.message), d.dismiss()))
+            page.click(f"{row} [data-edit='pin']")
+            page.wait_for_function("!document.querySelector(\"#r-items [data-item='A4'] [data-edit='pin']\").disabled")
+            assert asked and "preview of pin A4" in asked[0], asked
+            assert posts == [("/alpha/roadmap/edit", {"id": "A4", "command": "pin"})], "a dismissed edit sent more"
+            posts.clear()
+            page.once("dialog", lambda d: d.accept())
+            page.click(f"{row} [data-edit='pin']")
+            page.wait_for_function("document.querySelector('#r-said').textContent.startsWith('Done')")
+            assert posts == [("/alpha/roadmap/edit", {"id": "A4", "command": "pin"}),
+                             ("/alpha/roadmap/edit", {"id": "A4", "command": "pin", "approval": "00112233445566ff"})], posts
+            assert page.inner_text("#roadmap [role='status']") == "Done: edited A4"
+            page.wait_for_timeout(2500)  # the next poll re-renders the view: the line stays
+            assert page.inner_text("#roadmap [role='status']") == "Done: edited A4"
+            assert page.locator("#roadmap [role='status']").count() == 1
+            page.close()
             page = browser.new_page()
             page.goto(url + "#beta")
             page.wait_for_selector("#roadmap .s-note")
@@ -727,7 +794,7 @@ def main() -> int:
     test_folders_without_job_json_are_not_jobs()
     print("ok  browser: a jobs/ folder with no job.json (claims/) is skipped, not a 404 for the board")
     test_roadmap_view()
-    print("ok  browser: the Roadmap view, in both colour schemes and at phone width")
+    print("ok  browser: the Roadmap view, in both colour schemes and at phone width, and its edit buttons")
     return 0
 
 

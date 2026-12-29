@@ -233,6 +233,11 @@
   .r-planned .rtag, .r-superseded .rtag { background: transparent; border: 1px solid var(--c); color: var(--text2); }
   .r-raw { font-family: var(--mono); font-size: 11px; color: var(--muted); }
   .r-group + .r-group { margin-top: 14px; }
+  .r-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+  .r-acts label { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; font-family: var(--mono); font-size: 12px; color: var(--text2); }
+  .r-acts input { height: 44px; min-width: 0; width: 220px; max-width: 100%; padding: 0 8px; background: var(--panel); color: var(--text); border: 1px solid var(--line); font: inherit; }
+  .r-said { margin: 8px 0 0; white-space: pre-wrap; font-family: var(--mono); font-size: 12px; }
+  .r-said:empty { display: none; }
 
   @keyframes blink { to { visibility: hidden; } }
   @keyframes breathe { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
@@ -1325,6 +1330,11 @@ let road = null
 let roadSlug = null // the project whose roadmap is in `road`
 let roadFilter = 'all'
 let lastRoad = ''
+let roadClosing = null // `${list}:${id}` of the one row whose CLOSE choice is open
+let roadBusy = null // `${list}:${id}:${command}` of the button whose edit is running
+const roadSaid = Object.assign(document.createElement('p'), { className: 'note r-said', id: 'r-said' })
+roadSaid.setAttribute('role', 'status') // one node, kept across re-renders, so its line survives them
+let roadSaidSlug = null
 
 async function loadRoadmap() {
   const p = current
@@ -1344,12 +1354,26 @@ function roadBar(items, what) {
     `<span class="${g.cls}" style="flex-grow:${n}" title="${n} ${g.label.toLowerCase()}"></span>`).join('')}</div>`
 }
 
+// PIN / UNPIN, BLOCK / UNBLOCK and CLOSE (done, or superseded with a reason): `factory roadmap <project> <command> <id>`
+// through POST <slug>/roadmap/edit, previewed and approved as SYNC is.
+function roadActs(i, list) {
+  const key = `${list}:${i.id}`, id = esc(i.id)
+  const btn = (cmd, label, name) => `<button type="button" class="btn r-edit" data-edit="${cmd}" aria-label="${name} ${id}"
+    ${roadBusy === `${key}:${cmd}` ? 'disabled' : ''}>${label}</button>`
+  const choice = roadClosing === key
+    ? `${btn('close-done', 'DONE', 'Close as done')}<label>REASON <input type="text" class="r-reason" maxlength="500"
+      aria-label="Reason ${id} is superseded"></label>${btn('close-superseded', 'SUPERSEDED', 'Close as superseded')}${btn('cancel', 'CANCEL', 'Cancel closing')}`
+    : i.closed == null ? btn('close', 'CLOSE', 'Close') : ''
+  return `<span class="r-acts" data-key="${esc(key)}">${i.pinned === true ? btn('unpin', 'UNPIN', 'Unpin') : btn('pin', 'PIN', 'Pin')}
+    ${i.never_queue === true ? btn('unblock', 'UNBLOCK', 'Unblock') : btn('block', 'BLOCK', 'Block')}${choice}</span>`
+}
+
 function roadItem(i, withRank) {
   const g = roadGroup(i.status)
   const raw = i.status && i.status !== g.label.toLowerCase() ? `<span class="r-raw">${esc(i.status)}</span>` : ''
   return `<li class="r-item ${g.cls}" data-item="${esc(i.id)}">${withRank ? `<span class="r-rank">#${esc(i.rank ?? '?')}</span>` : ''}
     <span class="r-id">${esc(i.id)}</span><span class="r-title">${esc(i.title)}</span>
-    <span class="rtag" ${g.note ? `title="${g.note}"` : ''}>${g.label}</span>${raw}</li>`
+    <span class="rtag" ${g.note ? `title="${g.note}"` : ''}>${g.label}</span>${raw}${roadActs(i, withRank ? 'next' : 'items')}</li>`
 }
 
 function roadmapHtml(d) {
@@ -1390,12 +1414,53 @@ function renderRoadmap() {
   const body = !d ? '<p class="note">Reading the roadmap…</p>'
     : d.error || d.empty ? `<p class="s-note">${esc(d.error || d.empty)}</p>` : roadmapHtml(d)
   const html = `<h2 class="px">ROADMAP</h2>${body}`
+  if (roadSaidSlug !== current.slug) { roadSaid.textContent = ''; roadSaidSlug = current.slug } // another project's line
   if (html === lastRoad) return
   lastRoad = html
   const focused = document.activeElement?.closest?.('#roadmap [data-road]')?.dataset.road
+  const edit = document.activeElement?.closest?.('#roadmap .r-edit, #roadmap .r-reason')
+  const at = edit && [edit.closest('.r-acts').dataset.key, edit.dataset.edit || 'reason']
+  const reason = sec.querySelector('.r-reason')?.value
   sec.innerHTML = html
+  sec.append(roadSaid)
+  const input = sec.querySelector('.r-reason')
+  if (input && reason) input.value = reason // a re-render while the operator types keeps what they typed
   if (focused) sec.querySelector(`[data-road="${focused}"]`)?.focus()
+  if (at) [...sec.querySelectorAll('.r-acts')].find((a) => a.dataset.key === at[0])
+    ?.querySelector(at[1] === 'reason' ? '.r-reason' : `[data-edit="${at[1]}"]`)?.focus()
 }
+
+$('roadmap').addEventListener('click', async (e) => {
+  const b = e.target.closest('.r-edit')
+  if (!b || b.disabled) return
+  const key = b.closest('.r-acts').dataset.key, id = key.slice(key.indexOf(':') + 1), cmd = b.dataset.edit
+  if (cmd === 'close' || cmd === 'cancel') {
+    roadClosing = cmd === 'close' ? key : null
+    renderRoadmap()
+    if (cmd === 'close') [...$('roadmap').querySelectorAll('.r-acts')].find((a) => a.dataset.key === key)?.querySelector('.r-reason')?.focus()
+    return
+  }
+  let reason
+  if (cmd === 'close-superseded') {
+    reason = b.closest('.r-acts').querySelector('.r-reason').value
+    if (!reason.trim()) { roadSaid.textContent = `Not sent: SUPERSEDED needs a reason for ${id}.`; return }
+  }
+  const slug = current.slug
+  const stale = () => current.slug !== slug // another project was picked meanwhile
+  roadBusy = `${key}:${cmd}`
+  b.disabled = true
+  const before = roadSaid.textContent
+  roadSaid.textContent = `Reading what ${cmd.toUpperCase()} ${id} would do…`
+  const said = await previewThenAct(`${slug}/roadmap/edit`, { id, command: cmd, reason }, `${cmd.toUpperCase()} ${id}`, stale)
+  if (roadBusy === `${key}:${cmd}`) roadBusy = null
+  if (said === null || stale()) return
+  b.disabled = false
+  lastRoad = '' // drop the disabled button the last render may have drawn
+  if (!said) { roadSaid.textContent = before; return renderRoadmap() } // dismissed: nothing changes
+  if (cmd.startsWith('close-')) roadClosing = null
+  roadSaid.textContent = said
+  await loadRoadmap()
+})
 
 // ---- Markdown (just enough for the factory's files) ---------------------
 
