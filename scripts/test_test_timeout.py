@@ -50,15 +50,18 @@ def tree(files):
 
 
 def run_sh(tmp, *args, limit=None, **env):
-    base = {k: v for k, v in os.environ.items() if k not in ("FACTORY_TEST_PART", "FACTORY_TEST_TIMEOUT_MINUTES")}
-    env = {**base, "TEST_BASH": proc.bash(), **env, **({} if limit is None else {"FACTORY_TEST_TIMEOUT_MINUTES": limit})}
+    base = {k: v for k, v in os.environ.items()
+            if k not in ("FACTORY_TEST_PART", "FACTORY_TEST_TIMEOUT_MINUTES", "FACTORY_TEST_JOBS")}
+    # one file at a time unless a test asks for more: these cases pin the serial loop's exact output
+    env = {**base, "TEST_BASH": proc.bash(), "FACTORY_TEST_JOBS": "1", **env,
+           **({} if limit is None else {"FACTORY_TEST_TIMEOUT_MINUTES": limit})}
     return subprocess.run([proc.bash(), "scripts/test.sh", *args], cwd=tmp, capture_output=True, text=True,
                           stdin=subprocess.DEVNULL, env=env, timeout=300)
 
 
-def assert_timed_out(r, tmp, file):
+def assert_timed_out(r, tmp, file, named=None):
     assert r.returncode == 124, (r.returncode, r.stdout, r.stderr)
-    assert r.stderr.splitlines()[-1] == TIMEOUT_LINE.format(file), r.stderr
+    assert r.stderr.splitlines()[-1] == TIMEOUT_LINE.format(named or file), r.stderr
     assert "test.sh: FAILED" not in r.stderr + r.stdout, r.stderr
     assert "all test files passed" not in r.stdout, r.stdout
     folder = tmp / Path(file).parent
@@ -72,12 +75,16 @@ def assert_timed_out(r, tmp, file):
 def test_a_run_past_the_limit_is_stopped_in_the_loop_and_on_the_engine_path():
     loop = tree({"scripts/test_a_sleeps.py": SLEEPER, "scripts/test_b_later.py": MARKER})
     engine = tree({"factory/test_run.py": SLEEPER})
+    # two workers, both busy with a sleeper (the biggest files start first), so the marker never gets a slot
+    parallel = tree({"scripts/test_a_sleeps.py": SLEEPER, "factory/test_c_sleeps.py": SLEEPER,
+                     "scripts/test_b_later.py": MARKER})
     results = {}
     runs = {"loop": lambda: run_sh(loop, "others", limit="1"),
-            "engine": lambda: run_sh(engine, limit="1", FACTORY_TEST_PART="ordered")}
+            "engine": lambda: run_sh(engine, limit="1", FACTORY_TEST_PART="ordered"),
+            "parallel": lambda: run_sh(parallel, "others", limit="1", FACTORY_TEST_JOBS="2")}
     threads = [threading.Thread(target=lambda k=k, f=f: results.__setitem__(k, f())) for k, f in runs.items()]
     try:
-        print("waiting about a minute for two runs to pass a 1-minute FACTORY_TEST_TIMEOUT_MINUTES", flush=True)
+        print("waiting about a minute for three runs to pass a 1-minute FACTORY_TEST_TIMEOUT_MINUTES", flush=True)
         for t in threads:
             t.start()
         for t in threads:
@@ -89,9 +96,16 @@ def test_a_run_past_the_limit_is_stopped_in_the_loop_and_on_the_engine_path():
         assert not (loop / "scripts" / "test_b_later.ran").exists(), "a test file started after the timeout"
         assert_timed_out(results["engine"], engine, "factory/test_run.py")
         assert results["engine"].stdout == "== factory/test_run.py (ordered)\n", results["engine"].stdout
+        both = "factory/test_c_sleeps.py scripts/test_a_sleeps.py"
+        for file in both.split():
+            assert_timed_out(results["parallel"], parallel, file, named=both)
+            assert f"== {file}\n" in results["parallel"].stdout, results["parallel"].stdout
+        assert "== scripts/test_b_later.py" not in results["parallel"].stdout, results["parallel"].stdout
+        assert not (parallel / "scripts" / "test_b_later.ran").exists(), "a parallel file started after the timeout"
     finally:
         shutil.rmtree(loop, ignore_errors=True)
         shutil.rmtree(engine, ignore_errors=True)
+        shutil.rmtree(parallel, ignore_errors=True)
 
 
 def test_a_fast_passing_run_is_unchanged_and_returns_at_once():

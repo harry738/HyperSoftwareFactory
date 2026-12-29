@@ -153,6 +153,8 @@ if (( jobs > 1 )); then
   # Each file runs in its own process with its output kept apart, printed whole under its "== file" line when it
   # ends. Files that share host state (docker names and networks: *_docker.py) run one at a time. The first failure
   # starts no new file; the running ones finish, then the failed file's output and the FAILED line come last (#472).
+  # Every worker runs under the same limiter and deadline as the serial loop: at the limit each kills its own file's
+  # tree, no new file starts, and the TIMEOUT line names every file that was still running.
   # ponytail: biggest file first as a stand-in for longest; a timings file if the tail of the run idles.
   # ponytail: polls once a second instead of `wait -n`, which cannot say which file ended.
   tmp=$(mktemp -d)
@@ -161,15 +163,16 @@ if (( jobs > 1 )); then
   mapfile -t todo < <(ls -S -- "${want[@]}")
   # fail closed: a file ls could not list (an unmatched glob) must not shrink the run to a pass
   (( ${#todo[@]} == ${#want[@]} )) || { echo "test.sh: listed ${#todo[@]} of ${#want[@]} test files" >&2; exit 2; }
-  running=() failed= frc=0
+  running=() timed=() failed= frc=0
   while (( ${#todo[@]} || ${#running[@]} )); do
-    if [[ -z $failed ]]; then
+    printf -v now '%(%s)T' -1
+    if [[ -z $failed ]] && (( ! ${#timed[@]} && ! (deadline && now >= deadline) )); then
       left=()
       for t in "${todo[@]}"; do
         busy=; for r in "${running[@]}"; do [[ $r == *_docker.py ]] && busy=1; done
         if (( ${#running[@]} < jobs )) && ! [[ $t == *_docker.py && -n $busy ]]; then
           log="$tmp/${t//\//_}"
-          ( rc=0; "$py" "$t" >"$log" 2>&1 || rc=$?; echo "$rc" >"$log.rc" ) &
+          ( rc=0; "$py" -I -c "$limiter" "$deadline" "$py" "$t" >"$log" 2>&1 || rc=$?; echo "$rc" >"$log.rc" ) &
           running+=("$t")
         else
           left+=("$t")
@@ -185,6 +188,10 @@ if (( jobs > 1 )); then
       log="$tmp/${t//\//_}"
       if [[ -s $log.rc ]]; then
         rc=$(<"$log.rc")
+        printf -v now '%(%s)T' -1
+        if (( rc == 124 && deadline && now >= deadline )); then
+          timed+=("$t"); echo "== $t"; cat "$log"; continue
+        fi
         if (( rc )) && [[ -z $failed ]]; then failed=$t frc=$rc; continue; fi
         echo "== $t"; cat "$log"
         (( rc )) && echo "test.sh: also failed $t (exit $rc)"
@@ -199,6 +206,11 @@ if (( jobs > 1 )); then
     echo "== $failed"; cat "$tmp/${failed//\//_}"
     echo "test.sh: FAILED $failed (exit $frc)" >&2
     exit "$frc"
+  fi
+  if (( ${#timed[@]} )); then
+    names=$(printf '%s\n' "${timed[@]}" | sort | paste -sd' ')
+    echo "test.sh: TIMEOUT after $limit min (FACTORY_TEST_TIMEOUT_MINUTES) while running $names" >&2
+    exit 124
   fi
   echo "all test files passed ($suite)"
   exit 0
