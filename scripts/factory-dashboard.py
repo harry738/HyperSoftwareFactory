@@ -36,7 +36,13 @@ stage, round, PR and the exact text; re-checked against job.json, the text goes 
 job <project> feedback <job>`, the path a `/factory` PR comment takes. POST /<slug>/pause and /<slug>/resume
 {["approval"]} create and remove work/<project>/stop, which `factory loop` reads between runs and the gate
 reads during checks; the approval binds whether it exists. POST /<slug>/sync {["approval"]} runs `factory roadmap
-<project> sync`; the approval binds roadmap.json's bytes. These are the only writes, and only from this machine.
+<project> sync`; the approval binds roadmap.json's bytes. POST /<slug>/roadmap/edit {"id", "command"[, "reason"][,
+"approval"]} is the Roadmap view's PIN / UNPIN, BLOCK / UNBLOCK and CLOSE: `command` is one of pin, unpin, block,
+unblock, close-done and close-superseded (with a "reason" of 1-500 printable characters); the approval binds
+roadmap.json's bytes and the exact command, ID and reason; re-checked, one edit of a project at a time, it runs
+`factory roadmap <project> <command> <id>` with FACTORY_ROADMAP_ORIGIN=dashboard, so the edit log says `dashboard`.
+The dashboard only reads roadmap.json: that subprocess is its one writer. These are the only writes, and only from
+this machine.
 
 /<slug>/roadmap.json is a central project's roadmap.json items, each with the status, rank and readiness
 the last `factory roadmap <project> sync` wrote to roadmap.status.json, for the Roadmap view. Read-only.
@@ -91,6 +97,13 @@ analytics_lock = threading.Lock()  # one read of GitHub at a time
 check_cache = {}  # project -> (fetched at, rows or {"error": ...})
 check_locks = {}  # project -> Lock: one factory check at a time, so requests during a slow one wait for it
 sync_locks = {}  # project -> Lock: refuses a second SYNC at once; roadmap.lock makes any other sync wait
+edit_locks = {}  # project -> Lock: one roadmap edit at a time, so a second approval of the same bytes is re-checked after the first
+EDITS = {"pin": ("pin",), "unpin": ("unpin",), "block": ("block",), "unblock": ("unblock",), "close-done": ("close", "done"),
+         "close-superseded": ("close", "superseded")}  # the Roadmap view's buttons; never set, add, reopen or evidence
+EDIT_CHANGES = {"pin": "sets pinned to true", "unpin": "sets pinned to false", "block": "sets never_queue to true",
+                "unblock": "sets never_queue to false", "close-done": "closes it as done"}
+REASON_LIMIT = 500  # characters of a superseded reason: one printable line
+ROADMAP_ID = re.compile(r"[A-Z][A-Za-z0-9.-]*")  # as factory/bin/roadmap's ID and valid_id()
 verified = {}  # bundle path -> (bundle stat, (problem, commit entry, entries to re-hash)): the page polls every 2s
 SECRET = re.compile(r"token|secret|password|passwd|api[_-]?key|authorization|credential|private[_-]?key|auth[_-]?config", re.I)
 HIDDEN = "[hidden]"
@@ -251,12 +264,13 @@ def job_id_ok(job_id):
     return bool(dash) and num.isascii() and num.isdigit() and re.fullmatch(r"[a-z0-9-]{1,80}", rest) is not None
 
 
-def run_factory(args, timeout, stdin=None):
-    """Run `factory <args>`, with `stdin` as its input: {"ok", "output"}. On timeout the process tree is stopped."""
+def run_factory(args, timeout, stdin=None, env=None):
+    """Run `factory <args>`, with `stdin` as its input and `env` added to its environment: {"ok", "output"}. On
+    timeout the process tree is stopped."""
     try:
         with subprocess.Popen([*FACTORY, *args], stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                              errors="replace", env={**os.environ, "FACTORY_HOME": str(HOME), "PYTHONIOENCODING": "utf-8"},
+                              errors="replace", env={**os.environ, "FACTORY_HOME": str(HOME), "PYTHONIOENCODING": "utf-8", **(env or {})},
                               start_new_session=True) as child:  # utf-8 both ways: feedback text on stdin
             try:
                 out, _ = child.communicate(stdin, timeout=timeout)
@@ -376,6 +390,59 @@ def run_sync(project, approval):
         return run_factory(["roadmap", project, "sync"], FIX_TIMEOUT)
     finally:
         lock.release()
+
+
+def edit_ok(command, item_id, parsed):
+    """Whether a Roadmap view edit's command, ID and reason are ones the buttons send. Nothing is read or run first."""
+    if not isinstance(command, str) or command not in EDITS:
+        return False
+    if not (isinstance(item_id, str) and len(item_id) <= 80 and item_id.isascii() and ROADMAP_ID.fullmatch(item_id)
+            and any(c.isdigit() for c in item_id)):
+        return False
+    if command != "close-superseded":
+        return "reason" not in parsed
+    reason = parsed.get("reason")
+    return isinstance(reason, str) and 1 <= len(reason) <= REASON_LIMIT and reason.strip() != "" and reason.isprintable()
+
+
+def edit_argv(project, command, item_id, reason):
+    """The `factory roadmap` argv for one edit: a list, so the reason is one argument."""
+    verb, *rest = EDITS[command]
+    return ["roadmap", project, verb, item_id, *rest, *(["--reason", reason] if reason is not None else [])]
+
+
+def run_roadmap_edit(project, command, item_id, reason, approval):
+    """PIN / UNPIN, BLOCK / UNBLOCK and CLOSE in the Roadmap view: `factory roadmap <project> <command> <id>`. The
+    approval binds roadmap.json's bytes and the exact command, ID and reason, re-checked now. This only reads
+    roadmap.json; the subprocess is its one writer."""
+    path = HOME / "projects" / project / "roadmap.json"
+
+    def shown():
+        data = path.read_bytes()
+        return data, {"roadmap": hashlib.sha256(data).hexdigest(), "command": command, "id": item_id, "reason": reason}
+
+    argv = edit_argv(project, command, item_id, reason)
+    if not approval:
+        try:
+            data, seen = shown()
+            items = json.loads(data).get("items")
+        except (OSError, ValueError, AttributeError) as e:
+            return {"ok": False, "output": f"cannot read {project}'s roadmap.json: {e}"}
+        if not isinstance(items, list) or not any(isinstance(i, dict) and i.get("id") == item_id for i in items):
+            return {"ok": False, "output": f"{project}'s roadmap.json has no item {item_id}"}
+        change = EDIT_CHANGES.get(command) or f"closes it as superseded, with the reason {json.dumps(reason, ensure_ascii=False)}"
+        return {"ok": True, "output": f"{project}: {item_id}: runs factory {shlex.join(argv)}, which {change}.",
+                "approval": proc.approval("roadmap-edit", project, seen)}
+    # ponytail: an edit from the command line or by hand that lands between this re-check and the command taking
+    # roadmap.lock is not seen by the approval, as with SYNC; the lock below closes it for dashboard edits only.
+    with edit_locks.setdefault(project, threading.Lock()):  # wait: the second approval is re-checked after the first edit
+        try:
+            _, seen = shown()
+        except OSError as e:
+            return {"ok": False, "output": f"cannot read {project}'s roadmap.json: {e}"}
+        if not proc.approved(HOME / "work" / project / "jobs", "roadmap-edit", project, seen, approval):
+            return {"ok": False, "output": f"roadmap.json or the request changed since approval {approval}; press the button again"}
+        return run_factory(argv, JOB_TIMEOUT, env={"FACTORY_ROADMAP_ORIGIN": "dashboard"})
 
 
 def loopback(address):
@@ -578,15 +645,15 @@ class Handler(SimpleHTTPRequestHandler):
         """POST /<slug>/fix {"id": "<row id>", "approval": ...}: the Settings page's Fix button, after the operator
         confirmed it. Runs `factory setup <project> --fix <id> --approve <approval>`, which refuses when the row
         is no longer the one the operator was shown. POST /<slug>/retry and /<slug>/stop {"job": "<id>"[,
-        "approval": ...]}: a job's RETRY and STOP buttons, and /<slug>/feedback with its "text", previewed first, acted on only with the approval of
-        what the operator was shown. Only the page itself can send them: the client must be this machine, the
+        "approval": ...]}: a job's RETRY and STOP buttons, and /<slug>/feedback with its "text", and /<slug>/roadmap/edit
+        {"id", "command"[, "reason"]}, previewed first, acted on only with the approval of what the operator was shown. Only the page itself can send them: the client must be this machine, the
         Host too, the Origin this server, and the body JSON, which a form on another site cannot send."""
         host = self.headers.get("Host", "")
         if (READ_ONLY or not loopback(self.client_address[0]) or urlsplit("//" + host).hostname not in ("localhost", "127.0.0.1")
                 or self.headers.get("Origin") != f"http://{host}"):
             return self.send_error(403)
         slug, _, leaf = urlsplit(self.path).path.lstrip("/").partition("/")
-        if leaf not in ("fix", "retry", "stop", "feedback", "pause", "resume", "sync"):
+        if leaf not in ("fix", "retry", "stop", "feedback", "pause", "resume", "sync", "roadmap/edit"):
             return self.send_error(501)
         project = self.projects.get(slug, {}).get("project")
         if not project:
@@ -614,6 +681,14 @@ class Handler(SimpleHTTPRequestHandler):
             if approval is not None and not (isinstance(approval, str) and re.fullmatch(r"[0-9a-f]{16}", approval)):
                 return self.send_error(400)
             return self.send_json(run_sync(project, approval) if leaf == "sync" else run_loop(project, leaf, approval))
+        if leaf == "roadmap/edit":
+            command, item_id = parsed.get("command"), parsed.get("id")
+            if not edit_ok(command, item_id, parsed):
+                return self.send_error(400)  # one of the six button commands on an item ID, never an option
+            if approval is not None and not (isinstance(approval, str) and re.fullmatch(r"[0-9a-f]{16}", approval)):
+                return self.send_error(400)
+            reason = parsed["reason"] if command == "close-superseded" else None
+            return self.send_json(run_roadmap_edit(project, command, item_id, reason, approval))
         if leaf != "fix":
             job_id, jobs = parsed.get("job"), self.projects[slug]["jobs"]
             if not job_id_ok(job_id):
