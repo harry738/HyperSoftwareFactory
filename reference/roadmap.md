@@ -332,7 +332,7 @@ Counting runs in a row reads only the `run` lines, and any outcome other than `o
 
 ## Editing
 
-The edit commands are the only commands that write `roadmap.json` (RM-112, design: [docs/specs/2026-12-19-roadmap-manage-design.md](../docs/specs/2026-12-19-roadmap-manage-design.md), section 2):
+The edit commands and [import](#importing-the-feature-register) are the only commands that write `roadmap.json` (RM-112, design: [docs/specs/2026-12-19-roadmap-manage-design.md](../docs/specs/2026-12-19-roadmap-manage-design.md), section 2):
 
 ```bash
 python factory/bin/factory roadmap project-alpha add R9.1 "New thing" value=4 effort=3
@@ -373,6 +373,29 @@ Each edit takes `roadmap.lock`, so a sync or a second edit waits, and holds it u
 | 1 | An argument list that matches no command: the usage, before the lock is taken |
 | 3 | An unexpected error: `roadmap: unexpected error: <type>: <message>` and a traceback on stderr |
 
+## Importing the Feature register
+
+`import` writes a project's first `roadmap.json` from a Markdown file's `## Feature register` table, once (RM-023, design: [docs/specs/2026-12-19-roadmap-manage-design.md](../docs/specs/2026-12-19-roadmap-manage-design.md), section 1). A relative path is relative to where you run it:
+
+```bash
+python factory/bin/factory roadmap project-alpha import reference/build-plan.md
+```
+
+It reads the file as UTF-8 and finds the first line that is exactly `## Feature register`. The table is the first run of lines starting with `|` after it and before the next `## ` heading: a header, a separator, then one row per line. Columns are found by header name: `RM`, `Old ID`, `Phase`, `Feature`, `Status` and `Evidence`. Each row becomes one item, in row order; `**` is taken out of the `RM`, `Phase`, `Status` and `Evidence` cells first.
+
+| Column | Item field |
+|---|---|
+| `RM` | `id`, unchanged. A row whose id is `RM-TBD` makes no item: import prints `skipped: line <n>: RM-TBD has no number yet` |
+| `Old ID` | `notes`: `old id: <value>`, or `""` when the cell is `—` or empty |
+| `Phase` | `stage`; of several phases joined by `/`, the first (`P1/P2` gives `P1`) |
+| `Feature` | `title`, the cell text as written: links, backticks and bold stay |
+| `Status` | `closed`: `{"as": "done"}` when the cell starts with `implemented`, `verified` or `released` (any letter case, then the end or a non-letter), otherwise `null`. The status itself is not stored |
+| `Evidence` | `evidence`: `[{"level": <level>, "ref": "build-plan register"}]` when the cell starts with `real-project verified` or `release gate met` (the same rule), otherwise `[]` |
+
+Every item also gets `value` 3, `confidence` 0.5, `effort` 5, `depends_on` `[]`, `blocker`, `pinned` and `never_queue` `false` and `source` `"import"`. The top level is `version` 1, `stages` `P1` to `P5`, `current_stage` `"P1"`, equal `scoring` weights of 1, the items and `snapshot` `"reference/build-plan.md"`, with no `stage_info`.
+
+Import holds `roadmap.lock` from its first look at `roadmap.json` until both files are written. When `roadmap.json` already exists it prints `roadmap: <path> exists; import runs once per project` and exits 1. A file it cannot read, no heading, no table, a missing column or a row with the wrong number of cells prints one line per problem and exits 1; so does a result `check` refuses, with `check`'s lines. Nothing is written then. Otherwise it writes `roadmap.json` and one edit-log line through the same path as an edit, prints any `skipped:` lines and `imported: <path>: <n> items`, and exits 0. A failed write leaves no `roadmap.json` and no log line, and exits 3, as an edit does. Import runs no `gh` and no `git`, never writes `roadmap.runs.jsonl`, and leaves the Markdown file as it was.
+
 ## The edit log
 
 `$FACTORY_HOME/projects/<project>/roadmap.edits.jsonl`, next to `roadmap.json`. Every edit that writes `roadmap.json` appends one line to it; a refusal appends none.
@@ -384,10 +407,10 @@ Each edit takes `roadmap.lock`, so a sync or a second edit waits, and holds it u
 | Key | Holds |
 |---|---|
 | `time` | When the line was written, UTC |
-| `origin` | `cli` for `factory roadmap <project> <command>`, the only origin in this slice |
-| `command` | The command word: `add`, `set`, `pin`, `unpin`, `block`, `unblock`, `close`, `reopen` or `evidence` |
-| `id` | The item's ID |
-| `before_sha256` | The hex sha256 of `roadmap.json`'s bytes before the edit |
+| `origin` | `cli` for `factory roadmap <project> <command>`, `import` for an import |
+| `command` | The command word: `add`, `set`, `pin`, `unpin`, `block`, `unblock`, `close`, `reopen`, `evidence` or `import` |
+| `id` | The item's ID; `null` for an import |
+| `before_sha256` | The hex sha256 of `roadmap.json`'s bytes before the edit; for an import, of empty content (`e3b0c442...b855`) |
 | `after_sha256` | The hex sha256 of `roadmap.json`'s bytes after the edit |
 
 The sync never reads the edit log.
