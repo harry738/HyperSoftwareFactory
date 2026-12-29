@@ -397,7 +397,7 @@ def edit_ok(command, item_id, parsed):
     if not isinstance(command, str) or command not in EDITS:
         return False
     if not (isinstance(item_id, str) and len(item_id) <= 80 and item_id.isascii() and ROADMAP_ID.fullmatch(item_id)
-            and any(c.isdigit() for c in item_id)):
+            and re.search(r"[0-9]", item_id)):
         return False
     if command != "close-superseded":
         return "reason" not in parsed
