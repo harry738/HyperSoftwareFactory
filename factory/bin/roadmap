@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Check, sync, print and edit the project's roadmap file (RA-1, slices 1 to 5; edits RM-112).
+"""Check, sync, print and edit the project's roadmap file (RA-1, slices 1 to 5; edits RM-112; import RM-023).
 
 Usage: roadmap check
        roadmap sync [--run]
@@ -11,6 +11,7 @@ Usage: roadmap check
        roadmap close <id> done
        roadmap close <id> superseded --reason <text>
        roadmap evidence <id> <level> <ref>
+       roadmap import <markdown file>
 
 check reads <home>/projects/<project>/roadmap.json and checks it against the
 format in reference/roadmap.md. Prints `ok: <path>` and exits 0 when the file is
@@ -65,7 +66,7 @@ mismatch, or a line that is not a JSON object) ends the count. It prints
 ended it, and exits 0; a missing or unreadable file is one line and exit 1. It
 only reads: no process, no network, no file written.
 
-The edit commands are the only writers of roadmap.json, all through one path.
+The edit commands and import are the only writers of roadmap.json, all through one path.
 Each takes roadmap.lock (a sync or another edit waits), reads roadmap.json once
 and refuses it as check does, makes its change in memory, and runs check on the
 result. It then appends one line to roadmap.edits.jsonl beside it: the time,
@@ -80,6 +81,22 @@ edit that leaves an item superseded with no reason, an unknown ID (except for
 add) or any problem check finds prints one line per problem and exits 1 with
 nothing written: no file changed, no log line. There is no delete. An edit runs
 no gh or git and writes no other file. An unexpected error exits 3, as sync.
+
+import writes a new roadmap.json, once per project, from the first table under the
+`## Feature register` heading of a Markdown file: one item per row, in row order.
+The id is the RM cell, the stage the Phase cell's first phase (`P1/P2` is P1),
+the title the Feature cell as written, closed is done when the Status cell
+starts with implemented, verified or released, evidence has one entry when the
+Evidence cell starts with a level, and notes is `old id: <Old ID>`; `**` is
+taken out of the RM, Phase, Status and Evidence cells. The rest are add's
+defaults, with source import. A row with the id RM-TBD makes no item and prints
+`skipped: line <n>: RM-TBD has no number yet`. It holds roadmap.lock; an
+existing roadmap.json, a file it cannot parse or a result check refuses prints
+one line per problem and exits 1 with nothing written. Otherwise it writes the
+file and one roadmap.edits.jsonl line (origin and command `import`, id null,
+before_sha256 the sha256 of empty content) as an edit does, prints
+`imported: <path>: <n> items` and exits 0. It runs no gh or git and never writes
+roadmap.runs.jsonl.
 """
 
 import hashlib
@@ -93,6 +110,7 @@ import sys
 import tempfile
 import traceback
 from datetime import datetime, timezone
+from pathlib import Path
 
 import proc  # Windows process helpers, factory/bin/proc.py
 
@@ -1061,6 +1079,35 @@ def unexplained(closed):
             and not (isinstance(closed.get("reason"), str) and closed["reason"].strip()))
 
 
+def commit(folder, raw, doc, origin, command, id):
+    """Append one line to roadmap.edits.jsonl, then write doc as roadmap.json through a temp file; when either write
+    fails, take the line back and raise. raw is the file's bytes before, or None when there was none (an import).
+    The caller holds roadmap.lock."""
+    path = folder / ROADMAP.name
+    text = json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
+    line = {"time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "origin": origin,
+            "command": command, "id": id, "before_sha256": hashlib.sha256(raw or b"").hexdigest(),
+            "after_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
+    entry = (json.dumps(line, ensure_ascii=False) + "\n").encode("utf-8")
+    # The line goes in before the edit, so no edit is ever unlogged; undoing it only shortens the log, which a full
+    # disk allows. ponytail: a kill between the two leaves a line whose edit never happened: its after_sha256 is not
+    # the next line's before_sha256.
+    with open(folder / EDIT_LOG.name, "a+b", buffering=0) as log:  # unbuffered, so a failed write is seen here
+        end = log.seek(0, os.SEEK_END)
+        if end:
+            log.seek(end - 1)
+            if log.read(1) != b"\n":  # a torn last line keeps to itself
+                entry = b"\n" + entry
+        try:
+            if log.write(entry) != len(entry):
+                raise OSError(f"{EDIT_LOG.name}: the line was not written whole")
+            write(path, text)
+        except BaseException:
+            if (path.read_bytes() if path.exists() else None) == raw:  # not when it is in, as on a Ctrl+C just after
+                log.truncate(end)
+            raise
+
+
 def edit(project, change, origin):
     """Apply one change to roadmap.json: under roadmap.lock, load strictly, change it in memory, check the result,
     then write it through a temp file and append one line to roadmap.edits.jsonl. Any refusal prints one line per
@@ -1092,29 +1139,89 @@ def edit(project, change, origin):
             print(line)
         if problems:
             sys.exit(1)
-        text = json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
-        line = {"time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "origin": origin,
-                "command": command, "id": id, "before_sha256": hashlib.sha256(raw).hexdigest(),
-                "after_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
-        entry = (json.dumps(line, ensure_ascii=False) + "\n").encode("utf-8")
-        # The line goes in before the edit, so no edit is ever unlogged; undoing it only shortens the log, which a full
-        # disk allows. ponytail: a kill between the two leaves a line whose edit never happened: its after_sha256 is not
-        # the next line's before_sha256.
-        with open(folder / EDIT_LOG.name, "a+b", buffering=0) as log:  # unbuffered, so a failed write is seen here
-            end = log.seek(0, os.SEEK_END)
-            if end:
-                log.seek(end - 1)
-                if log.read(1) != b"\n":  # a torn last line keeps to itself
-                    entry = b"\n" + entry
-            try:
-                if log.write(entry) != len(entry):
-                    raise OSError(f"{EDIT_LOG.name}: the line was not written whole")
-                write(folder / ROADMAP.name, text)
-            except BaseException:
-                if (folder / ROADMAP.name).read_bytes() == raw:  # not when the edit is in, as on a Ctrl+C just after it
-                    log.truncate(end)
-                raise
+        commit(folder, raw, doc, origin, command, id)
     print(f"edited: {folder / ROADMAP.name}: {command} {id}")
+
+
+COLUMNS = ("RM", "Old ID", "Phase", "Feature", "Status", "Evidence")
+DONE = ("implemented", "verified", "released")  # a register status that imports as closed done
+
+
+def cells(line):
+    return [c.strip() for c in line.strip().removeprefix("|").removesuffix("|").split("|")]
+
+
+def leading(cell, words):
+    """The word cell starts with, in any letter case and followed by the end or a non-letter; or None."""
+    low = cell.lower()
+    return next((w for w in words if low.startswith(w) and not low[len(w):len(w) + 1].isalpha()), None)
+
+
+def register(path):
+    """(items, skipped lines, problems) from the first table under `## Feature register` in a Markdown file."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as e:
+        return [], [], [f"{path}: cannot be read ({e})"]
+    start = next((n for n, line in enumerate(lines) if line.rstrip() == "## Feature register"), None)
+    if start is None:
+        return [], [], [f"{path}: no ## Feature register heading"]
+    table = []  # (line number, line), the first run of lines starting with | before the next ## heading
+    for n in range(start + 1, len(lines)):
+        if lines[n].startswith("## ") or (table and not lines[n].startswith("|")):
+            break
+        if lines[n].startswith("|"):
+            table.append((n + 1, lines[n]))
+    if not table:
+        return [], [], [f"{path}: no table under ## Feature register"]
+    head = cells(table[0][1])
+    problems = [f"{path}: line {table[0][0]}: the header has no {c} column" for c in COLUMNS if c not in head]
+    problems += [f"{path}: line {n}: {len(cells(line))} cells, the header has {len(head)}"
+                 for n, line in table[2:] if len(cells(line)) != len(head)]
+    if problems:
+        return [], [], problems
+    items, skipped = [], []
+    for n, line in table[2:]:
+        row = dict(zip(head, cells(line)))
+        rm, phase, status, evidence = (row[c].replace("**", "") for c in ("RM", "Phase", "Status", "Evidence"))
+        if rm == "RM-TBD":
+            skipped.append(f"skipped: line {n}: RM-TBD has no number yet")
+            continue
+        level = leading(evidence, LEVELS)
+        items.append({"id": rm, "title": row["Feature"], "stage": phase.split("/")[0].strip(), "value": 3,
+                      "confidence": 0.5, "effort": 5, "depends_on": [], "blocker": False, "pinned": False,
+                      "never_queue": False, "source": "import",
+                      "closed": {"as": "done"} if leading(status, DONE) else None,
+                      "evidence": [{"level": level, "ref": "build-plan register"}] if level else [],
+                      "notes": "" if row["Old ID"] in ("", "—") else f"old id: {row['Old ID']}"})
+    return items, skipped, []
+
+
+def import_register(path):
+    """Write a new roadmap.json from a Feature register, once: under roadmap.lock, refuse an existing file, parse,
+    check, then write it through the edit path. Any refusal prints one line per problem and exits 1 with nothing
+    written."""
+    folder = ROADMAP.parent
+    with open(LOCK, "w") as held:  # a sync, an edit and a second import wait
+        proc.lock(held)
+        if ROADMAP.exists():
+            print(f"roadmap: {ROADMAP} exists; import runs once per project")
+            sys.exit(1)
+        items, skipped, problems = register(path)
+        for line in problems or skipped:
+            print(line)
+        if problems:
+            sys.exit(1)
+        doc = {"version": 1, "stages": ["P1", "P2", "P3", "P4", "P5"], "current_stage": "P1",
+               "scoring": {"value": 1, "confidence": 1, "effort": 1}, "items": items,
+               "snapshot": "reference/build-plan.md"}
+        problems = check(doc)
+        for line in problems:
+            print(line)
+        if problems:
+            sys.exit(1)
+        commit(folder, None, doc, "import", "import", None)
+    print(f"imported: {ROADMAP}: {len(items)} items")
 
 
 def main(argv):
@@ -1125,6 +1232,15 @@ def main(argv):
             sys.exit(__doc__.strip())
         try:
             return edit(LAYOUT["config"].parent.name, change, "cli")
+        except Exception as e:  # a refusal exits through sys.exit, which is not caught here
+            print(f"roadmap: unexpected error: {type(e).__name__}: {e}", file=sys.stderr)
+            traceback.print_exc()
+            sys.exit(3)
+    if argv[:1] == ["import"]:
+        if len(argv) != 2:
+            sys.exit(__doc__.strip())
+        try:
+            return import_register(Path(argv[1]))
         except Exception as e:  # a refusal exits through sys.exit, which is not caught here
             print(f"roadmap: unexpected error: {type(e).__name__}: {e}", file=sys.stderr)
             traceback.print_exc()
