@@ -14,7 +14,7 @@ REPO = BIN.parent.parent
 sys.path.insert(0, str(BIN))
 import proc  # noqa: E402
 import version  # noqa: E402
-from testgit import run_git  # noqa: E402
+from testgit import run_git, wait_until  # noqa: E402
 
 
 def git(cwd, *args):
@@ -549,10 +549,7 @@ def test_lock_path_ignores_tmpdir_and_serializes_shared_dir():
         with version._fold_lock(cl_a, shared_d):
             child = subprocess.Popen([sys.executable, "-c", child_code], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                      text=True, stdin=subprocess.DEVNULL)
-            deadline = time.monotonic() + 15
-            while not ready.exists() and time.monotonic() < deadline:
-                time.sleep(0.02)
-            assert ready.exists(), "child did not reach lock attempt"
+            wait_until(lambda: ready.exists(), 15, "child did not reach lock attempt")
             time.sleep(0.15)
             assert child.poll() is None, ("child sharing --dir did not wait", child.communicate())
             # Simulate first fold consuming the shared fragment while holding the lock.
@@ -670,10 +667,7 @@ def test_fold_serializes_concurrent_processes_and_releases_on_error():
         with version._fold_lock(cl, d):
             child = subprocess.Popen([sys.executable, "-c", child_script], stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
-            deadline = time.monotonic() + 15
-            while not ready_file.exists() and time.monotonic() < deadline:
-                time.sleep(0.02)
-            assert ready_file.exists(), "child never reached lock attempt"
+            wait_until(lambda: ready_file.exists(), 15, "child never reached lock attempt")
             time.sleep(0.15)
             assert child.poll() is None, ("second fold did not wait for the lock", child.communicate())
             assert not read_marker.exists(), "child read changelog before acquiring lock"
@@ -733,10 +727,7 @@ def test_fold_serializes_concurrent_processes_and_releases_on_error():
                                   stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
             p2 = subprocess.Popen([sys.executable, "-c", make_barrier_script(r2)], stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
-            deadline = time.monotonic() + 15
-            while not (r1.exists() and r2.exists()) and time.monotonic() < deadline:
-                time.sleep(0.02)
-            assert r1.exists() and r2.exists(), "both children did not reach lock attempt"
+            wait_until(lambda: (r1.exists() and r2.exists()), 15, "both children did not reach lock attempt")
             time.sleep(0.15)
             assert p1.poll() is None and p2.poll() is None, "a child bypassed the held lock"
 
