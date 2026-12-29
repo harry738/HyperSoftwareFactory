@@ -5,7 +5,7 @@ Usage: python scripts/check_pr_fragment.py <base> <head>   (run inside the check
 
 The changes job of .github/workflows/tests.yml runs it on pull requests. Code means any path that
 scripts/ci_is_docs.sh does not call docs-only and that is not under changelog.d/. A rename counts as a change
-to both paths. Tested by scripts/test_pr_fragment.py.
+to both paths. A release PR (is_release) deletes the fragments instead. Tested by scripts/test_pr_fragment.py.
 """
 
 import re
@@ -44,11 +44,18 @@ def is_docs(path):
     return subprocess.run([proc.bash(), str(sh), path], stdin=subprocess.DEVNULL).returncode == 0
 
 
+def is_release(diff, code, head):
+    """AGENTS.md's release PR: its only code is VERSION and CHANGELOG.md, and it folded the fragments: none is left."""
+    left = git("ls-tree", "--name-only", head, "changelog.d/").split()
+    folded = any(s == "D" and FRAGMENT.fullmatch(p) for s, p in diff)
+    return set(code) == {"factory/VERSION", "CHANGELOG.md"} and folded and left == ["changelog.d/README.md"]
+
+
 def problems(base, head):
     diff = changes(base, head)
     added = [p for s, p in diff if s == "A" and FRAGMENT.fullmatch(p) and p != "changelog.d/README.md"]
     code = [p for _, p in diff if not p.startswith("changelog.d/") and not is_docs(p)]
-    if code and not added:
+    if code and not added and not is_release(diff, code, head):
         return [f"code changed ({code[0]}{' and more' if len(code) > 1 else ''}) but no changelog.d/*.md "
                 "fragment was added: see changelog.d/README.md"]
     if not added:

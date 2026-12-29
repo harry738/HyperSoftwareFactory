@@ -109,7 +109,7 @@ jobs:
             echo "docs_only=false" >> "$GITHUB_OUTPUT"
           fi
       # RM-111: a code change needs a changelog.d fragment citing known RM ids. Last, so docs_only is already
-      # written; a red job here still runs the full suite. Dependabot PRs carry no fragment.
+      # written; a red step here still runs the full suite, and fails both required summaries. Dependabot PRs carry no fragment.
       - name: Require a changelog fragment
         if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]'
         shell: bash
@@ -319,6 +319,12 @@ jobs:
             echo "skip_coverage=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # docs_only is written before the changelog fragment check, so a red job that has it failed that check.
+          # With no docs_only the classifier itself failed, and the full suite below stands in for it.
+          if [ "$CHANGES" != success ] && [ -n "$DOCS_ONLY" ]; then
+            echo "the changes job failed after classifying: see its changelog fragment step" >&2
+            exit 1
+          fi
           test "$ORDERED" = success
           test "$SHARDS" = success
           test "$OTHER" = success
@@ -391,6 +397,12 @@ jobs:
             echo "Docs-only pull request: suite skipped."
             echo "skip_coverage=true" >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+          # docs_only is written before the changelog fragment check, so a red job that has it failed that check.
+          # With no docs_only the classifier itself failed, and the full suite below stands in for it.
+          if [ "$CHANGES" != success ] && [ -n "$DOCS_ONLY" ]; then
+            echo "the changes job failed after classifying: see its changelog fragment step" >&2
+            exit 1
           fi
           test "$ORDERED" = success
           test "$SHARDS" = success
