@@ -108,6 +108,30 @@ def test_a_run_past_the_limit_is_stopped_in_the_loop_and_on_the_engine_path():
         shutil.rmtree(parallel, ignore_errors=True)
 
 
+def test_a_limit_reached_between_files_fails_the_parallel_run():
+    # The running files pass, then the limit is reached before the next ones start: they never run, so it must not pass.
+    # The script's clock jumps an hour once a big file (they start first) has run; the workers' own clock does not.
+    big = MARKER + "#" * 200 + "\n"
+    tmp = tree({"scripts/test_a_big.py": big, "scripts/test_b_big.py": big,
+                "scripts/test_c_queued.py": MARKER, "factory/test_d_queued.py": MARKER})
+    (tmp / "clock.sh").write_text(
+        "printf() {\n"
+        "  if [[ $1 == -v && $3 == '%(%s)T' && ( -e scripts/test_a_big.ran || -e scripts/test_b_big.ran ) ]]; then\n"
+        "    local t; builtin printf -v t '%(%s)T' -1; builtin printf -v \"$2\" %s $((t + 3600))\n"
+        "  else builtin printf \"$@\"; fi\n"
+        "}\n", encoding="utf-8", newline="\n")
+    try:
+        r = run_sh(tmp, "others", limit="1", FACTORY_TEST_JOBS="2", BASH_ENV=(tmp / "clock.sh").as_posix())
+        assert (tmp / "scripts" / "test_a_big.ran").exists() and (tmp / "scripts" / "test_b_big.ran").exists(), r
+        for name in ("scripts/test_c_queued", "factory/test_d_queued"):
+            assert not (tmp / f"{name}.ran").exists(), (name, r)
+        assert r.returncode == 124, r
+        assert r.stderr.splitlines()[-1] == TIMEOUT_LINE.format("factory/test_d_queued.py scripts/test_c_queued.py"), r
+        assert "all test files passed" not in r.stdout, r.stdout
+    finally:
+        shutil.rmtree(tmp)
+
+
 def test_a_fast_passing_run_is_unchanged_and_returns_at_once():
     tmp = tree({"scripts/test_a.py": "print('a')\n", "factory/test_b.py": "print('b')\n", "factory/test_run.py": MARKER})
     try:

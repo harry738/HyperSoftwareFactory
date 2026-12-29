@@ -163,7 +163,7 @@ if (( jobs > 1 )); then
   mapfile -t todo < <(ls -S -- "${want[@]}")
   # fail closed: a file ls could not list (an unmatched glob) must not shrink the run to a pass
   (( ${#todo[@]} == ${#want[@]} )) || { echo "test.sh: listed ${#todo[@]} of ${#want[@]} test files" >&2; exit 2; }
-  running=() timed=() failed= frc=0
+  running=() timed=() cut=() failed= frc=0 passed=0
   while (( ${#todo[@]} || ${#running[@]} )); do
     printf -v now '%(%s)T' -1
     if [[ -z $failed ]] && (( ! ${#timed[@]} && ! (deadline && now >= deadline) )); then
@@ -180,7 +180,7 @@ if (( jobs > 1 )); then
       done
       todo=("${left[@]}")
     else
-      todo=()
+      cut+=("${todo[@]}") todo=()  # these will not run, so the run cannot pass
     fi
     sleep 1
     still=()
@@ -194,7 +194,7 @@ if (( jobs > 1 )); then
         fi
         if (( rc )) && [[ -z $failed ]]; then failed=$t frc=$rc; continue; fi
         echo "== $t"; cat "$log"
-        (( rc )) && echo "test.sh: also failed $t (exit $rc)"
+        if (( rc )); then echo "test.sh: also failed $t (exit $rc)"; else passed=$((passed + 1)); fi
       else
         still+=("$t")
       fi
@@ -207,11 +207,14 @@ if (( jobs > 1 )); then
     echo "test.sh: FAILED $failed (exit $frc)" >&2
     exit "$frc"
   fi
+  (( ${#timed[@]} )) || timed=("${cut[@]}")  # the limit came between files: name the ones it kept from starting
   if (( ${#timed[@]} )); then
     names=$(printf '%s\n' "${timed[@]}" | sort | paste -sd' ')
     echo "test.sh: TIMEOUT after $limit min (FACTORY_TEST_TIMEOUT_MINUTES) while running $names" >&2
     exit 124
   fi
+  # fail closed: a pass means every listed file ran and passed
+  (( passed == ${#want[@]} )) || { echo "test.sh: only $passed of ${#want[@]} test files passed" >&2; exit 1; }
   echo "all test files passed ($suite)"
   exit 0
 fi
