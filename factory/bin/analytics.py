@@ -98,7 +98,7 @@ def _rounds(jobs, moves):
     out = []
     for folder in sorted(jobs.glob("*/round-*")) if jobs.exists() else ():
         number = folder.name[6:]
-        if not number.isdigit():
+        if not (number.isascii() and number.isdigit()):
             continue
         job, n = folder.parent.name, int(number)
         for f in sorted(folder.glob("*.md")):
