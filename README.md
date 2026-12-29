@@ -169,7 +169,7 @@ Each gate below names where it lives. "Project-defined" means HSF runs it but th
 | Spec contract | `factory/bin/acceptance.py` | Build starts | Narrowed criteria stop the job for a person |
 | Required CI | GitHub checks read by the engine; merge pinned to the gate's head commit | Merge allowed by policy | CI round once per pushed commit; red base branch or a check failing on three or more PRs stops the line |
 | Merge protection | `unattended_merge` must be `true`; `.claude/hooks/no-hand-merge.py` blocks hand merges | Engine merges with `--match-head-commit` | Person merges |
-| Budgets and limits | Stage, job and daily USD budgets; turn, time, command and stall limits; model usage-window quota thresholds | Stage continues | Stage stopped; job held or sent to a person. A builder at its time limit with a READY `build.md` and its commits goes to the gate; a retried stage that stops again with nothing changed says so in `decision.md` |
+| Budgets and limits | Stage, job and daily USD budgets; turn, time, command and stall limits; model usage-window quota thresholds | Stage continues | Stage stopped; job held or sent to a person. A builder at its time limit with a READY `build.md` and its commits goes to the gate; a retried stage that stops again with nothing changed says so in `decision.md`. A reviewer refused for the job's budget waits for the job's own holds to settle and tries again, and the security reviewer reserves first; reviewers still refused stop the job once with a reason that starts "Review incomplete" and names each reviewer that did not run |
 
 **This repository's own CI** ([tests.yml](.github/workflows/tests.yml)) runs `bash scripts/test.sh` on Ubuntu and Windows for every PR and every push to `main`, split into an engine leg and an others leg. A docs-only PR skips the suite, and the classifier fails closed: anything it cannot classify runs the suite. Pull requests are also reviewed by CodeRabbit and Codex against the rules in [AGENTS.md](AGENTS.md#code-review-rules).
 
@@ -217,7 +217,7 @@ HSF is a supervised pilot, not a certified security boundary. [SECURITY.md](SECU
 | Policy revisions and rollback | Implemented | Append-only config history | `factory/test_policy_revisions.py` (`RM-102`) |
 | Hash-bound approvals | Implemented | An approval binds the exact change shown | `RM-103` |
 | Evidence bundle | Partial | Hash-chained, HMAC-signed first slice | `factory/test_evidence.py` (`RM-091`) |
-| Dashboard | Implemented | Kanban, roadmap view, evidence trail, localhost actions | `scripts/factory-dashboard.py`, `scripts/test_dashboard_browser.py` |
+| Dashboard | Implemented | Kanban, roadmap view, evidence trail, localhost actions; Analytics view (`RM-068`) | `scripts/factory-dashboard.py`, `scripts/test_dashboard_browser.py`, `scripts/test_dashboard_analytics.py` |
 | Concurrency | Partial | Two jobs on disjoint declared paths | `factory/test_concurrency.py` (`RM-049`) |
 | Durable claims | Partial | Atomic claim with lease and reclaim; a reclaim is a `claim-reclaimed` row in `events.jsonl` | `factory/test_claims.py` (`RM-014`) |
 | Roadmap autopilot | Partial | Read-only check, sync and view | `factory/test_roadmap*.py` (`RM-023`) |
