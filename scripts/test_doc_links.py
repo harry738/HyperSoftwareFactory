@@ -68,6 +68,13 @@ def test_doc_links_resolve():
     assert not bad, "broken links:\n" + "\n".join(bad)
 
 
+def test_a_docs_only_pull_request_runs_this_file():
+    """Such a pull request skips every test job, so the workflow's changes job runs this file itself."""
+    wf = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+    changes = wf[wf.index("\n  changes:\n"):wf.index("\n  ordered-ubuntu:\n")]
+    assert "run: python3 scripts/test_doc_links.py\n" in changes
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in list(globals().items()):
