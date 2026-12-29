@@ -156,9 +156,10 @@ def retry_not_before(event):
 def next_local(hour, minute, zone):
     """The next hour:minute in `zone` as a UTC datetime, or the last one when it only just passed."""
     now = datetime.now(timezone.utc)
-    day = now.astimezone(zone).replace(hour=hour, minute=minute, second=0, microsecond=0, fold=0)
+    day = now.astimezone(zone).replace(hour=hour, minute=minute, second=0, microsecond=0)
     # Yesterday too: 11:55pm may have just passed at midnight. Each day in UTC, so a clock change between is counted.
-    days = [(day + timedelta(days=n)).astimezone(timezone.utc) for n in (-1, 0, 1)]
+    # Both folds: when the clocks go back a time comes twice. For a time they skip, fold 0 is the later and comes first.
+    days = [(day + timedelta(days=n)).replace(fold=f).astimezone(timezone.utc) for n in (-1, 0, 1) for f in (0, 1)]
     return next(at for at in days if at > now - RESET_JUST_PASSED)
 
 

@@ -76,6 +76,24 @@ def test_a_time_that_has_only_just_passed_is_not_tomorrows():
     assert reset(WEEKLY.replace("7am", "11:55pm"), "2026-07-01T23:01:00Z") == "2026-07-01T22:55:00Z"  # over midnight
 
 
+class Autumn(tzinfo):
+    """A stand-in zone: an hour ahead of UTC until 01:00 UTC on 25 October 2026, so 1am to 2am comes twice that day."""
+
+    def utcoffset(self, at):
+        return timedelta(hours=at.replace(tzinfo=None, fold=0) < datetime(2026, 10, 25, 2 - at.fold))
+
+    dst = utcoffset
+
+
+def test_a_time_that_comes_twice_when_the_clocks_go_back_is_not_tomorrows():
+    at = lambda now: reset(WEEKLY.replace("7am", "1:30am"), now, zone=lambda name: Autumn())
+    assert at("2026-10-24T23:50:00Z") == "2026-10-25T00:30:00Z"  # both are ahead: the first
+    assert at("2026-10-25T01:20:00Z") == "2026-10-25T01:30:00Z"  # the second is ten minutes ahead
+    assert at("2026-10-25T02:00:00Z") == "2026-10-26T01:30:00Z"  # both have passed: tomorrow's
+    skipped = reset(WEEKLY.replace("7am", "1:30am"), "2026-03-29T00:10:00Z")  # no 1:30am that day: not an hour early
+    assert skipped == "2026-03-29T01:30:00Z"
+
+
 def test_an_unknown_zone_or_form_gives_no_reset():
     now = "2026-07-01T01:06:00Z"
 
