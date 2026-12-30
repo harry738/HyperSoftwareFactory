@@ -60,9 +60,12 @@ fight over what they write there, so they share one network, named after the job
 server, started by the first to start and removed when the last ends. Nothing else is on the network, so no other
 job's container, and not control, can reach what is on it, and the job container reaches only the services started for
 it and the egress-jobs proxy. When the run ends, passes, fails or is killed, the launcher removes the services, the dev
-server and the network (for page reviewers, when the last one ends); at start it removes any a previous launcher on
-the same work volume left (labels factory.run and factory.volume), and leaves another launcher's alone. Each run
-starts with fresh services: a run seeds what it needs, and checks.sh waits for a service to answer.
+server and the network (for page reviewers, when the last one ends). Each run starts with fresh services: a run seeds
+what it needs, and checks.sh waits for a service to answer.
+
+At start, before it takes a request, the launcher removes every container a previous launcher on the same work volume
+left (label factory.volume), job containers with no services too, and every private network (labels factory.run and
+factory.volume), and leaves another work volume's alone. It prints a line when docker cannot list or remove them.
 
 Caches are one per project, in that project's part of the work volume, never shared. Only setup-base writes the
 trusted cache; a job's private cache starts as a copy of it (proc.private_cache) and is deleted when the job ends.
@@ -379,14 +382,26 @@ def down(name):
 
 
 def sweep():
-    """Remove what a previous launcher on this work volume left of its runs: every container and network labelled
-    factory.run and factory.volume=VOLUME. Another launcher's runs on the same Docker host, on another work volume,
-    stay."""
-    mine = ["--filter", "label=factory.run", "--filter", f"label=factory.volume={VOLUME}"]
-    found = subprocess.run([*DOCKER, "ps", "-aq", *mine], capture_output=True, text=True)
-    if ids := found.stdout.split():
-        subprocess.run([*DOCKER, "rm", "-f", "-v", *ids], capture_output=True)
-    found = subprocess.run([*DOCKER, "network", "ls", "-q", *mine], capture_output=True, text=True)
+    """Remove what a previous launcher on this work volume left of its runs: every container labelled
+    factory.volume=VOLUME, whether or not its run had services, and every network labelled factory.run too. Nobody
+    reads a left container's output, and it could still write to the job's working copy beside the retry. Another
+    launcher's runs on the same Docker host, on another work volume, stay."""
+    mine = ["--filter", f"label=factory.volume={VOLUME}"]
+
+    def left():
+        found = subprocess.run([*DOCKER, "ps", "-aq", *mine], capture_output=True, text=True)
+        if found.returncode:
+            print(f"launcher: could not list the containers left on {VOLUME}: {found.stderr.strip()[-500:]}", flush=True)
+        return found.stdout.split()
+
+    if ids := left():
+        res = subprocess.run([*DOCKER, "rm", "-f", "-v", *ids], capture_output=True, text=True)
+        # rm also fails for a --rm container that went by itself after ps: only one still there is a leftover
+        if res.returncode and (still := [i for i in left() if i in ids]):
+            why = "\n".join(line for line in res.stderr.splitlines() if "No such container" not in line)
+            print(f"launcher: could not remove the containers left on {VOLUME}, {' '.join(still)}: {why[-500:]}", flush=True)
+    found = subprocess.run([*DOCKER, "network", "ls", "-q", "--filter", "label=factory.run", *mine],
+                           capture_output=True, text=True)
     for net in found.stdout.split():
         subprocess.run([*DOCKER, "network", "rm", net], capture_output=True)
 

@@ -269,6 +269,9 @@ def written_bundle(tmp):
     (clone / "t.py").write_text("assert True\n")
     git(clone, "add", "t.py")
     git(clone, "commit", "-q", "-m", "change")
+    git(clone, "update-ref", "refs/remotes/origin/main", "HEAD")  # the base the job's commit is compared with
+    base = git(clone, "rev-parse", "HEAD")
+    git(clone, "commit", "-q", "--allow-empty", "-m", "the job's")
     sha = git(clone, "rev-parse", "HEAD")
     lines = b'{"version": 1, "lines": {}}'
     (d / "round-1" / "checks-mutation-lines.json").write_bytes(lines)
@@ -298,7 +301,9 @@ def written_bundle(tmp):
     res = subprocess.run([sys.executable, "-X", "utf8", "-c", WRITE_EVIDENCE, str(ROOT / "factory" / "bin" / "job"),
                           str(tmp / "job.json")], env=env, capture_output=True, text=True)
     assert res.returncode == 0, res.stdout + res.stderr
-    return home, d, json.loads((d / "evidence-bundle.json").read_text(encoding="utf-8"))
+    bundle = json.loads((d / "evidence-bundle.json").read_text(encoding="utf-8"))
+    assert (bundle["entries"][0]["commit"], bundle["entries"][0]["base"]) == (sha, base), bundle["entries"][0]
+    return home, d, bundle
 
 
 def test_the_evidence_contract_names_only_real_commands():

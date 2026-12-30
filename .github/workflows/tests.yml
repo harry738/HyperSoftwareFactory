@@ -58,6 +58,7 @@ jobs:
             git cat-file -e "${GITHUB_SHA}^{commit}" || return 1
             tmp=$(mktemp)
             # git diff without --exit-code exits 0 whether or not paths differ.
+            # rename-ok: R and C records are read with both their paths below
             git diff --name-status -z "$base" "$GITHUB_SHA" > "$tmp" || return 1
             docs_only=true
             count=0
@@ -107,6 +108,19 @@ jobs:
           else
             echo "docs_only=false" >> "$GITHUB_OUTPUT"
           fi
+      # RM-111: a code change needs a changelog.d fragment citing known RM ids. Last, so docs_only is already
+      # written; a red step here still runs the full suite, and fails both required summaries. Dependabot PRs carry no fragment.
+      - name: Require a changelog fragment
+        if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]'
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/check_pr_fragment.py "$BASE_SHA" "$GITHUB_SHA"
+      # RM-111: a docs-only pull request skips every test job, so the doc links are checked here. Red fails both summaries.
+      - name: Doc links resolve
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        shell: bash
+        run: python3 scripts/test_doc_links.py
       - name: Push runs the full suite
         if: github.event_name != 'pull_request'
         run: echo "Push to main. Both runners run the suite. docs_only stays unset."
@@ -310,6 +324,12 @@ jobs:
             echo "skip_coverage=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # docs_only is written before the fragment and doc link checks, so a red job that has it failed one of them.
+          # With no docs_only the classifier itself failed, and the full suite below stands in for it.
+          if [ "$CHANGES" != success ] && [ -n "$DOCS_ONLY" ]; then
+            echo "the changes job failed after classifying: see its changelog fragment and doc links steps" >&2
+            exit 1
+          fi
           test "$ORDERED" = success
           test "$SHARDS" = success
           test "$OTHER" = success
@@ -382,6 +402,12 @@ jobs:
             echo "Docs-only pull request: suite skipped."
             echo "skip_coverage=true" >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+          # docs_only is written before the fragment and doc link checks, so a red job that has it failed one of them.
+          # With no docs_only the classifier itself failed, and the full suite below stands in for it.
+          if [ "$CHANGES" != success ] && [ -n "$DOCS_ONLY" ]; then
+            echo "the changes job failed after classifying: see its changelog fragment and doc links steps" >&2
+            exit 1
           fi
           test "$ORDERED" = success
           test "$SHARDS" = success
