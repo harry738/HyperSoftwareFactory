@@ -17,6 +17,7 @@ from pathlib import Path
 import evidence
 
 SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+GIT = ["git", "-c", "core.useReplaceRefs=false"]  # older git lets the clone's config undo GIT_NO_REPLACE_OBJECTS
 
 
 def git(repo, *args, **env):
@@ -25,14 +26,14 @@ def git(repo, *args, **env):
     of a loose object, and runs the merge drivers its config names. A missing object is never fetched."""
     drop = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_OBJECT_DIRECTORY",
             "GIT_ALTERNATE_OBJECT_DIRECTORIES")
-    return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, encoding="utf-8", errors="replace",
+    return subprocess.run([*GIT, *args], cwd=repo, capture_output=True, text=True, encoding="utf-8", errors="replace",
                           env={**{k: v for k, v in os.environ.items() if k not in drop}, "GIT_NO_REPLACE_OBJECTS": "1",
                                "GIT_GRAFT_FILE": os.devnull, "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0", **env})
 
 
 def failed(res):
     """The error for a git call that failed, in git's own words."""
-    return ValueError(f"git {res.args[1]} failed ({res.returncode}): {res.stderr.strip()}")
+    return ValueError(f"git {res.args[len(GIT)]} failed ({res.returncode}): {res.stderr.strip()}")
 
 
 def git_out(repo, *args, no=None, **env):

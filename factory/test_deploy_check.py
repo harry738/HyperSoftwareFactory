@@ -330,9 +330,11 @@ def test_replace_refs_and_the_callers_git_environment_change_nothing():
     sign(HEAD)
     merged, bad = merge(HEAD, BASE), merge(HEAD, BASE, {"extra.txt": "unreviewed\n"})
     git("replace", bad, merged)  # git would now show the unreviewed commit as the reviewed one
+    git("config", "core.useReplaceRefs", "true")  # older git: this undid GIT_NO_REPLACE_OBJECTS
     try:
         refused(bad, NONE)
     finally:
+        git("config", "--unset", "core.useReplaceRefs")
         git("replace", "-d", bad)
     ok(merged, env=dict(GIT_DIR=str(TMP / "nowhere"), GIT_INDEX_FILE=str(TMP / "nowhere")))
 

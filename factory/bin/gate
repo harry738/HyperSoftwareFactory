@@ -166,6 +166,9 @@ def die(msg):
     sys.exit(2)
 
 
+BASE_REF = f"refs/remotes/origin/{CONFIG['base_branch']}"  # in full: a tag named origin/<base> beats the short name
+
+
 def git(worktree, *args, raw=False):
     """raw: no newline translation, so a \\r inside a diff's content line stays there (RM-090 touched lines)."""
     res = subprocess.run(["git", *args], cwd=worktree, capture_output=True)
@@ -190,7 +193,7 @@ def protected_changes(worktree, ref="HEAD"):
     patterns = protected_patterns()
     # -z: a path with a quote, tab or non-ASCII byte comes back unquoted, so `.github/*` still matches it
     # rename-ok: R and C records are read with both their paths below
-    tokens = git(worktree, "diff", "-z", "--name-status", f"origin/{CONFIG['base_branch']}...{ref}").split("\0")
+    tokens = git(worktree, "diff", "-z", "--name-status", f"{BASE_REF}...{ref}").split("\0")
     hits = []
     while len(tokens) > 1:
         status = tokens.pop(0)
@@ -488,7 +491,7 @@ def ci_override(job, repo, commit, runs):
     files = [failing_test(code, log) for code, log in runs]
     if len(runs) < 2 or None in files or not all(at(repo, commit, f) for f in files):
         return None, "a failing test file could not be named from the log"
-    changed = git(repo, "diff", "-z", "--name-only", "--no-renames", f"origin/{CONFIG['base_branch']}...{commit}")
+    changed = git(repo, "diff", "-z", "--name-only", "--no-renames", f"{BASE_REF}...{commit}")
     if touched := sorted((set(files) | {RUNNER}) & set(changed.split("\0"))):
         return None, f"the branch changes {', '.join(touched)}"
     if not job.get("pr"):
@@ -764,9 +767,9 @@ def gate(job_id, merge):
         # pinned format: ambient diff.noprefix, dstPrefix, interHunkContext or a textconv driver cannot move the lines
         diff = git(repo, "-c", "core.quotePath=false", "diff", "--unified=0", "--inter-hunk-context=0", "--no-color",
                    "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/",
-                   f"origin/{CONFIG['base_branch']}...{commit}", raw=True)
+                   f"{BASE_REF}...{commit}", raw=True)
         touched = mutate.touched_lines(diff)
-        base = git(repo, "merge-base", f"origin/{CONFIG['base_branch']}", commit).strip()
+        base = git(repo, "merge-base", BASE_REF, commit).strip()
         lines_file = (round_dir / f"{name}-mutation-lines.json").resolve()  # job folder: outside the working copy
         data = json.dumps({"version": 1, "base": base, "commit": commit, "lines": touched}).encode()
         lines_file.write_bytes(data)

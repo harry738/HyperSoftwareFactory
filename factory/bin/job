@@ -109,6 +109,7 @@ HEALTH = shlex.split(os.environ["FACTORY_HEALTH"]) if "FACTORY_HEALTH" in os.env
 HEALTH_TIMEOUT = float(os.environ.get("FACTORY_HEALTH_TIMEOUT", 180))  # whole probe; its own window is ~80 s
 LABELS = CONFIG["labels"]
 BASE = CONFIG["base_branch"]
+BASE_REF = f"refs/remotes/origin/{BASE}"  # in full: a tag named origin/<base> beats the short name
 MARKER = "<!-- factory -->"
 
 TRANSITIONS = {
@@ -326,7 +327,7 @@ def changed_files(job):
     """Paths the branch changes. --no-renames lists both paths of a rename, as the gate's protected_changes does,
     so a file moved out of a sensitive or risk tier 2 path still counts. -z: a path with a space, a quote or a
     non-ASCII byte comes back whole and unquoted."""
-    out = git(job, "diff", "-z", "--no-renames", "--name-only", f"origin/{BASE}...{head(job)}").stdout
+    out = git(job, "diff", "-z", "--no-renames", "--name-only", f"{BASE_REF}...{head(job)}").stdout
     return [n for n in out.split("\0") if n]
 
 
@@ -918,7 +919,7 @@ def write_evidence(job):
         entries = [
             {"kind": "commit", "job": job["id"], "issue": job["issue"], "branch": job["branch"], "pr": job["pr"],
              "round": job["round"], "commit": sha,
-             "base": git(job, "merge-base", f"origin/{BASE}", sha, check=False).stdout.strip() or None},
+             "base": git(job, "merge-base", BASE_REF, sha, check=False).stdout.strip() or None},
             {"kind": "spec", "acceptance_criteria": section(d / "spec.md", "Acceptance criteria") if (d / "spec.md").exists() else None},
             {"kind": "gate", "round": job["round"], "result": checks.get("GATE"), "commit": checks.get("COMMIT"),
              "required": sorted(e["kind"] for e in proofs),
@@ -958,7 +959,7 @@ def spec_properties(job):
     m = re.search(r"^## Properties\s*\n+```json\s*\n(.*?)\n```", (d / "spec.md").read_text(), re.M | re.S)
     if not m:
         return
-    repo, base = REPO if DOCKER else Path(job["worktree"]), git(job, "merge-base", f"origin/{BASE}", head(job)).stdout.strip()
+    repo, base = REPO if DOCKER else Path(job["worktree"]), git(job, "merge-base", BASE_REF, head(job)).stdout.strip()
     try:
         items = json.loads(m.group(1))
         if not isinstance(items, list) or not all(isinstance(p, dict) for p in items):
@@ -1210,7 +1211,7 @@ def unreviewed_files(job, sha):
         return []
     if not reviewed:
         return ["(no reviewed head recorded)"]
-    tree = git(job, "merge-tree", "--write-tree", reviewed, f"origin/{BASE}", check=False)  # exit 1: conflicts, still a tree
+    tree = git(job, "merge-tree", "--write-tree", reviewed, BASE_REF, check=False)  # exit 1: conflicts, still a tree
     if tree.returncode not in (0, 1) or not tree.stdout.split():
         return [f"(git merge-tree of {reviewed} and origin/{BASE} failed)"]
     out = git(job, "diff", "-z", "--raw", "--no-renames", tree.stdout.split()[0], sha).stdout.split("\0")
@@ -1411,7 +1412,7 @@ def advance(job, stage, disposition=None):
             import_commits(job)
         else:
             require(not git(job, "status", "--porcelain").stdout.strip(), "the worktree has uncommitted changes")
-        require(int(git(job, "rev-list", "--count", f"origin/{BASE}..{head(job)}").stdout) > 0,
+        require(int(git(job, "rev-list", "--count", f"{BASE_REF}..{head(job)}").stdout) > 0,
                 f"{job['branch']} has no commits on top of origin/{BASE}")
         # The factory pushes and opens the PR itself, so no agent needs a GitHub token.
         copy = route_labels(job) if not job["pr"] else []  # before the push: an invalid pr block stops here
@@ -1567,7 +1568,7 @@ def trusted_setup(job, setup):
     was. setup.sh runs as setup-base on a clean copy of that commit (git archive: no .git, nothing from the job),
     the only run whose container may write the trusted cache."""
     d, caches = JOBS / job["id"], WORKTREES.parent / "caches"
-    commit = run(["git", "rev-parse", f"origin/{BASE}"]).stdout.strip()
+    commit = run(["git", "rev-parse", BASE_REF]).stdout.strip()
     stamp = caches / "trusted-commit"
     if stamp.exists() and stamp.read_text().strip() == commit:
         return
@@ -1630,7 +1631,7 @@ def archive_first(job):
         if why:
             raise RuntimeError(why)
         try:
-            return archive.archive_unmerged(job_dir(job["id"]), REPO, path, branch, base=f"origin/{BASE}",
+            return archive.archive_unmerged(job_dir(job["id"]), REPO, path, branch, base=BASE_REF,
                                             docker=DOCKER)
         except Exception as e:
             raise RuntimeError(f"archive failed: {e}") from e
@@ -1726,7 +1727,7 @@ def make_worktree(job):
         return
     wt.parent.mkdir(parents=True, exist_ok=True)
     if DOCKER:  # the job's own clone; staged via .tmp so a hard-killed clone never looks complete to a retry
-        run(["git", "branch", "-f", job["branch"], f"origin/{BASE}"])
+        run(["git", "branch", "-f", job["branch"], BASE_REF])
         tmp = wt.with_name(wt.name + ".tmp")
         if tmp.exists():
             proc.remove_tree(tmp)
@@ -1742,7 +1743,7 @@ def make_worktree(job):
                 proc.remove_tree(tmp)
             raise
     else:
-        run(["git", "worktree", "add", "-b", job["branch"], job["worktree"], f"origin/{BASE}"])
+        run(["git", "worktree", "add", "-b", job["branch"], job["worktree"], BASE_REF])
 
 
 def cmd_create(number):
@@ -1937,12 +1938,13 @@ def merge_alone(job):
             except Refused as e:
                 return fail(f"The commits from the job's working copy were refused after merging {BASE}, so nothing "
                             f"was merged:\n\n```\n{e}\n```")
-            if not merged_faithfully(reviewed, git(job, "rev-parse", f"origin/{BASE}").stdout.strip(), got):
+            if not merged_faithfully(reviewed, git(job, "rev-parse", BASE_REF).stdout.strip(), got):
                 run(["git", "update-ref", f"refs/heads/{job['branch']}", reviewed])  # the clone's commit is not kept
                 return fail(f"The branch from the job's working copy is not the merge of {reviewed} and origin/{BASE} "
                             f"that the engine expects, so nothing was merged. It is {got}.")
         else:
-            merged = git(job, "merge", "--no-edit", f"origin/{BASE}", check=False)
+            merged = git(job, "merge", "-m", f"Merge remote-tracking branch 'origin/{BASE}' into {job['branch']}",
+                         BASE_REF, check=False)
             if merged.returncode != 0:
                 git(job, "merge", "--abort", check=False)
                 return fail(f"The branch conflicts with {BASE}:\n\n```\n{merged.stdout.strip()}\n```")
@@ -1991,7 +1993,7 @@ def merge_alone(job):
                 if held_by_red_base(job):  # the base's own CI turned red during the CI wait
                     return
                 git(job, "fetch", "origin", BASE)
-                if git(job, "merge-base", "--is-ancestor", f"origin/{BASE}", head(job), check=False).returncode != 0:
+                if git(job, "merge-base", "--is-ancestor", BASE_REF, head(job), check=False).returncode != 0:
                     if cycle < MERGE_CYCLES:
                         continue
                     return fail(f"{BASE} kept moving during the merge: the branch was synced with it, gated and "
@@ -2380,7 +2382,7 @@ def open_revert(job, sha, red):
     """Push a branch that reverts `sha` on the base and open its PR for the operator. The PR's URL."""
     branch, tmp = f"factory/revert-{job['id']}", WORKTREES / f"revert-{job['id']}"
     run(["git", "fetch", "origin", BASE])
-    run(["git", "worktree", "add", "--force", "--detach", str(tmp), f"origin/{BASE}"])
+    run(["git", "worktree", "add", "--force", "--detach", str(tmp), BASE_REF])
     try:
         # ponytail: a rebase merge's merge commit is its last commit, so only that one is reverted
         parents = run(["git", "rev-list", "--parents", "-n", "1", sha]).stdout.split()
@@ -2846,7 +2848,7 @@ def cmd_superseded():
                 tip = (run(["git", "ls-remote", "origin", f"refs/heads/{j['branch']}"]).stdout.split() or [None])[0]
                 if archived and (not tip or landed(tip, head)):
                     given = ("archived", head, "factory")
-                elif not archived and tip and landed(tip, f"origin/{BASE}"):
+                elif not archived and tip and landed(tip, BASE_REF):
                     given = ("ported", tip, "factory")
                 else:  # a commit pushed from elsewhere is on the branch only: deleting it would lose it
                     why = f" (its branch is at {tip or 'nothing'}, the archive at {head or 'nothing'})"
