@@ -42,6 +42,15 @@ def wait_until(cond, timeout=20, what=""):
         _SLEEP(0.05)
 
 
+def _clear_half_done(cmd, cwd, env):
+    """A merge, cherry-pick or revert refused at its commit leaves its changes behind, and they block the next run."""
+    at = 1
+    while at < len(cmd) and str(cmd[at]).startswith("-"):  # git's own options, before the command
+        at += 2 if cmd[at] in ("-c", "-C", "--git-dir", "--work-tree") else 1
+    if at < len(cmd) and cmd[at] in ("merge", "cherry-pick", "revert"):
+        run_git([*cmd[:at], "reset", "-q", "--merge"], cwd=cwd, env=env)
+
+
 def run_git(cmd, cwd=None, env=None, input=None):
     """Run git; raise with its stderr when it fails. A refused write (_HELD) is run again, up to TRIES runs in all."""
     held = ""
@@ -54,4 +63,5 @@ def run_git(cmd, cwd=None, env=None, input=None):
             break
         held = f"\n(run again after: {err})"
         _SLEEP(0.1)
+        _clear_half_done(cmd, cwd, env)
     raise AssertionError(f"{' '.join(map(str, cmd))} exited {res.returncode}: {err}{held}")

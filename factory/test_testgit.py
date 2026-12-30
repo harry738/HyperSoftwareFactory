@@ -73,6 +73,37 @@ def test_any_other_git_failure_is_raised_at_once():
     assert "config file c: Permission denied" in out and "destination path exists" in out and len(runs) == 2, out
 
 
+def test_a_merge_refused_at_its_commit_is_cleared_and_run_again():
+    real, refused = testgit._RUN, []
+
+    def refuse_once(cmd, **kw):  # git has merged the files and noted MERGE_HEAD when the commit's own write is refused
+        if not refused and any(c in cmd for c in ("merge", "cherry-pick", "revert")):
+            refused.append(real([a for a in cmd if a != "--no-edit"] + ["--no-commit"], **kw).returncode)
+            return subprocess.CompletedProcess(cmd, 128, "", "error: unable to write file .git/objects/d7/38: Permission denied")
+        return real(cmd, **kw)
+    for command in (["merge", "--no-ff", "--no-edit", "x"], ["cherry-pick", "x"], ["revert", "--no-edit", "HEAD"]):
+        with tempfile.TemporaryDirectory() as d:
+            def git(*args):
+                return run_git(["git", "-C", d, "-c", "user.name=t", "-c", "user.email=t@example.test", *args]).stdout.strip()
+            git("init", "-q", "-b", "main")
+            git("commit", "-q", "--allow-empty", "-m", "start")
+            git("branch", "x")
+            for branch in ("x", "main"):  # each branch adds its own file
+                git("checkout", "-q", branch)
+                Path(d, f"{branch}.txt").write_text(branch)
+                git("add", "-A")
+                git("commit", "-q", "-m", branch)
+            before = git("rev-list", "--count", "HEAD")
+            refused.clear()
+            testgit._RUN = refuse_once
+            try:
+                git(*command)
+            finally:
+                testgit._RUN = real
+            assert refused == [0], (command, refused)
+            assert int(git("rev-list", "--count", "HEAD")) > int(before) and not git("status", "--porcelain"), command
+
+
 def checked_git_calls(src):
     """Lines of calls passing check=True whose first argument mentions git, or a name bound to a list starting "git"."""
     tree = ast.parse(src)
