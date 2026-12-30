@@ -151,8 +151,9 @@ STOP = WORK / "stop"  # the project's stop file, as `factory loop` reads it
 TIMEOUT = CONFIG.get("stage_timeout_minutes", 60) * 60
 TIMED_OUT = 124
 # Windows: another program, most likely a virus scanner, can hold an object file git has just written, and git gives up.
-# git() runs that command again, up to GIT_TRIES runs in all. Every command git() is given here is safe to run twice.
-GIT_TRIES = 5
+# git() runs that command again, up to GIT_TRIES runs in all. Only for commands that are safe to run twice, as all here
+# are: never give it merge, cherry-pick or revert, which leave state behind that makes the second run fail.
+GIT_TRIES = 10
 HELD = re.compile(rb"unable to write file .*\bobjects\b.*: Permission denied")
 
 
