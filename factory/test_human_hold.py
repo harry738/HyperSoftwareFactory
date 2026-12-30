@@ -79,8 +79,18 @@ job.sync_clone = lambda j, merge=False: (0, "")
 job.held_by_red_base = lambda j: True  # the real `job merge` stops right after it moved the job to merging
 
 
+def time_passes():
+    """What the job has on disk is now older than what comes next. The engine tells a new answer from an old
+    one by file times, and two writes in one tick of the clock would tie."""
+    for folder in (D, job.JOBS.parent / "runs" / ID):
+        for f in folder.rglob("*"):
+            at = f.stat().st_mtime - 2
+            os.utime(f, (at, at))
+
+
 def job_cmd(*args, stdin=""):
     """run.job in this process: (ok, output)."""
+    time_passes()
     out, old, ok = io.StringIO(), sys.stdin, True
     sys.stdin = io.StringIO(stdin)
     try:
@@ -159,6 +169,7 @@ def record():
 def step(*attempts):
     """One step of the run, with what each attempt of the approver writes and how it ends."""
     W.script = list(attempts)
+    time_passes()
     with contextlib.redirect_stdout(io.StringIO()):
         run.step(record())
     return record()["stage"]
