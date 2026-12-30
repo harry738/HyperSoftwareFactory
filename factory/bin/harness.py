@@ -19,13 +19,17 @@ claude_command is the only builder of a `claude -p` argv: factory/bin/run builds
 The result: contract (CONTRACT), lab, ok, exit_class (EXIT_CLASSES), text, cost_usd (None when the CLI
 reported none), usage, session, returncode, retry_not_before. exit_class "limit" is the CLI's own turn or cost cap;
 "quota" is the subscription's usage limit (an error result whose text matches QUOTA), and only a quota result
-carries a retry_not_before, else None.
+carries a retry_not_before, else None. QUOTA is the CLI's 429 that names the usage limit, or a text that starts with
+its plain "You've hit your weekly limit" (no 429); one model's own limit ("your Fable limit") is not. A result that is
+not an error is never a quota stop here; run's failure_class sees no is_error, so there only that start anchor guards.
 
 retry_not_before (slice 5) reads only the result event's `result` text, never other output (the output carries text
 from the code under build), and only when is_error is true and QUOTA matches. It takes a 10-digit Unix epoch after
 `|` or an explicit ISO-8601 UTC time, and returns it as %Y-%m-%dT%H:%M:%SZ; a past time is returned as reported.
-Anything else (no time, local-time text with no date, a time that will not parse, or one more than 7 days ahead,
-the longest window) is None: a bogus far-future reset must not hold every job.
+From the plain weekly text it takes "resets 7am (Europe/London)" as the next such time in that zone, or the one that
+passed in the last RESET_JUST_PASSED. Anything else (no time, a dated or other local time, an unknown zone or no
+time-zone database, a time that will not parse, or one more than 7 days ahead, the longest window) is None: a bogus
+far-future reset must not hold every job.
 
 `limits` needs max_turns and max_budget_usd, and may set timeout (seconds). execute puts the prompt on stdin,
 never in argv, so no prompt text can be parsed as a CLI flag; run still puts its prompt in argv. Isolated as in run: project settings only (none when narrowed), no MCP server but
@@ -54,6 +58,7 @@ import shutil
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import proc  # noqa: E402
@@ -63,10 +68,14 @@ EXIT_CLASSES = ("ok", "limit", "quota", "timeout", "failed", "unsupported")
 FAMILIES = {"claude": "anthropic"}
 TOKENS = {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN"}  # as in factory/bin/run: agents hold no GitHub token
 # The subscription's 5-hour or 7-day window is full: the CLI's own API error, a 429 that names the usage limit, not a
-# passing rate limit. Matched on the CLI's result only: the output tail carries text from the code under build.
-QUOTA = re.compile(r"API Error: 429\b.{0,300}?(usage limit|hit your .{0,40}limit)", re.I | re.S)
+# passing rate limit, or its plain weekly-limit text, only at the start. Weekly is the one window seen in that form.
+# Matched on the CLI's result only: the output tail carries text from the code under build.
+WEEKLY = r"\A\s*You['\u2019]ve hit your weekly limit\b"
+QUOTA = re.compile(r"API Error: 429\b.{0,300}?(usage limit|hit your .{0,40}limit)|" + WEEKLY, re.I | re.S)
 RESET_EPOCH = re.compile(r"\|(\d{10})(?!\d)")
 RESET_ISO = re.compile(r"\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:Z|\+00:00)")
+RESET_LOCAL = re.compile(WEEKLY + r"\W+resets (1[0-2]|[1-9])(?::([0-5]\d))?([ap]m) \(([\w+/-]+)\)\s*(?:\u00b7|\Z)", re.I)
+RESET_JUST_PASSED = timedelta(minutes=15)  # a local time this recent is the reset itself, not tomorrow's
 RESET_AHEAD = timedelta(days=7)  # the longest window: a reset further out than this is not believed
 
 
@@ -135,11 +144,23 @@ def retry_not_before(event):
             at = datetime.fromtimestamp(int(m.group(1)), timezone.utc)
         elif m := RESET_ISO.search(text):
             at = datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+        elif m := RESET_LOCAL.search(text):
+            at = next_local(int(m[1]) % 12 + 12 * (m[3].lower() == "pm"), int(m[2] or 0), ZoneInfo(m[4]))
         else:
             return None
-    except (ValueError, OverflowError, OSError):
+    except (ValueError, OverflowError, OSError, KeyError):  # KeyError: ZoneInfoNotFoundError
         return None
     return None if at - datetime.now(timezone.utc) > RESET_AHEAD else at.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def next_local(hour, minute, zone):
+    """The next hour:minute in `zone` as a UTC datetime, or the last one when it only just passed."""
+    now = datetime.now(timezone.utc)
+    day = now.astimezone(zone).replace(hour=hour, minute=minute, second=0, microsecond=0)
+    # Yesterday too: 11:55pm may have just passed at midnight. Each day in UTC, so a clock change between is counted.
+    # Both folds: when the clocks go back a time comes twice. For a time they skip, fold 0 is the later and comes first.
+    days = [(day + timedelta(days=n)).replace(fold=f).astimezone(timezone.utc) for n in (-1, 0, 1) for f in (0, 1)]
+    return next(at for at in days if at > now - RESET_JUST_PASSED)
 
 
 def reset_at(text):
