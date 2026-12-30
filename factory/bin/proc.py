@@ -53,12 +53,14 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -390,8 +392,8 @@ def setup():
     os.environ["GIT_TERMINAL_PROMPT"] = "0"
     os.environ["GCM_INTERACTIVE"] = "never"
     # Commits are read as they are: a replace ref or a grafts file in the clone, which an agent can write in local mode,
-    # would hide a protected path's change from every diff here. The rest of the clone's .git is trusted, as in
-    # deploy_check.git. The grafts path is under a file, so it cannot exist; with os.devnull git prints a hint each time.
+    # would hide a protected path's change from every diff here. For the rest of its .git see clean_copy(). The
+    # grafts path is under a file, so it cannot exist; with os.devnull git prints a hint each time.
     os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"
     os.environ["GIT_GRAFT_FILE"] = str(Path(__file__).resolve() / "none")
     # Older git (2.39.5 does) turns replace refs back on when the clone's config says core.useReplaceRefs=true.
@@ -400,6 +402,99 @@ def setup():
     if last != ["core.useReplaceRefs", "false"]:  # else a parent script's setup() added it
         os.environ.update({"GIT_CONFIG_COUNT": str(n + 1), f"GIT_CONFIG_KEY_{n}": "core.useReplaceRefs",
                            f"GIT_CONFIG_VALUE_{n}": "false"})
+
+
+def _copy_git(cwd, *args):
+    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    if p.returncode:
+        raise RuntimeError(f"`git {' '.join(map(str, args))}` failed: {(p.stderr or p.stdout).strip()}")
+    return p.stdout.strip()
+
+
+def _new_copy(worktree, commit, *specs, depth=()):
+    """A new repository, of the kind (sha1 or sha256) that `commit` is from, no files checked out, in a private temporary folder, HEAD on its branch `change`, with `specs` fetched from the
+    worktree. git fetch names every object by its own content and checks that none is missing, so a forged object or
+    cache in the worktree's .git fails it."""
+    copy = tempfile.TemporaryDirectory(prefix="factory-copy-", ignore_cleanup_errors=True)
+    _copy_git(copy.name, "init", "-q", "--template=", f"--object-format=sha{256 if len(commit) == 64 else 1}", "-b", "change")
+    if specs:
+        _copy_fetch(copy.name, Path(worktree).resolve().as_posix(), *specs, depth=depth)
+    return copy
+
+
+def _copy_fetch(cwd, source, *specs, depth=()):
+    if source != "origin":  # git drops setup()'s settings on the side it fetches from, and before 2.42 or so needs this one
+        depth = "--upload-pack=git -c core.useReplaceRefs=false upload-pack", *depth
+    _copy_git(cwd, "-c", "protocol.version=2", "fetch", "-q", "--no-tags", "--no-auto-maintenance", "--update-head-ok",
+              *depth, source, *specs)
+
+
+def _host_base(config, cwd):
+    """The base branch's commit on the project's host, asked by the `repo` that config.json was onboarded from: the
+    clone's own origin/<base>, remotes and URL rewrites are the agent's to change. Run in `cwd`, not in the clone."""
+    repo, base = config.get("repo") or "", config["base_branch"]
+    cmd = ([*shlex.split(os.environ.get("FACTORY_GH", "gh")), "api", "--jq", ".object.sha",
+            f"repos/{repo}/git/ref/heads/{urllib.parse.quote(base)}"] if re.fullmatch(r"[\w.-]+/[\w.-]+", repo)
+           else ["git", "ls-remote", "--", repo or "(no repo in config.json)", f"refs/heads/{base}"])
+    for wait in (1, 3, None):  # a dropped connection is tried again
+        with tempfile.TemporaryFile("w+") as said:  # Windows: a pipe would wait for git's own children after the timeout
+            try:
+                code = subprocess.run(cmd, cwd=cwd, stdout=said, stderr=subprocess.STDOUT, timeout=60).returncode
+                said.seek(0)
+                why = said.read().strip()
+            except (OSError, subprocess.TimeoutExpired) as e:
+                code, why = 1, str(e)
+        for sha, *name in map(str.split, filter(str.strip, why.splitlines() if code == 0 else ())):
+            # ls-remote also lists a branch whose name only ends in this one
+            if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha) and name in ([], [f"refs/heads/{base}"]):
+                return sha
+        if wait:
+            time.sleep(wait)
+    raise RuntimeError(f"could not read the base branch {base} from the project's host, config.json `repo` {repo!r} "
+                       f"(owner/name, a URL or a full path): {why}")
+
+
+def clean_copy(worktree, config):
+    """local mode: where the engine reads a job's change. The worktree shares .git with the engine's clone, so its
+    config, refs, caches and attributes are the agent's too. This is a new repository (a TemporaryDirectory) that has
+    only the worktree's HEAD commit, as HEAD, and the host's base commit, as refs/remotes/origin/<base>. Its one kind
+    of checked out file is the base's .gitattributes, so merge=union still counts and a change cannot mark its own files
+    binary. Raises RuntimeError when either commit cannot be had. ponytail: copies the whole history each time, and an agent running as this
+    user can still reach the engine's own files; docker mode is the boundary."""
+    head = _copy_git(worktree, "rev-parse", "--verify", "HEAD^{commit}")
+    copy = _new_copy(worktree, head)
+    base, source = _host_base(config, copy.name), Path(worktree).resolve().as_posix()
+    specs = f"{head}:refs/heads/change", f"{base}:refs/remotes/origin/{config['base_branch']}"
+    try:
+        _copy_fetch(copy.name, source, *specs)
+    except RuntimeError:  # the base moved since the clone's last fetch; `base` names what may come back
+        _copy_fetch(worktree, "origin", base)
+        _copy_fetch(copy.name, source, *specs)
+    # a diff is from one merge base: with two, a commit can undo a merged change and the diff not show it
+    if len(_copy_git(copy.name, "merge-base", "--all", head, base).split()) != 1:
+        raise RuntimeError(f"the branch and {config['base_branch']} have more than one merge base, so no diff shows the whole "
+                           f"change: merge {config['base_branch']} into the branch")
+    sparse = Path(copy.name, ".git", "info", "sparse-checkout")
+    sparse.parent.mkdir(exist_ok=True)
+    sparse.write_text(".gitattributes\n", encoding="utf-8")
+    _copy_git(copy.name, "-c", "core.sparseCheckout=true", "-c", "core.longpaths=true", "read-tree", "-m", "-u", base)
+    return copy
+
+
+def tree_changes(worktree, commit):
+    """local mode: `git status --porcelain` of the worktree's files against `commit`, '' when they are the commit's.
+    Run from a new repository with a new index, so no setting, exclude file or index flag in the clone hides one. When
+    that shows none, what the worktree's own git status shows: a staged file that .gitignore names is a change too."""
+    with _new_copy(worktree, commit, f"{commit}:refs/heads/change", depth=["--depth=1"]) as copy:
+        _copy_git(copy, "read-tree", commit)
+        for args in (["-c", "core.longpaths=true", f"--git-dir={copy}/.git", f"--work-tree={Path(worktree).resolve()}", "status",
+                      "--untracked-files=normal", "--ignore-submodules=untracked"], ["status"]):
+            p = subprocess.run(["git", *args, "--porcelain"], cwd=worktree, capture_output=True, text=True)
+            if p.returncode or p.stdout.strip():
+                break
+        if p.returncode:
+            raise RuntimeError(f"git status of {worktree} failed: {p.stderr.strip()}")
+        return p.stdout.rstrip("\n")
 
 
 # A project's folder name under <home>/projects/ and <home>/work/: onboard refuses any other, and layout() checks it.

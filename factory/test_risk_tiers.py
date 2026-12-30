@@ -75,7 +75,7 @@ def gate_on(tmp, changed, tiers):
     target.write_text("x\n")
     git(clone, "add", changed)
     git(clone, "commit", "-q", "-m", "change")
-    config = {"base_branch": "main", "protected_paths": ["AGENTS.md"]}
+    config = {"base_branch": "main", "repo": bare.as_posix(), "protected_paths": ["AGENTS.md"]}
     if tiers is not None:
         config["risk_tiers"] = tiers
     (conf / "config.json").write_text(json.dumps(config))
@@ -163,7 +163,7 @@ def test_a_file_renamed_out_of_a_tier_2_path_is_an_always_stop():
             f.write("edited\n")
         git(clone, "commit", "-q", "-am", "move")
         job.gh_json = lambda *a: {"labels": []}
-        job.CONFIG["risk_tiers"] = {"1": [], "2": ["billing/*"], "3": []}
+        job.CONFIG.update(repo=bare.as_posix(), risk_tiers={"1": [], "2": ["billing/*"], "3": []})
         assert job.always_stop({"issue": 640, "worktree": str(clone)}) == [
             "it changes risk tier 2 paths: billing/charge.py"]
         # A path with a space comes back whole: split() made "release" and "settings.json" of it.

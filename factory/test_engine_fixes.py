@@ -5,6 +5,7 @@ Run from the repo root: python factory/test_engine_fixes.py
 Needs no GitHub access. About a minute.
 """
 
+import contextlib
 import importlib.machinery
 import importlib.util
 import json
@@ -39,6 +40,7 @@ def load_script(name):
 
 job = load_script("job")
 job.JOBS = TMP  # job folders go here, not in the home's work/test/jobs
+job.change = lambda j: contextlib.nullcontext(j["worktree"])  # test_clean_copy.py has the clean copy
 REAL_RUN = job.run  # tests that fake git replace job.run, then restore this
 
 

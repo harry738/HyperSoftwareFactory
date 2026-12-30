@@ -45,6 +45,7 @@ def setup_repo(tmp):
     run_git(["git", "clone", "-q", str(bare), str(repo)])
     (conf / "config.json").write_text(json.dumps({
         "base_branch": "main",
+        "repo": bare.as_posix(),
         "protected_paths": ["AGENTS.md"],
         "ports": {"base": 3000, "step": 10},
     }), encoding="utf-8")

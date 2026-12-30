@@ -158,11 +158,14 @@ class Case:
         with open(self.d / ledger.FILE, "a", encoding="utf-8") as f:
             f.write(line + "\n")
 
-    def gate(self, config, *args, checks="exit 0\n"):
+    checks = "exit 0\n"
+
+    def gate(self, config, *args, checks=None):
         """(exit code, the gate record or "" when none was written, stdout and stderr)"""
         (self.conf / "config.json").write_text(json.dumps({"base_branch": "main", "protected_paths": ["AGENTS.md"],
+                                                           "repo": (TMP / "origin.git").as_posix(),
                                                            **config}))
-        (self.conf / "checks.sh").write_text(checks, newline="\n")
+        (self.conf / "checks.sh").write_text(checks or self.checks, newline="\n")
         md = self.d / "round-1" / ("merge-checks.md" if args else "checks.md")
         md.unlink(missing_ok=True)
         env = {**os.environ, "FACTORY_HOME": str(self.home), "FACTORY_PROJECT": "demo", "PYTHONIOENCODING": "utf-8"}
@@ -196,7 +199,7 @@ def assert_verdict(case, advisory, enforced):
     return line
 
 
-def assert_fails(case, *names, config=ON, args=(), checks="exit 0\n"):
+def assert_fails(case, *names, config=ON, args=(), checks=None):
     code, md, out = case.gate(config, *args, checks=checks)
     assert code == 1 and md.startswith("GATE: FAIL"), (config, md, out)
     line = header(md)["PROPERTIES"]
@@ -342,13 +345,17 @@ def test_the_gate_with_no_ledger():
 
 def test_the_gate_on_one_job_from_fresh_to_dirty_to_stale_to_malformed():
     case = Case("fresh", BOTH)
+    stray = case.home / "leave-a-file"
+    case.checks = f"test ! -e '{stray.as_posix()}' || touch stray.txt\n"
     code, md, out = case.gate(ON)
     assert code == 0 and md.startswith("GATE: PASS") and header(md)["PROPERTIES"] == "2 fresh", md
     assert "properties: FAIL" not in out, out
-    (case.repo / "stray.txt").write_text("x")
+    stray.write_text("x")
     assert_advisory(case, "2 fresh")  # why the state alone is not enough
+    (case.repo / "stray.txt").unlink()
     assert assert_fails(case) == "FAIL AC-1 not run, AC-2 not run"  # an older pass does not stand in for a run
     (case.repo / "stray.txt").unlink()
+    stray.unlink()
     commit(case.repo, "x = 3\n")  # the covered code moved past the last pass, and the check now fails
     assert assert_fails(case) == "FAIL AC-1 stale, AC-2 stale"
     case.append(json.dumps({k: v for k, v in ledger.rows(case.d)[0].items() if k != "tests"}))

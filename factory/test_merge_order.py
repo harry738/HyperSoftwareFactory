@@ -63,7 +63,7 @@ def git(cwd, *args):
 
 def setup_home(rules):
     config = json.loads((ROOT / "factory" / "config.json").read_text(encoding="utf-8"))
-    config.update(base_branch="main", pr={"rules": rules}, unattended_merge=True, concurrency=9)
+    config.update(base_branch="main", repo=(TMP / "origin.git").as_posix(), pr={"rules": rules}, unattended_merge=True, concurrency=9)
     CONF.mkdir(parents=True, exist_ok=True)
     (CONF / "config.json").write_text(json.dumps(config))
     (WORK / "repo").mkdir(parents=True, exist_ok=True)  # gh runs in the engine's clone

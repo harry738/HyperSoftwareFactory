@@ -116,12 +116,12 @@ def test_the_agent_definition_sha256_is_what_the_stage_runs_with():
 def test_the_gate_records_the_sha256_of_checks_sh():
     write(HOME / "config.json", {})
     conf = HOME / "projects" / "gamma"
-    write(conf / "config.json", {**TEMPLATE, "protected_paths": []})
+    write(conf / "config.json", {**TEMPLATE, "repo": (TMP / "gamma-tree").as_posix(), "protected_paths": []})
     (conf / "checks.sh").write_bytes(b"echo checked\nexit 0\n")
     tree = TMP / "gamma-tree"
     tree.mkdir()
     for cmd in (["init", "-q", "-b", "job"], ["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q",
-                                              "--allow-empty", "-m", "x"], ["update-ref", "refs/remotes/origin/main", "HEAD"]):
+                                              "--allow-empty", "-m", "x"], ["branch", "main"]):
         run_git(["git", "-C", str(tree), *cmd])
     job = HOME / "work" / "gamma" / "jobs" / "001-x"
     (job / "round-1").mkdir(parents=True)

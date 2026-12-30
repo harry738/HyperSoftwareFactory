@@ -7,6 +7,7 @@ No model calls, no network: a temporary FACTORY_HOME, temporary git repos, a gh 
 sitecustomize stand-in for proc.run_command (as factory/test_mutation_docker.py), so no Docker either.
 """
 
+import contextlib
 import importlib.machinery
 import importlib.util
 import json
@@ -42,6 +43,7 @@ job_mod.JOBS = TMP / "jobs"
 job_mod.JOBS.mkdir()
 job_mod.BASE = "main"
 job_mod.DOCKER = False
+job_mod.change = lambda job: contextlib.nullcontext(job["worktree"])  # test_clean_copy.py has the clean copy
 
 SPEC = "## Acceptance criteria\n1. AC-1: one\n2. AC-2: two\n"
 CHECK = "tests/check.sh"  # a test-after-code check: sees x = 2 in src/app.py
@@ -196,7 +198,7 @@ def test_the_evidence_entry_comes_after_acceptance_and_proofs_and_before_usage()
 # ---- gate: local head runs, revert proof, PROPERTIES line -------------------------------------------------------
 
 
-def gate_case(name, props, runner=None, dirty=False, checks="exit 0\n", spec=SPEC, hook=None, deleted=None):
+def gate_case(name, props, runner=None, checks="exit 0\n", spec=SPEC, hook=None, deleted=None):
     """Run the gate on the job branch with `props` added at the merge-base. (exit code, checks.md, job dir, repo)."""
     tmp = TMP / "gate" / name
     home = tmp / "home"
@@ -207,7 +209,8 @@ def gate_case(name, props, runner=None, dirty=False, checks="exit 0\n", spec=SPE
     conf.mkdir(parents=True)
     repo = work / "repo" if runner == "docker" else tmp / "clone"
     base = make_repo(repo, tmp / "origin.git", deleted)
-    (conf / "config.json").write_text(json.dumps({"base_branch": "main", "protected_paths": ["AGENTS.md"]}))
+    (conf / "config.json").write_text(json.dumps({"base_branch": "main", "repo": (tmp / "origin.git").as_posix(),
+                                                "protected_paths": ["AGENTS.md"]}))
     (conf / "checks.sh").write_text(checks, newline="\n")
     if runner:
         (home / "config.json").write_text(json.dumps({"runner": runner}))
@@ -215,8 +218,6 @@ def gate_case(name, props, runner=None, dirty=False, checks="exit 0\n", spec=SPE
     (d / "job.json").write_text(json.dumps({"id": "j1", "worktree": str(repo), "round": 1, "branch": "job"}))
     for p in props:
         ledger.add(d, repo, base, p["id"], p["check"], p["covers"], p["tests"], ac=p["ac"])
-    if dirty:
-        (repo / "stray.txt").write_text("x")
     env = {**os.environ, "FACTORY_HOME": str(home), "FACTORY_PROJECT": "demo", "PYTHONIOENCODING": "utf-8"}
     env.pop("FACTORY_RUNNER", None)
     if hook:
@@ -252,7 +253,7 @@ def test_a_check_that_cannot_see_the_change_stays_unproven():
 
 
 def test_a_dirty_tree_records_no_result():
-    code, md, d, _, _ = gate_case("dirty", [PROVEN], dirty=True)
+    code, md, d, _, _ = gate_case("dirty", [PROVEN], checks="touch stray.txt\n")
     assert code == 0 and results(d) == [], results(d)
     assert "no result recorded" in md and "stray.txt" in md, md
 

@@ -9,6 +9,7 @@ altlab/otherco) patched into job.CENTRAL and proc.LAB_ADAPTERS, git and the hand
 no GitHub.
 """
 
+import contextlib
 import copy
 import importlib.machinery
 import importlib.util
@@ -42,6 +43,7 @@ def load_script(name):
 
 job = load_script("job")
 job.JOBS = TMP  # job folders go here, not in the home's work/test/jobs
+job.change = lambda j: contextlib.nullcontext(j["worktree"])  # test_clean_copy.py has the clean copy
 
 CLAUDE = {"family": "anthropic", "models": {m: "anthropic" for m in ("fable", "opus", "sonnet", "haiku")},
           "roles": "*"}

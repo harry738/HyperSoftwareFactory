@@ -77,7 +77,7 @@ def gate_with(command, min_score, delete_only=False, git_env=None):
             (clone / "new file.py").write_bytes(b"x = 1\ny = 2\n")
             git(clone, "add", ".")
         git(clone, "commit", "-q", "-m", "change")
-        (conf / "config.json").write_text(json.dumps({"base_branch": "main", "protected_paths": ["AGENTS.md"],
+        (conf / "config.json").write_text(json.dumps({"base_branch": "main", "repo": bare.as_posix(), "protected_paths": ["AGENTS.md"],
                                                       "mutation": {"command": command, "min_score": min_score}}))
         (conf / "checks.sh").write_text("exit 0\n", newline="\n")
         (jobs / "j1" / "job.json").write_text(json.dumps({"id": "j1", "worktree": str(clone), "round": 1, "branch": "job"}))

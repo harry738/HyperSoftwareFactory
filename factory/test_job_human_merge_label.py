@@ -33,8 +33,6 @@ def review_job(mod, tmp, job_id, issue_labels=(), changed=(), fail_label=False):
     def fake_git(job, *args, **kwargs):
         if args and args[0] == "rev-parse":
             return SimpleNamespace(returncode=0, stdout="abc123\n", stderr="")
-        if args and args[0] == "diff":
-            return SimpleNamespace(returncode=0, stdout="".join(n + "\0" for n in changed), stderr="")
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     mod.gh = fake_gh
@@ -42,6 +40,7 @@ def review_job(mod, tmp, job_id, issue_labels=(), changed=(), fail_label=False):
     # test_evidence_merge_stop covers the evidence stop, so leave it out of always_stop here.
     mod.CONFIG = {**mod.CONFIG, "evidence_gate": False}
     mod.git = fake_git
+    mod.changed_files = lambda job: list(changed)
     mod.gh_json = lambda *args, **kwargs: {"labels": [{"name": n} for n in issue_labels]}
     mod.check_reviews_done = lambda job: None
     mod.write_evidence = lambda job: (None, "not written in this test")

@@ -263,13 +263,14 @@ def written_bundle(tmp):
     (d / "holdouts").mkdir()
     conf.mkdir(parents=True)
     (conf / "config.json").write_text(json.dumps({**json.loads((ROOT / "factory" / "config.json").read_text()),
-                                                  "holdouts": True, "mutation": {"command": ["x"], "min_score": 80}}))
+                                                  "repo": clone.as_posix(), "holdouts": True,
+                                                  "mutation": {"command": ["x"], "min_score": 80}}))
     clone.mkdir()
-    git(clone, "init", "-q")
+    git(clone, "init", "-q", "-b", "job")
     (clone / "t.py").write_text("assert True\n")
     git(clone, "add", "t.py")
     git(clone, "commit", "-q", "-m", "change")
-    git(clone, "update-ref", "refs/remotes/origin/main", "HEAD")  # the base the job's commit is compared with
+    git(clone, "branch", "main")  # the base the job's commit is compared with
     base = git(clone, "rev-parse", "HEAD")
     git(clone, "commit", "-q", "--allow-empty", "-m", "the job's")
     sha = git(clone, "rev-parse", "HEAD")
