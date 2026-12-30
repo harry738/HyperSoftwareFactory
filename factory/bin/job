@@ -327,17 +327,14 @@ def changed_files(job):
     """Paths the branch changes. --no-renames lists both paths of a rename, as the gate's protected_changes does,
     so a file moved out of a sensitive or risk tier 2 path still counts. -z: a path with a space, a quote or a
     non-ASCII byte comes back whole and unquoted."""
-    out = git(job, "diff", "-z", "--no-renames", "--name-only", f"{BASE_REF}...{head(job)}").stdout
+    with change(job) as repo:
+        out = run(["git", "diff", "-z", "--no-renames", "--name-only", "--ignore-submodules=none",
+                   f"{BASE_REF}...{head(job)}"], cwd=repo).stdout
     return [n for n in out.split("\0") if n]
 
 
 def matches(name, patterns):
     return any(fnmatch.fnmatch(name, p) for p in patterns)  # fnmatch: `*` crosses `/`
-
-
-def sensitive_changes(job):
-    """Files the branch changes that match config.json `sensitive_paths`."""
-    return [n for n in changed_files(job) if matches(n, CONFIG["sensitive_paths"])]
 
 
 RISKS = ["low", "medium", "high"]
@@ -371,10 +368,10 @@ def always_stop(job):
     so no model is asked first and none can be talked out of it."""
     label_name = LABELS.get("human_merge", "human-merge")
     labels = {l["name"] for l in gh_json("issue", "view", str(job["issue"]), "--json", "labels")["labels"]}
-    touched = sensitive_changes(job)
+    names = changed_files(job)
+    touched = [n for n in names if matches(n, CONFIG["sensitive_paths"])]
     problem = proc.risk_tiers_problem(CONFIG.get("risk_tiers"))  # an invalid block stops the merge too (fail closed)
-    tier_2 = [] if problem else [n for n in changed_files(job)
-                                 if matches(n, (CONFIG.get("risk_tiers") or {}).get("2", []))]
+    tier_2 = [] if problem else [n for n in names if matches(n, (CONFIG.get("risk_tiers") or {}).get("2", []))]
     return ([f"the issue is labelled `{label_name}`"] if label_name in labels else []) + (
         ["it changes sensitive paths: " + ", ".join(touched)] if touched else []) + (
         [f"config.json {problem}"] if problem else []) + (
@@ -909,6 +906,8 @@ def write_evidence(job):
     d, rd = job_dir(job["id"]), round_dir(job)
     try:
         sha = git(job, "rev-parse", head(job)).stdout.strip()
+        with change(job) as repo:  # as the review's diff: deploy_check holds the merged commit to this base
+            base = run(["git", "merge-base", BASE_REF, sha], cwd=repo, check=False).stdout.strip() or None
         checks = round_record.read_gate(rd / "checks.md")
         usage = rows(d / "usage.jsonl")
         logged = [e.get("policy_id") for e in rows(JOBS / "events.jsonl") if e.get("job") == job["id"]]
@@ -919,7 +918,7 @@ def write_evidence(job):
         entries = [
             {"kind": "commit", "job": job["id"], "issue": job["issue"], "branch": job["branch"], "pr": job["pr"],
              "round": job["round"], "commit": sha,
-             "base": git(job, "merge-base", BASE_REF, sha, check=False).stdout.strip() or None},
+             "base": base},
             {"kind": "spec", "acceptance_criteria": section(d / "spec.md", "Acceptance criteria") if (d / "spec.md").exists() else None},
             {"kind": "gate", "round": job["round"], "result": checks.get("GATE"), "commit": checks.get("COMMIT"),
              "required": sorted(e["kind"] for e in proofs),
@@ -959,7 +958,9 @@ def spec_properties(job):
     m = re.search(r"^## Properties\s*\n+```json\s*\n(.*?)\n```", (d / "spec.md").read_text(), re.M | re.S)
     if not m:
         return
-    repo, base = REPO if DOCKER else Path(job["worktree"]), git(job, "merge-base", BASE_REF, head(job)).stdout.strip()
+    repo = REPO if DOCKER else Path(job["worktree"])
+    with change(job) as copy:  # an older base would let a check that proves nothing count as one that failed there
+        base = run(["git", "merge-base", BASE_REF, head(job)], cwd=copy).stdout.strip()
     try:
         items = json.loads(m.group(1))
         if not isinstance(items, list) or not all(isinstance(p, dict) for p in items):
@@ -1124,6 +1125,21 @@ def head(job):
     return job["branch"] if DOCKER else "HEAD"
 
 
+@contextlib.contextmanager
+def change(job):
+    """The repository to read the job's change in, with its newest commit at head(job): the engine's clone in docker
+    mode, and in local mode a clean copy, since the agent can write the worktree's .git."""
+    if DOCKER:
+        yield REPO
+        return
+    try:
+        copy = proc.clean_copy(job["worktree"], CONFIG)
+    except RuntimeError as e:
+        raise Refused(str(e)) from None
+    with copy as path:
+        yield path
+
+
 def import_commits(job):
     """docker mode: take the job's branch from its clone into the engine's clone, and return its commit. A job
     container writes the bundle (launcher role bundle); here it is read as data. Refused when the working copy has
@@ -1211,10 +1227,14 @@ def unreviewed_files(job, sha):
         return []
     if not reviewed:
         return ["(no reviewed head recorded)"]
-    tree = git(job, "merge-tree", "--write-tree", reviewed, BASE_REF, check=False)  # exit 1: conflicts, still a tree
-    if tree.returncode not in (0, 1) or not tree.stdout.split():
-        return [f"(git merge-tree of {reviewed} and origin/{BASE} failed)"]
-    out = git(job, "diff", "-z", "--raw", "--no-renames", tree.stdout.split()[0], sha).stdout.split("\0")
+    with change(job) as repo:
+        # the base as far as sha has it: the host's may have moved on since the merge
+        base = run(["git", "merge-base", BASE_REF, sha], cwd=repo, check=False).stdout.strip()
+        tree = run(["git", "merge-tree", "--write-tree", reviewed, base], cwd=repo, check=False)  # exit 1: conflicts, still a tree
+        if not base or tree.returncode not in (0, 1) or not tree.stdout.split():
+            return [f"(git merge-tree of {reviewed} and origin/{BASE} failed)"]
+        out = run(["git", "diff", "-z", "--raw", "--no-renames", "--ignore-submodules=none", tree.stdout.split()[0],
+                   sha], cwd=repo).stdout.split("\0")
     changed = []
     for meta, path in zip(out[0::2], out[1::2]):  # ":oldmode newmode oldsha newsha status", then the path
         modes = set(meta.lstrip(":").split()[:2])
@@ -1289,8 +1309,9 @@ def route_reviewers(job):
     (needs-human) before anything about it changes, and the move is refused."""
     rated = (job.get("intake") or {}).get("risk")
     rated = rated if rated in RISKS else "medium"
-    risk = max(rated, risk_floor(changed_files(job)), key=RISKS.index)
-    touched = sensitive_changes(job)
+    names = changed_files(job)
+    risk = max(rated, risk_floor(names), key=RISKS.index)
+    touched = [n for n in names if matches(n, CONFIG["sensitive_paths"])]
     labs = "labs" in CENTRAL
     eff = proc.effective_labs(CENTRAL, CONFIG) if labs else {}
     try:
@@ -1411,12 +1432,18 @@ def advance(job, stage, disposition=None):
         if DOCKER:
             import_commits(job)
         else:
-            require(not git(job, "status", "--porcelain").stdout.strip(), "the worktree has uncommitted changes")
+            try:
+                dirty = proc.tree_changes(job["worktree"], git(job, "rev-parse", "HEAD").stdout.strip())
+            except RuntimeError as e:
+                raise Refused(str(e)) from None
+            require(not dirty, "the worktree has uncommitted changes. If git status shows none, a setting in this clone's own "
+                    "git config or exclude file hides them: only .gitignore, .gitattributes and the user's git config count"
+                    f":\n{dirty}")
         require(int(git(job, "rev-list", "--count", f"{BASE_REF}..{head(job)}").stdout) > 0,
                 f"{job['branch']} has no commits on top of origin/{BASE}")
         # The factory pushes and opens the PR itself, so no agent needs a GitHub token.
         copy = route_labels(job) if not job["pr"] else []  # before the push: an invalid pr block stops here
-        git(job, "push", "-u", "origin", job["branch"])
+        git(job, "push", "-u", "origin", "refs/heads/{0}:refs/heads/{0}".format(job["branch"]))  # not where a git setting maps it
         if not job["pr"]:
             find = lambda: gh_json("pr", "list", "--head", job["branch"], "--state", "open", "--json", "number,url")
             prs = find()
@@ -1480,6 +1507,8 @@ def advance(job, stage, disposition=None):
             job["reviewed_head"] = c if c and got.returncode == 0 and c == got.stdout.strip() else None
             written = write_evidence(job)  # RM-012: this round's bundle, before evidence_stop reads it
             job["always_stop"] = always_stop(job)
+            require(c is None or git(job, "rev-parse", head(job)).stdout.strip() == got.stdout.strip(),
+                    "the branch head moved while its evidence was written")
             if job["always_stop"]:
                 print(f"{job['id']}: always-stop: {'; '.join(job['always_stop'])}")
             label_human_merge(job, job["always_stop"])  # a failed call refuses the move, so the next try labels again
@@ -1969,7 +1998,7 @@ def merge_alone(job):
             print(f"{job['id']}: back to review: {job['why']}")
             return save(advance(job, "review"))
         try:
-            git(job, "push", "origin", job["branch"])
+            git(job, "push", "origin", "refs/heads/{0}:refs/heads/{0}".format(job["branch"]))
             if gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
                 gh("pr", "ready", str(job["pr"]))
             ci_failure = wait_for_ci(job)

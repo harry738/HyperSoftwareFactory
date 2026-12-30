@@ -117,7 +117,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -876,8 +876,10 @@ def council_packet(j):
     gate = round_record.read_gate(rd / "checks.md")
     stat = ""
     if gate.get("COMMIT"):
-        stat = subprocess.run(["git", "diff", "--stat", f"refs/remotes/origin/{CONFIG['base_branch']}...{gate['COMMIT']}"],
-                              cwd=REPO if DOCKER else j["worktree"], capture_output=True, text=True).stdout.strip()
+        with change(j) as repo:
+            stat = subprocess.run(["git", "diff", "--stat", "--ignore-submodules=none",
+                                   f"refs/remotes/origin/{CONFIG['base_branch']}...{gate['COMMIT']}"],
+                                  cwd=repo, capture_output=True, text=True).stdout.strip()
     reviews = [f"{f.name}\n{first_line(f)}\n{section(f.read_text(), 'Evidence')}" for f in sorted(rd.glob("review-*.md"))]
     stops = j.get("always_stop") or []
     texts = {"Issue title": j["title"],
@@ -1207,6 +1209,20 @@ def run_reviewers(j, names, one, together):
     return ok
 
 
+def change(j):
+    """A context manager with the repository to read the job's change in, as in factory/bin/job."""
+    return nullcontext(REPO) if DOCKER else proc.clean_copy(j["worktree"], CONFIG)
+
+
+def changes_diff(j, commit):
+    """What the reviewers read: the commits and the diff from the base to `commit`."""
+    span = f"refs/remotes/origin/{CONFIG['base_branch']}...{commit}"
+    with change(j) as repo:
+        return b"".join(subprocess.run(["git", *args], cwd=repo, capture_output=True, check=True).stdout for args in (
+            ["log", "--oneline", span.replace("...", "..")],
+            ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", span]))
+
+
 def review(j):
     if merge_main(j):  # don't pay for reviews of a branch that cannot merge
         return True
@@ -1225,10 +1241,10 @@ def review(j):
 
     # A reviewer runs no git: an allow rule such as `git diff *` also allows `--output=<file>`. The engine
     # writes the change out for them to read.
-    span = f"refs/remotes/origin/{CONFIG['base_branch']}...{commit}"
-    (rd / "changes.diff").write_bytes(b"".join(
-        subprocess.run(["git", *args], cwd=here, capture_output=True, check=True).stdout
-        for args in (["log", "--oneline", span.replace("...", "..")], ["diff", "--no-color", "--no-ext-diff", "--no-textconv", span])))
+    try:
+        (rd / "changes.diff").write_bytes(changes_diff(j, commit))
+    except (RuntimeError, subprocess.CalledProcessError) as e:  # the second: the gated commit left the branch
+        return stop(j, f"{e}; the reviewers do not start")
 
     if (rd / "policy-tampered").exists():  # verdicts written beside a changed policy.md never count: review again
         for f in [rd / "policy.md", *rd.glob("review-*.md"), rd / "policy-tampered", rd / "policy-none"]:
@@ -1291,7 +1307,11 @@ def review(j):
                 return False
             heads, dirty = {git("rev-parse", j["branch"])}, "" if ok else said
         else:
-            heads, dirty = set(git("rev-parse", "HEAD", j["branch"]).split()), git("status", "--porcelain")
+            heads = set(git("rev-parse", "HEAD", f"refs/heads/{j['branch']}").split())
+            try:
+                dirty = proc.tree_changes(here, commit)
+            except RuntimeError as e:
+                dirty = str(e)
         if heads != {commit} or dirty:  # a reviewer edited what it was reviewing: its verdict is for another state
             return stop(j, f"The branch or working tree changed during review round {n}. Reviewers read commit "
                            f"{commit}; the branch is now at {', '.join(sorted(heads))}. Uncommitted changes: {dirty or 'none'}.")
