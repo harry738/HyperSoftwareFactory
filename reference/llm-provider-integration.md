@@ -431,7 +431,7 @@ A job whose `api_cost_usd` total reaches `job_budget_usd` (or the project reache
 
 ## 11. Security
 
-Four security boundaries, from [Agent Baseline, entry 14](../reference-library/14-agent-baseline-secure-software-factory.md), apply to every provider connection. The factory stays at **L2 (workflow-orchestrated)** autonomy: the orchestrator script chooses the next step and the tools; agents never grant themselves access; **L3 and L4 are out of scope.** Switching a model or a connection must not raise the autonomy level.
+Four security boundaries, from [Agent Baseline, entry 14](../docs/reference-library/14-agent-baseline-secure-software-factory.md), apply to every provider connection. The factory stays at **L2 (workflow-orchestrated)** autonomy: the orchestrator script chooses the next step and the tools; agents never grant themselves access; **L3 and L4 are out of scope.** Switching a model or a connection must not raise the autonomy level.
 
 | Boundary | What it means here |
 |---|---|
@@ -469,7 +469,7 @@ Roles from `agent-roster.md`. The **Orchestrator is a script and has no model.**
 | Security reviewer | harness `claude-code` / `opus` | harness, or a the operator-listed equivalent only | **yes** | Template already pins `opus`. Never fall to haiku or an unlisted local 7B. |
 | Release / Ops | none | script + the operator | — | No model required. |
 | Research / F4 watcher | none today | **prefer local or LAN** for untrusted-source summarising; OpenRouter only with residency allow and the operator's yes | yes if a required check cannot run | Runs outside the factory container. Cheapest-first input checks still apply (`docs/reference-library/03-layered-llm-guardrails.md`). |
-| Curator | none today (optional later) | prefer local or LAN | no (residency still applies) | Knowledge-loop role tied to F3 ([entry 05](../reference-library/05-harrison-chase-knowledge-factory.md)). No GitHub token; never merges. |
+| Curator | none today (optional later) | prefer local or LAN | no (residency still applies) | Knowledge-loop role tied to F3 ([entry 05](../docs/reference-library/05-harrison-chase-knowledge-factory.md)). No GitHub token; never merges. |
 | PM / product steer | none | — | — | The operator. |
 
 ## 15. Adopt vs build
