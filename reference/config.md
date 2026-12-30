@@ -223,7 +223,7 @@ A project may also hold a `deploy` block (`RM-062`), checked the same way. Its o
 
 ## Central container limits
 
-`$FACTORY_HOME/config.json` is the factory-wide configuration, next to `projects/` and `work/`. Besides `runner`, it has a `containers` block that states the most any project's job containers may do. Only the operator edits it: no job container mounts the factory home, and a project's `config.json` can only choose at or below each limit. A missing file or block, or a missing key, takes the default.
+`$FACTORY_HOME/config.json` is the factory-wide configuration, next to `projects/` and `work/`. Besides `runner`, it has a `containers` block that states the most any project's job containers may do. Only the operator edits it: no job container mounts the factory home, and a project's `config.json` can only choose at or below each limit. A missing block or key takes the default, except `runner`: `factory run` refuses to start without it.
 
 ```json
 {

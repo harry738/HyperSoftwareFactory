@@ -1,5 +1,5 @@
 """Agent stages, checks.sh and setup.sh start only through proc.run_command, and `runner` in
-$FACTORY_HOME/config.json picks how: "local" is the default, and "docker" sends agent stages to the launcher.
+$FACTORY_HOME/config.json picks how: "local" runs them on this machine, and "docker" sends agent stages to the launcher.
 
 Run from anywhere: python factory/test_runner.py
 Reuses the stand-ins for gh and claude from test_run.py, without editing it. Needs git and bash.
@@ -153,7 +153,28 @@ def test_an_unsupported_runner_refuses_the_run():
         assert not list(t.JOBS.glob("002-*")) and len(t.calls()) == before, "the run must not start"
         assert {f: f.read_bytes() for f in t.JOBS.glob("*/job.json")} == jobs, "no job changes"
     finally:
-        (t.HOME / "config.json").unlink()
+        (t.HOME / "config.json").write_text(t.LOCAL)
+        t.gh_state(lambda s: s["issues"][1].update(labels=[]))
+
+
+def test_a_run_without_a_runner_is_refused_and_says_how_to_set_it():
+    """No central config.json, or one without `runner` (a misspelled key too), used to run agents on this machine
+    with no isolation and say nothing."""
+    t.label(2)
+    before, conf = len(t.calls()), t.HOME / "config.json"
+    try:
+        for content in (None, "{}", '{"Runner": "docker"}'):
+            conf.unlink(missing_ok=True)
+            if content is not None:
+                conf.write_text(content)
+            res = t.factory("run", "demo")
+            out = res.stdout + res.stderr
+            assert res.returncode != 0 and '"runner"' in out and str(conf) in out, (content, out)
+            assert not list(t.JOBS.glob("002-*")) and len(t.calls()) == before, "the run must not start"
+        rows = {r["id"]: r for r in json.loads(t.factory("check", "demo", "--json").stdout)}
+        assert not rows["runner"]["ok"] and str(conf) in rows["runner"]["fix"], rows["runner"]
+    finally:
+        conf.write_text(t.LOCAL)
         t.gh_state(lambda s: s["issues"][1].update(labels=[]))
 
 
@@ -168,7 +189,7 @@ def test_an_unsupported_runner_refuses_a_direct_checks_run():
         assert res.returncode != 0 and "runner" in res.stdout + res.stderr, res.stdout + res.stderr
         assert not ran.exists(), "checks.sh must not run"
     finally:
-        (t.HOME / "config.json").unlink()
+        (t.HOME / "config.json").write_text(t.LOCAL)
         (t.CONF / "checks.sh").write_text(checks)
 
 
@@ -206,7 +227,7 @@ def test_a_failing_isolation_check_stops_the_run_before_any_stage():
         assert len(made) == 1 and json.loads(made[0].read_text())["stage"] == "intake", made
         assert not (made[0].parent / "intake.md").exists()
     finally:
-        (t.HOME / "config.json").unlink()
+        (t.HOME / "config.json").write_text(t.LOCAL)
         t.gh_state(lambda s: s["issues"][2].update(labels=[]))
 
 
@@ -255,7 +276,7 @@ def test_docker_mode_pins_the_model_route_in_settings():
             assert all(pinned.get(k) == v for k, v in proc.LOGIN_ROUTE.items()), pinned
             assert pinned["ANTHROPIC_BASE_URL"] == proc.MODEL_PROXY and pinned["NODE_TLS_REJECT_UNAUTHORIZED"] == "1"
     finally:
-        (t.HOME / "config.json").unlink()
+        (t.HOME / "config.json").write_text(t.LOCAL)
         t.gh_state(lambda s: s["issues"][2].update(labels=[]))
 
 
@@ -311,7 +332,7 @@ def test_the_gate_cache_off_values_reach_the_checks_container():
                                                 "MY_CACHE=off", "bash", "/job/checks.sh"], r
     finally:
         (t.CONF / "setup.sh").write_text(setup)
-        (t.HOME / "config.json").unlink()
+        (t.HOME / "config.json").write_text(t.LOCAL)
         (t.CONF / "config.json").write_text(json.dumps(before))
 
 
