@@ -150,6 +150,10 @@ DOCKER = proc.runner() == "docker"
 STOP = WORK / "stop"  # the project's stop file, as `factory loop` reads it
 TIMEOUT = CONFIG.get("stage_timeout_minutes", 60) * 60
 TIMED_OUT = 124
+# Windows: another program, most likely a virus scanner, can hold an object file git has just written, and git gives up.
+# git() runs that command again, up to GIT_TRIES runs in all. Every command git() is given here is safe to run twice.
+GIT_TRIES = 5
+HELD = re.compile(rb"unable to write file .*\bobjects\b.*: Permission denied")
 
 
 class Stopped(Exception):
@@ -168,7 +172,11 @@ def die(msg):
 
 def git(worktree, *args, raw=False):
     """raw: no newline translation, so a \\r inside a diff's content line stays there (RM-090 touched lines)."""
-    res = subprocess.run(["git", *args], cwd=worktree, capture_output=True)
+    for left in reversed(range(GIT_TRIES)):
+        res = subprocess.run(["git", *args], cwd=worktree, capture_output=True)
+        if not (left and res.returncode and HELD.search(res.stderr)):
+            break
+        time.sleep(0.2)
     if res.returncode != 0:
         die(f"`git {' '.join(args)}` failed: {res.stderr.decode('utf-8', 'replace').strip()}")
     out = res.stdout.decode("utf-8", "replace")
