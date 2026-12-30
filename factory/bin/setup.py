@@ -505,7 +505,7 @@ PROJECT_KEYS = BOTH_KEYS | set(proc.PROFILE) | {
     "ci_override_wait_minutes", "ci_settle_seconds", "gate_env", "holdouts", "property_ledger", "evidence_gate",
     "retry_waits_seconds", "model_ladder", "mcp", "pr", "trusted_logins", "labels", "routing", "surface_reviewers",
     "protected_paths", "sensitive_paths", "sensitive_reviewers", "risk_paths", "risk_tiers", "mutation", "ports",
-    "dev_server", "prices_usd_per_mtok", "bench"}
+    "dev_server", "prices_usd_per_mtok", "bench", "plan_gate"}
 
 
 def keys_row(conf, config):
