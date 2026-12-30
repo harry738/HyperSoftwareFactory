@@ -23,7 +23,7 @@ Scripts own the workflow. Specialist agents do bounded work. Evidence and policy
 </div>
 
 > [!IMPORTANT]
-> **Supervised pilot, version 0.2.0.** The engine is tested end to end with stand-ins for GitHub and Claude. Four of the ten supervised real-project jobs required to finish Phase 1 have run, all approved in one round. No autonomy level has been earned. Read [status](#status-at-a-glance) before relying on any capability.
+> **Supervised pilot, version 0.2.0.** The engine is tested end to end with stand-ins for GitHub and Claude. None of the ten supervised real-project jobs required to finish Phase 1 is recorded yet; four clean jobs on a public sandbox repo do not count towards them. No autonomy level has been earned. Read [status](#status-at-a-glance) before relying on any capability.
 
 ## 02 / What is HSF?
 
@@ -316,7 +316,7 @@ The [build plan](reference/build-plan.md) (v7.1) is the single roadmap. It numbe
 
 | Horizon | Phase | Focus | Exit criterion |
 |---|---|---|---|
-| **Now** | 1 · Zero-trust kernel and first live proof | Container slice 10 (`RM-005`), CI classification (`RM-003`), PR policy (`RM-007`), serial merge (`RM-009`), roadmap dry-run (`RM-023`), zero-lost-work archival (`RM-109`), ten real jobs (`RM-001`, `RM-032`) | Ten supervised real-project jobs from isolated containers, including a seeded gate failure, a `CHANGES` round, an escalation, a runaway-stage kill and restart recovery. 4 of 10 done; how to stage the rest: [Phase 1 live-proof runbook](reference/phase1-live-proof.md) |
+| **Now** | 1 · Zero-trust kernel and first live proof | Container slice 10 (`RM-005`), CI classification (`RM-003`), PR policy (`RM-007`), serial merge (`RM-009`), roadmap dry-run (`RM-023`), zero-lost-work archival (`RM-109`), ten real jobs (`RM-001`, `RM-032`) | Ten supervised real-project jobs from isolated containers, including a seeded gate failure, a `CHANGES` round, an escalation, a runaway-stage kill and restart recovery. 0 of 10 recorded; how to stage them: [Phase 1 live-proof runbook](reference/phase1-live-proof.md) |
 | **Near term** | 2 · Multi-lab proof-carrying delivery | CLI harness (`RM-088`), cross-lab verification (`RM-089`), holdouts (`RM-070`), mutation and preview (`RM-090`), signed evidence (`RM-091`), structured journal (`RM-110`), guardrail ratchet & property ledger (`RM-111`), shadow Dev council (`RM-066`) | Every accepted PR carries a signed evidence bundle with `builder_lab != verifier_lab` |
 | **Medium term** | 3 · Parallel work, multi-project, mission control | Durable scheduler (`RM-014`), parallel DAGs (`RM-092`), run profiles (`RM-015`), second project (`RM-072`), localhost console (`RM-094`) | Three concurrent jobs across two real projects without state corruption |
 | | 4 · Delivery, SRE and remote operations | Staging deploy and rollback (`RM-016`, `RM-071`), incident-to-fix loop (`RM-095`), authenticated remote actions (`RM-096`) | One issue reaches healthy staging with rehearsed rollback |
