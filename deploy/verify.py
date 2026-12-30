@@ -42,6 +42,9 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "factory" / "bin"))  # the image copies factory/ beside deploy/
+import proc  # noqa: E402
+
 PROXY = ("egress", 3128)  # control's proxy: deploy/allow/base.txt and control.txt
 JOB_PROXY = ("egress-jobs", 3128)  # the job containers' proxy: base.txt and the projects' files
 MODEL_PROXY = ("egress-model", 3129)  # authenticating reverse proxy for agent stages only
@@ -460,11 +463,11 @@ def spawned(timeout=120):
                               "--strict-mcp-config", "--permission-mode", "dontAsk", "--tools", "Bash",
                               "--allowedTools", "Bash", "--max-turns", "3"],
                              cwd=folder, env=env, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                             start_new_session=not proc.WINDOWS)
         try:
-            out, _ = p.communicate(timeout=timeout)
+            out, _ = proc.communicate(p, timeout=timeout)  # on a timeout it stops claude and everything it started
         except subprocess.TimeoutExpired:
-            p.kill()
             p.communicate()
             result["said"] = f"claude timed out after {timeout}s"
             return result
