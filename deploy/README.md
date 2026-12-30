@@ -82,7 +82,7 @@ The operator does these steps; nothing in the factory does them on its own. Run 
 
 `setup.sh` and `config.json` in the same folder are written the same way. Save them with LF line endings.
 
-Tokens are passed at run time, from the shell or `deploy/.env` (ignored by git): `CLAUDE_CODE_OAUTH_TOKEN` (used by `egress-model` in docker mode, and by `control` only in local mode) and the project's `GH_TOKEN` (`control` only). `CLAUDE_VERSION` pins Claude Code (the apt version; the Dockerfile's default is used when it is unset, and an empty value takes the current stable release, unpinned); `PLAYWRIGHT_VERSION` adds Chromium for projects with pages. `CODEX_CLI_VERSION` and `GEMINI_CLI_VERSION` add the codex and gemini CLIs (`RM-088`): empty installs nothing, and a version needs its `CODEX_CLI_INTEGRITY` or `GEMINI_CLI_INTEGRITY`, the npm tarball's sha512 in SRI form, or the build fails. `PYTHON_VERSION` (default `3.14`) and `NODE_VERSION` (default `24`) pick the python and node base images; with neither set the image is built as before. Every base image is pinned by digest: `PYTHON_DIGEST` and `NODE_DIGEST` are the digests of the default tags, so a build at another version clears them, and a build whose python or node is not the version asked for fails. When a project's CI pins other versions, the `ci-pins` row of `factory check` names the build command, for example `docker build --build-arg PYTHON_VERSION=3.11 --build-arg PYTHON_DIGEST= --build-arg NODE_VERSION=20 --build-arg NODE_DIGEST= -f deploy/Dockerfile -t software-factory:<project> .`; add that image to the central `containers.images` and set it as the project's `containers.image`.
+Tokens are passed at run time, from the shell or `deploy/.env` (ignored by git): `CLAUDE_CODE_OAUTH_TOKEN` (used by `egress-model` in docker mode, and by `control` only in local mode) and the project's `GH_TOKEN` (`control` only). `CLAUDE_VERSION` pins Claude Code (the apt version; the Dockerfile's default is used when it is unset, and an empty value takes the current stable release, unpinned); `PLAYWRIGHT_VERSION` adds Chromium for projects with pages. `CODEX_CLI_VERSION` and `GEMINI_CLI_VERSION` add the codex and gemini CLIs (`RM-088`): empty installs nothing, and a version needs its `CODEX_CLI_INTEGRITY` or `GEMINI_CLI_INTEGRITY`, the npm tarball's sha512 in SRI form, or the build fails. `PYTHON_VERSION` (default `3.14`) and `NODE_VERSION` (default `24`) pick the python and node base images; with neither set the image is built as before. Every base image is pinned by digest: `PYTHON_DIGEST` and `NODE_DIGEST` are the digests of the default tags, so a build at another version clears them, and a build whose python or node is not the version asked for fails. When a project's CI pins other versions, the `ci-pins` row of `factory check` names the build command, for example `docker build --build-arg PYTHON_VERSION=3.11 --build-arg PYTHON_DIGEST= --build-arg NODE_VERSION=20 --build-arg NODE_DIGEST= -f deploy/Dockerfile -t software-factory:<project> .`; add that image to the central `containers.images` and set it as the project's `containers.image`. Add `--build-arg HSF_VERSION=$(cat factory/VERSION) --build-arg HSF_REVISION=$(git rev-parse --short=7 HEAD)` to that command so the image records the commit it was built from.
 
 To stamp the image with HSF's version and commit (`RM-108`), build with both set:
 
@@ -102,7 +102,7 @@ To move the engine to the newest `main`, run from the repo root on the host:
 python deploy/update.py [--wait <seconds>]   # --wait defaults to 3600
 ```
 
-It refuses, exits 1 and changes nothing when the checkout has uncommitted or untracked files, is not on branch `main`, cannot fast-forward to `origin/main`, or `control` is not running. When `control` already runs `origin/main`, it prints `already at <identity>` and stops. Otherwise it takes every project's `run.lock` inside `control`, so a `factory run` or loop run in progress finishes and no new one starts; it never stops a run. If a run is still going after `--wait` seconds, it gives up with nothing built or restarted. It also gives up without a restart if the checkout changed while it waited, or if the lock holder in `control` ended before the restart (past its deadline, or `control` restarted). Once it holds every lock it fast-forwards the checkout, builds the image with `HSF_VERSION` and `HSF_REVISION`, recreates the services with `up -d --no-build --force-recreate`, and checks that `factory --version` in `control` reports the new commit.
+It refuses, exits 1 and changes nothing when the checkout has uncommitted or untracked files, is not on branch `main`, cannot fast-forward to `origin/main`, or `control` is not running or cannot report its version (see [Updating by hand](#updating-by-hand)). When `control` already runs `origin/main`, it prints `already at <identity>` and stops. Otherwise it takes every project's `run.lock` inside `control`, so a `factory run` or loop run in progress finishes and no new one starts; it never stops a run. If a run is still going after `--wait` seconds, it gives up with nothing built or restarted. It also gives up without a restart if the checkout changed while it waited, or if the lock holder in `control` ended before the restart (past its deadline, or `control` restarted). Once it holds every lock it fast-forwards the checkout, builds the image with `HSF_VERSION` and `HSF_REVISION`, recreates the services with `up -d --no-build --force-recreate`, and checks that `factory --version` in `control` reports the new commit.
 
 A loop run on the host is protected too: when `FACTORY_HOME` is set and is an existing folder, the update first takes the `run.lock` of every project in it (`FACTORY_HOME/work/<name>/run.lock`, the lock `factory run` takes), within the same `--wait`, and keeps them until it ends. If a host run is still going when the wait ends, it gives up with nothing built or restarted:
 
@@ -119,6 +119,43 @@ update: another update is already running (pid <pid>); nothing was changed
 Every lock is released when the update ends, however it ends; a lock file left by a killed update does not block the next one.
 
 Recreating `control` ends anything else running in it: do not run an update while a manual `factory job`, `grade` or `roadmap sync` is running. The opt-in `console` is not recreated: run `dc --profile console up -d --force-recreate console` after an update. Loops listed in `FACTORY_LOOP_PROJECTS` start again with the new `control` (step 7); a loop started by hand with `dc exec -d` has ended and has to be started again.
+
+An update rebuilds the base image, `software-factory:local`, and no other. At its end it names each other image in the central `containers.images` whose recorded commit is not the new one, or that is missing or cannot be inspected, with a build command to complete:
+
+```text
+project image software-factory:<project>: built from <old>; the engine is now <new>
+```
+
+This is a warning: the update still exits 0. `built from <old>` says only that the image is from another commit, not that it is broken, so expect it after every update; the image still holds that commit's engine files, and a job in it can fail when the engine now needs newer ones. An image built without `HSF_REVISION` shows `none recorded`. The project's own build arguments are not recorded in the image, so add them to the command yourself. The warning is not repeated: a second run that prints `already at <identity>` checks no images.
+
+### Updating by hand
+
+When `control` is running but `factory --version` fails in it, for example because its image is older than that command, `deploy/update.py` changes nothing and says so. Update by hand from the repo root, on a clean checkout of `main`. Nothing holds the run locks for you here, so stop the work first:
+
+1. List the stop files that already exist and note them: those projects were stopped on purpose and must stay stopped. Then, for each other project, create the stop file. For every project, wait for its run to finish (this returns when its run lock is free). Start no `factory run` until the end, and stop any loop on the host too.
+
+   ```sh
+   dc exec control sh -c 'ls factory-home/work/*/stop'   # "No such file" means there are none
+   dc exec control touch factory-home/work/<project>/stop
+   dc exec control flock factory-home/work/<project>/run.lock true
+   ```
+
+2. Move the checkout, then build the image with its version and commit:
+
+   ```sh
+   git fetch origin main && git merge --ff-only origin/main
+   HSF_VERSION=$(cat factory/VERSION) HSF_REVISION=$(git rev-parse --short=7 HEAD) docker compose -f deploy/compose.yaml build
+   ```
+
+3. Remove only the stop files you created in step 1 (a listed project without one starts building again), recreate the services and check that `control` reports the new commit:
+
+   ```sh
+   dc exec control rm factory-home/work/<project>/stop
+   dc up -d --no-build --force-recreate
+   dc exec control factory --version
+   ```
+
+4. Rebuild the project images listed in the central `containers.images`, if any: nothing names them on this path.
 
 ## Job containers
 
