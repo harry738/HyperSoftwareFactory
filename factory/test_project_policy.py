@@ -25,8 +25,9 @@ import proc  # noqa: E402
 
 sys.path.insert(0, str(BIN.parent))
 import test_run as tr  # noqa: E402  the end-to-end harness, in its own temp folder
+import run_harness  # noqa: E402  where tr.set_up() reads FAKE_CLAUDE from
 
-tr.FAKE_CLAUDE = tr.FAKE_CLAUDE.replace('''elif agent == "approver":''', '''    if os.environ.get("FAKE_POLICY_EDIT") == agent:
+run_harness.FAKE_CLAUDE = tr.FAKE_CLAUDE = tr.FAKE_CLAUDE.replace('''elif agent == "approver":''', '''    if os.environ.get("FAKE_POLICY_EDIT") == agent:
         (rd / "policy.md").write_text("rewritten by a reviewer\\n")
 elif agent == "approver":''', 1)
 assert "FAKE_POLICY_EDIT" in tr.FAKE_CLAUDE

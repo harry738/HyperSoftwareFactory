@@ -69,6 +69,16 @@
                                                                      Markdown table for a published snapshot, or with
                                                                      --html ROADMAP.html byte for byte; reads only
   factory roadmap <project> streak                                   count clean run syncs in a row toward 20; reads only
+  factory roadmap <project> add <id> <title> [field=value ...]       add an item with the default fields, then the pairs
+  factory roadmap <project> set <id> field=value [field=value ...]   set item fields; each value is JSON, else plain text
+  factory roadmap <project> pin|unpin|block|unblock <id>             set or clear the item's pinned or never_queue flag
+  factory roadmap <project> close <id> done                          close the item as done
+  factory roadmap <project> close <id> superseded --reason <text>    close the item as superseded; the reason is required
+  factory roadmap <project> reopen <id>                              set the item's closed back to null
+  factory roadmap <project> evidence <id> <level> <ref>              append one evidence entry to the item
+                                                                     every edit holds roadmap.lock, checks the result before
+                                                                     it writes roadmap.json and appends one line to
+                                                                     roadmap.edits.jsonl; a refusal exits 1, nothing written
   factory config history                                             every policy revision: each change to config.json
                                                                      or a project's, recorded by `factory run`
   factory config rollback <rev>                                      write revision <rev>'s content back to its file,
@@ -82,6 +92,10 @@
                                                                      (factory/bin/grade); report only
   factory evidence verify <job | project/job>                        check a job's evidence-bundle.json: its hash chain
                                                                      and its signature with the factory's evidence key
+  factory evidence deploy-check <project> <commit>                   RM-012: exit 0 only when a signed, passing bundle
+                                                                     covers this merged commit (its full id), that is
+                                                                     its own change and not older commits; reads the
+                                                                     project's clone and jobs only, so fetch first
   factory test-drive [--pace <seconds>]                              one job end to end in a new throwaway home, with
                                                                      the tests' stand-ins for gh and claude: no network,
                                                                      tokens, Docker or Claude sign-in; the home is kept.
@@ -121,6 +135,7 @@ import archive  # factory/bin/archive.py: RM-109 archives, and their removal
 import acceptance  # factory/bin/acceptance.py: the issue's acceptance criteria, as the spec gate reads them
 import bench  # factory/bin/bench.py: the replay benchmark (RM-099)
 import council  # factory/bin/council.py: the shadow council's agreement report (RM-066)
+import deploy_check  # factory/bin/deploy_check.py: does a signed bundle cover a merged commit (RM-012)
 import evidence  # factory/bin/evidence.py: the signed evidence bundle, written by job
 import harness  # factory/bin/harness.py: the lab's readiness rows (RM-088)
 import kaizen  # factory/bin/kaizen.py: the weekly Kaizen report (RM-068)
@@ -774,7 +789,7 @@ def demo_options(args):
 
 
 def test_drive(pace=0, demo=None):
-    """One job end to end in a new temporary home: test_run.py's stand-ins for gh and claude (read from its source,
+    """One job end to end in a new temporary home: run_harness.py's stand-ins for gh and claude (read from its source,
     not run), a local bare repo as origin and one queued issue. Starts no service and writes no cron entry.
     pace: seconds each stand-in stage waits, so a dashboard on this home shows the job move.
     With demo ({"--pace", "--port"}): DEMO_ISSUES instead, each stage --pace seconds long, the dashboard on --port
@@ -784,7 +799,7 @@ def test_drive(pace=0, demo=None):
         die(f"FACTORY_HOME is {real}, a factory home: test-drive makes its own, so unset FACTORY_HOME first")
     tmp = Path(tempfile.mkdtemp(prefix="factory-test-drive-"))
     print(f"test-drive: throwaway home in {tmp} (kept afterwards; delete it when done)", flush=True)
-    fakes = {n.targets[0].id: ast.literal_eval(n.value) for n in ast.parse((TEMPLATES / "test_run.py").read_text(encoding="utf-8")).body
+    fakes = {n.targets[0].id: ast.literal_eval(n.value) for n in ast.parse((TEMPLATES / "run_harness.py").read_text(encoding="utf-8")).body
              if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in ("FAKE_GH", "FAKE_CLAUDE")}
     (tmp / "fake_gh.py").write_text(fakes["FAKE_GH"], encoding="utf-8")
     (tmp / "fake_claude.py").write_text(fakes["FAKE_CLAUDE"], encoding="utf-8")
@@ -980,8 +995,10 @@ def main(argv):
         wizard(argv[1], *argv[3:4], *argv[5:6])
     elif argv[:1] == ["check"] and (len(argv) == 2 or argv[2:] == ["--json"]):
         check(argv[1], len(argv) == 3)
-    elif argv[:1] == ["roadmap"] and argv[2:] in (["check"], ["sync"], ["view"], ["view", "--table"],
-                                                  ["view", "--html"], ["streak"]):
+    elif argv[:1] == ["roadmap"] and (argv[2:] in (["check"], ["sync"], ["view"], ["view", "--table"],
+                                                   ["view", "--html"], ["streak"])
+                                      or argv[2:3] in (["add"], ["set"], ["pin"], ["unpin"], ["block"], ["unblock"],
+                                                       ["close"], ["reopen"], ["evidence"])):
         sys.exit(in_project(argv[1], "roadmap", *argv[2:]))
     elif argv == ["config", "history"]:
         for r in proc.policy_revisions(HOME):
@@ -1007,6 +1024,15 @@ def main(argv):
         print(json.dumps(rep, indent=2) if opts["--json"] else council.text(rep))
     elif argv[:2] == ["evidence", "verify"] and len(argv) == 3:
         verify_evidence(argv[2])
+    elif argv[:2] == ["evidence", "deploy-check"] and len(argv) == 4:
+        if argv[2] not in projects():
+            die(f"no project {argv[2]!r} in {HOME / 'projects'}; onboard it first")
+        try:
+            job, reviewed, digest = deploy_check.check(HOME, argv[2], argv[3])
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            die(f"deploy-check: {e}")
+        print(f"{argv[2]}/{job}: OK, commit {argv[3]} adds only the reviewed head {reviewed}, bundle digest {digest}; "
+              "this covers that commit's own change, not older commits")
     elif argv[:1] == ["test-drive"] and (len(argv) == 1 or (len(argv) == 3 and argv[1] == "--pace"
                                                           and re.fullmatch(r"[0-9]+", argv[2]) and int(argv[2]) <= 60)):
         test_drive(int(argv[2]) if len(argv) == 3 else 0)

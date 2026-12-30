@@ -238,7 +238,15 @@ def load(job_id):
 
 
 def first_line(path):
-    return path.read_text().split("\n", 1)[0].strip() if path.exists() else None
+    return path.read_text(errors="replace").split("\n", 1)[0].strip() if path.exists() else None
+
+
+def escalated(j):
+    """In approve: decision.md is for a person, so no approver is asked again. Anything but an exact APPROVE is, and so
+    is the APPROVE of a held job. It is this round's: `job` moves an earlier decision away on the way into approve, and
+    `job retry` the one it answers."""
+    line = first_line(JOBS / j["id"] / "decision.md")
+    return line is not None and (line != "APPROVE" or bool(j.get("held")))
 
 
 def unready(j):
@@ -262,9 +270,9 @@ def advance(j, stage, quiet=False):
     return ok
 
 
-def stop(j, why):
-    """A limit was hit: hand the job to a person, from whatever stage it is in."""
-    print(job("stop", j["id"], stdin=why)[1], flush=True)
+def stop(j, why, *flags):
+    """A limit was hit: hand the job to a person, from whatever stage it is in. flags: `job stop`'s."""
+    print(job("stop", j["id"], *flags, stdin=why)[1], flush=True)
     return False
 
 
@@ -797,6 +805,8 @@ def attempts(j, agent, message, reserved, model, resume, allow, tools, policy=No
                 raise Halt(f"{j['id']}'s {agent} stage hit the subscription's usage limit ({said}). The job stays in "
                            "its stage and resumes from its session after the reset"
                            + (f" at {row['retry_not_before']}." if row["retry_not_before"] else "."))
+            if agent == "approver" and how != "lost" and escalated(j):  # its answer stands, however its run ended
+                return True
             resume = result.get("session_id") or resume
             if row["class"] != "transient":
                 break
@@ -1346,6 +1356,12 @@ def step(j):
                 return stop(j, f"The spec narrows the issue's acceptance criteria: {narrows}\n\n"
                                "Accept it by changing the issue's acceptance list, or reject it with an issue comment that"
                                " the criterion stays; then `job retry` reads the issue again and writes the spec again.")
+            if not why and proc.plan_gate_needs(CONFIG, (j.get("intake") or {}).get("risk")):
+                # RM-013: only the hand-off; job's advance is what refuses the build without an approval
+                return stop(j, "The plan needs your approval before the build starts (`plan_gate` in config.json).\n\n"
+                               f"Read spec.md in the job folder. `job plan {j['id']}` shows the approval for exactly that "
+                               f"spec, and with it starts the build. `job retry {j['id']}` (and RETRY on the dashboard) "
+                               "does not approve it: intake and the spec writer run again.", "--plan")
             if not why:
                 return advance(j, "build")
             say(j, f"the spec contract refused spec.md: {why}")
@@ -1363,6 +1379,9 @@ def step(j):
         return review(j)
     if stage == "approve":
         if j.get("always_stop"):  # a rule sends it to a person: no approver is asked
+            return advance(j, "needs-human")
+        proc.rescue_decision(d)
+        if escalated(j):  # the hand-off was cut off: finish it, ask no second approver
             return advance(j, "needs-human")
         if not run_agent(j, "approver", f"PR: #{j['pr']}. Final round: {j['round']}."):
             return False

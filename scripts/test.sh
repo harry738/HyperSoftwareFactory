@@ -4,7 +4,8 @@
 #   engine                 factory/test_run.py alone, the longest file
 #   engine-ordered         the ordered prefix of factory/test_run.py
 #   engine-shard <k>/<N>   one parallel shard of factory/test_run.py (N defaults to 4)
-#   others                 every file but factory/test_run.py
+#   others                 every file but factory/test_run.py, FACTORY_TEST_JOBS files at a time
+#                          (default: half the CPUs; 1 runs them one by one)
 # The whole run has one time limit, FACTORY_TEST_TIMEOUT_MINUTES (default 180, 0 for none), counted from the start:
 # when it passes, the running test file and everything it started are killed and the script exits 124.
 set -euo pipefail
@@ -140,6 +141,83 @@ case $suite in
     exit 2
     ;;
 esac
+
+jobs=1
+if [[ $suite == others ]]; then
+  jobs=${FACTORY_TEST_JOBS:-$(( $(nproc 2>/dev/null || echo 2) / 2 ))}
+  [[ $jobs =~ ^[0-9]+$ ]] || { echo "FACTORY_TEST_JOBS must be a number: $jobs" >&2; exit 2; }
+  (( jobs >= 1 )) || jobs=1
+fi
+
+if (( jobs > 1 )); then
+  # Each file runs in its own process with its output kept apart, printed whole under its "== file" line when it
+  # ends. Files that share host state (docker names and networks: *_docker.py) run one at a time. The first failure
+  # starts no new file; the running ones finish, then the failed file's output and the FAILED line come last (#472).
+  # Every worker runs under the same limiter and deadline as the serial loop: at the limit each kills its own file's
+  # tree, no new file starts, and the TIMEOUT line names every file that was still running.
+  # ponytail: biggest file first as a stand-in for longest; a timings file if the tail of the run idles.
+  # ponytail: polls once a second instead of `wait -n`, which cannot say which file ended.
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  want=(); for t in "${files[@]}"; do [[ $t == factory/test_run.py ]] || want+=("$t"); done
+  mapfile -t todo < <(ls -S -- "${want[@]}")
+  # fail closed: a file ls could not list (an unmatched glob) must not shrink the run to a pass
+  (( ${#todo[@]} == ${#want[@]} )) || { echo "test.sh: listed ${#todo[@]} of ${#want[@]} test files" >&2; exit 2; }
+  running=() timed=() cut=() failed= frc=0 passed=0
+  while (( ${#todo[@]} || ${#running[@]} )); do
+    printf -v now '%(%s)T' -1
+    if [[ -z $failed ]] && (( ! ${#timed[@]} && ! (deadline && now >= deadline) )); then
+      left=()
+      for t in "${todo[@]}"; do
+        busy=; for r in "${running[@]}"; do [[ $r == *_docker.py ]] && busy=1; done
+        if (( ${#running[@]} < jobs )) && ! [[ $t == *_docker.py && -n $busy ]]; then
+          log="$tmp/${t//\//_}"
+          ( rc=0; "$py" -I -c "$limiter" "$deadline" "$py" "$t" >"$log" 2>&1 || rc=$?; echo "$rc" >"$log.rc" ) &
+          running+=("$t")
+        else
+          left+=("$t")
+        fi
+      done
+      todo=("${left[@]}")
+    else
+      cut+=("${todo[@]}") todo=()  # these will not run, so the run cannot pass
+    fi
+    sleep 1
+    still=()
+    for t in "${running[@]}"; do
+      log="$tmp/${t//\//_}"
+      if [[ -s $log.rc ]]; then
+        rc=$(<"$log.rc")
+        printf -v now '%(%s)T' -1
+        if (( rc == 124 && deadline && now >= deadline )); then
+          timed+=("$t"); echo "== $t"; cat "$log"; continue
+        fi
+        if (( rc )) && [[ -z $failed ]]; then failed=$t frc=$rc; continue; fi
+        echo "== $t"; cat "$log"
+        if (( rc )); then echo "test.sh: also failed $t (exit $rc)"; else passed=$((passed + 1)); fi
+      else
+        still+=("$t")
+      fi
+    done
+    running=("${still[@]}")
+  done
+  wait
+  if [[ -n $failed ]]; then
+    echo "== $failed"; cat "$tmp/${failed//\//_}"
+    echo "test.sh: FAILED $failed (exit $frc)" >&2
+    exit "$frc"
+  fi
+  (( ${#timed[@]} )) || timed=("${cut[@]}")  # the limit came between files: name the ones it kept from starting
+  if (( ${#timed[@]} )); then
+    names=$(printf '%s\n' "${timed[@]}" | sort | paste -sd' ')
+    echo "test.sh: TIMEOUT after $limit min (FACTORY_TEST_TIMEOUT_MINUTES) while running $names" >&2
+    exit 124
+  fi
+  # fail closed: a pass means every listed file ran and passed
+  (( passed == ${#want[@]} )) || { echo "test.sh: only $passed of ${#want[@]} test files passed" >&2; exit 1; }
+  echo "all test files passed ($suite)"
+  exit 0
+fi
 
 for t in "${files[@]}"; do
   [[ $suite == others && $t == factory/test_run.py ]] && continue
