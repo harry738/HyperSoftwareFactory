@@ -139,6 +139,75 @@ def test_a_clean_merged_copy_archives_nothing():
     assert not (d / "archive").exists() and not wt.exists()
 
 
+def commit(wt, name):
+    (wt / name).write_text("paid-for work\n")
+    git(wt, "add", name)
+    git(wt, "commit", "-q", "-m", name)
+    return git(wt, "rev-parse", "HEAD").stdout.strip()
+
+
+def refused_for_the_branch(rec, wt, d, work):
+    assert wt.exists() and not (d / "archive").exists()
+    assert git(REPO, "rev-parse", f"refs/heads/{rec['branch']}").stdout.strip() == work, "the branch still holds the work"
+    r = [x for x in rows(rec["id"]) if x["type"] == "cleanup"]
+    assert len(r) == 1 and r[0]["result"] == "refused" and "has commits this copy's HEAD does not" in r[0]["why"], r
+
+
+def test_a_sweep_keeps_a_branch_whose_commits_the_copys_head_lacks():
+    """The copy's HEAD is archived but the job's branch is deleted: with HEAD elsewhere its commits were lost."""
+    for job_id, move in (("015-detached", ["checkout", "-q", "--detach", "origin/main"]),
+                         ("016-side", ["checkout", "-q", "-b", "side", "origin/main"])):
+        rec, wt, d = make_job(job_id, "merged", pr=15)
+        work = commit(wt, f"{job_id}.txt")
+        git(wt, *move)
+        git(REPO, "tag", rec["branch"], "origin/main")  # a tag of the same name must not stand in for the branch
+        assert cleanup.sweep(JOBS, AREA, REPO) == []
+        refused_for_the_branch(rec, wt, d, work)
+        own = commit(wt, f"{job_id}-own.txt")  # HEAD has a commit of its own: the way out must keep both
+        why = [r for r in rows(rec["id"]) if r["type"] == "cleanup"][0]["why"]
+        assert f"git merge refs/heads/{rec['branch']}" in why, why
+        git(wt, "merge", "-q", "--no-edit", f"refs/heads/{rec['branch']}")
+        assert cleanup.sweep(JOBS, AREA, REPO) == [job_id]
+        bundle = d / "archive" / "bundle.bundle"
+        kept = TMP / f"restored-{job_id}"
+        run_git(["git", "clone", "-q", "--no-checkout", str(bundle), str(kept)])
+        assert all(git(kept, "cat-file", "-e", sha, check=False).returncode == 0 for sha in (work, own))
+        assert not wt.exists() and not has_branch(REPO, rec["branch"])
+        git(REPO, "tag", "-d", rec["branch"])
+
+
+def test_a_branch_whose_copy_is_gone_is_archived_even_beside_a_tag_of_its_name():
+    rec, wt, d = make_job("019-gone-tag", "merged", pr=19)
+    work = commit(wt, "019.txt")
+    git(REPO, "worktree", "remove", "--force", str(wt))
+    git(REPO, "tag", rec["branch"], "origin/main")
+    cleanup.sweep(JOBS, AREA, REPO)
+    assert json.loads((d / "archive" / "manifest.json").read_text())["head_sha"] == work
+    assert not has_branch(REPO, rec["branch"])
+    git(REPO, "tag", "-d", rec["branch"])
+
+
+def test_a_reject_keeps_a_branch_whose_commits_the_copys_head_lacks():
+    rec, wt, d = make_job("017-reject-detached", "needs-human")
+    work = commit(wt, "017.txt")
+    git(wt, "checkout", "-q", "--detach", "origin/main")
+    res = subprocess.run([sys.executable, str(BIN / "job"), "reject", rec["id"]], input="no", capture_output=True, text=True)
+    assert res.returncode != 0 and "has commits this copy's HEAD does not" in res.stderr, res.stdout + res.stderr
+    refused_for_the_branch(rec, wt, d, work)
+    assert json.loads((d / "job.json").read_text())["stage"] == "needs-human"
+
+
+def test_a_landed_branch_does_not_hold_up_a_copy_whose_head_is_elsewhere():
+    rec, wt, d = make_job("018-landed", "merged", pr=18)
+    base = git(wt, "rev-parse", "HEAD").stdout.strip()
+    commit(wt, "018.txt")
+    git(wt, "push", "-q", "origin", "HEAD:main")  # merged as it is
+    git(REPO, "fetch", "-q", "origin")
+    git(wt, "checkout", "-q", "--detach", base)
+    assert cleanup.sweep(JOBS, AREA, REPO) == ["018-landed"]
+    assert not wt.exists() and not has_branch(REPO, rec["branch"]) and not (d / "archive").exists()
+
+
 def test_a_copy_without_git_is_refused_and_kept():
     rec, wt, d = make_job("005-nogit", "merged", pr=11)
     (wt / "notes.txt").write_text("research\n")
