@@ -29,6 +29,12 @@ path = ".claude/skills/deslop/**"
 SPDX-FileCopyrightText = "2026 Cursor"
 SPDX-License-Identifier = "MIT"
 
+# This repo's own skill, not a vendored one.
+[[annotations]]
+path = ".claude/skills/verify-human-hold/**"
+SPDX-FileCopyrightText = "2026 HyperSoftwareFactory contributors"
+SPDX-License-Identifier = "MIT"
+
 # Diagrams made with Archify embed its runtime (Apache-2.0) and the
 # JetBrains Mono font (OFL-1.1); each SVG carries the full notices.
 [[annotations]]
