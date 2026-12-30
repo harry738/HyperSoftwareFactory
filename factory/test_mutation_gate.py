@@ -57,7 +57,7 @@ def gate_with(mutation, checks="exit 0\n", runner=None):
         (clone / "app.py").write_text("x = 1\n")
         git(clone, "add", "app.py")
         git(clone, "commit", "-q", "-m", "change")
-        config = {"base_branch": "main", "protected_paths": ["AGENTS.md"]}
+        config = {"base_branch": "main", "repo": bare.as_posix(), "protected_paths": ["AGENTS.md"]}
         if mutation is not None:
             config["mutation"] = mutation
         (conf / "config.json").write_text(json.dumps(config))

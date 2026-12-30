@@ -82,12 +82,13 @@ def git(cwd, *args):
 
 
 WRITE = r"""
-import importlib.machinery, importlib.util, json, sys
+import contextlib, importlib.machinery, importlib.util, json, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(sys.argv[1]).parent))
 spec = importlib.util.spec_from_loader("job", importlib.machinery.SourceFileLoader("job", sys.argv[1]))
 job = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(job)
+job.change = lambda j: contextlib.nullcontext(j["worktree"])  # test_clean_copy.py has the clean copy
 digest, sha = job.write_evidence(json.loads((job.JOBS / "001-demo" / "job.json").read_text()))
 assert digest, sha
 """
@@ -174,7 +175,7 @@ def gate(name, holdouts, script):
     git(clone, "commit", "-q", "-m", "init")
     git(clone, "push", "-q", "origin", "HEAD:main")
     git(clone, "checkout", "-q", "-b", "job")
-    config = {"base_branch": "main", "protected_paths": ["AGENTS.md"]}
+    config = {"base_branch": "main", "repo": bare.as_posix(), "protected_paths": ["AGENTS.md"]}
     if holdouts is not None:
         config["holdouts"] = holdouts
     (conf / "config.json").write_text(json.dumps(config))

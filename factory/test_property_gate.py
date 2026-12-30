@@ -5,6 +5,7 @@ Run from anywhere: python factory/test_property_gate.py
 No model calls, no network: a temporary FACTORY_HOME, a temporary git repo, and FACTORY_GH pointed at a stand-in.
 """
 
+import contextlib
 import importlib.machinery
 import importlib.util
 import json
@@ -38,6 +39,7 @@ job_mod.JOBS.mkdir()
 job_mod.LABELS = {"human_merge": "human-merge", "needs_human": "needs-human"}
 job_mod.BASE = "main"
 job_mod.DOCKER = False
+job_mod.change = lambda job: contextlib.nullcontext(job["worktree"])  # test_clean_copy.py has the clean copy
 
 SPEC = "## Acceptance criteria\n1. AC-1: one\n2. AC-2: two\n"
 

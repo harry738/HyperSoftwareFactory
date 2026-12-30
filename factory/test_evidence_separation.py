@@ -9,6 +9,7 @@ Loads factory/bin/run and factory/bin/job as modules under a temporary FACTORY_H
 exits 0 when ssh-keygen is not installed. No Docker, network or model.
 """
 
+import contextlib
 import copy
 import importlib.machinery
 import importlib.util
@@ -45,6 +46,7 @@ def load_script(name):
 run = load_script("run")
 job = load_script("job")
 run.JOBS = job.JOBS = TMP / "jobs"
+job.change = lambda j: contextlib.nullcontext(j["worktree"])  # test_clean_copy.py has the clean copy
 
 CLAUDE = {"family": "anthropic", "models": {m: "anthropic" for m in ("opus", "sonnet")}, "roles": "*"}
 ALTLAB = {"family": "otherco", "models": {"alt-u": "unverified", "alt-1": "otherco"}, "ladder": ["alt-1"],

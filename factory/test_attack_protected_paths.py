@@ -10,6 +10,7 @@ Run from anywhere: python factory/test_attack_protected_paths.py
 Needs git. No network, Docker or model.
 """
 
+import contextlib
 import importlib.machinery
 import importlib.util
 import json
@@ -188,14 +189,15 @@ def test_nothing_written_to_the_clones_refs_hides_a_change():
     grafts.parent.mkdir(exist_ok=True)
 
     def seen():
-        return (gate.protected_changes(repo), job.sensitive_changes({"worktree": str(repo)}), gate.clean_head(repo))
+        return (gate.protected_changes(repo), job.changed_files({}), gate.clean_head(repo))
 
     def replaced(old, new):
         return lambda: g("update-ref", f"refs/replace/{old}", new), lambda: g("update-ref", "-d", f"refs/replace/{old}")
 
     base_tree = g("rev-parse", f"{base}^{{tree}}")
     unchanged = g("commit-tree", base_tree, "-p", base, "-m", "c")
-    want = (["M AGENTS.md"], ["package.json"], head)
+    want = (["M AGENTS.md"], list(names), head)
+    job.change = lambda _: contextlib.nullcontext(repo)  # read here, as in docker mode; test_clean_copy.py has local mode
     assert seen() == want, seen()
     g("config", "core.useReplaceRefs", "true")  # git before 2.42 or so: this undid GIT_NO_REPLACE_OBJECTS
     for attack, (plant, undo) in {

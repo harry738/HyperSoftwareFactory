@@ -43,7 +43,7 @@ def gate_on(tmp, holdouts, script, checks="exit 0\n"):
     (clone / "app.txt").write_text("feature\n")
     git(clone, "add", "app.txt")
     git(clone, "commit", "-q", "-m", "change")
-    config = {"base_branch": "main", "protected_paths": ["AGENTS.md"]}
+    config = {"base_branch": "main", "repo": bare.as_posix(), "protected_paths": ["AGENTS.md"]}
     if holdouts is not None:
         config["holdouts"] = holdouts
     (conf / "config.json").write_text(json.dumps(config))

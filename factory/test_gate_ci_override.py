@@ -98,7 +98,7 @@ def gate(checks, ci=GREEN, every=None, heads=None, touch=(), holdouts=None, pr=7
         git(clone, "add", ".")
         git(clone, "commit", "-q", "-m", "change")
         commit = git(clone, "rev-parse", "HEAD")
-        config = {"base_branch": "main", "protected_paths": ["AGENTS.md"], "ci_override_wait_minutes": wait}
+        config = {"base_branch": "main", "repo": bare.as_posix(), "protected_paths": ["AGENTS.md"], "ci_override_wait_minutes": wait}
         if flaky_policy:
             config["flaky_policy"] = flaky_policy
         if holdouts is not None:

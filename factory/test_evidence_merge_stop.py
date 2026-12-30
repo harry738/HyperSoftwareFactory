@@ -8,6 +8,7 @@ No network or model.
 """
 
 import hashlib
+import contextlib
 import importlib.machinery
 import importlib.util
 import json
@@ -43,7 +44,8 @@ def load_job(tmp):
     mod.BASE, mod.DOCKER = "main", False
     mod.gh_json = lambda *a, **kw: {"labels": []}  # no labels: only the evidence stop can apply
     mod.gh = lambda *a, **kw: ""  # the human-merge PR label an always-stop adds (RM-082)
-    mod.sensitive_changes = mod.changed_files = lambda job: []
+    mod.changed_files = lambda job: []
+    mod.change = lambda job: contextlib.nullcontext(tmp)  # no repository: the bundle's base is None
     mod.current_policy = lambda: "c" * 12 + "." + "d" * 12
     return mod
 

@@ -44,7 +44,7 @@ def setup_project(tmp, checks_bytes):
     (clone / "app.txt").write_text("feature\n", encoding="utf-8")
     git(clone, "add", "app.txt")
     git(clone, "commit", "-q", "-m", "change")
-    (conf / "config.json").write_text(json.dumps({"base_branch": "main", "protected_paths": ["AGENTS.md"]}),
+    (conf / "config.json").write_text(json.dumps({"base_branch": "main", "repo": bare.as_posix(), "protected_paths": ["AGENTS.md"]}),
                                       encoding="utf-8")
     if checks_bytes is not None:
         (conf / "checks.sh").write_bytes(checks_bytes)
