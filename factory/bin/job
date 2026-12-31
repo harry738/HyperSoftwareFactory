@@ -203,6 +203,24 @@ def load(job_id):
     return json.loads(path.read_text())
 
 
+BUSY_SECONDS = 2
+
+
+def replace_when_free(tmp, path):
+    """tmp.replace(path), tried again for up to BUSY_SECONDS while another process holds either file.
+
+    Windows: an open file refuses the replace with winerror 5 or 32. Any other refusal is raised at once, and one that
+    lasts is raised at the end: job.json is then still the old one, whole."""
+    end = time.monotonic() + BUSY_SECONDS
+    while True:
+        try:
+            return tmp.replace(path)
+        except PermissionError as e:
+            if getattr(e, "winerror", None) not in (5, 32) or time.monotonic() >= end:
+                raise
+        time.sleep(0.02)
+
+
 def save(job):
     ci_class = job.pop("ci_class", None)  # why CI failed, logged on the stage change it caused and not kept
     why = job.pop("why", None)  # RM-003: why the job went back to review, logged the same way
@@ -211,7 +229,7 @@ def save(job):
     before = json.loads(path.read_text()) if path.exists() else {}
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(job, indent=2) + "\n")
-    tmp.replace(path)
+    replace_when_free(tmp, path)
     if (before.get("stage"), before.get("round")) != (job["stage"], job["round"]):
         log_event(job, before.get("stage"), ci_class, why)
     if before.get("stage") != job["stage"] and job["stage"] in kaizen.CLOSES:  # RM-110: after the event, never instead
