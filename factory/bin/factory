@@ -197,6 +197,8 @@ def onboard(source, name):
         held = proc.json_object(conf / "config.json")
     except ValueError as e:
         die(str(e))
+    if Path(source).exists() and held.get("repo") != source:  # a relative path would read as a GitHub owner/name
+        source = Path(os.path.abspath(source)).as_posix()
     if "repo" in held and held["repo"] != source:
         die(f'project "{name}" is already onboarded from {held["repo"]}, not {source}: pick another --name')
     by_git = "://" in source or source.startswith("git@") or Path(source).exists()
@@ -221,6 +223,7 @@ def onboard(source, name):
         (conf / "config.json").write_text(json.dumps({"repo": source, **config}, indent=2) + "\n")
     if problem := proc.containers_problem(HOME, json.loads((conf / "config.json").read_text())):
         die(f"{problem} ({conf / 'config.json'}); the central limits are in {HOME / 'config.json'}")
+    proc.use_repo(conf)
     create_labels(repo, json.loads((conf / "config.json").read_text()))
     print(f"Project {name}\n  config  {conf}\n  clone   {repo}\n")
     readiness(repo, conf)
@@ -398,6 +401,7 @@ def onboarded(name):
     repo, conf = HOME / "work" / name / "repo", HOME / "projects" / name
     if not repo.is_dir():
         die(f"{name} has no clone at {repo}; onboard it again")
+    proc.use_repo(conf)
     return repo, conf
 
 

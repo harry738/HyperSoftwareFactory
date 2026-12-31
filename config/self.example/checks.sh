@@ -3,7 +3,7 @@
 # $FACTORY_HOME/projects/<project>/checks.sh, and merge the keys in
 # config.overrides.json into the config.json that `factory onboard` wrote there.
 #
-# The gate runs it with the job's worktree as the working directory, so the tests
+# The gate runs it in a clean checkout of the job's commit, so the tests
 # run the branch's engine. Needs PyYAML (requirements.txt), and lsof on Linux.
 set -euo pipefail
 

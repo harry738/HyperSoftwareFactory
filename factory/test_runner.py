@@ -60,7 +60,7 @@ def test_all_three_roles_go_through_run_command_in_one_job():
     assert {"agent", "checks", "setup"} <= roles, made
     assert all(r["job"] == j["id"] for r in made), made
     assert sum(r["role"] == "agent" for r in made) == len(t.calls()) == 5, (made, len(t.calls()))
-    assert (t.HOME / "setup-ran.txt").read_text().split() == ["ran"], "setup.sh should run once"
+    assert (t.HOME / "setup-ran.txt").read_text().split() == ["ran"] * 2, "setup.sh should run once for the worktree and once for the gate"
 
 
 def test_run_gate_and_job_start_work_only_through_run_command():

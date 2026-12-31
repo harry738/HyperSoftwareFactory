@@ -63,7 +63,7 @@ def test_run_takes_an_issue_to_a_pr_waiting_for_the_operator():
     tools = reviewer[reviewer.index("--tools") + 1:reviewer.index("--allowedTools")]
     assert tools == ["Read", "Grep", "Glob", "Write"], tools  # the reviewer's own tools less its shell, and no others
     assert reviewer[reviewer.index("--max-turns") + 1] == "300" and reviewer[reviewer.index("--max-budget-usd") + 1] == "5"
-    assert (HOME / "setup-ran.txt").read_text().split() == ["ran"], "setup.sh should run once per worktree"
+    assert (HOME / "setup-ran.txt").read_text().split() == ["ran"] * 2, "setup.sh should run once for the worktree and once for the gate"
     assert not (HOME / "work" / "demo" / "repo" / "factory").exists(), "nothing of the factory belongs in the project's repo"
 
 
@@ -1210,7 +1210,12 @@ def test_onboard_derives_the_name_and_reads_the_default_branch():
     git("commit", "-q", "-m", "seed", cwd=seed)
     git("push", "-q", "origin", "HEAD:trunk", cwd=seed)
     source = origin.as_posix()
-    res = factory("onboard", source)
+    here = os.getcwd()
+    os.chdir(TMP)
+    try:  # stored in full: as typed, a path like work/alpha reads as a GitHub owner/name
+        res = factory("onboard", f"./{origin.name}")
+    finally:
+        os.chdir(here)
     assert res.returncode == 0, res.stdout + res.stderr
     path = HOME / "projects" / "second-demo" / "config.json"
     assert path.exists(), "the name was not derived from the source"

@@ -140,6 +140,10 @@ class Refused(Exception):
     pass
 
 
+class NeedsPerson(Refused):
+    """proc.NeedsPerson, as a refusal: this command exits with its code."""
+
+
 class BundleRefused(Refused):
     """docker mode: the commits from a job's clone failed their checks, so a person looks at the job."""
 
@@ -1129,13 +1133,12 @@ def head(job):
 def change(job):
     """The repository to read the job's change in, with its newest commit at head(job): the engine's clone in docker
     mode, and in local mode a clean copy, since the agent can write the worktree's .git."""
-    if DOCKER:
-        yield REPO
-        return
     try:
-        copy = proc.clean_copy(job["worktree"], CONFIG)
+        if DOCKER:
+            proc.one_merge_base(REPO, head(job), BASE)
+        copy = contextlib.nullcontext(REPO) if DOCKER else proc.clean_copy(job["worktree"], CONFIG)
     except RuntimeError as e:
-        raise Refused(str(e)) from None
+        raise (NeedsPerson if isinstance(e, proc.NeedsPerson) else Refused)(str(e)) from None
     with copy as path:
         yield path
 
@@ -1982,6 +1985,9 @@ def merge_alone(job):
             die(f"{job['id']}: the stop file cancelled the merge gate, so it stays in merging for the next run\n"
                 f"{gate.stderr.strip()}")
         file_flake_issue()
+        if gate.returncode == proc.NeedsPerson.EXIT:
+            print(gate.stderr.strip())  # only its last line, the gate's own, is posted
+            raise NeedsPerson(gate.stderr.strip().splitlines()[-1].removeprefix("gate: "))
         if gate.returncode != 0:
             return fail(f"The gate failed after syncing with {BASE}. "
                         f"See round-{job['round']}/merge-checks.md.\n\n{gate.stdout.strip()}")
@@ -3034,6 +3040,9 @@ def main(argv):
             print(f"{job['id']}: dev server on port {port(job, 1)}")
         else:
             die(f"bad arguments: {' '.join(argv)}\n\n{__doc__.strip()}")
+    except NeedsPerson as e:
+        print(f"job: {e}", file=sys.stderr)
+        sys.exit(proc.NeedsPerson.EXIT)
     except Refused as e:
         die(str(e))
 
