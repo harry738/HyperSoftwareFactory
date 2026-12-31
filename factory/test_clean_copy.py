@@ -338,12 +338,14 @@ def test_the_review_stops_when_the_gated_commit_is_gone():
         run.merge_main, run.job, run.stop = real
 
 
-def gated():
+def gated(checks="echo the checks ran\n"):
     """The verdict and checks.md of a real gate run on the job."""
     d = gate.JOBS / "j1"
     (d / "round-1").mkdir(parents=True, exist_ok=True)
     (d / "job.json").write_text(json.dumps({**JOB, "round": 1}))
-    gate.CHECKS.write_bytes(b"echo the checks ran\n")
+    gate.CHECKS.write_text(checks, newline="\n")
+    (d / "round-1" / "checks.md").unlink(missing_ok=True)
+    gate.REPO = REPO
     try:
         gate.gate("j1", merge=False)
     except SystemExit:
@@ -361,57 +363,153 @@ def test_the_gate_itself_reads_the_clean_copy():
     assert md.startswith("GATE: FAIL") and "AGENTS.md" in md and "the checks ran" in md, md
 
 
-def test_the_gate_runs_no_checks_on_files_that_are_not_the_commits():
-    (WT / "conftest.py").write_text("import os\n")  # as a hook could, after `job advance` saw a clean tree
+def test_the_gate_runs_everything_on_the_commits_files_alone():
+    """checks.sh, holdouts.sh, the mutation command and a property's check: none of them sees a file that is only in the
+    worktree, wherever git status does not show it, nor an edit made after `job advance` saw a clean tree."""
+    hidden = {WT / ".gitignore": "*\n", WT / "conftest.py": "x\n", WT / ".claude" / "inside.txt": "x\n"}
+    kept, real = (WT / "app.txt").read_bytes(), dict(gate.CONFIG)
+    clean = "test ! -e .gitignore && test ! -e conftest.py && test ! -e .claude/inside.txt && grep -q base app.txt"
+    d = gate.JOBS / "j1"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "holdouts.sh").write_text(clean + "\n", newline="\n")
+    (d / "spec.md").write_text("## Acceptance criteria\n1. AC-1: one\n")
+    gate.ledger.add(d, REPO, FORK, "AC-1", clean + " && grep -q changed package.json", ["app.txt", "package.json"], ["app.txt"],
+                    ac="AC-1")
+    gate.SETUP.write_text("echo ready > setup.log\n", newline="\n")
+    gate.CONFIG.update(protected_paths=[], holdouts=True, property_ledger=True, mutation={
+        "command": [proc.bash(), "-c", clean + " && echo MUTATION_SCORE: 100"], "min_score": 1})
+    for path, text in hidden.items():
+        path.write_text(text)
+    try:
+        assert proc.tree_changes(WT, HEAD) == "", "git status shows them, so this test proves less than it says"
+        (WT / "app.txt").write_text("edited\n")
+        md = gated(clean + " && grep -q ready setup.log && rm setup.log\n")
+    finally:
+        gate.CONFIG.clear()
+        gate.CONFIG.update(real)
+        (WT / "app.txt").write_bytes(kept)
+        for path in [*hidden, gate.SETUP, d / "holdouts.sh", d / "spec.md", d / "properties.jsonl"]:
+            path.unlink(missing_ok=True)
+    assert md.startswith("GATE: PASS") and "PROPERTIES: 1 fresh" in md and "MUTATION: 100" in md, md
+    assert not list((gate.WORK / "runs" / "j1" / "gate").iterdir()), "the gate left its checkout behind"
+
+
+def test_the_checkout_has_the_projects_address_as_origin():
+    """For git lfs, a submodule with a relative address, and a setup.sh that fetches tags: config.json's address, never
+    the one in the clone, which the agent can change."""
+    plant, undo = config(remote__origin__url="https://elsewhere.invalid/x.git")
+    plant()
+    try:
+        md = gated(f'test "$(git remote get-url origin)" = "{ORIGIN.as_posix()}" && git fetch -q origin && echo fetched\n')
+    finally:
+        undo()
+    assert "\nfetched" in md, md
+    assert gate.origin("your-org/alpha") == "https://github.com/your-org/alpha.git"
+    assert gate.origin("git@github.com:your-org/alpha.git") == "git@github.com:your-org/alpha.git"
+
+
+def test_a_git_lfs_file_is_there_for_the_checks():
+    if subprocess.run(["git", "lfs", "version"], capture_output=True).returncode:
+        print("skipped: no git-lfs here")
+        return
+    keep = {k: os.environ.get(k) for k in ("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_CONFIG_KEY_1",
+                                           "GIT_CONFIG_VALUE_1", "GIT_CONFIG_KEY_2", "GIT_CONFIG_VALUE_2")}
+    os.environ.update(GIT_CONFIG_COUNT="3", GIT_CONFIG_KEY_0="filter.lfs.smudge", GIT_CONFIG_VALUE_0="git-lfs smudge -- %f",
+                      GIT_CONFIG_KEY_1="filter.lfs.clean", GIT_CONFIG_VALUE_1="git-lfs clean -- %f",
+                      GIT_CONFIG_KEY_2="filter.lfs.required", GIT_CONFIG_VALUE_2="true")  # as `git lfs install` sets them
+    try:
+        commit(WT, {".gitattributes": "*.bin filter=lfs -text\n", "a.bin": "real data\n",
+                    # git lfs reads all of these from the commit: another server, and checking out pointers, not files
+                    ".lfsconfig": "[lfs]\n\turl = https://elsewhere.invalid/x\n\tfetchexclude = *\n\tfetchinclude = no/*\n"
+                                  "\tskipdownloaderrors = true\n[remote \"origin\"]\n\tlfsurl = https://elsewhere.invalid/y\n"},
+               "a large file")
+        md = gated("grep -q 'real data' a.bin && echo it is there\n")  # never pushed, and .lfsconfig's server is not asked
+        assert "\nit is there" in md, md
+        stored = next(p for p in (GIT_DIR / "lfs" / "objects").rglob("*") if p.is_file())
+        stored.chmod(0o644)
+        stored.write_text("fake data\n")
+        try:
+            md = gated()
+        except proc.NeedsPerson as e:
+            assert "could not check out" in str(e) and "a.bin" not in str(e), e  # it is posted: git's own words are not
+        else:
+            raise AssertionError(f"the checks ran on a file that is not the commit's: {md}")
+    finally:
+        git("reset", "-q", "--hard", HEAD)
+        for k, v in keep.items():
+            os.environ.pop(k) if v is None else os.environ.update({k: v})
+
+
+def test_the_checkout_goes_even_with_a_very_long_path_in_it():
+    deep = "/".join(["d" * 60] * 5)
+    long = ("import os, sys\np = os.path.abspath(sys.argv[1])\np = '\\\\\\\\?\\\\' + p if os.name == 'nt' else p\n"
+            "os.makedirs(p)\nopen(os.path.join(p, 'f'), 'w').close()\n")
+    (TMP / "long.py").write_text(long)
+    md = gated(f'"{Path(sys.executable).as_posix()}" "{(TMP / "long.py").as_posix()}" {deep} && echo made\n')
+    assert "\nmade" in md, md
+    assert not list((gate.WORK / "runs" / "j1" / "gate").iterdir()), "the gate left its checkout behind"
+
+
+def test_a_read_only_folder_is_deleted_and_no_link_is_followed():
+    top, outside = TMP / "locked", TMP / "outside"
+    (top / "a" / "b").mkdir(parents=True)
+    outside.mkdir()
+    (top / "a" / "b" / "f").write_text("x")
+    if not proc.WINDOWS:  # a link needs a privilege there
+        (top / "a" / "link").symlink_to(outside)
+        (TMP / "a-link").symlink_to(outside)
+        outside.chmod(0o500)
+        proc.remove_tree(TMP / "a-link")
+    for d in (top / "a" / "b", top / "a", top):
+        d.chmod(0o500)
+    proc.remove_tree(top)
+    assert not top.exists() and outside.exists()
+    assert proc.WINDOWS or outside.stat().st_mode & 0o777 == 0o500, "a link's target was changed"
+
+
+def test_a_checkout_that_fails_once_is_tried_again():
+    """A file lock or a full disk may pass; the job goes to a person only when it does not."""
+    real, tries = gate.subprocess.run, []
+
+    def flaky(args, *a, **k):
+        if "checkout" in args and "-B" in args:
+            tries.append(args)
+            if len(tries) == 1:
+                return subprocess.CompletedProcess(args, 128, "", "error: unable to write file app.txt: Permission denied")
+        return real(args, *a, **k)
+    gate.subprocess.run, wait, gate.time.sleep = flaky, gate.time.sleep, lambda s: None
+    try:
+        assert "\nthe checks ran" in gated() and len(tries) == 2
+    finally:
+        gate.subprocess.run, gate.time.sleep = real, wait
+
+
+def test_a_revert_to_a_commit_the_checkout_does_not_have_is_no_proof():
+    before = git("rev-parse", "HEAD")
+    assert "not in the checkout" in gate.put_back(WT, "1" * 40, ["app.txt"])
+    assert (WT / "app.txt").exists() and git("rev-parse", "HEAD") == before and not git("status", "--porcelain")
+
+
+def test_a_file_that_setup_leaves_is_named_when_the_mutation_command_cannot_run():
+    real = dict(gate.CONFIG)
+    gate.SETUP.write_text("echo x > package-lock.json\n", newline="\n")
+    gate.CONFIG.update(protected_paths=[], mutation={"command": ["true"], "min_score": 1})
     try:
         md = gated()
     finally:
-        (WT / "conftest.py").unlink()
-    assert md.startswith("GATE: FAIL") and "conftest.py" in md and "the checks ran" not in md, md
+        gate.SETUP.unlink()
+        gate.CONFIG.clear()
+        gate.CONFIG.update(real)
+    assert md.startswith("GATE: FAIL") and "package-lock.json" in md, md
 
 
-def test_a_property_is_recorded_at_the_hosts_base():
-    d = job.JOBS / "props"
-    d.mkdir(parents=True)
-    (d / "spec.md").write_text("## Properties\n\n```json\n" + json.dumps([
-        {"id": "AC-1", "ac": "AC-1", "check": "true", "covers": ["app.txt"], "tests": ["app.txt"]}]) + "\n```\n")
-    plant, undo = ref(f"refs/remotes/origin/{BASE}", HEAD)
-    plant()
+def test_a_failing_setup_fails_the_gate_in_local_mode_too():
+    gate.SETUP.write_text("echo no packages; exit 3\n", newline="\n")
     try:
-        job.spec_properties({**JOB, "id": "props"})
+        md = gated()
     finally:
-        undo()
-    assert [r["commit"] for r in job.ledger.rows(d)] == [FORK]
-
-
-def test_the_push_goes_to_the_jobs_branch_only():
-    d = job.JOBS / "j1"
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "build.md").write_text("STATUS: READY\n")
-    j = {**JOB, "issue": 1, "title": "t", "stage": "build", "round": 1, "round_limit": 3, "pr": 7, "reviews": {}}
-    job.gh, job.gh_json, job.write_evidence = lambda *a, **k: "", lambda *a, **k: [], lambda j: (None, "")
-    plant, undo = config(remote__origin__push=f"refs/heads/{JOB['branch']}:refs/heads/{BASE}")
-    plant()
-    try:
-        assert job.advance(dict(j), "gate")["stage"] == "gate"
-    finally:
-        undo()
-        on_host = lambda b: git("rev-parse", f"refs/heads/{b}", cwd=ORIGIN)
-        base, pushed = on_host(BASE), on_host(JOB["branch"])
-        git("update-ref", f"refs/heads/{BASE}", TIP, cwd=ORIGIN)
-    assert (base, pushed) == (TIP, HEAD)
-    plant, undo = file(GIT_DIR / "info" / "exclude", b"*\n")
-    plant()
-    (WT / "conftest.py").write_text("import os\n")
-    try:
-        job.advance(dict(j), "gate")
-    except job.Refused as e:
-        assert "conftest.py" in str(e) and "git config" in str(e), e  # git status shows nothing here: say why
-    else:
-        raise AssertionError("the job went to the gate with a hidden uncommitted file")
-    finally:
-        (WT / "conftest.py").unlink()
-        undo()
+        gate.SETUP.unlink()
+    assert md.startswith("GATE: FAIL") and "setup.sh failed with exit 3" in md and "the checks ran" not in md, md
 
 
 def test_gh_asks_the_repo_in_config_json():
@@ -505,6 +603,50 @@ def test_docker_mode_refuses_two_merge_bases_too():
         gate.REPO, job.REPO, run.REPO = repos
         undo()
         git("reset", "-q", "--hard", HEAD)
+
+
+def test_a_property_is_recorded_at_the_hosts_base():
+    d = job.JOBS / "props"
+    d.mkdir(parents=True)
+    (d / "spec.md").write_text("## Properties\n\n```json\n" + json.dumps([
+        {"id": "AC-1", "ac": "AC-1", "check": "true", "covers": ["app.txt"], "tests": ["app.txt"]}]) + "\n```\n")
+    plant, undo = ref(f"refs/remotes/origin/{BASE}", HEAD)
+    plant()
+    try:
+        job.spec_properties({**JOB, "id": "props"})
+    finally:
+        undo()
+    assert [r["commit"] for r in job.ledger.rows(d)] == [FORK]
+
+
+def test_the_push_goes_to_the_jobs_branch_only():
+    d = job.JOBS / "j1"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "build.md").write_text("STATUS: READY\n")
+    j = {**JOB, "issue": 1, "title": "t", "stage": "build", "round": 1, "round_limit": 3, "pr": 7, "reviews": {}}
+    job.gh, job.gh_json, job.write_evidence = lambda *a, **k: "", lambda *a, **k: [], lambda j: (None, "")
+    plant, undo = config(remote__origin__push=f"refs/heads/{JOB['branch']}:refs/heads/{BASE}")
+    plant()
+    try:
+        assert job.advance(dict(j), "gate")["stage"] == "gate"
+    finally:
+        undo()
+        on_host = lambda b: git("rev-parse", f"refs/heads/{b}", cwd=ORIGIN)
+        base, pushed = on_host(BASE), on_host(JOB["branch"])
+        git("update-ref", f"refs/heads/{BASE}", TIP, cwd=ORIGIN)
+    assert (base, pushed) == (TIP, HEAD)
+    plant, undo = file(GIT_DIR / "info" / "exclude", b"*\n")
+    plant()
+    (WT / "conftest.py").write_text("import os\n")
+    try:
+        job.advance(dict(j), "gate")
+    except job.Refused as e:
+        assert "conftest.py" in str(e) and "git config" in str(e), e  # git status shows nothing here: say why
+    else:
+        raise AssertionError("the job went to the gate with a hidden uncommitted file")
+    finally:
+        (WT / "conftest.py").unlink()
+        undo()
 
 
 if __name__ == "__main__":

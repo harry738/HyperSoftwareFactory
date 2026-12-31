@@ -7,9 +7,9 @@ Usage:
   gate --hook              builder SubagentStop hook: run the checks once, exit 2 on failure
   gate --checks            run the checks in the current folder, as the builder does
 
-The gate runs the project's checks.sh inside the job's worktree (in docker mode,
-a clean checkout of its commit), so a branch can't change the checks it is
-judged by. It also fails when the
+The gate runs the project's checks.sh on a clean checkout of the job's commit, so
+a branch can't change the checks it is judged by, and a file that is only in the
+job's worktree can't change their result. It also fails when the
 branch adds, modifies, deletes or renames a file matching config.json
 `protected_paths` or `risk_tiers` "1" (fnmatch patterns, where `*` also matches
 `/`, matched case-insensitively with `\\` read as `/` and `.`/`..` collapsed; a symlink
@@ -26,8 +26,13 @@ checks.md starts with GATE, FLAKY when it flaked, COMMIT and CHECKS_SHA256: the
 sha256 of the project's checks.sh snapshot the gate ran (RM-108). With holdouts on,
 a HOLDOUTS line follows it: PASS, FAIL (exit N) or not run (RM-091).
 
-With `runner` "docker", the gate never runs in the builder's working copy. The
-commit and the protected paths are read from the job's branch in the engine's
+In local mode the checkout is a new folder in runs/<job>/gate, fetched from the
+clean copy the change is read in (proc.clean_copy). It has the job's branch,
+origin/<base> and the project's address as origin, and no tags or other branches.
+The project's setup.sh runs in it first, when there is one, then everything else
+below, and it is deleted when the gate ends. `--checks` and `--hook` run in the worktree, as the builder does.
+
+With `runner` "docker" the commit and the protected paths are read from the job's branch in the engine's
 own clone, where `job` imported the job's commits; no git runs in the job's
 clone. The gate fetches the job's branch and origin/<base> from the engine's
 clone into a new, clean working copy, runs/<job>/gate/work, and checks out that
@@ -73,7 +78,8 @@ only its exit code. A failing or missing holdouts.sh fails the gate. No builder 
 Each checks.sh, setup.sh and holdouts.sh run is cancelled when the project's stop file (work/<project>/stop) appears or when it
 runs past `stage_timeout_minutes`: its whole process tree is killed and the checks lock released. A stop ends the
 gate with exit 2 and no verdict, so the job stays in its stage (gate, or merging for `job merge`'s gate) for the
-next run. A run past the time limit is a failed check (exit 124 in checks.md), not run a second time. When the
+next run. Exit 3 is no verdict either, but no later run changes it, so the job goes to a person: the branch does not have
+one merge base with the base branch, or git cannot check out its commit. A run past the time limit is a failed check (exit 124 in checks.md), not run a second time. When the
 gate stopped the first checks.sh run at the limit, no protected path changed and setup.sh did not fail, the timeout is
 the only failure: checks.md (not merge-checks.md) gets a header line
 `TIMEOUT: {"limit_minutes": <stage_timeout_minutes>, "seconds": <the run's duration>}`, and `job advance` then stops
@@ -81,7 +87,7 @@ the job for a person, stopped in gate, instead of starting a build round. A chec
 no TIMEOUT line.
 
 With config.json `mutation` ({"command": [argv], "min_score": n}, RM-090; off when missing), the gate runs that
-command in the job's working copy once checks.sh has passed, under the same checks lock, takes the score from its
+command in the gate's checkout once checks.sh has passed, under the same checks lock, takes the score from its
 last `MUTATION_SCORE: <n>` line, and fails when the command fails, prints no score, or scores below min_score, or
 when the copy is not clean at the checked commit before or after it ran (the changed files are named in checks.md,
 not reverted); checks.md gets a MUTATION line. Before it runs, the gate writes the lines the job touched (the candidate
@@ -92,7 +98,7 @@ An invalid block stops the gate with exit 2.
 When the job has a property ledger (RM-111, jobs/<job>/properties.jsonl), checks.md gets a
 PROPERTIES line after CHECKS_SHA256 (and HOLDOUTS): the ledger's states at the commit, plus spec AC ids with no
 property row as missing, or `unreadable (<why>)`. In local mode, under the condition that lets holdouts run, the gate
-runs each property's check at the head as a one-line script in the worktree under the checks lock, on a clean tree
+runs each property's check at the head as a one-line script in the gate's checkout under the checks lock, on a clean tree
 only, and records a head result. A property that passed and never failed under its check gets one revert run (its
 covers minus tests checked out at the merge-base, then put back); a fail there is recorded before the head row. A
 covers path other than tests absent at the merge-base and the head records an invalid fail instead. A tree not clean
@@ -150,7 +156,6 @@ DOCKER = proc.runner() == "docker"
 STOP = WORK / "stop"  # the project's stop file, as `factory loop` reads it
 TIMEOUT = CONFIG.get("stage_timeout_minutes", 60) * 60
 TIMED_OUT = 124
-NOT_RUN = 125  # the worktree was not the commit the gate judges
 
 
 class Stopped(Exception):
@@ -245,14 +250,15 @@ def finish(p, name):
 
 
 def run_mutation(worktree, env, command, commit):
-    """RM-090: the project's mutation command in the job's working copy, under the worktree's checks lock and on a
+    """RM-090: the project's mutation command in the gate's checkout, under its checks lock and on a
     clean tree at `commit` (mutation tools rewrite sources in place). Returns (exit code, log, score, problem): the
     score is the number on the last `MUTATION_SCORE: <n>` line, or None when the command failed, printed none, or
     `problem` says the tree was not clean at `commit` before or after it ran; changed files are named, not reverted."""
     with open(git_dir(worktree) / "factory-checks.lock", "w") as f:
         proc.lock(f)
         if clean_head(worktree) != commit:
-            return None, "", None, f"the working copy was not clean at {commit[:7]}, so it did not run"
+            return None, "", None, (f"the working copy was not clean at {commit[:7]}, so it did not run"
+                                    f"{left_behind(worktree, commit)}")
         try:
             # local mode only (docker mode runs run_mutation_docker), where run_command is subprocess.Popen unchanged
             p = proc.run_command("checks", Path(worktree).name, command, worktree, env, stdout=subprocess.PIPE,
@@ -319,23 +325,55 @@ def clean_head(worktree):
     return None if proc.tree_changes(worktree, head) else head
 
 
-def clean_checkout(job, commit):
-    """docker mode: a new repository at runs/<job>/gate/work holding only the job's branch and origin/<base> from the
-    engine's clone, with `commit` checked out on the job's branch, for the gate's setup.sh and checks.sh. Fetched, so
-    nothing is hard-linked to the engine's clone, and no other job's branch is in it. The engine runs git in it only
-    here, before any job container has seen it."""
-    path, base, branch = WORK / "runs" / job["id"] / "gate" / "work", CONFIG["base_branch"], job["branch"]
-    proc.remove_tree(path.parent)
-    path.mkdir(parents=True)
-    git(path, "init", "-q")
-    git(path, "fetch", "-q", "--no-tags", REPO.as_posix(), f"+refs/heads/{branch}:refs/heads/{branch}",
+def origin(repo):
+    """The git address of config.json's `repo`, for a setup.sh that fetches and for a submodule's relative address."""
+    host = os.environ.get("GH_HOST") or "github.com"
+    return f"https://{host}/{repo}.git" if re.fullmatch(r"[\w.-]+/[\w.-]+", repo) else repo
+
+
+def clean_checkout(job, commit, path=None, copy=None):
+    """A new repository holding only the job's branch and origin/<base>, with `commit` checked out on the job's branch, for
+    the gate's setup.sh and checks.sh. Fetched, so nothing is hard-linked to where it came from, and no other job's
+    branch is in it. docker mode: at runs/<job>/gate/work, from the engine's clone; the engine runs git in it only
+    here, before any job container has seen it. local mode: at `path`, from the clean copy of the change, with the
+    project's address as its origin."""
+    base, branch = CONFIG["base_branch"], job["branch"]
+    if path is None:
+        path = WORK / "runs" / job["id"] / "gate" / "work"
+        proc.remove_tree(path.parent)
+        path.mkdir(parents=True)
+    git(path, "init", "-q", f"--object-format=sha{256 if len(commit) == 64 else 1}")
+    git(path, "config", "core.longpaths", "true")  # Windows: this path may be longer than the worktree's
+    if copy:  # git lfs takes each file from the clone and checks its hash. Set here, as the commit's .lfsconfig may name a
+        # server, or have it leave pointers in place of files: a repository's own settings come first
+        git(path, "remote", "add", "origin", origin(CONFIG["repo"]))
+        git(path, "remote", "add", "clone", REPO.as_posix())
+        for key, value in {"remote.lfsdefault": "clone", "lfs.url": REPO.as_posix(), "lfs.fetchinclude": "",
+                           "lfs.fetchexclude": "", "lfs.skipdownloaderrors": "false"}.items():
+            git(path, "config", key, value)
+    git(path, "fetch", "-q", "--no-tags", copy or REPO.as_posix(),
+        f"+refs/heads/{'change' if copy else branch}:refs/heads/{branch}",
         f"+refs/remotes/origin/{base}:refs/remotes/origin/{base}")
-    git(path, "checkout", "-q", "-B", branch, commit)
-    return path
+    for attempt in (1, 2):  # -f: the first may have written some of the files
+        done = subprocess.run(["git", "checkout", "-q", "-f", "-B", branch, commit], cwd=path, capture_output=True, text=True)
+        if not done.returncode:
+            return path
+        print(done.stderr.strip(), file=sys.stderr)
+        if attempt == 1:  # a Windows file lock passes
+            time.sleep(5)
+    raise proc.NeedsPerson(f"git could not check out the job's commit {commit[:7]}, for example because a git lfs file of it is not "
+                           "in the clone or the disk is full. The run's log has what git said; `job retry <job>` tries again")
+
+
+def discard(checkout):
+    """Delete local mode's checkout. Windows keeps a folder that a program the checks left running is still in."""
+    proc.remove_tree(checkout)
+    if checkout.exists():
+        print(f"gate: warning: could not delete {checkout}; it goes when the job ends", file=sys.stderr)
 
 
 def run_setup(job_id, checkout):
-    """docker mode: the project's setup.sh on the gate's clean checkout, in a new job container. Returns (exit code,
+    """The project's setup.sh on the gate's clean checkout, in docker mode in a new job container. Returns (exit code,
     log, seconds)."""
     p = proc.run_command("setup", job_id, [bash(), SETUP.as_posix()], checkout, stage="setup-gate",
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=not proc.WINDOWS)
@@ -402,12 +440,11 @@ def verify_snapshot(snap, expected):
         die("checks.sh snapshot changed during the gate run")
 
 
-def run_checks(worktree, capture=True, env=None, values=None, job_id=None, script=None, commit=None):
-    """Returns (exit code, log, seconds running, seconds waiting for the lock). In local mode they do not run when
-    the worktree is not `commit`: a git hook can write there after `job advance` saw a clean one. `values` are the variables the
+def run_checks(worktree, capture=True, env=None, values=None, job_id=None, script=None):
+    """Returns (exit code, log, seconds running, seconds waiting for the lock). `values` are the variables the
     gate sets, for docker mode's container; env already carries them for a local run."""
     script = Path(CHECKS if script is None else script)
-    if DOCKER:  # the gate's clean checkout, which the launcher mounts for job_id: no lock or pass marker needed
+    if DOCKER or job_id:  # the gate's clean checkout, in docker mode mounted for job_id: no lock or pass marker needed
         p = proc.run_command("checks", job_id or Path(worktree).name, [bash(), script.as_posix()], worktree, env,
                              values=values, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                              start_new_session=not proc.WINDOWS)
@@ -422,9 +459,6 @@ def run_checks(worktree, capture=True, env=None, values=None, job_id=None, scrip
         proc.lock(f)
         start = time.monotonic()
         head = clean_head(worktree)
-        if commit and head != commit:
-            left = left_behind(worktree, commit)
-            return NOT_RUN, f"gate: checks.sh did not run: the worktree is not {commit[:7]}{left}\n", 0, int(start - asked)
         pipe = subprocess.PIPE if capture else None  # one pipe for both streams: the log keeps the order they were written
         p = proc.run_command("checks", Path(worktree).name, [bash(), script.as_posix()], worktree, env,
                              values=values, stdout=pipe, stderr=subprocess.STDOUT if capture else None, text=True,
@@ -561,6 +595,8 @@ def put_back(worktree, commit, paths):
     """Each path as it is at commit, or removed when commit lacks it. --no-overlay: a file under a covered folder that
     commit lacks goes too; --literal-pathspecs: a path is never read as pathspec magic; rm -f: a path the revert staged
     goes too. Returns None, or what git said when it failed (never die(): the caller turns it into a problem)."""
+    if subprocess.run(["git", "cat-file", "-e", f"{commit}^{{commit}}"], cwd=worktree, capture_output=True).returncode:
+        return f"{commit[:7]} is not in the checkout"  # else every path would look absent there and be removed
     for path in paths:
         args = (["checkout", "-q", "--no-overlay", commit] if at(worktree, commit, path)
                 else ["rm", "-r", "-q", "-f", "--ignore-unmatch"])
@@ -572,7 +608,7 @@ def put_back(worktree, commit, paths):
 
 
 def run_property(worktree, env, check, commit, revert=None):
-    """RM-111, local mode: one property check as a one-line script, in the job's worktree under its checks lock, only
+    """RM-111, local mode: one property check as a one-line script, in the gate's checkout under its checks lock, only
     on a clean tree at `commit`. revert (merge-base, paths): those paths are put back to the merge-base for the run
     and to `commit` after it. Returns (exit code, None), or (None, problem) when the tree was not clean before or
     after: then no result counts."""
@@ -630,7 +666,7 @@ def fresh_run_docker(job, env, check, commit, revert=None):
     try:
         try:
             checkout = clean_checkout(job, commit)
-        except (SystemExit, OSError):  # git() die()s: a checkout that cannot be built records nothing
+        except (SystemExit, OSError, RuntimeError):  # git() die()s: a checkout that cannot be built records nothing
             return None, "the fresh checkout could not be built"
         if not revert:
             return run_property_docker(job["id"], checkout, env, check)
@@ -749,6 +785,11 @@ def passed_on_head(worktree):
 
 
 def gate(job_id, merge):
+    with contextlib.ExitStack() as at_end:
+        judge(job_id, merge, at_end)
+
+
+def judge(job_id, merge, at_end):
     job = json.loads((JOBS / job_id / "job.json").read_text())
     worktree = job["worktree"]
     if job["round"] < 1:
@@ -784,8 +825,14 @@ def gate(job_id, merge):
                       f"MUTATION_LINES_SHA256: {hashlib.sha256(data).hexdigest()}")
     with checks_snapshot() as (checks_snap, checks_sha256):  # RM-108: hash and run the same bytes
         try:
-            checkout = clean_checkout(job, commit) if DOCKER else worktree
-            if DOCKER and SETUP.exists():
+            if DOCKER:
+                checkout = clean_checkout(job, commit)
+            else:  # never the worktree: what git status cannot see there would be checked and is not in the commit
+                fresh = WORK / "runs" / job_id / "gate" / str(time.time_ns())  # not mkdtemp: only this user could read it
+                fresh.mkdir(parents=True)
+                at_end.callback(discard, fresh)
+                checkout = clean_checkout(job, commit, fresh, copy.name)
+            if SETUP.exists():
                 setup = run_setup(job_id, checkout)
                 (round_dir / f"{name}-setup.log").write_text(setup[1])
             if setup and setup[0] != 0:  # nothing to check: the gate fails on the setup's exit code
@@ -793,9 +840,9 @@ def gate(job_id, merge):
             else:
                 verify_snapshot(checks_snap, checks_sha256)
                 code, log, seconds, waited = run_checks(checkout, env=env, values=NO_CACHE, job_id=job_id,
-                                                        script=checks_snap, commit=commit)  # the gate's own run
+                                                        script=checks_snap)  # the gate's own run
                 # once more, same environment and checkout: a flake is not the change's fault. Not after a timeout.
-                if code not in (0, TIMED_OUT, NOT_RUN) and not protected:
+                if code not in (0, TIMED_OUT) and not protected:
                     verify_snapshot(checks_snap, checks_sha256)
                     retry = run_checks(checkout, env=env, values=NO_CACHE, job_id=job_id, script=checks_snap)
                 verify_snapshot(checks_snap, checks_sha256)
@@ -818,7 +865,7 @@ def gate(job_id, merge):
     flaky = retry is not None and retry[0] == 0
     passed = code == 0 or (flaky and pass_flake) or bool(overridden)
     holdouts_ok = not proc.holdouts_on(CONFIG) or (holdout is not None and holdout[0] == 0)  # fail closed
-    if mutation and not DOCKER and passed and holdouts_ok and not protected and not setup_failed:  # the job's worktree
+    if mutation and not DOCKER and passed and holdouts_ok and not protected and not setup_failed:
         mutated = run_mutation(checkout, {**env, "FACTORY_MUTATION_LINES": str(lines_file)}, mutation["command"], commit)
     if mutated:
         (round_dir / f"{name}-mutation.log").write_text(mutated[1] + (f"\ngate: {mutated[3]}\n" if mutated[3] else ""))

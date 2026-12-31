@@ -352,9 +352,8 @@ def test_the_gate_on_one_job_from_fresh_to_dirty_to_stale_to_malformed():
     assert "properties: FAIL" not in out, out
     stray.write_text("x")
     assert_advisory(case, "2 fresh")  # why the state alone is not enough
-    (case.repo / "stray.txt").unlink()
     assert assert_fails(case) == "FAIL AC-1 not run, AC-2 not run"  # an older pass does not stand in for a run
-    (case.repo / "stray.txt").unlink()
+    assert not (case.repo / "stray.txt").exists(), "the gate's checks ran in the job's worktree"
     stray.unlink()
     commit(case.repo, "x = 3\n")  # the covered code moved past the last pass, and the check now fails
     assert assert_fails(case) == "FAIL AC-1 stale, AC-2 stale"

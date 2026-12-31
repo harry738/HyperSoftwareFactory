@@ -11,12 +11,10 @@ import os
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 BIN = Path(__file__).resolve().parent / "bin"
 sys.path.insert(0, str(BIN))
-import proc
 from testgit import run_git  # noqa: E402
 
 
@@ -82,41 +80,25 @@ def test_checks_edit_between_attempts_still_runs_hashed_snapshot():
         assert b"ran-v2" in (conf / "checks.sh").read_bytes(), "checks.sh on disk was edited after snapshot"
 
 
-def test_checks_edit_during_lock_wait_still_runs_hashed_snapshot_and_cleans_up():
-    with tempfile.TemporaryDirectory(prefix="i327-lock-") as d:
+def test_checks_edit_during_setup_still_runs_hashed_snapshot_and_cleans_up():
+    with tempfile.TemporaryDirectory(prefix="i327-setup-") as d:
         tmp = Path(d)
-        v1 = b'#!/usr/bin/env bash\necho "lock-v1"\nexit 0\n'
-        v2 = b'#!/usr/bin/env bash\necho "lock-v2"\nexit 1\n'
-        home, conf, jobs, clone = setup_project(tmp, v1)
+        v1 = b'#!/usr/bin/env bash\necho "setup-v1"\nexit 0\n'
+        home, conf, jobs, _ = setup_project(tmp, v1)
         want = hashlib.sha256(v1).hexdigest()
+        (conf / "setup.sh").write_bytes(b'printf \'echo "setup-v2"\\nexit 1\\n\' > "$TARGET_CHECKS"\n')
         snap_root = tmp / "gate-tmp"
         snap_root.mkdir()
-        git_dir = Path(git(clone, "rev-parse", "--absolute-git-dir").stdout.strip())
-        lock_file = (git_dir / "factory-checks.lock").open("w")
-        proc.lock(lock_file)
-        env = gate_env(home, {"TMPDIR": str(snap_root), "TEMP": str(snap_root), "TMP": str(snap_root)})
-        p = subprocess.Popen([sys.executable, str(BIN / "gate"), "j1"], env=env,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        try:
-            deadline = time.monotonic() + 15
-            found = None
-            while time.monotonic() < deadline and p.poll() is None:
-                hits = list(snap_root.glob("factory-checks-*/checks.sh"))
-                if hits and hits[0].read_bytes() == v1:
-                    found = hits[0]
-                    break
-                time.sleep(0.05)
-            assert found is not None, f"snapshot did not appear in {snap_root} (poll={p.poll()})"
-            (conf / "checks.sh").write_bytes(v2)
-        finally:
-            lock_file.close()
-        out, err = p.communicate(timeout=30)
-        assert p.returncode == 0, out + err
+        env = gate_env(home, {"TMPDIR": str(snap_root), "TEMP": str(snap_root), "TMP": str(snap_root),
+                              "TARGET_CHECKS": (conf / "checks.sh").as_posix()})
+        res = subprocess.run([sys.executable, str(BIN / "gate"), "j1"], env=env, capture_output=True, text=True)
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert b"setup-v2" in (conf / "checks.sh").read_bytes(), "setup.sh did not edit checks.sh"
         rnd = jobs / "j1" / "round-1"
         md = (rnd / "checks.md").read_text(encoding="utf-8")
         log = (rnd / "checks.log").read_text(encoding="utf-8")
         assert md.startswith("GATE: PASS\n") and f"\nCHECKS_SHA256: {want}\n" in md, md
-        assert "lock-v1" in log and "lock-v2" not in log, log
+        assert "setup-v1" in log and "setup-v2" not in log, log
         assert not list(snap_root.glob("factory-checks-*")), "snapshot temp dir was not cleaned up"
 
 

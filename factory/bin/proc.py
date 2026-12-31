@@ -49,6 +49,7 @@ Hanging up, by killing this process, kills the container.
 """
 
 import collections
+import contextlib
 import hashlib
 import json
 import os
@@ -1834,7 +1835,16 @@ def remove_tree(path):
     """Delete a folder a job container wrote, such as a job's clone or the gate's clean checkout. Safe to repeat, and
     it never raises. A link in it is deleted, never followed, and nothing is chmod-ed through one."""
     path = Path(path)
-    if path.exists() and not WINDOWS:  # no handler that could chmod through a link
+    if path.is_symlink():
+        return
+    if WINDOWS and not str(path).startswith("\\\\"):  # else Windows deletes no path over 260 characters, and git makes them
+        path = Path("\\\\?\\" + os.path.abspath(path))
+    if path.exists() and not WINDOWS:
+        for top, names, _ in os.walk(path):  # it follows no link; a read-only folder keeps what is in it
+            for name in (top, *(os.path.join(top, n) for n in names)):
+                with contextlib.suppress(OSError):
+                    if not os.path.islink(name):
+                        os.chmod(name, 0o700)
         shutil.rmtree(path, ignore_errors=True)
     elif path.exists():  # Windows: a clone's git objects are read-only files, which Windows will not delete as they are
         def writable(func, name, _):

@@ -63,7 +63,7 @@ def test_run_takes_an_issue_to_a_pr_waiting_for_the_operator():
     tools = reviewer[reviewer.index("--tools") + 1:reviewer.index("--allowedTools")]
     assert tools == ["Read", "Grep", "Glob", "Write"], tools  # the reviewer's own tools less its shell, and no others
     assert reviewer[reviewer.index("--max-turns") + 1] == "300" and reviewer[reviewer.index("--max-budget-usd") + 1] == "5"
-    assert (HOME / "setup-ran.txt").read_text().split() == ["ran"], "setup.sh should run once per worktree"
+    assert (HOME / "setup-ran.txt").read_text().split() == ["ran"] * 2, "setup.sh should run once for the worktree and once for the gate"
     assert not (HOME / "work" / "demo" / "repo" / "factory").exists(), "nothing of the factory belongs in the project's repo"
 
 
