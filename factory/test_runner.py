@@ -173,6 +173,12 @@ def test_a_run_without_a_runner_is_refused_and_says_how_to_set_it():
             assert not list(t.JOBS.glob("002-*")) and len(t.calls()) == before, "the run must not start"
         rows = {r["id"]: r for r in json.loads(t.factory("check", "demo", "--json").stdout)}
         assert not rows["runner"]["ok"] and str(conf) in rows["runner"]["fix"], rows["runner"]
+        for value in ('"dokcer"', "null"):  # a run refuses these too, so readiness must not pass them (#657 review)
+            conf.write_text('{"runner": %s}' % value)
+            res = t.factory("run", "demo")
+            assert res.returncode != 0 and value in res.stdout + res.stderr, (value, res.stdout + res.stderr)
+            rows = {r["id"]: r for r in json.loads(t.factory("check", "demo", "--json").stdout)}
+            assert not rows["runner"]["ok"] and value in rows["runner"]["fix"], (value, rows["runner"])
     finally:
         conf.write_text(t.LOCAL)
         t.gh_state(lambda s: s["issues"][1].update(labels=[]))

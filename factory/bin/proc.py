@@ -516,18 +516,22 @@ def central_config(home=None):
 
 
 def runner_problem(conf, home=None):
-    """Why a run may not start when the central config names no runner (RM-005), or None. Read as local, a missing or
-    misspelled key would run every agent on this machine, unisolated, and say nothing."""
-    return None if "runner" in conf else (
-        f"set \"runner\" in {Path(home or os.environ['FACTORY_HOME']) / 'config.json'}: \"docker\" runs each stage in its own "
-        "container, \"local\" runs agents on this machine with no isolation")
+    """Why a run may not start on the central config's `runner` (RM-005): not set, or not a mode in RUNNERS. None when
+    it is fine. Read as local, a missing or misspelled key would run every agent on this machine, unisolated, and say
+    nothing."""
+    path = Path(home or os.environ["FACTORY_HOME"]) / "config.json"
+    if "runner" not in conf:
+        return (f"set \"runner\" in {path}: \"docker\" runs each stage in its own container, \"local\" runs agents on "
+                "this machine with no isolation")
+    if conf["runner"] not in RUNNERS:
+        return f"runner {json.dumps(conf['runner'])} in {path} is not supported; use \"local\" or \"docker\""
+    return None
 
 
 def runner(conf=None):
     """The mode from `runner` in <FACTORY_HOME>/config.json, the factory-wide configuration: "local" when the
     file or the key is missing (`factory run` refuses to start then), or "docker". Any other value, or a file it
     cannot read as a JSON object, exits 1."""
-    path = Path(os.environ["FACTORY_HOME"]) / "config.json"
     if conf is None:
         try:
             conf = central_config()
@@ -535,7 +539,7 @@ def runner(conf=None):
             sys.exit(f"factory: {e}")
     mode = conf.get("runner", "local")
     if mode not in RUNNERS:
-        sys.exit(f"factory: runner {json.dumps(mode)} in {path} is not supported; use \"local\" or \"docker\"")
+        sys.exit(f"factory: {runner_problem(conf)}")
     return mode
 
 
