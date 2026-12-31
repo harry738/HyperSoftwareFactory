@@ -143,8 +143,9 @@ def archive_unmerged(job_dir, repo, worktree, branch, base=None, docker=False):
     """Atomically archive unmerged commits, dirty binary/text diffs, and untracked files under `<job_dir>/archive/`
     before cleanup. Returns the archive Path when one is there after the call (just written, or an identical one left
     alone), or None when the copy is clean and its commits landed. Fails closed (raises ValueError/RuntimeError) on
-    symlinked paths, a likely secret or any git/copy failure. With `docker` and the copy there, the copy is a job's
-    clone: it is read only through the fixed archive run (_docker_archive). The whole call holds jobs/<job>/archive.lock.
+    symlinked paths, a likely secret, a branch with unlanded commits the copy's HEAD lacks, or any git/copy failure.
+    With `docker` and the copy there, the copy is a job's clone: it is read only through the fixed archive run
+    (_docker_archive). The whole call holds jobs/<job>/archive.lock.
     An earlier archive is never overwritten: a different one moves it to archive/previous/<stamp>/ (manifest v2, 4.2)."""
     job_dir = Path(job_dir)
     if _link(job_dir):
@@ -188,7 +189,7 @@ def _archive(job_dir, repo, worktree, branch, base, docker):
     if cwd is None:
         return None
 
-    target = "HEAD" if wt_git else branch
+    target = "HEAD" if wt_git else branch and f"refs/heads/{branch}"  # in full: a tag can have the same name
     if not target:
         return None
     head_res = _git(cwd, "rev-parse", "--verify", target)
@@ -200,6 +201,14 @@ def _archive(job_dir, repo, worktree, branch, base, docker):
         real = lambda p: os.path.normcase(os.path.realpath(p))
         if top.returncode != 0 or real(top.stdout.decode("utf-8", errors="replace").strip()) != real(wt):
             raise RuntimeError(f"{wt} is not a git checkout")
+        # Only HEAD is archived, and the caller deletes the job's branch: refuse when the branch holds commits HEAD
+        # does not, unless they landed.
+        ref, holder = f"refs/heads/{branch}", repo_path if repo_git else wt
+        if (branch and _git(holder, "show-ref", "--verify", "--quiet", ref).returncode == 0
+                and _git(holder, "merge-base", "--is-ancestor", ref, head_sha).returncode != 0
+                and not _landed(holder, _resolve_base(holder, base), ref)[1]):
+            raise RuntimeError(f"branch {branch} has commits this copy's HEAD does not. In {wt}, run "
+                               f"`git merge {ref}`, which keeps both, then retry")
 
     base_ref = _resolve_base(cwd, base)
     unmerged, landed = _landed(cwd, base_ref, target) if head_sha else (0, True)
