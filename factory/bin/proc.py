@@ -502,6 +502,29 @@ PROJECT_NAME = r"[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9_-])?"
 PROJECT_NAME_RULE = 'use ASCII letters, digits, ".", "_" and "-", start with a letter or digit, and do not end with "."'
 
 
+def github_repo(repo):
+    """owner/name for a config.json `repo` that is one or is an address of one on GitHub (or on GH_HOST, the host gh asks
+    then), else None. `gh api` takes only these two from an address and asks its own host, whatever host the address has."""
+    host = re.escape(os.environ.get("GH_HOST") or "github.com")
+    host = r"((www|ssh)\.)?github\.com" if host == r"github\.com" else host
+    m = re.fullmatch(rf"((https?|ssh|git)://([\w.~%-]+(:[^/@?#\s]*)?@)?{host}(:\d+)?/|([\w.-]+@)?{host}:/?|{host}/)?"
+                     r"(?P<owner>[\w-]+)/(?P<name>[\w.-]+?)(\.git)?/?", repo, re.IGNORECASE | re.ASCII)
+    return f"{m['owner']}/{m['name']}" if m and m["name"] not in (".", "..") else None
+
+
+def use_repo(conf):
+    """Every gh call from here on asks the repository that config.json names, not the clone's remotes, which a job's agent
+    can change in local mode. gh refuses the value for a project that is not on GitHub: it has no owner/name in it."""
+    try:
+        repo = str(json_object(conf / "config.json").get("repo") or "")
+    except ValueError:  # the caller reads the file too, and says what is wrong with it
+        repo = ""
+    name = github_repo(repo)
+    if name and not re.fullmatch(r"[\w-]+/[\w.-]+/?", repo):  # an address: else gh may take another host from its login file
+        os.environ["GH_HOST"] = os.environ.get("GH_HOST") or "github.com"
+    os.environ["GH_REPO"] = name or "config.json repo is not on GitHub"
+
+
 def layout():
     """Where the factory's files are.
 
@@ -532,6 +555,7 @@ def layout():
         print(f"factory: project {project!r} has no {conf / 'config.json'}; onboard it first:\n"
               f"  python factory/bin/factory onboard <owner/repo> --name {project}", file=sys.stderr)
         sys.exit(1)
+    use_repo(conf)
     return {"repo": work / "repo", "jobs": work / "jobs", "worktrees": work / "worktrees",
             "config": conf / "config.json", "checks": conf / "checks.sh", "setup": conf / "setup.sh"}
 

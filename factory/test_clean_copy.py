@@ -410,6 +410,44 @@ def test_the_push_goes_to_the_jobs_branch_only():
         undo()
 
 
+def test_gh_asks_the_repo_in_config_json():
+    """gh takes the repository from the clone's remotes, which the agent can change, unless GH_REPO names one."""
+    conf, stand_in = HOME / "projects" / "test" / "config.json", TMP / "say.py"
+    kept = conf.read_text()
+    stand_in.write_text("import json, os\nprint(json.dumps(os.environ.get('GH_REPO')))\n")
+    old = gate.GH, gate.REPO
+    gate.GH, gate.REPO = [sys.executable, str(stand_in)], REPO
+    try:
+        for repo in ("your-org/alpha", "https://github.com/your-org/alpha.git", "https://github.com/your-org/alpha/",
+                     "github.com/your-org/alpha", "git@github.com:your-org/alpha.git", "org-7@github.com:your-org/alpha",
+                     "ssh://git@github.com/your-org/alpha.git", "https://x@github.com/your-org/alpha",
+                     "ssh://git@ssh.github.com:443/your-org/alpha.git", "https://www.github.com/your-org/alpha",
+                     "git@github.com:/your-org/alpha.git", "https://x:y@github.com:443/your-org/alpha.git"):
+            conf.write_text(json.dumps({**json.loads(kept), "repo": repo}))
+            os.environ.pop("GH_HOST", None)
+            proc.layout()
+            assert gate.gh_json("pr", "view") == "your-org/alpha", repo
+            # an address names its host; owner/name leaves it to gh, whose only login may be on GitHub Enterprise
+            assert os.environ.get("GH_HOST") == (None if repo == "your-org/alpha" else "github.com"), repo
+        # not on GitHub: gh must refuse. `gh api` would take a GitLab address for the same name on github.com
+        for repo in (ORIGIN.as_posix(), "", None, "https://gitlab.com/your-org/alpha.git", "git@gitlab.com:your-org/alpha",
+                     "../alpha", "C:/alpha", "https://github.com.invalid/your-org/alpha", "git@work:your-org/alpha",
+                     "https://gitlab.com/github.com/alpha", "https://gitlab.com/x@github.com/your-org/alpha",
+                     "http://127.0.0.1:1?@github.com/your-org/alpha", "http://127.0.0.1:1#@github.com/your-org/alpha",
+                     "other.invalid:x@github.com/your-org/alpha", "file://github.com/your-org/alpha", "your-org/.."):
+            conf.write_text(json.dumps({**json.loads(kept), "repo": repo}))
+            proc.layout()
+            assert (got := gate.gh_json("pr", "view")) and "/" not in got, (repo, got)
+        os.environ["GH_HOST"] = "git.example.com"  # a GitHub Enterprise host, as gh itself is told of one
+        for repo, on_it in {"https://git.example.com/your-org/alpha": True, "https://github.com/your-org/alpha": False}.items():
+            assert (proc.github_repo(repo) == "your-org/alpha") is on_it, repo
+    finally:
+        os.environ.pop("GH_HOST", None)
+        gate.GH, gate.REPO = old
+        conf.write_text(kept)
+        proc.layout()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and name in (sys.argv[1:] or [name]):

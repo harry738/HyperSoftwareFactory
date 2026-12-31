@@ -1210,7 +1210,12 @@ def test_onboard_derives_the_name_and_reads_the_default_branch():
     git("commit", "-q", "-m", "seed", cwd=seed)
     git("push", "-q", "origin", "HEAD:trunk", cwd=seed)
     source = origin.as_posix()
-    res = factory("onboard", source)
+    here = os.getcwd()
+    os.chdir(TMP)
+    try:  # stored in full: as typed, a path like work/alpha reads as a GitHub owner/name
+        res = factory("onboard", f"./{origin.name}")
+    finally:
+        os.chdir(here)
     assert res.returncode == 0, res.stdout + res.stderr
     path = HOME / "projects" / "second-demo" / "config.json"
     assert path.exists(), "the name was not derived from the source"
