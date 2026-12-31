@@ -330,8 +330,12 @@ def test_the_review_stops_when_the_gated_commit_is_gone():
     gone = commit(WT, {"app.txt": "amended away\n"}, "gated")
     git("reset", "-q", "--hard", HEAD)
     (rd / "checks.md").write_text(f"GATE: PASS\nCOMMIT: {gone}\n\n")
+    real = run.merge_main, run.job, run.stop
     run.merge_main, run.job, run.stop = lambda j: False, lambda *a: (True, ""), lambda j, why: why
-    assert "the reviewers do not start" in run.review({**JOB, "round": 1, "agents": {"reviewers": {"code": "haiku"}}})
+    try:
+        assert "the reviewers do not start" in run.review({**JOB, "round": 1, "agents": {"reviewers": {"code": "haiku"}}})
+    finally:
+        run.merge_main, run.job, run.stop = real
 
 
 def gated():
@@ -446,6 +450,61 @@ def test_gh_asks_the_repo_in_config_json():
         gate.GH, gate.REPO = old
         conf.write_text(kept)
         proc.layout()
+
+
+def test_a_branch_with_no_one_merge_base_goes_to_a_person():
+    """Not back to the same stage on every run: no later run changes the answer."""
+    said, real, code = [], (run.stop, run.script), proc.NeedsPerson.EXIT
+    refused = f"the branch and {BASE} have more than one merge base"
+    run.stop = lambda j, why, *flags: said.append(why)
+    run.script = lambda name, *a, **k: subprocess.CompletedProcess(a, 0 if a[0] == "start" else code, "", (
+        "error: C:/Users/someone/x: No space left on device\n" if name == "gate" else "") + f"{name}: {refused}\n")
+    d = run.JOBS / "j1"
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        for stage in ("gate", "merging"):
+            assert not run.step({**JOB, "stage": stage, "round": 1, "pr": 7}) and len(said) == 1, stage
+            assert refused in said[0] and "someone" not in said.pop(), stage  # the reason is posted on the PR
+        assert not run.advance(JOB, "approve") and len(said) == 1 and refused in said.pop()
+        code = 1  # the host is away while job posts a comment that quotes the refusal: the next run tries again
+        assert not run.advance(JOB, "approve") and not said
+    finally:
+        run.stop, run.script = real
+    git("checkout", "-q", "--orphan", "alone")
+    git("commit", "-q", "-m", "no history")
+    try:
+        proc.one_merge_base(WT, "HEAD", BASE)
+    except proc.NeedsPerson as e:
+        assert "no commit in common" in str(e), e
+    else:
+        raise AssertionError("a branch with no merge base passed")
+    finally:
+        git("checkout", "-q", "-f", JOB["branch"])
+
+
+def test_docker_mode_refuses_two_merge_bases_too():
+    tree = lambda sha: git("rev-parse", f"{sha}^{{tree}}")
+    fix = git("commit-tree", tree(FORK), "-p", FORK, "-m", "a fix")
+    main = git("commit-tree", tree(HEAD), "-p", HEAD, "-p", fix, "-m", "merged one way")
+    git("reset", "-q", "--hard", git("commit-tree", tree(HEAD), "-p", HEAD, "-p", fix, "-m", "and the other"))
+    plant, undo = ref(f"refs/remotes/origin/{BASE}", main)
+    plant()
+    repos = gate.REPO, job.REPO, run.REPO
+    gate.DOCKER = job.DOCKER = run.DOCKER = True
+    gate.REPO = job.REPO = run.REPO = REPO
+    try:
+        for read in (lambda: job.changed_files(JOB), lambda: run.changes_diff(JOB, "HEAD"), gated):
+            try:
+                read()
+            except (RuntimeError, job.Refused) as e:
+                assert "merge base" in str(e), e
+            else:
+                raise AssertionError("docker mode read a change with two merge bases from one of them")
+    finally:
+        gate.DOCKER = job.DOCKER = run.DOCKER = False
+        gate.REPO, job.REPO, run.REPO = repos
+        undo()
+        git("reset", "-q", "--hard", HEAD)
 
 
 if __name__ == "__main__":

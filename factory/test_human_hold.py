@@ -31,6 +31,7 @@ CONFIG = {**json.loads((ROOT / "factory" / "config.json").read_text(encoding="ut
 (HOME / "config.json").write_text('{"runner": "docker"}')
 os.environ.update(FACTORY_HOME=str(HOME), FACTORY_PROJECT="demo", FACTORY_GH="gh", FACTORY_CLAUDE="python")
 proc.guard_gh = lambda *a, **k: None
+proc.one_merge_base = lambda *a: None  # there is no clone here; factory/test_clean_copy.py tests it
 
 
 def load(name):

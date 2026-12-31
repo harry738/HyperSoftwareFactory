@@ -228,8 +228,11 @@ def script(name, *args, stdin=None):
 
 
 def job(*args, stdin=None):
-    """Run factory/bin/job. Returns (ok, its output)."""
+    """Run factory/bin/job. Returns (ok, its output). ok is None when only a person can get the job past the refusal."""
     res = script("job", *args, stdin=stdin)
+    if res.returncode == proc.NeedsPerson.EXIT:
+        print(res.stdout.strip(), flush=True)
+        return None, res.stderr.strip()  # the refusal alone: it is posted
     return res.returncode == 0, (res.stdout + res.stderr).strip()
 
 
@@ -267,7 +270,7 @@ def advance(j, stage, quiet=False):
     ok, out = job("advance", j["id"], stage)
     if ok or not quiet:
         print(out, flush=True)
-    return ok
+    return stop(j, out) if ok is None else ok
 
 
 def stop(j, why, *flags):
@@ -1211,6 +1214,8 @@ def run_reviewers(j, names, one, together):
 
 def change(j):
     """A context manager with the repository to read the job's change in, as in factory/bin/job."""
+    if DOCKER:
+        proc.one_merge_base(REPO, j["branch"], CONFIG["base_branch"])
     return nullcontext(REPO) if DOCKER else proc.clean_copy(j["worktree"], CONFIG)
 
 
@@ -1324,6 +1329,8 @@ def review(j):
         if ok:
             print(why, flush=True)
             return True
+        if ok is None:
+            return stop(j, why)
         if target == "build" and "go to needs-human" in why:  # that was the last round
             return advance(j, "needs-human")
         # A reviewer that wrote no review file, or one that cites no evidence, goes back once.
@@ -1394,6 +1401,8 @@ def step(j):
         print((res.stdout + res.stderr).strip(), flush=True)
         if res.returncode == 0:
             return advance(j, "review")
+        if res.returncode == proc.NeedsPerson.EXIT:
+            return stop(j, res.stderr.strip().splitlines()[-1])  # posted, so not git's own words, which name local paths
         return res.returncode == 1 and (advance(j, "build", quiet=True) or advance(j, "needs-human"))
     if stage == "review":
         return review(j)
@@ -1423,6 +1432,8 @@ def step(j):
     if stage == "merging":
         ok, out = job("merge", j["id"])
         print(out, flush=True)
+        if ok is None:
+            return stop(j, out)
         if "CI never started" in out:  # the account, not the change: nothing else merges until it's fixed
             raise Halt("CI is not running on GitHub, so this run stops here. No other job merges until it does.")
         if "nothing merges until it is green" in out:  # the base's own CI is red: the job waits in merging

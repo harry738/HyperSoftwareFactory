@@ -470,15 +470,30 @@ def clean_copy(worktree, config):
     except RuntimeError:  # the base moved since the clone's last fetch; `base` names what may come back
         _copy_fetch(worktree, "origin", base)
         _copy_fetch(copy.name, source, *specs)
-    # a diff is from one merge base: with two, a commit can undo a merged change and the diff not show it
-    if len(_copy_git(copy.name, "merge-base", "--all", head, base).split()) != 1:
-        raise RuntimeError(f"the branch and {config['base_branch']} have more than one merge base, so no diff shows the whole "
-                           f"change: merge {config['base_branch']} into the branch")
+    one_merge_base(copy.name, head, config["base_branch"])
     sparse = Path(copy.name, ".git", "info", "sparse-checkout")
     sparse.parent.mkdir(exist_ok=True)
     sparse.write_text(".gitattributes\n", encoding="utf-8")
     _copy_git(copy.name, "-c", "core.sparseCheckout=true", "-c", "core.longpaths=true", "read-tree", "-m", "-u", base)
     return copy
+
+
+class NeedsPerson(RuntimeError):
+    """A refusal that no later run gets past. The gate and job then exit with EXIT, and factory/bin/run hands the job to a
+    person. An exit code, not the text: a failed gh call prints the comment it was posting, which can quote anything."""
+    EXIT = 3
+
+
+def one_merge_base(repo, ref, base):
+    """RuntimeError unless `ref` has one merge base with origin/<base>. A diff is from one: with two, a commit can undo a
+    merged change and the diff not show it."""
+    p = subprocess.run(["git", "merge-base", "--all", f"refs/remotes/origin/{base}", ref], cwd=repo, capture_output=True, text=True)
+    if p.stderr.strip():
+        raise RuntimeError(f"could not compare the branch with {base}: {p.stderr.strip()}")
+    if (n := len(p.stdout.split())) != 1:
+        raise NeedsPerson(f"the branch and {base} have {'more than one merge base' if n else 'no commit in common'}, so no diff "
+                          f"shows the whole change. Merge {base} into the branch in the job's working copy, push the branch, "
+                          "run `job import <job>` in docker mode, then `job retry <job>`")
 
 
 def tree_changes(worktree, commit):

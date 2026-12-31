@@ -761,6 +761,8 @@ def gate(job_id, merge):
     copy = None if DOCKER else proc.clean_copy(worktree, CONFIG)  # deleted when gate() ends
     repo, ref = (REPO, job["branch"]) if DOCKER else (copy.name, "HEAD")  # docker mode: the engine's clone
     commit = git(repo, "rev-parse", ref).strip()
+    if DOCKER:
+        proc.one_merge_base(REPO, commit, CONFIG["base_branch"])  # clean_copy asks it in local mode
     protected = protected_changes(repo, ref)
     name = "merge-checks" if merge else "checks"
     env, retry, setup, holdout = {**os.environ, **NO_CACHE}, None, None, None
@@ -982,5 +984,8 @@ if __name__ == "__main__":
         if sys.argv[1:] == ["--hook"]:
             sys.exit(0)
         die(f"{e}; no verdict")
+    except proc.NeedsPerson as e:
+        print(f"gate: {e}", file=sys.stderr)
+        sys.exit(e.EXIT)
     except RuntimeError as e:  # no clean copy of the change: nothing to judge
         die(str(e))
