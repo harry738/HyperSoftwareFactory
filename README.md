@@ -128,7 +128,7 @@ Every stage transition appends a typed row to `jobs/events.jsonl`; every stage r
 
 ![The Docker deployment as compose defines it. On one host, control sends stage requests to the launcher, which holds the Docker socket and starts the script and agent stage containers. Each group of containers reaches the internet only through its own egress proxy: egress for control, egress-jobs for registries, egress-model for model calls, plus opt-in codex/gemini proxies. An opt-in read-only console is served to the operator's browser on 127.0.0.1:8020.](docs/assets/diagrams/deployment.svg)
 
-Defined in [`deploy/compose.yaml`](deploy/compose.yaml). `runner: "local"` (the default) runs stages as local processes and is a test harness, not a security boundary. See [deploy/README.md](deploy/README.md).
+Defined in [`deploy/compose.yaml`](deploy/compose.yaml). `runner: "local"` runs stages as local processes and is a test harness, not a security boundary. See [deploy/README.md](deploy/README.md).
 
 ## 07 / Architecture principles
 
@@ -254,6 +254,8 @@ python factory/bin/factory test-drive --demo   # six scenario jobs on the dashbo
 
 ```bash
 export FACTORY_HOME="$HOME/factory-home"
+mkdir -p "$FACTORY_HOME"
+[ -f "$FACTORY_HOME/config.json" ] || echo '{"runner": "local"}' > "$FACTORY_HOME/config.json"   # local: no isolation, for trials; for containers see deploy/README.md
 python factory/bin/factory onboard your-org/project-alpha
 python factory/bin/factory setup project-alpha    # wizard: fixes each readiness gap after asking
 python factory/bin/factory check project-alpha    # readiness checklist; --json for the rows
@@ -284,7 +286,7 @@ python factory/bin/factory roadmap project-alpha streak  # clean run syncs in a 
 
 **Tests:** `bash scripts/test.sh` (the command CI runs). `bash scripts/test.sh engine` and `bash scripts/test.sh others` run the two halves. A run past `FACTORY_TEST_TIMEOUT_MINUTES` (default 180, `0` for none) is killed with its process tree and exits 124. No GitHub access or model calls.
 
-**Container mode:** set `"runner": "docker"` in `$FACTORY_HOME/config.json` and follow [deploy/README.md](deploy/README.md).
+**Container mode:** set `"runner": "docker"` in `$FACTORY_HOME/config.json` and follow [deploy/README.md](deploy/README.md). `factory run` refuses to start while `runner` is not set.
 
 **Troubleshooting:**
 

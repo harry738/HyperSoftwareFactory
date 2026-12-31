@@ -29,6 +29,7 @@ import proc  # noqa: E402
 REFUSED = "a run for demo is already in progress"
 (HOME / "projects" / "demo").mkdir(parents=True)
 (HOME / "projects" / "demo" / "config.json").write_text(json.dumps({"repo": "example/demo"}))
+(HOME / "config.json").write_text('{"runner": "local"}')
 (HOME / "work" / "demo").mkdir(parents=True)
 FAIL = shlex.join([Path(sys.executable).as_posix(), "-c", "raise SystemExit(3)"])
 ENV = {**{k: v for k, v in os.environ.items()

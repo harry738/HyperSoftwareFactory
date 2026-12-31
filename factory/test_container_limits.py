@@ -193,6 +193,7 @@ def test_every_run_refuses_a_project_outside_a_central_limit_before_anything_run
         code, out = factory("run", "beta")
         assert code != 0 and setting in out, (key, out)
         assert "checkout:" not in out, "nothing may run before the check"
+    write(HOME / "config.json", {"runner": "local", "containers": CENTRAL})
     project("beta", {"hosts": ["pypi.org"]}, base_branch="main")
     code, out = factory("run", "beta")  # passes the check, then stops at the checkout this test never made
     assert code != 0 and "checkout:" in out and "containers" not in out, out

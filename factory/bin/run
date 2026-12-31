@@ -1611,6 +1611,9 @@ def work(job_id, failed, held):
 
 
 def main(argv):
+    if problem := proc.runner_problem(CENTRAL):
+        sys.exit(f"factory: {problem}; this run does not start")
+    print("runner: docker" if DOCKER else "runner: local (agents run on this machine with no isolation)", flush=True)
     update_checkout()
     sweep = (JOBS, LAYOUT["worktrees"], REPO)
     sweeping = cleanup.start(*sweep)  # merged jobs' working copies, deleted beside the run (RM-083)

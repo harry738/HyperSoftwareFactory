@@ -274,6 +274,7 @@ def test_setup_onboards_the_bench_project_with_the_offline_gh():
     suite_file = bench.bench_dir("bench-demo") / "demo-v1" / "suite.json"
     suite_file.write_text(json.dumps({**json.loads(suite_file.read_text()), "frozen": True, "smoke": ["demo-v1-2"]}))
     (TMP / "fake_claude.py").write_text(fake_claude(), encoding="utf-8")
+    (HOME / "config.json").write_text('{"runner": "local"}')  # BENCH_ALLOW_LOCAL: `factory run` needs a runner named
     os.environ.update({"FACTORY_CLAUDE": shlex.join([PY, (TMP / "fake_claude.py").as_posix()]), "PYTHONUTF8": "1",
                        "QUOTA_FILE": str(TMP / "quota.json"),
                        "GIT_CONFIG_PARAMETERS": f"'commit.gpgsign=false' 'core.hooksPath={os.devnull}'"})

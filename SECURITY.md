@@ -12,7 +12,7 @@ Security claims in this file hold only for this configuration:
 
 | Setting | Value | Default |
 |---|---|---|
-| `runner` (central `config.json`) | `docker` | `local`: set it |
+| `runner` (central `config.json`) | `docker` | none: `factory run` refuses to start until it is set |
 | `evidence_gate` (project `config.json`) | on (`true`) | off: set it |
 | `unattended_merge` | `false`, with required branch protection on the project | `false` |
 
