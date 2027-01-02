@@ -18,9 +18,7 @@ from testgit import run_git, wait_until  # noqa: E402
 
 
 def git(cwd, *args):
-    res = subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", *args],
-                         cwd=cwd, capture_output=True)
-    assert res.returncode == 0, f"git {args} failed: {res.stderr}"
+    run_git(["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", *args], cwd=cwd)
 
 
 def fake_factory(tmp, text="0.1.0\n"):
