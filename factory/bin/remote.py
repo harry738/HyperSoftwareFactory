@@ -1,0 +1,775 @@
+"""Remote operations, the parts that decide: reference/design/rm017-remote-ops.md (RM-096, RM-067). A library: nothing
+here listens, serves, starts a process or writes under work/.
+
+  inbox_seq(name)                     the number of an inbox file, or None for a name that is not one
+  read_envelope(folder, name, through)  one inbox envelope, checked field by field, from a file that is not a link
+  check_sender(envelope, config)      refuses an envelope that is not from the operator's private chat
+  remote_config(central)              the central config.json's `remote` block, checked, with its defaults
+  opted_out(project_config)           whether a project's config.json turns remote commands off for it
+  parse(text, config, opted_out)      a message's text as a Command
+  scan(home, state, now)              the watchdog: alerts from the files the engine writes, each once
+  check_totp(state, key, code, now)   the one-time code of a loosen command: its window, replay and the lockout
+  audit_append(path, key, state, row, now)  one row on the hash-chained, signed audit log, anchored in the state
+  audit_refused(path, key, state, refusal, row, now)  a refusal's row, or only a count past 30 an hour for its reason
+  audit_hour(path, key, state, now)   the summary rows of an hour that went past that limit, once it is over
+  audit_verify(path, key, state_head, heartbeat_head)  what is wrong with the log, or None
+
+Everything in the inbox is untrusted: the process that writes it talks to Telegram. What is not exactly right raises
+Refused, whose `reason` is a fixed name. A detail never repeats an argument, which could be a one-time code.
+"""
+
+import hashlib
+import hmac
+import json
+import math
+import os
+import re
+import struct
+import time
+import unicodedata
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import NamedTuple
+
+import evidence  # the canonical hash and HMAC of a chained entry, factory/bin/evidence.py
+import proc  # helpers shared by the factory scripts, factory/bin/proc.py
+
+TIME = "%Y-%m-%dT%H:%M:%SZ"  # UTC, as every row the factory writes has it; as text, two of them sort by time
+
+
+class Refused(ValueError):
+    """Something this module will not act on: a fixed `reason`, and a `detail` for the operator and the audit log."""
+
+    def __init__(self, reason, detail):
+        self.reason, self.detail = reason, detail[:200]
+        super().__init__(f"{reason}: {self.detail}")
+
+
+# ---- The inbox -------------------------------------------------------------
+
+INBOX_LIMIT = 32 * 1024  # bytes: 4096 characters are at most 16 KiB of UTF-8, and escapes and the other fields fit too
+TEXT_LIMIT = 4096  # characters: Telegram's own limit for one message
+ENVELOPE = {"v": int, "seq": int, "at": str, "source": str, "update_id": int, "from": int, "chat": int,
+            "chat_type": str, "message_id": int, "text": str}
+
+
+def inbox_seq(name):
+    """The seq in an inbox file's name, or None for any other name: a temporary file (.41.json.tmp) is not one yet."""
+    return int(name[:-5]) if re.fullmatch(r"[0-9]+\.json", name) else None
+
+
+def _no_repeats(pairs):
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("a key is given twice")
+    return out
+
+
+def _is_time(text):
+    """Whether text is a UTC time as the factory writes them: 2026-12-06T02:10:00Z."""
+    try:
+        return datetime.strptime(text, TIME).strftime(TIME) == text
+    except ValueError:
+        return False
+
+
+def read_envelope(folder, name, through):
+    """The envelope in folder/name. `through` is the last seq already handled."""
+    def bad(what):
+        return Refused("malformed", f"inbox file {name[:40]!r}: {what}")
+    seq = inbox_seq(name)
+    if seq is None or name != f"{seq}.json":
+        raise bad("not an inbox file name")
+    if seq <= through:
+        raise bad(f"its seq is not after {through}, the last one handled")
+    data = proc.read_output(folder, name, INBOX_LIMIT)
+    if data is None:
+        raise bad(f"missing, over {INBOX_LIMIT} bytes, a link, or not a regular file")
+    try:
+        env = json.loads(data.decode("utf-8"), object_pairs_hook=_no_repeats)
+    except (ValueError, RecursionError) as e:  # RecursionError: thousands of nested brackets fit in the limit
+        raise bad(f"not one JSON object in UTF-8 ({type(e).__name__})") from None
+    if not isinstance(env, dict) or set(env) != set(ENVELOPE):
+        raise bad(f"its keys are not exactly {', '.join(ENVELOPE)}")
+    for key, kind in ENVELOPE.items():
+        if type(env[key]) is not kind:  # not isinstance: true is an int to Python
+            raise bad(f"{key} is not {'a whole number' if kind is int else 'a string'}")
+    if (env["v"], env["seq"], env["source"]) != (1, seq, "telegram"):
+        raise bad("v is not 1, seq is not the file's number, or source is not telegram")
+    if not _is_time(env["at"]):
+        raise bad("at is not a UTC time such as 2026-12-06T02:10:00Z")
+    if len(env["text"]) > TEXT_LIMIT:
+        raise bad(f"text is over {TEXT_LIMIT} characters")
+    try:
+        env["text"].encode("utf-8")
+    except UnicodeEncodeError:  # half of a surrogate pair, from a \ud800 escape: it could not be hashed or answered
+        raise bad("text is not valid Unicode") from None
+    return env
+
+
+def check_sender(envelope, config):
+    """Refuse an envelope that is not from the operator, in their private chat with the bot. The process that writes the
+    envelope also writes these fields, so this catches a stranger and a wrong setting, not a compromised writer."""
+    want = config["telegram"]
+    if envelope["chat_type"] != "private":
+        raise Refused("identity", "not a private chat")
+    if want is None or (envelope["from"], envelope["chat"]) != (want["user_id"], want["chat_id"]):
+        raise Refused("identity", "not from remote.telegram's user_id and chat_id")
+
+
+# ---- Configuration ---------------------------------------------------------
+
+# Each command: its class, its arguments in order, and how many of them it needs. "read" answers at once. "tighten"
+# stops or slows work, so it needs a preview and /ok. "loosen" lets work go on, so its /ok also needs a one-time code.
+COMMANDS = {
+    "status": ("read", ("project",), 0),
+    "jobs": ("read", ("project",), 1),
+    "job": ("read", ("project", "job"), 2),
+    "pause": ("tighten", ("project",), 1),
+    "stop": ("tighten", ("project", "job"), 2),
+    "resume": ("loosen", ("project",), 1),
+    "retry": ("loosen", ("project", "job"), 2),
+    "ok": (None, ("approval", "totp"), 1),  # these two only settle a command that is listed, so they are never listed
+    "cancel": (None, ("approval",), 1),
+}
+LISTABLE = [name for name, (cls, _, _) in COMMANDS.items() if cls]
+EVERY = "all"  # /pause all: every listed project, so no project may have this name
+ALERTS = {"needs_human": True, "line": True, "red_base": True, "quota": True, "budget": True, "ready": True,
+          "silent_minutes": 15, "quiet_minutes": 120}
+KEYS = {"enabled", "telegram", "projects", "commands", "confirm_minutes", "alerts"}
+
+
+def _object(block, keys, where):
+    if not isinstance(block, dict):
+        raise Refused("config", f"{where}: give it as an object")
+    for key in block:
+        if key not in keys:
+            raise Refused("config", f"{where}.{key}: not a setting this engine knows")
+
+
+def _names(value, where, ok, rule):
+    if not (isinstance(value, list) and all(isinstance(v, str) and ok(v) for v in value) and len({*value}) == len(value)):
+        raise Refused("config", f"{where}: give it as a list, each name once; {rule}")
+    return list(value)
+
+
+def _minutes(value, where, most):
+    if type(value) is not int or not 1 <= value <= most:
+        raise Refused("config", f"{where}: give it as a whole number of minutes from 1 to {most}")
+    return value
+
+
+def remote_config(central):
+    """The `remote` block of the central config.json (a dict), with the defaults filled in. No block means off. A block
+    that is wrong in any field is refused, on or off, and the refusal starts with the field's name."""
+    block = central.get("remote", {})
+    _object(block, KEYS, "remote")
+    enabled = block.get("enabled", False)
+    if type(enabled) is not bool:
+        raise Refused("config", "remote.enabled: use true or false")
+    for key in ("telegram", "projects", "commands"):
+        if enabled and key not in block:  # no default: who may command what is the operator's to write down
+            raise Refused("config", f"remote.{key}: not set; remote is on, so set it")
+    telegram = block.get("telegram")
+    if "telegram" in block:
+        _object(telegram, {"user_id", "chat_id"}, "remote.telegram")
+        for key in ("user_id", "chat_id"):  # a private chat's id is its user's; a group's is negative
+            if type(telegram.get(key)) is not int or telegram[key] <= 0:
+                raise Refused("config", f"remote.telegram.{key}: give it as a positive whole number")
+    alerts = block.get("alerts", {})
+    _object(alerts, ALERTS, "remote.alerts")
+    for key, value in alerts.items():
+        if type(ALERTS[key]) is int:
+            _minutes(value, f"remote.alerts.{key}", 1440)
+        elif type(value) is not bool:
+            raise Refused("config", f"remote.alerts.{key}: use true or false")
+    return {"enabled": enabled, "telegram": telegram,
+            "projects": _names(block.get("projects", []), "remote.projects",
+                               lambda v: v != EVERY and re.fullmatch(proc.PROJECT_NAME, v),
+                               f'{proc.PROJECT_NAME_RULE}, and "{EVERY}" is taken by /pause {EVERY}'),
+            "commands": _names(block.get("commands", []), "remote.commands", lambda v: v in LISTABLE,
+                               f"use {', '.join(LISTABLE)}"),
+            "confirm_minutes": _minutes(block.get("confirm_minutes", 5), "remote.confirm_minutes", 60),
+            "alerts": {**ALERTS, **alerts}}
+
+
+def opted_out(project_config):
+    """Whether a project's own config.json has `"remote": {"enabled": false}`, the one thing it may say about remote."""
+    if "remote" not in project_config:
+        return False
+    block = project_config["remote"]
+    if not (isinstance(block, dict) and list(block) == ["enabled"] and block["enabled"] is False):
+        raise Refused("config", 'remote: a project may only set {"enabled": false}; the rest is in the central config.json')
+    return True
+
+
+# ---- Commands --------------------------------------------------------------
+
+
+class Command(NamedTuple):
+    name: str
+    cls: str | None  # "read", "tighten", "loosen", or None for /ok and /cancel
+    project: str | None = None
+    job: str | None = None  # a job id, or an issue number
+    approval: str | None = None
+    totp: str | None = None
+
+
+# As the factory makes them: a job id is its number, a dash and words of the title. re.fullmatch, ASCII digits only.
+JOB_LIMIT = 255  # characters: a job's id is its folder's name, and no folder's name is longer
+ARGUMENTS = {"job": ("bad job id", rf"(?=.{{1,{JOB_LIMIT}}}\Z)[0-9]{{1,20}}(-[a-z0-9-]+)?",
+                     "a job id such as 004-dark-mode, or an issue number"),
+             "approval": ("bad approval", r"[0-9a-f]{16}", "the 16 characters the preview gave"),
+             "totp": ("bad code", r"[0-9]{6}", "6 digits")}
+
+
+def parse(text, config, opted_out):
+    """A message's text as a Command. `config` is remote_config()'s and `opted_out` the set of projects that are."""
+    if not config["enabled"]:
+        raise Refused("disabled", "remote.enabled is false")
+    text = text.strip()
+    if len(text.splitlines()) > 1:
+        raise Refused("extra lines", "a command is one line")
+    first, *args = re.split(r"[ \t]+", text)
+    word, at, bot = first.partition("@")  # Telegram's clients may add the bot's name: /status@SomeBot
+    if not re.fullmatch(r"/[A-Za-z]+", word):
+        raise Refused("not a command", "a command starts with / and a word, such as /status")
+    if at and not re.fullmatch(r"[A-Za-z0-9_]{5,32}", bot):
+        raise Refused("bad bot name", "what follows @ is not a bot's name")
+    name = word[1:].lower()
+    cls, names, least = COMMANDS.get(name, (None, (), 0))
+    if name not in COMMANDS or cls and name not in config["commands"]:
+        raise Refused("unknown command", f"/{name} is not a command, or not one remote.commands lists")
+    if not least <= len(args) <= len(names):
+        raise Refused("wrong arguments", f"/{name} takes {' '.join(f'<{n}>' for n in names)}"
+                      + (f", the last {len(names) - least} optional" if least < len(names) else ""))
+    given = dict(zip(names, args))
+    project = given.get("project")
+    if project is not None and not (name == "pause" and project == EVERY):
+        if project not in config["projects"]:  # which are all plain folder names
+            raise Refused("unlisted project", "not a project in remote.projects")
+        if project in opted_out:
+            raise Refused("opted out", "this project's own config.json turns remote commands off")
+    for key, (reason, pattern, what) in ARGUMENTS.items():
+        if key in given and not re.fullmatch(pattern, given[key]):
+            raise Refused(reason, f"/{name} needs {what}")
+    return Command(name, cls, **given)
+
+
+# ---- Watchdog --------------------------------------------------------------
+
+# Where a job's move to a stage is an alert: its key's first part, the severity, and whether the key names the round.
+MOVES = {"needs-human": ("nh", "high", True), "needs-info": ("ni", "warning", False), "approve": ("ap", "info", True),
+         "merged": ("end", "info", False), "rejected": ("end", "info", False)}  # and in no other stage is a job at rest
+# The remote.alerts switch of a key's first part. The parts it leaves out have no switch: those alerts always go.
+SWITCH = {"nh": "needs_human", "ap": "ready", "line": "line", "line-ok": "line", "red": "red_base", "quota": "quota",
+          "budget": "budget"}
+# state.json's own two flags that are an alert when they turn true: the key's first part and the text. Only false is not
+# set, so a missing one is: check_totp reads `locked` so, and what comes to read `flooded` must too.
+FLAGS = {"locked": ("lock", "resume and retry are locked: too many wrong or reused codes, or a state.json that does not say "
+                            "they are not. Only `factory remote unlock` on the host opens them"),
+         "flooded": ("flood", "the remote inbox is flooded, or state.json does not say that it is not, so no command is "
+                              "read. Only `factory remote reset-state` on the host clears it")}
+START = {"events_offset": None, "events_head": None, "stopped": [], "red_base": None, "quota_alerted": [],
+         "budget_alerted_day": None, "quiet_alerted": None}  # a watch entry before its first scan; a null in one means this
+FORGET_DAYS = 30  # a dedupe key older than this is dropped, so state.json does not grow for ever
+BIDI = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")  # they can make text read as something else
+
+
+def clean(value, limit=200):
+    """The first line of a value from a job's files, safe to send: no control character, half surrogate or direction
+    mark, and at most `limit` characters."""
+    line = (str(value).strip().splitlines() or [""])[0]
+    return "".join(c for c in BIDI.sub("", line) if unicodedata.category(c) not in ("Cc", "Cs"))[:limit]
+
+
+def _part(value, limit=200, colons=False):
+    """A name from a job's files, for a dedupe key and the text that goes with it: clean() of it, and a digest of the
+    whole name when that is not all of it, so two names never share a key. A colon ends a key's part, so only the last
+    name in a key may have `colons`."""
+    value = str(value)
+    shown = clean(value, limit)
+    if shown == value and "~" not in shown and (colons or ":" not in shown):
+        return shown
+    digest = hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()[:12]
+    return f"{shown if colons else shown.replace(':', ' ')}~{digest}"
+
+
+def _drop(alerted, ended):
+    """Drop the dedupe keys of what ended: ended(first part, project, key)."""
+    for key in [k for k in alerted if ended(*k.split(":")[:2], k)]:
+        del alerted[key]
+
+
+def _alert(severity, key, text):
+    return {"kind": "alert", "severity": severity, "key": key, "text": text}
+
+
+def _notice(text):
+    return {"kind": "notice", "severity": None, "key": None, "text": text}
+
+
+def _number(value):
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:  # a whole number too large for a float
+        return False
+
+
+READS, READ_WAIT = 11, 0.02  # how often a file that is busy or half-written is read, and the seconds in between
+
+
+def _read(path, kind):
+    """(the JSON value in path, the sha256 of the file), or (None, None) when there is no file. A value that is not a
+    `kind` (dict or list) is refused. No message names the folder or quotes the file: it leaves this machine."""
+    for left in reversed(range(READS)):
+        try:
+            data = path.read_bytes()
+            value = json.loads(data)
+            break
+        except FileNotFoundError:
+            return None, None
+        except (ValueError, RecursionError, PermissionError) as e:
+            # run rewrites quota-status.json in place, so this may be half of it.
+            # Windows: a file that job is replacing cannot be opened, and job cannot replace one that is open, however
+            # it was opened. So a scan there can still fail job's write. `serve` runs only in control, on Linux.
+            # Many short waits, not one long one: the next read may meet the next write.
+            if left:
+                time.sleep(READ_WAIT)
+            elif isinstance(e, PermissionError):
+                raise
+            else:
+                raise Refused("scan", f"{path.name} is not valid JSON") from None
+    if not isinstance(value, kind):
+        raise Refused("scan", f"{path.name} is not a JSON {'object' if kind is dict else 'list'}")
+    return value, hashlib.sha256(data).hexdigest()
+
+
+def _project_config(w):
+    config, _ = _read(w.config, dict)
+    if config is None:
+        raise Refused("scan", "config.json is missing")
+    return config
+
+
+# Each source below reads one of the engine's files for one project and yields messages. `w` holds the project's name,
+# folders and settings, `at` (the scan's time), `alerted` (the dedupe keys already sent) and `entry`, the project's
+# watch entry. A source marks a condition in `entry` after its alert is out, so an alert that fails comes with the next
+# scan. Only _moves goes on past what it read, and there each row is on its own.
+
+
+def _moves(w):
+    """events.jsonl from the last scan's offset on, one alert for each stage change MOVES names."""
+    path, start, known = w.jobs / "events.jsonl", w.entry["events_offset"], w.entry["events_head"]
+    try:
+        with path.open("rb") as f:
+            first = f.readline()
+            head = hashlib.sha256(first).hexdigest() if first.endswith(b"\n") else None
+            if start:  # the offset is always the start of a line, so in the same file a line ends before it
+                f.seek(start - 1)
+                same = f.read(1) == b"\n" and head == known  # nothing to read when the file is now shorter
+            else:  # nothing is read yet, so every row is news, but for a file that was emptied and is now put back
+                same = start == 0 and (known is None or head != known)
+            f.seek(start if same else 0)
+            data = f.read()
+    except FileNotFoundError:
+        if start:  # the offset stays, so nothing is replayed or lost when the file comes back
+            raise Refused("scan", "events.jsonl is gone") from None
+        w.entry["events_offset"] = 0
+        return
+    whole = data[:data.rfind(b"\n") + 1]  # a half-written last line waits for the next scan
+    # A file with no whole row keeps the head of the one before it: that is how it is known when it is put back.
+    w.entry.update(events_offset=(start if same else 0) + len(whole), events_head=head or known)
+    if not same:  # a project seen for the first time, or another file: its rows are history
+        w.entry["last_event_at"] = w.at
+        moves = {part for part, _, _ in MOVES.values()}  # a job may have left its stage unseen: its next stop is news
+        _drop(w.alerted, lambda part, project, key: part in moves and project == w.project)
+        if start is not None:
+            yield _notice(f"{w.project}: events.jsonl was replaced; watching it from now, earlier events may have been missed")
+        return
+    bad = None
+    for line in filter(None, whole.split(b"\n")):
+        try:
+            row = json.loads(line)
+        except (ValueError, RecursionError):
+            row = None
+        if not isinstance(row, dict):
+            bad = "a row that is not a JSON object"
+            continue
+        try:
+            at = row.get("at")
+            w.entry["last_event_at"] = max(w.entry["last_event_at"], at if isinstance(at, str) and _is_time(at)
+                                           and at <= w.at else w.at)
+            if "type" not in row and isinstance(row.get("job"), str):  # only log_event's rows, a job's stage changes
+                yield from _move(w, row)
+        except Exception as e:  # whatever is in one row, the rows after it are still read
+            bad = f"a row that could not be handled ({type(e).__name__})"
+    if bad:  # after the good rows: they are sent, and the offset is past the bad one
+        raise Refused("scan", f"events.jsonl has {bad}")
+
+
+def _move(w, row):
+    old, new, job = str(row.get("from")), str(row.get("to")), _part(row["job"], JOB_LIMIT)
+    if old in MOVES and old != new:  # it left: the next time it comes back is news again, even in the same round
+        left = f"{MOVES[old][0]}:{w.project}:{job}"
+        _drop(w.alerted, lambda part, project, key: key == left or key.startswith(left + ":"))
+    if new not in MOVES:
+        return
+    part, severity, by_round = MOVES[new]
+    said = [new]
+    if row.get("stopped_in"):
+        said.append(f"stopped in {clean(row['stopped_in'], 40)}")
+    said.append(f"round {clean(row.get('round'), 10)}")
+    if row.get("pr"):
+        said.append(f"PR #{clean(row['pr'], 20)}")
+    if _number(row.get("cost_usd")):
+        said.append(f"${row['cost_usd']:.2f}")
+    why = clean(row.get("why") or "")
+    yield _alert(severity, f"{part}:{w.project}:{job}" + (f":{_part(row.get('round'), 10)}" if by_round else ""),
+                 f"{w.project} {job}: {', '.join(said)}" + (f". {why}" if why else ""))
+
+
+def _line(w):
+    """stopped-checks.json: a check that stopped the line, and one that no longer does."""
+    stopped, was = _read(w.jobs / "stopped-checks.json", dict)[0] or {}, w.entry["stopped"]
+    for name in sorted({*stopped} - {*was}):
+        prs = ", ".join(f"#{n}" for n in stopped[name] if type(n) is int) if isinstance(stopped[name], list) else ""
+        check = _part(name, colons=True)
+        yield _alert("critical", f"line:{w.project}:{check}",
+                     f"{w.project}: line stopped by {check}" + (f", failing on {clean(prs)}" if prs else ""))
+    for name in sorted({*was} - {*stopped}):
+        check = _part(name, colons=True)
+        w.alerted.pop(f"line:{w.project}:{check}", None)
+        yield _alert("info", f"line-ok:{w.project}:{check}:{w.at}", f"{w.project}: line no longer stopped by {check}")
+    w.entry["stopped"] = sorted(stopped)
+
+
+def _red_base(w):
+    """red-base.json: the checks failing on the base branch, while its own CI is red."""
+    (names, sha), was = _read(w.jobs / "red-base.json", list), w.entry["red_base"]
+    if sha == was:
+        return
+    w.alerted.pop(f"red:{w.project}:{was}", None)
+    if sha:
+        yield _alert("high", f"red:{w.project}:{sha}", f"{w.project}: the base branch is red: "
+                     + clean(", ".join(clean(n) for n in names)))
+    w.entry["red_base"] = sha
+
+
+def _quota(w):
+    """quota-status.json: a subscription window at the project's threshold, resolved as run does, or a blind gate."""
+    config, due = _project_config(w), {}
+    status = _read(w.work / "quota-status.json", dict)[0] or {}
+    for window in ("5h", "7d"):
+        setting = f"quota_{window}_pct"
+        most = w.central.get(setting, 95)
+        limits = [most, config.get(setting, most)]
+        if not all(_number(v) and 1 <= v <= 100 for v in limits):
+            raise Refused("scan", f"config.json: {setting} is not a percentage from 1 to 100")
+        reading = status.get(window) or {}
+        if not isinstance(reading, dict):
+            raise Refused("scan", f"quota-status.json: {window} is not a JSON object")
+        used, reset = reading.get("utilization"), clean(reading.get("reset_at") or "", 40)
+        if _number(used) and used * 100 >= min(limits) and reset > w.at:
+            due[f"quota:{w.project}:{window}:{reset}"] = f"the {window} quota window is {used:.0%} used and resets at {reset}"
+    if status.get("blind"):
+        due[f"quota:{w.project}:blind:{clean(status.get('observed_at') or 'never', 40)}"] = (
+            "the quota gate is blind: a stage made model calls and no new reading arrived")
+    for key in due:
+        if key not in w.entry["quota_alerted"]:
+            yield _alert("warning", key, f"{w.project}: {due[key]}")
+    w.entry["quota_alerted"] = sorted(due)
+
+
+def _budget(w):
+    """usage.jsonl of every job: today's spend (UTC) against the project's daily_budget_usd, as run counts it."""
+    budget, today, spent = _project_config(w).get("daily_budget_usd"), w.at[:10], 0.0
+    if budget is None:
+        return
+    if not _number(budget):
+        raise Refused("scan", "config.json: daily_budget_usd is not a number")
+    for path in w.jobs.glob("*/usage.jsonl"):  # ponytail: every job's rows on each scan, as the dashboard reads them
+        try:
+            lines = path.read_bytes().split(b"\n")
+        except FileNotFoundError:  # archived since the glob
+            continue
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
+                continue  # a row half-written by a running stage
+            if isinstance(row, dict) and row.get("day") == today and _number(row.get("cost_usd")):
+                spent += row["cost_usd"]
+    if round(spent, 2) >= budget and w.entry["budget_alerted_day"] != today:
+        yield _alert("warning", f"budget:{w.project}:{today}", f"{w.project}: daily budget reached, ${spent:.2f} spent today (UTC)")
+        w.entry["budget_alerted_day"] = today
+
+
+def _quiet(w):
+    """No new event for alerts.quiet_minutes while a job is in a working stage and the project is not paused: the one
+    sign here of a loop that died. After _moves, which keeps last_event_at."""
+    since = w.entry["last_event_at"]
+    waited = datetime.strptime(w.at, TIME) - datetime.strptime(since, TIME)
+    if waited < timedelta(minutes=w.quiet_minutes) or w.entry["quiet_alerted"] == since or (w.work / "stop").exists():
+        return
+    for path in sorted(w.jobs.glob("*/job.json")):
+        job, _ = _read(path, dict)
+        if job is not None and job.get("stage") not in MOVES:
+            yield _alert("warning", f"quiet:{w.project}:{since}", f"{w.project}: no event since {since}, and "
+                         f"{clean(path.parent.name, JOB_LIMIT)} is in {clean(job.get('stage'), 40)}. Is the loop running?")
+            w.entry["quiet_alerted"] = since
+            return
+
+
+SOURCES = {"events.jsonl": _moves, "stopped-checks.json": _line, "red-base.json": _red_base,
+           "quota-status.json": _quota, "usage.jsonl": _budget, "job.json": _quiet}
+
+
+def scan(home, state, now=None):
+    """One look at the projects in remote.projects: (messages, the new state, the heartbeat's `scan` field). `state` is
+    remote/state.json's content and is not changed; only its `watch` and `alerted` are new in the one returned. Reads
+    only. `state`'s own flags in FLAGS are alerts too. A project with no watch entry starts at the present, with one
+    notice and no alert. A source that cannot be read is a `scan failed` alert and does not stop the others. Raises
+    ValueError (Refused is one) when the central config.json is bad, and OSError when it cannot be read. Whether remote
+    is enabled is the caller's to check."""
+    at, home = (now or datetime.now(timezone.utc)).strftime(TIME), Path(home)
+    central = proc.central_config(home)
+    config = remote_config(central)
+    oldest = (datetime.strptime(at, TIME) - timedelta(days=FORGET_DAYS)).strftime(TIME)
+    alerted = {key: sent for key, sent in (state.get("alerted") or {}).items() if sent > oldest}
+    messages, watch, errors = [], {}, {}
+
+    def send(message):
+        key = message["key"]
+        if key in alerted:
+            alerted[key] = at  # it goes on, so its key does not grow old
+            return
+        if not config["alerts"].get(SWITCH.get((key or "").split(":")[0]), True):
+            return
+        if key:
+            alerted[key] = at
+        messages.append(message)
+
+    for flag, (part, text) in FLAGS.items():
+        sent = [key for key in alerted if key.startswith(part + ":")]
+        if state.get(flag) is not False:
+            send(_alert("critical", sent[0] if sent else f"{part}:{at}", text))
+        else:
+            _drop(alerted, lambda first, _, key: first == part)
+
+    for project in config["projects"]:
+        known, work = (state.get("watch") or {}).get(project), home / "work" / project
+        entry = watch[project] = {**START, "last_event_at": at, **{k: v for k, v in (known or {}).items() if v is not None}}
+        entry["last_event_at"] = min(entry["last_event_at"], at)  # later than now when the clock was ahead for a while
+        w = SimpleNamespace(project=project, work=work, jobs=work / "jobs", central=central, entry=entry, at=at,
+                            config=home / "projects" / project / "config.json", alerted=alerted,
+                            quiet_minutes=config["alerts"]["quiet_minutes"])
+        if known is None:
+            messages.append(_notice(f"watching {project} from now; earlier events are not alerted"))
+            _drop(alerted, lambda _, its, key: its == project)  # from an earlier watch, whose end nobody saw
+        failed = {}  # reason -> its key, in order and once each
+        for name, source in SOURCES.items():
+            try:
+                for message in source(w):
+                    if known is not None:
+                        send(message)
+            except Exception as e:  # whatever is in one file, the other files and projects are still scanned
+                why = e.detail if isinstance(e, Refused) else f"{name}: {type(e).__name__}"
+                failed[why] = f"scan:{project}:{why}"
+        # What reads again is dropped, so the next failure is news.
+        _drop(alerted, lambda part, its, key: (part, its) == ("scan", project) and key not in failed.values())
+        for why, key in failed.items():
+            send(_alert("high", key, f"{project}: scan failed: {why}"))
+        if failed:
+            errors[project] = "; ".join(failed)
+    return messages, {**state, "watch": watch, "alerted": alerted}, {"at": at, "ok": not errors, "errors": errors}
+
+
+# ---- Second factor ---------------------------------------------------------
+
+TOTP_KEY = 20  # bytes in remote/totp.key
+TOTP_SECONDS = 30  # one step
+LOCK_AFTER, LOCK_WITHIN = 5, timedelta(minutes=15)  # this many failed codes in this long lock every loosen command
+
+
+def totp(key, step):
+    """The 6-digit RFC 6238 code of a step. HMAC-SHA1 is the RFC's default and what authenticator apps use; SHA-1's
+    collisions do not weaken HMAC."""
+    mac = hmac.new(key, struct.pack(">Q", step), hashlib.sha1).digest()
+    return f"{(struct.unpack_from('>I', mac, mac[-1] & 15)[0] & 0x7fffffff) % 1_000_000:06}"
+
+
+def check_totp(state, key, code, now=None):
+    """Check a code for one loosen command: "ok", "bad", "replay" (its step or a later one was used) or "locked".
+    Brings `totp_last_step`, `totp_failures` and `locked` in `state`, remote/state.json's content, up to date: save it
+    before acting on an "ok", so that no crash lets a code be used twice. A state that does not say it is unlocked is
+    locked. Nothing here unlocks it. Refuses a state that cannot show a replay or count failures."""
+    if not isinstance(key, bytes) or len(key) != TOTP_KEY:
+        raise Refused("no key", f"remote/totp.key is not {TOTP_KEY} bytes, so no code can be checked")
+    if state.get("locked") is not False:
+        return "locked"
+    last, failures = state.get("totp_last_step"), state.get("totp_failures")
+    if type(last) is not int:
+        raise Refused("bad state", "remote/state.json: totp_last_step is not a whole number, so no code can be checked")
+    if not (isinstance(failures, list) and all(isinstance(f, dict) and isinstance(f.get("at"), str) for f in failures)):
+        raise Refused("bad state", "remote/state.json: totp_failures is not a list of times, so no code can be checked")
+    now = now or datetime.now(timezone.utc)
+    step, found = int(now.timestamp()) // TOTP_SECONDS, None
+    if isinstance(code, str) and re.fullmatch(r"[0-9]{6}", code):
+        for near in (step - 1, step, step + 1):
+            if hmac.compare_digest(totp(key, near), code):
+                found = near
+    if found is not None and found > last:
+        state["totp_last_step"] = found
+        return "ok"
+    since = (now - LOCK_WITHIN).strftime(TIME)
+    state["totp_failures"] = [f for f in failures if f["at"] >= since] + [{"at": now.strftime(TIME)}]
+    state["locked"] = len(state["totp_failures"]) >= LOCK_AFTER
+    return "bad" if found is None else "replay"
+
+
+# ---- Audit log -------------------------------------------------------------
+
+AUDIT_KEY = 32  # bytes in remote/audit.key
+NO_AUDIT_KEY = f"remote/audit.key is not {AUDIT_KEY} bytes, so no row can be signed or checked"
+ROW = {"inbox_seq": None, "from": None, "chat": None, "command": None, "project": None, "job": None, "text_sha256": None,
+       "class": None, "step": None, "approval": None, "totp": "n/a", "decision": None, "reason": None, "exit": None}
+TOTP_SAID = ("ok", "bad", "replay", "n/a")
+DECISIONS = ("ran", "refused", "previewed", "expired", "malformed", "locked", "gap", "flooded", "host")
+REFUSALS_AN_HOUR = 30  # rows for one reason; the rest of that hour is one summary row
+
+
+def _audit_key(key):
+    return isinstance(key, bytes) and len(key) == AUDIT_KEY
+
+
+def _mac(key, row):
+    """The HMAC-SHA256 of a row without its mac, as evidence.py signed its version 2 bundles."""
+    return evidence.hmac_sign(key, evidence.entry_hash({k: v for k, v in row.items() if k != "mac"}))
+
+
+def _line_of(row):
+    return json.dumps(row).encode("ascii") + b"\n"
+
+
+def _is_anchor(head):
+    return isinstance(head, dict) and type(head.get("count")) is int and isinstance(head.get("hash"), str)
+
+
+def _is_last(path, head):
+    """Whether `head` is an anchor and the log's last row the one it is of."""
+    if not _is_anchor(head):
+        return False
+    try:
+        with path.open("rb") as f:
+            # Longer than any row: audit_append takes only text, which it cuts, and numbers, 4300 digits at most in Python.
+            f.seek(max(0, f.seek(0, 2) - 65536))
+            tail = f.read()
+        row = json.loads(tail[:-1].rsplit(b"\n", 1)[-1])
+        return (tail.endswith(b"\n") and isinstance(row, dict)
+                and (row.get("n"), evidence.entry_hash(row)) == (head["count"], head["hash"]))
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
+def audit_append(path, key, state, row, now=None):
+    """Append one row to the audit log at `path` and anchor it in state["audit_head"], which the caller saves at once.
+    `row` holds ROW's fields, those that apply, each as text, a whole number or None (a list of projects is one text);
+    n, at, hsf, prev and mac are added. With no anchor it starts a chain with its genesis row, in a new file only.
+    Raises, with nothing written, when the log does not end in the anchored row or a field is not as ROW has it: then
+    the command must not run. Returns the row."""
+    if not _audit_key(key):
+        raise Refused("no key", NO_AUDIT_KEY)
+    row = {**ROW, **row}
+    if set(row) != set(ROW) or row["totp"] not in TOTP_SAID or row["decision"] not in DECISIONS:
+        raise ValueError("an audit row takes ROW's fields only, with a decision and a totp result from the fixed lists")
+    if not all(value is None or isinstance(value, (str, int)) for value in row.values()):
+        raise ValueError("an audit row's field is text, a whole number or None")
+    head = state.get("audit_head")
+    if head is not None and not _is_last(path, head):
+        raise Refused("audit", "audit.jsonl does not end in the row state.json anchors")
+    row = {"n": 0 if head is None else head["count"] + 1, "at": (now or datetime.now(timezone.utc)).strftime(TIME),
+           **{k: clean(v, JOB_LIMIT if k == "job" else 200) if isinstance(v, str) else v for k, v in row.items()},
+           "hsf": proc.hsf(),
+           "prev": evidence.START if head is None else head["hash"]}
+    row["mac"] = _mac(key, row)
+    try:
+        with path.open("xb" if head is None else "ab") as f:
+            f.write(_line_of(row))
+            f.flush()
+            os.fsync(f.fileno())
+    except FileExistsError:
+        raise Refused("audit", "audit.jsonl is there, and state.json anchors no row of it") from None
+    state["audit_head"] = {"count": row["n"], "hash": evidence.entry_hash(row)}
+    return row
+
+
+def audit_hour(path, key, state, now=None):
+    """Once the hour a refusal was counted in is over, write one row for each reason that went past REFUSALS_AN_HOUR.
+    Every tick calls it, so the row comes even when the refusals stop."""
+    hour, seen = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H"), state.get("refusals")
+    if not seen or seen["hour"] == hour:
+        return
+    for reason, count in seen["counts"].items():
+        if count > REFUSALS_AN_HOUR:
+            audit_append(path, key, state, {
+                "decision": reason if reason in DECISIONS else "refused",
+                "reason": f"{reason}: {count - REFUSALS_AN_HOUR} more in the hour from {seen['hour']}:00Z"}, now)
+    state["refusals"] = None
+
+
+def audit_refused(path, key, state, refusal, row, now=None):
+    """The audit row of a Refused, with `row`'s fields; past REFUSALS_AN_HOUR for its reason it is only counted, in
+    state["refusals"], so a flood of bad messages cannot fill the log."""
+    audit_hour(path, key, state, now)
+    hour = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H")
+    seen = state["refusals"] = state.get("refusals") or {"hour": hour, "counts": {}}
+    seen["counts"][refusal.reason] = count = seen["counts"].get(refusal.reason, 0) + 1
+    if count <= REFUSALS_AN_HOUR:
+        audit_append(path, key, state, {**row, "reason": str(refusal),
+                                        "decision": refusal.reason if refusal.reason in DECISIONS else "refused"}, now)
+
+
+def audit_verify(path, key, state_head, heartbeat_head=None):
+    """What is wrong with the audit log, or None. It names the first row that was altered, removed or moved. The chain
+    cannot show rows cut off its end, so the last row must be the one state.json's audit_head anchors. heartbeat.json,
+    in another volume, may be a tick behind, so the row it anchors must be there; None when it cannot be read. While
+    `serve` runs, a row can be written and its anchor not yet: read the anchors again before believing that one."""
+    if not _audit_key(key):
+        return NO_AUDIT_KEY
+    anchors = [("state.json", state_head)] + ([("heartbeat.json", heartbeat_head)] if heartbeat_head is not None else [])
+    for where, head in anchors:
+        if not _is_anchor(head):
+            return f"{where} has no valid audit_head, so rows cut off the log's end would not show"
+    last, prev, anchored = -1, evidence.START, {}
+    try:
+        with path.open("rb") as f:
+            for n, line in enumerate(f):
+                try:
+                    row = json.loads(line)
+                    if not isinstance(row, dict) or _line_of(row) != line:
+                        raise ValueError
+                    mac, its_hash = _mac(key, row), evidence.entry_hash(row)
+                except (ValueError, RecursionError):
+                    return f"row {n} is not a row as it was written"
+                if row.get("n") != n or row.get("prev") != prev:
+                    return f"row {n} is missing, out of order or altered: the row in its place does not follow the one before"
+                if not hmac.compare_digest(json.dumps(row.get("mac")), json.dumps(mac)):
+                    return f"row {n} was altered, or signed with another key"
+                last, prev = n, its_hash
+                for where, head in anchors:
+                    if head["count"] == n:
+                        anchored[where] = its_hash == head["hash"]
+    except FileNotFoundError:
+        return "audit.jsonl is missing"
+    except OSError as e:  # a folder, or another owner's file
+        return f"audit.jsonl cannot be read ({type(e).__name__})"
+    for where, head in anchors:
+        if last < head["count"]:
+            return f"log truncated after row {last}, the anchor records {head['count']} ({where})"
+        if not anchored.get(where):
+            return f"the log's row {head['count']} is not the one {where} anchors"
+    if last > state_head["count"]:
+        return f"the log goes on after row {state_head['count']}, the last one state.json anchors"
+    return None
