@@ -384,7 +384,7 @@ Each edit takes `roadmap.lock`, so a sync or a second edit waits, and holds it u
 | Key | Holds |
 |---|---|
 | `time` | When the line was written, UTC |
-| `origin` | `cli` for `factory roadmap <project> <command>`, the only origin in this slice |
+| `origin` | `cli` for `factory roadmap <project> <command>`, or `dashboard` for an edit the dashboard's Roadmap view started: the dashboard runs the same command with `FACTORY_ROADMAP_ORIGIN=dashboard`, and any other value of that variable, or none, logs `cli` |
 | `command` | The command word: `add`, `set`, `pin`, `unpin`, `block`, `unblock`, `close`, `reopen` or `evidence` |
 | `id` | The item's ID |
 | `before_sha256` | The hex sha256 of `roadmap.json`'s bytes before the edit |

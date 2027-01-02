@@ -7,6 +7,7 @@ Needs Python only. `gh` is a stand-in that is never called; no GitHub access and
 
 import hashlib
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -123,6 +124,17 @@ def test_reopen():
 def test_evidence():
     new = edited(two(), "evidence", "R1.1", "release gate met", "example.test/release")
     assert new["evidence"] == [{"level": "release gate met", "ref": "example.test/release"}]
+
+
+def test_the_origin_is_dashboard_only_when_the_dashboard_says_so():
+    os.environ.pop("FACTORY_ROADMAP_ORIGIN", None)
+    for env, origin in (({"FACTORY_ROADMAP_ORIGIN": "dashboard"}, "dashboard"), ({}, "cli"),
+                        ({"FACTORY_ROADMAP_ORIGIN": ""}, "cli"), ({"FACTORY_ROADMAP_ORIGIN": "approve"}, "cli"),
+                        ({"FACTORY_ROADMAP_ORIGIN": "Dashboard"}, "cli"), ({"FACTORY_ROADMAP_ORIGIN": "run"}, "cli")):
+        h = two()
+        res = h.run("pin", "R1.1", **env)
+        assert res.returncode == 0, (env, res.stdout, res.stderr)
+        assert [line["origin"] for line in edits(h)] == [origin], (env, edits(h))
 
 
 def test_a_no_op_edit_still_logs_a_line():

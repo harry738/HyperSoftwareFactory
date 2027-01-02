@@ -69,8 +69,9 @@ The edit commands are the only writers of roadmap.json, all through one path.
 Each takes roadmap.lock (a sync or another edit waits), reads roadmap.json once
 and refuses it as check does, makes its change in memory, and runs check on the
 result. It then appends one line to roadmap.edits.jsonl beside it: the time,
-the origin (`cli`), the command, the item ID and the sha256 of the file before
-and after. Then it writes roadmap.json as 2-space JSON through a temp file and
+the origin (`cli`, or `dashboard` when FACTORY_ROADMAP_ORIGIN is exactly
+`dashboard`, as the dashboard's edit buttons set it), the command, the item ID
+and the sha256 of the file before and after. Then it writes roadmap.json as 2-space JSON through a temp file and
 one rename. When either write fails, roadmap.json is as it was, the line is
 taken back and the exit code is 3. It prints `edited: <path>: <command> <id>` and exits 0. add appends
 an item with value 3, confidence 0.5, effort 5, source operator and the rest
@@ -1124,7 +1125,8 @@ def main(argv):
         if change is None:
             sys.exit(__doc__.strip())
         try:
-            return edit(LAYOUT["config"].parent.name, change, "cli")
+            origin = "dashboard" if os.environ.get("FACTORY_ROADMAP_ORIGIN") == "dashboard" else "cli"
+            return edit(LAYOUT["config"].parent.name, change, origin)
         except Exception as e:  # a refusal exits through sys.exit, which is not caught here
             print(f"roadmap: unexpected error: {type(e).__name__}: {e}", file=sys.stderr)
             traceback.print_exc()
