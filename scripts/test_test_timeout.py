@@ -1,7 +1,8 @@
 """Check scripts/test.sh's overall time limit, FACTORY_TEST_TIMEOUT_MINUTES (RM-004): past it the running test file
 and every process it started are killed, the last stderr line names the limit and the file, and the script exits
 124; a run inside the limit gives the same output and exit code as before; a value that is not a whole number of
-minutes is refused with exit 2 before any test runs. Runs copies of the real scripts/test.sh against stand-in test
+minutes is refused with exit 2 before any test runs. On POSIX, a SIGKILL of the script's process group (how the gate
+stops a local run) takes the running test files with it. Runs copies of the real scripts/test.sh against stand-in test
 files in a temporary tree. The two timeout cases wait a real minute each, side by side.
 
 Run from anywhere: python scripts/test_test_timeout.py
@@ -10,6 +11,7 @@ Run from anywhere: python scripts/test_test_timeout.py
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -36,6 +38,10 @@ SLEEPER = (
     " 'tick', (here / 'sh.tick').as_posix()])\n"
     "time.sleep(600)\n"
 )
+# SLEEPER, but the test itself ticks too, and it leaves its process group id for the cleanup.
+KILLED = SLEEPER.replace("time.sleep(600)\n", (
+    "Path(__file__).with_suffix('.pgid').write_text(str(os.getpgrp()))\n"
+    "while True:\n    with open(here / 'main.tick', 'a') as f:\n        f.write('.')\n    time.sleep(0.1)\n"))
 MARKER = "from pathlib import Path\nPath(__file__).with_suffix('.ran').write_text('ran')\nprint('ran')\n"
 
 
@@ -49,14 +55,17 @@ def tree(files):
     return tmp
 
 
-def run_sh(tmp, *args, limit=None, **env):
+def sh_env(limit=None, **env):
     base = {k: v for k, v in os.environ.items()
             if k not in ("FACTORY_TEST_PART", "FACTORY_TEST_TIMEOUT_MINUTES", "FACTORY_TEST_JOBS")}
     # one file at a time unless a test asks for more: these cases pin the serial loop's exact output
-    env = {**base, "TEST_BASH": proc.bash(), "FACTORY_TEST_JOBS": "1", **env,
-           **({} if limit is None else {"FACTORY_TEST_TIMEOUT_MINUTES": limit})}
+    return {**base, "TEST_BASH": proc.bash(), "FACTORY_TEST_JOBS": "1", **env,
+            **({} if limit is None else {"FACTORY_TEST_TIMEOUT_MINUTES": limit})}
+
+
+def run_sh(tmp, *args, limit=None, **env):
     return subprocess.run([proc.bash(), "scripts/test.sh", *args], cwd=tmp, capture_output=True, text=True,
-                          stdin=subprocess.DEVNULL, env=env, timeout=300)
+                          stdin=subprocess.DEVNULL, env=sh_env(limit, **env), timeout=300)
 
 
 def assert_timed_out(r, tmp, file, named=None):
@@ -197,6 +206,85 @@ def test_a_child_started_during_the_kill_does_not_keep_the_caller_waiting():
     took = time.time() - started
     assert r.returncode == 124, (r.returncode, r.stderr)
     assert took < 15, f"the caller waited {took:.1f}s for EOF: a child outlived the kill"
+
+
+def ticks(tmp):
+    return {str(f.relative_to(tmp)): f.stat().st_size for f in tmp.rglob("*.tick")}
+
+
+def kill_group(pgid):
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def clean_up(tmp):
+    for f in tmp.rglob("*.pgid"):
+        kill_group(int(f.read_text()))
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def assert_dies_with_the_group(files, *args, **env):
+    """SIGKILL the process group of a test.sh that runs every one of files; each one's own group must die too."""
+    if proc.WINDOWS:
+        return  # no process groups: the limiter's job object covers it
+    tmp = tree(dict.fromkeys(files, KILLED))
+    try:
+        sh = subprocess.Popen([proc.bash(), "scripts/test.sh", *args], cwd=tmp, env=sh_env(**env),
+                              start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL)
+        try:
+            give_up = time.monotonic() + 60
+            while len(ticks(tmp)) < 3 * len(files) or not all(ticks(tmp).values()):
+                assert sh.poll() is None and time.monotonic() < give_up, (sh.returncode, ticks(tmp))
+                time.sleep(0.1)
+        finally:
+            kill_group(sh.pid)
+            sh.wait()
+        give_up = time.monotonic() + 10
+        # by their ticks, not by pid: a dead process stays visible where nothing reaps orphans (a container's PID 1)
+        while True:
+            before = ticks(tmp)
+            time.sleep(1)
+            if ticks(tmp) == before:
+                break
+            assert time.monotonic() < give_up, f"still running 10 s after the SIGKILL: {before} -> {ticks(tmp)}"
+    finally:
+        clean_up(tmp)
+
+
+def test_a_sigkill_of_the_group_stops_the_running_test():
+    assert_dies_with_the_group(["scripts/test_a.py"], "others")
+
+
+def test_a_sigkill_of_the_group_stops_every_parallel_test():
+    assert_dies_with_the_group(["scripts/test_a.py", "factory/test_b.py"], "others", FACTORY_TEST_JOBS="2")
+
+
+def test_a_sigkill_of_the_group_stops_the_engine_suite():
+    assert_dies_with_the_group(["factory/test_run.py"], FACTORY_TEST_PART="ordered")
+    assert_dies_with_the_group(["factory/test_run.py"], "engine-shard", "1/4")
+
+
+def test_a_process_left_behind_by_a_finished_test_is_not_killed():
+    if proc.WINDOWS:
+        return  # there the limiter's job object does kill it
+    leaver = ("import os, subprocess\nfrom pathlib import Path\n"
+              "Path(__file__).with_suffix('.pgid').write_text(str(os.getpgrp()))\n"
+              "subprocess.Popen([os.environ['TEST_BASH'], '-c', 'while :; do printf . >> left.tick; sleep 0.1; done'],"
+              " stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n")
+    tmp = tree({"scripts/test_a.py": leaver, "factory/test_b.py": "print('b')\n"})
+    try:
+        r = run_sh(tmp, "others")
+        assert (r.returncode, r.stdout, r.stderr) == (
+            0, "== scripts/test_a.py\n== factory/test_b.py\nb\nall test files passed (others)\n", ""), r
+        time.sleep(1)
+        before = ticks(tmp)
+        time.sleep(1)
+        assert before and ticks(tmp) != before, f"the process the test left behind was killed: {before}"
+    finally:
+        clean_up(tmp)
 
 
 def test_the_timeout_line_is_not_a_failed_line():
