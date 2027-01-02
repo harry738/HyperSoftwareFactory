@@ -21,10 +21,12 @@ git clone https://github.com/harry738/HyperSoftwareFactory.git
 cd HyperSoftwareFactory
 python -m pip install -r requirements.txt
 export FACTORY_HOME="$HOME/factory-home"
+mkdir -p "$FACTORY_HOME"
+[ -f "$FACTORY_HOME/config.json" ] || echo '{"runner": "local"}' > "$FACTORY_HOME/config.json"   # local: no isolation, for trials; for containers see deploy/README.md
 python factory/bin/factory onboard your-org/project-alpha
 ```
 
-Use a real repository only in the operator's private environment. Review the readiness checklist, then run `python factory/bin/factory setup project-alpha` with the operator: it shows each fix and makes it only on their `y`. Let the operator answer each question, and leave the onboarding PR for them to merge. Configure the project's checks.sh (the template intentionally fails), optional setup.sh and config.json in the private factory home. Confirm the base branch, protected and sensitive paths, trusted logins, budgets and `unattended_merge: false`. Confirm project AGENTS.md or CLAUDE.md and CONTEXT.md. Ensure required CI is enabled. Do not change policy merely to get a passing run.
+Ask the operator which `runner` they want before you write that `config.json`: `local` runs agents on their machine with no isolation. Use a real repository only in the operator's private environment. Review the readiness checklist, then run `python factory/bin/factory setup project-alpha` with the operator: it shows each fix and makes it only on their `y`. Let the operator answer each question, and leave the onboarding PR for them to merge. Configure the project's checks.sh (the template intentionally fails), optional setup.sh and config.json in the private factory home. Confirm the base branch, protected and sensitive paths, trusted logins, budgets and `unattended_merge: false`. Confirm project AGENTS.md or CLAUDE.md and CONTEXT.md. Ensure required CI is enabled. Do not change policy merely to get a passing run.
 
 ## 3. Run one supervised job
 

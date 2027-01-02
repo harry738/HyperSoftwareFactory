@@ -14,10 +14,14 @@ project there the way `factory run` does, within the same --wait, and keeps them
 per checkout: a lock in its git directory (hsf-update.lock, the holder's PID in hsf-update.pid) makes a second one
 refuse at once, naming that PID. Every lock goes when it ends, however it ends.
 
+It rebuilds the base image only. After an update it names each other image in the central containers.images that was
+not built from the new commit; that is a warning, and it rebuilds none of them.
+
 FACTORY_DOCKER replaces the docker command (tests use a stand-in). Host-side only: not copied into the image.
 """
 
 import argparse
+import json
 import os
 import queue
 import shlex
@@ -32,17 +36,19 @@ import proc  # noqa: E402  this checkout's lock code, imported before the checko
 
 DOCKER = shlex.split(os.environ.get("FACTORY_DOCKER", "docker"))
 COMPOSE = [*DOCKER, "compose", "-f", "deploy/compose.yaml"]
+BUILT = "software-factory:local"  # the image deploy/compose.yaml builds
 IMAGE_BIN = "/opt/factory/factory/bin"  # deploy/Dockerfile copies factory/ to /opt/factory/factory
 BUILD_SECONDS = 1800  # the holder's deadline is --wait plus this, so it can never outlive a stuck build for long
 
 # Runs inside control as `python -c HOLDER <bin dir> <deadline seconds>`. Passed inline, so it works against an image
 # built before this script existed. It takes every project's run.lock the way `factory run` does (factory/bin/factory),
-# keeps each one it has while it waits for the rest, prints `held` once it has all of them, and ends, dropping every
-# lock, when its stdin closes or the deadline passes. ponytail: stdin EOF is the release; docker exec passes no signals.
+# keeps each one it has while it waits for the rest, prints `images <json>` when the central config.json lists any
+# (null when it cannot be read) and `held` once it has all of them, and ends, dropping every lock, when its stdin
+# closes or the deadline passes. ponytail: stdin EOF is the release; docker exec passes no signals.
 HOLDER = r'''
 import sys
 sys.path[0] = sys.argv[1]  # before any other import: -c puts the cwd (the writable home) first
-import os, threading, time
+import json, os, threading, time
 from pathlib import Path
 import proc
 end = time.monotonic() + float(sys.argv[2])
@@ -69,6 +75,14 @@ while True:
     if time.monotonic() > end:
         os._exit(1)
     time.sleep(1)
+try:
+    images = json.loads((home / "config.json").read_text(encoding="utf-8")).get("containers", {}).get("images", [])
+except FileNotFoundError:
+    images = []
+except Exception:
+    images = None
+if images != []:
+    print("images " + json.dumps(images), flush=True)
 print("held", flush=True)
 while time.monotonic() < end:
     time.sleep(1)
@@ -99,6 +113,41 @@ def control_version():
     res = subprocess.run([*COMPOSE, "exec", "-T", "control", "factory", "--version"], capture_output=True, text=True,
                          stdin=subprocess.DEVNULL)
     return res.stdout.strip() if res.returncode == 0 else None
+
+
+def control_running():
+    res = subprocess.run([*COMPOSE, "ps", "-q", "--status", "running", "control"], capture_output=True, text=True,
+                         stdin=subprocess.DEVNULL)
+    return res.returncode == 0 and bool(res.stdout.strip())
+
+
+def name_stale_images(images, version, head):
+    """Name each image in the central containers.images, but the one just built, that was not built from this commit."""
+    if not (isinstance(images, list) and all(isinstance(i, str) for i in images)):
+        print("The central containers.images could not be read: project images were not checked.")
+        return
+    sys.stdout.reconfigure(errors="backslashreplace")  # Windows: the console's codepage may lack a character
+    commit, stale = git("rev-parse", "HEAD").stdout.strip(), False
+    for image in dict.fromkeys(i for i in images if i != BUILT):
+        res = subprocess.run([*DOCKER, "image", "inspect", "--format", "{{json .Config.Labels}}", image],
+                             capture_output=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
+        try:
+            if res.returncode != 0:
+                raise ValueError((res.stderr.strip().splitlines() or [f"exit {res.returncode}"])[-1])
+            built = (json.loads(res.stdout) or {}).get("org.opencontainers.image.revision")
+            what = f"built from {built}" if built else "build none recorded"
+        except (ValueError, AttributeError) as e:
+            built, what = None, f"missing or cannot be inspected ({e})"
+        if built and len(built) >= 7 and commit.startswith(built):
+            continue
+        stale = True
+        print(f"project image {image}: {what}; the engine is now {head}")
+    if stale:
+        print("This update did not rebuild them. To rebuild one, from the repo root:\n"
+              f"  docker build --build-arg HSF_VERSION={version} --build-arg HSF_REVISION={head} "
+              "-f deploy/Dockerfile -t <image> .\n"
+              "Add the project's own build arguments (its python and node pins, for example): the image does not "
+              "record them.")
 
 
 def expected():
@@ -192,6 +241,9 @@ def update(wait, keep):
     if git("merge-base", "--is-ancestor", "HEAD", "origin/main").returncode != 0:
         refuse("the update is not a fast-forward: main has commits that origin/main does not")
     old = control_version()
+    if old is None and control_running():
+        refuse("control is running but cannot report its version; nothing was changed: see \"Updating by hand\" in "
+               "deploy/README.md")
     if old is None:
         refuse("control is not running; start the services first (docker compose -f deploy/compose.yaml up -d)")
     version, head = expected()
@@ -210,7 +262,7 @@ def update(wait, keep):
     lines = queue.Queue()
     threading.Thread(target=lambda: [lines.put(l.strip()) for l in holder.stdout] + [lines.put(None)],
                      daemon=True).start()
-    busy, ok = "a project", False
+    busy, ok, images = "a project", False, []
     while not ok:
         try:
             line = lines.get(timeout=max(0.0, end - time.monotonic()))
@@ -222,6 +274,8 @@ def update(wait, keep):
                    "nothing was built or restarted")
         if line.startswith("waiting "):
             busy = line.split()[1]
+        if line.startswith("images "):
+            images = json.loads(line[len("images "):])
         ok = line == "held"
     if not ok:
         refuse(f"a run is still in progress for {busy} after {wait}s; nothing was built or restarted")
@@ -256,6 +310,7 @@ def update(wait, keep):
     print(f"updated {old} -> {new}")
     print("Loops listed in FACTORY_LOOP_PROJECTS start again with control. A loop started by hand with "
           "`dc exec -d` has ended: start it again (deploy/README.md, step 7).")
+    name_stale_images(images, version, head)
     return 0
 
 

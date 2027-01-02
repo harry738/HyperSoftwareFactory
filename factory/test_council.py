@@ -29,9 +29,9 @@ def settings(central=None, project=None):
     """Start a case clean: the central council as given (none for None), the project council as given (no key for
     None), and the low-risk paths that send a job through the approver."""
     if central is None:
-        CENTRAL.unlink(missing_ok=True)
+        CENTRAL.write_text(tr.LOCAL)
     else:
-        CENTRAL.write_text(json.dumps({"council": central}))
+        CENTRAL.write_text(json.dumps({"runner": "local", "council": central}))
     c = json.loads((tr.CONF / "config.json").read_text())
     c.pop("council", None)
     if project is not None:

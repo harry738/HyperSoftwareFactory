@@ -55,7 +55,7 @@ def test_set_up():
     tr.test_onboard_registers_clones_and_reports()
     # a version 2 job needs the central labs block (proc.agents_problem), which run checks again at use (#503)
     models = {m: "anthropic" for m in ("fable", "opus", "sonnet", "haiku")}
-    (tr.HOME / "config.json").write_text(json.dumps({"labs": {"claude": {"family": "anthropic", "models": models,
+    (tr.HOME / "config.json").write_text(json.dumps({"runner": "local", "labs": {"claude": {"family": "anthropic", "models": models,
                                                                           "roles": "*"}}}))
 
 
