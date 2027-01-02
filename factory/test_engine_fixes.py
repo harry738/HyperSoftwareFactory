@@ -9,9 +9,11 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -54,10 +56,52 @@ def alive(pid):
         return str(pid) in out.split()
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
+        # a killed child nobody has reaped yet is a zombie: dead
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except ProcessLookupError:  # also from the read, when it is reaped after the open
         return False
-    stat = Path(f"/proc/{pid}/stat")  # a killed child nobody has reaped yet is a zombie: dead
-    return not (stat.exists() and stat.read_text().rsplit(")", 1)[1].split()[0] == "Z")
+    except FileNotFoundError:  # it ended just now, or this system has no /proc
+        return not Path("/proc/self/stat").exists()
+
+
+def gone(pids=(), port=None, limit=10):
+    """Wait up to limit seconds until no pid is alive and nothing listens on port. False if one still is then."""
+    end = time.monotonic() + limit
+    while any(alive(p) for p in pids) or (port and proc.listening(port)):
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.1)
+    return True
+
+
+def test_a_process_that_vanishes_during_the_check_is_gone():  # RM-004: it ends between alive()'s two looks
+    if not Path("/proc/self/stat").exists():
+        return  # Windows and macOS: alive() reads no /proc there
+    real = Path.read_text
+    try:
+        for error in (ProcessLookupError, FileNotFoundError):  # reaped after the open, or before it
+            def vanished(self, *args, error=error, **kwargs):
+                raise error(str(self))
+            Path.read_text = vanished
+            assert not alive(os.getpid()), f"{error.__name__} did not count as gone"
+    finally:
+        Path.read_text = real
+    assert alive(os.getpid())
+
+
+def test_gone_waits_for_a_slow_exit_but_not_for_a_survivor():  # RM-004: 2 s after a stop, a PID was still listed
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    try:
+        assert not gone([child.pid], limit=1), "a process still alive at the limit counted as gone"
+        threading.Timer(3, child.kill).start()
+        assert gone([child.pid]), "a process that ended within the limit did not count as gone"
+    finally:
+        child.kill()
+        child.wait()
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        port = server.getsockname()[1]
+        assert not gone(port=port, limit=1), "a port still listening at the limit counted as gone"
+    assert gone(port=port)
 
 
 def test_git_never_prompts():  # fix 2
@@ -392,7 +436,6 @@ def test_hook_skips_checks_after_a_clean_pass():  # hardening: the Stop hook doe
 
 
 def test_a_stopped_gate_leaves_no_child_or_lock():  # RM-004: the stop file or the timeout cancels checks.sh
-    import threading
     gate = load_script("gate")
     repo = TMP / "stoprepo"
     run_git(["git", "init", "-q", str(repo)])
@@ -411,13 +454,6 @@ def test_a_stopped_gate_leaves_no_child_or_lock():  # RM-004: the stop file or t
             time.sleep(0.1)
         raise AssertionError("the check's child never started")
 
-    def dead(pid):
-        for _ in range(50):
-            if not alive(pid):
-                return True
-            time.sleep(0.1)
-        return False
-
     def lock_free():
         with open(gate.git_dir(repo) / "factory-checks.lock", "a") as f:
             return proc.try_lock(f)  # False while anyone holds it; closing the file lets it go
@@ -430,14 +466,14 @@ def test_a_stopped_gate_leaves_no_child_or_lock():  # RM-004: the stop file or t
     t.join(20)
     gate.STOP.unlink()
     assert not t.is_alive() and got and "stop file" in got[0], got
-    assert dead(pid), "the check's child outlived the stopped gate"
+    assert gone([pid]), "the check's child outlived the stopped gate"
     assert lock_free(), "the stopped gate still holds the checks lock"
 
     pid_file.unlink()
     gate.TIMEOUT = 3
     code, log, seconds, _ = gate.run_checks(repo)  # past the time limit: a failed check, not a hang
     assert code == 124 and "ran past" in log and seconds < 20, (code, log, seconds)
-    assert dead(child()), "the check's child outlived the timed-out gate"
+    assert gone([child()]), "the check's child outlived the timed-out gate"
     assert lock_free(), "the timed-out gate still holds the checks lock"
 
 
@@ -639,9 +675,8 @@ def test_one_dev_server_per_review():  # fix 7: one shared server, stopped with 
     finally:
         job.CONFIG["dev_server"] = saved
     stopped = proc.stop_port(port)
-    time.sleep(2)
-    assert not proc.listening(port), "the dev server is still listening after stop_port"
-    assert not any(alive(p) for p in stopped)
+    assert gone(port=port), "the dev server is still listening after stop_port"
+    assert gone(stopped), f"still alive after stop_port: {stopped}"
 
 
 def test_no_dev_server_without_config():
@@ -669,8 +704,7 @@ def test_cleanup_stops_builder_port_without_dev_server():  # the builder's AGENT
             time.sleep(0.2)
         assert proc.listening(port), "the stand-in builder server did not start"
         job.remove_worktree(j)
-        time.sleep(2)
-        assert not proc.listening(port), "the builder's server still listens after remove_worktree"
+        assert gone(port=port), "the builder's server still listens after remove_worktree"
     finally:
         job.run = REAL_RUN
         server.kill()
