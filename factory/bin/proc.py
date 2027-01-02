@@ -389,6 +389,17 @@ def setup():
     # A git that needs a sign-in fails at once instead of opening a dialog nobody sees.
     os.environ["GIT_TERMINAL_PROMPT"] = "0"
     os.environ["GCM_INTERACTIVE"] = "never"
+    # Commits are read as they are: a replace ref or a grafts file in the clone, which an agent can write in local mode,
+    # would hide a protected path's change from every diff here. The rest of the clone's .git is trusted, as in
+    # deploy_check.git. The grafts path is under a file, so it cannot exist; with os.devnull git prints a hint each time.
+    os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"
+    os.environ["GIT_GRAFT_FILE"] = str(Path(__file__).resolve() / "none")
+    # Older git (2.39.5 does) turns replace refs back on when the clone's config says core.useReplaceRefs=true.
+    n = int(os.environ.get("GIT_CONFIG_COUNT") or 0)
+    last = [os.environ.get(f"GIT_CONFIG_{part}_{n - 1}") for part in ("KEY", "VALUE")]
+    if last != ["core.useReplaceRefs", "false"]:  # else a parent script's setup() added it
+        os.environ.update({"GIT_CONFIG_COUNT": str(n + 1), f"GIT_CONFIG_KEY_{n}": "core.useReplaceRefs",
+                           f"GIT_CONFIG_VALUE_{n}": "false"})
 
 
 # A project's folder name under <home>/projects/ and <home>/work/: onboard refuses any other, and layout() checks it.

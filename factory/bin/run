@@ -879,7 +879,7 @@ def council_packet(j):
     gate = round_record.read_gate(rd / "checks.md")
     stat = ""
     if gate.get("COMMIT"):
-        stat = subprocess.run(["git", "diff", "--stat", f"origin/{CONFIG['base_branch']}...{gate['COMMIT']}"],
+        stat = subprocess.run(["git", "diff", "--stat", f"refs/remotes/origin/{CONFIG['base_branch']}...{gate['COMMIT']}"],
                               cwd=REPO if DOCKER else j["worktree"], capture_output=True, text=True).stdout.strip()
     reviews = [f"{f.name}\n{first_line(f)}\n{section(f.read_text(), 'Evidence')}" for f in sorted(rd.glob("review-*.md"))]
     stops = j.get("always_stop") or []
@@ -1228,7 +1228,7 @@ def review(j):
 
     # A reviewer runs no git: an allow rule such as `git diff *` also allows `--output=<file>`. The engine
     # writes the change out for them to read.
-    span = f"origin/{CONFIG['base_branch']}...{commit}"
+    span = f"refs/remotes/origin/{CONFIG['base_branch']}...{commit}"
     (rd / "changes.diff").write_bytes(b"".join(
         subprocess.run(["git", *args], cwd=here, capture_output=True, check=True).stdout
         for args in (["log", "--oneline", span.replace("...", "..")], ["diff", "--no-color", "--no-ext-diff", "--no-textconv", span])))
@@ -1425,7 +1425,7 @@ def exempt_files(j):
         patterns = [verify.TOKEN, verify.ANTHROPIC_TOKEN]
     except Exception as e:  # anything verify.py raises while loading means no exemptions, never a skipped check
         return {}, f"deploy/verify.py could not be loaded: {type(e).__name__}"
-    base = subprocess.run(["git", "merge-base", f"origin/{CONFIG['base_branch']}", f"refs/heads/{j['branch']}"],
+    base = subprocess.run(["git", "merge-base", f"refs/remotes/origin/{CONFIG['base_branch']}", f"refs/heads/{j['branch']}"],
                           cwd=REPO, capture_output=True, text=True)
     if base.returncode != 0 or not base.stdout.strip():
         return {}, "the job's base commit was not found"
@@ -1537,7 +1537,7 @@ def update_checkout():
     res = git("fetch", "origin", "--", base)  # "--": a base starting with "-" is never read as an option
     if res.returncode != 0:
         halt(f"fetch failed: {(res.stderr or res.stdout).strip()}")
-    res = git("merge", "--ff-only", "--", f"origin/{base}")
+    res = git("merge", "--ff-only", "--", f"refs/remotes/origin/{base}")
     if res.returncode != 0:
         halt(f"cannot fast-forward {base} to origin/{base}: {(res.stderr or res.stdout).strip()}")
     print(f"checkout: {base} at {git('rev-parse', 'HEAD').stdout.strip()}", flush=True)

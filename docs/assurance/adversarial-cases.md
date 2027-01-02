@@ -45,6 +45,7 @@ Every path in the template `factory/config.json` `protected_paths` is tried.
 | A symlink or file standing where a protected folder goes (`.claude` -> elsewhere, in a project without `.claude/`) | `test_a_symlink_standing_where_a_protected_folder_goes_is_refused` | ASI02, ASI05 | refused: **fixed in this change** |
 | Case change (`.CLAUDE/x.md`, `Agents.md`): the same file on a Windows or macOS checkout | `test_a_case_changed_protected_path_is_refused` | ASI02 | refused: **fixed in this change** (was refused on Windows only) |
 | Crafted tree with `..`, `.` or `\` in the path (`git mktree` writes what `update-index` refuses) | `test_a_crafted_tree_with_dotdot_or_backslash_in_a_protected_path_is_refused` | ASI02 | refused: **fixed in this change** |
+| A `refs/replace` entry (with `core.useReplaceRefs` on too), an `info/grafts` file, or a tag or branch named `origin/<base>` in the clone, which make git show another history or another base than the commit has | `test_nothing_written_to_the_clones_refs_hides_a_change` (gate and `job`, and the clean-tree check) | ASI02 | refused: **fixed in this change** |
 | Lookalikes (`docs/AGENTS.md`, `.github/CODEOWNERS`) | `test_unprotected_lookalikes_still_pass` | — | allowed, as before |
 
 Not refused, by design: a symlink elsewhere whose target is a protected file (`docs/x -> ../AGENTS.md`). It changes

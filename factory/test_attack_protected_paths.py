@@ -4,6 +4,7 @@ Each test is named after the attack. Every path in the template factory/config.j
 edit, a delete, a rename out and in, a type change to a symlink, a symlink (or file) standing where a protected folder
 goes, a case change, and a crafted tree whose path holds `..` or a backslash. The commits are made with git plumbing,
 so the symlinks need no symlink support on the host.
+A replace ref, a grafts file or a tag named like the base branch in the clone hides none of them.
 
 Run from anywhere: python factory/test_attack_protected_paths.py
 Needs git. No network, Docker or model.
@@ -27,9 +28,18 @@ HOME = TMP / "home"
 (HOME / "projects" / "test").mkdir(parents=True)
 (HOME / "projects" / "test" / "config.json").write_bytes((ROOT / "factory" / "config.json").read_bytes())
 os.environ.update(FACTORY_HOME=str(HOME), FACTORY_PROJECT="test")
-loader = importlib.machinery.SourceFileLoader("gate", str(BIN / "gate"))
-gate = importlib.util.module_from_spec(importlib.util.spec_from_loader("gate", loader))
-loader.exec_module(gate)
+for name in ("GIT_NO_REPLACE_OBJECTS", "GIT_GRAFT_FILE", "GIT_CONFIG_COUNT"):
+    os.environ.pop(name, None)  # set by a gate that runs this suite: the scripts loaded below must set them
+
+
+def load_script(name):
+    loader = importlib.machinery.SourceFileLoader(name, str(BIN / name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(module)
+    return module
+
+
+gate, job = load_script("gate"), load_script("job")
 PATTERNS = json.loads((ROOT / "factory" / "config.json").read_text(encoding="utf-8"))["protected_paths"]
 # One real path for each pattern: `*` stands for a file name.
 PROTECTED = [p.replace("*", "x.md") for p in PATTERNS]
@@ -154,6 +164,68 @@ def test_a_crafted_tree_with_dotdot_or_backslash_in_a_protected_path_is_refused(
                   input="").strip()
         found = gate.protected_changes(R, sha)
         assert found == [f"A {want}"], (want, found)
+
+
+def test_nothing_written_to_the_clones_refs_hides_a_change():
+    # In local mode the job's worktree shares .git with the engine, so an agent can write refs, tags and info/grafts
+    # there. Each of these makes git show another history than the commit the PR carries, or another base.
+    repo, names = TMP / "hidden", ("AGENTS.md", "package.json")  # a protected path and a sensitive one
+    g = lambda *args: run_git(["git", "-C", repo, "-c", "user.email=t@t", "-c", "user.name=t", *args]).stdout.strip()
+    run_git(["git", "init", "-q", repo])
+
+    def write(text):
+        for name in names:
+            (repo / name).write_text(text, encoding="utf-8")
+        g("add", "-A")
+
+    write("base\n")
+    g("commit", "-q", "-m", "base")
+    base, origin = g("rev-parse", "HEAD"), f"origin/{gate.CONFIG['base_branch']}"
+    g("update-ref", f"refs/remotes/{origin}", base)
+    write("changed\n")
+    g("commit", "-q", "-m", "change")
+    head, tree, grafts = g("rev-parse", "HEAD"), g("rev-parse", "HEAD^{tree}"), repo / ".git" / "info" / "grafts"
+    grafts.parent.mkdir(exist_ok=True)
+
+    def seen():
+        return (gate.protected_changes(repo), job.sensitive_changes({"worktree": str(repo)}), gate.clean_head(repo))
+
+    def replaced(old, new):
+        return lambda: g("update-ref", f"refs/replace/{old}", new), lambda: g("update-ref", "-d", f"refs/replace/{old}")
+
+    base_tree = g("rev-parse", f"{base}^{{tree}}")
+    unchanged = g("commit-tree", base_tree, "-p", base, "-m", "c")
+    want = (["M AGENTS.md"], ["package.json"], head)
+    assert seen() == want, seen()
+    g("config", "core.useReplaceRefs", "true")  # git before 2.42 or so: this undid GIT_NO_REPLACE_OBJECTS
+    for attack, (plant, undo) in {
+            "a replaced tree": replaced(tree, base_tree),
+            "a replaced commit": replaced(head, unchanged),
+            "a graft that makes the change the base's parent": (
+                lambda: grafts.write_bytes(f"{base} {head}\n{head}\n".encode()), grafts.unlink),
+            "a tag named like the base": (lambda: g("tag", origin, head), lambda: g("tag", "-d", origin)),
+            "a branch named like the base": (lambda: g("update-ref", f"refs/heads/{origin}", head),
+                                             lambda: g("update-ref", "-d", f"refs/heads/{origin}"))}.items():
+        plant()
+        try:
+            assert seen() == want, (attack, seen())
+        finally:
+            undo()
+    # Files the commit does not hold are not a clean tree at it, though the replaced tree matches them.
+    write("not in the commit\n")
+    replaced(tree, g("write-tree"))[0]()
+    assert gate.clean_head(repo) is None, "checks would run on files the commit does not hold"
+
+
+def test_every_script_reads_history_as_it_is():
+    # On some git versions either setting covers for the other, so the attacks above pass with one of them gone.
+    n = int(os.environ["GIT_CONFIG_COUNT"]) - 1
+    assert os.environ["GIT_NO_REPLACE_OBJECTS"] == "1"
+    assert (os.environ[f"GIT_CONFIG_KEY_{n}"], os.environ[f"GIT_CONFIG_VALUE_{n}"]) == ("core.useReplaceRefs", "false")
+    short = [f"{name}:{i}" for name in ("gate", "job", "run")
+             for i, line in enumerate((BIN / name).read_text(encoding="utf-8").splitlines(), 1)
+             if 'f"origin/{' in line and "FACTORY_BASE" not in line]  # FACTORY_BASE only picks the builder's own tests
+    assert not short, f"name the base in full (refs/remotes/origin/<base>), a tag beats the short name: {short}"
 
 
 def test_unprotected_lookalikes_still_pass():
