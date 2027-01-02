@@ -116,6 +116,11 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: python3 scripts/check_pr_fragment.py "$BASE_SHA" "$GITHUB_SHA"
+      # RM-111: a docs-only pull request skips every test job, so the doc links are checked here. Red fails both summaries.
+      - name: Doc links resolve
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        shell: bash
+        run: python3 scripts/test_doc_links.py
       - name: Push runs the full suite
         if: github.event_name != 'pull_request'
         run: echo "Push to main. Both runners run the suite. docs_only stays unset."
@@ -319,10 +324,10 @@ jobs:
             echo "skip_coverage=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # docs_only is written before the changelog fragment check, so a red job that has it failed that check.
+          # docs_only is written before the fragment and doc link checks, so a red job that has it failed one of them.
           # With no docs_only the classifier itself failed, and the full suite below stands in for it.
           if [ "$CHANGES" != success ] && [ -n "$DOCS_ONLY" ]; then
-            echo "the changes job failed after classifying: see its changelog fragment step" >&2
+            echo "the changes job failed after classifying: see its changelog fragment and doc links steps" >&2
             exit 1
           fi
           test "$ORDERED" = success
@@ -398,10 +403,10 @@ jobs:
             echo "skip_coverage=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # docs_only is written before the changelog fragment check, so a red job that has it failed that check.
+          # docs_only is written before the fragment and doc link checks, so a red job that has it failed one of them.
           # With no docs_only the classifier itself failed, and the full suite below stands in for it.
           if [ "$CHANGES" != success ] && [ -n "$DOCS_ONLY" ]; then
-            echo "the changes job failed after classifying: see its changelog fragment step" >&2
+            echo "the changes job failed after classifying: see its changelog fragment and doc links steps" >&2
             exit 1
           fi
           test "$ORDERED" = success

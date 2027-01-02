@@ -353,10 +353,10 @@ def test_the_launcher_removes_what_a_previous_launcher_left_when_it_starts():
         del os.environ["FAKE_LEFT"]
     seen = calls()
     # Only what launchers on its own work volume left: another launcher's live runs on the same Docker host stay.
-    mine = ["--filter", "label=factory.run", "--filter", "label=factory.volume=factory-work-test"]
+    mine = ["--filter", "label=factory.volume=factory-work-test"]
     assert ["ps", "-aq", *mine] in seen, seen
     assert ["rm", "-f", "-v", "left1", "left2"] in seen, seen
-    assert ["network", "ls", "-q", *mine] in seen, seen
+    assert ["network", "ls", "-q", "--filter", "label=factory.run", *mine] in seen, seen
     assert all(c[-1] == mine[-1] for c in seen if c[:1] == ["ps"] or c[:2] == ["network", "ls"]), seen
     assert ["network", "rm", "left1"] in seen and ["network", "rm", "left2"] in seen, seen
 

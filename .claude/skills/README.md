@@ -1,6 +1,6 @@
 # Skills in this repo
 
-26 skills. 25 are copied from [mattpocock/skills](https://github.com/mattpocock/skills) (MIT, see `LICENSE-mattpocock-skills`).
+27 skills. `verify-human-hold` is this repo's own; 25 are copied from [mattpocock/skills](https://github.com/mattpocock/skills) (MIT, see `LICENSE-mattpocock-skills`).
 
 - **Pinned commit:** `abeeaf95660ba9e8b7c753eb38f441ca707a8823` (plugin v1.3.2), copied 19 Nov 2026.
 - **`triage` added 20 Nov 2026** from the same pinned commit, so `/setup-matt-pocock-skills` creates the issue labels that `to-spec` and `to-tickets` use.
@@ -26,6 +26,7 @@
 | `codebase-design` | Claude | Module design guidance, called by `tdd` |
 | `prototype` | Claude | Throwaway build to answer a design question |
 | `diagnosing-bugs` | Claude | Structured loop for hard bugs |
+| `verify-human-hold` | You or Claude | Check every order of steps for a merge that skips the person a job was handed to |
 | `deslop` | You or Claude | Strip AI padding from the branch diff before review |
 | `grill-with-docs` | You | Grill a plan and write the glossary and ADRs as decisions settle |
 | `domain-modeling` | Claude | Keep `GLOSSARY.md` and ADRs sharp, called by `grill-with-docs` |

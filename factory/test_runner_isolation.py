@@ -53,7 +53,7 @@ def docker_run(issue, standin):
     try:
         res = t.factory("run", "demo", str(issue), PYTHONPATH=str(HOOK), ISOLATION_STANDIN=standin)
     finally:
-        (t.HOME / "config.json").unlink()
+        (t.HOME / "config.json").write_text(t.LOCAL)
         t.gh_state(lambda s: next(i for i in s["issues"] if i["number"] == issue).update(labels=[]))
     calls = [ast.literal_eval(line) for line in VERIFY_CALLS.read_text().splitlines()] if VERIFY_CALLS.exists() else []
     return res.stdout + res.stderr, calls
