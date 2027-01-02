@@ -1176,6 +1176,9 @@ def register(path):
         return [], [], [f"{path}: no table under ## Feature register"]
     head = cells(table[0][1])
     problems = [f"{path}: line {table[0][0]}: the header has no {c} column" for c in COLUMNS if c not in head]
+    rule = cells(table[1][1]) if len(table) > 1 else []
+    if len(rule) != len(head) or not all(re.fullmatch(":?-+:?", c) for c in rule):  # else table[2:] would drop a feature row
+        problems.append(f"{path}: line {table[0][0] + 1}: no separator row (|---|) under the header")
     problems += [f"{path}: line {n}: {len(cells(line))} cells, the header has {len(head)}"
                  for n, line in table[2:] if len(cells(line)) != len(head)]
     if problems:

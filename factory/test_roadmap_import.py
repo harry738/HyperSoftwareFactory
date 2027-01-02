@@ -342,6 +342,10 @@ def test_a_file_that_cannot_be_parsed_writes_nothing():
     assert refused(path=path) == [f"{path}: no ## Feature register heading"]
     path = markdown("## Feature register\n\nNo table yet.\n\n## Next\n\n" + TABLE)
     assert refused(path=path) == [f"{path}: no table under ## Feature register"]
+    header, row = TABLE.splitlines()[0], "| RM-00{} | — | P1 | A | Planned | — |\n"
+    for under in (row.format(1) + row.format(2), "|---|---|\n" + row.format(1), ""):  # no separator, a short one, nothing
+        path = markdown(f"## Feature register\n\n{header}\n{under}")
+        assert f"{path}: line 4: no separator row (|---|) under the header" in refused(path=path), under
     path = markdown("## Feature register\n\n| RM | Old ID | Feature | Status | Evidence |\n|---|---|---|---|---|\n"
                     "| RM-001 | — | A | Planned | — |\n")
     assert refused(path=path) == [f"{path}: line 3: the header has no Phase column"]
