@@ -110,7 +110,7 @@ def _write(path, job_id, owner, lease):
     part = path.with_suffix(".part")
     part.write_text(json.dumps({"job": job_id, "owner": owner, "at": now, "expires_at": now + lease}) + "\n",
                     encoding="utf-8")
-    os.replace(part, path)
+    proc.replace_when_free(part, path)
 
 
 def _log(jobs, event):

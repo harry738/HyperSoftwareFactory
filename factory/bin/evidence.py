@@ -40,6 +40,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+import proc
+
 KEY = "evidence.key"  # version 2 only: read, never made
 SIGNING_KEY = "evidence-signing-key"
 ALLOWED = "evidence.allowed_signers"
@@ -138,7 +140,7 @@ def signing_key(home):
             tmp = dest.with_name(f".{dest.name}.{os.getpid()}")
             tmp.write_text(text, encoding="ascii")
             try:
-                tmp.replace(dest)
+                proc.replace_when_free(tmp, dest)
             except PermissionError:  # Windows: another racer is replacing it with the same text from the kept key
                 tmp.unlink(missing_ok=True)
                 if not dest.exists():
@@ -162,7 +164,7 @@ def write(home, folder, entries):
     path = Path(folder) / BUNDLE
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(bundle, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    proc.replace_when_free(tmp, path)
     return prev
 
 

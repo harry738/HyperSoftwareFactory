@@ -31,6 +31,7 @@
   private_cache(...)      docker mode: a job's private package cache, which starts as a copy of the trusted one
   remove_tree(path)       delete a folder a job container wrote, never changing anything a link in it points at
   collect(...)            docker mode: copy the files a stage may write from its output folder into the job folder
+  replace_when_free(...)  replace a file, waiting a moment while another process holds it
   lock(f)                 wait for an exclusive lock on an open file, as flock does
   try_lock(f)             take that lock only if nobody holds it; whether it was taken
   approval(...)           the hash of an action, its target and exactly what the operator was shown
@@ -1833,6 +1834,24 @@ def _kill_children_with_this_process():
         print(f"factory: warning: child processes won't be stopped with this script "
               f"(Windows error {ctypes.get_last_error()})", file=sys.stderr)
     # The handle is never closed: it closes when this process ends, and the job's processes go with it.
+
+
+BUSY_SECONDS = 2
+
+
+def replace_when_free(tmp, path):
+    """tmp.replace(path), tried again for up to BUSY_SECONDS while another process holds either file.
+
+    Windows: an open file refuses the replace with winerror 5 or 32. Any other refusal is raised at once, and one that
+    lasts is raised at the end: path is then still the old one, whole."""
+    end = time.monotonic() + BUSY_SECONDS
+    while True:
+        try:
+            return tmp.replace(path)
+        except PermissionError as e:
+            if getattr(e, "winerror", None) not in (5, 32) or time.monotonic() >= end:
+                raise
+        time.sleep(0.02)
 
 
 def lock(f, wait=True):

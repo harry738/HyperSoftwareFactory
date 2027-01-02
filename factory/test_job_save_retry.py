@@ -34,14 +34,14 @@ def attempt(hold=None, winerror=32, limit=None):
             return real(self, target)
 
         if limit is not None:
-            mod.BUSY_SECONDS = limit
+            mod.proc.BUSY_SECONDS = limit
         Path.replace, failed = held, None
         try:
             mod.save({**job, "cost_usd": 2})
         except PermissionError as e:
             failed = e
         finally:
-            Path.replace = real
+            Path.replace, mod.proc.BUSY_SECONDS = real, 2
         took = time.monotonic() - start
         return failed, json.loads((mod.JOBS / job["id"] / "job.json").read_text())["cost_usd"], len(tries), took
 
@@ -80,7 +80,7 @@ def test_a_real_open_handle_on_windows():
         finally:
             release.join()
         assert json.loads(path.read_text())["cost_usd"] == 2
-        mod.BUSY_SECONDS = 0.2
+        mod.proc.BUSY_SECONDS = 0.2
         with path.open():
             try:
                 mod.save({**job, "cost_usd": 3})

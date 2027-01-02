@@ -465,7 +465,7 @@ def record_mcp_tools(j, agent, servers, offered, statuses=None):
                 mcp_event(j, {"stage": agent, "mcp": name, "new": new, "quarantined": held})
         part = MCP_RECORD.with_suffix(".part")
         part.write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
-        os.replace(part, MCP_RECORD)
+        proc.replace_when_free(part, MCP_RECORD)
 
 
 def over_budget(j, agent):
@@ -515,7 +515,7 @@ def save(held):
     """Write the reservations in one replace, while budget_lock is held."""
     part = RESERVATIONS.with_suffix(".part")
     part.write_text(json.dumps(held, indent=1) + "\n", encoding="utf-8")
-    os.replace(part, RESERVATIONS)
+    proc.replace_when_free(part, RESERVATIONS)
 
 
 def reserve(j, agent, wait=False):
