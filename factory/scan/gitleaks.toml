@@ -1,0 +1,4 @@
+# The engine's gitleaks configuration (RM-011): the rules gitleaks ships with, whatever the branch has in its own
+# .gitleaks.toml. Those rules skip some paths, such as node_modules; the scan of range.patch covers what is added there.
+[extend]
+useDefault = true
