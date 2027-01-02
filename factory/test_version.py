@@ -737,6 +737,49 @@ def test_fold_serializes_concurrent_processes_and_releases_on_error():
         assert not (d / "05-x.md").exists() and not (d / "06-y.md").exists()
 
 
+def busy(real, times, winerror=32):
+    """A file call that Windows refuses `times` times because another program holds the file, then lets through."""
+    def call(*a, **k):
+        call.tries += 1
+        if call.tries <= times:
+            e = PermissionError(13, "in use by another process")
+            if winerror:
+                e.winerror = winerror
+            raise e
+        return real(*a, **k)
+    call.tries = 0
+    return call
+
+
+def test_fold_waits_for_a_file_windows_holds_for_a_moment():
+    for owner, name in ((version.os, "replace"), (version.os, "rename"), (version.Path, "unlink")):
+        for times, winerror, limit, passes in ((3, 32, None, True), (3, 5, None, True), (10 ** 9, 32, 0.1, False), (1, None, None, False)):
+            with tempfile.TemporaryDirectory() as tmp:
+                cl, d = Path(tmp, "CHANGELOG.md"), Path(tmp, "changelog.d")
+                cl.write_text("# Changelog\n\n## [Unreleased]\n", encoding="utf-8")
+                d.mkdir()
+                (d / "a.md").write_text("### Fixed\n\n- `RM-108`: held.\n", encoding="utf-8")
+                real, wait = getattr(owner, name), version.BUSY_SECONDS
+                fake = busy(real, times, winerror)
+                case = (name, times, winerror)
+                setattr(owner, name, (lambda self, *a, **k: fake(self, *a, **k)) if name == "unlink" else fake)
+                version.BUSY_SECONDS = limit or wait
+                try:
+                    version.fold_changelog(cl, d)
+                    failed = None
+                except PermissionError as e:
+                    failed = e
+                finally:
+                    setattr(owner, name, real)
+                    version.BUSY_SECONDS = wait
+                assert (failed is None) == passes, (case, failed)
+                # Without a Windows code the refusal is a real one, so it is not tried again (the cleanup may unlink too)
+                assert winerror or fake.tries <= 2, (case, fake.tries)
+                version.fold_changelog(cl, d)  # nothing was lost: the next fold finishes the job
+                assert cl.read_text(encoding="utf-8").count("`RM-108`: held.") == 1, case
+                assert not list(d.glob("*.md")), case
+
+
 def test_agents_md_and_cursor_rule_point_to_changelog_d():
     agents = (REPO / "AGENTS.md").read_text(encoding="utf-8")
     assert "changelog.d/" in agents and "version.py fold" in agents
