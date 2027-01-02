@@ -24,7 +24,8 @@ limit=$((10#$limit))
 deadline=$(( limit ? started + limit * 60 : 0 ))
 # Runs a test command (argv[2:]) in its own process tree and kills that tree once the deadline (argv[1]) passes,
 # exiting 124; the kill is proc.kill_tree's. Inline, so a copy of this script runs on its own.
-# ponytail: a SIGKILL of the caller's process group does not reach the test's own group; TERM, HUP and Ctrl+C do.
+# ponytail: a SIGKILL of the caller's process group stops the test's own process group; what the test moved to
+# another session or group lives on.
 limiter='
 import os, signal, subprocess, sys, time
 if os.name == "nt":
@@ -45,11 +46,22 @@ if os.name == "nt":
             and k.AssignProcessToJobObject(w.HANDLE(job), w.HANDLE(k.GetCurrentProcess()))):
         print(f"test.sh: warning: no job object (Windows error {ctypes.get_last_error()}); "
               "a straggler child may outlive the time limit", file=sys.stderr)
-p = subprocess.Popen(sys.argv[2:], start_new_session=os.name != "nt")
+tell = None
+if os.name != "nt":
+    # A SIGKILL of our process group (a stopped gate) misses the test, which has its own. This shell outlives it, in a
+    # session of its own: it reads the group id, which the test process writes before it execs, and kills that group if
+    # the pipe then closes with no "done". We keep the read end open too, so a write never fails.
+    fds = os.pipe()
+    watcher = subprocess.Popen(["/bin/sh", "-c", "read g && { read d || kill -s KILL -- -$g; }"],
+                               start_new_session=True, stdin=fds[0], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+    tell = lambda: os.write(fds[1], b"%d\n" % os.getpid())
+p = subprocess.Popen(sys.argv[2:], start_new_session=os.name != "nt", preexec_fn=tell)
 def kill():
     if os.name == "nt":
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
     else:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)  # we are on the way out: a second Ctrl+C must not cut that short
         try:
             os.killpg(p.pid, 9)
         except ProcessLookupError:
@@ -70,6 +82,10 @@ except subprocess.TimeoutExpired:
 except KeyboardInterrupt:
     kill()
     sys.exit(130)
+finally:
+    if tell:
+        os.write(fds[1], b"done\n")
+        watcher.wait()
 sys.exit(128 - p.returncode if p.returncode < 0 else p.returncode)
 '
 
