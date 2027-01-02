@@ -61,6 +61,7 @@ def kill():
     if os.name == "nt":
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
     else:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)  # we are on the way out: a second Ctrl+C must not cut that short
         try:
             os.killpg(p.pid, 9)
         except ProcessLookupError:

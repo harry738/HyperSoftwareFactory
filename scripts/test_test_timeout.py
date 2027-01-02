@@ -38,8 +38,8 @@ SLEEPER = (
     " 'tick', (here / 'sh.tick').as_posix()])\n"
     "time.sleep(600)\n"
 )
-# SLEEPER, but the test itself ticks too, and it leaves its process group id for the cleanup.
-KILLED = SLEEPER.replace("time.sleep(600)\n", (
+# SLEEPER, but the test itself ticks too, it leaves its process group id for the cleanup, and all three ignore SIGTERM.
+KILLED = "import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n" + SLEEPER.replace("time.sleep(600)\n", (
     "Path(__file__).with_suffix('.pgid').write_text(str(os.getpgrp()))\n"
     "while True:\n    with open(here / 'main.tick', 'a') as f:\n        f.write('.')\n    time.sleep(0.1)\n"))
 MARKER = "from pathlib import Path\nPath(__file__).with_suffix('.ran').write_text('ran')\nprint('ran')\n"
@@ -195,13 +195,16 @@ def test_a_bad_limit_is_refused_before_any_test():
         shutil.rmtree(tmp)
 
 
+def limiter_source():
+    return (ROOT / "scripts" / "test.sh").read_text(encoding="utf-8").split("limiter='", 1)[1].split("\n'\n", 1)[0]
+
+
 def test_a_child_started_during_the_kill_does_not_keep_the_caller_waiting():
     # Windows: taskkill /T missed a child forked mid-kill, which held the caller's pipes open (a CI hang). Calls the
     # inline limiter with a 3 s deadline on a stand-in that forks all the time; survivors would hold the pipes 20 s.
-    limiter = (ROOT / "scripts" / "test.sh").read_text(encoding="utf-8").split("limiter='", 1)[1].split("\n'\n", 1)[0]
     forker = "while :; do sleep 0.05 & bash -c 'sleep 20' & sleep 0.02; done"
     started = time.time()
-    r = subprocess.run([sys.executable, "-I", "-c", limiter, str(int(started) + 3), proc.bash(), "-c", forker],
+    r = subprocess.run([sys.executable, "-I", "-c", limiter_source(), str(int(started) + 3), proc.bash(), "-c", forker],
                        capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
     took = time.time() - started
     assert r.returncode == 124, (r.returncode, r.stderr)
@@ -231,7 +234,8 @@ def assert_dies_with_the_group(files, *args, **env):
         return  # no process groups: the limiter's job object covers it
     tmp = tree(dict.fromkeys(files, KILLED))
     try:
-        sh = subprocess.Popen([proc.bash(), "scripts/test.sh", *args], cwd=tmp, env=sh_env(**env),
+        # the limit ends the stand-in, which is in a session of its own, if this test is killed itself
+        sh = subprocess.Popen([proc.bash(), "scripts/test.sh", *args], cwd=tmp, env=sh_env("2", **env),
                               start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL)
         try:
@@ -272,7 +276,8 @@ def test_a_process_left_behind_by_a_finished_test_is_not_killed():
         return  # there the limiter's job object does kill it
     leaver = ("import os, subprocess\nfrom pathlib import Path\n"
               "Path(__file__).with_suffix('.pgid').write_text(str(os.getpgrp()))\n"
-              "subprocess.Popen([os.environ['TEST_BASH'], '-c', 'while :; do printf . >> left.tick; sleep 0.1; done'],"
+              "subprocess.Popen([os.environ['TEST_BASH'], '-c',"
+              " 'for i in {1..300}; do printf . >> left.tick; sleep 0.1; done'],"
               " stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n")
     tmp = tree({"scripts/test_a.py": leaver, "factory/test_b.py": "print('b')\n"})
     try:
@@ -285,6 +290,22 @@ def test_a_process_left_behind_by_a_finished_test_is_not_killed():
         assert before and ticks(tmp) != before, f"the process the test left behind was killed: {before}"
     finally:
         clean_up(tmp)
+
+
+def test_a_second_ctrl_c_while_the_limiter_ends_changes_nothing():
+    if proc.WINDOWS:
+        return  # no watcher there
+    limiter = limiter_source()
+    slow = limiter.replace("{ read d ||", "{ read d && sleep 2 ||")  # a slow watcher, so the second one meets the wait
+    assert slow != limiter
+    p = subprocess.Popen([sys.executable, "-I", "-c", slow, "0", proc.bash(), "-c", "echo up; exec sleep 60"],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    p.stdout.readline()
+    for _ in range(2):
+        time.sleep(0.5)
+        p.send_signal(signal.SIGINT)
+    _, err = p.communicate(timeout=30)
+    assert (p.returncode, err) == (130, b""), (p.returncode, err)
 
 
 def test_the_timeout_line_is_not_a_failed_line():
