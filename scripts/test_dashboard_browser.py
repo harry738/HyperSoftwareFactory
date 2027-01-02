@@ -732,8 +732,12 @@ def test_roadmap_view():
             assert acts(page, "A4") == ["PIN", "BLOCK", "DONE", "SUPERSEDED", "CANCEL"], acts(page, "A4")
             assert page.locator(f"{row} input.r-reason[maxlength='500']").count() == 1, "a reason input"
             assert "A4" in page.get_attribute(f"{row} input.r-reason", "aria-label")
+            page.fill(f"{row} input.r-reason", "typed for A4")
+            page.evaluate("() => { lastRoad = ''; renderRoadmap() }")
+            assert page.input_value(f"{row} input.r-reason") == "typed for A4", "a re-render lost what was typed"
             page.click("#r-items [data-item='A5'] [data-edit='close']")
             assert page.locator("#roadmap input.r-reason").count() == 1, "one row's choice open at a time"
+            assert page.input_value("#roadmap input.r-reason") == "", "A4's reason was copied to A5"
             page.click("#r-items [data-item='A5'] [data-edit='cancel']")
             assert page.locator("#roadmap input.r-reason").count() == 0 and not posts, "CANCEL sends nothing"
             page.click(f"{row} [data-edit='close']")
