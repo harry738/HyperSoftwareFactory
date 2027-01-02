@@ -1,0 +1,1340 @@
+#!/usr/bin/env python
+"""The roadmap autopilot's script steps (RM-024, RM-026, RM-097): reference/design/rm024-autopilot.md.
+
+Usage: autopilot check
+       autopilot step --nonce <hex> --sync-exit <n> --policy-exit <n>
+       autopilot bar
+       autopilot spot-check
+       autopilot judge <item id> accurate|inaccurate [<approval>]
+       autopilot judge <draft id> acceptable|unacceptable [<approval>]
+       autopilot resume [<approval>]
+       autopilot report
+
+Off unless the operator turns it on in two files: `allowed: true` in the central config.json's `autopilot` block and a
+`mode` in the project's. Nothing in the engine calls this script yet, and it calls no model, writes no roadmap.json,
+creates no work and merges nothing.
+
+check prints `autopilot: <mode>` and the caps in force, or the setting that is wrong and exits 1. It only reads.
+
+step is what a run would call once, after the PR policy check: the nonce its roadmap sync logged as `run`, and the exit
+codes of that sync and of the policy check. With the mode off it does nothing at all. Otherwise it takes
+autopilot/autopilot.lock (held by another run: it logs `skipped` and ends) and runs the gate, which refuses by name
+unless every check holds. Then it grades: one outcome for each issue in autopilot/queued.jsonl, whoever merged its PR,
+appended to autopilot/grades.jsonl once it is known, and again when a late revert changes it. Three failures among the
+last ten settled issues stop it: it writes autopilot/stopped.json, which refuses every later step, and files one GitHub
+issue to say so, or comments on the one that is still open. In mode `on` a roadmap sync that was not clean stops it too,
+in the next step when its own run's step was skipped or cut short. Last comes what is only reported: for each roadmap item
+whose last PR merged, it appends to autopilot/outcomes.jsonl what the item cost and, for the product metrics the
+operator declared, the mean before and after the merge. A refusal or an error is a row in autopilot/runs.jsonl and
+exit 0, so the run goes on.
+
+bar prints the three counts `mode: on` needs and only reads. spot-check draws the 20 roadmap statuses to check against
+GitHub. judge shows one of them, or one of the first ten reviewed drafts, and an approval hash; run again with that
+hash it records the verdict. resume shows why it stopped and an approval hash; run again with that hash it removes
+stopped.json, and only failures and unclean syncs from then on count. These are the operator's: nothing in the engine
+calls them.
+
+report prints how accurate the autopilot has been: clean syncs, issues merged, the 14-day revert rate, duplicate
+issues, and what each merged item did. It reads files only: no lock, no GitHub call, no change.
+
+State is in <home>/projects/<project>/autopilot/. A ledger there that cannot be read refuses every step until the
+operator fixes it.
+
+Needs FACTORY_HOME and FACTORY_PROJECT, as factory/bin/run sets them.
+"""
+
+import contextlib
+import functools
+import hashlib
+import importlib.machinery
+import importlib.util
+import itertools
+import json
+import math
+import os
+import re
+import secrets
+import stat
+import statistics
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import proc  # noqa: E402
+
+proc.setup()
+
+
+def script(name):
+    """A factory/bin script with no file extension as a module: its functions are used, its main is not run."""
+    loader = importlib.machinery.SourceFileLoader(name, str(Path(__file__).resolve().parent / name))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+LAYOUT = proc.layout()  # <home>/projects/<project>/ and <home>/work/<project>/
+HOME, CONF = Path(os.environ["FACTORY_HOME"]), LAYOUT["config"].parent
+JOBS, REPO = LAYOUT["jobs"], LAYOUT["repo"]
+STATE = CONF / "autopilot"
+STOPPED = STATE / "stopped.json"  # there while the autopilot is halted, whatever it holds
+ALERT = STATE / "stopped-issue"  # the URL of the issue that says so
+REVISIONS = CONF / "roadmap.revisions.jsonl"  # each change the autopilot made to roadmap.json: added() reads it
+QUOTA_FILE = Path(os.environ.get("QUOTA_FILE", "/run/quota/quota.json"))  # as factory/bin/run reads it
+roadmap = script("roadmap")
+try:
+    CENTRAL = proc.central_config()
+    CONFIG = proc.json_object(LAYOUT["config"])
+except (OSError, ValueError) as e:
+    sys.exit(f"autopilot: {e}")
+except RecursionError:
+    sys.exit(f"autopilot: {HOME / 'config.json'} or {LAYOUT['config']} is nested too deep to read")
+
+
+# ---- Configuration (4.2) ---------------------------------------------------
+# These rules are pure functions of the two config files; they move to proc.py, beside profile_problem, when
+# factory/bin/run starts to call the autopilot.
+
+MODES = ("off", "dry-run", "on")  # ranked: a project may not go above a central `mode`
+INTAKE = ("operator", "review-followup", "failed-job", "ci", "grading")
+COUNTS = {"max_queued": (10, 3), "max_new_items_per_day": (50, 10), "max_slices_per_run": (5, 2)}  # highest, default
+BUDGET = 10  # dollars a day, when the project's own daily budget and the centre allow that much
+METRIC = re.compile(r"[a-z][a-z0-9_]{0,62}")  # it names a file under metrics_dir, so nothing that could leave it
+
+
+def money(v):
+    return (None if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 < v < float("inf")
+            else "give it as a positive number of dollars")
+
+
+def intake_list(v):
+    if not isinstance(v, list) or len({json.dumps(s) for s in v}) != len(v) or not all(s in INTAKE for s in v):
+        return f"give it as a list of distinct sources from {', '.join(INTAKE)}"
+    return None
+
+
+def metric_list(v):
+    if not isinstance(v, list):
+        return "give it as a list of metrics"
+    names = []
+    for m in v:
+        if not (isinstance(m, dict) and set(m) == {"name", "better", "window_days", "items"}):
+            return "give each metric as an object with exactly name, better, window_days and items"
+        if not (isinstance(m["name"], str) and METRIC.fullmatch(m["name"])):
+            return "name: use lower-case letters, digits and _, starting with a letter"
+        if m["name"] in names:
+            return f"{m['name']} is declared twice"
+        names.append(m["name"])
+        for key, check in (("better", proc._one_of("up", "down")), ("window_days", proc._whole(1, 90))):
+            if why := check(m[key]):
+                return f"{m['name']}: {key}: {why}"
+        if not (isinstance(m["items"], list) and m["items"] and all(isinstance(i, str) and i for i in m["items"])):
+            return f"{m['name']}: items: give them as a non-empty list of roadmap item ids"
+    return None
+
+
+def folder(v):
+    return None if isinstance(v, str) and Path(v).is_absolute() and "\0" not in v else "give it as an absolute path"
+
+
+SHARED = {"mode": proc._one_of(*MODES), **{k: proc._whole(0, most) for k, (most, _) in COUNTS.items()},
+          "daily_budget_usd": money, "intake_sources": intake_list}
+PROJECT_KEYS = {**SHARED, "metrics": metric_list}
+CENTRAL_KEYS = {**SHARED, "allowed": proc._one_of(True, False), "metrics_dir": folder}
+
+
+def metrics_dir(central, home):
+    """Where the operator's collector writes product metrics: outside the factory home, so it needs no write access
+    beside config.json (4.8)."""
+    given = central.get("autopilot", {}).get("metrics_dir")
+    return Path(given) if given else Path(home).resolve().parent / "metrics"
+
+
+def holds(outer, inner):
+    """Whether inner is outer or lies below it, both resolved. A network share, a `\\\\?\\` path and a bind mount are other
+    names of a folder, so each folder on the way up is compared by what it is as well as by its name."""
+    def there(path):
+        try:
+            return os.stat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+    top = there(outer)
+    return inner.is_relative_to(outer) or bool(top) and any(
+        os.path.samestat(top, s) for p in (inner, *inner.parents) if (s := there(p)))
+
+
+def autopilot_problem(project, central, home):
+    """Why the `autopilot` block of the project's or the central config.json is invalid, looser than the centre, or
+    switched on without what `on` and `dry-run` need, naming the setting, or None. No block is valid, and off."""
+    for which, conf, keys in (("central ", central, CENTRAL_KEYS), ("", project, PROJECT_KEYS)):
+        block = conf.get("autopilot", {})
+        if not isinstance(block, dict):
+            return f"{which}autopilot: give it as an object"
+        if unknown := sorted(set(block) - set(keys)):
+            return f"{which}autopilot.{unknown[0]}: unknown setting; it may set {', '.join(keys)}"
+        for key, check in keys.items():
+            if key in block and (why := check(block[key])):
+                return f"{which}autopilot.{key}: {why}"
+    most, mine = central.get("autopilot", {}), project.get("autopilot", {})
+    mode = mine.get("mode", "off")
+    if "metrics_dir" in most or mode != "off":  # nothing reads the default while the autopilot is off
+        try:
+            where, inside = metrics_dir(central, home).resolve(), Path(home).resolve()
+            clash = holds(inside, where) or holds(where, inside)
+        except (OSError, ValueError, RuntimeError) as e:  # a loop of links, no access, or no name this system can hold
+            return f"central autopilot.metrics_dir: the folder cannot be looked up ({type(e).__name__})"
+        if clash:
+            return ("central autopilot.metrics_dir: it must be outside the factory home, and not a folder that holds it "
+                    "(when it is not set it is the folder `metrics` beside the home)")
+    for key in (*COUNTS, "daily_budget_usd"):
+        if key in mine and key in most and mine[key] > most[key]:
+            return f"autopilot.{key}: {mine[key]} is above the central limit of {most[key]}"
+    if extra := [s for s in mine.get("intake_sources", []) if s not in most.get("intake_sources", INTAKE)]:
+        return f"autopilot.intake_sources: {extra[0]} is not in the central list"
+    if MODES.index(mode) > MODES.index(most.get("mode", "on")):
+        return f"autopilot.mode: {mode} is above the central mode {most['mode']}"
+    if mode != "off":
+        if most.get("allowed") is not True:
+            return f"autopilot.mode: {mode} needs autopilot.allowed true in the central config.json"
+        if central.get("runner", "local") != "docker":  # local stages could write the state files this script trusts
+            return f"autopilot.mode: {mode} needs runner \"docker\" in the central config.json"
+        if money(project.get("daily_budget_usd")):
+            return f"autopilot.mode: {mode} needs the project's daily_budget_usd, a positive number"
+    if "daily_budget_usd" in mine and not money(cap := project.get("daily_budget_usd")) and mine["daily_budget_usd"] > cap:
+        return f"autopilot.daily_budget_usd: {mine['daily_budget_usd']} is above the project's daily_budget_usd of {cap}"
+    return None
+
+
+def settings(project, central, home):
+    """The block with every default filled in, none of them above a central ceiling, for configs autopilot_problem
+    passes."""
+    mine, most = project.get("autopilot", {}), central.get("autopilot", {})
+    allowed, cap = most.get("intake_sources", INTAKE), project.get("daily_budget_usd")
+    return {
+        "mode": mine.get("mode", "off"),
+        **{k: mine.get(k, min(default, most.get(k, default))) for k, (_, default) in COUNTS.items()},
+        # a project budget that is no number is no cap, as for factory/bin/run; every mode but `off` refuses it
+        "daily_budget_usd": mine.get("daily_budget_usd", min(BUDGET, BUDGET if money(cap) else cap,
+                                                             most.get("daily_budget_usd", BUDGET))),
+        "intake_sources": mine.get("intake_sources", [s for s in INTAKE if s in allowed]),
+        "metrics": mine.get("metrics", []), "metrics_dir": metrics_dir(central, home)}
+
+
+class Failed(Exception):
+    """The step cannot go on: a ledger or a GitHub read cannot be trusted. The message says which."""
+
+
+def error(e):
+    """An exception as the reason in a row."""
+    return str(e) if isinstance(e, Failed) else f"{type(e).__name__}: {e}"
+
+
+# ---- State files (4.4) -----------------------------------------------------
+
+GRADES = ("clean", "hot-fixed", "reverted")  # as factory/bin/grade gives them, the worst last
+VERDICTS = {"accurate": "status", "inaccurate": "status", "acceptable": "draft", "unacceptable": "draft"}
+
+
+def typed(row, **kinds):
+    """Whether each of these fields of row is of its type, null or missing. `type`, because true is an int too."""
+    return all(type(row.get(k)) in (kind, type(None)) for k, kind in kinds.items())
+
+
+def finite(v):
+    try:
+        return roadmap.is_number(v) and math.isfinite(v)
+    except OverflowError:  # a whole number too large for a float
+        return False
+
+
+def run_row(r):
+    """Whether r is a row of runs.jsonl with every field that is read here from a row of its step."""
+    if not all(isinstance(r.get(k), str) for k in ("step", "outcome")) or "run" not in r \
+            or not typed(r, run=str, mode=str, check=str):
+        return False
+    if r["step"] == "resume":
+        return isinstance(r.get("seen"), dict) and isinstance(r.get("drifted"), list)
+    return (r["step"], r["outcome"]) != ("grade", "ok") or isinstance(r.get("ungraded"), list)
+
+
+LEDGERS = {  # name -> whether a row of it has what this script reads from it
+    "runs.jsonl": run_row,
+    "queued.jsonl": lambda r: roadmap.is_int(r.get("issue")) and all(isinstance(r.get(k), str) for k in ("item", "draft")),
+    "grades.jsonl": lambda r: (roadmap.is_int(r.get("issue")) and isinstance(r.get("outcome"), str) and is_time(r.get("time"))
+                               and r.get("grade") in (None, *GRADES) and typed(r, pr=int, by=list)),
+    "outcomes.jsonl": lambda r: (isinstance(r.get("item"), str) and roadmap.is_int(r.get("pr")) and is_time(r.get("merged"))
+                                 and isinstance(r.get("metric", 0), (str, type(None)))
+                                 and typed(r, points_before=int, points_after=int)
+                                 and all(r.get(k) is None or finite(r[k]) for k in ("before", "after"))),
+    "judgements.jsonl": lambda r: (r.get("verdict") in list(VERDICTS) and r.get("kind") == VERDICTS[r["verdict"]]
+                                   and isinstance(r.get("target"), str) and isinstance(r.get("shown"), str)),
+}
+JOB_LEDGERS = {"events.jsonl": lambda r: (typed(r, issue=int, pr=int, job=str, to=str)
+                                          and (not r.get("to") or all(r.get(k) is None or finite(r[k])
+                                                                      for k in ("cost_usd", "minutes", "round")))),
+               "grading.jsonl": lambda r: typed(r, pr=int, by=list)}
+RUN = None  # the nonce of the run this step belongs to, on each row it logs
+
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def is_time(v):
+    return isinstance(v, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", v) is not None
+
+
+def parse(text):
+    """JSON as roadmap.json is read: no NaN, no key twice. ValueError otherwise, also for JSON too deep to parse."""
+    try:
+        return json.loads(text, parse_constant=roadmap.not_json, object_pairs_hook=roadmap.no_duplicates)
+    except RecursionError:
+        raise ValueError("nested too deep") from None
+
+
+def rows(name):
+    return ledger(STATE / name, LEDGERS[name])
+
+
+def job_rows(name):
+    return ledger(JOBS / name, JOB_LEDGERS[name])
+
+
+def ledger(path, good=lambda r: True):
+    """Every row of the JSON Lines file at path, oldest first. Failed when one line of it cannot be read or is not such
+    a row: a ledger with a hole in it could hide a failure."""
+    # ponytail: the whole file, several times a step; read it once and pass it on if a step ever takes seconds
+    name = f"{path.parent.name}/{path.name}"
+    try:
+        lines = path.read_text(encoding="utf-8").split("\n")
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as e:
+        raise Failed(f"{name} cannot be read ({type(e).__name__})") from None
+    out = []
+    for n, line in enumerate(lines, 1):
+        if line.strip():
+            try:
+                row = parse(line)
+            except ValueError:
+                row = None
+            if not (isinstance(row, dict) and good(row)):
+                raise Failed(f"{name} line {n} is not a row of it; fix or remove that line")
+            out.append(row)
+    return out
+
+
+def append(name, row):
+    # A lock of its own: a run that finds autopilot.lock held logs that too, and appends are not atomic on Windows.
+    with (STATE / "append.lock").open("w") as held:
+        proc.lock(held)
+        with (STATE / name).open("a+b") as f:
+            if f.seek(0, os.SEEK_END):  # a last line that was cut short stays a line of its own, for the operator to remove
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    f.write(b"\n")
+            f.write(json.dumps(row).encode() + b"\n")
+
+
+_policy = None
+
+
+def policy():
+    """The id of the policy in force, recorded when it is new. Failed when it cannot be."""
+    global _policy
+    try:
+        _policy = _policy or os.environ.get("FACTORY_POLICY") or proc.record_policy(HOME, CONF.name, CENTRAL, CONFIG)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as e:
+        raise Failed(f"policy-revisions.jsonl cannot be read or added to ({type(e).__name__})") from None
+    return _policy
+
+
+def stamp(policy=policy):
+    """What every row carries: when, and under which policy and build."""
+    return {"time": now(), "policy_id": policy(), "hsf": proc.hsf()}
+
+
+def log(step, outcome, reason=None, **counts):
+    try:
+        row = stamp()
+    except Failed:  # the gate refuses for it, and that is a row too
+        row = stamp(lambda: None)
+    append("runs.jsonl", {"run": RUN, "step": step, "mode": mode(), "outcome": outcome, "reason": reason, "stages": 0,
+                          **row, **counts})
+    print(f"autopilot: {step}: {outcome}" + (f": {reason}" if reason else ""), flush=True)
+
+
+# ---- The gate (4.7) --------------------------------------------------------
+
+
+def mode():
+    """The mode the project's config.json gives, or None for what is no word: the gate refuses it, by name."""
+    block = CONFIG.get("autopilot")
+    how = block.get("mode", "off") if isinstance(block, dict) else "off" if block is None else None
+    return how if isinstance(how, str) else None
+
+
+def dollars(v):
+    if not (roadmap.is_number(v) and 0 <= v < float("inf")):
+        raise ValueError(f"{v!r} is not a cost")
+    return v
+
+
+def spent(path, day):
+    """The dollars that path's usage rows record for day. ValueError for a row of that day with no usable cost."""
+    total = 0
+    for line in path.read_text(encoding="utf-8").splitlines() if path.exists() else []:
+        r = parse(line)
+        if r.get("day") == day:
+            total += dollars(r.get("cost_usd"))
+    return total
+
+
+def budget_ok(estimate=0):
+    """(ok, why): whether today's spend leaves room for `estimate` dollars in the autopilot's own daily budget and in
+    the project's, counting stages running now as factory/bin/run's budget_room does. It never raises: spend that
+    cannot be read leaves no room."""
+    try:
+        s, day = settings(CONFIG, CENTRAL, HOME), now()[:10]
+        life = 2 * CONFIG.get("stage_timeout_minutes", 60) * 60 + 600  # run's RESERVATION_LIFE
+        mine, whole = spent(STATE / "usage.jsonl", day), CONFIG["daily_budget_usd"]
+        path = JOBS / "reservations.json"
+        held = parse(path.read_text(encoding="utf-8")).values() if path.exists() else []
+        total = (mine + sum(spent(p, day) for p in JOBS.glob("*/usage.jsonl"))
+                 + sum(dollars(r["usd"]) for r in held if time.time() - r["at"] < life))
+        for used, limit, name in ((mine, s["daily_budget_usd"], "autopilot.daily_budget_usd"),
+                                  (total, whole, "daily_budget_usd")):
+            room = round(limit - used, 2)
+            if room <= 0 or room < estimate:
+                return False, f"${used:.2f} of the ${limit:.2f} {name} is spent or held today"
+        return True, None
+    except Exception as e:
+        return False, f"today's spend cannot be read ({type(e).__name__}: {e})"
+
+
+def quota_ok():
+    """(ok, why): whether factory/bin/run's over_quota would let a stage start. No reading yet is unknown and passes, as
+    there; a reading that is there and cannot be read does not. It never raises."""
+    try:
+        if not QUOTA_FILE.exists():
+            return True, "quota unknown: no reading yet"
+        reading = parse(QUOTA_FILE.read_text(encoding="utf-8"))
+        for window in ("5h", "7d"):
+            pct = min(CENTRAL.get(f"quota_{window}_pct", 95), CONFIG.get(f"quota_{window}_pct", 95))
+            w = reading.get(window)
+            used = w.get("utilization") if isinstance(w, dict) else None
+            if roadmap.is_number(used) and used * 100 >= pct and str(w.get("reset_at", "")) > now():
+                return False, f"the {window} window is {used:.0%} used (the gate is at {pct}%) until {w['reset_at']}"
+        return True, None
+    except Exception as e:
+        return False, f"the quota reading cannot be read ({type(e).__name__})"
+
+
+def sync_rows():
+    """roadmap.runs.jsonl, oldest first, with None for a line that is not a JSON object."""
+    out = []
+    try:
+        lines = (CONF / "roadmap.runs.jsonl").read_text(encoding="utf-8").split("\n")
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as e:
+        raise Failed(f"roadmap.runs.jsonl cannot be read ({type(e).__name__})") from None
+    for line in filter(str.strip, lines):
+        try:
+            row = parse(line)
+        except ValueError:
+            row = None
+        out.append(row if isinstance(row, dict) else None)
+    return out
+
+
+def own_sync(nonce):
+    """The last line of roadmap.runs.jsonl that the run with this nonce logged, or None."""
+    mine = [r for r in sync_rows() if r and r.get("origin") == "run" and valid_nonce(nonce) and r.get("run") == nonce]
+    return mine[-1] if mine else None
+
+
+def valid_nonce(v):
+    return isinstance(v, str) and re.fullmatch(r"[0-9a-f]{8,64}", v) is not None
+
+
+def gate(sync_exit, nonce, policy_exit):
+    """(check, why) of the first check that does not hold, or None. The autopilot does nothing past its log unless
+    every one holds. Failed, which is the check `state`, when a file it goes by cannot be read."""
+    if why := autopilot_problem(CONFIG, CENTRAL, HOME):
+        return "config", why
+    if policy_exit != 0:
+        return "policy", f"the PR policy check did not pass (exit {policy_exit})"
+    if (JOBS.parent / "stop").exists():
+        return "stop-file", "the project's stop file is there"
+    policy()
+    for name in LEDGERS:
+        rows(name)
+    for name in JOB_LEDGERS:
+        job_rows(name)
+    added()
+    if os.path.lexists(STOPPED):
+        return "stopped", "autopilot/stopped.json is there; the operator resumes"
+    if (last := last_row("stop", "resume")) and last["step"] == "stop":
+        resumed("autopilot/stopped.json was removed by hand")
+    if mode() == "on" and (why := bar()["why"]):
+        return "bar", "; ".join(why)
+    if runs := new_drift():
+        return "drift", drift_text(runs)
+    mine = own_sync(nonce)
+    if not mine:
+        return "sync", "no run sync line carries this run's nonce"
+    if mine.get("outcome") != "ok" or sync_exit != 0:
+        return "sync", f"this run's roadmap sync ended {mine.get('outcome')}, exit {sync_exit}"
+    if not roadmap.clean(mine):
+        return "mismatch", "this run's roadmap sync found mismatches"
+    for name, (ok, why) in (("budget", budget_ok()), ("quota", quota_ok())):
+        if not ok:
+            return name, why
+    return None
+
+
+# ---- The switch-on bar (4.3) ------------------------------------------------
+
+SYNCS = DRAWN = 20
+DRAFTS, ACCEPTABLE = 10, 8
+DRAFT_ID = re.compile(r"D-(\d{4}-\d{2}-\d{2})-(\d{3,6})")
+
+
+def digest(shown):
+    return hashlib.sha256(json.dumps(shown, sort_keys=True).encode()).hexdigest()
+
+
+def switched_on():
+    """When the effective mode last became `on`, from the policy revisions and then the two files as they are now; None
+    when it is not on. A mode the rules refuse is off."""
+    mine, t = f"projects/{CONF.name}/config.json", now()
+    try:
+        changes = [(r["time"], r["file"], r["after"]) for r in proc.policy_revisions(HOME)
+                   if r["file"] in ("config.json", mine)]
+        if not all(is_time(when) and isinstance(after, dict) for when, _, after in changes):
+            raise ValueError
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        raise Failed("policy-revisions.jsonl cannot be read, so when the mode became on is unknown") from None
+    changes += [(t, "config.json", CENTRAL), (t, mine, CONFIG)]
+    conf, last, since = {"config.json": {}, mine: {}}, "off", t
+    for when, group in itertools.groupby(changes, key=lambda c: c[0]):  # both files edited at once are one change
+        conf.update({file: after for _, file, after in group})
+        how = "off" if autopilot_problem(conf[mine], conf["config.json"], HOME) else \
+            conf[mine].get("autopilot", {}).get("mode", "off")
+        if how == "on" and last != "on":
+            since = when
+        last = how
+    return since if last == "on" else None
+
+
+def dry_syncs():
+    """The clean `run` syncs in a row, each with a dry-run gate row of its own, that end where the mode became `on`."""
+    since, dry, modes, seen = switched_on(), {}, {}, set()
+    for r in rows("runs.jsonl"):
+        modes.setdefault(r["run"], set()).add(r.get("mode"))
+        if r["step"] == "gate":
+            # A dry run is one whose gate got past the check of the sync itself, which the budget and the quota come
+            # after. Refused before that, the sync had failed or the autopilot was off, stopped or could not read its state.
+            dry.setdefault(r["run"], []).append(r.get("mode") == "dry-run" and (r["outcome"] == "ok"
+                                                                                or r.get("check") in ("budget", "quota")))
+    for r in reversed(sync_rows()):
+        if r and r.get("origin") == "manual":
+            continue
+        if not (r and r.get("origin") == "run" and is_time(r.get("time"))):
+            break
+        run = r["run"] if valid_nonce(r.get("run")) else ""
+        if since and r["time"] >= since:
+            # Left out: what ran in mode `on`, this step's own line too, since the gate stops the autopilot for one of
+            # those that drifted, then or in a later run (new_drift); and a clean line whose run ended before the
+            # autopilot. A dry run there, or a line that is not clean, is evidence whatever its time says: the switch
+            # overtook it, or a clock was wrong.
+            if run and run == RUN or modes.get(run, {"on"} if roadmap.clean(r) else set()) == {"on"}:
+                continue
+            break
+        if not (run and roadmap.clean(r) and all(dry.get(run, [False]))):
+            break
+        seen.add(run)
+    return len(seen)
+
+
+def drifted():
+    """The runs since the mode became `on` whose sync was not clean or did not exit 0, oldest first, by their last sync
+    line. Not this step's own: the gate looks at that one itself. None in any other mode."""
+    since, last = switched_on() if mode() == "on" else None, {}
+    if since is None:
+        return []
+    bad = {r["run"] for r in rows("runs.jsonl") if r.get("sync_exit", 0) != 0}
+    for r in sync_rows():
+        if r and r.get("origin") == "run" and valid_nonce(r.get("run")) and is_time(r.get("time")) and r["time"] >= since:
+            last[r["run"]] = r
+    return [run for run, r in last.items() if run != RUN and (run in bad or not roadmap.clean(r))]
+
+
+def new_drift():
+    """Those of them that no resume has covered. Each run looks at all of them again, so one whose own step was skipped,
+    refused for something else or cut short before it could stop the autopilot stops it now."""
+    known = (last_row("resume") or {"drifted": []})["drifted"]
+    return [run for run in drifted() if run not in known]
+
+
+def drift_text(runs):
+    return f"{len(runs)} roadmap sync(s) of earlier runs were not clean since the mode became on (the last: run {runs[-1]})"
+
+
+def drawn():
+    """{item id: what the operator judges} of the current spot-check, or {} before the first."""
+    path = STATE / "spot-check.json"
+    if not path.exists():
+        return {}
+    try:
+        doc = parse(path.read_text(encoding="utf-8"))
+        out = {i["id"]: {"draw": doc["draw"], **i} for i in doc["items"]}
+        if len(out) != DRAWN or not all(isinstance(i, str) for i in (doc["draw"], *out)):
+            raise ValueError
+        return out
+    except (OSError, ValueError, KeyError, TypeError):
+        raise Failed("autopilot/spot-check.json cannot be read; draw again") from None
+
+
+def draft(path):
+    """(the draft in path, the sha256 of the file)."""
+    try:
+        text = path.read_bytes()
+        doc = parse(text.decode("utf-8"))
+        if not (DRAFT_ID.fullmatch(path.stem) and doc["id"] == path.stem
+                and all(isinstance(doc[k], str) for k in ("title", "body"))):
+            raise ValueError
+    except (OSError, ValueError, KeyError, TypeError):
+        raise Failed(f"autopilot/drafts/{path.name} is not a draft; fix or remove it") from None
+    return doc, hashlib.sha256(text).hexdigest()
+
+
+def reviewed():
+    """{draft id: what the operator judges} of the first DRAFTS drafts, in id order, that passed review."""
+    found = []
+    for path in (STATE / "drafts").glob("*.json"):
+        doc, sha = draft(path)
+        if isinstance(doc.get("review"), dict) and doc["review"].get("passed") is True:
+            day, n = DRAFT_ID.fullmatch(path.stem).groups()
+            found.append(((day, int(n)), {"id": path.stem, "sha256": sha, "title": doc["title"], "body": doc["body"]}))
+    return {shown["id"]: shown for _, shown in sorted(found, key=lambda f: f[0])[:DRAFTS]}
+
+
+def bar():
+    """The three counts `mode: on` needs, and `why` it is not met: empty when it is."""
+    got, why = {"syncs": 0, "accurate": 0, "judged": 0, "acceptable": 0}, []
+    try:
+        got["syncs"] = dry_syncs()
+        if got["syncs"] < SYNCS:
+            why.append(f"{got['syncs']} of {SYNCS} clean dry-run syncs in a row before the mode became on")
+    except Failed as e:
+        why.append(str(e))
+    try:
+        said = {}
+        for r in rows("judgements.jsonl"):
+            said.setdefault((r["target"], r["shown"]), []).append(r["verdict"])
+        statuses = [said.get((i, digest(shown)), []) for i, shown in drawn().items()]
+        got["accurate"] = sum(set(v) == {"accurate"} for v in statuses)  # one `inaccurate` fails it for this draw
+        if got["accurate"] < DRAWN:
+            why.append(f"{got['accurate']} of {DRAWN} spot-checked statuses accurate")
+        last = [v[-1] for i, shown in reviewed().items() if (v := said.get((i, digest(shown))))]
+        got["judged"], got["acceptable"] = len(last), last.count("acceptable")
+        if got["judged"] < DRAFTS or got["acceptable"] < ACCEPTABLE:
+            why.append(f"{got['judged']} of the first {DRAFTS} reviewed drafts judged, {got['acceptable']} acceptable "
+                       f"({ACCEPTABLE} needed)")
+    except Failed as e:
+        why.append(str(e))
+    return {**got, "why": why}
+
+
+def cmd_bar():
+    got = bar()
+    print(f"clean dry-run syncs: {got['syncs']} of {SYNCS}\n"
+          f"spot-checked statuses accurate: {got['accurate']} of {DRAWN}\n"
+          f"reviewed drafts: {got['judged']} of {DRAFTS} judged, {got['acceptable']} acceptable of the {ACCEPTABLE} needed\n"
+          "bar: " + ("not met: " + "; ".join(got["why"]) if got["why"] else "met"))
+
+
+def cmd_spot_check():
+    """Draw the statuses to check: the script picks them, from the digest of roadmap.status.json, so nobody can pick
+    easy ones, and the same file always gives the same twenty."""
+    try:
+        text = roadmap.STATUS.read_bytes()
+        items = {i["id"]: i for i in parse(text.decode("utf-8"))["items"]}
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        sys.exit(f"autopilot: roadmap.status.json cannot be read ({type(e).__name__}); run factory roadmap sync first")
+    if len(items) < DRAWN:
+        sys.exit(f"autopilot: the roadmap has {len(items)} items and the spot-check needs {DRAWN}")
+    seed = hashlib.sha256(text).hexdigest()
+    picked = sorted(items, key=lambda i: hashlib.sha256(f"{seed} {i}".encode()).hexdigest())[:DRAWN]
+    doc = {**stamp(), "draw": secrets.token_hex(8), "digest": seed, "items": [
+        {k: items[i].get(k) for k in ("id", "status", "evidence", "issues", "prs", "jobs")} for i in sorted(picked)]}
+    STATE.mkdir(exist_ok=True)
+    with (STATE / "autopilot.lock").open("w") as held:
+        proc.lock(held)
+        roadmap.write(STATE / "spot-check.json", json.dumps(doc, indent=2) + "\n")
+    print("\n".join(f"{i['id']}: {i['status']}" for i in doc["items"]))
+    print("check each against GitHub, then: autopilot judge <item id> accurate|inaccurate")
+
+
+def plain(text):
+    """text with nothing in it that a terminal acts on or hides: a model wrote it."""
+    return "".join(c if c == "\n" or c.isprintable() else " " if c in "\r\t" else "?" for c in text)
+
+
+def judge(target, verdict, given=None):
+    """Show what is judged and the hash that approves it, or with that hash record the verdict."""
+    if verdict not in VERDICTS:
+        sys.exit(f"autopilot: a verdict is one of {', '.join(VERDICTS)}")
+    kind = VERDICTS[verdict]
+
+    def current():
+        shown = (drawn() if kind == "status" else reviewed()).get(target)
+        if not shown:
+            sys.exit(f"autopilot: {plain(target)} is not one of the "
+                     + ("items of the current spot-check" if kind == "status" else f"first {DRAFTS} reviewed drafts"))
+        return shown
+    shown = current()
+    if not given:
+        print(json.dumps(shown, indent=2) if kind == "status" else plain(f"{shown['title']}\n\n{shown['body']}"))
+        ok = proc.approval("autopilot-judge", f"{target} {verdict}", shown)
+        return print(f"\nto record it as {verdict}: autopilot judge {target} {verdict} {ok}")
+    with (STATE / "autopilot.lock").open("w") as held:
+        proc.lock(held)
+        shown = current()  # as it is now, under the lock
+        row = stamp()
+        if not proc.approved(JOBS, "autopilot-judge", f"{target} {verdict}", shown, given):
+            sys.exit(f"autopilot: that approval is not for {target} as {verdict} now; run it without one to see it")
+        append("judgements.jsonl", {**row, "kind": kind, "target": target, "verdict": verdict, "shown": digest(shown),
+                                    "approval": given})
+    print(f"autopilot: {target}: {verdict}")
+
+
+# ---- Outcomes of what it queued (4.7) --------------------------------------
+
+SETTLED = timedelta(days=14)  # as factory/bin/grade's WINDOW
+WINDOW = 10
+MISSES = 3
+PR_FIELDS = "number,state,title,body,mergedAt,closingIssuesReferences"
+
+
+@functools.cache
+def github(kind, fields):
+    """Every issue or PR of the project, as the roadmap sync reads them: all of them, or Failed. Read once a step."""
+    try:
+        return roadmap.gh_list(kind, fields)
+    except SystemExit:
+        raise Failed(f"gh {kind} list failed or was cut off") from None
+
+
+def when(text):
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+@functools.cache
+def grader():
+    return script("grade")
+
+
+def check_merge(pr, merged_at):
+    """factory/bin/grade's own check of one merged PR: (grade, the PRs behind it), or None when it could not tell."""
+    try:
+        return grader().grade({"pr": pr}, merged_at)
+    except (Exception, SystemExit) as e:
+        print(f"autopilot: PR #{pr} could not be graded ({type(e).__name__})", file=sys.stderr)
+        return None
+
+
+def graded():
+    """{PR: every (grade, the PRs behind it) on record}, from factory/bin/grade's own runs and from this script's."""
+    out = {}
+    for r in (*job_rows("grading.jsonl"), *rows("grades.jsonl")):
+        if r.get("grade") in GRADES:
+            out.setdefault(r.get("pr"), []).append((r["grade"], r.get("by") or []))
+    return out
+
+
+def worst(verdicts):
+    return max(verdicts, key=lambda v: GRADES.index(v[0]))
+
+
+def missed(runs, pr):
+    """How many of the last grade steps in a row could not grade pr. One that failed as a whole says nothing of it."""
+    n = 0
+    for r in reversed(runs):
+        if r["step"] == "grade" and r.get("outcome") == "ok":
+            if pr not in r["ungraded"]:
+                break
+            n += 1
+    return n
+
+
+def outcomes():
+    """(one row per issue the autopilot queued, in queue order, each with its `outcome`; the PRs that could not be
+    graded this time). Worked out from scratch every run, so a revert that shows up late changes its row in place."""
+    queued = {}
+    for r in rows("queued.jsonl"):
+        queued.setdefault(r["issue"], r)
+    if not queued:
+        return [], []
+    # The issues first: a PR that merges between the two reads then shows as open work, not as closed unmerged.
+    issues = {i["number"]: i for i in github("issue", "number,title,state")}
+    prs = {p["number"]: p for p in github("pr", PR_FIELDS)}
+    try:
+        jobs = {j.get("issue"): j for j in roadmap.read_jobs()}  # by folder name, so the newest job of an issue
+    except SystemExit:
+        raise Failed("a job record cannot be read") from None
+    ended = {r.get("issue"): r for r in job_rows("events.jsonl") if r.get("to")}  # it outlives the job folder
+    runs, verdicts = rows("runs.jsonl"), graded()
+    reverts = [p for p in prs.values() if p.get("mergedAt") and (p.get("title") or "").lower().startswith("revert")]
+    out, ungraded = [], []
+    for n, q in queued.items():
+        job, end = jobs.get(n) or {}, ended.get(n, {})
+        # The job's own PR. Anyone can open or close a PR that names the issue, so of the others only a merge counts.
+        own = job.get("pr") if job else end.get("pr")
+        named = lambda p: [c.get("number") for c in p.get("closingIssuesReferences") or []]
+        merged = sorted((p for p in prs.values() if p.get("mergedAt") and (p["number"] == own or n in named(p))),
+                        key=lambda p: (p["number"] != own, p["mergedAt"]))
+        o = {"issue": n, "item": q["item"], "draft": q["draft"], "job": job.get("id"), "outcome": "pending", "pr": None,
+             "merged_at": None, "grade": None, "by": []}
+        out.append(o)
+        if "rejected" in (job.get("stage"), end.get("to")) or (job.get("intake") or {}).get("decision") == "REJECT":
+            o["outcome"] = "failure: intake-rejected"
+        elif merged:
+            pr, o["merged_at"] = merged[0]["number"], merged[0]["mergedAt"]
+            o["pr"] = pr
+            if datetime.now(timezone.utc) - when(o["merged_at"]) < SETTLED:
+                continue
+            # factory/bin/grade looks once, and a revert can come after that: every run looks in the list it has read
+            if by := [p["number"] for p in reverts if p["number"] != pr
+                      and grader().cites_pr(f"{p['title']}\n{p.get('body') or ''}", pr)]:
+                verdicts.setdefault(pr, []).append(("reverted", by))
+            elif pr not in verdicts and (got := check_merge(pr, o["merged_at"])):
+                verdicts[pr] = [got]
+            if pr not in verdicts:
+                ungraded.append(pr)
+                if missed(runs, pr) + 1 >= MISSES:
+                    o["outcome"] = "failure: ungraded"
+                continue
+            o["grade"], o["by"] = worst(verdicts[pr])
+            o["outcome"] = ("failure: " if o["grade"] == "reverted" else "ok: ") + o["grade"]
+        elif issues.get(n, {}).get("state") != "OPEN" or prs.get(own, {}).get("state") == "CLOSED":
+            o["outcome"] = "failure: closed-unmerged"
+    return out, ungraded
+
+
+def history():
+    """{issue: every outcome on record for it, oldest first}, with the issue as text, as JSON has it."""
+    out = {}
+    for r in rows("grades.jsonl"):
+        out.setdefault(str(r["issue"]), []).append(r["outcome"])
+    return out
+
+
+def window(table, resume=None):
+    """The rows the self-stop counts: the last ten in queue order that are not pending, less those with nothing new on
+    record since the operator last resumed. That goes by the rows there are and not by their times, since a clock can
+    be set back. Counting a pending one as a success would let ten fresh merges hide a run of reverts."""
+    seen, known = resume["seen"] if resume else {}, history()
+    return [o for o in table if o["outcome"] != "pending"
+            and seen.get(str(o["issue"])) != known.get(str(o["issue"]))][-WINDOW:]
+
+
+def grade_step():
+    """Grade, append each outcome that is new or has changed to grades.jsonl, and stop on too many failures. Then what is
+    only reported, which must not stand between an outcome and the stop, nor fail the step."""
+    table, ungraded = outcomes()
+    last = {r["issue"]: r for r in rows("grades.jsonl")}
+    for o in table:  # `pending` is a row only for an issue that had ended and is open again
+        old = last.get(o["issue"], {"outcome": "pending"})
+        if o["outcome"] != old["outcome"] or (o["outcome"] != "pending" and o["pr"] != old.get("pr")):
+            append("grades.jsonl", {**stamp(), **o})
+    counted = window(table, last_row("resume"))
+    failed = [o for o in counted if o["outcome"].startswith("failure")]
+    if len(failed) >= FAILURES:
+        stop(f"{len(failed)} of the last {len(counted)} settled issues failed", failed)
+    told = {}
+    for name, report in (("telemetry", telemetry), ("calibration", lambda: write_calibration(table))):
+        try:
+            told.update(report())
+        except (Exception, SystemExit) as e:
+            told[name] = error(e)
+    count = lambda kind: sum(o["outcome"].startswith(kind) for o in table)
+    log("grade", "ok", pending=count("pending"), ok=count("ok"), failures=count("failure"),
+        window=[o["issue"] for o in counted], ungraded=ungraded, **told)
+
+
+# ---- Outcomes of the roadmap's items (4.8), reported only -------------------
+
+POINTS = 3  # on each side of the merge, for a direction
+
+
+def telemetry():
+    """Append to outcomes.jsonl what is new since the last step: a row per merged item, and one per declared metric once
+    its window after the merge has passed. Returns what the grade row holds of it."""
+    try:
+        items = parse(roadmap.STATUS.read_text(encoding="utf-8"))["items"]
+    except FileNotFoundError:
+        items = []
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise Failed(f"roadmap.status.json cannot be read ({type(e).__name__})") from None
+    told = {(r["item"], r["pr"], r["metric"]): r for r in rows("outcomes.jsonl")}
+    ends = {r.get("job"): r for r in job_rows("events.jsonl") if r.get("to")}  # each job's last stage change
+    own = {r.get("pr") for r in ends.values()}  # as in outcomes(): an open or closed PR counts only when a job made it
+    verdicts, merged, new = graded(), {}, 0
+
+    def tell(row):
+        old = told.get((row["item"], row["pr"], row["metric"]), {})
+        if any(k not in old or old[k] != v for k, v in row.items()):
+            append("outcomes.jsonl", {**stamp(), **row})
+            return 1
+        return 0
+
+    for item in items:
+        last = max((p for p in item["prs"] if p["state"] == "MERGED" or p["number"] in own),
+                   key=lambda p: p["number"], default={})
+        if last.get("state") != "MERGED":
+            continue
+        i, pr, issues = item["id"], last["number"], {n["number"] for n in item["issues"]}
+        old = told.get((i, pr, None))  # GitHub is asked once for each merge
+        at = old["merged"] if old else {p["number"]: p for p in github("pr", PR_FIELDS)}.get(pr, {}).get("mergedAt")
+        if not at:
+            continue
+        merged[i] = pr, at
+        jobs = {j: r for j, r in sorted(ends.items(), key=str) if r.get("issue") in issues}
+        total = lambda key: round(sum(r.get(key) or 0 for r in jobs.values()), 2)
+        new += tell({"item": i, "pr": pr, "merged": at, "jobs": list(jobs), "cost_usd": total("cost_usd"),
+                     "minutes": total("minutes"), "rounds": total("round"),
+                     "grading": worst(verdicts[pr])[0] if pr in verdicts else None, "metric": None})
+    s, skipped, unread = settings(CONFIG, CENTRAL, HOME), 0, []
+    for m in s["metrics"]:
+        span = timedelta(days=m["window_days"])
+        due = [i for i in m["items"] if i in merged and datetime.now(timezone.utc) - when(merged[i][1]) >= span]
+        if due:
+            try:
+                points, bad = metric_points(s["metrics_dir"] / CONF.name / f"{m['name']}.jsonl", m["name"])
+            except OSError as e:  # no points of this one, and the others go on
+                points, bad = [], 1
+                unread.append(f"{m['name']}: {error(e)}")
+            skipped += bad
+        for i in due:
+            pr, at = merged[i]
+            before = [v for t, v in points if when(at) - span <= t < when(at)]
+            after = [v for t, v in points if when(at) < t <= when(at) + span]
+            asked, old = {"window_days": m["window_days"], "better": m["better"]}, told.get((i, pr, m["name"]), {})
+            # Fewer points than it was measured with: the collector trimmed the file, or it could not be read this time.
+            # That is no new measurement, so the one on record stands, unless the operator now asks for another.
+            if all(old.get(k) == v for k, v in asked.items()) and (len(before) < (old.get("points_before") or 0)
+                                                                   or len(after) < (old.get("points_after") or 0)):
+                continue
+            new += tell({"item": i, "pr": pr, "merged": at, "metric": m["name"], "before": mean(before),
+                         "after": mean(after), "points_before": len(before), "points_after": len(after),
+                         "direction": direction(before, after, m["better"]), **asked})
+    return {"outcomes": new, "points_skipped": skipped, "metrics_unread": unread}
+
+
+def metric_points(path, name):
+    """([(time, value), ...], how many lines were no point) of a metric file. The operator's collector writes it, outside
+    the factory: only times and numbers are taken from it, and no text. OSError when it is there and cannot be read."""
+    points, bad = [], 0
+    try:
+        # without waiting: opening a pipe would otherwise hold the step, and its lock, until something writes to it
+        with open(path, encoding="utf-8", errors="replace",
+                  opener=lambda p, flags: os.open(p, flags | getattr(os, "O_NONBLOCK", 0))) as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                raise OSError("not a regular file")
+            for line in filter(str.strip, f):  # ponytail: the whole file each step; keep it to the windows if it grows
+                try:
+                    p = parse(line)
+                    if set(p) != {"metric", "at", "value"} or p["metric"] != name or not p["at"].endswith("Z") \
+                            or not finite(p["value"]) or (at := when(p["at"])).tzinfo is None:  # a day alone has no zone
+                        raise ValueError
+                    points.append((at, float(p["value"])))
+                except (ValueError, TypeError, AttributeError):
+                    bad += 1
+    except FileNotFoundError:
+        pass
+    return points, bad
+
+
+def mean(values):
+    try:
+        return statistics.fmean(values) if values else None
+    except OverflowError:
+        return None
+
+
+def direction(before, after, better):
+    b, a = mean(before), mean(after)
+    if b is None or a is None or min(len(before), len(after)) < POINTS:
+        return "unknown"
+    if abs(a - b) <= abs(b) / 100:
+        return "flat"
+    return "better" if (a > b) == (better == "up") else "worse"
+
+
+# ---- Calibration (4.7): what `apply` must hold every confidence it writes to ----
+
+FORMULA = "clamp((ok + 1) / (ok + failures + 2), 0.5, 1.0), one count per item the autopilot added"
+MOST, LEAST = 0.7, 0.05  # the highest confidence it may write, and the lowest it may lower one to
+FINE = 10_000  # confidences are written to four decimals
+
+
+def sources_now():
+    """{item id: its source} in roadmap.json as it is now, or {} when it is not there or not valid. No refusal for that:
+    the run's own sync has one, and with {} no item passes for the autopilot's."""
+    try:
+        doc = parse(roadmap.ROADMAP.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {} if roadmap.too_deep(doc) or roadmap.check(doc) else {i["id"]: i["source"] for i in doc["items"]}
+
+
+def added(ever=False):
+    """{id: the item as it was added} of every item in the roadmap that is there because the autopilot added it. Each
+    row of roadmap.revisions.jsonl holds only the items it changed: `before` and `after` map the same ids to the item's
+    entry, or to null where it was not there. An add is one in a row with a proposal, which an undo has not. It is still
+    there only when roadmap.json has that id with the same source now, and no later row says that it had gone in between:
+    whoever uses its id again made another item. An item that an undo closed is still there. With `ever`, every item the
+    autopilot ever added."""
+    def whole(r):
+        sides = r.get("before"), r.get("after")
+        return (all(isinstance(s, dict) for s in sides) and sides[0].keys() == sides[1].keys()
+                and all(i is None or isinstance(i, dict) and i.get("id") == name and i.get("source") in roadmap.SOURCES
+                        for s in sides for name, i in s.items()))
+    out = {}
+    for r in ledger(REVISIONS, whole):
+        for name, old in r["before"].items():
+            new = r["after"][name]
+            # nothing the autopilot does to an item changes its source
+            if not ever and name in out and any(i is None or i["source"] != out[name]["source"] for i in (old, new)):
+                del out[name]
+            if old is None and new and r.get("proposal"):
+                out[name] = new
+    if ever:
+        return out
+    here = sources_now()
+    return {name: item for name, item in out.items() if here.get(name) == item["source"]}
+
+
+def factor(ok, failures):
+    return min(1.0, max(0.5, (ok + 1) / (ok + failures + 2)))
+
+
+def calibrate(table):
+    """{item source: how the items the autopilot added from it ended, and the factor that follows}. An item counts once:
+    as a failure when any of its settled issues failed. One that is no longer in the roadmap counts only as a failure:
+    undoing an add does not make its failure go away, and a success under its id may be another item's."""
+    ends, counts = {}, {s: {"ok": 0, "failures": 0} for s in roadmap.SOURCES}
+    for o in table:
+        if o["outcome"] != "pending":
+            ends.setdefault(o["item"], []).append(o["outcome"].startswith("ok"))
+    still = added()
+    for i, item in added(ever=True).items():
+        if i in ends and (i in still or not all(ends[i])):
+            counts[item["source"]]["ok" if all(ends[i]) else "failures"] += 1
+    return {s: {**c, "factor": factor(**c)} for s, c in counts.items()}
+
+
+def write_calibration(table):
+    doc = {**stamp(), "formula": FORMULA, "sources": calibrate(table)}
+    roadmap.write(STATE / "calibration.json", json.dumps(doc, indent=2) + "\n")
+    return {}
+
+
+def is_confidence(v):
+    """Whether v is one the autopilot may work from. Not NaN above all: min(MOST, NaN) is MOST."""
+    return roadmap.is_number(v) and 0 < v <= 1
+
+
+def written_confidence(source, proposed, sources, current=None):
+    """The confidence to write for a proposed one, for an added item and a rewritten one (its `current`) alike: scaled
+    by its source's record, never above MOST, and never above what the item has now. ValueError, for the caller to
+    refuse the entry, when either is not a number above 0 and up to 1."""
+    current = proposed if current is None else current
+    if not (is_confidence(proposed) and is_confidence(current)):
+        raise ValueError(f"{proposed!r} or {current!r} is not a confidence")
+    scaled = proposed * sources.get(source, {"factor": factor(0, 0)})["factor"]
+    return math.floor(min(MOST, scaled, current) * FINE + 1e-6) / FINE
+
+
+def below_operator(doc, ready, mine, entries):
+    """(doc with the confidence of each item in `entries` lowered until it scores below every ready, unpinned item of
+    its stage group that the autopilot did not add; the entries that would need less than LEAST, for the caller to
+    refuse, as it must one whose confidence is none). ready and mine are ids: the ready items, and all the autopilot
+    added. A pinned entry is the operator's."""
+    def group(item):
+        return roadmap.rank_key(item, doc)[2]
+
+    def score(item):
+        return roadmap.score(item, doc["scoring"])
+    lowest = {}
+    for i in doc["items"]:
+        if i["id"] in ready and i["id"] not in mine and not i["pinned"]:
+            lowest[group(i)] = min(score(i), lowest.get(group(i), math.inf))
+    out, refused = [], []
+    for i in doc["items"]:
+        if i["id"] in entries and not i["pinned"] and not is_confidence(i["confidence"]):
+            refused.append(i["id"])
+        elif i["id"] in entries and not i["pinned"] and score(i) >= (limit := lowest.get(group(i), math.inf)):
+            # strictly below: with the same score, the lower effort would rank first
+            fits = (n / FINE for n in range(int(i["confidence"] * FINE), int(LEAST * FINE) - 1, -1)
+                    if score({**i, "confidence": n / FINE}) < limit)
+            if (c := next(fits, None)) is None:
+                refused.append(i["id"])
+            else:
+                i = {**i, "confidence": c}
+        out.append(i)
+    return {**doc, "items": out}, refused
+
+
+# ---- The self-stop (4.7) ---------------------------------------------------
+
+FAILURES = 3
+ALERT_TITLE = "Roadmap autopilot stopped: "
+
+
+def last_row(*steps):
+    """The last runs.jsonl row of one of these steps, or None."""
+    return next((r for r in reversed(rows("runs.jsonl")) if r["step"] in steps), None)
+
+
+def gh(*args):
+    """gh's output for a call the script built. Failed when it does not work, PublishRefused for a denylisted text."""
+    proc.guard_gh(args, cwd=REPO)
+    res = subprocess.run([*roadmap.GH, *args], cwd=REPO, capture_output=True, timeout=60)
+    if res.returncode:
+        why = " ".join(plain(res.stderr.decode("utf-8", "replace")).split())[:200]
+        raise Failed(f"gh {args[0]} {args[1]} failed with exit {res.returncode}: {why}")
+    return res.stdout.decode("utf-8", "replace").strip()
+
+
+def stop(reason, failed=()):
+    """Halt the autopilot until the operator resumes. The file comes first: nothing after it can undo the stop."""
+    failed = [{k: o[k] for k in ("issue", "item", "pr", "job", "outcome")} for o in failed]
+    roadmap.write(STOPPED, json.dumps({**stamp(), "run": RUN, "reason": reason, "rows": failed}, indent=2) + "\n")
+    print(f"autopilot: stopped: {reason}", flush=True)
+    log("stop", "ok", reason, rows=failed)
+    alert(reason, failed)
+
+
+def alert(reason, failed):
+    """Tell the operator on GitHub: one issue, without a label, so nothing queues it, or a comment while the last one
+    is open. Its text is this script's own words and numbers. A failure is logged and the next run tries again."""
+    try:
+        table = "| Issue | Item | PR | Outcome |\n|---|---|---|---|\n" + "".join(
+            f"| #{o['issue']} | {o['item']} | {'#' + str(o['pr']) if o['pr'] else '-'} | {o['outcome']} |\n" for o in failed)
+        body = proc.footer(f"The roadmap autopilot stopped: {reason}. It does nothing until the operator resumes it with "
+                           "`autopilot resume`, which shows these rows and asks for an approval.\n\n"
+                           + (table if failed else ""), policy())
+        known = ALERT.read_text(encoding="utf-8").strip() if ALERT.exists() else None
+        # The open issues of its own login, since anyone can file one with this title. By the title it finds an alert
+        # that was filed just before the step died; one that was deleted or moved is not in the list, so not in the way.
+        issues = json.loads(gh("issue", "list", "--state", "open", "--author", "@me", "--limit", "1000",
+                               "--json", "title,url"))
+        open_ones = {i["url"]: i["title"] for i in issues}
+        found = known if known in open_ones else next((u for u, t in open_ones.items() if t.startswith(ALERT_TITLE)), None)
+        url = found or gh("issue", "create", "--title", ALERT_TITLE + reason, "--body", body)
+        if not re.fullmatch(r"https://\S+/issues/[0-9]+", url):
+            raise Failed("gh printed no issue URL")
+        if url != known:
+            roadmap.write(ALERT, url + "\n")
+        if found:
+            gh("issue", "comment", url, "--body", body)
+        log("alert", "ok", url=url)
+    except Exception as e:
+        log("alert", "failed", error(e))
+
+
+def alert_again():
+    """Alert for the stop in force when that has not worked yet: it failed, or the step died first. That stop is the one
+    stopped.json holds, so not one that was resumed since, and not a file the operator wrote to halt it."""
+    try:
+        doc = parse(STOPPED.read_text(encoding="utf-8"))
+        if not (is_time(doc["time"]) and isinstance(doc["reason"], str) and "run" in doc
+                and all(set(r) == {"issue", "item", "pr", "job", "outcome"} for r in doc["rows"])):
+            return
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+    last = last_row("stop", "alert", "resume")
+    if last and (last["step"], last["outcome"]) == ("alert", "ok"):
+        return
+    if not last or last["step"] == "resume":  # it died between the file and the row, which a removal by hand goes by
+        log("stop", "ok", doc["reason"], rows=doc["rows"])
+    alert(doc["reason"], doc["rows"])
+
+
+def resumed(reason=None):
+    """Record a resume: the outcomes and the unclean syncs that the self-stop does not count again."""
+    log("resume", "ok", reason, position=len({r["issue"] for r in rows("queued.jsonl")}), seen=history(),
+        drifted=drifted())
+
+
+def resume(given=None):
+    """Show why the autopilot stopped and the hash that approves going on, or with that hash go on."""
+    def current():
+        if not os.path.lexists(STOPPED):
+            sys.exit("autopilot: it is not stopped")
+        try:
+            doc = parse(STOPPED.read_text(encoding="utf-8"))
+            lines = [f"stopped {doc['time']}: {doc['reason']}", *(
+                f"#{r['issue']} ({r['item']}): {r['outcome']}" for r in doc["rows"])]
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            sys.exit(f"autopilot: autopilot/stopped.json cannot be read ({type(e).__name__}); see autopilot/runs.jsonl for "
+                     "why it stopped, and remove the file by hand to resume")
+        runs = new_drift()  # a resume covers these too, so they are shown, also when it stopped for something else
+        return [doc, runs], lines + ([drift_text(runs)] if runs else [])
+    shown, lines = current()
+    if not given:
+        print(plain("\n".join(lines)))
+        return print(f"\nto resume: autopilot resume {proc.approval('autopilot-resume', CONF.name, shown)}")
+    with (STATE / "autopilot.lock").open("w") as held:
+        proc.lock(held)
+        if not proc.approved(JOBS, "autopilot-resume", CONF.name, current()[0], given):  # as it is now, under the lock
+            sys.exit("autopilot: that approval is not for this stop; run resume without one to see it")
+        gone = STOPPED.with_name("stopped.json.resumed")
+        try:
+            os.replace(STOPPED, gone)  # Windows: refused while another program has the file open
+        except OSError as e:
+            sys.exit(f"autopilot: still stopped: autopilot/stopped.json could not be moved away ({error(e)}); close what has "
+                     "it open and give the same approval again")
+        try:
+            resumed()
+        except BaseException:  # it is not on record, so it has not happened
+            os.replace(gone, STOPPED)
+            raise
+        with contextlib.suppress(OSError):  # a leftover that nothing reads
+            gone.unlink()
+
+
+# ---- The report (4.7) ------------------------------------------------------
+
+
+def subject(title):
+    """What an issue title says, for comparing: its words, without the citation at the end, which tells slices apart."""
+    if roadmap.citation(title):
+        title = title[:title.rindex("(")]
+    return " ".join(re.findall(r"\w+", title.casefold()))
+
+
+def cmd_report():
+    syncs = [r for r in sync_rows() if not r or r.get("origin") == "run"]
+    queued = list(dict.fromkeys(r["issue"] for r in rows("queued.jsonl")))
+    titles = {r["issue"]: r["draft"] for r in rows("queued.jsonl")}
+    ends = {r["issue"]: r for r in rows("grades.jsonl")}
+    ended = {r.get("issue"): r["to"] for r in job_rows("events.jsonl") if r.get("to")}
+    told = {(r["item"], r["pr"], r["metric"]): r for r in rows("outcomes.jsonl")}
+    share = lambda n, of: f" ({n / of:.0%})" if of else ""
+    merged = sum(ended.get(n) == "merged" or bool(ends.get(n, {}).get("merged_at")) for n in queued)
+    settled = [ends[n]["outcome"].split(":")[0] for n in queued if ends.get(n, {}).get("outcome", "pending") != "pending"]
+    grades = [r["grade"] for r in ends.values() if r.get("grade")]
+    same, lost = {}, 0
+    for n in queued:
+        try:
+            same.setdefault(subject(draft(STATE / "drafts" / f"{Path(titles[n]).name}.json")[0]["title"]), []).append(n)
+        except Failed:
+            lost += 1
+    twice = [" ".join(f"#{n}" for n in ns) for ns in same.values() if len(ns) > 1]
+    found = (syncs[-1] or {}).get("mismatches") if syncs else None
+    found = found if isinstance(found, dict) else {}
+    try:
+        why = parse(STOPPED.read_text(encoding="utf-8"))["reason"] if os.path.lexists(STOPPED) else "no"
+    except (OSError, ValueError, KeyError, TypeError):
+        why = "autopilot/stopped.json is there and cannot be read"
+    out = [f"roadmap syncs: {sum(bool(r) and roadmap.clean(r) for r in syncs)} of {len(syncs)} clean, "
+           f"{found.get('total', 'unknown')} mismatches in the last one",
+           f"queued issues: {len(queued)}, {merged} of them merged{share(merged, len(queued))}",
+           f"settled: {settled.count('ok')} ok, {settled.count('failure')} failed, {len(queued) - len(settled)} pending",
+           f"14-day revert rate: {grades.count('reverted')} of {len(grades)} graded merges"
+           + share(grades.count("reverted"), len(grades)),
+           f"duplicate issues: {len(twice)}" + (f" ({'; '.join(twice)})" if twice else "")
+           + (f", {lost} with no readable draft" if lost else ""),
+           f"stopped: {why}"]
+    for r in (r for r in told.values() if r["metric"] is None):
+        out.append(f"{r['item']}: PR #{r['pr']} merged {r['merged']}, ${r.get('cost_usd')}, {r.get('minutes')} minutes, "
+                   f"{r.get('rounds')} rounds, {r.get('grading') or 'not graded yet'}")
+    measured = [r for r in told.values() if r["metric"] is not None]
+    for r in measured:
+        out.append(f"{r['item']} {r['metric']}: {r.get('direction')}, " + ", ".join(
+            f"{'none' if r.get(k) is None else format(r[k], '.6g')} {k} ({r.get('points_' + k)} points)"
+            for k in ("before", "after")))
+    if measured:
+        out.append("A metric that moved after a merge is not proof that the merge moved it.")
+    print(plain("\n".join(out)))
+
+
+def step(sync_exit, nonce, policy_exit):
+    """The whole autopilot step of one run, under autopilot.lock. Whatever happens in it, the run goes on."""
+    global RUN
+    if mode() == "off":
+        return
+    RUN = nonce if valid_nonce(nonce) else None
+    try:
+        STATE.mkdir(exist_ok=True)
+        with (STATE / "autopilot.lock").open("w") as held:
+            if not proc.try_lock(held):
+                return log("lock", "skipped", "locked", sync_exit=sync_exit)
+            steps(sync_exit, nonce, policy_exit)
+    except (Exception, SystemExit) as e:  # roadmap's own readers end the process instead of raising
+        try:
+            log("step", "failed", error(e), sync_exit=sync_exit)
+        except (Exception, SystemExit) as again:
+            print(f"autopilot: step: failed: {error(e)}; and that could not be logged: {error(again)}", file=sys.stderr)
+
+
+def steps(sync_exit, nonce, policy_exit):
+    try:
+        refused = gate(sync_exit, nonce, policy_exit)
+    except Failed as e:
+        refused = "state", str(e)
+    if refused:
+        check, why = refused
+        log("gate", "refused", f"{check}: {why}", check=check, sync_exit=sync_exit)
+        if check == "stopped":
+            alert_again()
+        elif check == "drift":
+            stop(why)
+        elif check in ("sync", "mismatch") and mode() == "on" and own_sync(nonce):  # so the bar was met, and it drifted
+            stop(f"a roadmap sync was not clean after the switch-on bar was met ({check})")
+        return
+    log("gate", "ok", sync_exit=sync_exit)
+    try:
+        grade_step()
+    except (Exception, SystemExit) as e:
+        log("grade", "failed", error(e))
+        recent = itertools.takewhile(lambda r: r["step"] != "resume", reversed(rows("runs.jsonl")))
+        if [r["outcome"] for r in recent if r["step"] == "grade"][:MISSES] == ["failed"] * MISSES:
+            stop(f"it could not grade its issues for {MISSES} runs in a row")
+
+
+def cmd_check():
+    if why := autopilot_problem(CONFIG, CENTRAL, HOME):
+        sys.exit(f"autopilot: {why} ({LAYOUT['config']})")
+    s = settings(CONFIG, CENTRAL, HOME)
+    caps = ", ".join(f"{k} {s[k]}" for k in (*COUNTS, "daily_budget_usd"))
+    print(f"autopilot: {s['mode']}" + ("" if s["mode"] == "off" else f": {caps}"))
+
+
+def main(argv):
+    try:
+        if len(argv) == 1 and argv[0] in (commands := {"check": cmd_check, "bar": cmd_bar, "spot-check": cmd_spot_check,
+                                                   "report": cmd_report}):
+            return commands[argv[0]]()
+        if argv[:1] == ["judge"] and len(argv) in (3, 4):
+            return judge(*argv[1:])
+        if argv[:1] == ["resume"] and len(argv) in (1, 2):
+            return resume(*argv[1:])
+        if argv[:1] == ["step"] and argv[1::2] == ["--nonce", "--sync-exit", "--policy-exit"] and len(argv) == 7 \
+                and all(re.fullmatch(r"-?[0-9]{1,10}", n) for n in (argv[4], argv[6])):
+            return step(int(argv[4]), argv[2], int(argv[6]))
+    except (Failed, OSError) as e:  # an operator's command: what it cannot read or write, and no traceback
+        sys.exit(f"autopilot: {e}")
+    sys.exit(__doc__.strip())
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
