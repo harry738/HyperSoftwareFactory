@@ -79,6 +79,9 @@
                                                                      every edit holds roadmap.lock, checks the result before
                                                                      it writes roadmap.json and appends one line to
                                                                      roadmap.edits.jsonl; a refusal exits 1, nothing written
+  factory roadmap <project> import <markdown file>                   write a new roadmap.json from the file's Feature
+                                                                     register table, once per project, through the edit
+                                                                     path; refuses when roadmap.json exists
   factory config history                                             every policy revision: each change to config.json
                                                                      or a project's, recorded by `factory run`
   factory config rollback <rev>                                      write revision <rev>'s content back to its file,
@@ -1001,7 +1004,7 @@ def main(argv):
     elif argv[:1] == ["roadmap"] and (argv[2:] in (["check"], ["sync"], ["view"], ["view", "--table"],
                                                    ["view", "--html"], ["streak"])
                                       or argv[2:3] in (["add"], ["set"], ["pin"], ["unpin"], ["block"], ["unblock"],
-                                                       ["close"], ["reopen"], ["evidence"])):
+                                                       ["close"], ["reopen"], ["evidence"], ["import"])):
         sys.exit(in_project(argv[1], "roadmap", *argv[2:]))
     elif argv == ["config", "history"]:
         for r in proc.policy_revisions(HOME):
