@@ -67,7 +67,7 @@ def test_a_project_looser_than_a_central_run_limit_is_refused_naming_the_setting
 
 
 def test_a_run_records_each_policy_change_once_and_refuses_a_looser_project():
-    write(HOME / "config.json", {"stage_budget_usd": 3})
+    write(HOME / "config.json", {"runner": "local", "stage_budget_usd": 3})
     write(HOME / "projects" / "gamma" / "config.json", {"base_branch": "main", "stage_budget_usd": 5})
     LOG.unlink(missing_ok=True)
     env = {**os.environ, "FACTORY_PROJECT": "gamma", "FACTORY_GH": FAIL, "FACTORY_CLAUDE": FAIL}

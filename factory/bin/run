@@ -61,11 +61,11 @@ cost cap is what it reserved. The reservations never add up past either budget, 
 settles the reservation, at its real cost or, when it reported none, at the reservation; an attempt that never ran
 releases it. Every open reservation counts against today's room, whatever day it was made, since its usage row is
 charged to the day it settles.
-A reviewer refused for the job's budget while the job's own reservations still hold room waits for them to settle
-and tries again, every RESERVE_WAIT seconds, until it reserves or no hold of the job is left (#596). When several
-reviewers start together, the security reviewer's first reservation try goes before the others'. Reviewers refused
-for the job's budget stop the job once, after the round's reviewers end, with a reason that starts "Review
-incomplete" and names each reviewer that did not run.
+A reviewer refused for the job's budget, or left less than MIN_ROOM of either budget, while the job's own
+reservations still hold room waits for them to settle and tries again, every RESERVE_WAIT seconds, until it reserves
+or no hold of the job is left (#596). When several reviewers start together, the security reviewer's first
+reservation try goes before the others'. Reviewers refused for the job's budget stop the job once, after the round's
+reviewers end, with a reason that starts "Review incomplete" and names each reviewer that did not run.
 
 Before a job moves, the run claims it (factory/bin/claim.py, RM-014): one atomic claim file per job with an owner
 and a five-minute lease, renewed by a heartbeat while its stages run and released when the run leaves the job. A job
@@ -204,6 +204,7 @@ RESERVATIONS = JOBS / "reservations.json"  # attempts running now, each holding 
 # A reservation older than this was left by a run that died: no attempt can still be running for it (watch kills an
 # attempt past TIMEOUT, twice at most when it restarts for new MCP tools), so it no longer counts.
 RESERVATION_LIFE = 2 * TIMEOUT + 600
+MIN_ROOM = 1  # dollars: a reviewer waits rather than start on less while its job's other reservations are open
 RESERVE_WAIT = 2  # seconds between a refused reviewer's tries while its job's own reservations fill the budget (#596)
 # RM-014: this run's claim on the job it works, renewed by a heartbeat thread while it works the job and checked
 # before each step. A run killed mid-stage leaves a claim that expires within LEASE, for the next run to recover.
@@ -521,17 +522,19 @@ def reserve(j, agent, wait=False):
     """Before an attempt: reserve its cost against the job and daily budgets, so the reservations of attempts running
     at once never add up past either. Returns (reservation id, dollars reserved, which is the attempt's cost cap), or
     (None, why it may not start); raises Halt when today's budget is spent. With `wait` (reviewers only, #596) a
-    refusal while the job's own reservations are open waits for them, outside the lock, and tries again; it returns
-    (None, None) when this run lost its claim on the job meanwhile."""
+    refusal, or room for less than MIN_ROOM (a cap of cents only stops the job), while the job's own reservations are
+    open waits for them, outside the lock, and tries again; it returns (None, None) when this run lost its claim on
+    the job meanwhile."""
     while True:
         with budget_lock() as held:
             why, usd = budget_room(j, agent, held)
-            if not why:
+            waits = wait and any(r["job"] == j["id"] for r in held.values())  # spent money alone never comes back
+            if not why and not (waits and usd < min(MIN_ROOM, STAGE_BUDGET)):
                 rid = uuid.uuid4().hex
                 held[rid] = {"job": j["id"], "agent": agent, "usd": usd, "at": time.time(), "lab": "claude"}
                 save(held)
                 return rid, usd
-            if not wait or not any(r["job"] == j["id"] for r in held.values()):  # spent money alone leaves no room
+            if not waits:
                 return None, why
         time.sleep(RESERVE_WAIT)
         if lost(j["id"]):
@@ -1608,6 +1611,9 @@ def work(job_id, failed, held):
 
 
 def main(argv):
+    if problem := proc.runner_problem(CENTRAL):
+        sys.exit(f"factory: {problem}; this run does not start")
+    print("runner: docker" if DOCKER else "runner: local (agents run on this machine with no isolation)", flush=True)
     update_checkout()
     sweep = (JOBS, LAYOUT["worktrees"], REPO)
     sweeping = cleanup.start(*sweep)  # merged jobs' working copies, deleted beside the run (RM-083)

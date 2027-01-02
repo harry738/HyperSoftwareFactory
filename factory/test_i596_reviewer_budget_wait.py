@@ -27,6 +27,7 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "re
 '''
 run = None
 REFUSED, SAVED, STOPS = [], [], []  # (agent, why) of every budget_room try; the job's holds at each save; stop() calls
+CAPS = {}  # reservation id -> (job, dollars): every cost cap an attempt got
 
 
 def load():
@@ -48,6 +49,7 @@ def load():
 
     def recorded_save(held):
         SAVED.append({k: round(sum(r["usd"] for r in held.values() if r["job"] == k), 2) for k in {r["job"] for r in held.values()}})
+        CAPS.update({k: (r["job"], r["usd"]) for k, r in held.items()})
         save(held)
     run.budget_room, run.save = budget_room, recorded_save
     run.stop = lambda j, why: STOPS.append((j["id"], why)) or False  # a synthetic job: no job state to write
@@ -92,6 +94,41 @@ def test_four_parallel_reviewers_fit_a_15_dollar_budget_by_waiting():
     assert any(a.startswith("reviewer-") and why for i, a, why, _ in REFUSED if i == j["id"]), "no reviewer waited"
     assert max(s.get(j["id"], 0) for s in SAVED) <= 13, SAVED  # $15 less the $2 spent, never more
     assert not [r for r in holds().values() if r["job"] == j["id"]], holds()
+
+
+def all_finish(j):
+    """The dollars each reviewer of the job started with, once all of them ran and nothing stopped the job."""
+    del STOPS[:]
+    assert reviewers_of(j) is True and not STOPS, STOPS
+    caps = [usd for job, usd in CAPS.values() if job == j["id"]]
+    assert len(caps) == len(j["agents"]["reviewers"]), caps
+    return caps
+
+
+def test_no_parallel_reviewer_starts_on_the_cents_the_others_leave():
+    """Two reviewers held $10 of a $15 budget with $4.99 spent: a third got the last $0.01 as its cap, which stopped
+    the job. The same with $0.50 of the day left, and with a stage budget under the minimum."""
+    run.STAGE_BUDGET, run.DAILY_BUDGET, run.CENTRAL_JOB_BUDGET = 5, None, None
+    caps = all_finish(a_job("596-cents", 15, 4.99))
+    assert min(caps) >= 1, caps
+    run.DAILY_BUDGET = run.spent_today() + 10.5
+    caps = all_finish(a_job("596-day", 100, 0, ("code", "ux", "security")))
+    assert min(caps) >= 1, caps
+    run.STAGE_BUDGET, run.DAILY_BUDGET = 0.5, None
+    assert all_finish(a_job("596-small-stage", 100, 0)) == [0.5] * 4
+
+
+def test_the_last_cents_are_used_once_no_other_reviewer_holds_any():
+    run.STAGE_BUDGET, run.DAILY_BUDGET, run.CENTRAL_JOB_BUDGET = 5, None, None
+    j = a_job("596-last", 15, 14.5)
+    rid, usd = run.reserve(j, "reviewer-code", wait=True)
+    assert rid and usd == 0.5, (rid, usd)
+    run.release(rid)
+    j = a_job("596-other-stage", 15, 9.2)
+    hold(j, 5)  # a stage that does not wait still starts on what is left
+    rid, usd = run.reserve(j, "approver")
+    assert rid and usd == 0.8, (rid, usd)
+    run.release(rid)
 
 
 def test_security_reserves_before_every_other_reviewer():

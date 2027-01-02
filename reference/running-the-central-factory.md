@@ -59,6 +59,8 @@ Runbook:
 | `projects/<project>/` | The project's settings: `config.json`, `checks.sh` and an optional `setup.sh` |
 | `work/<project>/` | What the factory works in: `repo/` (the clone), `worktrees/` (one per job) and `jobs/` (each job's state and files), and the optional `stop` file that ends `factory loop` |
 
+`$FACTORY_HOME/config.json` is factory-wide. It must name a `runner` ([config reference](config.md#central-container-limits)): `factory run` refuses to start without one, and `factory check` shows it.
+
 A project is registered when `projects/<project>/config.json` exists. Nothing of the factory's goes inside the project's repo. The factory home names real projects, so keep it out of any public repo.
 
 ## The project's security rules

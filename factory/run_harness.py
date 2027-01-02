@@ -617,9 +617,14 @@ def now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+LOCAL = '{"runner": "local"}'  # the harness home's central config.json; a test that changes it puts it back
+
+
 def set_up():
     (TMP / "fake_gh.py").write_text(FAKE_GH)
     (TMP / "fake_claude.py").write_text(FAKE_CLAUDE)
+    HOME.mkdir(exist_ok=True)
+    (HOME / "config.json").write_text(LOCAL)  # `factory run` refuses a home that names no runner
     issues = [{"number": n, "title": f"Add feature {n}", "body": "Please add feature.txt", "labels": [],
                "state": "OPEN", "comments": []} for n in [*range(1, 100), *range(670, 675)]]  # 670-674: RM-010
     (TMP / "gh-state.json").write_text(json.dumps({"issues": issues, "prs": []}))

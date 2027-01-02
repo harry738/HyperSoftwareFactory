@@ -371,6 +371,8 @@ def readiness_rows(repo, conf):
         problem = proc.schema_problem(central, "central ") or proc.schema_problem(config)
     except ValueError as e:
         central, problem = {}, str(e)
+    unset = proc.runner_problem(central, HOME)  # RM-005: every run refuses it too
+    rows.append(row("runner", not unset, f"runner: {central.get('runner', 'not set')}", unset or ""))
     rows.append(pins_row(repo, conf.name, central, config))
     files = [("project", config)] + ([("central", central)] if (HOME / "config.json").exists() else [])
     missing = [f"{w} config.json" for w, c in files if "schema_version" not in c]
@@ -842,6 +844,7 @@ def test_drive(pace=0, demo=None):
         die(f"test-drive: seeding the demo repo failed ({(getattr(e, 'stderr', None) or str(e)).strip()}); the home is in {tmp}")
     me, conf = [sys.executable, str(BIN / "factory")], tmp / "home" / "projects" / "demo"
     conf.mkdir(parents=True)
+    (tmp / "home" / "config.json").write_text('{"runner": "local"}\n')  # stand-ins only: nothing to isolate
     (tmp / "home" / "test-drive").write_text("stand-ins for gh and claude; see `factory test-drive`\n")  # the dashboard says so
     (conf / "checks.sh").write_text("#!/usr/bin/env bash\ntest -f feature.txt\n")  # onboarding keeps it
     if subprocess.call([*me, "onboard", origin, "--name", "demo"], env=env, stdin=subprocess.DEVNULL) != 0:

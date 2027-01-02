@@ -2,7 +2,7 @@
 
 How to stage and record the runs that close Phase 1 (`RM-001`, `RM-032`, `RM-023`).
 
-Phase 1 exits when ten supervised real-project jobs have run end to end from isolated Docker containers, among them a seeded gate failure, a `CHANGES` round, a policy escalation, a runaway-stage kill and restart recovery, and when `factory roadmap <project> streak` reports 20 clean run syncs in a row ([build plan](build-plan.md#phase-1--zero-trust-kernel--first-live-proof)). Four of the ten jobs are done, each a clean single-round `APPROVE`.
+Phase 1 exits when ten supervised real-project jobs have run end to end from isolated Docker containers, among them a seeded gate failure, a `CHANGES` round, a policy escalation, a runaway-stage kill and restart recovery, and when `factory roadmap <project> streak` reports 20 clean run syncs in a row ([build plan](build-plan.md#phase-1--zero-trust-kernel--first-live-proof)). None of the ten is recorded yet. The four clean single-round `APPROVE` jobs of 2026-12-02 ran on a public sandbox repo, so they do not count.
 
 Only the operator runs these. The factory never stages a scenario, edits its own limits or counts a run toward this proof. Each scenario below says what to change, the commands, what the engine should do and what to keep as evidence. Most of this behaviour is tested with stand-ins for `gh` and `claude` only (`factory/test_run.py`, `factory/test_recovery.py`); these runs are what prove it on a live repo.
 
@@ -245,14 +245,14 @@ Fix each mismatch it prints in `roadmap.json` (or on GitHub) before the next run
 
 ## The ten runs
 
-Fill in one row per supervised job. Rows 5 to 10 must include, among them, each of the five scenarios above. Use the issue number and job id from the private project; this public copy stays blank.
+Fill in one row per supervised job. The ten must include each of the five scenarios above. Use the issue number and job id from the private project; this public copy stays blank.
 
 | # | Date | Issue | Scenario | Job id | Result | Evidence |
 |---|---|---|---|---|---|---|
-| 1 | done | | clean single-round APPROVE | | clean single-round APPROVE | |
-| 2 | done | | clean single-round APPROVE | | clean single-round APPROVE | |
-| 3 | done | | clean single-round APPROVE | | clean single-round APPROVE | |
-| 4 | done | | clean single-round APPROVE | | clean single-round APPROVE | |
+| 1 | | | | | | |
+| 2 | | | | | | |
+| 3 | | | | | | |
+| 4 | | | | | | |
 | 5 | | | | | | |
 | 6 | | | | | | |
 | 7 | | | | | | |
