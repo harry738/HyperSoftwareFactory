@@ -1,0 +1,464 @@
+#!/usr/bin/env python
+"""The durable scheduler (RM-014): which jobs run, across every project of one factory home.
+The design is reference/design/rm014-scheduler.md.
+
+Usage: scheduler                      start it; the dispatch loop is slice 5b, so today it only checks that it could
+       scheduler status               print its workers, pauses, backoff and last events; writes nothing
+       scheduler resume [<project>]   lift the pause on one project, or the one on every project; says what still holds
+
+Its state is in $FACTORY_HOME/work/.scheduler/, a name no project can have:
+
+  scheduler.lock  held for as long as a scheduler runs: one per factory home
+  workers.json    owner -> project, job, pid, started, footprint: the workers it started
+  pauses.json     a project's name, or "all" for every project -> why, kind, until (null: until the operator resumes);
+                  what is paused for a second reason too has that one under <name>/<kind>
+  backoff.json    project/job -> stage, failures, next_at
+  events.jsonl    one row per event, appended under events.lock
+  stop            made and deleted by the operator only: no scheduler starts while it is there
+
+Times in the first three are epoch seconds. They change only under workers.lock, which comes just before events.lock in
+the lock order, each written in one replace. One that cannot be read, or holds anything but valid entries, each once,
+is never guessed at: the scheduler does not start, and every command says which file and key.
+"""
+
+import collections
+import json
+import os
+import re
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+import proc
+
+ALL = "all"  # the pauses.json key that holds every project
+
+
+class Refused(Exception):
+    """The scheduler does not start, or a command does nothing; the message says why."""
+
+
+def now():
+    """The time, in epoch seconds. Tests replace this; no environment variable moves it."""
+    return time.time()
+
+
+def utc(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+# ---- State files -------------------------------------------------------------
+
+
+def _text(v):
+    return isinstance(v, str) and v != ""
+
+
+def _epoch(v):  # up to the year 2984: NaN, infinity and what gmtime cannot show are out
+    return type(v) in (int, float) and 0 <= v < 32e9
+
+
+def _whole(low):
+    return lambda v: type(v) is int and v >= low
+
+
+def _match(pattern):
+    return lambda v: isinstance(v, str) and re.fullmatch(pattern, v) is not None
+
+
+def _footprint(v):  # below 1e9, so that a few of them always add up
+    return isinstance(v, dict) and set(v) == {"cpus", "memory_mb"} and all(
+        proc._limit(v[k], k) and v[k] < 1e9 for k in v)
+
+
+OWNER, JOB = r"[A-Za-z0-9-]+", r"[0-9]+-[a-z0-9-]+"  # both are used as file names
+STATE = {  # state file -> (what its keys look like, each field of an entry and its check)
+    "workers.json": (_match(OWNER), {"project": _match(proc.PROJECT_NAME), "job": _match(JOB), "pid": _whole(1),
+                                     "started": _epoch, "footprint": _footprint}),
+    "pauses.json": (_match(f"(?:{proc.PROJECT_NAME})(?:/[a-z-]+)?"), {"why": _text, "kind": _text,
+                                                                      "until": lambda v: v is None or _epoch(v)}),
+    "backoff.json": (_match(f"(?:{proc.PROJECT_NAME})/{JOB}"), {"stage": _text, "failures": _whole(0),
+                                                                "next_at": _epoch}),
+}
+
+
+def _check(path, data):
+    key, fields = STATE[path.name]
+    for k, entry in data.items():
+        if not key(k):
+            raise Refused(f"{path}: {k!r} is not a valid key")
+        if not isinstance(entry, dict):
+            raise Refused(f"{path}: {k}: give it as an object")
+        for field, valid in fields.items():
+            if field not in entry or not valid(entry[field]):
+                raise Refused(f"{path}: {k}: {field} is missing or not valid")
+        if path.name == "pauses.json":
+            scope, _, kind = k.partition("/")
+            if (entry["kind"], scope == ALL) not in EXIT_PAUSES.values() or kind not in ("", entry["kind"]):
+                raise Refused(f"{path}: {k}: kind {entry['kind']!r} is not one it can have")
+
+
+def _patiently(use_file):
+    """use_file()'s answer. Windows: a file cannot be replaced while another process has it open, nor opened while one
+    replaces it. Both take a moment, so try again for 2 seconds before giving up."""
+    for left in range(100, -1, -1):
+        try:
+            return use_file()
+        except PermissionError:
+            if not left:
+                raise
+            time.sleep(0.02)
+
+
+def _once(pairs):
+    """A JSON object's dict. json keeps the last of two equal keys, and the first may be a pause that is in force."""
+    data = {}
+    for k, v in pairs:
+        if k in data:
+            raise ValueError(f"{k!r} is there twice")
+        data[k] = v
+    return data
+
+
+def _load(path, looks=3):
+    """What a state file holds, {} when there is none. Not proc.json_object, which asks exists() first: that is False
+    for a link to nothing and, on Windows, for a moment while the file is replaced, when only its .part has a name.
+    There a listing can miss a file that is renamed meanwhile too, so one look is no proof that there is none."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_once)
+    except FileNotFoundError:
+        for gone in (path, *path.parents):  # the file, or the first folder on the way to it that is not one
+            if gone.parent.is_dir():
+                break
+        listed = os.listdir(gone.parent)
+        for name in (gone.name, *([path.with_suffix(".part").name] if proc.WINDOWS and gone == path else [])):
+            if name in listed:
+                raise PermissionError(f"{path} cannot be opened, but {gone.parent / name} is there") from None
+        return _load(path, looks - 1) if looks > 1 else {}
+
+
+def read(folder, name):
+    """A state file's entries, {} when there is no file. Raises Refused, naming the file and the key, for one it
+    cannot read or that holds anything but valid entries."""
+    try:
+        data = _patiently(lambda: _load(folder / name))
+    except OSError as e:
+        raise Refused(str(e) if name in str(e) else f"{folder / name}: {e}") from None
+    except (ValueError, RecursionError) as e:  # RecursionError: nested too deep
+        raise Refused(f"{folder / name} is not valid JSON ({e}); fix or remove it") from None
+    if not isinstance(data, dict):
+        raise Refused(f"{folder / name} must be a JSON object")
+    if name == "pauses.json" and ALL in data:  # in the design's schema it is null for no pause, and has no kind
+        if data[ALL] is None:
+            del data[ALL]
+        elif isinstance(data[ALL], dict):  # of the two kinds that hold every project, one never ends by itself
+            data[ALL].setdefault("kind", "isolation" if data[ALL].get("until") is None else "quota")
+    _check(folder / name, data)
+    return data
+
+
+@contextmanager
+def _locked(folder, name):
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / name).open("w") as held:
+        proc.lock(held)
+        yield
+
+
+def _write(folder, name, data):
+    """Replace a state file whole. workers.lock is held. An error means that nothing changed."""
+    _check(folder / name, data)
+    part = (folder / name).with_suffix(".part")
+    try:
+        part.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
+        _patiently(lambda: os.replace(part, folder / name))
+    finally:
+        part.unlink(missing_ok=True)
+
+
+@contextmanager
+def changed(folder, name):
+    """Hold workers.lock and yield a state file's entries to change. They are written back in one replace, unless the
+    block raises, changes nothing, or leaves an entry read() would refuse."""
+    with _locked(folder, "workers.lock"):
+        data = read(folder, name)
+        before = json.dumps(data)
+        yield data
+        if json.dumps(data) != before:
+            _write(folder, name, data)
+
+
+@contextmanager
+def logged(folder, kind_of_row, project=None, job=None, owner=None, **more):
+    """Append one row to the scheduler's events.jsonl for what the block does. The row comes first, so nothing is done
+    without one, and it is taken back when the block raises. project is None for what holds every project."""
+    row = {"at": utc(now()), "type": kind_of_row, "project": project, "job": job, "owner": owner, **more,
+           "hsf": proc.hsf()}
+    with _locked(folder, "events.lock"), (folder / "events.jsonl").open("ab") as f:
+        end = f.tell()
+        f.write((json.dumps(row) + "\n").encode())
+        f.flush()
+        try:
+            yield
+        except BaseException:
+            f.truncate(end)
+            raise
+
+
+def log(folder, kind_of_row, **more):
+    with logged(folder, kind_of_row, **more):
+        pass
+
+
+# ---- One scheduler per factory home ------------------------------------------
+
+
+@contextmanager
+def started(home):
+    """Hold the scheduler lock of a factory home and yield its work/.scheduler folder. Raises Refused while another
+    scheduler holds it, while the operator's stop file is there, or when a state file cannot be read. The OS frees the
+    lock when the process ends, however it ends."""
+    folder = home / "work" / ".scheduler"
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / "scheduler.lock").open("w") as held:
+        if not proc.try_lock(held):
+            raise Refused("a scheduler is already running for this factory home; not starting another")
+        if os.path.lexists(folder / "stop"):  # a link to nothing is there too
+            raise Refused("work/.scheduler/stop exists; delete it to start the scheduler")
+        if os.path.lexists(home / "projects" / ALL):
+            raise Refused(f"a project cannot be named {ALL!r} here: pauses.json uses that name for every project")
+        for name in STATE:
+            read(folder, name)
+        yield folder
+
+
+# ---- Host capacity (slice 5a) ------------------------------------------------
+# `settings` here is the central scheduler block, already validated, with its defaults filled in (slice 4a, proc.py).
+
+
+def footprint(central, project, settings):
+    """The most of the host one job of a project may use, {"cpus", "memory_mb"}: containers_per_job containers at the
+    project's per-container limits. central and project are the two config.json objects; raises Refused when the
+    project is outside its central limits."""
+    limits, why = proc.containers(central, project)
+    if why:
+        raise Refused(why)
+    return {k: settings["containers_per_job"] * limits[k] for k in ("cpus", "memory_mb")}
+
+
+def fits(running, candidate, settings):
+    """(True, "") when a job of footprint `candidate` fits the declared host budget beside the running workers'
+    footprints, else (False, why). Without host numbers, which only max_jobs 1 allows, one job runs at a time."""
+    if not all(map(_footprint, [*running, candidate])):
+        return False, "a footprint is not valid"
+    for key, host in (("cpus", "host_cpus"), ("memory_mb", "host_memory_mb")):
+        most, used = settings.get(host), round(sum(f[key] for f in [*running, candidate]), 6)
+        if most is None and running:
+            return False, f"{host} is not set, so one job runs at a time"
+        if most is not None and not used <= most:  # so NaN refuses
+            return False, f"it would use {used} of {host} {most}"
+    return True, ""
+
+
+# ---- Pauses, and budget and quota admission (slice 6) ------------------------
+
+# A worker's exit code -> (the pause it means, whether every project waits). The other codes pause nothing.
+EXIT_PAUSES = {3: ("daily", False), 4: ("quota", True), 8: ("ci", False), 9: ("daily-held", False),
+               11: ("isolation", True)}
+QUOTA_BLIND = 1800  # seconds: a quota pause when no reset time is known
+CI_DOWN = 600
+
+
+def in_force(pause):
+    return pause["until"] is None or pause["until"] > now()
+
+
+def _end(pause):
+    return float("inf") if pause["until"] is None else pause["until"]
+
+
+def _keys(pauses, scope):
+    """The pauses.json keys of a project's own pauses in force, or of every project's (ALL), the one that counts first:
+    one of another kind than daily-held, which admission() lifts early, then the one that ends last."""
+    return sorted((k for k, p in pauses.items() if k.partition("/")[0] == scope and in_force(p)), reverse=True,
+                  key=lambda k: (pauses[k]["kind"] != "daily-held", _end(pauses[k])))
+
+
+def paused(folder, project):
+    """The pause that holds a project now, every project's before its own, or None."""
+    pauses = read(folder, "pauses.json")
+    return next((pauses[k] for scope in (ALL, project) for k in _keys(pauses, scope)), None)
+
+
+def drop_expired(folder):
+    with changed(folder, "pauses.json") as pauses:
+        for scope in [k for k, p in pauses.items() if not in_force(p)]:
+            del pauses[scope]
+
+
+def pause_for_exit(folder, project, code, why, until=None):
+    """Pause what a worker of `project` that exited with `code` says must wait. until is the epoch second it reported
+    (a quota reset) or None. The pause is kept in pauses.json, so it outlives the scheduler. It stands beside those of
+    another kind, so lifting one never lifts the other, and never replaces one of its own kind that lasts longer.
+    Raises when it could not be written: then nothing is paused, and nothing may be dispatched. It comes before its
+    row, unlike a lift, so it holds even when the row could not be written, which raises too."""
+    if code not in EXIT_PAUSES:
+        return
+    kind, everyone = EXIT_PAUSES[code]
+    t = now()
+    midnight = (t // 86400 + 1) * 86400  # the next 00:00 UTC
+    until = {"daily": midnight, "daily-held": midnight, "ci": t + CI_DOWN, "isolation": None,
+             "quota": until if _epoch(until) and until > t else t + QUOTA_BLIND}[kind]
+    pause = {"why": why if _text(why) else f"a worker exited with {code}", "until": until, "kind": kind}
+    scope = ALL if everyone else project
+    with _locked(folder, "workers.lock"):  # for the row too, so no lift's row comes between
+        pauses = read(folder, "pauses.json")
+        same = [k for k, p in pauses.items() if k.partition("/")[0] == scope and p["kind"] == kind]
+        if any(_end(pauses[k]) >= _end(pause) for k in same):
+            return
+        for k in same:
+            del pauses[k]
+        pauses[f"{scope}/{kind}" if scope in pauses else scope] = pause
+        _write(folder, "pauses.json", pauses)
+        log(folder, "pause", project=None if everyone else project, **pause)
+
+
+def lift(folder, scope, kind=None, why=None):
+    """Remove the first of a scope's pauses in force, or its one of a kind, and return it, or None when there is none.
+    On an error the pause is still there, and no row says otherwise."""
+    with _locked(folder, "workers.lock"):
+        pauses = read(folder, "pauses.json")
+        key = next((k for k in _keys(pauses, scope) if kind in (None, pauses[k]["kind"])), None)
+        if key is None:
+            return None
+        pause = pauses.pop(key)
+        with logged(folder, "resume", project=None if scope == ALL else scope, kind=pause["kind"],
+                    why=why or pause["why"]):
+            _write(folder, "pauses.json", pauses)
+        return pause
+
+
+def _usd(v):
+    return type(v) in (int, float) and abs(v) < 1e9
+
+
+ROOM = {  # the JSON object `run --room` prints. A null today_usd or job_usd: that budget is not set
+    "today_usd": lambda v: v is None or _usd(v), "job_usd": lambda v: v is None or _usd(v),
+    "stage_usd": lambda v: _usd(v) and v > 0, "daily_spent": lambda v: type(v) is bool,
+    "held_by_reservations": lambda v: type(v) is bool, "over_quota": lambda v: type(v) is bool,
+    "quota_until": lambda v: v is None or _epoch(v)}
+
+
+def admission(folder, project, room, resumes):
+    """Why no job of a project may be dispatched now, or None when one may. room is `run --room`'s answer (None when it
+    gave none); resumes is whether the job has begun, so its own budget counts too. An answer that says the day's
+    budget is spent, that running stages hold what is left of it, or that a quota window is full pauses as a worker's
+    exit for it does, and one that says the running stages have settled lifts the pause for them. Advisory: the
+    worker still reserves before each attempt."""
+    if not isinstance(room, dict):
+        return "run --room gave no answer"
+    if bad := next((k for k, valid in ROOM.items() if not valid(room.get(k, ...))), None):
+        return f"run --room: {bad} is missing or not valid"
+    if not room["held_by_reservations"]:
+        lift(folder, project, "daily-held", "the running stages have settled")
+    if pause := paused(folder, project):
+        return f"paused: {pause['why']}"
+    for answer, code, why in (("over_quota", 4, "a quota window is at its threshold"),
+                              ("daily_spent", 3, "today's budget is spent"),
+                              ("held_by_reservations", 9, "running stages hold what is left of today's budget")):
+        if room[answer]:
+            pause_for_exit(folder, project, code, why, room["quota_until"])
+            return why
+    if room["today_usd"] is not None and room["today_usd"] < room["stage_usd"]:
+        return f"today's budget has ${room['today_usd']:.2f} left and one stage may use ${room['stage_usd']:.2f}"
+    if resumes and room["job_usd"] is not None and room["job_usd"] <= 0:
+        return "the job's budget is spent"
+    return None
+
+
+# ---- Schedule windows (RM-051, slice 8a) -------------------------------------
+
+
+def in_window(windows, now_utc):
+    """Whether a datetime is inside one of a project's schedule.windows, read as UTC whatever the datetime's zone. A
+    window is open from its start up to but not at its end, and one that ends earlier in the week than it starts wraps
+    over the week end. No windows or invalid ones are never open, as in proc.schedule_open; a project without a
+    schedule block has none to ask about."""
+    if proc._windows(windows):
+        return False
+    u = now_utc.utctimetuple()
+    t = u.tm_wday, f"{u.tm_hour:02}:{u.tm_min:02}"
+    for w in windows:
+        start, end = ((proc.WEEKDAYS.index(w[f"{k}_day"]), w[k]) for k in ("start", "end"))
+        if (start <= t < end) if start < end else (t >= start or t < end):
+            return True
+    return False
+
+
+# ---- The operator's commands -------------------------------------------------
+
+
+def _kind_until(pause):
+    until = "the operator resumes" if pause["until"] is None else utc(pause["until"])
+    return f"{pause['kind']}, until {until}"
+
+
+def status(folder):
+    """Print the workers, the pauses in force, the backoff and the last 10 events. Takes no lock and writes nothing:
+    every state file is replaced whole, so each is read as it was or as it is now."""
+    workers, pauses, backoff = (read(folder, name) for name in STATE)
+    print(f"workers: {len(workers) or 'none'}")
+    for owner, w in workers.items():
+        print(f"  {owner}  {w['project']}/{w['job']}  pid {w['pid']}, since {utc(w['started'])}, "
+              f"{w['footprint']['cpus']} cpus, {w['footprint']['memory_mb']} MB")
+    pauses = {k: p for k, p in pauses.items() if in_force(p)}
+    print("pauses:" + ("" if pauses else " none"))
+    for k, p in pauses.items():
+        # json.dumps: a reason can quote what a CLI printed, so no control character reaches the terminal
+        print(f"  {k.partition('/')[0]}: {_kind_until(p)}: {json.dumps(p['why'])}")
+    print("backoff:" + ("" if backoff else " none"))
+    for name, b in backoff.items():
+        print(f"  {name}: {b['failures']} failures in {json.dumps(b['stage'])[1:-1]}, next at {utc(b['next_at'])}")
+    path = folder / "events.jsonl"
+    if os.path.lexists(path):  # a link to nothing is there too, and cannot be opened
+        print("last events:")
+        escaped = {c: f"\\x{c:02x}" for c in (*range(32), 127)}  # as errors= does for what is not ASCII
+        with path.open(encoding="ascii", errors="backslashreplace") as f:
+            for line in collections.deque(f, 10):
+                print(f"  {line.rstrip().translate(escaped)}")
+
+
+def resume(folder, scope=ALL):
+    """The operator lifts one project's pause, or the one on every project, and is told what still holds it: a pause of
+    another kind takes a resume of its own. Raises Refused when there is none to lift."""
+    who = "every project" if scope == ALL else scope
+    lifted, still = lift(folder, scope), paused(folder, scope)
+    if lifted is None:
+        raise Refused(f"{who} is not paused" + ("; every project is, which `scheduler resume` lifts" if still else ""))
+    return f"{who}: the {lifted['kind']} pause is lifted" + (f"; still paused: {_kind_until(still)}" if still else "")
+
+
+def main(argv):
+    home = Path(os.environ.get("FACTORY_HOME") or Path.home() / "factory-home")  # as factory/bin/factory
+    project = argv[1] if len(argv) == 2 and argv[0] == "resume" else None  # or "all", as status names every project
+    if argv not in ([], ["status"], ["resume"]) and not (project and re.fullmatch(proc.PROJECT_NAME, project)):
+        sys.exit(__doc__.strip())
+    try:
+        if not (home / "projects").is_dir():
+            raise Refused(f"no factory home at {home}: it has no projects folder")
+        folder = home / "work" / ".scheduler"
+        if argv == ["status"]:
+            status(folder)
+        elif argv:
+            print(resume(folder, project or ALL))
+        else:
+            with started(home):
+                raise Refused("there is no dispatch loop yet (RM-014, slice 5b), so nothing was started")
+    except (Refused, OSError) as e:
+        sys.exit(f"scheduler: {e}")
+
+
+if __name__ == "__main__":
+    proc.setup()
+    main(sys.argv[1:])
